@@ -15,6 +15,8 @@ import {
 import { findPath } from "../src/mgrs_pathfinding.js";
 import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
 import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPACITY } from "../src/sensor_viz.js";
+import { drawEngineeringOnCanvas, drawEngineeringCoverIndicators } from "../src/engineering_viz.js";
+import { getEngineeringView } from "../src/engineering.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -174,6 +176,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     routes: true,
     los: true,
     sensors: true,
+    engineering: true,
     ...(opts.layerFlags || {}),
   };
 
@@ -1395,58 +1398,54 @@ export function createMgrsMapLayer(canvas, options = {}) {
       }
     }
 
-    const eng = st.engineering || null;
-    if (eng) {
-      // Минные поля
-      for (const mf of eng.minefields || []) {
-        if (!mf) continue;
-        const visible = !st.fowEnabled || normalizeRouteSide(mf.side) === "zsu"
-          || (Array.isArray(mf.detectedBy) && mf.detectedBy.includes("zsu"));
-        if (!visible) continue;
-        const pt = projectSensorPoint(mf.center || mf.position);
-        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
-        const rPx = Math.max(16, Math.min(120, (mf.radiusM || 60) / Math.max(0.05, mpp)));
-        ctx.save();
-        ctx.strokeStyle = mf.breached ? "#38bdf8" : "#eab308";
-        ctx.fillStyle = mf.breached ? "rgba(56, 189, 248, 0.14)" : "rgba(234, 179, 8, 0.16)";
-        ctx.lineWidth = 1.8;
-        if (typeof ctx.setLineDash === "function") ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
-        if (typeof ctx.fillText === "function") {
-          ctx.font = "700 10px system-ui, sans-serif";
-          ctx.textAlign = "center";
-          ctx.fillStyle = mf.breached ? "#bae6fd" : "#fef08a";
-          ctx.fillText(mf.breached ? "ПРОХОД" : "МИНЫ", pt.x, pt.y + 3);
-        }
-        ctx.restore();
+    drawEngineeringLayer(st);
+  }
+
+  // Инженерные сооружения (окопы, перекрытые щели, минные поля с проходами, заграждения, ПТ-рвы).
+  // Источник: state.engineeringView (готовая сводка) либо state.engineering — сырое состояние
+  // src/engineering.js, которое фильтруется через getEngineeringView(state, viewerSide, fogEnabled).
+  function engineeringViewOf(st) {
+    if (st.engineeringView && typeof st.engineeringView === "object") return st.engineeringView;
+    const eng = st.engineering;
+    if (!eng || typeof eng !== "object") return null;
+    const viewerSide = st.viewerSide || st.playerSide || opts.viewerSide || "zsu";
+    const fog = st.fogEnabled ?? st.fowEnabled ?? true;
+    const rawLike = eng.kind === "mgrs_engineering" || eng.rng !== undefined
+      || (Array.isArray(eng.minefields) && eng.minefields.some((m) => m && m.detectedBy && !Array.isArray(m.detectedBy)));
+    if (rawLike) {
+      try {
+        const view = getEngineeringView(eng, viewerSide, Boolean(fog));
+        if (Array.isArray(eng.obstacles)) view.obstacles = eng.obstacles;
+        return view;
+      } catch {
+        // ниже — безопасная ручная фильтрация
       }
-      // Окопы / фортификация
-      for (const f of eng.fortifications || []) {
-        if (!f || (f.stage === "none" && !f.active)) continue;
-        const pt = projectSensorPoint(f.position);
-        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
-        ctx.save();
-        ctx.strokeStyle = "#86efac";
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(pt.x - 16, pt.y + 18);
-        ctx.lineTo(pt.x - 10, pt.y + 12);
-        ctx.lineTo(pt.x + 10, pt.y + 12);
-        ctx.lineTo(pt.x + 16, pt.y + 18);
-        ctx.stroke();
-        if (typeof ctx.fillText === "function") {
-          const pct = Math.round(Number(f.progress) || 0);
-          ctx.font = "600 9.5px system-ui, sans-serif";
-          ctx.textAlign = "center";
-          ctx.fillStyle = "#bbf7d0";
-          ctx.fillText(f.active ? ("Окоп " + pct + "%") : (f.stageRu || "Окоп"), pt.x, pt.y + 28);
-        }
-        ctx.restore();
-      }
+    }
+    if (!fog) return eng;
+    const minefields = (Array.isArray(eng.minefields) ? eng.minefields : []).filter((mf) => {
+      if (!mf) return false;
+      if (normalizeRouteSide(mf.side) === normalizeRouteSide(viewerSide)) return true;
+      const d = mf.detectedBy;
+      if (Array.isArray(d)) return d.includes(viewerSide);
+      if (d && typeof d === "object") return Boolean(d[viewerSide]);
+      return mf.side === undefined || mf.side === null;
+    });
+    return { ...eng, minefields };
+  }
+
+  function drawEngineeringLayer(st) {
+    if (!st || layerFlags.engineering === false) return;
+    const view = engineeringViewOf(st);
+    if (!view) return;
+    const mpp = metersPerPixelAt(centerLat, zoom);
+    try {
+      drawEngineeringOnCanvas(ctx, view, {
+        project: projectSensorPoint,
+        pxPerMeter: 1 / Math.max(0.01, mpp),
+        showLabels: true,
+      });
+    } catch {
+      // не ломаем рендер карты при неполной геометрии инженерного объекта
     }
   }
 
@@ -1481,7 +1480,44 @@ export function createMgrsMapLayer(canvas, options = {}) {
         showIndividualSoldiers: zoom >= 16,
       });
     }
+    drawEngineeringCoverLayer(lastState);
     ctx.restore();
+  }
+
+  // Превью точки маршрута / приказа и бейджи укрытия юнитов у линий окопов.
+  function previewPointOf(st) {
+    if (!st) return null;
+    if (st.previewPoint) return st.previewPoint;
+    if (st.orderPreviewPoint) return st.orderPreviewPoint;
+    const rp = st.routePreview;
+    if (rp) {
+      if (Array.isArray(rp)) return rp.length ? rp[rp.length - 1] : null;
+      if (rp.endpoint) return rp.endpoint;
+      if (rp.previewPoint) return rp.previewPoint;
+      if (Array.isArray(rp.points) && rp.points.length) return rp.points[rp.points.length - 1];
+      if (rp.destination) return rp.destination;
+    }
+    return null;
+  }
+
+  function drawEngineeringCoverLayer(st) {
+    if (!st || layerFlags.engineering === false) return;
+    const view = engineeringViewOf(st);
+    if (!view) return;
+    const previewPoint = previewPointOf(st);
+    const units = layerFlags.units ? visibleUnitsOf(st) : [];
+    if (!previewPoint && !units.length) return;
+    const mpp = metersPerPixelAt(centerLat, zoom);
+    try {
+      drawEngineeringCoverIndicators(ctx, view, {
+        project: projectSensorPoint,
+        pxPerMeter: 1 / Math.max(0.01, mpp),
+        previewPoint,
+        units,
+      });
+    } catch {
+      // индикаторы укрытия не должны ломать рендер карты
+    }
   }
 
   // ------------------------------------------------------------------ указатель: pan / tap / long-press / pinch
