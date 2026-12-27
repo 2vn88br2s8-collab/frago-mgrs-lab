@@ -293,6 +293,19 @@ export const TOPO_PROVIDERS = Object.freeze({
     maxZoom: 19,
     attribution: "© OpenStreetMap contributors",
   },
+  esri_world_imagery: {
+    id: "esri_world_imagery",
+    nameRu: "Спутник (Esri World Imagery)",
+    name: "Спутник (Esri World Imagery)",
+    template: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+    subdomains: [],
+    maxZoom: 19,
+    requiresApiKey: false,
+    offlineFallback: "vector_basemap",
+    supportsOfflineFallback: true,
+    attribution: "Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+  },
 });
 
 /** Дробные координаты тайла Web Mercator. */

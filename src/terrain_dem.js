@@ -13,6 +13,7 @@ import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "./physical_los
 import { updateSoldiersWorldPositions, isSoldierAlive, worldPoint } from "./maneuver_modes.js";
 import { getFortificationCoverAt } from "./engineering.js";
 import { smokeTransmittanceAlong } from "./fow_istar.js";
+import { parseOsmBuilding } from "./terrain_providers.js";
 
 export const TERRAIN_DEM_CONTRACT_VERSION = "1.0.0";
 
@@ -497,7 +498,8 @@ export function createHostomelTerrainEnv(options = {}) {
   const control = (options.controlPoints ?? HOSTOMEL_DEM_CONTROL_POINTS).map((q) => ({ ...q }));
   const model = makeElevationModel(control, { riverCut: options.riverCut !== false, railEmbankment: options.railEmbankment !== false });
   const baseZones = options.zones ?? HOSTOMEL_TERRAIN_ZONES;
-  const zones = withInternal([...baseZones, ...(options.extraZones ?? [])]);
+  const osmParsed = normalizeOsmBuildings(options.osmBuildings, { elevationAt: (e, n) => model(e, n) });
+  const zones = withInternal([...baseZones, ...(options.extraZones ?? []), ...osmParsed.map(osmBuildingZone)]);
 
   const elevationAt = (a, b) => {
     const g = gridFromArgs(a, b);
@@ -510,8 +512,15 @@ export function createHostomelTerrainEnv(options = {}) {
   const losTerrain = (observer, target, extra = {}) => {
     const og = toAoGrid(observer); const tg = toAoGrid(target);
     const D = Math.hypot(tg.e - og.e, tg.n - og.n);
+    // объёмные здания OSM: корпус здания жёстко перекрывает луч ниже groundElevationM + roofHeightM
+    const callBuildings = extra && Array.isArray(extra.osmBuildings)
+      ? normalizeOsmBuildings(extra.osmBuildings, { elevationAt: (e, n) => model(e, n) }) : null;
+    const osmSegments = osmBuildingLosSegments(callBuildings ?? osmParsed, og, tg);
+    const { osmBuildings: _ignoredOsm, obstacles: extraObstacles, ...extraRest } = extra ?? {};
+    const mergedObstacles = [...(Array.isArray(extraObstacles) ? extraObstacles : []), ...osmSegments];
     return {
-      ...extra,
+      ...extraRest,
+      ...(mergedObstacles.length ? { obstacles: mergedObstacles } : {}),
       elevationAt: (x, p) => {
         if (p && typeof p === "object") { const g = toAoGrid(p); return model(g.e, g.n); }
         if (typeof x === "number" && D > 0) {
@@ -581,6 +590,8 @@ export function createHostomelTerrainEnv(options = {}) {
     ...env.forests.map((z) => ({ id: z.id, type: "forest", polygon: z.polygon, heightM: z.heightM ?? 15, density: z.density ?? 1 })),
   ];
   env.scene = { buildings: env.buildings, forests: env.forests };
+  env.osmBuildings = osmParsed.map(({ polygonEN, ...b }) => b);
+  env._osmParsed = osmParsed;
   env.engineeringState = options.engineeringState ?? null;
   env.smokeClouds = options.smokeClouds ?? [];
   env.losTerrain = losTerrain;
@@ -1269,5 +1280,75 @@ export function findCostOptimalRoute(start, goal, options = {}) {
     logEntries,
   };
 }
+
+// ------------------------------------------------------------------ объёмные здания OSM
+
+function normalizeOsmBuildings(list, opts = {}) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    if (!item) continue;
+    try {
+      const b = item.parsed === true && Array.isArray(item.polygonEN) ? item : parseOsmBuilding(item, opts);
+      if (Array.isArray(b.polygonEN) && b.polygonEN.length >= 3) out.push(b);
+    } catch { /* объект без контура пропускается */ }
+  }
+  return out;
+}
+
+function osmBuildingZone(b, i) {
+  return {
+    id: "osm_building_" + (b.id ?? i),
+    kind: "building",
+    labelRu: b.name ? b.name : "Здание OSM",
+    heightM: b.roofHeightM,
+    osmBuilding: true,
+    osmId: b.id ?? null,
+    levels: b.levels,
+    roofHeightM: b.roofHeightM,
+    groundElevationM: b.groundElevationM,
+    skylineElevationM: b.skylineElevationM,
+    polygon: b.polygonEN.map((p) => aoPoint(p.e, p.n)),
+  };
+}
+
+/** Отрезки луча observer->target внутри контуров зданий OSM как непрозрачные препятствия LOS. */
+function osmBuildingLosSegments(buildings, og, tg) {
+  const out = [];
+  if (!buildings || !buildings.length) return out;
+  for (let i = 0; i < buildings.length; i++) {
+    const b = buildings[i];
+    for (const [s0, s1] of segPolyIntervals(og, tg, b.polygonEN)) {
+      out.push({
+        id: "osm_building_" + (b.id ?? i), type: "urban", startM: s0, endM: s1,
+        heightM: b.roofHeightM, osmBuilding: true, skylineElevationM: b.skylineElevationM,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Добавить объёмные здания OSM в окружение: они входят в линию горизонта (рельеф + высота крыши),
+ * жёстко перекрывают LOS корпусом и дают городское укрытие в coverAt.
+ * Возвращает то же окружение.
+ */
+export function addOsmBuildingsToEnv(env, buildings, opts = {}) {
+  const E = env && env._zones ? env : defaultEnv();
+  const parsed = normalizeOsmBuildings(buildings, { ...opts, elevationAt: (e, n) => E.elevationAt(e, n) });
+  const zones = withInternal(parsed.map(osmBuildingZone));
+  E._zones.push(...zones);
+  const pub = zones.map(({ _poly, _line, ...z }) => z);
+  E.zones.push(...pub);
+  E.buildings.push(...pub);
+  E.obstacles.push(...pub.map((z) => ({ id: z.id, type: "urban", polygon: z.polygon, heightM: z.heightM, osmBuilding: true })));
+  E.osmBuildings = [...(E.osmBuildings ?? []), ...parsed.map(({ polygonEN, ...b }) => b)];
+  if (Array.isArray(E._osmParsed)) E._osmParsed.push(...parsed);
+  E.scene = { ...(E.scene ?? {}), buildings: E.buildings };
+  return E;
+}
+
+export { parseOsmBuilding };
+export { getBuildingOpElevation, getBuildingCoverProfile, parseOsmLengthM, OSM_BUILDING_DEFAULTS } from "./terrain_providers.js";
 
 export { HOSTOMEL_AO_REFERENCE_POINTS, distanceMeters };
