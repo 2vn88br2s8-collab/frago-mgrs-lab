@@ -30,6 +30,9 @@ const specialists = [
   { name: "squad_combat", file: "./squad_combat.test.mjs" },
   { name: "mgrs_map_layer", file: "./mgrs_map_layer.test.mjs" },
   { name: "mgrs_card_roster", file: "./mgrs_card_roster.test.mjs" },
+  { name: "mgrs_symbols_layer", file: "./mgrs_symbols_layer.test.mjs" },
+  { name: "save_history", file: "./save_history.test.mjs" },
+  { name: "mgrs_legend_tooltip", file: "./mgrs_legend_tooltip.test.mjs" },
 ];
 
 function parseCounts(text) {

@@ -16,6 +16,18 @@ import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedica
 import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
 import { renderActionSvg } from "../src/nato_symbol_renderer.js";
 import { getSoilAtLatLon } from "../src/theater_soil_map.js";
+import {
+  DEFAULT_STORAGE_KEY,
+  createHistoryStore,
+  recordTurnSnapshot,
+  listTurns,
+  rewindToTurn,
+  exportSaveJson,
+  importSaveJson,
+  saveToStorage,
+  loadFromStorage,
+} from "../src/save_history.js";
+import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
 
 export const DEFAULT_SECTOR_ARC_DEG = 60;
 export const DEFAULT_OBSERVATION_RANGE_M = 600;
@@ -204,6 +216,8 @@ function buildInitialState() {
       sectorArcDeg: DEFAULT_SECTOR_ARC_DEG,
       // Сектор наблюдения { bearingDeg, arcDeg, rangeM } | null (для границ recon).
       observationSector: null,
+      // Плановый маршрут движения [{ lat, lon, mgrs }, ...] | null (для Приказы: N/M и статуса «Маршрут»).
+      route: null,
     };
   };
 
@@ -257,6 +271,8 @@ export function initMgrsHud() {
   const state = buildInitialState();
   let lastCursorWorld = null;
   let openDrawer = null;
+  let historyStore = null;
+  let legendTooltip = null;
 
   const q = (name) => root.querySelector(`[data-tt="${name}"]`);
   const sheetEl = q("sheet");
@@ -359,6 +375,7 @@ export function initMgrsHud() {
   }
 
   function setDrawer(name) {
+    if (legendTooltip) legendTooltip.hide();
     openDrawer = openDrawer === name ? null : name;
     if (layersDrawer) layersDrawer.hidden = openDrawer !== "layers";
     if (logDrawer) logDrawer.hidden = openDrawer !== "log";
@@ -366,7 +383,7 @@ export function initMgrsHud() {
     q("layersBtn")?.setAttribute("aria-expanded", String(openDrawer === "layers"));
     q("logBtn")?.setAttribute("aria-expanded", String(openDrawer === "log"));
     if (openDrawer === "layers") renderLayersDrawer();
-    if (openDrawer === "log") cardRoster.renderBattleLog(q("logBody"), state.log, state);
+    if (openDrawer === "log") renderLogDrawer();
   }
 
   function renderLayersDrawer() {
@@ -485,9 +502,56 @@ export function initMgrsHud() {
     if (u) {
       state.activeMgrs = u.mgrs;
       state.activeSoilLabel = u.soilLabel;
+      if (Array.isArray(u.route) && u.route.length >= 2) {
+        mapLayer.setActiveRoute(u.route, { side: u.side });
+      } else {
+        mapLayer.setActiveRoute(null);
+      }
     }
     hideMapInfo();
     renderAll();
+  }
+
+  function setUnitRoute(unitId, waypoints, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return null;
+    if (!waypoints || !Array.isArray(waypoints) || waypoints.length === 0) {
+      unit.route = null;
+      if (unit.id === state.selectedUnitId) {
+        mapLayer.setActiveRoute(null);
+        mapLayer.setLosRay(null);
+      }
+      renderAll();
+      return unit;
+    }
+    const pts = waypoints
+      .filter((p) => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lon)))
+      .map((p) => {
+        const lat = Number(p.lat);
+        const lon = Number(p.lon);
+        return { lat, lon, mgrs: p.mgrs || latLonToMgrs(lat, lon, 1) };
+      });
+    if (!pts.length) {
+      unit.route = null;
+      if (unit.id === state.selectedUnitId) mapLayer.setActiveRoute(null);
+      renderAll();
+      return unit;
+    }
+    const normalized = pts.length === 1 && unit.position
+      ? [{ lat: unit.position.lat, lon: unit.position.lon, mgrs: unit.mgrs || latLonToMgrs(unit.position.lat, unit.position.lon, 1) }, pts[0]]
+      : pts;
+    unit.route = normalized;
+    mapLayer.setActiveRoute(normalized, { side: unit.side });
+    if (opts.computeLos !== false && normalized.length >= 2) {
+      const dest = normalized[normalized.length - 1];
+      const los = computeLineOfSight({
+        observer: { lat: unit.position.lat, lon: unit.position.lon },
+        target: { lat: dest.lat, lon: dest.lon },
+      });
+      mapLayer.setLosRay({ from: unit.position, to: dest, clear: !!los.clear });
+    }
+    renderAll();
+    return unit;
   }
 
   function toggleSheetExpanded(force) {
@@ -669,6 +733,7 @@ export function initMgrsHud() {
       }
       if (actionId === "unit_cancel") {
         unit.tacticalAction = null;
+        unit.route = null;
         state.pendingAction = null;
         setPrompt(null);
         mapLayer.setActiveRoute(null);
@@ -711,6 +776,7 @@ export function initMgrsHud() {
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return;
+    if (legendTooltip) legendTooltip.hide();
     selectUnit(unit.id);
     const vp = mapLayer.getViewport();
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
@@ -722,6 +788,7 @@ export function initMgrsHud() {
     onMapTap({ worldPos, screenPos, hitUnits }) {
       lastCursorWorld = worldPos;
       hideStackPicker();
+      if (legendTooltip) legendTooltip.hide();
 
       if (state.pendingAction && state.pendingAction.type === "orient_ambush") {
         const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
@@ -755,21 +822,20 @@ export function initMgrsHud() {
       }
 
       if (state.pendingAction && state.pendingAction.type === "move") {
-        const unit = selectedUnit();
+        const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        state.pendingAction = null;
+        setPrompt(null);
         if (unit) {
           const dist = Math.round(distanceMeters(unit.position, worldPos));
           const az = Math.round(azimuthDeg(unit.position, worldPos));
-          mapLayer.setActiveRoute([unit.position, { lat: worldPos.lat, lon: worldPos.lon }]);
-          const los = computeLineOfSight({
-            observer: { lat: unit.position.lat, lon: unit.position.lon },
-            target: { lat: worldPos.lat, lon: worldPos.lon },
-          });
-          mapLayer.setLosRay({ from: unit.position, to: worldPos, clear: !!los.clear });
+          setUnitRoute(unit.id, [
+            { lat: unit.position.lat, lon: unit.position.lon, mgrs: unit.mgrs },
+            { lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs },
+          ]);
           addLog("манёвр", `${unit.name}: маршрут в ${worldPos.mgrs} (${dist} м, азимут ${az}°).`);
+        } else {
+          renderAll();
         }
-        state.pendingAction = null;
-        setPrompt(null);
-        renderAll();
         return;
       }
 
@@ -790,7 +856,10 @@ export function initMgrsHud() {
       showMapInfo(worldPos);
       cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
     },
-    onLongPress({ screenPos, hitUnits }) {
+    onLongPress({ screenPos, hitUnits, pointerType }) {
+      // На мобильных долгий тап (>=450 мс) показывает легенду-тултип (без конфликта с радиальным меню).
+      if (pointerType === "touch" || pointerType === "pen") return;
+      if (legendTooltip && legendTooltip.isVisible()) return;
       if (hitUnits.length > 0) {
         openRadialForUnit(hitUnits[0].unit.id, screenPos);
       }
@@ -818,13 +887,205 @@ export function initMgrsHud() {
   q("handle")?.addEventListener("click", () => toggleSheetExpanded());
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
   q("menu")?.addEventListener("click", () => setDrawer("layers"));
-  q("endBtn")?.addEventListener("click", () => {
+  // P2: Легенда-тултип (наведение на десктопе, долгий тап >=450 мс на мобильном)
+  legendTooltip = createLegendTooltip({
+    canvas,
+    root: document.body,
+    longPressMs: 450,
+    hoverDelayMs: 180,
+    moveThresholdPx: 10,
+    layerButtonSelector: `${DEFAULT_LAYER_BUTTON_SELECTOR}, [data-tt="layersBtn"]`,
+    getUnitAtPoint(canvasX, canvasY, meta) {
+      if (radial.isOpen() || openDrawer) return null;
+      const radius = (meta?.pointerType === "touch" || meta?.pointerType === "pen") ? 28 : 22;
+      const hits = symbolsLayer.hitTestSymbols(canvasX, canvasY, state.units || [], mapLayer.getViewport(), radius);
+      return Array.isArray(hits) && hits.length ? hits[0] : null;
+    },
+    getLayerFlags() {
+      return mapLayer.getLayerFlags();
+    },
+  });
+
+  // P0: История ходов и автосохранение (src/save_history.js)
+  function getStorage() {
+    try {
+      return typeof window !== "undefined" ? window.localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function persistHistory() {
+    if (!historyStore) return { ok: false, error: "История не инициализирована." };
+    return saveToStorage(historyStore, getStorage(), DEFAULT_STORAGE_KEY);
+  }
+
+  function applySnapshotState(snapState) {
+    if (!snapState || typeof snapState !== "object") return;
+    if (radial.isOpen()) radial.close();
+    if (legendTooltip) legendTooltip.hide();
+    hideStackPicker();
+    hideMapInfo();
+    setPrompt(null);
+    for (const k of Object.keys(state)) delete state[k];
+    Object.assign(state, snapState);
+    state.pendingAction = null;
+    if (Array.isArray(state.units)) {
+      for (const u of state.units) {
+        if (u && u.route === undefined) u.route = null;
+      }
+    }
+    const sel = selectedUnit();
+    if (sel && Array.isArray(sel.route) && sel.route.length >= 2) {
+      mapLayer.setActiveRoute(sel.route, { side: sel.side });
+    } else {
+      mapLayer.setActiveRoute(null);
+    }
+    mapLayer.setLosRay(null);
+    renderAll();
+    if (openDrawer === "log") renderLogDrawer();
+  }
+
+  function triggerJsonDownload(filename, jsonText) {
+    if (typeof document === "undefined" || typeof Blob === "undefined") return;
+    const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch {} }, 1000);
+  }
+
+  function historyListTurns() {
+    return historyStore ? listTurns(historyStore) : [];
+  }
+
+  function historyRewindToTurn(turnNumber, opts) {
+    const snap = rewindToTurn(historyStore, turnNumber, opts);
+    applySnapshotState(snap);
+    persistHistory();
+    return snap;
+  }
+
+  function historyExportSaveJson() {
+    return exportSaveJson(historyStore);
+  }
+
+  function historyImportSaveJson(jsonText) {
+    const imported = importSaveJson(jsonText);
+    historyStore = imported;
+    const snap = rewindToTurn(historyStore, historyStore.currentTurn);
+    applySnapshotState(snap);
+    persistHistory();
+    return historyListTurns();
+  }
+
+  function resetCampaign() {
+    const storage = getStorage();
+    try { storage?.removeItem(DEFAULT_STORAGE_KEY); } catch {}
+    const fresh = buildInitialState();
+    historyStore = createHistoryStore(fresh, { seed: 20220224, summary: "Старт партии" });
+    const snap = rewindToTurn(historyStore, historyStore.currentTurn);
+    applySnapshotState(snap);
+    persistHistory();
+    return historyListTurns();
+  }
+
+  function renderHistoryBox() {
+    const host = q("historyBox");
+    if (!host || !historyStore) return;
+    const turns = historyListTurns();
+    host.innerHTML = `
+      <div class="tt-history-head">
+        <span class="tt-history-title">История и сохранение</span>
+        <span class="tt-history-count">Ходов: ${turns.length}</span>
+      </div>
+      <div class="tt-history-actions">
+        <button type="button" class="tt-history-btn primary" data-history-action="export">Сохранить JSON</button>
+        <button type="button" class="tt-history-btn" data-history-action="import">Загрузить JSON</button>
+        <button type="button" class="tt-history-btn danger" data-history-action="reset">Новая партия</button>
+        <input type="file" accept=".json,application/json" hidden data-history-file>
+      </div>
+      <div class="tt-history-list" role="list">
+        ${turns.map((t) => `
+          <div class="tt-history-row${t.isCurrent ? " is-current" : ""}" role="listitem" data-history-turn="${t.turn}">
+            <div class="tt-history-row-meta">
+              <strong>Ход ${t.turn}${t.simTime ? " · " + esc(t.simTime) : ""}</strong>
+              <small>ЗСУ ${t.zsuReady} · РФ ${t.rfReady}${t.summary ? " · " + esc(t.summary) : ""}</small>
+            </div>
+            <button type="button" class="tt-history-rewind" data-rewind-turn="${t.turn}"${t.isCurrent ? " disabled" : ""}>${t.isCurrent ? "Текущий" : "Откатить"}</button>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    const fileInput = host.querySelector("[data-history-file]");
+    host.querySelector('[data-history-action="export"]')?.addEventListener("click", () => {
+      const json = historyExportSaveJson();
+      triggerJsonDownload(`frago-mgrs-turn-${state.turn}.json`, json);
+      addLog("система", `Сохранение экспортировано (ход ${state.turn}, ${turns.length} снимков).`);
+    });
+    host.querySelector('[data-history-action="import"]')?.addEventListener("click", () => {
+      fileInput?.click();
+    });
+    fileInput?.addEventListener("change", async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        historyImportSaveJson(text);
+        addLog("система", `Партия загружена из ${file.name} (ход ${state.turn}).`);
+      } catch (err) {
+        addLog("система", `Ошибка загрузки JSON: ${err?.message || String(err)}`);
+      } finally {
+        fileInput.value = "";
+      }
+    });
+    host.querySelector('[data-history-action="reset"]')?.addEventListener("click", () => {
+      resetCampaign();
+    });
+    host.querySelectorAll("[data-rewind-turn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const t = Number(btn.dataset.rewindTurn);
+        if (Number.isFinite(t)) historyRewindToTurn(t);
+      });
+    });
+  }
+
+  function renderLogDrawer() {
+    renderHistoryBox();
+    cardRoster.renderBattleLog(q("logBody"), state.log, state);
+  }
+
+  function advanceTurn() {
+    // Выполняем назначенные маршруты и очищаем unit.route после выполнения.
+    for (const u of state.units) {
+      if (Array.isArray(u.route) && u.route.length >= 2) {
+        const dest = u.route[u.route.length - 1];
+        const soil = getSoilAtLatLon(dest.lat, dest.lon);
+        u.position = { lat: dest.lat, lon: dest.lon };
+        u.mgrs = dest.mgrs || latLonToMgrs(dest.lat, dest.lon, 1);
+        u.soilLabel = soil?.textureRu || soil?.usdaClass || u.soilLabel;
+        u.route = null;
+        addLog("манёвр", `${u.name}: прибытие в ${u.mgrs}.`);
+      }
+    }
+    mapLayer.setActiveRoute(null);
+    mapLayer.setLosRay(null);
     state.turn = Math.min(state.maxTurns, state.turn + 1);
     const totalMin = 11 * 60 + (state.turn - 1) * 12;
     state.clock = String(Math.floor(totalMin / 60) % 24).padStart(2, "0") + ":" + String(totalMin % 60).padStart(2, "0");
     addLog("ход", `Переход на ход ${state.turn}/${state.maxTurns} (${state.clock}).`);
+    recordTurnSnapshot(historyStore, state, `Ход ${state.turn} (${state.clock})`);
+    persistHistory();
     renderAll();
-  });
+    if (openDrawer === "log") renderLogDrawer();
+  }
+
+  q("endBtn")?.addEventListener("click", () => advanceTurn());
 
   document.getElementById("tacZoomIn")?.addEventListener("click", () => mapLayer.zoomIn());
   document.getElementById("tacZoomOut")?.addEventListener("click", () => mapLayer.zoomOut());
@@ -840,19 +1101,46 @@ export function initMgrsHud() {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (radial.isOpen()) radial.close();
+      if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
+      else if (radial.isOpen()) radial.close();
       else if (openDrawer) setDrawer(null);
       else if (state.pendingAction) { state.pendingAction = null; setPrompt(null); }
       else hideMapInfo();
     }
   });
 
-  renderAll();
+  // Восстановление автосохранения из localStorage или запись стартового снимка хода 1.
+  const loadedSave = loadFromStorage(getStorage(), DEFAULT_STORAGE_KEY);
+  if (loadedSave.ok && loadedSave.store) {
+    historyStore = loadedSave.store;
+    applySnapshotState(rewindToTurn(historyStore, historyStore.currentTurn));
+  } else {
+    historyStore = createHistoryStore(state, { seed: 20220224, summary: "Старт партии" });
+    persistHistory();
+    renderAll();
+  }
+
+  const historyApi = {
+    listTurns: historyListTurns,
+    rewindToTurn: historyRewindToTurn,
+    exportSaveJson: historyExportSaveJson,
+    importSaveJson: historyImportSaveJson,
+    resetCampaign,
+    newGame: resetCampaign,
+    recordTurnSnapshot: (summary = "") => {
+      const entry = recordTurnSnapshot(historyStore, state, summary);
+      persistHistory();
+      if (openDrawer === "log") renderHistoryBox();
+      return entry;
+    },
+  };
 
   const api = {
     state,
     mapLayer,
     radial,
+    legendTooltip,
+    history: historyApi,
     hooks: { cardRoster, symbolsLayer, resolveSquadVolley },
     selectUnit,
     toggleSheetExpanded,
@@ -861,14 +1149,22 @@ export function initMgrsHud() {
     showMapInfo,
     hideMapInfo,
     renderAll,
+    advanceTurn,
     handleMedicalAction,
     findClsProvider: (unitId) => findClsProvider(state.units.find((u) => u.id === unitId), state),
     tacticalActions: TACTICAL_ACTIONS,
     setUnitTacticalAction,
+    setUnitRoute,
     setUnitAmbushSector,
     setUnitObservationSector,
     beginAmbushOrientation,
     beginObservationOrientation,
+    listTurns: historyListTurns,
+    rewindToTurn: historyRewindToTurn,
+    exportSaveJson: historyExportSaveJson,
+    importSaveJson: historyImportSaveJson,
+    resetCampaign,
+    newGame: resetCampaign,
   };
   window.__MGRS_APP__ = api;
   return api;
