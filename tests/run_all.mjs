@@ -56,6 +56,7 @@ const specialists = [
   { name: "logistics_deep", file: "./logistics_deep.test.mjs" },
   { name: "quick_battle", file: "./quick_battle.test.mjs" },
   { name: "environment_weather", file: "./environment_weather.test.mjs" },
+  { name: "concentrated_fire", file: "./concentrated_fire.test.mjs" },
 ];
 
 function parseCounts(text) {
