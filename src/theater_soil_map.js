@@ -1,0 +1,332 @@
+// Театральная карта грунтов и 2D-топоподложки в координатах MGRS.
+// Непрерывные координаты (широта/долгота, MGRS) — без гексов.
+// Офлайн-набор детерминирован; живой запрос SoilGrids — только по явному вызову и с откатом на офлайн.
+
+import { latLonToMgrs, mgrsToLatLon, parseMgrs } from "./mgrs.js";
+import DATA from "../data/theater_regions_soil.json" with { type: "json" };
+
+export const THEATER_BOUNDS = Object.freeze({ ...DATA.theaterBounds });
+export const SOIL_DATA = DATA;
+
+const SEASONS = ["dry", "wet_rasputitsa", "frozen"];
+const MOVERS = ["infantry", "wheeled", "tracked"];
+
+export function pointInPolygon(lon, lat, polygon) {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i][0], yi = polygon[i][1];
+    const xj = polygon[j][0], yj = polygon[j][1];
+    const hit = ((yi > lat) !== (yj > lat)) && (lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi);
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+function distKm(lat1, lon1, lat2, lon2) {
+  const kx = 111.320 * Math.cos(((lat1 + lat2) / 2) * Math.PI / 180);
+  const ky = 110.574;
+  const dx = (lon1 - lon2) * kx;
+  const dy = (lat1 - lat2) * ky;
+  return Math.hypot(dx, dy);
+}
+
+function distToSegmentKm(lat, lon, a, b) {
+  const kx = 111.320 * Math.cos(lat * Math.PI / 180);
+  const ky = 110.574;
+  const px = lon * kx, py = lat * ky;
+  const ax = a[0] * kx, ay = a[1] * ky;
+  const bx = b[0] * kx, by = b[1] * ky;
+  const vx = bx - ax, vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  let t = len2 === 0 ? 0 : ((px - ax) * vx + (py - ay) * vy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+export function inTheater(lat, lon) {
+  const b = THEATER_BOUNDS;
+  return lat >= b.latMin && lat <= b.latMax && lon >= b.lonMin && lon <= b.lonMax;
+}
+
+function nearestRegion(lat, lon, candidates) {
+  let best = null;
+  let bestD = Infinity;
+  for (const r of candidates) {
+    const d = distKm(lat, lon, r.anchor[0], r.anchor[1]);
+    if (d < bestD - 1e-9 || (Math.abs(d - bestD) <= 1e-9 && best && r.id < best.id)) {
+      best = r;
+      bestD = d;
+    }
+  }
+  return { region: best, distanceKm: bestD };
+}
+
+export function regionAt(lat, lon) {
+  const hits = DATA.regions.filter((r) => pointInPolygon(lon, lat, r.polygon));
+  if (hits.length === 1) return { region: hits[0], method: "polygon" };
+  if (hits.length > 1) return { region: nearestRegion(lat, lon, hits).region, method: "polygon_overlap_nearest_anchor" };
+  return { region: nearestRegion(lat, lon, DATA.regions).region, method: "nearest_anchor" };
+}
+
+function overlayAt(lat, lon) {
+  for (const o of DATA.overlays) {
+    if (pointInPolygon(lon, lat, o.polygon)) return o;
+  }
+  return null;
+}
+
+function riverAt(lat, lon) {
+  let best = null;
+  let bestD = Infinity;
+  for (const river of DATA.rivers) {
+    for (let i = 1; i < river.line.length; i++) {
+      const d = distToSegmentKm(lat, lon, river.line[i - 1], river.line[i]);
+      if (d < bestD) {
+        bestD = d;
+        best = river;
+      }
+    }
+  }
+  if (best && bestD <= best.bufferKm) return { river: best, distanceKm: bestD };
+  return null;
+}
+
+const LIVE_SAMPLES = DATA.liveSoilGridsSamples.filter((s) => s.clayPct !== null && s.sandPct !== null && s.siltPct !== null);
+
+/** Обратные квадраты расстояния по живым выборкам SoilGrids — непрерывное поле гранулометрии. */
+function interpolateTexture(lat, lon) {
+  let wSum = 0, clay = 0, sand = 0, silt = 0, bd = 0, bdW = 0;
+  let nearest = null, nearestD = Infinity;
+  for (const s of LIVE_SAMPLES) {
+    const d = distKm(lat, lon, s.lat, s.lon);
+    if (d < nearestD) { nearestD = d; nearest = s; }
+    if (d < 0.4) {
+      return {
+        clayPct: s.clayPct, sandPct: s.sandPct, siltPct: s.siltPct,
+        bulkDensityKgDm3: s.bdodKgDm3, nearestSampleId: s.id, nearestSampleKm: round1(d), method: "sample",
+      };
+    }
+    const w = 1 / (d * d);
+    wSum += w;
+    clay += w * s.clayPct;
+    sand += w * s.sandPct;
+    silt += w * s.siltPct;
+    if (s.bdodKgDm3 !== null) { bd += w * s.bdodKgDm3; bdW += w; }
+  }
+  const norm = (v) => Math.round(v * 10) / 10;
+  let c = clay / wSum, sa = sand / wSum, si = silt / wSum;
+  const tot = c + sa + si;
+  c = (c / tot) * 100; sa = (sa / tot) * 100; si = (si / tot) * 100;
+  return {
+    clayPct: norm(c), sandPct: norm(sa), siltPct: norm(si),
+    bulkDensityKgDm3: bdW ? Math.round((bd / bdW) * 100) / 100 : null,
+    nearestSampleId: nearest ? nearest.id : null,
+    nearestSampleKm: round1(nearestD),
+    method: "idw",
+  };
+}
+
+function round1(v) { return Math.round(v * 10) / 10; }
+
+export function usdaTextureClass(clay, sand, silt) {
+  if (silt + 1.5 * clay < 15) return "sand";
+  if (silt + 2 * clay < 30) return "loamy_sand";
+  if ((clay >= 7 && clay < 20 && sand > 52 && silt + 2 * clay >= 30) || (clay < 7 && silt < 50 && silt + 2 * clay >= 30)) return "sandy_loam";
+  if (clay >= 7 && clay < 27 && silt >= 28 && silt < 50 && sand <= 52) return "loam";
+  if ((silt >= 50 && clay >= 12 && clay < 27) || (silt >= 50 && silt < 80 && clay < 12)) return "silt_loam";
+  if (silt >= 80 && clay < 12) return "silt";
+  if (clay >= 20 && clay < 35 && silt < 28 && sand > 45) return "sandy_clay_loam";
+  if (clay >= 27 && clay < 40 && sand > 20 && sand <= 45) return "clay_loam";
+  if (clay >= 27 && clay < 40 && sand <= 20) return "silty_clay_loam";
+  if (clay >= 35 && sand > 45) return "sandy_clay";
+  if (clay >= 40 && silt >= 40) return "silty_clay";
+  if (clay >= 40 && sand <= 45 && silt < 40) return "clay";
+  return "loam";
+}
+
+function cloneTrafficability(soilClass) {
+  const src = DATA.soilClasses[soilClass].trafficability;
+  const out = {};
+  for (const season of SEASONS) {
+    out[season] = {};
+    for (const m of MOVERS) out[season][m] = src[season][m];
+  }
+  return out;
+}
+
+function mgrsBundle(lat, lon) {
+  return {
+    m1: latLonToMgrs(lat, lon, 1),
+    m10: latLonToMgrs(lat, lon, 10),
+    m100: latLonToMgrs(lat, lon, 100),
+    m1000: latLonToMgrs(lat, lon, 1000),
+  };
+}
+
+/**
+ * Грунт и сезонная проходимость в точке. Непрерывные координаты, без гексов.
+ */
+export function getSoilAtLatLon(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new TypeError("lat/lon must be finite numbers");
+  const { region, method } = regionAt(lat, lon);
+  const overlay = overlayAt(lat, lon);
+  const river = overlay ? null : riverAt(lat, lon);
+  let soilClass = region.soilClass;
+  let soilSource = "region";
+  let feature = null;
+  if (overlay) {
+    soilClass = overlay.soilClass;
+    soilSource = "overlay";
+    feature = overlay.nameRu;
+  } else if (river) {
+    soilClass = "river_floodplain_alluvial";
+    soilSource = "river_buffer";
+    feature = river.river.nameRu;
+  }
+  const cls = DATA.soilClasses[soilClass];
+  const tex = interpolateTexture(lat, lon);
+  const mgrs = mgrsBundle(lat, lon);
+  return {
+    lat, lon,
+    inTheater: inTheater(lat, lon),
+    mgrs: mgrs.m1,
+    mgrs10: mgrs.m10,
+    mgrs100: mgrs.m100,
+    mgrs1000: mgrs.m1000,
+    mgrsZone: mgrs.m1.slice(0, 3),
+    regionId: region.id,
+    regionName: region.nameRu,
+    regionMethod: method,
+    soilClass,
+    soilClassRu: cls.nameRu,
+    soilSource,
+    feature,
+    wrb: cls.wrb,
+    drainage: cls.drainage,
+    clayPct: tex.clayPct,
+    sandPct: tex.sandPct,
+    siltPct: tex.siltPct,
+    bulkDensityKgDm3: tex.bulkDensityKgDm3,
+    usdaTexture: usdaTextureClass(tex.clayPct, tex.sandPct, tex.siltPct),
+    textureMethod: tex.method,
+    nearestSampleId: tex.nearestSampleId,
+    nearestSampleKm: tex.nearestSampleKm,
+    trafficability: cloneTrafficability(soilClass),
+    mobilityNote: cls.mobilityNote,
+    color: cls.color,
+    dataset: "offline_regional",
+  };
+}
+
+export function getSoilAtMgrs(mgrsStr) {
+  const ll = mgrsToLatLon(mgrsStr);
+  const soil = getSoilAtLatLon(ll.lat, ll.lon);
+  const parsed = parseMgrs(mgrsStr);
+  return { ...soil, queryMgrs: parsed.normalized, queryPrecisionM: parsed.precisionM };
+}
+
+const SOILGRIDS_PROPS = "https://rest.isric.org/soilgrids/v2.0/properties/query";
+
+/**
+ * Живой запрос ISRIC SoilGrids 250m. При ошибке сети, HTTP-ошибке или NoData
+ * возвращает офлайн-результат с live.ok = false. Класс грунта и проходимость
+ * всегда берутся из офлайн-модели, чтобы симуляция оставалась детерминированной.
+ */
+export async function fetchLiveSoilGrids(lat, lon, opts = {}) {
+  const offline = getSoilAtLatLon(lat, lon);
+  const timeoutMs = opts.timeoutMs ?? 8000;
+  const fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+  const url = SOILGRIDS_PROPS + "?lon=" + encodeURIComponent(lon) + "&lat=" + encodeURIComponent(lat)
+    + "&property=clay&property=sand&property=silt&property=bdod&depth=0-5cm&value=mean";
+  if (typeof fetchImpl !== "function") {
+    return { ...offline, live: { ok: false, reason: "fetch_unavailable", url } };
+  }
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetchImpl(url, ctrl ? { signal: ctrl.signal } : {});
+    if (!res.ok) return { ...offline, live: { ok: false, reason: "http_" + res.status, url } };
+    const json = await res.json();
+    const vals = {};
+    for (const layer of json.properties?.layers ?? []) {
+      const mean = layer.depths?.[0]?.values?.mean;
+      const factor = layer.unit_measure?.d_factor || 1;
+      vals[layer.name] = mean === null || mean === undefined ? null : mean / factor;
+    }
+    if (vals.clay === null || vals.clay === undefined || vals.sand === null || vals.sand === undefined) {
+      return { ...offline, live: { ok: false, reason: "nodata", url, values: vals } };
+    }
+    return {
+      ...offline,
+      live: {
+        ok: true,
+        url,
+        clayPct: round1(vals.clay),
+        sandPct: round1(vals.sand),
+        siltPct: vals.silt === null || vals.silt === undefined ? null : round1(vals.silt),
+        bulkDensityKgDm3: vals.bdod === null || vals.bdod === undefined ? null : Math.round(vals.bdod * 100) / 100,
+        depth: "0-5cm",
+        source: "ISRIC SoilGrids 250m",
+      },
+    };
+  } catch (e) {
+    return { ...offline, live: { ok: false, reason: e && e.name === "AbortError" ? "timeout" : "network_error", url } };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export const TOPO_PROVIDERS = Object.freeze({
+  opentopomap: {
+    id: "opentopomap",
+    nameRu: "OpenTopoMap (2D, с горизонталями)",
+    template: "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+    subdomains: ["a", "b", "c"],
+    maxZoom: 17,
+    attribution: "© OpenStreetMap contributors, SRTM | © OpenTopoMap (CC-BY-SA)",
+  },
+  osm: {
+    id: "osm",
+    nameRu: "OpenStreetMap Standard (2D)",
+    template: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    subdomains: [],
+    maxZoom: 19,
+    attribution: "© OpenStreetMap contributors",
+  },
+});
+
+/** Дробные координаты тайла Web Mercator. */
+export function latLonToTileFraction(lat, lon, z) {
+  const n = 2 ** z;
+  const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const rad = clamped * Math.PI / 180;
+  const x = ((lon + 180) / 360) * n;
+  const y = ((1 - Math.log(Math.tan(rad) + 1 / Math.cos(rad)) / Math.PI) / 2) * n;
+  return { x, y, z };
+}
+
+export function latLonToTile(lat, lon, z) {
+  const f = latLonToTileFraction(lat, lon, z);
+  const n = 2 ** z;
+  const x = Math.max(0, Math.min(n - 1, Math.floor(f.x)));
+  const y = Math.max(0, Math.min(n - 1, Math.floor(f.y)));
+  return { x, y, z };
+}
+
+export function tileToLatLon(x, y, z) {
+  const n = 2 ** z;
+  const lon = (x / n) * 360 - 180;
+  const latRad = Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n)));
+  return { lat: (latRad * 180) / Math.PI, lon };
+}
+
+export function getTopoTileUrl(z, x, y, provider = "opentopomap") {
+  const p = TOPO_PROVIDERS[provider];
+  if (!p) throw new RangeError("Unknown topo provider: " + provider);
+  let url = p.template.replace("{z}", String(z)).replace("{x}", String(x)).replace("{y}", String(y));
+  if (p.subdomains.length) {
+    const s = p.subdomains[Math.abs(x + y) % p.subdomains.length];
+    url = url.replace("{s}", s);
+  }
+  return url;
+}
