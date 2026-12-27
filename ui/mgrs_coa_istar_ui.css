@@ -1,0 +1,297 @@
+/* ui/mgrs_coa_istar_ui.css — панель «COA / ISTAR»: радиальное меню элементов замысла / FSCM
+   и редактор зон разведки NAI / TAI / EA. Тёмная тема штабного планшета, mobile-first, iOS Safari. */
+
+.mci-panel,
+.mci-launch {
+  --mci-surface: rgba(18, 22, 28, 0.96);
+  --mci-raised: #1c232d;
+  --mci-border: #2a3340;
+  --mci-border-strong: #3a4656;
+  --mci-text: #e6edf3;
+  --mci-muted: #9aa7b5;
+  --mci-cyan: #38bdf8;
+  --mci-amber: #f5b942;
+  --mci-red: #f0524f;
+  --mci-green: #3ecf8e;
+  box-sizing: border-box;
+  color: var(--mci-text);
+  font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-tap-highlight-color: transparent;
+}
+.mci-panel *, .mci-launch * { box-sizing: border-box; }
+
+.mci-panel [hidden],
+.mci-panel[hidden],
+.mci-launch[hidden] { display: none !important; }
+
+.mci-panel {
+  position: fixed;
+  z-index: 64;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--mci-surface);
+  border: 1px solid var(--mci-border-strong);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  /* Мобильный: нижняя шторка почти на всю высоту под верхней шапкой, без перекрытия со шторками отряда. */
+  left: max(4px, env(safe-area-inset-left, 0px));
+  right: max(4px, env(safe-area-inset-right, 0px));
+  bottom: max(4px, env(safe-area-inset-bottom, 0px));
+  top: calc(var(--tt-top-h, 96px) + 6px);
+  border-radius: 16px;
+  touch-action: manipulation;
+}
+
+@media (min-width: 769px) {
+  .mci-panel {
+    left: auto;
+    right: 12px;
+    top: calc(var(--tt-top-h, 56px) + 10px);
+    bottom: 12px;
+    width: min(420px, calc(100vw - 24px));
+    border-radius: 14px;
+  }
+}
+
+.mci-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--mci-border);
+}
+.mci-tabs { display: flex; gap: 4px; flex: 1 1 auto; min-width: 0; }
+
+.mci-panel button,
+.mci-panel input,
+.mci-panel select,
+.mci-launch {
+  -webkit-appearance: none;
+  appearance: none;
+  font: inherit;
+  color: var(--mci-text);
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+
+.mci-tab {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--mci-border);
+  background: var(--mci-raised);
+  font-weight: 700;
+  cursor: pointer;
+}
+.mci-tab.is-active { border-color: var(--mci-cyan); background: rgba(56, 189, 248, 0.16); color: #e0f2fe; }
+
+.mci-close,
+.mci-icon-btn {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--mci-border);
+  background: var(--mci-raised);
+  font-size: 16px;
+  cursor: pointer;
+}
+.mci-icon-btn.mci-danger { color: #fca5a5; }
+
+.mci-pickbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: rgba(245, 185, 66, 0.12);
+  border-bottom: 1px solid rgba(245, 185, 66, 0.4);
+}
+.mci-picktext { flex: 1 1 auto; min-width: 0; font-size: 12.5px; color: #fde68a; }
+
+.mci-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+  padding: 8px;
+}
+.mci-pane { display: flex; flex-direction: column; gap: 8px; }
+
+/* Радиальное / быстрое меню */
+.mci-radial {
+  position: relative;
+  width: min(300px, 100%);
+  aspect-ratio: 1 / 1;
+  margin: 0 auto;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 50%, rgba(56, 189, 248, 0.08), rgba(255, 255, 255, 0.02) 62%, transparent 63%);
+  border: 1px dashed rgba(255, 255, 255, 0.08);
+}
+.mci-hub {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: var(--mci-raised);
+  border: 1px solid var(--mci-border-strong);
+  pointer-events: none;
+}
+.mci-hub small { color: var(--mci-muted); font-size: 10px; }
+.mci-radial-btn {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 58px;
+  height: 58px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--mci-border-strong);
+  background: var(--mci-raised);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  cursor: pointer;
+  padding: 0;
+}
+.mci-radial-btn strong { font-size: 13px; }
+.mci-radial-btn small { font-size: 9.5px; color: var(--mci-muted); }
+.mci-radial-btn.is-active { border-color: var(--mci-amber); box-shadow: 0 0 0 2px rgba(245, 185, 66, 0.35); }
+.mci-kind-nfa strong, .mci-kind-cfl strong, .mci-kind-fscl strong, .mci-kind-rfl strong { color: #fca5a5; }
+.mci-kind-pl strong, .mci-kind-obj strong, .mci-kind-axis strong { color: #7dd3fc; }
+
+.mci-form { display: flex; flex-direction: column; gap: 6px; }
+.mci-row { display: flex; align-items: flex-end; gap: 6px; flex-wrap: wrap; }
+.mci-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 0 1 auto; }
+.mci-field-grow { flex: 1 1 140px; }
+.mci-field > span { font-size: 11px; color: var(--mci-muted); }
+.mci-input {
+  min-height: 44px;
+  width: 100%;
+  min-width: 0;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--mci-border-strong);
+  background: #0f141a;
+  color: var(--mci-text);
+  font-size: 16px; /* без автозума iOS при фокусе */
+}
+.mci-field input[type="number"] { width: 110px; }
+.mci-select {
+  background-image: linear-gradient(45deg, transparent 50%, #9aa7b5 50%), linear-gradient(135deg, #9aa7b5 50%, transparent 50%);
+  background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 26px;
+}
+.mci-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--mci-border-strong);
+  background: var(--mci-raised);
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mci-btn.mci-primary { border-color: var(--mci-cyan); background: rgba(56, 189, 248, 0.18); color: #e0f2fe; }
+.mci-zone-form > .mci-btn { align-self: stretch; }
+
+.mci-seg { display: flex; gap: 4px; }
+.mci-seg-btn {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding: 0 6px;
+  border-radius: 10px;
+  border: 1px solid var(--mci-border);
+  background: var(--mci-raised);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mci-seg-btn.is-active { border-color: var(--mci-cyan); background: rgba(56, 189, 248, 0.16); }
+
+.mci-msg { font-size: 12px; min-height: 0; color: var(--mci-muted); }
+.mci-msg:empty { display: none; }
+.mci-msg[data-tone="ok"] { color: #86efac; }
+.mci-msg[data-tone="warn"] { color: #fca5a5; }
+
+.mci-section-title { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--mci-muted); }
+.mci-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.mci-empty { font-size: 12px; color: var(--mci-muted); padding: 8px; border: 1px dashed var(--mci-border); border-radius: 10px; }
+.mci-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--mci-border);
+}
+.mci-badge {
+  flex: 0 0 auto;
+  min-width: 40px;
+  text-align: center;
+  padding: 3px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+.mci-badge.mci-zone-tai { background: rgba(245, 185, 66, 0.18); color: #fde68a; }
+.mci-badge.mci-zone-ea { background: rgba(240, 82, 79, 0.18); color: #fca5a5; }
+.mci-item-txt { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.mci-item-txt strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mci-item-txt small { font-size: 11px; color: var(--mci-muted); overflow-wrap: anywhere; }
+.mci-zone-observer { flex: 0 1 130px; width: auto; font-size: 12px; }
+
+/* Во время выбора точки на карте панель сжимается до шапки и строки подсказки, карта свободна. */
+.mci-panel.mci-picking .mci-body { display: none; }
+.mci-panel.mci-picking { top: auto; bottom: max(8px, env(safe-area-inset-bottom, 0px)); }
+
+/* Кнопка запуска в меню инструментов («Слои») */
+.mci-launch {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--mci-border-strong, #3a4656);
+  background: rgba(56, 189, 248, 0.10);
+  text-align: left;
+  cursor: pointer;
+}
+.mci-launch-txt { display: flex; flex-direction: column; min-width: 0; }
+.mci-launch-txt strong { font-size: 13px; color: #e0f2fe; }
+.mci-launch-txt small { font-size: 11px; color: #9aa7b5; }
+
+/* Мобильная гигиена: при открытой панели COA / ISTAR шторки и нижняя карточка скрыты. */
+@media (max-width: 768px) {
+  body.mci-open .tt-unit-sheet,
+  body.mci-open .tt-unit-cycler,
+  body.mci-open .tt-drawer,
+  body.mci-open #tacRightControls { display: none !important; }
+}
