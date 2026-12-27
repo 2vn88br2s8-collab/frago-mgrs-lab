@@ -1171,7 +1171,7 @@ async function verifyViewport(label, width, height) {
   } finally {
     if (ws) try { ws.close(); } catch {}
     chrome.kill("SIGKILL");
-    fs.rmSync(profile, { recursive: true, force: true });
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch {}
   }
 }
 
