@@ -41,6 +41,10 @@ const specialists = [
   { name: "fow_istar", file: "./fow_istar.test.mjs" },
   { name: "fire_support_engineering", file: "./fire_support_engineering.test.mjs" },
   { name: "comms_morale", file: "./comms_morale.test.mjs" },
+  { name: "terrain_dem", file: "./terrain_dem.test.mjs" },
+  { name: "unit_sop_queue", file: "./unit_sop_queue.test.mjs" },
+  { name: "istar_logistics", file: "./istar_logistics.test.mjs" },
+  { name: "aar_coa_mdmp", file: "./aar_coa_mdmp.test.mjs" },
 ];
 
 function parseCounts(text) {
