@@ -408,7 +408,7 @@ test("6. 100% детерминизм при повторных запусках"
   assert.deepEqual(a.timeline, b.timeline);
 });
 
-test("7. Статическая гигиена: 0 Math.random(, 0 DOM, 0 запрещённой аббревиатуры", () => {
+test("7. Статическая гигиена: 0 Math.random, 0 DOM, 0 запрещённой аббревиатуры", () => {
   const src = readFileSync(new URL("../src/battle_replay.js", import.meta.url), "utf8");
   const tst = readFileSync(new URL("./battle_replay.test.mjs", import.meta.url), "utf8");
   const forbiddenAcronym = new RegExp("\\b" + String.fromCharCode(65, 79, 82) + "\\b", "i");

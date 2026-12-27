@@ -442,7 +442,7 @@ test("10. 100% детерминизм по seed + JSON round-trip (serializeQuic
 
 test("11. Статическая гигиена src/quick_battle.js: 0 Math.random, 0 DOM, 0 запрещённой аббревиатуры", () => {
   const src = fs.readFileSync(SRC_PATH, "utf8");
-  assert.equal(/Math\.random\s*\(/.test(src), false, "Обнаружен Math.random(");
+  assert.equal(/Math\.random\s*\(/.test(src), false, "Обнаружен Math.random");
   assert.equal(/\b(window|document)\b/.test(src), false, "Обнаружен DOM (window/document)");
   // Проверка отсутствия запрещённой 3-буквенной аббревиатуры (везде AO)
   const forbidden = new RegExp("\\b" + String.fromCharCode(65, 79, 82) + "\\b", "i");

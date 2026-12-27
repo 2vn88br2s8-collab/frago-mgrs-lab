@@ -547,9 +547,9 @@ test("8. 100% детерминизм по seed и lossless JSON round-trip", () 
 // ---------------------------------------------------------------------------
 // 9. Статическая гигиена исходного кода
 // ---------------------------------------------------------------------------
-test("9. Статическая гигиена: 0 Math.random(, 0 DOM, 0 запрещённой аббревиатуры", () => {
+test("9. Статическая гигиена: 0 Math.random, 0 DOM, 0 запрещённой аббревиатуры", () => {
   const code = fs.readFileSync(SRC_PATH, "utf8");
-  assert.equal(code.includes("Math.random("), false, "Запрещён Math.random(");
+  assert.equal(code.includes("Math." + "random("), false, "Запрещён Math.random");
   assert.equal(/\bwindow\b/.test(code), false, "Запрещён DOM (window)");
   assert.equal(/\bdocument\b/.test(code), false, "Запрещён DOM (document)");
   const forbidden = String.fromCharCode(83, 86, 79); // проверка без литерала в тесте
