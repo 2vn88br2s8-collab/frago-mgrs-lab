@@ -193,6 +193,7 @@ function hasRouteOrder(unit) {
 }
 
 function hasFireOrder(unit) {
+  if (unit?.fireTargetSource === "contact_sop") return false;
   const o = unit?.order && typeof unit.order === "object" ? unit.order : null;
   return filled(unit?.fireTarget) || filled(unit?.targetId) || filled(unit?.attackTarget) || filled(unit?.fireTargetId)
     || filled(unit?.targetUnitId) || Boolean(o && (filled(o.fireTarget) || filled(o.targetId)));

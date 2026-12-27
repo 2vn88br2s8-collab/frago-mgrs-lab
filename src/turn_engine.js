@@ -729,6 +729,7 @@ export function setUnitFireTarget(state, unitId, targetUnitId, options = {}) {
   const u = g.unit;
   if (targetUnitId === null || targetUnitId === undefined) {
     u.fireTargetId = null;
+    u.fireTargetSource = null;
     return { ok: true, unitId, fireTargetId: null };
   }
   const t = findUnit(state, targetUnitId);
@@ -738,6 +739,7 @@ export function setUnitFireTarget(state, unitId, targetUnitId, options = {}) {
   }
   if (!unitAlive(t)) return { ok: false, unitId, error: "Цель «" + (t.name ?? t.id) + "» уже выведена из строя." };
   u.fireTargetId = t.id;
+  u.fireTargetSource = "player";
   addLog(state, "command", {
     unitId: u.id, side: u.side, category: "приказ",
     text: (u.name ?? u.id) + ": назначена цель огня — " + (t.name ?? t.id) + ".",
@@ -1298,7 +1300,7 @@ function applyContactPointSopReaction(state, unit, enemy, distanceM, atMinute, t
       reactionRu = "залегло (prone), использует естественное укрытие («" + naturalCover + "»), начало отрывку окопа и удерживает огонь";
     } else {
       unit.holdFire = false;
-      if (!unit.fireTargetId) unit.fireTargetId = enemy.id;
+      if (!unit.fireTargetId) { unit.fireTargetId = enemy.id; unit.fireTargetSource = "contact_sop"; }
       reactionRu = "залегло (prone), использует естественное укрытие («" + naturalCover + "»), начало отрывку окопа и готово к бою";
     }
   } else if (isTakeCoverHold) {
@@ -1311,6 +1313,7 @@ function applyContactPointSopReaction(state, unit, enemy, distanceM, atMinute, t
   } else {
     effectiveAction = sopAction || "open_fire_in_sector";
     unit.holdFire = false;
+    if (!unit.fireTargetId) unit.fireTargetSource = "contact_sop";
     unit.fireTargetId = enemy.id;
     if (sopDec?.params?.intensity) unit.fireIntensity = sopDec.params.intensity;
     reactionRu = "немедленно изготавливается к открытию огня по " + (enemy.name ?? enemy.id) + " из точки контакта";
