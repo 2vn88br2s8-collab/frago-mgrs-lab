@@ -87,7 +87,9 @@ import {
   placeMinefield,
   startBreaching,
   stepEngineeringTurn,
+  getEngineeringView,
 } from "../src/engineering.js";
+import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import {
   createCausalityLog,
   recordCausalEvent,
@@ -603,6 +605,39 @@ export function initMgrsHud() {
     return view;
   }
 
+  function syncEngineeringViewAndCover() {
+    if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn || 1 });
+    const viewerSide = state.viewerSide || state.playerSide || "zsu";
+    const fogEnabled = state.fowEnabled !== false;
+    const engView = getEngineeringView(state.engineering, viewerSide, fogEnabled);
+    state.engineeringView = engView;
+    const forts = engView.fortifications || [];
+    for (const u of state.units || []) {
+      if (!u) continue;
+      if (u.position && (u.side === viewerSide || isUnitVisibleToPlayer(u))) {
+        u.fortificationCover = findFortificationCoverForPoint(u.position, forts);
+      } else {
+        u.fortificationCover = null;
+      }
+    }
+    return engView;
+  }
+
+  function setPreviewPoint(pt, opts = {}) {
+    const rerender = opts.rerender !== false;
+    const next = pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lon)
+      ? { lat: pt.lat, lon: pt.lon, mgrs: pt.mgrs || latLonToMgrs(pt.lat, pt.lon, 1) }
+      : null;
+    const hadPrev = Boolean(state.previewPoint);
+    state.previewPoint = next;
+    if (rerender && (hadPrev || next)) {
+      const hasForts = (state.engineeringView?.fortifications?.length || 0) > 0;
+      if (hasForts || state.pendingAction?.type === "move") {
+        mapLayer.render(state);
+      }
+    }
+  }
+
   function setFowEnabled(enabled) {
     state.fowEnabled = Boolean(enabled);
     refreshIntelAndSensors();
@@ -1067,14 +1102,17 @@ export function initMgrsHud() {
 
   function syncActiveRouteForUnit(unit) {
     if (!unit) {
+      state.routePreview = null;
       mapLayer.setActiveRoute(null);
       return;
     }
     const pts = routePointsOf(unit.route);
     if (!pts || pts.length < 2) {
+      state.routePreview = null;
       mapLayer.setActiveRoute(null);
       return;
     }
+    state.routePreview = { points: pts, endpoint: pts[pts.length - 1] };
     const modeShort = MANEUVER_MODE_SHORT_RU[unit.maneuverMode || "contact"] || "Контакт";
     const etaMin = Number.isFinite(Number(unit.etaMin)) ? Number(unit.etaMin) : (unit.route?.etaMin ?? null);
     const etaTurns = Number.isFinite(Number(unit.etaTurns)) ? Number(unit.etaTurns) : (unit.route?.etaTurns ?? null);
@@ -1105,6 +1143,24 @@ export function initMgrsHud() {
     const stEl = q("status");
     stEl.textContent = summary.statusLabel;
     stEl.dataset.status = summary.statusKey;
+    const headSub = stEl?.parentElement;
+    if (headSub) {
+      let fortPeek = headSub.querySelector('[data-fort-cover-peek]');
+      if (summary.fortificationCover) {
+        if (!fortPeek) {
+          fortPeek = document.createElement("span");
+          fortPeek.className = "tt-fort-badge";
+          fortPeek.setAttribute("data-fort-cover-peek", "active");
+          headSub.appendChild(fortPeek);
+        }
+        fortPeek.dataset.fortStage = summary.fortificationCover.stage;
+        fortPeek.dataset.fortProtection = String(summary.fortificationCover.protectionPct);
+        fortPeek.textContent = `${summary.fortificationCover.label} +${summary.fortificationCover.protectionPct}%`;
+        fortPeek.title = `Активное укрытие: ${summary.fortificationCover.label} (+${summary.fortificationCover.protectionPct}% защиты, ${summary.fortificationCover.distanceText} до линии окопа)`;
+      } else if (fortPeek) {
+        fortPeek.remove();
+      }
+    }
     q("bars").innerHTML = summary.barsHtml;
 
     const moreBtn = q("more");
@@ -1319,6 +1375,8 @@ export function initMgrsHud() {
       unit.route = null;
       unit.etaMin = null;
       unit.etaTurns = null;
+      state.routePreview = null;
+      state.previewPoint = null;
       mapLayer.setActiveRoute(null);
       mapLayer.setLosRay(null);
       renderAll();
@@ -1598,6 +1656,8 @@ export function initMgrsHud() {
         unit.fireTargetId = null;
         unit.order = null;
         state.pendingAction = null;
+        state.routePreview = null;
+        state.previewPoint = null;
         setPrompt(null);
         mapLayer.setActiveRoute(null);
         mapLayer.setLosRay(null);
@@ -1839,10 +1899,22 @@ export function initMgrsHud() {
     victoryBanner.hidden = false;
   }
 
+  if (canvas && typeof canvas.addEventListener === "function") {
+    canvas.addEventListener("pointermove", (ev) => {
+      if (ev.pointerType === "touch" && state.pendingAction?.type !== "move") return;
+      const rect = canvas.getBoundingClientRect();
+      const worldPos = mapLayer.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      setPreviewPoint(worldPos);
+    });
+    canvas.addEventListener("pointerleave", () => setPreviewPoint(null));
+    canvas.addEventListener("pointercancel", () => setPreviewPoint(null));
+  }
+
   function renderAll() {
     const vp = mapLayer.getViewport();
     if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
     normalizeEngineLogEntries();
+    syncEngineeringViewAndCover();
     cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
     renderUnitSheet();
     renderVictoryBanner();
@@ -2248,6 +2320,7 @@ export function initMgrsHud() {
   });
   promptCancel?.addEventListener("click", () => {
     state.pendingAction = null;
+    setPreviewPoint(null);
     setPrompt(null);
   });
 
@@ -2258,7 +2331,7 @@ export function initMgrsHud() {
       else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
       else if (radial.isOpen()) radial.close();
       else if (openDrawer) setDrawer(null);
-      else if (state.pendingAction) { state.pendingAction = null; setPrompt(null); }
+      else if (state.pendingAction) { state.pendingAction = null; setPreviewPoint(null); setPrompt(null); }
       else hideMapInfo();
     }
   });
@@ -2347,6 +2420,8 @@ export function initMgrsHud() {
     callArtilleryStrike,
     deploySmoke,
     orderEngineering,
+    syncEngineeringViewAndCover,
+    setPreviewPoint,
     setUnitCommsStatus,
   };
   window.__MGRS_APP__ = api;

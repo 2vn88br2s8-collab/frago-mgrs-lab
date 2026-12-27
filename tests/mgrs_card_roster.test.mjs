@@ -542,6 +542,133 @@ async function browserSuite(evalJs, label) {
   check(waveBCCard.scales.length === 5 && waveBCCard.beforeHidden === true && waveBCCard.afterHidden === false, label + ": 5 Unit Entity scales + causal chain toggle " + JSON.stringify(waveBCCard));
   check(Boolean(waveBCCard.comms) && Boolean(waveBCCard.morale) && waveBCCard.waveCEnabled && waveBCCard.waveCCount >= 5 && waveBCCard.overflowX <= 0, label + ": comms/morale + enabled Wave C buttons + 0 overflow " + JSON.stringify(waveBCCard));
 
+  // Fortification cover UX: unit card row/badge appears at <= 10 m and disappears immediately when null (> 10 m)
+  const fortUnitCard = await evalJs(`(() => {
+    const { R, unit, state } = window.__T;
+    const host = document.getElementById('rosterTestHost');
+
+    unit.fortificationCover = { stage: 'standing_trench', label: 'Окоп', protectionPct: 58, distanceM: 3.4 };
+    R.renderUnitCardRoster(host, unit, state, {});
+    const rowTrench = host.querySelector('[data-fort-cover="active"]');
+    const trenchText = rowTrench ? rowTrench.textContent : null;
+    const trenchStage = rowTrench ? rowTrench.dataset.fortStage : null;
+    const trenchPct = rowTrench ? rowTrench.dataset.fortProtection : null;
+    const trenchDist = rowTrench ? rowTrench.dataset.fortDistance : null;
+
+    unit.fortificationCover = { stage: 'overhead_cover', label: 'Блиндаж', protectionPct: 70, distanceM: 0 };
+    R.renderUnitCardRoster(host, unit, state, {});
+    const rowBunker = host.querySelector('[data-fort-cover="active"]');
+    const bunkerText = rowBunker ? rowBunker.textContent : null;
+
+    unit.fortificationCover = null;
+    R.renderUnitCardRoster(host, unit, state, {});
+    const rowNull = host.querySelector('[data-fort-cover]');
+
+    return { trenchText, trenchStage, trenchPct, trenchDist, bunkerText, hasRowWhenNull: Boolean(rowNull) };
+  })()`);
+  check(
+    Boolean(fortUnitCard.trenchText) &&
+      fortUnitCard.trenchText.includes("Окоп") &&
+      fortUnitCard.trenchText.includes("+58% защиты") &&
+      fortUnitCard.trenchText.includes("3.4 м") &&
+      fortUnitCard.trenchStage === "standing_trench" &&
+      fortUnitCard.trenchPct === "58",
+    label + ": fortification cover row renders trench type + % + distance " + JSON.stringify(fortUnitCard)
+  );
+  check(
+    Boolean(fortUnitCard.bunkerText) &&
+      fortUnitCard.bunkerText.includes("Блиндаж") &&
+      fortUnitCard.bunkerText.includes("+70% защиты") &&
+      fortUnitCard.bunkerText.includes("0 м"),
+    label + ": fortification cover row renders bunker (0 m) " + JSON.stringify(fortUnitCard)
+  );
+  check(fortUnitCard.hasRowWhenNull === false, label + ": fortification cover row disappears immediately when fortificationCover is null");
+
+  // Live HUD wiring: engineeringView + findFortificationCoverForPoint (<= 10 m -> active, > 10 m -> null) + previewPoint
+  const fortLiveHud = await evalJs(`(() => {
+    const app = window.__MGRS_APP__;
+    const u = app.state.units.find((x) => x.id === 'zsu_1sq');
+    const origPos = { ...u.position };
+    const origForts = (app.state.engineering?.fortifications || []).slice();
+
+    const fort = {
+      id: 'fort_hud_test_1',
+      unitId: u.id,
+      side: 'zsu',
+      stage: 'standing_trench',
+      targetStage: 'standing_trench',
+      progress: 100,
+      active: false,
+      position: { lat: origPos.lat, lon: origPos.lon },
+      line: [
+        { lat: origPos.lat, lon: origPos.lon - 0.0001 },
+        { lat: origPos.lat, lon: origPos.lon + 0.0001 },
+      ],
+    };
+    app.state.engineering.fortifications = [...origForts, fort];
+    app.selectUnit(u.id);
+    app.toggleSheetExpanded(true);
+    app.renderAll();
+
+    const nearCover = u.fortificationCover ? { stage: u.fortificationCover.stage, pct: u.fortificationCover.protectionPct, dist: u.fortificationCover.distanceM } : null;
+    const nearRow = document.querySelector('[data-tt="details"] [data-fort-cover="active"]');
+    const nearPeek = document.querySelector('[data-fort-cover-peek="active"]');
+    const nearRowText = nearRow ? nearRow.textContent : null;
+    const nearPeekText = nearPeek ? nearPeek.textContent : null;
+    const nearOverflowX = document.documentElement.scrollWidth - window.innerWidth;
+    const engViewCount = app.state.engineeringView?.fortifications?.length || 0;
+
+    // Preview point on trench -> cleared on null
+    app.setPreviewPoint({ lat: origPos.lat, lon: origPos.lon });
+    const previewSet = Boolean(app.state.previewPoint);
+    app.setPreviewPoint(null);
+    const previewCleared = app.state.previewPoint === null;
+
+    // Move unit > 10 m (~28 m north) -> cover disappears immediately
+    u.position = { ...origPos, lat: origPos.lat + 0.00025 };
+    app.renderAll();
+    const farCover = u.fortificationCover;
+    const farRow = document.querySelector('[data-tt="details"] [data-fort-cover]');
+    const farPeek = document.querySelector('[data-fort-cover-peek]');
+
+    // Restore state
+    u.position = origPos;
+    app.state.engineering.fortifications = origForts;
+    app.toggleSheetExpanded(false);
+    app.renderAll();
+
+    return {
+      engViewCount,
+      nearCover,
+      nearRowText,
+      nearPeekText,
+      nearOverflowX,
+      previewSet,
+      previewCleared,
+      farCover,
+      hasFarRow: Boolean(farRow),
+      hasFarPeek: Boolean(farPeek),
+    };
+  })()`);
+  check(
+    fortLiveHud.engViewCount >= 1 &&
+      fortLiveHud.nearCover?.stage === "standing_trench" &&
+      fortLiveHud.nearCover?.pct === 58 &&
+      fortLiveHud.nearCover?.dist <= 10 &&
+      Boolean(fortLiveHud.nearRowText) &&
+      fortLiveHud.nearRowText.includes("Окоп") &&
+      fortLiveHud.nearRowText.includes("+58% защиты") &&
+      Boolean(fortLiveHud.nearPeekText) &&
+      fortLiveHud.nearPeekText.includes("+58%") &&
+      fortLiveHud.nearOverflowX <= 0,
+    label + ": live HUD fortification cover active at <= 10 m with 0 overflow " + JSON.stringify(fortLiveHud)
+  );
+  check(
+    fortLiveHud.farCover === null && fortLiveHud.hasFarRow === false && fortLiveHud.hasFarPeek === false,
+    label + ": live HUD fortification cover disappears immediately at > 10 m " + JSON.stringify(fortLiveHud)
+  );
+  check(fortLiveHud.previewSet && fortLiveHud.previewCleared, label + ": live HUD previewPoint sets and clears cleanly");
+
   const shot = null;
   void shot;
 }
