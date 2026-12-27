@@ -478,6 +478,182 @@ async function verifyViewport(label, width, height) {
     })()`);
     assert(obsCleared === null, `${label}: clearing observationSector failed`);
 
+    // 11. P1: запись обычного маршрута на unit.route → Приказы: 0/3 → 1/3 + статус «Маршрут» + сброс
+    const p1Check = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(false);
+      const orders0 = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
+      const origPos = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
+      app.setUnitRoute('zsu_1sq', [{ lat: origPos.lat + 0.0012, lon: origPos.lon + 0.0015 }]);
+      const u1 = app.state.units.find((u) => u.id === 'zsu_1sq');
+      const routeLen = Array.isArray(u1.route) ? u1.route.length : 0;
+      const orders1 = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
+      const status1 = document.querySelector('[data-tt="status"]')?.textContent?.trim();
+      app.setUnitRoute('zsu_1sq', null);
+      const routeAfterClear = u1.route;
+      const ordersClear = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
+      return { orders0, routeLen, orders1, status1, routeAfterClear, ordersClear };
+    })()`);
+    assert(p1Check.orders0 === 'Приказы: 0/3', `${label}: expected Приказы: 0/3 initially, got ${JSON.stringify(p1Check)}`);
+    assert(p1Check.routeLen === 2, `${label}: expected 2 route waypoints on unit.route, got ${JSON.stringify(p1Check)}`);
+    assert(p1Check.orders1 === 'Приказы: 1/3', `${label}: expected Приказы: 1/3 after route, got ${JSON.stringify(p1Check)}`);
+    assert(p1Check.status1 && p1Check.status1.includes('Маршрут'), `${label}: expected Маршрут status, got ${JSON.stringify(p1Check)}`);
+    assert(p1Check.routeAfterClear === null && p1Check.ordersClear === 'Приказы: 0/3', `${label}: clearing route failed ${JSON.stringify(p1Check)}`);
+
+    // 12. P0: история ходов, откат на ход 1, экспорт/импорт JSON, контролы в #ttLogDrawer без переполнения
+    const p0Check = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const startTurns = app.history.listTurns();
+      const u1 = app.state.units.find((u) => u.id === 'zsu_1sq');
+      const posTurn1 = { ...u1.position };
+      app.setUnitRoute('zsu_1sq', [{ lat: posTurn1.lat + 0.0011, lon: posTurn1.lon + 0.0014 }]);
+      document.querySelector('[data-tt="endBtn"]').click();
+      const afterEndTurns = app.history.listTurns();
+      const turnAfterEnd = app.state.turn;
+      const posTurn2 = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
+      const routeClearedOnAdvance = app.state.units.find((u) => u.id === 'zsu_1sq').route === null;
+      const ordersAfterAdvance = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
+
+      // Открываем шторку журнала с панелью «История и сохранение»
+      app.setDrawer('log');
+      const drawer = document.getElementById('ttLogDrawer');
+      const histBox = drawer.querySelector('[data-tt="historyBox"]');
+      const drawerOverflowX = drawer.scrollWidth - drawer.clientWidth;
+      const docOverflowX = document.documentElement.scrollWidth - window.innerWidth;
+      const topbarH = Math.round(document.querySelector('.tt-topbar').getBoundingClientRect().height);
+      const hasExportBtn = !!histBox.querySelector('[data-history-action="export"]');
+      const hasImportBtn = !!histBox.querySelector('[data-history-action="import"]');
+      const hasResetBtn = !!histBox.querySelector('[data-history-action="reset"]');
+      const rowCount = histBox.querySelectorAll('[data-history-turn]').length;
+
+      // Экспорт JSON (на ходе 2)
+      const exported = app.history.exportSaveJson();
+
+      // Откат на ход 1 через кнопку в UI
+      histBox.querySelector('[data-rewind-turn="1"]').click();
+      const turnAfterRewind = app.state.turn;
+      const posAfterRewind = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
+
+      // Сброс партии и импорт JSON обратно
+      app.history.resetCampaign();
+      const turnsAfterReset = app.history.listTurns().length;
+      app.history.importSaveJson(exported);
+      const turnsAfterImport = app.history.listTurns().length;
+      const turnAfterImport = app.state.turn;
+      const posAfterImport = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
+
+      // Возврат в чистое состояние и закрытие шторки
+      app.history.resetCampaign();
+      app.setDrawer(null);
+
+      return {
+        startCount: startTurns.length,
+        afterEndCount: afterEndTurns.length,
+        turnAfterEnd,
+        movedOnTurn2: Math.hypot(posTurn2.lat - posTurn1.lat, posTurn2.lon - posTurn1.lon) > 0.0005,
+        routeClearedOnAdvance,
+        ordersAfterAdvance,
+        drawerOverflowX,
+        docOverflowX,
+        topbarH,
+        hasExportBtn,
+        hasImportBtn,
+        hasResetBtn,
+        rowCount,
+        exportedLen: exported.length,
+        turnAfterRewind,
+        restoredPos1: Math.hypot(posAfterRewind.lat - posTurn1.lat, posAfterRewind.lon - posTurn1.lon) < 1e-6,
+        turnsAfterReset,
+        turnsAfterImport,
+        turnAfterImport,
+        restoredPos2: Math.hypot(posAfterImport.lat - posTurn2.lat, posAfterImport.lon - posTurn2.lon) < 1e-6,
+      };
+    })()`);
+    assert(p0Check.startCount === 1 && p0Check.afterEndCount === 2 && p0Check.turnAfterEnd === 2, `${label}: P0 turn snapshot failed ${JSON.stringify(p0Check)}`);
+    assert(p0Check.movedOnTurn2 && p0Check.routeClearedOnAdvance && p0Check.ordersAfterAdvance === 'Приказы: 0/3', `${label}: P1 route execution on turn end failed ${JSON.stringify(p0Check)}`);
+    assert(p0Check.hasExportBtn && p0Check.hasImportBtn && p0Check.hasResetBtn && p0Check.rowCount === 2, `${label}: P0 history UI missing controls ${JSON.stringify(p0Check)}`);
+    assert(p0Check.drawerOverflowX <= 0 && p0Check.docOverflowX <= 0 && p0Check.topbarH <= 72, `${label}: P0 overflow/header ${JSON.stringify(p0Check)}`);
+    assert(p0Check.turnAfterRewind === 1 && p0Check.restoredPos1, `${label}: P0 rewind to turn 1 failed ${JSON.stringify(p0Check)}`);
+    assert(p0Check.turnsAfterReset === 1 && p0Check.turnsAfterImport === 2 && p0Check.turnAfterImport === 2 && p0Check.restoredPos2, `${label}: P0 export/import failed ${JSON.stringify(p0Check)}`);
+
+    // 13. P2: легенда-тултип (наведение на десктопе / долгий тап >=450 мс на мобильном) в границах экрана
+    const p2UnitCheck = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      const canvas = document.getElementById('map');
+      const rect = canvas.getBoundingClientRect();
+      const u = app.state.units.find((x) => x.id === 'zsu_1sq');
+      const vp = app.mapLayer.getViewport();
+      const pt = vp.worldToScreen(u.position.lat, u.position.lon);
+      const clientX = rect.left + pt.x;
+      const clientY = rect.top + pt.y;
+      const isMobile = window.innerWidth < 700;
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      if (isMobile) {
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 91, pointerType: 'touch', clientX, clientY, bubbles: true }));
+        await wait(520);
+      } else {
+        canvas.dispatchEvent(new PointerEvent('pointermove', { pointerId: 91, pointerType: 'mouse', clientX, clientY, bubbles: true }));
+        await wait(260);
+      }
+
+      const tip = document.querySelector('[data-legend-tooltip="1"]');
+      const visible = !!(tip && app.legendTooltip.isVisible() && getComputedStyle(tip).display !== 'none');
+      const r = tip ? tip.getBoundingClientRect() : null;
+      const inBounds = !!(r && r.width > 20 && r.height > 20 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth + 0.5 && r.bottom <= window.innerHeight + 0.5);
+      const kind = tip?.getAttribute('data-legend-kind');
+      const radialOpenDuringTooltip = app.radial.isOpen();
+
+      if (isMobile) {
+        window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 91, pointerType: 'touch', clientX, clientY, bubbles: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      } else {
+        canvas.dispatchEvent(new PointerEvent('pointerleave', { pointerId: 91, pointerType: 'mouse', clientX: 0, clientY: 0, bubbles: false }));
+      }
+      const hiddenAfter = !app.legendTooltip.isVisible();
+      return { isMobile, visible, inBounds, kind, radialOpenDuringTooltip, hiddenAfter, rect: r ? { l: Math.round(r.left), t: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom) } : null };
+    })()`);
+    assert(p2UnitCheck.visible && p2UnitCheck.inBounds && p2UnitCheck.kind === 'unit', `${label}: P2 unit tooltip failed ${JSON.stringify(p2UnitCheck)}`);
+    assert(!p2UnitCheck.radialOpenDuringTooltip, `${label}: P2 long-press conflicted with radial menu ${JSON.stringify(p2UnitCheck)}`);
+    assert(p2UnitCheck.hiddenAfter, `${label}: P2 unit tooltip did not hide ${JSON.stringify(p2UnitCheck)}`);
+
+    // P2 на переключателе слоёв в #ttLayersDrawer
+    const p2LayerCheck = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      app.setDrawer('layers');
+      const row = document.querySelector('#ttLayersDrawer .tt-layer-row');
+      const rr = row.getBoundingClientRect();
+      const clientX = rr.left + rr.width / 2;
+      const clientY = rr.top + rr.height / 2;
+      const isMobile = window.innerWidth < 700;
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      if (isMobile) {
+        row.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 92, pointerType: 'touch', clientX, clientY, bubbles: true }));
+        await wait(520);
+      } else {
+        row.dispatchEvent(new PointerEvent('pointerover', { pointerId: 92, pointerType: 'mouse', clientX, clientY, bubbles: true }));
+        await wait(260);
+      }
+
+      const tip = document.querySelector('[data-legend-tooltip="1"]');
+      const visible = !!(tip && app.legendTooltip.isVisible() && getComputedStyle(tip).display !== 'none');
+      const r = tip ? tip.getBoundingClientRect() : null;
+      const inBounds = !!(r && r.width > 20 && r.height > 20 && r.left >= 0 && r.top >= 0 && r.right <= window.innerWidth + 0.5 && r.bottom <= window.innerHeight + 0.5);
+      const kind = tip?.getAttribute('data-legend-kind');
+
+      if (isMobile) {
+        window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 92, pointerType: 'touch', clientX, clientY, bubbles: true }));
+      }
+      app.legendTooltip.hide();
+      app.setDrawer(null);
+      const hiddenAfter = !app.legendTooltip.isVisible();
+      return { visible, inBounds, kind, hiddenAfter };
+    })()`);
+    assert(p2LayerCheck.visible && p2LayerCheck.inBounds && p2LayerCheck.kind === 'layers' && p2LayerCheck.hiddenAfter,
+      `${label}: P2 layer tooltip failed ${JSON.stringify(p2LayerCheck)}`);
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 
