@@ -2289,3 +2289,257 @@ body.tp-replay-active .tt-unit-sheet, body.tp-replay-active .tt-unit-cycler { vi
   .tp-card { width: 100vw; max-height: calc(100dvh - 8px); border-radius: 16px 16px 0 0; border-bottom: 0; }
   .tp-replay-summary { display: none; }
 }
+
+/* UX-волна: очередь тактических приказов в развёрнутой карточке */
+.ux-oq {
+  margin-top: 8px;
+  border: 1px solid var(--tt-border);
+  border-radius: 10px;
+  background: rgba(11, 17, 26, 0.55);
+  overflow: hidden;
+}
+.ux-oq-head {
+  width: 100%;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--tt-text);
+  font-weight: 700;
+  font-size: 13px;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+}
+.ux-oq-head > span:first-child { flex: 1 1 auto; }
+.ux-oq-count {
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.18);
+  color: #bae6fd;
+  font-size: 12px;
+  text-align: center;
+}
+.ux-oq-body { padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+.ux-oq-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.ux-oq-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: var(--tt-raised);
+}
+.ux-oq-stage {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(56, 189, 248, 0.22);
+  color: #e0f2fe;
+}
+.ux-oq-txt { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.ux-oq-txt strong { font-size: 12.5px; }
+.ux-oq-txt small { font-size: 11px; opacity: 0.75; }
+.ux-oq-x {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--tt-border);
+  background: transparent;
+  color: var(--tt-text);
+  cursor: pointer;
+}
+.ux-oq-empty { font-size: 12px; opacity: 0.7; padding: 2px 4px; }
+.ux-oq-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.ux-oq-chip {
+  min-height: 32px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ux-oq-chip[aria-pressed="true"] {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.2);
+  color: #e0f2fe;
+}
+.ux-oq-turn { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.ux-oq-turn input {
+  width: 56px;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  padding: 2px 6px;
+}
+.ux-oq-btn {
+  min-height: 34px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ux-oq-btn.primary { border-color: #38bdf8; background: rgba(56, 189, 248, 0.22); }
+.ux-oq-note:empty { display: none; }
+.tp-basemap { flex-wrap: wrap; }
+
+/* UX-волна: мобильный — пока открыто радиальное меню, ручка карточки не перекрывает его */
+@media (max-width: 768px) {
+  body.ux-radial-open .tt-handle { visibility: hidden; pointer-events: none; }
+  body.ux-radial-open .tt-drawer,
+  body.ux-radial-open .tt-scrim { display: none !important; }
+}
+
+/* ===== UX addendum (iPhone Safari) ===== */
+/* Кнопка «Подробнее / Свернуть» убрана: карточкой управляют ручка и свайп */
+.tt-more, .tt-more[hidden] { display: none !important; }
+
+/* 4 шкалы карточки: горизонтальные дорожки не схлопываются в вертикальную полоску (span → block) */
+.tt-bar-track {
+  display: block;
+  width: 100%;
+  height: 4px;
+  min-height: 4px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+.tt-bar-fill { display: block; height: 100%; }
+.tt-bar { min-width: 0; }
+.tt-bars { min-width: 0; }
+
+/* Меню «Слои» на iOS Safari: сброс системного стиля кнопок, тёмный фон и светлый текст */
+#ttLayersDrawer button,
+#ttLayersDrawer .tt-layer-row,
+#ttLayersDrawer .tp-layer-row,
+#ttLayersDrawer .tp-tool-btn,
+#ttLayersDrawer .tp-seg,
+#ttLayersDrawer .tt-qb-entry {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #162235;
+  color: #f1f5f9;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+#ttLayersDrawer button strong,
+#ttLayersDrawer button small { color: inherit; }
+#ttLayersDrawer button small { color: #cbd5e1; }
+#ttLayersDrawer button[aria-pressed="true"],
+#ttLayersDrawer .tt-layer-row[aria-pressed="true"],
+#ttLayersDrawer .tp-seg[aria-pressed="true"] {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #60a5fa;
+}
+#ttLayersDrawer button[aria-pressed="true"] small { color: #dbeafe; }
+#ttLayersDrawer .tt-toggle { background: rgba(148, 163, 184, 0.35); }
+#ttLayersDrawer [aria-pressed="true"] .tt-toggle { background: #ffffff; }
+
+/* Плашка подсказки приказа: текст переносится и не заходит под «Отмена» */
+body.tactical-tablet-ui #radialPromptPill {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+body.tactical-tablet-ui #radialPromptPill.show { display: flex; }
+body.tactical-tablet-ui #radialPromptPill.ux-hidden-by-drawer { display: none !important; }
+body.tactical-tablet-ui #radialPromptText {
+  flex: 1;
+  min-width: 0;
+  white-space: normal;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+body.tactical-tablet-ui #radialPromptCancel { flex-shrink: 0; }
+
+/* Попап точки AO — над циклером подразделений (позиция уточняется в JS) */
+body.tactical-tablet-ui.in-battle #info { z-index: 34 !important; }
+
+/* ===== iPhone touch: модалки Блоков 9/10 внутри .tt-root (pointer-events: none) должны принимать касания ===== */
+.tp-modal, .tp-fire-card, .tp-replay-bar, .tp-hint { pointer-events: auto; }
+.tp-modal button, .tp-modal select, .tp-modal input,
+#ttLayersDrawer button, #ttLayersDrawer select,
+.tt-drawer-close, .tp-replay-bar button, .tp-fire-card button {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: rgba(96, 165, 250, 0.25);
+}
+.tt-drawer-close, .tp-modal .tt-drawer-close {
+  min-width: 44px;
+  min-height: 44px;
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+  flex: 0 0 auto;
+}
+
+/* Тёмные кнопки/переключатели во всех панелях (iOS Safari не должен рисовать белые системные кнопки) */
+.tp-modal button, .tp-replay-bar button, .tp-fire-card button,
+#ttLayersDrawer button, #ttLayersDrawer .tt-layer-row, #ttLayersDrawer .tp-layer-row,
+#ttLayersDrawer .tp-tool-btn, #ttLayersDrawer .tp-seg, #ttLayersDrawer .tt-qb-entry {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #162235;
+  color: #f1f5f9;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+.tp-modal button small, #ttLayersDrawer button small { color: #cbd5e1; }
+.tp-modal button[aria-pressed="true"], .tp-replay-bar button[aria-pressed="true"],
+#ttLayersDrawer button[aria-pressed="true"] {
+  background: #2563eb;
+  color: #ffffff;
+  border-color: #60a5fa;
+}
+.tp-modal button[aria-pressed="true"] small, #ttLayersDrawer button[aria-pressed="true"] small { color: #dbeafe; }
+
+/* «Резерв и штаб»: select не растягивается по высоте */
+.tp-modal select, .tp-modal select.tp-input, .tp-hq-grid select {
+  height: 44px;
+  min-height: 44px;
+  max-height: 48px;
+  flex: 0 0 auto;
+  -webkit-appearance: none;
+  appearance: none;
+  background-color: #162235;
+  color: #f1f5f9;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+/* FOW: честная разведсводка контакта противника */
+.ux-enemy-intel { grid-area: bars; display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 11.5px; color: #e2e8f0; min-width: 0; }
+.ux-enemy-intel-item small { color: #94a3b8; font-weight: 700; }
+.ux-enemy-intel-details { display: flex; flex-direction: column; gap: 3px; padding: 6px 2px; }
+
+/* Мобильная миниатюризация HUD: больше места карте */
+@media (max-width: 768px) {
+  .tt-unit-sheet { padding-bottom: calc(var(--tt-safe-bot) + 4px); }
+  .tt-unit-sheet:not(.expanded) .tt-handle { height: 18px; min-height: 18px; }
+  .tt-unit-sheet:not(.expanded) .tt-peek {
+    grid-template-columns: 40px minmax(0, 1fr);
+    grid-template-areas:
+      "sym head"
+      "bars bars";
+    gap: 2px 8px;
+  }
+  .tt-unit-sheet:not(.expanded) .tt-sym { width: 40px; height: 30px; }
+  .tt-unit-sheet:not(.expanded) .tt-bars { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px 6px; }
+  .tt-unit-sheet:not(.expanded) .tt-bar-top { font-size: 10px; margin-bottom: 1px; }
+  .tt-unit-sheet:not(.expanded) .tt-unit-name { font-size: 13px; }
+  .tt-unit-cycler { border-radius: 10px; }
+  .tt-cycler-label { font-size: 11.5px; padding: 0 4px; }
+}

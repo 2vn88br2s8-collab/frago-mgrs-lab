@@ -92,6 +92,12 @@ import {
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal } from "./quick_battle_modal.js";
 import { mountTacticalPanels, buildMapPointCardHtml } from "./tactical_panels.js";
+import {
+  createOrderQueue,
+  enqueueOrder,
+  cancelQueuedOrder,
+  listQueuedOrders,
+} from "../src/order_queue.js";
 import { stepHigherHqTurn } from "../src/higher_hq_reserves.js";
 import {
   createCausalityLog,
@@ -404,6 +410,153 @@ const LAYER_META = [
   { key: "sensors", label: "Сенсоры, КБР и РТР", sub: "Пунктирные зоны КБР/РТР и контакты" },
   { key: "fow", label: "Туман войны (FOW)", sub: "Честная видимость противника" },
 ];
+
+// ------------------------------------------------------------------ UX-волна: многоходовая очередь тактических приказов
+
+/** Только тактические приказы. Никакой расстановки / телепортации / перестановки подразделения. */
+export const TACTICAL_QUEUE_ORDER_TYPES = Object.freeze([
+  Object.freeze({ id: "move", labelRu: "Маршрут", hintRu: "продолжить / пройти текущий маршрут" }),
+  Object.freeze({ id: "fire", labelRu: "Огонь", hintRu: "огонь по назначенной цели" }),
+  Object.freeze({ id: "dig_in", labelRu: "Окопаться", hintRu: "поэтапная отрывка укрытия" }),
+  Object.freeze({ id: "defend", labelRu: "Оборона", hintRu: "занять оборону" }),
+  Object.freeze({ id: "ambush", labelRu: "Засада", hintRu: "скрытная засада" }),
+  Object.freeze({ id: "hold", labelRu: "Удержание", hintRu: "удерживать позицию, без огня" }),
+  Object.freeze({ id: "observe", labelRu: "Наблюдение", hintRu: "наблюдение в секторе" }),
+  Object.freeze({ id: "withdraw", labelRu: "Отход", hintRu: "выход из боя" }),
+]);
+
+const FORBIDDEN_QUEUE_ORDER_RE = /deploy|teleport|reposition|placement|расстанов|телепорт|перестанов/i;
+
+export function isTacticalQueueOrderType(type) {
+  const t = String(type ?? "");
+  if (FORBIDDEN_QUEUE_ORDER_RE.test(t)) return false;
+  return TACTICAL_QUEUE_ORDER_TYPES.some((o) => o.id === t);
+}
+
+export function ensureStateOrderQueue(state) {
+  if (!state.orderQueue || typeof state.orderQueue !== "object" || !Array.isArray(state.orderQueue.orders)) {
+    state.orderQueue = createOrderQueue();
+  }
+  return state.orderQueue;
+}
+
+function queuePayloadFor(unit, type) {
+  switch (type) {
+    case "move": {
+      const wps = Array.isArray(unit.route?.waypoints) && unit.route.waypoints.length
+        ? unit.route.waypoints
+        : (Array.isArray(unit.route?.points) ? unit.route.points.slice(-1) : []);
+      return { type: "move", waypoints: wps.map((w) => ({ lat: w.lat, lon: w.lon, mgrs: w.mgrs })), maneuverMode: unit.maneuverMode || unit.route?.maneuverMode || "contact" };
+    }
+    case "fire": return { type: "fire", fireTargetId: unit.fireTargetId ?? null };
+    case "dig_in": return { type: "dig_in", digIn: true, action: "dig_in" };
+    case "defend": return { type: "defend", tacticalAction: "defend" };
+    case "ambush": return { type: "ambush", tacticalAction: "ambush" };
+    case "hold": return { type: "hold", holdFire: true };
+    case "observe": return { type: "observe", tacticalAction: "recon" };
+    case "withdraw": return { type: "withdraw", tacticalAction: "withdraw", maneuverMode: "withdraw" };
+    default: return { type };
+  }
+}
+
+/** Ставит тактический приказ в очередь подразделения. spec: { type, trigger, turn } */
+export function enqueueTacticalOrderForUnit(state, unitId, spec = {}) {
+  const unit = (state.units || []).find((u) => u && u.id === unitId);
+  if (!unit) return { ok: false, reason: "Подразделение не найдено." };
+  const type = spec.type || "hold";
+  if (!isTacticalQueueOrderType(type)) {
+    return { ok: false, reason: "В тактическом режиме в очередь ставятся только тактические приказы." };
+  }
+  if (type === "move") {
+    const p = queuePayloadFor(unit, "move");
+    if (!p.waypoints.length) return { ok: false, reason: "Нет маршрута: сначала задайте маршрут подразделению." };
+  }
+  const q = ensureStateOrderQueue(state);
+  let trigger = spec.trigger ?? "on_turn";
+  if (typeof trigger === "string") trigger = { type: trigger };
+  trigger = { ...trigger };
+  if (trigger.type === "on_turn" && !Number.isInteger(trigger.turn)) {
+    trigger.turn = (Number.isInteger(spec.turn) ? spec.turn : (Number.isInteger(state.turn) ? state.turn : 0) + 1);
+  }
+  const label = TACTICAL_QUEUE_ORDER_TYPES.find((o) => o.id === type)?.labelRu || type;
+  return enqueueOrder(q, {
+    unitId,
+    side: unit.side ?? null,
+    order: queuePayloadFor(unit, type),
+    trigger,
+    labelRu: label,
+  }, { turn: state.turn, state, unit });
+}
+
+export function cancelTacticalQueuedOrder(state, orderId) {
+  return cancelQueuedOrder(ensureStateOrderQueue(state), orderId, { turn: state.turn });
+}
+
+export function clearUnitOrderQueue(state, unitId) {
+  const q = ensureStateOrderQueue(state);
+  const list = listQueuedOrders(q, { unitId });
+  let n = 0;
+  for (const o of list) if (cancelQueuedOrder(q, o.id, { turn: state.turn, reason: "очередь очищена" }).ok) n++;
+  return { ok: true, cancelled: n };
+}
+
+function triggerRuShort(tr = {}) {
+  if (tr.type === "on_turn") return Number.isInteger(tr.turn) ? "ход " + tr.turn : "по готовности";
+  if (tr.type === "on_contact") return "при контакте";
+  if (tr.type === "on_comms_restored") return "при восстановлении связи";
+  if (tr.type === "on_zone_captured") return "при захвате зоны";
+  if (tr.type === "after_previous") return "после предыдущего" + (tr.delayTurns ? " (+" + tr.delayTurns + ")" : "");
+  return String(tr.type ?? "");
+}
+
+/** Этапы очереди подразделения для HUD. */
+export function buildUnitOrderQueueView(state, unitId) {
+  const q = state?.orderQueue;
+  const list = q && Array.isArray(q.orders) ? listQueuedOrders(q, { unitId }) : [];
+  return {
+    unitId,
+    count: list.length,
+    items: list.map((o, i) => ({
+      id: o.id,
+      stage: i + 1,
+      labelRu: o.labelRu,
+      type: o.order?.type ?? null,
+      triggerRu: triggerRuShort(o.trigger),
+      summaryRu: (i + 1) + ". " + o.labelRu + " — " + triggerRuShort(o.trigger),
+    })),
+    orderTypes: TACTICAL_QUEUE_ORDER_TYPES.map((o) => ({ ...o })),
+  };
+}
+
+/** Индикатор зума всегда целый: 15.49461669 → «z15». */
+export function formatZoomLabel(zoom) {
+  const z = Number(zoom);
+  return "z" + (Number.isFinite(z) ? Math.round(z) : 0);
+}
+
+export const SHEET_SWIPE_THRESHOLD_PX = 24;
+
+/**
+ * Решение по жесту на ручке карточки: свайп вверх (>= 24 px) — развернуть,
+ * свайп вниз — свернуть, малое смещение — тап (переключение делает click).
+ */
+export function resolveSheetHandleGesture(dy, threshold = SHEET_SWIPE_THRESHOLD_PX) {
+  const d = Number(dy);
+  if (!Number.isFinite(d) || Math.abs(d) < threshold) return "tap";
+  return d < 0 ? "expand" : "collapse";
+}
+
+
+/**
+ * Строгое правило показа «Точка AO · MGRS»: только long-press по пустой местности без выбранного подразделения.
+ */
+export function shouldOpenMapPointPopover({ selectedUnitId = null, hitCount = 0, pendingAction = null, longPress = true } = {}) {
+  if (!longPress) return false;
+  if (hitCount > 0) return false;
+  if (pendingAction) return false;
+  return !selectedUnitId;
+}
+
 
 export function initMgrsHud() {
   const root = document.getElementById("ttHudRoot");
@@ -1033,6 +1186,26 @@ export function initMgrsHud() {
     infoEl.innerHTML = buildMapPointCardHtml(worldPos, state);
     infoEl.style.display = "block";
     infoEl.querySelector("#infoClose")?.addEventListener("click", hideMapInfo);
+    positionMapInfoAboveCycler();
+  }
+
+  /** UX: попап «Точка AO · MGRS» всегда выше нижнего циклера подразделений (0 px перекрытия). */
+  function positionMapInfoAboveCycler() {
+    if (!infoEl || infoEl.style.display === "none") return;
+    const cycler = document.getElementById("ttUnitCycler");
+    infoEl.style.marginBottom = "";
+    if (!cycler || cycler.hidden || getComputedStyle(cycler).display === "none") { infoEl.style.removeProperty("bottom"); return; }
+    const cr = cycler.getBoundingClientRect();
+    if (!(cr.height > 0)) { infoEl.style.bottom = ""; return; }
+    const vh = window.innerHeight || 844;
+    const desiredBottom = Math.ceil(vh - cr.top + 8);
+    infoEl.style.setProperty("bottom", desiredBottom + "px", "important");
+    // Дополнительная проверка фактического перекрытия.
+    const ir = infoEl.getBoundingClientRect();
+    const c2 = cycler.getBoundingClientRect();
+    const overlapY = Math.min(ir.bottom, c2.bottom) - Math.max(ir.top, c2.top);
+    const overlapX = Math.min(ir.right, c2.right) - Math.max(ir.left, c2.left);
+    if (overlapY > 0 && overlapX > 0) infoEl.style.setProperty("bottom", Math.ceil(desiredBottom + overlapY + 8) + "px", "important");
   }
 
   function hideMapInfo() {
@@ -1056,6 +1229,8 @@ export function initMgrsHud() {
     if (layersDrawer) layersDrawer.hidden = !isLayers;
     if (logDrawer) logDrawer.hidden = !isLog;
     if (scrimEl) scrimEl.hidden = !openDrawer;
+    // UX: при открытой шторке «Слои» / журнала плашка подсказки приказа не перекрывает меню.
+    if (promptPill) promptPill.classList.toggle("ux-hidden-by-drawer", !!openDrawer);
     q("layersBtn")?.setAttribute("aria-expanded", String(isLayers));
     q("logBtn")?.setAttribute("aria-expanded", String(isLog));
     if (isLayers) renderLayersDrawer();
@@ -1128,7 +1303,79 @@ export function initMgrsHud() {
     const etaLabel = etaMin != null
       ? `ETA ${formatEtaLabel(etaMin)}${etaTurns != null ? ` (${etaTurns} ход.)` : ""}`
       : null;
-    mapLayer.setActiveRoute(pts, { side: unit.side, modeLabel: modeShort, etaLabel });
+    const mr = unit.route && typeof unit.route === "object" ? unit.route.maneuverRoute : null;
+    mapLayer.setActiveRoute(pts, {
+      side: unit.side,
+      modeLabel: modeShort,
+      etaLabel,
+      turnContext: {
+        route: unit.route,
+        plan: mr || null,
+        turnDurationMin: Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : 10,
+        maneuverMode: unit.maneuverMode || unit.route?.maneuverMode || "contact",
+        etaMinutes: Number.isFinite(Number(unit.etaMin)) ? Number(unit.etaMin) : undefined,
+        groundState: state.groundState || state.ground || undefined,
+      },
+    });
+  }
+
+
+  /** FOW: карточка контакта противника показывает только честные разведданные. */
+  function enemyContactIntel(unit) {
+    const view = state.intelView || {};
+    const list = Array.isArray(view.enemyContacts) ? view.enemyContacts : (Array.isArray(view.contacts) ? view.contacts : []);
+    return list.find((c) => c && (c.unitId === unit.id || c.id === unit.id || c.targetId === unit.id)) || null;
+  }
+
+  function buildEnemyIntelFields(unit) {
+    const c = enemyContactIntel(unit);
+    const levelRu = c?.levelRu || ({ suspected: "предполагаемый", detected: "обнаружен", identified: "опознан" })[c?.contactLevel] || (c ? String(c.contactLevel || "контакт") : "обнаружен");
+    const src = c ? (Array.isArray(c.lastSeenBy) && c.lastSeenBy.length ? c.lastSeenBy.join(", ") : (c.sourceRu || c.sensorRu || c.source || "наблюдение")) : "наблюдение";
+    const turn = Number.isInteger(state.turn) ? state.turn : 0;
+    let age = "нет данных";
+    if (c && Number.isInteger(c.lastSeenTurn)) {
+      const dt = Number.isInteger(c.ageTurns) ? c.ageTurns : Math.max(0, turn - c.lastSeenTurn);
+      age = dt === 0 ? "текущий ход" : "ход " + c.lastSeenTurn + " (" + dt + " ход. назад, ~" + dt * (state.turnDurationMin || 10) + " мин)";
+    } else if (c && Number.isInteger(c.ageTurns)) {
+      age = c.ageTurns === 0 ? "текущий ход" : c.ageTurns + " ход. назад";
+    }
+    let bda = "видимых поражений не отмечено";
+    const st = c?.status;
+    if (st && typeof st === "object") {
+      const parts = [];
+      if (st.burning || st.onFire) parts.push("горит");
+      if (st.smoke) parts.push("дым");
+      if (st.immobilized || st.mobilityKill) parts.push("обездвижен");
+      if (Number.isFinite(st.visibleCasualties) && st.visibleCasualties > 0) parts.push("видимые потери: " + st.visibleCasualties);
+      if (parts.length) bda = parts.join(", ");
+    } else if (typeof c?.bdaRu === "string") bda = c.bdaRu;
+    else if (typeof c?.stance === "string" && c.stance) bda = "наблюдаемая активность: " + c.stance;
+    return [
+      ["Опознание", levelRu],
+      ["Сенсор", String(src)],
+      ["Давность", age],
+      ["BDA", bda],
+    ];
+  }
+
+  function applyEnemyIntelCard(unit, stEl) {
+    const fields = buildEnemyIntelFields(unit);
+    if (stEl) {
+      stEl.textContent = "Опознание: " + fields[0][1];
+      stEl.dataset.status = "contact";
+    }
+    const bars = q("bars");
+    if (bars) {
+      bars.innerHTML = '<div class="ux-enemy-intel" data-ux="enemyIntel">' + fields.map(([k, v]) => '<span class="ux-enemy-intel-item"><small>' + esc(k) + ':</small> ' + esc(v) + '</span>').join("") + '</div>';
+    }
+    // Детали контакта противника: только честная разведсводка (и в свёрнутом, и в раскрытом виде).
+    const details = q("details");
+    if (details) {
+      details.innerHTML = '<div class="ux-enemy-intel ux-enemy-intel-details" data-ux="enemyIntelDetails">'
+        + fields.map(([k, v]) => '<div class="ux-enemy-intel-item"><small>' + esc(k) + ':</small> ' + esc(v) + '</div>').join("")
+        + '<div class="mgrs-enemy-readonly" data-rf-readonly="true">Контакт противника · только наблюдение, управление недоступно</div>'
+        + '</div>';
+    }
   }
 
   function renderUnitSheet() {
@@ -1136,7 +1383,8 @@ export function initMgrsHud() {
     renderUnitCycler();
     if (!unit) {
       sheetEl.hidden = true;
-      emptyEl.hidden = false;
+      // Мобильный UX: без выбранного подразделения нижняя карточка и подсказка скрыты — максимум карты.
+      emptyEl.hidden = true;
       syncCssMetrics();
       return;
     }
@@ -1185,10 +1433,20 @@ export function initMgrsHud() {
       }
     }
     q("bars").innerHTML = summary.barsHtml;
+    const enemyCard = !checkControllable(unit);
+    sheetEl.classList.toggle("ux-enemy-card", enemyCard);
+    if (enemyCard) applyEnemyIntelCard(unit, stEl);
 
+    // UX (iPhone): кнопка «Подробнее / Свернуть» убрана из вида — карточкой управляют ручка и свайп.
+    // Сам элемент остаётся в DOM скрытым для совместимости с существующими тестами.
     const moreBtn = q("more");
-    moreBtn.textContent = state.sheetExpanded ? "Свернуть ↓" : "Подробнее →";
-    moreBtn.setAttribute("aria-expanded", String(!!state.sheetExpanded));
+    if (moreBtn) {
+      moreBtn.hidden = true;
+      moreBtn.setAttribute("aria-hidden", "true");
+      moreBtn.setAttribute("tabindex", "-1");
+      moreBtn.setAttribute("aria-expanded", String(!!state.sheetExpanded));
+    }
+    q("handle")?.setAttribute("aria-expanded", String(!!state.sheetExpanded));
 
     if (state.sheetExpanded) {
       cardRoster.renderUnitCardRoster(q("details"), unit, state, {
@@ -1228,8 +1486,73 @@ export function initMgrsHud() {
         onSetObservationSector: (uid, patch) => setUnitObservationSector(uid, patch),
         onWaveCAction: (uid, actionId) => handleWaveCAction(uid, actionId),
       });
+      renderOrderQueueSection(unit);
     }
+    if (enemyCard) applyEnemyIntelCard(unit, stEl);
     syncCssMetrics();
+  }
+
+  // UX: компактная сворачиваемая очередь тактических приказов в развёрнутой карточке своего подразделения.
+  const orderQueueUi = { open: false, type: "dig_in", trigger: "on_turn", turnOffset: 1 };
+
+  function renderOrderQueueSection(unit) {
+    const host = q("details");
+    if (!host || !unit) return;
+    host.querySelector('[data-ux="orderQueue"]')?.remove();
+    if (!checkControllable(unit)) return;
+    const view = buildUnitOrderQueueView(state, unit.id);
+    const sec = document.createElement("section");
+    sec.className = "ux-oq";
+    sec.setAttribute("data-ux", "orderQueue");
+    const itemsHtml = view.items.length
+      ? view.items.map((it) => '<li class="ux-oq-item" data-oq-id="' + esc(it.id) + '"><span class="ux-oq-stage">' + it.stage + '</span><span class="ux-oq-txt"><strong>' + esc(it.labelRu) + '</strong><small>' + esc(it.triggerRu) + '</small></span><button type="button" class="ux-oq-x" data-oq-cancel="' + esc(it.id) + '" aria-label="Отменить приказ ' + esc(it.labelRu) + '">✕</button></li>').join("")
+      : '<li class="ux-oq-empty">Очередь пуста</li>';
+    const typesHtml = view.orderTypes.map((t) => '<button type="button" class="ux-oq-chip" data-oq-type="' + t.id + '" aria-pressed="' + (orderQueueUi.type === t.id) + '" title="' + esc(t.hintRu) + '">' + esc(t.labelRu) + '</button>').join("");
+    const trigHtml = [["on_turn", "по ходу"], ["after_previous", "после пред."], ["on_contact", "при контакте"]].map(([id, lbl]) => '<button type="button" class="ux-oq-chip" data-oq-trigger="' + id + '" aria-pressed="' + (orderQueueUi.trigger === id) + '">' + lbl + '</button>').join("");
+    const nextTurn = (Number.isInteger(state.turn) ? state.turn : 0) + orderQueueUi.turnOffset;
+    sec.innerHTML = '<button type="button" class="ux-oq-head" data-oq-toggle aria-expanded="' + orderQueueUi.open + '"><span>Очередь приказов</span><span class="ux-oq-count" data-oq-count="' + view.count + '">' + view.count + '</span><span aria-hidden="true">' + (orderQueueUi.open ? "▾" : "▸") + '</span></button>'
+      + (orderQueueUi.open ? '<div class="ux-oq-body"><ol class="ux-oq-list" data-oq-list>' + itemsHtml + '</ol>'
+        + '<div class="ux-oq-row" role="group" aria-label="Тактический приказ">' + typesHtml + '</div>'
+        + '<div class="ux-oq-row" role="group" aria-label="Условие выполнения">' + trigHtml
+        + (orderQueueUi.trigger === "on_turn" ? '<label class="ux-oq-turn">ход <input type="number" min="1" step="1" data-oq-turn value="' + nextTurn + '" inputmode="numeric"></label>' : "")
+        + '</div>'
+        + '<div class="ux-oq-row ux-oq-actions"><button type="button" class="ux-oq-btn primary" data-oq-add>В очередь</button>'
+        + (view.count ? '<button type="button" class="ux-oq-btn" data-oq-clear>Очистить очередь</button>' : "") + '</div>'
+        + '<div class="ux-oq-note" data-oq-note></div></div>' : "");
+    host.appendChild(sec);
+    sec.querySelector("[data-oq-toggle]")?.addEventListener("click", () => {
+      orderQueueUi.open = !orderQueueUi.open;
+      renderUnitSheet();
+    });
+    sec.querySelectorAll("[data-oq-type]").forEach((b) => b.addEventListener("click", () => {
+      orderQueueUi.type = b.dataset.oqType;
+      renderUnitSheet();
+    }));
+    sec.querySelectorAll("[data-oq-trigger]").forEach((b) => b.addEventListener("click", () => {
+      orderQueueUi.trigger = b.dataset.oqTrigger;
+      renderUnitSheet();
+    }));
+    sec.querySelector("[data-oq-add]")?.addEventListener("click", () => {
+      const turnInput = sec.querySelector("[data-oq-turn]");
+      const turnVal = turnInput ? Number(turnInput.value) : NaN;
+      const trigger = orderQueueUi.trigger === "on_turn"
+        ? { type: "on_turn", turn: Number.isInteger(turnVal) ? turnVal : nextTurn }
+        : { type: orderQueueUi.trigger };
+      const res = enqueueTacticalOrderForUnit(state, unit.id, { type: orderQueueUi.type, trigger });
+      if (res.ok) addLog("приказ", res.reason || (unit.name + ": приказ поставлен в очередь."));
+      else showFlash(res.reason || "Приказ не поставлен в очередь");
+      renderAll();
+    });
+    sec.querySelectorAll("[data-oq-cancel]").forEach((b) => b.addEventListener("click", () => {
+      const res = cancelTacticalQueuedOrder(state, b.dataset.oqCancel);
+      if (res.ok) addLog("приказ", res.reason);
+      renderAll();
+    }));
+    sec.querySelector("[data-oq-clear]")?.addEventListener("click", () => {
+      const res = clearUnitOrderQueue(state, unit.id);
+      addLog("приказ", unit.name + ": очередь приказов очищена (" + res.cancelled + ").");
+      renderAll();
+    });
   }
 
   function handleMedicalAction(unitId, soldierId, actionId) {
@@ -1741,6 +2064,15 @@ export function initMgrsHud() {
       new MutationObserver(() => annotateWaveCRadialItems()).observe(radHost, { childList: true, subtree: true });
       radHost.addEventListener("click", () => annotateWaveCRadialItems());
     }
+    const radHostState = document.getElementById("radialMenuHost");
+    if (radHostState && typeof MutationObserver === "function") {
+      const syncRadialClass = () => {
+        const open = radHostState.classList.contains("open");
+        document.body.classList.toggle("ux-radial-open", open);
+        if (open && isMobileViewport()) collapseDrawersForMobileRadial();
+      };
+      new MutationObserver(syncRadialClass).observe(radHostState, { attributes: true, attributeFilter: ["class"] });
+    }
   }
 
   const RADIAL_SYNTHETIC_CLICK_GUARD_MS = 450;
@@ -1772,6 +2104,25 @@ export function initMgrsHud() {
     }
   }, { capture: true });
 
+  const MOBILE_RADIAL_MAX_WIDTH = 768;
+
+  function isMobileViewport() {
+    const w = typeof window !== "undefined" ? window.innerWidth : 1280;
+    return Number.isFinite(w) && w <= MOBILE_RADIAL_MAX_WIDTH;
+  }
+
+  /** Мобильный UX: при открытии радиального меню сворачиваем боковые шторки (слои / журнал). */
+  function collapseDrawersForMobileRadial() {
+    if (!isMobileViewport()) return false;
+    let changed = false;
+    if (openDrawer) { setDrawer(null); changed = true; }
+    if (layersDrawer && !layersDrawer.hidden) { layersDrawer.hidden = true; changed = true; }
+    if (logDrawer && !logDrawer.hidden) { logDrawer.hidden = true; changed = true; }
+    if (scrimEl && !scrimEl.hidden && !openDrawer) scrimEl.hidden = true;
+    document.body.classList.add("ux-radial-open");
+    return changed;
+  }
+
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
@@ -1781,6 +2132,7 @@ export function initMgrsHud() {
       return false;
     }
     if (legendTooltip) legendTooltip.hide();
+    collapseDrawersForMobileRadial();
     selectUnit(unit.id);
     const vp = mapLayer.getViewport();
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
@@ -1898,20 +2250,19 @@ export function initMgrsHud() {
 
       state.activeMgrs = worldPos.mgrs;
       state.activeSoilLabel = worldPos.soil?.textureRu || worldPos.soil?.usdaClass || "суглинок";
-      showMapInfo(worldPos);
+      // Строгое правило: короткий тап по пустой карте НЕ открывает «Точка AO · MGRS» (только long-press).
+      hideMapInfo();
       cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
     },
     onLongPress({ worldPos, screenPos, hitUnits, pointerType }) {
-      // Блок 9.3: long-press по пустой карте (тач/перо) — справка по точке.
-      if ((pointerType === "touch" || pointerType === "pen") && (!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
-        showMapInfo(worldPos);
+      // Строгое правило: «Точка AO · MGRS» открывается ТОЛЬКО по long-press (>= 450 мс) по пустой местности,
+      // когда ни одно подразделение не выбрано (!selectedUnitId) и нет ожидающего приказа.
+      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
+        if (shouldOpenMapPointPopover({ selectedUnitId: state.selectedUnitId, hitCount: 0, pendingAction: state.pendingAction })) showMapInfo(worldPos);
+        else hideMapInfo();
         return;
       }
       if (pointerType === "touch" || pointerType === "pen") return;
-      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
-        showMapInfo(worldPos);
-        return;
-      }
       if (legendTooltip && legendTooltip.isVisible()) return;
       if (hitUnits.length > 0 && checkControllable(hitUnits[0].unit)) {
         openRadialForUnit(hitUnits[0].unit.id, screenPos);
@@ -1919,7 +2270,7 @@ export function initMgrsHud() {
     },
     onViewportChange(vp) {
       tacticalPanels?.onViewportChanged();
-      if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
+      if (zoomValEl) zoomValEl.textContent = formatZoomLabel(vp.zoom);
       cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
     },
   });
@@ -1951,7 +2302,7 @@ export function initMgrsHud() {
 
   function renderAll() {
     const vp = mapLayer.getViewport();
-    if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
+    if (zoomValEl) zoomValEl.textContent = formatZoomLabel(vp.zoom);
     normalizeEngineLogEntries();
     syncEngineeringViewAndCover();
     cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
@@ -2018,13 +2369,65 @@ export function initMgrsHud() {
     if (preTurnModal) preTurnModal.hidden = true;
   }
 
+  // UX: свайп/перетаскивание вверх-вниз по верхней ручке карточки (+ тап как запасной переключатель).
+  const sheetHandleGesture = { active: false, startY: 0, dy: 0, pointerId: null, suppressClick: false };
+
+  function bindSheetHandleSwipe(handle) {
+    if (!handle) return;
+    const start = (y, id) => {
+      sheetHandleGesture.active = true;
+      sheetHandleGesture.startY = y;
+      sheetHandleGesture.dy = 0;
+      sheetHandleGesture.pointerId = id;
+      sheetHandleGesture.suppressClick = false;
+    };
+    const move = (y) => {
+      if (!sheetHandleGesture.active) return;
+      sheetHandleGesture.dy = y - sheetHandleGesture.startY;
+    };
+    const end = () => {
+      if (!sheetHandleGesture.active) return;
+      sheetHandleGesture.active = false;
+      const decision = resolveSheetHandleGesture(sheetHandleGesture.dy);
+      if (decision === "expand") {
+        sheetHandleGesture.suppressClick = true;
+        if (!state.sheetExpanded) toggleSheetExpanded(true);
+      } else if (decision === "collapse") {
+        sheetHandleGesture.suppressClick = true;
+        if (state.sheetExpanded) toggleSheetExpanded(false);
+      }
+    };
+    const cancel = () => { sheetHandleGesture.active = false; };
+    if (typeof window !== "undefined" && "PointerEvent" in window) {
+      handle.addEventListener("pointerdown", (ev) => {
+        start(ev.clientY, ev.pointerId);
+        try { handle.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+      });
+      handle.addEventListener("pointermove", (ev) => { if (sheetHandleGesture.pointerId === ev.pointerId) move(ev.clientY); });
+      handle.addEventListener("pointerup", (ev) => { if (sheetHandleGesture.pointerId === ev.pointerId) end(); });
+      handle.addEventListener("pointercancel", cancel);
+    } else {
+      handle.addEventListener("touchstart", (ev) => { const t = ev.touches && ev.touches[0]; if (t) start(t.clientY, t.identifier); }, { passive: true });
+      handle.addEventListener("touchmove", (ev) => { const t = ev.touches && ev.touches[0]; if (t) move(t.clientY); }, { passive: true });
+      handle.addEventListener("touchend", () => end());
+      handle.addEventListener("touchcancel", cancel);
+      handle.addEventListener("mousedown", (ev) => start(ev.clientY, null));
+      handle.addEventListener("mousemove", (ev) => move(ev.clientY));
+      handle.addEventListener("mouseup", () => end());
+    }
+  }
+
   // Привязка кнопок HUD
   q("layersBtn")?.addEventListener("click", () => setDrawer("layers"));
   q("logBtn")?.addEventListener("click", () => setDrawer("log"));
   q("closeLayers")?.addEventListener("click", () => setDrawer(null));
   q("closeLog")?.addEventListener("click", () => setDrawer(null));
   scrimEl?.addEventListener("click", () => setDrawer(null));
-  q("handle")?.addEventListener("click", () => toggleSheetExpanded());
+  q("handle")?.addEventListener("click", (ev) => {
+    if (sheetHandleGesture.suppressClick) { sheetHandleGesture.suppressClick = false; ev.preventDefault(); return; }
+    toggleSheetExpanded();
+  });
+  bindSheetHandleSwipe(q("handle"));
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
   q("menu")?.addEventListener("click", () => setDrawer("layers"));
   q("cyclePrev")?.addEventListener("click", () => cycleFriendlyUnit(-1));

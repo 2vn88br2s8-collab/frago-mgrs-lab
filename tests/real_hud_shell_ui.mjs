@@ -1473,6 +1473,444 @@ async function verifyViewport(label, width, height) {
       `${label}: fire refusal breakdown ${JSON.stringify(tpFire)}`);
     console.log(`PASS  Chrome ${label}: blocks 9/10 tools — layers default OFF/toggle, OOB+camera, ОВТ 92+filters, manual save, replay bar, reserves/HQ, point card, fire refusal OK`);
 
+    // UX-волна (мобильный <= 768px): открытая боковая шторка сворачивается при открытии радиального меню,
+    // и радиальное меню (вместе с плашкой подсказки) не перекрывает кнопки/вкладки шторок и ручку карточки.
+    if (width <= 768) {
+      const uxRad = await evalJs(`(async () => {
+        const app = window.__MGRS_APP__;
+        if (app.radial.isOpen()) app.radial.close();
+        app.setDrawer(null);
+        const zsuUnit = app.state.units.find((u) => u.side === 'zsu' && !u.isHq) || app.state.units.find((u) => u.side === 'zsu');
+        app.selectUnit(zsuUnit.id);
+        app.setDrawer('layers');
+        await new Promise((r) => setTimeout(r, 120));
+        const layers = document.getElementById('ttLayersDrawer');
+        const drawerOpenBefore = !!layers && !layers.hidden;
+        app.openRadialForUnit(zsuUnit.id);
+        await new Promise((r) => setTimeout(r, 200));
+        const radialOpen = app.radial.isOpen();
+        const drawerCollapsed = (!layers || layers.hidden) && document.getElementById('ttLogDrawer').hidden;
+        const vis = (el) => {
+          if (!el || el.hidden) return false;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+          if (el.closest('[hidden]')) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const rectOf = (el) => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom }; };
+        const host = document.getElementById('radialMenuHost');
+        const svg = host && host.querySelector('svg');
+        const parts = [];
+        if (svg && vis(host)) parts.push({ name: 'radial', ...rectOf(svg) });
+        else if (host && vis(host)) parts.push({ name: 'radial', ...rectOf(host) });
+        const pill = document.getElementById('radialPromptPill');
+        if (pill && vis(pill) && pill.classList.contains('show')) parts.push({ name: 'promptPill', ...rectOf(pill) });
+        const candidates = [...document.querySelectorAll('[data-tt="layersBtn"], [data-tt="logBtn"], [data-tt="menu"], .tt-drawer-close, .tt-drawer, .tt-handle, [data-tt="handle"], .tt-layer-row, [aria-controls="ttLayersDrawer"], [aria-controls="ttLogDrawer"]')];
+        const overlaps = [];
+        let checked = 0;
+        for (const el of candidates) {
+          if (!vis(el)) continue;
+          checked++;
+          const b = rectOf(el);
+          for (const a of parts) {
+            const w = Math.min(a.r, b.r) - Math.max(a.l, b.l);
+            const h = Math.min(a.b, b.b) - Math.max(a.t, b.t);
+            if (w > 0.5 && h > 0.5) overlaps.push({ target: el.id || el.className || el.getAttribute('data-tt'), part: a.name, px: Math.round(w) + 'x' + Math.round(h) });
+          }
+        }
+        const out = { drawerOpenBefore, radialOpen, drawerCollapsed, parts: parts.length, checked, overlaps };
+        app.radial.close();
+        await new Promise((r) => setTimeout(r, 80));
+        out.bodyClassCleared = !document.body.classList.contains('ux-radial-open');
+        return out;
+      })()`);
+      assert(uxRad.drawerOpenBefore && uxRad.radialOpen, `${label}: UX drawer/radial precondition ${JSON.stringify(uxRad)}`);
+      assert(uxRad.drawerCollapsed, `${label}: side drawer did not auto-collapse when radial menu opened ${JSON.stringify(uxRad)}`);
+      assert(uxRad.parts >= 1 && uxRad.checked >= 2, `${label}: UX overlap check found nothing to compare ${JSON.stringify(uxRad)}`);
+      assert(uxRad.overlaps.length === 0, `${label}: radial menu overlaps drawer toggles/tabs: ${JSON.stringify(uxRad.overlaps)}`);
+      console.log(`PASS  Chrome ${label}: UX mobile — drawer auto-collapsed on radial open, 0px overlap radial vs drawer toggles/tabs (${uxRad.checked} controls checked)`);
+    }
+
+    // UX-волна: очередь приказов в развёрнутой карточке, подложка «Спутник (Esri)» и тумблер «3D-здания» в «Слоях».
+    const uxUi = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      app.setDrawer(null);
+      const zsuUnit = app.state.units.find((u) => u.side === 'zsu' && !u.isHq) || app.state.units.find((u) => u.side === 'zsu');
+        const zsuCard = app.state.units.find((u) => u.side === 'zsu' && !u.isHq) || app.state.units.find((u) => u.side === 'zsu');
+      app.selectUnit(zsuCard.id);
+      app.toggleSheetExpanded(true);
+      await new Promise((r) => setTimeout(r, 120));
+      const sec = document.querySelector('[data-tt="details"] [data-ux="orderQueue"]');
+      const head = sec && sec.querySelector('[data-oq-toggle]');
+      const collapsedInitially = !!sec && !sec.querySelector('.ux-oq-body');
+      head?.click();
+      await new Promise((r) => setTimeout(r, 80));
+      const sec2 = document.querySelector('[data-ux="orderQueue"]');
+      const types = [...(sec2?.querySelectorAll('[data-oq-type]') || [])].map((b) => b.dataset.oqType);
+      const forbidden = [...(sec2?.querySelectorAll('button') || [])].some((b) => /расстанов|телепорт|перестанов|deploy|teleport/i.test(b.textContent + ' ' + (b.dataset.oqType || '')));
+      sec2?.querySelector('[data-oq-type="dig_in"]')?.click();
+      await new Promise((r) => setTimeout(r, 60));
+      document.querySelector('[data-ux="orderQueue"] [data-oq-add]')?.click();
+      await new Promise((r) => setTimeout(r, 80));
+      const countAfterAdd = Number(document.querySelector('[data-ux="orderQueue"] [data-oq-count]')?.dataset.oqCount || 0);
+      const stages = document.querySelectorAll('[data-ux="orderQueue"] .ux-oq-item').length;
+      document.querySelector('[data-ux="orderQueue"] [data-oq-cancel]')?.click();
+      await new Promise((r) => setTimeout(r, 80));
+      const countAfterCancel = Number(document.querySelector('[data-ux="orderQueue"] [data-oq-count]')?.dataset.oqCount || 0);
+      document.querySelector('[data-ux="orderQueue"] [data-oq-toggle]')?.click();
+      app.toggleSheetExpanded(false);
+      app.setDrawer('layers');
+      await new Promise((r) => setTimeout(r, 120));
+      const esri = document.querySelector('[data-tp-basemap="esri_satellite"]');
+      const b3d = document.querySelector('[data-tp-buildings3d]');
+      const b3dDefault = b3d?.getAttribute('aria-pressed');
+      esri?.click();
+      const esriPressed = esri?.getAttribute('aria-pressed');
+      b3d?.click();
+      const b3dOn = b3d?.getAttribute('aria-pressed');
+      b3d?.click();
+      document.querySelector('[data-tp-basemap="opentopomap"]')?.click();
+      app.setDrawer(null);
+      return {
+        hasSection: !!sec, collapsedInitially, types, forbidden, countAfterAdd, stages, countAfterCancel,
+        hasEsri: !!esri && /Спутник \\(Esri\\)/.test(esri.textContent), hasB3d: !!b3d, b3dDefault, esriPressed, b3dOn,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    })()`);
+    assert(uxUi.hasSection && uxUi.collapsedInitially && uxUi.types.length === 8 && !uxUi.forbidden, `${label}: order queue section ${JSON.stringify(uxUi)}`);
+    assert(uxUi.countAfterAdd === 1 && uxUi.stages === 1 && uxUi.countAfterCancel === 0, `${label}: order queue add/cancel ${JSON.stringify(uxUi)}`);
+    assert(uxUi.hasEsri && uxUi.hasB3d && uxUi.b3dDefault === 'false' && uxUi.esriPressed === 'true' && uxUi.b3dOn === 'true' && uxUi.overflowX <= 0, `${label}: basemap/3D toggles ${JSON.stringify(uxUi)}`);
+    console.log(`PASS  Chrome ${label}: UX — order queue in expanded card (add/cancel, tactical only), Esri satellite basemap + 3D-buildings toggle (default OFF)`);
+
+    // UX addendum (iPhone Safari): без кнопки «Подробнее/Свернуть», свайп/тап по ручке, шкалы карточки,
+    // контраст меню «Слои», плашка подсказки vs «Отмена», UTM без NaN, попап точки над циклером, округление зума.
+    const uxAdd = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const rect = (el) => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height }; };
+      const ov = (a, b) => { const w = Math.min(a.r, b.r) - Math.max(a.l, b.l); const h = Math.min(a.b, b.b) - Math.max(a.t, b.t); return w > 0.5 && h > 0.5 ? Math.round(w * h) : 0; };
+      if (app.radial.isOpen()) app.radial.close();
+      app.setDrawer(null);
+      const zsu = app.state.units.find((u) => u.side === 'zsu' && !u.isHq) || app.state.units.find((u) => u.side === 'zsu');
+      app.selectUnit(zsu.id);
+      app.toggleSheetExpanded(false);
+      await sleep(120);
+      // 1. Кнопка «Подробнее / Свернуть» не видна
+      const more = document.querySelector('[data-tt="more"]');
+      const moreVisible = !!more && !more.hidden && getComputedStyle(more).display !== 'none' && more.getBoundingClientRect().width > 0;
+      const sheet = document.querySelector('[data-tt="sheet"]');
+      // шкалы
+      const tracks = [...document.querySelectorAll('[data-tt="bars"] .tt-bar-track')].map((t) => { const r = t.getBoundingClientRect(); const cs = getComputedStyle(t); return { w: Math.round(r.width), h: Math.round(r.height), display: cs.display }; });
+      // свайп вверх по ручке
+      const handle = document.querySelector('[data-tt="handle"]');
+      const hr = handle.getBoundingClientRect();
+      const cx = hr.left + hr.width / 2;
+      const cy = hr.top + hr.height / 2;
+      const ptr = (type, y) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', isPrimary: true, clientX: cx, clientY: y }));
+      ptr('pointerdown', cy);
+      ptr('pointermove', cy - 40);
+      ptr('pointerup', cy - 40);
+      await sleep(120);
+      const expandedAfterSwipeUp = sheet.classList.contains('expanded');
+      ptr('pointerdown', cy);
+      ptr('pointermove', cy + 40);
+      ptr('pointerup', cy + 40);
+      await sleep(120);
+      const collapsedAfterSwipeDown = !sheet.classList.contains('expanded');
+      // тап по ручке (pointerdown/up без смещения + click)
+      ptr('pointerdown', cy);
+      ptr('pointerup', cy);
+      handle.click();
+      await sleep(120);
+      const expandedAfterTap = sheet.classList.contains('expanded');
+      ptr('pointerdown', cy);
+      ptr('pointerup', cy);
+      handle.click();
+      await sleep(120);
+      const collapsedAfterSecondTap = !sheet.classList.contains('expanded');
+
+      // 2. Меню «Слои»: тёмный фон, светлый текст, без системного стиля
+      app.setDrawer('layers');
+      await sleep(150);
+      const lum = (css) => {
+        const m = /rgba?\\(([^)]+)\\)/.exec(css || '');
+        if (!m) return null;
+        const p = m[1].split(',').map((x) => parseFloat(x));
+        if (p.length > 3 && p[3] < 0.5) return null;
+        const f = (c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+        return 0.2126 * f(p[0]) + 0.7152 * f(p[1]) + 0.0722 * f(p[2]);
+      };
+      const layerBtns = [...document.querySelectorAll('#ttLayersDrawer button')].filter((b) => b.getBoundingClientRect().width > 0);
+      const layerStyles = layerBtns.map((b) => {
+        const cs = getComputedStyle(b);
+        const bg = lum(cs.backgroundColor);
+        const fg = lum(cs.color);
+        const contrast = bg === null || fg === null ? 0 : (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+        return { cls: b.className, bg: cs.backgroundColor, fg: cs.color, bgLum: bg, contrast: Math.round(contrast * 100) / 100, appearance: cs.webkitAppearance || cs.appearance };
+      });
+      const pill = document.getElementById('radialPromptPill');
+      // 3. Плашка подсказки при открытом меню «Слои» скрыта
+      pill.classList.add('show');
+      await sleep(40);
+      const pillHiddenWithLayers = getComputedStyle(pill).display === 'none';
+      app.setDrawer(null);
+      await sleep(80);
+
+      // 3b. Длинный текст плашки не перекрывает «Отмена»
+      document.getElementById('radialPromptText').textContent = (zsu.shortName || zsu.name) + ': выберите цель огня (тап по отряду РФ)';
+      pill.classList.add('show');
+      await sleep(60);
+      const pillShown = getComputedStyle(pill).display !== 'none';
+      const txtR = rect(document.getElementById('radialPromptText'));
+      const cancelR = rect(document.getElementById('radialPromptCancel'));
+      const pillTextCancelOverlap = ov(txtR, cancelR);
+      const pillDisplay = getComputedStyle(pill).display;
+      pill.classList.remove('show');
+
+      // 4. Попап «Точка AO · MGRS»: строгое правило открытия + UTM без NaN + 0 px перекрытия с циклером
+      const canvas = document.getElementById('map');
+      const cvs = canvas.getBoundingClientRect();
+      const info = document.getElementById('info');
+      const infoShown = () => getComputedStyle(info).display !== 'none' && info.getBoundingClientRect().height > 0;
+      // Пустая точка карты: без подразделений рядом
+      let ex = null; let ey = null;
+      outer: for (let fy = 0.2; fy <= 0.6; fy += 0.05) {
+        for (let fx = 0.15; fx <= 0.85; fx += 0.05) {
+          const sx = cvs.width * fx; const sy = cvs.height * fy;
+          const w = app.mapLayer.screenToWorld(sx, sy);
+          const near = app.state.units.some((u) => u.position && Math.hypot(app.mapLayer.worldToScreen(u.position.lat, u.position.lon).x - sx, app.mapLayer.worldToScreen(u.position.lat, u.position.lon).y - sy) < 70);
+          if (!near && w) { ex = cvs.left + sx; ey = cvs.top + sy; break outer; }
+        }
+      }
+      const pev = (type, id, target) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: id, pointerType: 'touch', isPrimary: true, clientX: ex, clientY: ey }));
+      const shortTap = async (id) => { pev('pointerdown', id, canvas); await sleep(60); pev('pointerup', id, window); await sleep(120); };
+      const longPress = async (id) => { pev('pointerdown', id, canvas); await sleep(620); pev('pointerup', id, window); await sleep(120); };
+      const closeInfo = () => { info.querySelector('#infoClose')?.click(); info.style.display = 'none'; };
+      closeInfo();
+      // a) короткий тап по пустой карте без выбранного подразделения — попап НЕ открывается
+      app.selectUnit(null);
+      await sleep(60);
+      await shortTap(301);
+      const shortTapNoSelectionOpens = infoShown();
+      closeInfo();
+      // b) короткий тап при выбранном подразделении — попап НЕ открывается
+      app.selectUnit(zsu.id);
+      await sleep(60);
+      await shortTap(302);
+      const shortTapSelectedOpens = infoShown();
+      closeInfo();
+      // c) long-press при выбранном подразделении — попап НЕ открывается
+      app.selectUnit(zsu.id);
+      await sleep(60);
+      await longPress(303);
+      const longPressSelectedOpens = infoShown();
+      const selectedAfterLongPress = app.state.selectedUnitId;
+      closeInfo();
+      // d) long-press по пустой местности без выбранного подразделения — попап открывается
+      app.selectUnit(null);
+      await sleep(60);
+      await longPress(304);
+      const infoVisible = infoShown();
+      const infoText = info.textContent || '';
+      const utmLine = (infoText.match(/UTM:[^\\n]*/) || [''])[0];
+      const cycler = document.getElementById('ttUnitCycler');
+      const cyclerVisible = !!cycler && !cycler.hidden && getComputedStyle(cycler).display !== 'none' && cycler.getBoundingClientRect().height > 0;
+      const infoCyclerOverlap = infoVisible && cyclerVisible ? ov(rect(info), rect(cycler)) : 0;
+      const infoAboveCycler = infoVisible && cyclerVisible ? rect(info).b <= rect(cycler).t + 0.5 : null;
+      const infoRectDbg = infoVisible ? rect(info) : null;
+      const cyclerRectDbg = cycler ? rect(cycler) : null;
+      closeInfo();
+
+      // 5. Зум округляется
+      const zv = document.getElementById('tacZoomVal');
+      if (app.mapLayer && app.mapLayer.setZoom) app.mapLayer.setZoom(15.49461669);
+      await sleep(80);
+      app.renderAll && app.renderAll();
+      await sleep(80);
+      const zoomText = zv ? zv.textContent.trim() : '';
+      const zoomNow = app.mapLayer && app.mapLayer.getViewport ? app.mapLayer.getViewport().zoom : null;
+      return {
+        moreVisible, tracks, expandedAfterSwipeUp, collapsedAfterSwipeDown, expandedAfterTap, collapsedAfterSecondTap,
+        layerBtnCount: layerBtns.length, layerStyles, pillHiddenWithLayers, pillShown, pillTextCancelOverlap, pillDisplay,
+        infoVisible, utmLine, hasNaN: /NaN/.test(infoText), cyclerVisible, infoCyclerOverlap, infoAboveCycler, zoomText, zoomNow,
+        emptyPointFound: ex !== null, shortTapNoSelectionOpens, shortTapSelectedOpens, longPressSelectedOpens, selectedAfterLongPress, infoRectDbg, cyclerRectDbg,
+      };
+    })()`);
+    assert(!uxAdd.moreVisible, `${label}: «Подробнее/Свернуть» button still visible ${JSON.stringify(uxAdd.moreVisible)}`);
+    assert(uxAdd.expandedAfterSwipeUp && uxAdd.collapsedAfterSwipeDown && uxAdd.expandedAfterTap && uxAdd.collapsedAfterSecondTap,
+      `${label}: grab handle swipe/tap toggle failed ${JSON.stringify(uxAdd)}`);
+    assert(uxAdd.tracks.length === 4 && uxAdd.tracks.every((t) => t.w >= 24 && t.h >= 3 && t.h <= 10 && t.display === 'block'),
+      `${label}: stat bar tracks collapsed ${JSON.stringify(uxAdd.tracks)}`);
+    assert(uxAdd.layerBtnCount >= 5 && uxAdd.layerStyles.every((s) => s.bgLum !== null && s.bgLum < 0.2 && s.contrast >= 4.5 && s.appearance === 'none'),
+      `${label}: layers menu buttons low contrast / native appearance ${JSON.stringify(uxAdd.layerStyles)}`);
+    assert(uxAdd.pillHiddenWithLayers, `${label}: #radialPromptPill visible while Layers menu open`);
+    assert(uxAdd.pillShown && uxAdd.pillTextCancelOverlap === 0, `${label}: #radialPromptPill text overlaps «Отмена» ${JSON.stringify({ pillShown: uxAdd.pillShown, ov: uxAdd.pillTextCancelOverlap, d: uxAdd.pillDisplay })}`);
+    assert(uxAdd.emptyPointFound, `${label}: no empty map point found for popover trigger test`);
+    assert(!uxAdd.shortTapNoSelectionOpens && !uxAdd.shortTapSelectedOpens, `${label}: short tap on empty map opened «Точка AO · MGRS» ${JSON.stringify(uxAdd)}`);
+    assert(!uxAdd.longPressSelectedOpens, `${label}: long-press with a selected unit opened «Точка AO · MGRS» ${JSON.stringify(uxAdd)}`);
+    assert(uxAdd.infoVisible && !uxAdd.hasNaN && /UTM:/.test(uxAdd.utmLine) && /\d+E\s*\/\s*\d+N/.test(uxAdd.utmLine),
+      `${label}: map point popover UTM invalid ${JSON.stringify({ infoVisible: uxAdd.infoVisible, utm: uxAdd.utmLine, hasNaN: uxAdd.hasNaN })}`);
+    if (width <= 768) {
+      assert(uxAdd.cyclerVisible && uxAdd.infoCyclerOverlap === 0 && uxAdd.infoAboveCycler,
+        `${label}: map point popover overlaps unit cycler ${JSON.stringify({ ov: uxAdd.infoCyclerOverlap, above: uxAdd.infoAboveCycler })}`);
+    }
+    assert(/^z\d+$/.test(uxAdd.zoomText) && uxAdd.zoomText === 'z' + Math.round(uxAdd.zoomNow),
+      `${label}: zoom indicator not rounded ${JSON.stringify({ zoomText: uxAdd.zoomText, zoomNow: uxAdd.zoomNow })}`);
+    console.log(`PASS  Chrome ${label}: UX addendum — no «Подробнее» button, handle swipe/tap, 4 bar tracks, layers contrast, prompt pill, UTM ${uxAdd.utmLine.trim()}, popover/cycler overlap ${uxAdd.infoCyclerOverlap}px, zoom ${uxAdd.zoomText}`);
+
+    // UX polish: бейдж «LOS: …» не перекрывает блок кнопок «+ / − / центр» (#tacRightControls).
+    const losBadge = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const canvas = document.getElementById('map');
+      const cr = canvas.getBoundingClientRect();
+      const rc = document.getElementById('tacRightControls').getBoundingClientRect();
+      const target = { x: rc.left - cr.left + rc.width / 2, y: rc.top - cr.top + rc.height / 2 };
+      const from = { x: Math.max(10, target.x - 120), y: Math.max(80, target.y - 160) };
+      const a = app.mapLayer.screenToWorld(from.x, from.y);
+      const b = app.mapLayer.screenToWorld(target.x, target.y);
+      app.mapLayer.setLosRay({ from: a, to: b, clear: true });
+      app.mapLayer.render(app.state);
+      await sleep(80);
+      const badge = app.mapLayer.getLosBadgeRect();
+      app.mapLayer.setLosRay(null);
+      app.mapLayer.render(app.state);
+      if (!badge) return { badge: null };
+      const br = { l: cr.left + badge.x, t: cr.top + badge.y, r: cr.left + badge.x + badge.w, b: cr.top + badge.y + badge.h };
+      const w = Math.min(br.r, rc.right) - Math.max(br.l, rc.left);
+      const h = Math.min(br.b, rc.bottom) - Math.max(br.t, rc.top);
+      return { badge, overlap: w > 0.5 && h > 0.5 ? Math.round(w * h) : 0, gap: Math.round(rc.left - br.r) };
+    })()`);
+    assert(losBadge.badge && losBadge.overlap === 0, `${label}: LOS badge overlaps zoom/center buttons ${JSON.stringify(losBadge)}`);
+    console.log(`PASS  Chrome ${label}: UX polish — LOS badge clear of +/−/center buttons (overlap ${losBadge.overlap}px, gap ${losBadge.gap}px)`);
+
+    // iPhone touch: реальные координатные касания (CDP) по кнопкам «Информационные слои», «Резерв и штаб», «Состав сил (OOB)» и по «×».
+    if (width <= 768) {
+      const realTap = async (selector, desc) => {
+        const pt = await evalJs(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { missing: true };
+          el.scrollIntoView({ block: 'center' });
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2; const cy = r.top + r.height / 2;
+          const top = document.elementFromPoint(cx, cy);
+          return { x: cx, y: cy, w: r.width, h: r.height, topmost: !!top && (top === el || el.contains(top)), topDesc: top ? (top.tagName + '.' + top.className + '#' + top.id) : null };
+        })()`);
+        assert(!pt.missing && pt.w > 0 && pt.h > 0, `${label}: ${desc} not found/visible ${JSON.stringify(pt)}`);
+        assert(pt.topmost, `${label}: ${desc} is covered by another element ${JSON.stringify(pt)}`);
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: pt.x, y: pt.y, radiusX: 6, radiusY: 6, force: 1, id: 1 }] });
+        await sleep(40);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(220);
+        return pt;
+      };
+      await evalJs(`(() => { const app = window.__MGRS_APP__; if (app.radial.isOpen()) app.radial.close(); app.setDrawer(null); document.querySelector('.tp-modal [data-tp="modalClose"]')?.click(); })()`);
+      await sleep(100);
+      // 1. Информационные слои
+      await realTap('[data-tt="layersBtn"]', 'layers button');
+      const layersOpen1 = await evalJs(`!document.getElementById('ttLayersDrawer').hidden`);
+      assert(layersOpen1, `${label}: layers drawer did not open by real tap`);
+      const beforePressed = await evalJs(`document.querySelector('#ttLayersDrawer [data-layer-key="mgrsGrid"]').getAttribute('aria-pressed')`);
+      await realTap('#ttLayersDrawer [data-layer-key="mgrsGrid"]', 'layers toggle mgrsGrid');
+      const afterPressed = await evalJs(`document.querySelector('#ttLayersDrawer [data-layer-key="mgrsGrid"]')?.getAttribute('aria-pressed')`);
+      assert(beforePressed !== afterPressed, `${label}: real touch tap on layers toggle did not fire (${beforePressed} -> ${afterPressed})`);
+      await realTap('#ttLayersDrawer [data-layer-key="mgrsGrid"]', 'layers toggle mgrsGrid restore');
+      await realTap('#ttLayersDrawer [data-tt="closeLayers"]', 'layers close');
+      const layersClosed = await evalJs(`document.getElementById('ttLayersDrawer').hidden`);
+      assert(layersClosed, `${label}: layers drawer did not close by real tap on ×`);
+      // 2. Резерв и штаб
+      await realTap('[data-tt="layersBtn"]', 'layers button');
+      await realTap('[data-tp-open="reserves"]', 'open reserves');
+      const reservesOpen = await evalJs(`(() => { const m = document.querySelector('.tp-modal'); return !!m && !m.hidden && m.dataset.kind === 'reserves'; })()`);
+      assert(reservesOpen, `${label}: reserves modal did not open by real tap`);
+      const selH = await evalJs(`[...document.querySelectorAll('.tp-modal select')].map((s) => Math.round(s.getBoundingClientRect().height))`);
+      assert(selH.length >= 2 && selH.every((h) => h > 0 && h <= 52), `${label}: reserves selects too tall ${JSON.stringify(selH)}`);
+      const reqBefore = await evalJs(`document.querySelectorAll('.tp-modal [data-hq-request]').length`);
+      await realTap('.tp-modal [data-tp="reqRecon"]', 'reserves request recon');
+      const reqAfter = await evalJs(`document.querySelectorAll('.tp-modal [data-hq-request]').length`);
+      assert(reqAfter === reqBefore + 1, `${label}: real touch tap on reserves button did not fire (${reqBefore} -> ${reqAfter})`);
+      await realTap('.tp-modal [data-tp="modalClose"]', 'reserves close');
+      const reservesClosed = await evalJs(`document.querySelector('.tp-modal').hidden`);
+      assert(reservesClosed, `${label}: reserves modal did not close by real tap on ×`);
+      // 3. Состав сил (OOB)
+      await realTap('[data-tt="layersBtn"]', 'layers button');
+      await realTap('[data-tp-open="oob"]', 'open oob');
+      const oobOpen = await evalJs(`(() => { const m = document.querySelector('.tp-modal'); return !!m && !m.hidden && m.dataset.kind === 'oob'; })()`);
+      assert(oobOpen, `${label}: OOB modal did not open by real tap`);
+      const oobText = await evalJs(`document.querySelector('.tp-modal [data-tp="modalBody"]').textContent`);
+      assert(!/\d+\.\d+\s*м/.test(oobText), `${label}: OOB shows decimal distances: ${JSON.stringify(oobText.slice(0, 300))}`);
+      const oobRowSel = '.tp-modal [data-tp-cam-lat]';
+      const camBefore = await evalJs(`JSON.stringify(window.__MGRS_APP__.mapLayer.getViewport())`);
+      const oobRows = await evalJs(`document.querySelectorAll(${JSON.stringify(oobRowSel)}).length`);
+      if (oobRows > 0) await realTap(oobRowSel, 'oob row');
+      const oobStillOrClosed = await evalJs(`document.querySelector('.tp-modal').hidden`);
+      if (!oobStillOrClosed) {
+        await realTap('.tp-modal [data-tp="modalClose"]', 'oob close');
+      }
+      const oobClosed = await evalJs(`document.querySelector('.tp-modal').hidden`);
+      assert(oobClosed, `${label}: OOB modal did not close by real tap on ×`);
+      await evalJs(`window.__MGRS_APP__.setDrawer(null)`);
+      console.log(`PASS  Chrome ${label}: iPhone touch — real CDP taps fire in Layers/Reserves/OOB and × closes each; reserves selects ${JSON.stringify(selH)}; OOB integer distances; oobRows=${oobRows}`);
+
+    // Мобильная миниатюризация свёрнутой карточки + FOW-честная карточка контакта противника.
+    const mobCard = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      if (app.radial.isOpen()) app.radial.close();
+      app.setDrawer(null);
+      const friendly = app.state.units.find((u) => u.side === 'zsu' && !u.isHq) || app.state.units.find((u) => u.side === 'zsu');
+      app.selectUnit(friendly.id);
+      app.toggleSheetExpanded(false);
+      await sleep(120);
+      const sheet = document.querySelector('[data-tt="sheet"]');
+      const collapsedH = Math.round(sheet.getBoundingClientRect().height);
+      const bars = sheet.querySelectorAll('.tt-bars .tt-bar').length;
+      app.selectUnit(null);
+      await sleep(100);
+      const empty = document.querySelector('[data-tt="empty"]');
+      const hiddenWhenNone = sheet.hidden && (!empty || empty.hidden || getComputedStyle(empty).display === 'none');
+      const enemy = app.state.units.find((u) => u.side === 'rf');
+      let enemyInfo = null;
+      if (enemy) {
+        const prevFow = app.state.fowEnabled;
+        app.state.fowEnabled = false;
+        app.selectUnit(enemy.id);
+        app.toggleSheetExpanded(false);
+        await sleep(120);
+        const collapsedText = sheet.textContent || '';
+        app.toggleSheetExpanded(true);
+        await sleep(120);
+        const expandedText = sheet.textContent || '';
+        enemyInfo = {
+          selected: app.state.selectedUnitId === enemy.id,
+          collapsedText: collapsedText.slice(0, 400),
+          expandedText: expandedText.slice(0, 600),
+          honestCollapsed: /Опознание:/.test(collapsedText) && /Сенсор:/.test(collapsedText) && /Давность:/.test(collapsedText) && /BDA:/.test(collapsedText),
+          honestExpanded: /Опознание:/.test(expandedText) && /BDA:/.test(expandedText),
+          leakCollapsed: /БК|Морал|Топлив|Без приказа/.test(collapsedText),
+          leakExpanded: /БК|Морал|Топлив|Без приказа/.test(expandedText),
+          queue: !!sheet.querySelector('[data-ux="orderQueue"]'),
+        };
+        app.toggleSheetExpanded(false);
+        app.state.fowEnabled = prevFow;
+      }
+      app.selectUnit(friendly.id);
+      await sleep(80);
+      return { collapsedH, bars, hiddenWhenNone, enemyInfo };
+    })()`);
+    if (width <= 768) {
+      assert(mobCard.collapsedH <= 96 && mobCard.bars === 4, `${label}: collapsed friendly card too tall ${JSON.stringify(mobCard)}`);
+    }
+    assert(mobCard.hiddenWhenNone, `${label}: bottom card/hint visible with no selection ${JSON.stringify(mobCard)}`);
+    assert(mobCard.enemyInfo && mobCard.enemyInfo.selected && mobCard.enemyInfo.honestCollapsed && mobCard.enemyInfo.honestExpanded && !mobCard.enemyInfo.leakCollapsed && !mobCard.enemyInfo.leakExpanded && !mobCard.enemyInfo.queue,
+      `${label}: enemy card leaks internal intel or lacks honest intel ${JSON.stringify(mobCard.enemyInfo)}`);
+    console.log(`PASS  Chrome ${label}: mobile card ${mobCard.collapsedH}px collapsed, hidden when none selected, enemy card FOW-honest`);
+
+    }
+
+
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 

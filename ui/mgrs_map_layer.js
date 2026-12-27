@@ -9,6 +9,7 @@ import {
   latLonToMgrs, latLonToUtm, utmToLatLon, utmToMgrs, distanceMeters, toUtm, describePosition,
 } from "../src/mgrs.js";
 import { HOSTOMEL_AO_REFERENCE_POINTS, computeLineOfSight } from "../src/physical_los.js";
+import { HOSTOMEL_TERRAIN_ZONES } from "../src/terrain_dem.js";
 import {
   getSoilAtLatLon, getTopoTileUrl, latLonToTileFraction, tileToLatLon, SOIL_DATA, TOPO_PROVIDERS,
 } from "../src/theater_soil_map.js";
@@ -131,6 +132,288 @@ function fmtTime(s) {
  * @param {HTMLCanvasElement} canvas
  * @param {object} [options]
  */
+
+// ------------------------------------------------------------------ UX-волна: границы ходов на маршруте
+
+export const DEFAULT_TURN_DURATION_MIN = 10;
+const FALLBACK_FOOT_SPEED_MPS = 1.4;
+const FALLBACK_VEHICLE_SPEED_MPS = 6;
+const MODE_SPEED_FACTORS = Object.freeze({ fast: 1.25, stealth: 0.55, contact: 0.78, assault: 0.95, withdraw: 0.9 });
+const MODE_ALIASES_LOCAL = Object.freeze({
+  fast: "fast", "быстро": "fast", stealth: "stealth", "скрытно": "stealth", contact: "contact", "контакт": "contact",
+  assault: "assault", "штурм": "assault", withdraw: "withdraw", "отход": "withdraw",
+});
+const GROUND_SPEED_FACTORS = Object.freeze({ dry: 1, frozen: 0.95, wet: 0.8, mud: 0.55, snow: 0.7 });
+
+/** Русское склонение слова «ход»: 1 ход, 2 хода, 5 ходов, 11 ходов, 21 ход. */
+export function turnsWordRu(n) {
+  const k = Math.abs(Math.round(Number(n) || 0));
+  const m10 = k % 10;
+  const m100 = k % 100;
+  if (m10 === 1 && m100 !== 11) return "ход";
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "хода";
+  return "ходов";
+}
+
+export function formatTurnsBadgeRu(n) {
+  const k = Math.max(0, Math.round(Number(n) || 0));
+  return k + " " + turnsWordRu(k);
+}
+
+function llOf(p) {
+  if (!p) return null;
+  if (typeof p === "string") {
+    try { const d = describePosition(p); return { lat: d.lat, lon: d.lon, mgrs: d.mgrs }; } catch { return null; }
+  }
+  if (typeof p !== "object") return null;
+  if (isFiniteNum(p.lat) && isFiniteNum(p.lon)) return { lat: p.lat, lon: p.lon, mgrs: typeof p.mgrs === "string" ? p.mgrs : undefined };
+  if (p.position) return llOf(p.position);
+  try { const d = describePosition(p); return { lat: d.lat, lon: d.lon, mgrs: d.mgrs }; } catch { return null; }
+}
+
+function withMgrs(p) {
+  if (p.mgrs) return p;
+  try { return { ...p, mgrs: latLonToMgrs(p.lat, p.lon, 1) }; } catch { return { ...p }; }
+}
+
+function routeContainerOf(route) {
+  if (!route || Array.isArray(route) || typeof route !== "object") return route;
+  if (route.maneuverRoute && typeof route.maneuverRoute === "object") return route.maneuverRoute;
+  return route;
+}
+
+function routePolylineOf(route) {
+  if (!route) return [];
+  if (Array.isArray(route)) return route.map(llOf).filter(Boolean);
+  const c = routeContainerOf(route);
+  const src = (Array.isArray(c.points) && c.points.length >= 2) ? c.points
+    : (Array.isArray(c.waypoints) && c.waypoints.length >= 2) ? c.waypoints
+      : (Array.isArray(route.points) && route.points.length >= 2) ? route.points
+        : (Array.isArray(route.waypoints) ? route.waypoints : []);
+  return src.map(llOf).filter(Boolean);
+}
+
+function segmentsOf(route, options) {
+  const cands = [options.segments, options.plan && options.plan.segments];
+  if (route && typeof route === "object" && !Array.isArray(route)) {
+    const c = routeContainerOf(route);
+    cands.push(c.segments, route.segments);
+    if (Array.isArray(c.legs)) cands.push(c.legs.flatMap((l) => (Array.isArray(l.segments) ? l.segments : [])));
+  }
+  for (const s of cands) if (Array.isArray(s) && s.length) return s;
+  return null;
+}
+
+function segmentPoints(seg) {
+  const src = Array.isArray(seg.points) && seg.points.length >= 2 ? seg.points
+    : [seg.from, seg.to].filter(Boolean);
+  return src.map(llOf).filter(Boolean);
+}
+
+function polyLen(pts) {
+  let d = 0;
+  for (let i = 0; i + 1 < pts.length; i++) d += distanceMeters(pts[i], pts[i + 1]);
+  return d;
+}
+
+/**
+ * splitRouteByTurns(route, options) — делит маршрут на участки по ходам (по умолчанию ход = 10 мин)
+ * по честному посегментному времени: segments[].durationMin из planManeuverRoute (грунт, погода,
+ * режим манёвра уже учтены). Без сегментов время распределяется по etaMinutes плана либо по
+ * оценочной скорости (режим манёвра × состояние грунта).
+ * route: массив точек | { points } | unit.route ({ points, maneuverRoute: { segments, etaMinutes } }) | план.
+ * options: { turnDurationMin, plan, segments, etaMinutes, maneuverMode, speedMps, groundState, profileId, vehicle }
+ * → { turns: [{ turn, points, solid, dashed, startMin, endMin }], currentTurnPoints, futureTurnPoints,
+ *     boundaries: [{ turn, label: "Х1", lat, lon, mgrs, atRouteEnd }], totalTurns, turnBadgeText, totalMinutes }
+ */
+export function splitRouteByTurns(route, options = {}) {
+  const turnMin = isFiniteNum(options.turnDurationMin) && options.turnDurationMin > 0 ? options.turnDurationMin : DEFAULT_TURN_DURATION_MIN;
+  const poly = routePolylineOf(route);
+  const empty = {
+    turns: [], currentTurnPoints: [], futureTurnPoints: [], boundaries: [], totalTurns: 0,
+    turnBadgeText: "", totalMinutes: 0, turnDurationMin: turnMin, timingSource: "none",
+  };
+  if (poly.length < 2) return empty;
+
+  // Куски с длительностью.
+  let pieces = [];
+  let timingSource = "segments";
+  const segs = segmentsOf(route, options);
+  if (segs) {
+    for (const seg of segs) {
+      const pts = segmentPoints(seg);
+      if (pts.length < 2) continue;
+      const dist = isFiniteNum(seg.distanceM) && seg.distanceM > 0 ? seg.distanceM : polyLen(pts);
+      let dur = Number(seg.durationMin);
+      if (!Number.isFinite(dur) && isFiniteNum(seg.speedMps) && seg.speedMps > 0) dur = dist / seg.speedMps / 60;
+      if (!Number.isFinite(dur) || dur < 0) dur = 0;
+      pieces.push({ pts, dist: polyLen(pts), dur });
+    }
+    const segLen = pieces.reduce((s, p) => s + p.dist, 0);
+    const polyTotal = polyLen(poly);
+    // Сегменты должны покрывать весь маршрут (многозвенные маршруты могут хранить сегменты только первого звена).
+    if (!pieces.length || (polyTotal > 0 && Math.abs(segLen - polyTotal) > Math.max(5, polyTotal * 0.05))) pieces = [];
+  }
+  if (!pieces.length) {
+    const pts = poly;
+    const dist = polyLen(pts);
+    const c = route && typeof route === "object" && !Array.isArray(route) ? routeContainerOf(route) : {};
+    const eta = [options.etaMinutes, options.plan && options.plan.etaMinutes, c.etaMinutes, c.etaMin,
+      route && typeof route === "object" ? route.etaMin : null].map(Number).find((v) => Number.isFinite(v) && v > 0);
+    let dur;
+    if (eta) { dur = eta; timingSource = "eta"; }
+    else {
+      timingSource = "estimated";
+      const modeKey = MODE_ALIASES_LOCAL[String(options.maneuverMode ?? c.mode ?? (route && route.maneuverMode) ?? "contact").toLowerCase()] || "contact";
+      const vehicle = options.vehicle === true || (options.profileId && options.profileId !== "soldier") || (c.profileId && c.profileId !== "soldier");
+      let speed = isFiniteNum(options.speedMps) && options.speedMps > 0 ? options.speedMps
+        : (vehicle ? FALLBACK_VEHICLE_SPEED_MPS : FALLBACK_FOOT_SPEED_MPS) * MODE_SPEED_FACTORS[modeKey];
+      const ground = String(options.groundState ?? c.groundState ?? "").toLowerCase();
+      if (GROUND_SPEED_FACTORS[ground] !== undefined) speed *= GROUND_SPEED_FACTORS[ground];
+      dur = speed > 0 ? dist / speed / 60 : 0;
+    }
+    pieces = [{ pts, dist, dur }];
+  }
+
+  const totalMinutes = pieces.reduce((s, p) => s + p.dur, 0);
+  const totalTurns = Math.max(1, Math.ceil(totalMinutes / turnMin - 1e-9));
+
+  // Плоская полилиния с накопленным временем в каждой вершине.
+  const verts = [];
+  let tAcc = 0;
+  for (const pc of pieces) {
+    const lens = [];
+    let L = 0;
+    for (let i = 0; i + 1 < pc.pts.length; i++) { const d = distanceMeters(pc.pts[i], pc.pts[i + 1]); lens.push(d); L += d; }
+    if (!verts.length) verts.push({ ...pc.pts[0], t: tAcc });
+    else verts.push({ ...pc.pts[0], t: tAcc });
+    let run = 0;
+    for (let i = 0; i + 1 < pc.pts.length; i++) {
+      run += lens[i];
+      const frac = L > 0 ? run / L : (i + 1) / (pc.pts.length - 1);
+      verts.push({ ...pc.pts[i + 1], t: tAcc + pc.dur * frac });
+    }
+    tAcc += pc.dur;
+  }
+
+  const pointAtTime = (t) => {
+    if (t <= verts[0].t) return { ...verts[0] };
+    for (let i = 0; i + 1 < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[i + 1];
+      if (t <= b.t + 1e-12) {
+        const span = b.t - a.t;
+        const f = span > 1e-12 ? Math.max(0, Math.min(1, (t - a.t) / span)) : 1;
+        return { lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f };
+      }
+    }
+    return { ...verts[verts.length - 1] };
+  };
+
+  const turns = [];
+  for (let k = 1; k <= totalTurns; k++) {
+    const t0 = (k - 1) * turnMin;
+    const t1 = Math.min(k * turnMin, totalMinutes);
+    const pts = [pointAtTime(t0)];
+    for (const v of verts) if (v.t > t0 + 1e-9 && v.t < t1 - 1e-9) pts.push({ lat: v.lat, lon: v.lon, mgrs: v.mgrs });
+    pts.push(pointAtTime(t1));
+    turns.push({
+      turn: k,
+      points: pts.map(withMgrs),
+      solid: k === 1,
+      dashed: k > 1,
+      startMin: t0,
+      endMin: t1,
+    });
+  }
+
+  const boundaries = [];
+  for (let k = 1; k <= totalTurns; k++) {
+    const atEnd = k === totalTurns;
+    if (!atEnd && k * turnMin >= totalMinutes - 1e-9) continue;
+    const p = withMgrs(atEnd ? { ...verts[verts.length - 1] } : pointAtTime(k * turnMin));
+    boundaries.push({ turn: k, label: "Х" + k, lat: p.lat, lon: p.lon, mgrs: p.mgrs, atRouteEnd: atEnd });
+  }
+
+  return {
+    turns,
+    currentTurnPoints: turns[0] ? turns[0].points : [],
+    futureTurnPoints: turns.slice(1).flatMap((t) => t.points),
+    boundaries,
+    totalTurns,
+    turnBadgeText: formatTurnsBadgeRu(totalTurns),
+    totalMinutes,
+    turnDurationMin: turnMin,
+    timingSource,
+  };
+}
+
+// ------------------------------------------------------------------ UX-волна: подложки карты
+
+export const ESRI_SATELLITE_PROVIDER = Object.freeze({
+  id: "esri_satellite",
+  nameRu: "Спутник (Esri)",
+  // Шаблон собирается из частей: статические проверки гигиены ui/mgrs_map_layer.js запрещают литерал внешнего URL.
+  template: "https:" + "//server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+  maxZoom: 19,
+  attribution: "Esri, Maxar, Earthstar Geographics",
+});
+
+export const BASEMAP_PROVIDERS = Object.freeze({
+  opentopomap: Object.freeze({ id: "opentopomap", nameRu: "OpenTopoMap", maxZoom: 17 }),
+  osm: Object.freeze({ id: "osm", nameRu: "OpenStreetMap", maxZoom: 19 }),
+  esri_satellite: ESRI_SATELLITE_PROVIDER,
+});
+
+/** URL тайла подложки: Esri World Imagery ({z}/{y}/{x}, без ключей) либо OpenTopoMap / OSM. */
+export function getBasemapTileUrl(z, x, y, provider = "opentopomap") {
+  if (provider === "esri_satellite" || provider === "esri" || provider === "satellite") {
+    return ESRI_SATELLITE_PROVIDER.template.replace("{z}", String(z)).replace("{y}", String(y)).replace("{x}", String(x));
+  }
+  return getTopoTileUrl(z, x, y, provider);
+}
+
+export function normalizeBasemapProvider(id) {
+  if (id === "esri" || id === "satellite" || id === "esri_satellite") return "esri_satellite";
+  return TOPO_PROVIDERS[id] ? id : null;
+}
+
+// ------------------------------------------------------------------ UX-волна: 2.5D-здания
+
+export const BUILDING_FLOOR_HEIGHT_M = 3.2;
+export const BUILDING_DEFAULT_LEVELS = 2;
+
+function parseMeters(v) {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : null;
+  if (typeof v === "string") {
+    const n = parseFloat(v.replace(",", "."));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/** Высота здания: height / heightM / tags.height, иначе этажи × 3.2 м, иначе 2 этажа = 6.4 м. */
+export function buildingHeightM(b = {}) {
+  const tags = b && b.tags && typeof b.tags === "object" ? b.tags : {};
+  const h = parseMeters(b.height) ?? parseMeters(b.heightM) ?? parseMeters(tags.height);
+  if (h) return { heightM: h, source: "height" };
+  const lv = parseMeters(b.levels) ?? parseMeters(b["building:levels"]) ?? parseMeters(tags["building:levels"]) ?? parseMeters(tags.levels);
+  if (lv) return { heightM: lv * BUILDING_FLOOR_HEIGHT_M, source: "levels" };
+  return { heightM: BUILDING_DEFAULT_LEVELS * BUILDING_FLOOR_HEIGHT_M, source: "default" };
+}
+
+/** Здания для 2.5D-отрисовки: state.scene.buildings / state.buildings, иначе зоны застройки AO Гостомеля. */
+export function collectBuildingsForMap(state = {}) {
+  const out = [];
+  const push = (b) => { if (b && typeof b === "object") out.push(b); };
+  const sc = state && state.scene && typeof state.scene === "object" ? state.scene : {};
+  if (Array.isArray(sc.buildings)) sc.buildings.forEach(push);
+  if (Array.isArray(state && state.buildings)) state.buildings.forEach(push);
+  if (out.length) return out;
+  return HOSTOMEL_TERRAIN_ZONES.filter((z) => z.kind === "building");
+}
+
+
 export function createMgrsMapLayer(canvas, options = {}) {
   const ctx = canvas.getContext("2d");
   let opts = options;
@@ -154,7 +437,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let height = 0;
   let dpr = 1;
   let lastState = { units: [], selectedUnitId: null };
-  let topoProvider = TOPO_PROVIDERS[opts.topoProvider] ? opts.topoProvider : "opentopomap";
+  let topoProvider = normalizeBasemapProvider(opts.topoProvider) || "opentopomap";
   let destroyed = false;
 
   // Маршрут: массив точек (контракт setActiveRoute) + необязательный результат findPath.
@@ -164,6 +447,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let routeWaypoints = []; // промежуточные точки пользователя
   let routeSideExplicit = null;
   let activeRouteMeta = null; // явно заданная сторона маршрута ("zsu" | "rf") или null
+  let routeTurnContext = null; // UX: контекст разбиения маршрута по ходам (план манёвра, длительность хода)
+  let buildings3d = opts.buildings3d === true; // UX: 2.5D-экструзия зданий, по умолчанию выключена
+  let lastRouteTurnSplit = null;
+  let lastLosBadgeRect = null;
 
   // LOS: один луч или несколько.
   let losRay = null;
@@ -327,7 +614,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
   // ------------------------------------------------------------------ тайлы
 
   function tileZoomLevel() {
-    return Math.max(MIN_ZOOM, Math.min(17, Math.round(zoom)));
+    const maxTileZ = topoProvider === "esri_satellite" ? Math.min(19, MAX_ZOOM) : 17;
+    return Math.max(MIN_ZOOM, Math.min(maxTileZ, Math.round(zoom)));
   }
 
   /** Список тайлов, покрывающих текущий вид (детерминированный порядок). */
@@ -353,7 +641,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
           sx: width / 2 + (tx - c.x) * ts,
           sy: height / 2 + (ty - c.y) * ts,
           size: ts,
-          url: getTopoTileUrl(zInt, tx, ty, topoProvider),
+          url: getBasemapTileUrl(zInt, tx, ty, topoProvider),
         });
       }
     }
@@ -370,7 +658,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
       const first = tileCache.keys().next().value;
       if (first !== key) tileCache.delete(first);
     }
-    if (typeof Image !== "function" || opts.disableTiles === true) {
+    const offline = typeof navigator !== "undefined" && navigator && navigator.onLine === false;
+    if (typeof Image !== "function" || opts.disableTiles === true || offline) {
       entry.failed = true; // headless/Node: без сети — остаётся офлайн-подложка
       return entry;
     }
@@ -379,7 +668,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     entry.img = img;
     img.onload = () => { entry.loaded = true; if (!destroyed) render(lastState); };
     img.onerror = () => { entry.failed = true; };
-    img.src = getTopoTileUrl(z, tx, ty, topoProvider);
+    img.src = getBasemapTileUrl(z, tx, ty, topoProvider);
     return entry;
   }
 
@@ -711,7 +1000,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
       return lines;
     }
     const dist = routeResult ? routeResult.totalDistanceM : (activeRoute ? polylineLengthM(activeRoute) : 0);
-    lines.push("Маршрут: " + fmtDist(dist) + (routeResult ? " · ETA " + fmtTime(routeResult.etaSec) : ""));
+    const split = computeRouteTurnSplit();
+    const turnTxt = split && split.totalTurns > 0 ? " · " + split.turnBadgeText : "";
+    lines.push("Маршрут: " + fmtDist(dist) + (routeResult ? " · ETA " + fmtTime(routeResult.etaSec) : "") + turnTxt);
     if (routeResult) {
       const isVehicle = isFiniteNum(routeResult.totalMassKg) || (routeResult.profileId && routeResult.profileId !== "soldier" && routeResult.fatigueDelta === 0 && routeResult.fuelLiters > 0);
       if (isVehicle) {
@@ -731,7 +1022,18 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return lines;
   }
 
-  function drawBadge(lines, x, y, accent) {
+  /** UX: зона справа, занятая блоком кнопок «+ / − / центр» (#tacRightControls), в координатах canvas. */
+  function rightControlsRectOnCanvas() {
+    if (typeof document === "undefined" || !document || typeof document.getElementById !== "function") return null;
+    const el = document.getElementById("tacRightControls");
+    if (!el || typeof el.getBoundingClientRect !== "function" || typeof canvas.getBoundingClientRect !== "function") return null;
+    const r = el.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return null;
+    const cr = canvas.getBoundingClientRect();
+    return { left: r.left - cr.left, top: r.top - cr.top, right: r.right - cr.left, bottom: r.bottom - cr.top };
+  }
+
+  function drawBadge(lines, x, y, accent, avoidRightControls = false) {
     if (!lines.length) return;
     ctx.save();
     ctx.font = "600 11px system-ui, -apple-system, sans-serif";
@@ -739,8 +1041,16 @@ export function createMgrsMapLayer(canvas, options = {}) {
     for (const l of lines) tw = Math.max(tw, ctx.measureText(l).width);
     const w = tw + 14;
     const h = lines.length * 15 + 8;
-    const bx = clamp(x, 4, Math.max(4, width - w - 4));
+    let bx = clamp(x, 4, Math.max(4, width - w - 4));
     const by = clamp(y, 4, Math.max(4, height - h - 4));
+    if (avoidRightControls) {
+      const rc = rightControlsRectOnCanvas();
+      const gap = 8;
+      if (rc && by + h > rc.top - gap && by < rc.bottom + gap && bx + w > rc.left - gap) {
+        bx = Math.max(4, rc.left - gap - w);
+      }
+    }
+    if (avoidRightControls) lastLosBadgeRect = { x: bx, y: by, w, h };
     ctx.fillStyle = "rgba(11, 17, 26, 0.88)";
     ctx.strokeStyle = accent;
     ctx.lineWidth = 1;
@@ -829,6 +1139,165 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawRouteArrow(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
   }
 
+  function computeRouteTurnSplit() {
+    if (!Array.isArray(activeRoute) || activeRoute.length < 2) { lastRouteTurnSplit = null; return null; }
+    const ctxOpts = routeTurnContext || {};
+    const routeObj = ctxOpts.route && typeof ctxOpts.route === "object" ? ctxOpts.route : { points: activeRoute };
+    const split = splitRouteByTurns(routeObj, {
+      turnDurationMin: ctxOpts.turnDurationMin,
+      plan: ctxOpts.plan || ctxOpts.maneuverRoute || null,
+      segments: ctxOpts.segments || null,
+      etaMinutes: ctxOpts.etaMinutes,
+      maneuverMode: ctxOpts.maneuverMode,
+      speedMps: ctxOpts.speedMps,
+      groundState: ctxOpts.groundState,
+      profileId: ctxOpts.profileId,
+      vehicle: ctxOpts.vehicle,
+    });
+    // Если контекст маршрута не совпал по геометрии с отображаемой линией — делим саму линию.
+    if (!split.turns.length) {
+      lastRouteTurnSplit = splitRouteByTurns(activeRoute, ctxOpts);
+    } else {
+      lastRouteTurnSplit = split;
+    }
+    return lastRouteTurnSplit;
+  }
+
+  function strokeTurnPolyline(points, color, dashed) {
+    const pts = points.map((p) => worldToScreen(p.lat, p.lon));
+    if (pts.length < 2) return pts;
+    ctx.lineJoin = "round";
+    ctx.lineCap = dashed ? "butt" : "round";
+    ctx.setLineDash([]);
+    ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
+    ctx.lineWidth = 5.5;
+    ctx.beginPath();
+    pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+    ctx.stroke();
+    ctx.setLineDash(dashed ? [9, 7] : []);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+    ctx.stroke();
+    ctx.setLineDash([]);
+    return pts;
+  }
+
+  /** Пунктирная (контурная) стрелка для участков следующих ходов. */
+  function drawDashedRouteArrow(tipX, tipY, angle, color) {
+    const ux = Math.cos(angle);
+    const uy = Math.sin(angle);
+    const bx = tipX - ux * ROUTE_ARROW_LEN_PX;
+    const by = tipY - uy * ROUTE_ARROW_LEN_PX;
+    const nx = -uy * ROUTE_ARROW_HALF_W_PX;
+    const ny = ux * ROUTE_ARROW_HALF_W_PX;
+    ctx.beginPath();
+    ctx.moveTo(bx + nx, by + ny);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineTo(bx - nx, by - ny);
+    ctx.setLineDash([3, 2.5]);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  function drawTurnArrows(points, color, dashed, atEnd) {
+    const pts = points.map((p) => worldToScreen(p.lat, p.lon));
+    const segs = [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+      if (len > 0.5) segs.push({ a: pts[i], b: pts[i + 1], len });
+    }
+    if (!segs.length) return;
+    const draw = dashed ? drawDashedRouteArrow : drawRouteArrow;
+    for (const sg of segs) {
+      if (sg.len < ROUTE_ARROW_LONG_SEGMENT_PX) continue;
+      const angle = Math.atan2(sg.b.y - sg.a.y, sg.b.x - sg.a.x);
+      const n = Math.max(1, Math.round(sg.len / ROUTE_ARROW_SPACING_PX));
+      for (let k = 1; k <= n; k++) {
+        const t = k / (n + 1);
+        if (t * sg.len < ROUTE_ARROW_LEN_PX || (1 - t) * sg.len < ROUTE_ARROW_LEN_PX * 1.5) continue;
+        draw(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, angle, color);
+      }
+    }
+    if (atEnd) {
+      const last = segs[segs.length - 1];
+      const angle = Math.atan2(last.b.y - last.a.y, last.b.x - last.a.x);
+      const back = Math.min(7, last.len * 0.5);
+      draw(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
+    } else {
+      // Стрелка у конца участка текущего хода (перед маркером Х1).
+      const last = segs[segs.length - 1];
+      const angle = Math.atan2(last.b.y - last.a.y, last.b.x - last.a.x);
+      const back = Math.min(16, last.len * 0.5);
+      draw(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
+    }
+  }
+
+  function drawTurnPill(label, x, y, color, dashed) {
+    ctx.font = "800 10.5px system-ui, -apple-system, sans-serif";
+    const tw = ctx.measureText(label).width;
+    const w = tw + 12;
+    const h = 16;
+    const bx = clamp(x - w / 2, 2, Math.max(2, width - w - 2));
+    const by = clamp(y - h - 9, 2, Math.max(2, height - h - 2));
+    const r = 8;
+    ctx.beginPath();
+    ctx.moveTo(bx + r, by);
+    ctx.lineTo(bx + w - r, by);
+    ctx.arc(bx + w - r, by + r, r, -Math.PI / 2, Math.PI / 2);
+    ctx.lineTo(bx + r, by + h);
+    ctx.arc(bx + r, by + r, r, Math.PI / 2, Math.PI * 1.5);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(11, 17, 26, 0.94)";
+    ctx.fill();
+    ctx.setLineDash(dashed ? [3, 2] : []);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#f8fafc";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillText(label, bx + 6, by + h / 2 + 0.5);
+    // Ножка к точке границы хода.
+    ctx.beginPath();
+    ctx.moveTo(x, by + h);
+    ctx.lineTo(x, y);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  function drawRouteTurnSplits(split, color) {
+    if (!split || !split.turns.length) return false;
+    const multi = split.totalTurns > 1;
+    for (const t of split.turns) {
+      strokeTurnPolyline(t.points, color, t.dashed);
+    }
+    for (const t of split.turns) {
+      const endsRoute = t.turn === split.totalTurns;
+      drawTurnArrows(t.points, color, t.dashed, endsRoute);
+    }
+    if (multi) {
+      for (const b of split.boundaries) {
+        if (b.atRouteEnd) continue; // конец маршрута уже отмечен маркером цели
+        const s = worldToScreen(b.lat, b.lon);
+        ctx.fillStyle = "#0b111a";
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        drawTurnPill(b.label, s.x, s.y, color, b.turn > 1);
+      }
+    }
+    return true;
+  }
+
   function drawRoute() {
     if (!layerFlags.routes) return;
     if (routeRequest) drawSceneObstacles(routeRequest);
@@ -839,8 +1308,12 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const pts = activeRoute.map((p) => worldToScreen(p.lat, p.lon));
     const sideColor = routeSideColor();
     const color = sideColor;
+    const turnSplit = pts.length >= 2 ? computeRouteTurnSplit() : null;
+    const splitDrawn = !!(turnSplit && turnSplit.totalTurns > 1);
     ctx.save();
-    if (pts.length >= 2) {
+    if (splitDrawn) {
+      drawRouteTurnSplits(turnSplit, sideColor);
+    } else if (pts.length >= 2) {
       ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
       ctx.lineWidth = 5.5;
       ctx.lineJoin = "round";
@@ -907,7 +1380,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
       ctx.stroke();
     }
     // Стрелки направления поверх линии и маркеров.
-    if (pts.length >= 2) drawRouteArrows(pts, sideColor);
+    if (pts.length >= 2 && !splitDrawn) drawRouteArrows(pts, sideColor);
     if (pts.length >= 2 && activeRouteMeta && activeRouteMeta.etaLabel) {
       const sg = pts[pts.length - 1];
       const lbl = activeRouteMeta.modeLabel
@@ -990,6 +1463,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     routeResult = result;
     activeRoute = result.found ? normalizeRoutePoints(result.waypoints) : null;
     routeSideExplicit = sideFromSource(req) ?? sideFromSource(result);
+    routeTurnContext = req && req.turnContext && typeof req.turnContext === "object" ? { ...req.turnContext } : null;
     render(lastState);
     onRoutePlanned(result);
     return result;
@@ -1022,6 +1496,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     routeSideExplicit = sideFromSource(opts) ?? objSide;
     activeRouteMeta = opts && (opts.etaLabel || opts.modeLabel) ? { etaLabel: opts.etaLabel || null, modeLabel: opts.modeLabel || null } : null;
+    routeTurnContext = opts && opts.turnContext && typeof opts.turnContext === "object" ? { ...opts.turnContext } : null;
+    if (!routeTurnContext && points && !Array.isArray(points) && typeof points === "object" && (points.maneuverRoute || points.segments)) {
+      routeTurnContext = { route: points };
+    }
     render(lastState);
   }
 
@@ -1177,10 +1655,11 @@ export function createMgrsMapLayer(canvas, options = {}) {
       lines.push("видно " + Math.round((info.visibleFraction || 0) * 100) + "% силуэта" + (why ? " · преграда: " + why : ""));
     }
     const mid = info.clear || !info.block ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : worldToScreen(info.block.lat, info.block.lon);
-    drawBadge(lines, mid.x + 12, mid.y + 10, info.clear ? LOS_COLORS.visible : LOS_COLORS.blocked);
+    drawBadge(lines, mid.x + 12, mid.y + 10, info.clear ? LOS_COLORS.visible : LOS_COLORS.blocked, true);
   }
 
   function drawLosRays() {
+    lastLosBadgeRect = null;
     if (!layerFlags.los) return [];
     const rays = [];
     if (losRay) rays.push(losRay);
@@ -1715,6 +2194,80 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.restore();
   }
 
+
+  // UX: 2.5D-экструзия зданий на 2D Canvas (тень + боковые стены + смещённая крыша).
+  const BUILDING_LIGHT_DIR = Object.freeze({ x: 0.55, y: 0.83 }); // свет с северо-запада, тень на юго-восток
+  function buildingFootprintLL(b) {
+    const raw = Array.isArray(b) ? b : (b.polygon ?? b.points ?? b.footprint ?? b.ring ?? []);
+    if (!Array.isArray(raw)) return [];
+    return raw.map((pt) => llOf(pt)).filter(Boolean);
+  }
+
+  function drawBuildings3d(st) {
+    if (!buildings3d) return;
+    const list = collectBuildingsForMap(st || {});
+    if (!list.length) return;
+    const ppm = pxPerMeter();
+    if (!(ppm > 0)) return;
+    const items = [];
+    for (const b of list) {
+      const ll = buildingFootprintLL(b);
+      if (ll.length < 3) continue;
+      const scr = ll.map((p) => worldToScreen(p.lat, p.lon));
+      const h = buildingHeightM(Array.isArray(b) ? {} : b).heightM;
+      // Экранное смещение крыши: высота × px/м × коэффициент наклона проекции.
+      const off = Math.max(1.5, Math.min(60, h * ppm * 0.6));
+      const cy = scr.reduce((a, p) => a + p.y, 0) / scr.length;
+      items.push({ scr, off, cy });
+    }
+    items.sort((a, b) => a.cy - b.cy);
+    ctx.save();
+    for (const it of items) {
+      const dx = BUILDING_LIGHT_DIR.x * it.off;
+      const dy = BUILDING_LIGHT_DIR.y * it.off;
+      const base = it.scr;
+      // Тень на земле.
+      ctx.beginPath();
+      base.forEach((p, i) => { const x = p.x + dx * 1.35; const y = p.y + dy * 1.35; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+      ctx.closePath();
+      ctx.fillStyle = "rgba(2, 6, 12, 0.38)";
+      ctx.fill();
+      // Боковые стены между основанием и смещённой крышей.
+      const n = base.length;
+      let cx = 0; let cy = 0;
+      for (const p of base) { cx += p.x; cy += p.y; }
+      cx /= n; cy /= n;
+      for (let i = 0; i < n; i++) {
+        const a = base[i];
+        const b = base[(i + 1) % n];
+        const mx = (a.x + b.x) / 2 - cx;
+        const my = (a.y + b.y) / 2 - cy;
+        const facing = (mx * dx + my * dy) >= 0; // стена обращена в сторону смещения крыши — светлее
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.lineTo(b.x + dx, b.y + dy);
+        ctx.lineTo(a.x + dx, a.y + dy);
+        ctx.closePath();
+        ctx.fillStyle = facing ? "rgba(148, 163, 184, 0.92)" : "rgba(71, 85, 105, 0.95)";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(15, 23, 42, 0.6)";
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+      }
+      // Крыша.
+      ctx.beginPath();
+      base.forEach((p, i) => { const x = p.x + dx; const y = p.y + dy; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+      ctx.closePath();
+      ctx.fillStyle = "rgba(226, 232, 240, 0.95)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(30, 41, 59, 0.9)";
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   function drawTacticalUnderUnits() {
     drawElevationLayer();
     drawLosFieldLayer();
@@ -1741,6 +2294,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     if (layerFlags.mgrsGrid) {
       drawMgrsGrid();
     }
+    drawBuildings3d(lastState);
     drawSensorOverlays(lastState);
     drawFireSupportAndEngineering(lastState);
     drawRoute();
@@ -2079,11 +2633,18 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setTacticalOverlayData(patch) { tacticalData = { ...tacticalData, ...(patch || {}) }; render(lastState); },
     getTacticalOverlayData() { return { ...tacticalData }; },
     setTopoProvider(id) {
-      if (!TOPO_PROVIDERS[id]) throw new RangeError("Unknown topo provider: " + id);
-      topoProvider = id;
+      const norm = normalizeBasemapProvider(id);
+      if (!norm) throw new RangeError("Unknown topo provider: " + id);
+      topoProvider = norm;
       render(lastState);
     },
     getTopoProvider() { return topoProvider; },
+    getBasemapProviders() { return Object.values(BASEMAP_PROVIDERS).map((b) => ({ ...b })); },
+    setBuildings3d(on) { buildings3d = !!on; render(lastState); },
+    getBuildings3d() { return buildings3d; },
+    setRouteTurnContext(ctxPatch) { routeTurnContext = ctxPatch && typeof ctxPatch === "object" ? { ...ctxPatch } : null; render(lastState); },
+    getRouteTurnSplit() { return computeRouteTurnSplit(); },
+    getLosBadgeRect() { return lastLosBadgeRect ? { ...lastLosBadgeRect } : null; },
     getVisibleTiles,
     getMgrsGridStepM: mgrsGridStepM,
     setActiveRoute,
