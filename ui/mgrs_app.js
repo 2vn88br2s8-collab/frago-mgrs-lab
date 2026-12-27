@@ -16,6 +16,98 @@ import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedica
 import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
 import { getSoilAtLatLon } from "../src/theater_soil_map.js";
 
+// Единый светло-голубой цвет всех дружественных подразделений ЗСУ (APP-6D friendly stroke).
+export const FRIENDLY_COLOR = "#93c5fd";
+export const HOSTILE_COLOR = "#fca5a5";
+
+/** Допустимые значения unit.tacticalAction (null — действие не назначено). */
+export const TACTICAL_ACTIONS = Object.freeze([
+  "attack_by_fire",
+  "ambush",
+  "support_by_fire",
+  "defend",
+  "assault",
+  "block",
+  "suppress",
+  "recon",
+  "withdraw",
+]);
+
+export const TACTICAL_ACTION_LABELS_RU = Object.freeze({
+  attack_by_fire: "Атака огнём",
+  ambush: "Засада",
+  support_by_fire: "Поддержка огнём",
+  defend: "Оборона",
+  assault: "Штурм",
+  block: "Блокирование",
+  suppress: "Подавление",
+  recon: "Разведка",
+  withdraw: "Отход",
+});
+
+// Приказы неизменённого радиального меню → тактическое действие подразделения.
+const RADIAL_TO_TACTICAL_ACTION = Object.freeze({
+  maneuver_assault: "assault",
+  maneuver_withdraw: "withdraw",
+  maneuver_contact: "recon",
+  fire_target: "attack_by_fire",
+  fire_prep: "support_by_fire",
+  fire_jfs: "suppress",
+  def_stealth: "ambush",
+  def_combat: "defend",
+  def_dig: "defend",
+  def_mines: "block",
+});
+
+function isSoldierDead(s) {
+  return !s || s.alive === false || s.statuses?.casualtyStatus === "dead" || s.statuses?.consciousness === "dead";
+}
+
+/** Боеспособный санинструктор: жив, в сознании и не выведен из строя тяжёлым ранением. */
+function isAbleBodied(s) {
+  if (isSoldierDead(s)) return false;
+  const st = s.statuses || {};
+  if (st.consciousness && st.consciousness !== "conscious") return false;
+  if (st.casualtyStatus === "wounded_incapacitated") return false;
+  if (st.canAssistSquad === false) return false;
+  return true;
+}
+
+function clsChargesOf(s) {
+  const n = Number(s?.equipment?.clsBag?.chargesRemaining);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Санинструктор для CLS: сначала в самом подразделении, затем в других подразделениях той же стороны.
+ * Приоритет — боеспособный медик с оставшимися зарядами CLS bag.
+ * Если таких нет — любой медик с CLS bag (модель вернёт cls_bag_depleted), иначе null.
+ */
+export function findClsProvider(unit, state) {
+  const pools = [];
+  const medicsOf = (u) => {
+    const list = Array.isArray(u?.soldiers) ? [...u.soldiers] : [];
+    if (u?.medic) list.push(u.medic);
+    return list.filter((s) => s && (s.isPlatoonMedic || s.equipment?.clsBag) && s.equipment?.clsBag);
+  };
+  pools.push(medicsOf(unit));
+  const others = [];
+  for (const u of state?.units || []) {
+    if (!u || u === unit || (unit?.id && u.id === unit.id)) continue;
+    if (unit?.side && u.side !== unit.side) continue;
+    others.push(...medicsOf(u));
+  }
+  pools.push(others);
+  for (const pool of pools) {
+    const m = pool.find((s) => isAbleBodied(s) && clsChargesOf(s) > 0);
+    if (m) return m;
+  }
+  for (const pool of pools) {
+    if (pool.length) return pool[0];
+  }
+  return null;
+}
+
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -40,14 +132,27 @@ function buildInitialState() {
     seed: 202,
   });
 
-  const zsuSoldiers = (zsuPlatoon.soldiers || []).slice(0, 8);
-  const zsuReconSoldiers = (zsuPlatoon.soldiers || []).slice(8, 13);
+  // Механизированный взвод ЗСУ делится на 3 отделения (а не на 2 подгруппы).
+  // Управление взвода (включая санинструктора с CLS bag) входит в 1-е отделение;
+  // 2-е и 3-е отделения получают помощь CLS через поиск санинструктора на той же стороне.
+  const zsuAll = zsuPlatoon.soldiers || [];
+  const bySquad = (...ids) => zsuAll.filter((s) => ids.includes(s.squadId));
+  const zsuSquad1 = bySquad("hq", "sq1");
+  const zsuSquad2 = bySquad("sq2");
+  const zsuSquad3 = bySquad("sq3");
   const rfSoldiers = (rfPlatoon.soldiers || []).slice(0, 8);
 
-  // Одно лёгкое ранение для демонстрации IFAK/CLS в карточке бойцов
-  if (zsuSoldiers[1]) {
-    inflictWound(zsuSoldiers[1], { severity: "light", location: "arm", woundType: "shrapnel" });
-    refreshSoldierMedicalState(zsuSoldiers[1]);
+  // Лёгкие ранения у обычных бойцов для демонстрации IFAK/CLS в карточке бойцов
+  // (по одному во 2-м и 3-м отделениях — сквозной поток CLS 2/2 → 1/2 → 0/2).
+  const demoWounded = [
+    zsuSquad1.find((s) => !s.isPlatoonMedic && s.billetId === "platoon_sergeant"),
+    zsuSquad2.find((s) => s.billetId === "rifleman"),
+    zsuSquad3.find((s) => s.billetId === "rifleman"),
+  ];
+  for (const s of demoWounded) {
+    if (!s) continue;
+    inflictWound(s, { severity: "light", location: "arm", woundType: "shrapnel" });
+    refreshSoldierMedicalState(s);
   }
 
   const mkUnit = (id, name, shortName, side, lat, lon, soldiers) => {
@@ -63,12 +168,17 @@ function buildInitialState() {
       suppression: 0,
       ammoPct: 100,
       soldiers,
+      // Единый цвет стороны: все дружественные отделения ЗСУ — один светло-голубой.
+      color: side === "rf" ? HOSTILE_COLOR : FRIENDLY_COLOR,
+      // Текущее тактическое действие (для знаков @MAPSIGNS): null = не назначено.
+      tacticalAction: null,
     };
   };
 
   const units = [
-    mkUnit("zsu_1sq", "1-е мех. отделение (ЗСУ)", "1-е ЗСУ", "zsu", zsuAnchor.lat, zsuAnchor.lon, zsuSoldiers),
-    mkUnit("zsu_recon", "Разведгруппа (ЗСУ)", "Разведка", "zsu", zsuAnchor.lat + 0.0012, zsuAnchor.lon + 0.0016, zsuReconSoldiers),
+    mkUnit("zsu_1sq", "1-е отделение (ЗСУ)", "1-е отд.", "zsu", zsuAnchor.lat, zsuAnchor.lon, zsuSquad1),
+    mkUnit("zsu_2sq", "2-е отделение (ЗСУ)", "2-е отд.", "zsu", zsuAnchor.lat + 0.0022, zsuAnchor.lon - 0.0032, zsuSquad2),
+    mkUnit("zsu_3sq", "3-е отделение (ЗСУ)", "3-е отд.", "zsu", zsuAnchor.lat - 0.0022, zsuAnchor.lon + 0.0032, zsuSquad3),
     mkUnit("rf_1sq", "1-я штурм. группа (РФ)", "1-я РФ", "rf", rfAnchor.lat, rfAnchor.lon, rfSoldiers),
   ];
 
@@ -292,15 +402,30 @@ export function initMgrsHud() {
     const unit = state.units.find((u) => u.id === unitId);
     const patient = unit?.soldiers?.find((s) => s.id === soldierId);
     if (!unit || !patient) return;
+    const act = actionId || "tourniquet";
+    const isCls = ["cls", "cls_bag", "apply_cls_bag"].includes(act);
+    // CLS оказывает санинструктор с CLS bag, а не сам раненый боец (IFAK — само-/взаимопомощь).
+    const provider = isCls ? (findClsProvider(unit, state) || patient) : patient;
     const res = applyTcccTreatment({
-      medicOrSelf: patient,
+      medicOrSelf: provider,
       patient,
-      actionId: actionId || "tourniquet",
+      actionId: act,
       rng: state.rng,
     });
     refreshSoldierMedicalState(patient);
-    addLog("медицина", `IFAK/TCCC (${patient.fullName || patient.id}): ${res?.ok ? "помощь оказана" : (res?.reason || "обработано")}`);
+    if (provider !== patient) refreshSoldierMedicalState(provider);
+    if (isCls) {
+      const bag = provider?.equipment?.clsBag;
+      const left = bag ? `${bag.chargesRemaining}/${bag.maxCharges ?? 2}` : null;
+      const who = provider !== patient ? `санинструктор ${provider.shortName || provider.fullName || provider.id}` : "без санинструктора";
+      addLog("медицина", res?.ok
+        ? `CLS (${who}) → ${patient.fullName || patient.id}: помощь оказана${left ? `, CLS bag ${left}` : ""}`
+        : `CLS → ${patient.fullName || patient.id}: отказ (${res?.reason || "не выполнено"})`);
+    } else {
+      addLog("медицина", `IFAK/TCCC (${patient.fullName || patient.id}): ${res?.ok ? "помощь оказана" : (res?.reason || "обработано")}`);
+    }
     renderAll();
+    return res;
   }
 
   function selectUnit(unitId) {
@@ -330,6 +455,7 @@ export function initMgrsHud() {
         return;
       }
       if (actionId === "unit_cancel") {
+        unit.tacticalAction = null;
         state.pendingAction = null;
         setPrompt(null);
         mapLayer.setActiveRoute(null);
@@ -337,6 +463,8 @@ export function initMgrsHud() {
         addLog("приказ", `${unit.name}: сброс активного приказа.`);
         return;
       }
+      const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
+      if (tactical) unit.tacticalAction = tactical;
       if (actionId === "fire_target") {
         const enemy = state.units.find((u) => u.side !== unit.side);
         if (enemy) {
@@ -350,9 +478,11 @@ export function initMgrsHud() {
       if (actionId.startsWith("maneuver_")) {
         state.pendingAction = { type: "move", actionId, label: item?.label || "Манёвр" };
         setPrompt(`${item?.prompt || "Выберите точку маршрута"} — коснитесь карты`);
+        if (tactical) renderAll();
         return;
       }
-      addLog("приказ", `${unit.name}: ${item?.label || actionId}`);
+      addLog("приказ", `${unit.name}: ${item?.label || actionId}${tactical ? ` → ${TACTICAL_ACTION_LABELS_RU[tactical]}` : ""}`);
+      if (tactical) renderAll();
     },
     onClose() {},
   });
@@ -479,6 +609,18 @@ export function initMgrsHud() {
     showMapInfo,
     hideMapInfo,
     renderAll,
+    handleMedicalAction,
+    findClsProvider: (unitId) => findClsProvider(state.units.find((u) => u.id === unitId), state),
+    tacticalActions: TACTICAL_ACTIONS,
+    /** Назначить тактическое действие подразделению (null — снять). Возвращает unit или null. */
+    setUnitTacticalAction(unitId, action) {
+      const unit = state.units.find((u) => u.id === unitId);
+      if (!unit) return null;
+      if (action !== null && !TACTICAL_ACTIONS.includes(action)) return null;
+      unit.tacticalAction = action;
+      renderAll();
+      return unit;
+    },
   };
   window.__MGRS_APP__ = api;
   return api;

@@ -248,10 +248,103 @@ async function verifyViewport(label, width, height) {
     assert(cr >= 7, `${label}: #info contrast ${cr.toFixed(2)}:1 < 7:1`);
     assert(overlap === 0, `${label}: #info overlaps #tacRightControls by ${overlap}px^2`);
 
+    // 6. Состав: механизированный взвод ЗСУ = 3 отделения, единый светло-голубой цвет, tacticalAction
+    const orgCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const zsu = app.state.units.filter((u) => u.side === 'zsu');
+      const medicUnits = zsu.filter((u) => (u.soldiers || []).some((s) => s.isPlatoonMedic && s.equipment && s.equipment.clsBag)).map((u) => u.id);
+      const bad = app.setUnitTacticalAction('zsu_2sq', 'not_an_action');
+      const set = app.setUnitTacticalAction('zsu_2sq', 'ambush');
+      const after = app.state.units.find((u) => u.id === 'zsu_2sq').tacticalAction;
+      app.setUnitTacticalAction('zsu_2sq', null);
+      return {
+        ids: zsu.map((u) => u.id), names: zsu.map((u) => u.name), colors: zsu.map((u) => u.color),
+        sizes: zsu.map((u) => (u.soldiers || []).length), medicUnits,
+        actions: app.state.units.map((u) => u.tacticalAction), badRejected: bad === null, after,
+        actionsList: app.tacticalActions,
+      };
+    })()`);
+    assert(JSON.stringify(orgCheck.ids) === JSON.stringify(['zsu_1sq', 'zsu_2sq', 'zsu_3sq']), `${label}: ZSU platoon must be 3 squads: ${JSON.stringify(orgCheck)}`);
+    assert(orgCheck.names.every((n, i) => n.startsWith(`${i + 1}-е отделение`)), `${label}: squad names ${JSON.stringify(orgCheck.names)}`);
+    assert(new Set(orgCheck.colors).size === 1 && /^#93c5fd$/i.test(orgCheck.colors[0]), `${label}: unified friendly color ${JSON.stringify(orgCheck.colors)}`);
+    assert(orgCheck.medicUnits.length === 1 && orgCheck.medicUnits[0] === 'zsu_1sq', `${label}: medic placement ${JSON.stringify(orgCheck.medicUnits)}`);
+    assert(orgCheck.badRejected && orgCheck.after === 'ambush', `${label}: setUnitTacticalAction ${JSON.stringify(orgCheck)}`);
+    assert(orgCheck.actionsList.length === 9, `${label}: tacticalActions list`);
+
+    // 7. Радиальное меню задаёт tacticalAction
+    const radialAction = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.openRadialForUnit('zsu_3sq');
+      const inner = [...document.querySelectorAll('#radialMenuHost [data-sector-id], #radialMenuHost g')];
+      return { open: app.radial.isOpen(), labels: [...document.querySelectorAll('#radialMenuHost text')].map((t) => t.textContent) };
+    })()`);
+    await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      // Вызов обработчика через клик по секторам: Оборона → Скрытно (засада)
+      const clickText = (txt) => {
+        const t = [...document.querySelectorAll('#radialMenuHost text')].find((n) => n.textContent.trim() === txt);
+        const g = t && (t.closest('[data-id]') || t.parentElement);
+        if (g) g.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        return Boolean(g);
+      };
+      window.__clickRadial = clickText;
+      clickText('Оборона');
+    })()`);
+    await sleep(100);
+    const ambushClick = await evalJs(`(() => { const ok = window.__clickRadial('Скрытно'); return { ok, action: window.__MGRS_APP__.state.units.find((u) => u.id === 'zsu_3sq').tacticalAction }; })()`);
+    assert(ambushClick.action === 'ambush', `${label}: radial defense/stealth should set ambush ${JSON.stringify({ radialAction, ambushClick })}`);
+    await evalJs(`(() => { const app = window.__MGRS_APP__; if (app.radial.isOpen()) app.radial.close(); app.setUnitTacticalAction('zsu_3sq', null); app.selectUnit('zsu_1sq'); })()`);
+
+    // 8. Сетка 4 шкал в .tt-peek: одна/две ровные строки, без обрезки и без горизонтального переполнения
+    const barsCheck = await evalJs(`(() => {
+      const bars = [...document.querySelectorAll('.tt-peek .tt-bars .tt-bar')];
+      const rects = bars.map((b) => b.getBoundingClientRect());
+      const rows = new Set(rects.map((r) => Math.round(r.top))).size;
+      const clipped = bars.filter((b) => { const l = b.querySelector('.tt-bar-label'); return l && l.scrollWidth > l.clientWidth + 1; }).map((b) => b.dataset.kind);
+      const widths = rects.map((r) => Math.round(r.width));
+      const cols = getComputedStyle(document.querySelector('.tt-peek .tt-bars')).gridTemplateColumns;
+      const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+      const sheet = document.querySelector('.tt-unit-sheet');
+      const sheetOverflow = sheet.scrollWidth - sheet.clientWidth;
+      return { count: bars.length, rows, clipped, widths, cols, overflowX, sheetOverflow, labels: bars.map((b) => b.querySelector('.tt-bar-label')?.textContent) };
+    })()`);
+    assert(barsCheck.count === 4, `${label}: expected 4 bars ${JSON.stringify(barsCheck)}`);
+    assert(barsCheck.rows <= 2, `${label}: bars rows ${barsCheck.rows}`);
+    assert(barsCheck.clipped.length === 0, `${label}: clipped bar labels ${JSON.stringify(barsCheck)}`);
+    assert(Math.max(...barsCheck.widths) - Math.min(...barsCheck.widths) <= 1, `${label}: unequal bar widths ${JSON.stringify(barsCheck)}`);
+    assert(barsCheck.overflowX <= 0 && barsCheck.sheetOverflow <= 0, `${label}: overflow ${JSON.stringify(barsCheck)}`);
+
+    // 9. CLS на обычном раненом бойце другого отделения: 2/2 → 1/2 → 0/2 через санинструктора 1-го отделения
+    const clsFlow = [];
+    for (const uid of ['zsu_2sq', 'zsu_3sq']) {
+      const step = await evalJs(`(() => {
+        const app = window.__MGRS_APP__;
+        app.selectUnit('${uid}');
+        app.toggleSheetExpanded(true);
+        const host = document.querySelector('[data-tt="details"]');
+        const before = host.querySelector('.mgrs-cls-summary')?.dataset.clsCharges;
+        const btn = [...host.querySelectorAll('.mgrs-cls-btn')].find((b) => !b.disabled);
+        const sid = btn?.dataset.soldierId;
+        const patient = app.state.units.find((u) => u.id === '${uid}').soldiers.find((s) => s.id === sid);
+        const patientIsMedic = Boolean(patient && patient.isPlatoonMedic);
+        if (btn) btn.click();
+        const after = document.querySelector('[data-tt="details"] .mgrs-cls-summary')?.dataset.clsCharges;
+        const treated = Boolean(patient && patient.statuses.wounds.some((w) => w.clsApplied));
+        const medic = app.state.units.find((u) => u.id === 'zsu_1sq').soldiers.find((s) => s.isPlatoonMedic);
+        return { uid: '${uid}', sid, patientIsMedic, before, after, treated, medicCharges: medic.equipment.clsBag.chargesRemaining, log: app.state.log[app.state.log.length - 1]?.text };
+      })()`);
+      clsFlow.push(step);
+    }
+    assert(clsFlow[0].before === '2/2' && clsFlow[0].after === '1/2' && clsFlow[0].treated && !clsFlow[0].patientIsMedic, `${label}: CLS 2/2 → 1/2 failed ${JSON.stringify(clsFlow)}`);
+    assert(clsFlow[1].before === '1/2' && clsFlow[1].after === '0/2' && clsFlow[1].treated && !clsFlow[1].patientIsMedic, `${label}: CLS 1/2 → 0/2 failed ${JSON.stringify(clsFlow)}`);
+    const shotCls = await send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(SHOTS_DIR, `hud_${width}x${height}_cls.png`), Buffer.from(shotCls.result.data, "base64"));
+    await evalJs(`(() => { const app = window.__MGRS_APP__; app.toggleSheetExpanded(false); app.selectUnit('zsu_1sq'); })()`);
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 
-    console.log(`PASS  Chrome ${label}: header=${baseMetrics.topbarH}px (<=72), overflowX=${baseMetrics.overflowX}, card2State=OK (${sheetCheck.rosterRows} soldiers), drawers=OK, radial=OK, #info contrast=${cr.toFixed(2)}:1 overlap=${overlap}px`);
+    console.log(`PASS  Chrome ${label}: header=${baseMetrics.topbarH}px (<=72), overflowX=${baseMetrics.overflowX}, card2State=OK (${sheetCheck.rosterRows} soldiers), drawers=OK, radial=OK, #info contrast=${cr.toFixed(2)}:1 overlap=${overlap}px, squads=${orgCheck.ids.join("/")}, bars=${barsCheck.cols} rows=${barsCheck.rows}, CLS ${clsFlow[0].before}→${clsFlow[0].after}→${clsFlow[1].after}, radial→ambush`);
   } finally {
     if (ws) try { ws.close(); } catch {}
     chrome.kill("SIGKILL");

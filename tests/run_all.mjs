@@ -27,6 +27,9 @@ const specialists = [
   { name: "medmodel_tccc", file: "./medmodel_tccc.test.mjs" },
   { name: "mgrsphys_los", file: "./mgrsphys_los.test.mjs" },
   { name: "theater_soil_map", file: "./theater_soil_map.test.mjs" },
+  { name: "squad_combat", file: "./squad_combat.test.mjs" },
+  { name: "mgrs_map_layer", file: "./mgrs_map_layer.test.mjs" },
+  { name: "mgrs_card_roster", file: "./mgrs_card_roster.test.mjs" },
 ];
 
 function parseCounts(text) {
