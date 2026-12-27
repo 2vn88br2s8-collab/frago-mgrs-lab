@@ -856,8 +856,8 @@ async function verifyViewport(label, width, height) {
       app.history.resetCampaign();
       app.selectUnit('zsu_1sq');
       app.toggleSheetExpanded(true);
-      const waveCCardBtns = [...document.querySelectorAll('[data-wave-pending="C"]')].map((b) => ({
-        id: b.dataset.waveCId,
+      const waveCCardBtns = [...document.querySelectorAll('[data-wave-c-action]')].map((b) => ({
+        id: b.dataset.waveCAction,
         disabled: b.disabled,
       }));
       const cvBtn = document.querySelector('[data-casevac-action]');
@@ -914,14 +914,148 @@ async function verifyViewport(label, width, height) {
         overflowX,
       };
     })()`);
-    assert(tcccAndWaveCCheck.waveCCardBtns.length >= 3 && tcccAndWaveCCheck.waveCCardBtns.every((b) => b.disabled),
-      `${label}: Wave C card buttons must be explicitly disabled: ${JSON.stringify(tcccAndWaveCCheck.waveCCardBtns)}`);
+    assert(tcccAndWaveCCheck.waveCCardBtns.length >= 5 && tcccAndWaveCCheck.waveCCardBtns.every((b) => !b.disabled),
+      `${label}: Wave C card buttons must now be ENABLED: ${JSON.stringify(tcccAndWaveCCheck.waveCCardBtns)}`);
     assert(tcccAndWaveCCheck.cvBtnPresent && tcccAndWaveCCheck.queuedBefore && tcccAndWaveCCheck.hasEvacOrTick && tcccAndWaveCCheck.hasRuTcccLog,
       `${label}: TCCC turn bridge / CASEVAC check failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
     assert(tcccAndWaveCCheck.goldenDelta1 === tcccAndWaveCCheck.turnDurationMin,
       `${label}: TCCC goldenHourElapsedMin must advance by exactly turnDurationMin (${tcccAndWaveCCheck.turnDurationMin}), got delta=${tcccAndWaveCCheck.goldenDelta1}: ${JSON.stringify(tcccAndWaveCCheck)}`);
-    assert(tcccAndWaveCCheck.jfsPending === 'C' && tcccAndWaveCCheck.smokePending === 'C',
-      `${label}: radial Wave C pending annotation failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
+    assert(tcccAndWaveCCheck.jfsPending === null && tcccAndWaveCCheck.smokePending === null,
+      `${label}: radial Wave C fire_jfs/fire_smoke must be ENABLED (not pending C): ${JSON.stringify(tcccAndWaveCCheck)}`);
+
+    // 19. Волны B+C: Туман войны (FOW), слияние сенсоров, КБР/РТР и ИИ противника (RF AI)
+    const fowAndAiCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      const fowDefault = app.state.fowEnabled === true;
+      const visOn = app.mapLayer.getVisibleUnits().map((u) => u.id);
+      const rf2HiddenOn = !visOn.includes('rf_2sq');
+      app.selectUnit('rf_2sq');
+      const rf2BlockedSelect = app.state.selectedUnitId !== 'rf_2sq';
+      app.setFowEnabled(false);
+      const visOff = app.mapLayer.getVisibleUnits().map((u) => u.id);
+      const rf2VisibleOff = visOff.includes('rf_2sq');
+      app.setFowEnabled(true);
+      const sensorEventsCount = (app.state.sensorEvents || []).length;
+      const fusedContacts = app.state.fusedContacts || [];
+      const hasGhost = fusedContacts.some((c) => c.ghost || c.status === 'ghost');
+      const hasSingleOrMulti = fusedContacts.length >= 2;
+      const turnRep = app.resolveTurn();
+      const aiRan = Boolean(turnRep.aiPlan && turnRep.aiApplied && turnRep.aiApplied.ok !== false);
+      return {
+        fowDefault,
+        rf2HiddenOn,
+        rf2BlockedSelect,
+        rf2VisibleOff,
+        sensorEventsCount,
+        hasGhost,
+        hasSingleOrMulti,
+        aiRan,
+      };
+    })()`);
+    assert(fowAndAiCheck.fowDefault && fowAndAiCheck.rf2HiddenOn && fowAndAiCheck.rf2BlockedSelect && fowAndAiCheck.rf2VisibleOff,
+      `${label}: FOW hiding/toggle check failed: ${JSON.stringify(fowAndAiCheck)}`);
+    assert(fowAndAiCheck.hasGhost && fowAndAiCheck.hasSingleOrMulti && fowAndAiCheck.aiRan,
+      `${label}: Sensor fusion / RF AI check failed: ${JSON.stringify(fowAndAiCheck)}`);
+
+    // 20. Волны B+C: 5 шкал Unit Entity с причинной цепочкой + Мораль + Блокировка приказа при потере связи
+    const ueAndCommsCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(true);
+      const scaleBtns = [...document.querySelectorAll('[data-ue-scale]')];
+      const scaleIds = scaleBtns.map((b) => b.dataset.ueScale);
+      const chainBefore = document.querySelector('[data-ue-chain="readiness"]')?.hidden;
+      scaleBtns.find((b) => b.dataset.ueScale === 'readiness')?.click();
+      const chainAfter = document.querySelector('[data-ue-chain="readiness"]')?.hidden;
+      const overflowAfterExpand = document.documentElement.scrollWidth - window.innerWidth;
+      const commsBadge = document.querySelector('[data-comms-status]')?.getAttribute('data-comms-status');
+      const moraleBadge = document.querySelector('[data-morale-state]')?.getAttribute('data-morale-state');
+
+      // Проверяем блокировку нового приказа при потере связи (comms.status === 'lost')
+      app.setUnitCommsStatus('zsu_1sq', 'lost');
+      const blockedRoute = app.setUnitRoute('zsu_1sq', [{ lat: 50.603, lon: 30.191 }]);
+      const blockedMode = app.setManeuverMode('zsu_1sq', 'fast');
+      const flashMsg = document.getElementById('flash')?.textContent || '';
+      const commsBadgeLost = document.querySelector('[data-comms-status]')?.getAttribute('data-comms-status');
+      app.setUnitCommsStatus('zsu_1sq', 'ok');
+      app.toggleSheetExpanded(false);
+      return {
+        scaleIds,
+        chainBefore,
+        chainAfter,
+        overflowAfterExpand,
+        commsBadge,
+        moraleBadge,
+        blockedRoute,
+        blockedModeOk: blockedMode?.ok,
+        blockedReason: blockedMode?.reason,
+        flashMsg,
+        commsBadgeLost,
+      };
+    })()`);
+    assert(ueAndCommsCheck.scaleIds.length === 5 && ueAndCommsCheck.chainBefore === true && ueAndCommsCheck.chainAfter === false && ueAndCommsCheck.overflowAfterExpand <= 0,
+      `${label}: 5 Unit Entity bars / causal chain check failed: ${JSON.stringify(ueAndCommsCheck)}`);
+    assert(Boolean(ueAndCommsCheck.commsBadge) && Boolean(ueAndCommsCheck.moraleBadge) && ueAndCommsCheck.commsBadgeLost === 'lost',
+      `${label}: Comms/Morale badges check failed: ${JSON.stringify(ueAndCommsCheck)}`);
+    assert(ueAndCommsCheck.blockedRoute === null && ueAndCommsCheck.blockedModeOk === false && ueAndCommsCheck.blockedReason === 'comms_lost' && /Нет связи/i.test(ueAndCommsCheck.flashMsg),
+      `${label}: Comms lost order blocking failed: ${JSON.stringify(ueAndCommsCheck)}`);
+
+    // 21. Волны B+C: ОВгП (артиллерия + КБР + дымы) и Инженерка (окопаться / мины / разминирование)
+    const waveCActionsCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      const arty = app.callArtilleryStrike('zsu_1sq', { lat: 50.6052, lon: 30.1948 });
+      const hasCbrEvent = (app.state.sensorEvents || []).some((e) => e.type === 'cbr');
+      const smoke = app.deploySmoke('zsu_1sq', { lat: 50.6040, lon: 30.1920 });
+      const dig = app.orderEngineering('zsu_1sq', 'dig');
+      const mines = app.orderEngineering('zsu_2sq', 'mines', { lat: 50.6045, lon: 30.1880 });
+      const breach = app.orderEngineering('zsu_3sq', 'breach');
+      app.resolveTurn();
+      const fort = (app.state.engineering?.fortifications || []).find((f) => f.unitId === 'zsu_1sq');
+      const mineCount = (app.state.engineering?.minefields || []).length;
+      const smokeCount = (app.state.fireSupport?.smokeClouds || []).length;
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(true);
+      const engStatusVisible = !!document.querySelector('[data-eng-status="active"]');
+      app.toggleSheetExpanded(false);
+      return {
+        artyOk: arty?.ok,
+        hasCbrEvent,
+        smokeOk: smoke?.ok,
+        digOk: dig?.ok,
+        minesOk: mines?.ok,
+        breachOk: breach?.ok,
+        fortProgress: fort?.progress || 0,
+        mineCount,
+        smokeCount,
+        engStatusVisible,
+      };
+    })()`);
+    assert(waveCActionsCheck.artyOk && waveCActionsCheck.hasCbrEvent && waveCActionsCheck.smokeOk,
+      `${label}: Wave C Fire Support (artillery/CBR/smoke) failed: ${JSON.stringify(waveCActionsCheck)}`);
+    assert(waveCActionsCheck.digOk && waveCActionsCheck.minesOk && waveCActionsCheck.breachOk && waveCActionsCheck.fortProgress > 0 && waveCActionsCheck.mineCount >= 1 && waveCActionsCheck.engStatusVisible,
+      `${label}: Wave C Engineering (dig/mines/breach) failed: ${JSON.stringify(waveCActionsCheck)}`);
+
+    // 22. Волны B+C: Экран разбора после боя (AAR) — ОП по пунктам, рейтинг батальона, TCCC, БК, причины
+    const aarCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.setDrawer('log');
+      document.querySelector('[data-tt="aarBtn"]')?.click();
+      const modal = document.getElementById('ttAarModal');
+      const visible = Boolean(modal && !modal.hidden);
+      const sections = [...document.querySelectorAll('#ttAarModal [data-aar-section]')].map((s) => s.dataset.aarSection);
+      const noHiddenBonuses = document.querySelector('#ttAarModal [data-aar-hidden-bonuses]')?.getAttribute('data-aar-hidden-bonuses') === 'false';
+      const ratingSeparate = document.querySelector('#ttAarModal [data-aar-rating-separate]')?.getAttribute('data-aar-rating-separate') === 'true';
+      const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+      app.closeAar();
+      const closedAfter = Boolean(modal && modal.hidden);
+      app.history.resetCampaign();
+      return { visible, sections, noHiddenBonuses, ratingSeparate, overflowX, closedAfter };
+    })()`);
+    assert(aarCheck.visible && aarCheck.closedAfter && aarCheck.noHiddenBonuses && aarCheck.ratingSeparate && aarCheck.overflowX <= 0 && aarCheck.sections.length >= 6,
+      `${label}: AAR modal check failed: ${JSON.stringify(aarCheck)}`);
     assert(tcccAndWaveCCheck.topbarH <= 72 && tcccAndWaveCCheck.overflowX <= 0,
       `${label}: final topbar/overflow regression: ${JSON.stringify(tcccAndWaveCCheck)}`);
 

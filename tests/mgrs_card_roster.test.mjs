@@ -519,6 +519,29 @@ async function browserSuite(evalJs, label) {
   check(cv.every((x) => x.visible && !x.clip && x.inside && x.sheetOverflow <= 0 && x.overflowX <= 0), label + ": card status not clipped, no overflow " + JSON.stringify(cv.map((x) => [x.text, x.clip, x.inside, x.sheetOverflow, x.overflowX])));
   check(cv.every((x) => x.peek && !x.expanded && x.portraits === 0), label + ": card stays collapsed (peek), no portraits");
 
+  // Wave B+C: 5 Unit Entity scales + causal chain toggle + comms/morale badges + active Wave C buttons
+  const waveBCCard = await evalJs(`(() => {
+    const app = window.__MGRS_APP__;
+    app.selectUnit('zsu_1sq');
+    app.toggleSheetExpanded(true);
+    const detailsRoot = document.querySelector('[data-tt="details"]');
+    const scales = [...detailsRoot.querySelectorAll('[data-ue-scale]')].map((b) => b.dataset.ueScale);
+    const btn = detailsRoot.querySelector('[data-ue-scale="controllability"]');
+    const chain = detailsRoot.querySelector('[data-ue-chain="controllability"]');
+    const beforeHidden = chain ? chain.hidden : null;
+    if (btn) btn.click();
+    const afterHidden = chain ? chain.hidden : null;
+    const comms = detailsRoot.querySelector('[data-comms-status]')?.getAttribute('data-comms-status') || null;
+    const morale = detailsRoot.querySelector('[data-morale-state]')?.getAttribute('data-morale-state') || null;
+    const waveCEnabled = [...detailsRoot.querySelectorAll('[data-wave-c-action]')].every((b) => !b.disabled);
+    const waveCCount = detailsRoot.querySelectorAll('[data-wave-c-action]').length;
+    const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+    app.toggleSheetExpanded(false);
+    return { scales, beforeHidden, afterHidden, comms, morale, waveCEnabled, waveCCount, overflowX };
+  })()`);
+  check(waveBCCard.scales.length === 5 && waveBCCard.beforeHidden === true && waveBCCard.afterHidden === false, label + ": 5 Unit Entity scales + causal chain toggle " + JSON.stringify(waveBCCard));
+  check(Boolean(waveBCCard.comms) && Boolean(waveBCCard.morale) && waveBCCard.waveCEnabled && waveBCCard.waveCCount >= 5 && waveBCCard.overflowX <= 0, label + ": comms/morale + enabled Wave C buttons + 0 overflow " + JSON.stringify(waveBCCard));
+
   const shot = null;
   void shot;
 }

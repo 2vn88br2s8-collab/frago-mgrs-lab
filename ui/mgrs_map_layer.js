@@ -14,6 +14,7 @@ import {
 } from "../src/theater_soil_map.js";
 import { findPath } from "../src/mgrs_pathfinding.js";
 import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
+import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPACITY } from "../src/sensor_viz.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -172,6 +173,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     units: true,
     routes: true,
     los: true,
+    sensors: true,
     ...(opts.layerFlags || {}),
   };
 
@@ -1199,6 +1201,255 @@ export function createMgrsMapLayer(canvas, options = {}) {
     render(lastState);
   }
 
+  // ------------------------------------------------------------------ Wave B+C: FOW, сенсоры, ОВгП, дымы, инженерка
+
+  const fusedIconCache = new Map();
+
+  function projectSensorPoint(pt) {
+    if (!pt) return { x: NaN, y: NaN };
+    if (typeof pt === "string") {
+      const ll = toLatLon(pt);
+      return ll ? worldToScreen(ll.lat, ll.lon) : { x: NaN, y: NaN };
+    }
+    if (isFiniteNum(pt.lat) && isFiniteNum(pt.lon)) {
+      return worldToScreen(pt.lat, pt.lon);
+    }
+    if (pt.position) return projectSensorPoint(pt.position);
+    const e = isFiniteNum(pt.eastingM) ? pt.eastingM : (isFiniteNum(pt.easting) ? pt.easting : (isFiniteNum(pt.x) && pt.x > 100000 ? pt.x : null));
+    const n = isFiniteNum(pt.northingM) ? pt.northingM : (isFiniteNum(pt.northing) ? pt.northing : (isFiniteNum(pt.y) && pt.y > 100000 ? pt.y : null));
+    if (e !== null && n !== null) {
+      try {
+        const ll = utmToLatLon({ zone: pt.zone || 36, band: pt.band || "U", eastingM: e, northingM: n });
+        return worldToScreen(ll.lat, ll.lon);
+      } catch {
+        return { x: NaN, y: NaN };
+      }
+    }
+    if (pt.mgrs) {
+      const ll = toLatLon(pt.mgrs);
+      return ll ? worldToScreen(ll.lat, ll.lon) : { x: NaN, y: NaN };
+    }
+    return { x: NaN, y: NaN };
+  }
+
+  function visibleUnitsOf(st) {
+    const units = Array.isArray(st?.units) ? st.units : [];
+    if (!st || !st.fowEnabled || !st.intelView) return units;
+    const detectedIds = new Set();
+    for (const c of st.intelView.enemyContacts || []) {
+      if (!c || c.stale) continue;
+      if (c.contactLevel === "identified" && (c.unitId || c.id)) {
+        detectedIds.add(c.unitId || c.id);
+      }
+    }
+    if (Array.isArray(st.intelVisibleEnemyIds)) {
+      for (const id of st.intelVisibleEnemyIds) detectedIds.add(id);
+    }
+    return units.filter((u) => {
+      if (!u) return false;
+      const side = normalizeRouteSide(u.side);
+      if (side !== "rf") return true;
+      return detectedIds.has(u.id);
+    });
+  }
+
+  function drawSensorOverlays(st) {
+    if (!layerFlags.sensors || !st) return;
+    const events = Array.isArray(st.sensorEvents) ? st.sensorEvents : [];
+    if (!events.length) return;
+    const mpp = metersPerPixelAt(centerLat, zoom);
+    const pxPerMeter = 1 / Math.max(0.01, mpp);
+    try {
+      drawSensorZonesOnCanvas(ctx, events, {
+        project: projectSensorPoint,
+        pxPerMeter,
+        showLabels: true,
+      });
+    } catch {
+      // не ломаем рендер при неполной геометрии сенсорного события
+    }
+  }
+
+  function drawFusedContacts(st) {
+    if (!layerFlags.sensors || !st) return;
+    const contacts = Array.isArray(st.fusedContacts) ? st.fusedContacts : [];
+    if (!contacts.length) return;
+    const size = 46;
+    for (const c of contacts) {
+      if (!c) continue;
+      const pt = projectSensorPoint(c.position || c.estimatedPosition || c.lastKnownPosition);
+      if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+      const isGhost = c.status === "ghost" || c.ghost === true || c.stale === true;
+      const alpha = isGhost ? GHOST_CONTACT_OPACITY : 1;
+      let svgStr = null;
+      try {
+        svgStr = renderFusedContactSymbolSvg(c, { size, affiliation: "hostile", showBadge: true });
+      } catch {
+        svgStr = null;
+      }
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      let drawnImg = false;
+      if (svgStr && typeof Image !== "undefined") {
+        let entry = fusedIconCache.get(svgStr);
+        if (!entry) {
+          const img = new Image();
+          entry = { img, loaded: false };
+          img.onload = () => { entry.loaded = true; if (!destroyed) render(lastState); };
+          img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgStr);
+          if (fusedIconCache.size > 128) fusedIconCache.clear();
+          fusedIconCache.set(svgStr, entry);
+        }
+        if (entry.loaded && typeof ctx.drawImage === "function") {
+          ctx.drawImage(entry.img, pt.x - size / 2, pt.y - size / 2, size, size);
+          drawnImg = true;
+        }
+      }
+      if (!drawnImg) {
+        // Fallback векторный маркер контакта до загрузки SVG или в headless canvas-mock
+        ctx.strokeStyle = isGhost ? "rgba(248, 113, 113, 0.75)" : "#ef4444";
+        ctx.fillStyle = isGhost ? "rgba(248, 113, 113, 0.16)" : "rgba(239, 68, 68, 0.24)";
+        ctx.lineWidth = 2;
+        if (isGhost && typeof ctx.setLineDash === "function") ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(pt.x, pt.y - 14);
+        ctx.lineTo(pt.x + 14, pt.y);
+        ctx.lineTo(pt.x, pt.y + 14);
+        ctx.lineTo(pt.x - 14, pt.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+      }
+      if (typeof ctx.fillText === "function") {
+        const cap = isGhost
+          ? "Послед. поз."
+          : (c.orbatKnown ? (c.orbatLabel || "2+ ист. (ORBAT)") : "1 ист. (?)");
+        ctx.font = "600 10px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillStyle = isGhost ? "#fca5a5" : "#fecaca";
+        ctx.fillText(cap, pt.x, pt.y + size / 2 + 10);
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawFireSupportAndEngineering(st) {
+    if (!st) return;
+    const mpp = metersPerPixelAt(centerLat, zoom);
+    const fs = st.fireSupport || null;
+    if (fs) {
+      // Дымовые завесы
+      for (const cloud of fs.smokeClouds || []) {
+        if (!cloud || (isFiniteNum(cloud.turnsRemaining) && cloud.turnsRemaining <= 0)) continue;
+        const pt = projectSensorPoint(cloud.center || cloud.position);
+        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+        const rPx = Math.max(18, Math.min(180, (cloud.radiusM || 150) / Math.max(0.05, mpp)));
+        ctx.save();
+        ctx.fillStyle = "rgba(203, 213, 225, 0.34)";
+        ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+        ctx.lineWidth = 1.6;
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+        if (typeof ctx.fillText === "function") {
+          ctx.font = "700 10px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = "#f1f5f9";
+          ctx.fillText("ДЫМ", pt.x, pt.y + 3);
+        }
+        ctx.restore();
+      }
+      // Огневые задачи ОВгП
+      for (const m of fs.missions || []) {
+        if (!m || m.status === "cancelled" || m.status === "completed") continue;
+        const pt = projectSensorPoint(m.target || m.targetGrid);
+        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+        const rPx = Math.max(16, Math.min(140, (m.radiusM || 80) / Math.max(0.05, mpp)));
+        const isSmoke = m.ammoType === "smoke";
+        ctx.save();
+        ctx.strokeStyle = isSmoke ? "rgba(226, 232, 240, 0.85)" : "rgba(239, 68, 68, 0.88)";
+        ctx.fillStyle = isSmoke ? "rgba(203, 213, 225, 0.16)" : "rgba(239, 68, 68, 0.16)";
+        ctx.lineWidth = 1.8;
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(pt.x - 8, pt.y); ctx.lineTo(pt.x + 8, pt.y);
+        ctx.moveTo(pt.x, pt.y - 8); ctx.lineTo(pt.x, pt.y + 8);
+        ctx.stroke();
+        if (typeof ctx.fillText === "function") {
+          ctx.font = "700 10px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = isSmoke ? "#e2e8f0" : "#fecaca";
+          ctx.fillText(isSmoke ? "ДЫМ (заявка)" : "ОВгП", pt.x, pt.y - rPx - 4);
+        }
+        ctx.restore();
+      }
+    }
+
+    const eng = st.engineering || null;
+    if (eng) {
+      // Минные поля
+      for (const mf of eng.minefields || []) {
+        if (!mf) continue;
+        const visible = !st.fowEnabled || normalizeRouteSide(mf.side) === "zsu"
+          || (Array.isArray(mf.detectedBy) && mf.detectedBy.includes("zsu"));
+        if (!visible) continue;
+        const pt = projectSensorPoint(mf.center || mf.position);
+        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+        const rPx = Math.max(16, Math.min(120, (mf.radiusM || 60) / Math.max(0.05, mpp)));
+        ctx.save();
+        ctx.strokeStyle = mf.breached ? "#38bdf8" : "#eab308";
+        ctx.fillStyle = mf.breached ? "rgba(56, 189, 248, 0.14)" : "rgba(234, 179, 8, 0.16)";
+        ctx.lineWidth = 1.8;
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+        if (typeof ctx.fillText === "function") {
+          ctx.font = "700 10px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = mf.breached ? "#bae6fd" : "#fef08a";
+          ctx.fillText(mf.breached ? "ПРОХОД" : "МИНЫ", pt.x, pt.y + 3);
+        }
+        ctx.restore();
+      }
+      // Окопы / фортификация
+      for (const f of eng.fortifications || []) {
+        if (!f || (f.stage === "none" && !f.active)) continue;
+        const pt = projectSensorPoint(f.position);
+        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+        ctx.save();
+        ctx.strokeStyle = "#86efac";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(pt.x - 16, pt.y + 18);
+        ctx.lineTo(pt.x - 10, pt.y + 12);
+        ctx.lineTo(pt.x + 10, pt.y + 12);
+        ctx.lineTo(pt.x + 16, pt.y + 18);
+        ctx.stroke();
+        if (typeof ctx.fillText === "function") {
+          const pct = Math.round(Number(f.progress) || 0);
+          ctx.font = "600 9.5px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = "#bbf7d0";
+          ctx.fillText(f.active ? ("Окоп " + pct + "%") : (f.stageRu || "Окоп"), pt.x, pt.y + 28);
+        }
+        ctx.restore();
+      }
+    }
+  }
+
   // ------------------------------------------------------------------ рендер
 
   function render(state = lastState) {
@@ -1217,11 +1468,14 @@ export function createMgrsMapLayer(canvas, options = {}) {
     if (layerFlags.mgrsGrid) {
       drawMgrsGrid();
     }
+    drawSensorOverlays(lastState);
+    drawFireSupportAndEngineering(lastState);
     drawRoute();
     drawLosRays();
+    drawFusedContacts(lastState);
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
-      symbolsLayer.renderSymbols(ctx, lastState.units || [], getViewport(), {
+      symbolsLayer.renderSymbols(ctx, visibleUnitsOf(lastState), getViewport(), {
         selectedUnitId: lastState.selectedUnitId || null,
         showLabels: true,
         showIndividualSoldiers: zoom >= 16,
@@ -1259,7 +1513,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   function hitTest(sx, sy, type) {
     if (!symbolsLayer || typeof symbolsLayer.hitTestSymbols !== "function") return [];
-    const hits = symbolsLayer.hitTestSymbols(sx, sy, lastState.units || [], getViewport(), hitRadiusFor(type));
+    const hits = symbolsLayer.hitTestSymbols(sx, sy, visibleUnitsOf(lastState), getViewport(), hitRadiusFor(type));
     return Array.isArray(hits) ? hits : [];
   }
 
@@ -1484,6 +1738,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     getLosRay() { return losRay; },
     analyzeLosRay,
     getViewport,
+    getVisibleUnits() { return visibleUnitsOf(lastState); },
     distanceBetween(a, b) { return distanceMeters(a, b); },
     destroy() {
       destroyed = true;

@@ -99,7 +99,7 @@
   </section>
 
   <section class="tt-drawer tt-drawer-log" id="ttLogDrawer" role="dialog" aria-label="Журнал событий" hidden>
-    <div class="tt-drawer-head"><span>Журнал и история</span><button class="tt-drawer-close" type="button" data-tt="closeLog" aria-label="Закрыть">✕</button></div>
+    <div class="tt-drawer-head"><span>Журнал и история</span><div class="tt-drawer-head-actions"><button class="tt-btn tt-aar-trigger" type="button" data-tt="aarBtn" title="Разбор после боя (AAR)">Разбор (AAR)</button><button class="tt-drawer-close" type="button" data-tt="closeLog" aria-label="Закрыть">✕</button></div></div>
     <div class="tt-history-box" data-tt="historyBox" aria-label="История и сохранение"></div>
     <div class="tt-drawer-body tt-log" data-tt="logBody"></div>
   </section>
@@ -126,6 +126,7 @@
 
   <div class="tt-victory-banner" id="ttVictoryBanner" data-tt="victoryBanner" role="status" aria-live="polite" hidden>
     <span data-tt="victoryText"></span>
+    <button type="button" class="tt-btn tt-aar-trigger" data-tt="victoryAarBtn">Разбор (AAR)</button>
     <button type="button" class="tt-victory-close" data-tt="victoryClose" aria-label="Скрыть баннер">✕</button>
   </div>
 
@@ -139,6 +140,19 @@
       <div class="tt-preturn-actions">
         <button type="button" class="tt-btn" data-tt="cancelEndTurnBtn">Отмена</button>
         <button type="button" class="tt-btn primary" data-tt="confirmEndTurn">Выполнить ход</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="tt-aar-modal" id="ttAarModal" data-tt="aarModal" role="dialog" aria-modal="true" aria-label="Разбор после боя (AAR)" hidden>
+    <div class="tt-aar-card">
+      <div class="tt-drawer-head">
+        <span data-tt="aarTitle">Разбор после боя (AAR)</span>
+        <button class="tt-drawer-close" type="button" data-tt="closeAar" aria-label="Закрыть разбор">✕</button>
+      </div>
+      <div class="tt-aar-body" data-tt="aarBody"></div>
+      <div class="tt-preturn-actions">
+        <button type="button" class="tt-btn primary" data-tt="closeAarBtn">Закрыть</button>
       </div>
     </div>
   </section>
