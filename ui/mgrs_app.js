@@ -720,9 +720,14 @@ export function initMgrsHud() {
     }
 
     const hasGhost = fusionInputs.some((c) => c.ghost || c.status === "ghost");
-    if (!hasGhost && rfFirst?.position) {
+    // «Послед. поз.» — только для цели, потерянной из вида. Если rf_1sq сейчас наблюдается
+    // вживую (или FOW выключен), синтетический ghost_recon_1 не подставляем.
+    const rfFirstObservedLive = Boolean(rfFirst) && (state.fowEnabled === false || visibleIds.includes(rfFirst.id));
+    if (!hasGhost && rfFirst?.position && !rfFirstObservedLive) {
       fusionInputs.push({
         id: "ghost_recon_1",
+        unitId: rfFirst.id,
+        targetUnitId: rfFirst.id,
         sourceType: "uav_eo",
         position: { lat: rfFirst.position.lat + 0.0026, lon: rfFirst.position.lon - 0.0022 },
         status: "ghost",
