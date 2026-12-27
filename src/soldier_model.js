@@ -336,6 +336,82 @@ export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon
   };
 }
 
+// ---------- шаблон и батальон ----------
+
+/** Все должности шаблона в порядке генерации: управление, затем отделения. */
+export function templateBillets(templateId) {
+  const tpl = RANKS.templates[templateId];
+  if (!tpl) throw new RangeError(`Unknown templateId: ${templateId}`);
+  return [...tpl.hq, ...tpl.squads.flatMap((sq) => sq.billets)];
+}
+
+/**
+ * generateBattalion({ side, seed, anchorMgrs }) — батальон по data/ranks_roles.json → battalions[side].
+ * Собирается из нескольких шаблонов (подразделений); ФИО и позывные уникальны по всему батальону,
+ * потому что все подразделения используют общие множества usedNames / usedCallsigns.
+ * Детерминированно по seed.
+ */
+export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0129709498" } = {}) {
+  const s = sideOf(side);
+  const bn = RANKS.battalions?.[s];
+  if (!bn) throw new RangeError(`No battalion composition for side: ${s}`);
+  const rng = createRng(seed);
+  const usedNames = new Set();
+  const usedCallsigns = new Set();
+  const anchor = describePosition(anchorMgrs);
+  const soldiers = [];
+  const units = [];
+  const count = bn.units.length;
+
+  bn.units.forEach((u, ui) => {
+    const tpl = RANKS.templates[u.templateId];
+    if (!tpl) throw new RangeError(`Unknown templateId: ${u.templateId}`);
+    if (tpl.side && tpl.side !== s) throw new RangeError(`Template ${u.templateId} belongs to side ${tpl.side}, not ${s}`);
+    const sp = tpl.spacing;
+    const base = offsetMeters(anchor, (ui - (count - 1) / 2) * bn.unitSpacingM, 0);
+    const ids = [];
+    const squads = [];
+    const mkId = (suffix) => `${s}_battalion_${u.unitId}_${suffix}`;
+    const add = (billetId, position, id, squadId) => {
+      const sol = createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position, id, squadId });
+      sol.unitId = u.unitId;
+      soldiers.push(sol);
+      ids.push(sol.id);
+    };
+
+    tpl.hq.forEach((billetId, i) => {
+      add(billetId, offsetMeters(base, (i - (tpl.hq.length - 1) / 2) * sp.soldierSpacingM, -sp.hqBehindM), mkId(`hq_${i + 1}`), "hq");
+    });
+    if (tpl.hq.length) squads.push({ squadId: "hq", titleRu: "Управление", soldierIds: [...ids] });
+
+    const sqCount = tpl.squads.length;
+    tpl.squads.forEach((sq, si) => {
+      const sqIds = [];
+      sq.billets.forEach((billetId, bi) => {
+        const dx = (si - (sqCount - 1) / 2) * sp.squadSeparationM + (bi - (sq.billets.length - 1) / 2) * sp.soldierSpacingM;
+        const before = ids.length;
+        add(billetId, offsetMeters(base, dx, 0), mkId(`${sq.squadId}_${bi + 1}`), sq.squadId);
+        sqIds.push(ids[before]);
+      });
+      squads.push({ squadId: sq.squadId, titleRu: sq.titleRu, soldierIds: sqIds });
+    });
+
+    units.push({ unitId: u.unitId, templateId: u.templateId, titleRu: u.titleRu, personnel: ids.length, squads, soldierIds: ids });
+  });
+
+  return {
+    id: `${s}_battalion_seed${seed}`,
+    side: s,
+    titleRu: bn.titleRu,
+    seed,
+    anchor: { mgrs: anchor.mgrs, lat: anchor.lat, lon: anchor.lon },
+    personnel: { authorized: soldiers.length, current: soldiers.length },
+    units,
+    soldiers,
+    rngState: rng.getState(),
+  };
+}
+
 // ---------- ранения и помощь ----------
 
 /** Добавляет ранение бойцу. severity: light | moderate | severe (critical -> severe). */
