@@ -546,6 +546,144 @@ export function radioHorizonM(h1M, h2M) {
   return 1000 * radioHorizonKm(h1M, h2M);
 }
 
+// ------------------------------------------------------------------ высота установки поста РТР / излучателя
+
+/** Типовые высоты установки поста наблюдения, сенсора или антенны над местным рельефом, м. */
+export const SENSOR_MOUNT_HEIGHTS_M = Object.freeze({
+  trench: 1.0,
+  standing: 1.7,
+  upper_floor: 10,
+  tower: 20,
+  mast: 15,
+});
+
+const MOUNT_ALIASES = Object.freeze({
+  trench: "trench", dug_in: "trench", foxhole: "trench", "окоп": "trench",
+  standing: "standing", stand: "standing", ground: "standing", "стоя": "standing",
+  upper_floor: "upper_floor", upperfloor: "upper_floor", floor: "upper_floor", building: "upper_floor", roof: "upper_floor",
+  "верхний этаж": "upper_floor", "этаж": "upper_floor", "крыша": "upper_floor",
+  tower: "tower", watchtower: "tower", "вышка": "tower",
+  mast: "mast", "мачта": "mast",
+});
+
+export function normalizeMountType(m) {
+  if (m === undefined || m === null || m === "") return null;
+  return MOUNT_ALIASES[String(m).toLowerCase().trim()] ?? null;
+}
+
+function explicitMountHeightM(o) {
+  if (!o || typeof o !== "object") return null;
+  if (typeof o.observerHeightM === "number") return o.observerHeightM;
+  if (typeof o.mountHeightM === "number") return o.mountHeightM;
+  const mt = normalizeMountType(o.mountType ?? o.sensorMount ?? o.mount);
+  return mt ? SENSOR_MOUNT_HEIGHTS_M[mt] : null;
+}
+
+/**
+ * Высота установки поста/сенсора/антенны, м.
+ * Приоритет: observerHeightM -> antennaHeightM -> mountHeightM -> mountType -> fallback (по умолчанию 1.7).
+ */
+export function resolveObserverHeightM(observer = {}, opts = {}) {
+  const o = observer ?? {};
+  if (typeof o.observerHeightM === "number") return o.observerHeightM;
+  if (typeof opts.observerHeightM === "number") return opts.observerHeightM;
+  if (typeof o.antennaHeightM === "number") return o.antennaHeightM;
+  const m = explicitMountHeightM({ mountHeightM: o.mountHeightM, mountType: o.mountType ?? o.sensorMount ?? o.mount ?? opts.mountType });
+  if (m !== null) return m;
+  if (typeof opts.fallback === "number") return opts.fallback;
+  return SENSOR_MOUNT_HEIGHTS_M.standing;
+}
+
+// ------------------------------------------------------------------ активные РЛС разведки движения (GMTI) для РТР
+
+export function listGmtiRadars() {
+  return (CATALOG.gmti_radars ?? []).map((r) => ({ ...r }));
+}
+
+const GMTI_ALIASES = Object.freeze({
+  fara_vr: "fara_vr", fara: "fara_vr", "фара": "fara_vr", "фара-вр": "fara_vr",
+  kredo_m1: "kredo_m1", kredo: "kredo_m1", "кредо": "kredo_m1", "кредо-м1": "kredo_m1",
+  go12_radar: "go12_radar", go12: "go12_radar", go_12: "go12_radar", ground_observer_12: "go12_radar",
+});
+
+export function resolveGmtiRadar(radar) {
+  const r = typeof radar === "string" ? { radarId: radar } : (radar ?? {});
+  const rawId = r.radarId ?? r.gmtiRadarId ?? r.typeId ?? r.specId ?? r.model ?? r.id ?? null;
+  const key = rawId === null ? null : (GMTI_ALIASES[String(rawId).toLowerCase().trim()] ?? String(rawId));
+  const spec = (CATALOG.gmti_radars ?? []).find((c) => c.id === key) ?? null;
+  if (!spec) return null;
+  return { ...spec, ...r, specId: spec.id, name: r.name ?? spec.name };
+}
+
+/**
+ * РТР против активной наземной РЛС разведки движения (GMTI).
+ * Излучает только при active === true (по умолчанию РЛС выключена). Учитывает высоту установки
+ * РЛС и постов РТР (observerHeightM / mountType), радиогоризонт и складки рельефа.
+ */
+export function detectActiveGmtiRadarBySigint(stations, radar, options = {}) {
+  const spec = resolveGmtiRadar(radar);
+  const rd = typeof radar === "object" && radar ? radar : {};
+  const active = rd.active === true || (rd.active === undefined && rd.radarActive === true);
+  const name = spec?.name ?? "РЛС разведки движения";
+  if (!spec) {
+    return { kind: "gmti_sigint", detected: false, emitting: false, zone: null, method: null, bearings: [], reason: "unknown_radar",
+      logEntries: ["РТР: неизвестная РЛС разведки движения — пеленгация невозможна."] };
+  }
+  if (!active || spec.emitsWhenActive === false) {
+    return { kind: "gmti_sigint", radarId: spec.specId, radarName: name, active: false, emitting: false, detected: false,
+      zone: null, method: null, bearings: [], detectingStations: 0, reason: "radar_inactive",
+      logEntries: ["РТР: РЛС " + name + " не излучает (выключена) — признаков работы РЛС нет."] };
+  }
+  const pos = rd.position ?? rd.pos ?? rd.mgrs;
+  const hEmit = typeof rd.observerHeightM === "number" ? rd.observerHeightM
+    : (explicitMountHeightM(rd) ?? (typeof rd.antennaHeightM === "number" ? rd.antennaHeightM : (spec.antennaHeightM ?? 1.5)));
+  const emitter = {
+    position: pos,
+    antennaHeightM: hEmit,
+    powerW: typeof rd.emissionPowerW === "number" ? rd.emissionPowerW : (spec.emissionPowerW ?? 1),
+    freqMHz: typeof rd.freqMHz === "number" ? rd.freqMHz : spec.freqMHz,
+    seed: rd.seed,
+  };
+  const fix = locateSigintEmitter(stations, emitter, options);
+  const logEntries = ["РТР: РЛС " + name + " работает на излучение (" + (spec.band ?? "") + "-диапазон, " + emitter.freqMHz + " МГц).", ...(fix.logEntries ?? [])];
+  return {
+    ...fix,
+    kind: "gmti_sigint",
+    radarId: spec.specId,
+    radarName: name,
+    active: true,
+    emitting: true,
+    emitterAntennaHeightM: hEmit,
+    freqMHz: emitter.freqMHz,
+    band: spec.band ?? null,
+    reason: fix.detected ? "emission_detected" : "emission_not_detected",
+    logEntries,
+  };
+}
+
+export const locateActiveGmtiRadar = detectActiveGmtiRadarBySigint;
+
+/** Коэффициенты горизонта: оптика/ИК < радиолокация < пассивная РТР. */
+export const HORIZON_BAND_COEFFICIENTS = Object.freeze({
+  optical: 1.06, optics: 1.06, ir: 1.06, thermal: 1.06,
+  radar: 1.23, cbr: 1.23, gmti: 1.23,
+  sigint: 1.5, passive_sigint: 1.5, rtr: 1.5,
+});
+
+export function horizonBandCoefficient(band = "radar") {
+  const k = HORIZON_BAND_COEFFICIENTS[String(band ?? "radar").toLowerCase().trim()];
+  if (!k) throw new RangeError("Unknown horizon band: " + band);
+  return k;
+}
+
+/** Горизонт по диапазону, км: коэффициент диапазона × 3.57·(√h1 + √h2). radioHorizonKm остаётся базовым (коэффициент 1). */
+export function computeBandHorizonKm(h1M, h2M, band = "radar") {
+  return horizonBandCoefficient(band) * radioHorizonKm(h1M, h2M);
+}
+export function computeBandHorizonM(h1M, h2M, band = "radar") {
+  return 1000 * computeBandHorizonKm(h1M, h2M, band);
+}
+
 function resolveSigintStation(st, idx) {
   const s = typeof st === "string" ? { id: st } : (st ?? {});
   const id = s.stationId ?? s.typeId ?? s.specId ?? s.id;
@@ -553,13 +691,17 @@ function resolveSigintStation(st, idx) {
   const pos = s.position ?? s.pos ?? s.mgrs ?? null;
   if (pos === null) throw new TypeError("Позиция станции РТР не задана");
   const pick = (k, d) => (typeof s[k] === "number" ? s[k] : (spec && typeof spec[k] === "number" ? spec[k] : d));
+  const mountH = explicitMountHeightM(s);
   return {
     id: s.id ?? id ?? "sigint_" + idx,
     specId: spec?.id ?? null,
     name: s.name ?? spec?.name ?? "станция РТР",
     side: s.side ?? spec?.side ?? null,
     grid: toGrid(pos),
-    antennaHeightM: pick("antennaHeightM", spec?.platform ? 300 : 8),
+    antennaHeightM: typeof s.observerHeightM === "number" ? s.observerHeightM
+      : (typeof s.antennaHeightM === "number" ? s.antennaHeightM
+        : (mountH !== null ? mountH : pick("antennaHeightM", spec?.platform ? 300 : 8))),
+    mountType: normalizeMountType(s.mountType ?? s.sensorMount ?? s.mount),
     maxRangeM: typeof s.maxRangeM === "number" ? s.maxRangeM : pick("rangeKm", 20) * 1000,
     bearingErrorDeg: typeof s.bearingErrorDeg === "number" ? s.bearingErrorDeg : pick("dfAccuracyDeg", 2.5),
     bands: s.frequencyBandsMHz ?? spec?.frequencyBandsMHz ?? null,
@@ -587,7 +729,9 @@ export function locateSigintEmitter(stations, emitter, options = {}) {
   const E = toGrid(em.position ?? em.pos ?? em.mgrs ?? em);
   const sampler = elevationSampler(options.env);
   const obstacles = envObstacles(options.env);
-  const h2 = typeof em.antennaHeightM === "number" ? em.antennaHeightM : 3;
+  const emMountH = explicitMountHeightM(em);
+  const h2 = typeof em.observerHeightM === "number" ? em.observerHeightM
+    : (typeof em.antennaHeightM === "number" ? em.antennaHeightM : (emMountH !== null ? emMountH : 3));
   const powerW = typeof em.powerW === "number" ? em.powerW : (typeof em.txPowerDbm === "number" ? dbmToW(em.txPowerDbm) : 5);
   const freq = typeof em.freqMHz === "number" ? em.freqMHz : (typeof em.frequencyMHz === "number" ? em.frequencyMHz : null);
   const gE = groundAt(sampler, E);
@@ -604,6 +748,7 @@ export function locateSigintEmitter(stations, emitter, options = {}) {
       stationId: S.id, stationName: S.name, side: S.side, stationPos: gridPoint(S.grid.e, S.grid.n),
       distanceM: r1(D), antennaHeightM: h1, emitterAntennaHeightM: h2,
       radioHorizonM: r1(horizonM), effectiveRangeM: r1(effRangeM),
+      sigintHorizonM: r1(horizonM * HORIZON_BAND_COEFFICIENTS.sigint),
       detected: false, bearingDeg: null, bearingErrorDeg: S.bearingErrorDeg, reason: null, code: null,
     };
     const no = (code, reason) => {

@@ -1100,5 +1100,107 @@
       "emissionPowerW": 10,
       "factStatus": "подтверждено"
     }
+  ],
+  "gmti_radars": [
+    {
+      "id": "fara_vr",
+      "name": "«Фара-ВР»",
+      "category": "gmti_radar",
+      "side": "rf",
+      "deployment": "portable_tripod",
+      "band": "J",
+      "bandGHz": [
+        10,
+        20
+      ],
+      "frequencyBandsMHz": [
+        [
+          10000,
+          20000
+        ]
+      ],
+      "freqMHz": 15000,
+      "infantryRangeM": 4000,
+      "tankRangeM": 8000,
+      "truckRangeM": 10000,
+      "vehicleRangeM": 8000,
+      "azimuthDeg": 120,
+      "weightKg": 12,
+      "antennaHeightM": 1.2,
+      "passive": false,
+      "emitsWhenActive": true,
+      "activeByDefault": false,
+      "emissionPowerW": 0.5,
+      "movingTargetsOnly": true,
+      "allWeather": true,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "kredo_m1",
+      "name": "«Кредо-М1»",
+      "category": "gmti_radar",
+      "side": "rf",
+      "deployment": "portable_tripod",
+      "band": "J",
+      "bandGHz": [
+        10,
+        20
+      ],
+      "frequencyBandsMHz": [
+        [
+          10000,
+          20000
+        ]
+      ],
+      "freqMHz": 16000,
+      "infantryRangeM": 7500,
+      "tankRangeM": 16000,
+      "truckRangeM": 32000,
+      "vehicleRangeM": 16000,
+      "burstRangeM": 5000,
+      "azimuthDeg": 180,
+      "weightKg": 50,
+      "antennaHeightM": 1.5,
+      "passive": false,
+      "emitsWhenActive": true,
+      "activeByDefault": false,
+      "emissionPowerW": 3,
+      "movingTargetsOnly": true,
+      "allWeather": true,
+      "factStatus": "спорно"
+    },
+    {
+      "id": "go12_radar",
+      "name": "GO12 (Ground Observer 12)",
+      "category": "gmti_radar",
+      "side": "zsu",
+      "deployment": "portable_tripod",
+      "band": "Ku",
+      "bandGHz": [
+        12,
+        18
+      ],
+      "frequencyBandsMHz": [
+        [
+          12000,
+          18000
+        ]
+      ],
+      "freqMHz": 16500,
+      "infantryRangeM": 10000,
+      "tankRangeM": 26000,
+      "truckRangeM": 26000,
+      "vehicleRangeM": 26000,
+      "azimuthDeg": 360,
+      "weightKg": 30,
+      "antennaHeightM": 1.5,
+      "passive": false,
+      "emitsWhenActive": true,
+      "activeByDefault": false,
+      "emissionPowerW": 4,
+      "movingTargetsOnly": true,
+      "allWeather": true,
+      "factStatus": "подтверждено"
+    }
   ]
 }

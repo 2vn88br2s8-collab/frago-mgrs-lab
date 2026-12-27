@@ -414,6 +414,96 @@ test("(c) радиоперехват РТР раскрывает ОРБАТ и �
   assertEqual(fused.callsign, "Берёза-2");
 });
 
+suite("РТР против активных РЛС GMTI и высота установки");
+
+test("активная РЛС GMTI (Фара-ВР / Кредо-М1 / GO12) пеленгуется и триангулируется РТР; выключенная не излучает", () => {
+  const stations = [
+    { id: "s1", stationId: "rb636am2_svet_ku", position: at(-3000, -2000) },
+    { id: "s2", stationId: "rb636am2_svet_ku", position: at(-3000, 2000) },
+  ];
+  for (const id of ["fara_vr", "kredo_m1", "go12_radar"]) {
+    const on = SF.detectActiveGmtiRadarBySigint(stations, { radarId: id, position: ANCHOR, active: true }, { env: flat, seed: 5 });
+    assert(on.detected, id + " активна — обнаружена РТР");
+    assertEqual(on.emitting, true);
+    assertEqual(on.method, "triangulation");
+    assertEqual(on.detectingStations, 2);
+    assert(on.zone && MGRS_RE.test(on.zone.center.mgrs), "зона триангуляции в MGRS");
+    assert(on.logEntries.every((l) => /[А-Яа-я]/.test(l)), "журнал на русском");
+    const alias = SF.locateActiveGmtiRadar(stations, { radarId: id, position: ANCHOR, active: true }, { env: flat, seed: 5 });
+    assertEqual(JSON.stringify(alias), JSON.stringify(on));
+    const single = SF.triangulateSigint([stations[0]], { position: ANCHOR, antennaHeightM: 1.5, freqMHz: 15000, powerW: 1 }, { env: flat, seed: 5 });
+    assert(single.detected && single.method === "single_bearing_sector", "одна станция — сектор пеленга");
+    for (const offRadar of [{ radarId: id, position: ANCHOR }, { radarId: id, position: ANCHOR, active: false }]) {
+      const off = SF.detectActiveGmtiRadarBySigint(stations, offRadar, { env: flat, seed: 5 });
+      assertEqual(off.detected, false, id + " выключена");
+      assertEqual(off.emitting, false);
+      assertEqual(off.zone, null);
+      assertEqual(off.bearings.length, 0);
+      assertEqual(off.reason, "radar_inactive");
+    }
+  }
+  assertEqual(SF.listGmtiRadars().length, 3);
+});
+
+test("поднятый пост РТР / РЛС GMTI (мачта, вышка, верхний этаж) расширяет радиогоризонт 3.57·(√h1+√h2) км", () => {
+  assert(Math.abs(SF.radioHorizonKm(1, 1) - 3.57 * 2) < 1e-9);
+  assertEqual(SF.resolveObserverHeightM({ mountType: "mast" }), 15);
+  assertEqual(SF.resolveObserverHeightM({ mountType: "trench" }), 1);
+  assertEqual(SF.resolveObserverHeightM({ mountType: "mast", observerHeightM: 2 }), 2);
+  const D = -12000;
+  for (const m of ["trench", "standing"]) {
+    const r = SF.detectActiveGmtiRadarBySigint([{ id: "s1", stationId: "rb636am2_svet_ku", position: at(D, 0), mountType: m }],
+      { radarId: "go12_radar", position: ANCHOR, active: true, mountType: m }, { env: flat });
+    assertEqual(r.detected, false, m + " за радиогоризонтом");
+    assertEqual(r.bearings[0].code, "beyond_radio_horizon");
+  }
+  for (const m of ["upper_floor", "mast", "tower"]) {
+    const r = SF.detectActiveGmtiRadarBySigint([{ id: "s1", stationId: "rb636am2_svet_ku", position: at(D, 0), mountType: m }],
+      { radarId: "go12_radar", position: ANCHOR, active: true, mountType: m }, { env: flat });
+    assert(r.detected, m + " достаёт на 12 км: " + r.bearings[0].reason);
+    const h = SF.SENSOR_MOUNT_HEIGHTS_M[m];
+    assert(Math.abs(r.bearings[0].radioHorizonM - SF.radioHorizonM(h, h)) < 0.2, "радиогоризонт по высоте установки");
+    assert(r.bearings[0].radioHorizonM > 12000);
+  }
+  // складка рельефа между постом РТР и РЛС
+  const wall = { elevationAt: (e) => (e > A.eastingM - 7000 && e < A.eastingM - 5000 ? 400 : 0) };
+  const blocked = SF.detectActiveGmtiRadarBySigint([{ id: "s1", stationId: "rb636am2_svet_ku", position: at(D, 0), mountType: "mast" }],
+    { radarId: "go12_radar", position: ANCHOR, active: true, mountType: "mast" }, { env: wall });
+  assertEqual(blocked.detected, false);
+  assertEqual(blocked.bearings[0].code, "terrain_ridge");
+});
+
+test("статические проверки sensor_fusion: без Math.random, без DOM, без node:, без запрещённой аббревиатуры", () => {
+  const forbidden = String.fromCharCode(0x411, 0x420, 0x41e);
+  for (const f of ["../src/sensor_fusion.js", "./sensor_fusion.test.mjs", "../src/fow_istar.js", "../data/comms_ew_radar_uav.json"]) {
+    const s = src(f);
+    assert(!/Math\s*\.\s*random\s*\(/.test(s), f + " Math.random");
+    assert(!/\b(document|window|navigator)\s*\./.test(s), f + " DOM");
+    assert(!s.includes(forbidden), f + " запрещённая аббревиатура");
+    if (f.includes("/src/")) assert(!/from\s+["']node:/.test(s), f + " node:");
+  }
+});
+
+test("горизонт по диапазонам в sensor_fusion: оптика/ИК (1.06) < РЛС/КБР/GMTI (1.23) < пассивная РТР (1.5)", () => {
+  assertEqual(SF.HORIZON_BAND_COEFFICIENTS.optical, 1.06);
+  assertEqual(SF.HORIZON_BAND_COEFFICIENTS.ir, 1.06);
+  assertEqual(SF.HORIZON_BAND_COEFFICIENTS.cbr, 1.23);
+  assertEqual(SF.HORIZON_BAND_COEFFICIENTS.gmti, 1.23);
+  assertEqual(SF.HORIZON_BAND_COEFFICIENTS.sigint, 1.5);
+  assert(Math.abs(SF.radioHorizonKm(9, 4) - 3.57 * 5) < 1e-9, "базовая формула не изменена");
+  const o = SF.computeBandHorizonKm(9, 4, "optical");
+  const r = SF.computeBandHorizonKm(9, 4, "radar");
+  const s = SF.computeBandHorizonKm(9, 4, "sigint");
+  assert(Math.abs(o - 1.06 * 3.57 * 5) < 1e-9 && Math.abs(r - 1.23 * 3.57 * 5) < 1e-9 && Math.abs(s - 1.5 * 3.57 * 5) < 1e-9);
+  assert(o < r && r < s);
+  assert(Math.abs(SF.computeBandHorizonM(9, 4, "sigint") - 1000 * s) < 1e-6);
+  const fix = SF.locateSigintEmitter([{ stationId: "plastun_rp3000", position: at(-5000, 0), antennaHeightM: 9 }], emitter, { env: flat, seed: 2 });
+  assert(Math.abs(fix.bearings[0].radioHorizonM - SF.radioHorizonM(9, 4)) < 1, "прежний радиогоризонт РТР сохранён");
+  assert(Math.abs(fix.bearings[0].sigintHorizonM - SF.computeBandHorizonM(9, 4, "sigint")) < 1);
+  const g = SF.detectActiveGmtiRadarBySigint([{ id: "s1", stationId: "rb636am2_svet_ku", position: at(-3000, 0) }], { radarId: "fara_vr", position: ANCHOR, active: true }, { env: flat });
+  assert(g.bearings[0].sigintHorizonM > g.bearings[0].radioHorizonM);
+});
+
 const sum = summarize();
 for (const r of sum.results) console.log((r.ok ? "PASS" : "FAIL") + " [" + r.suite + "] " + r.name + (r.ok ? "" : "\n  " + r.error));
 console.log(sum.passed + "/" + sum.total + " PASS, " + sum.failed + " FAIL");

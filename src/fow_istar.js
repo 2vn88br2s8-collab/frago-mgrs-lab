@@ -21,6 +21,7 @@ import {
 } from "./physical_los.js";
 import { MANEUVER_MODES, getManeuverMode } from "./maneuver_modes.js";
 import { createRng, hashSeed } from "./rng.js";
+import EM_CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
 
 export const FOW_ISTAR_CONTRACT_VERSION = "1.0.0";
 export const CONTACT_LEVELS = Object.freeze(["none", "suspected", "detected", "identified"]);
@@ -394,7 +395,13 @@ function losTerrainFor(observer, target, env) {
 }
 
 function observerEye(observer) {
+  if (typeof observer.observerHeightM === "number") return observer.observerHeightM;
   if (typeof observer.eyeHeightM === "number") return observer.eyeHeightM;
+  if (typeof observer.mountHeightM === "number") return observer.mountHeightM;
+  if (!isUav(observer)) {
+    const mt = normalizeMountType(observer.mountType ?? observer.sensorMount ?? observer.mount);
+    if (mt) return SENSOR_MOUNT_HEIGHTS_M[mt];
+  }
   if (isUav(observer)) return typeof observer.altitudeM === "number" ? observer.altitudeM : 100;
   const pid = observer.profileId ?? observer.vehicleProfileId;
   try {
@@ -470,7 +477,7 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
   if (!(distanceM > 0.5)) {
     result.hasLOS = true; result.canSee = true; result.detectionScore = 1; result.probability = 1; result.level = "identified";
     result.reason = "цель вплотную";
-    return result;
+    return finishDetection(result, observer, target, env);
   }
 
   const terrain = losTerrainFor(observer, target, env);
@@ -490,7 +497,7 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
     });
   } catch (e) {
     result.reason = "LOS не рассчитана: " + e.message;
-    return result;
+    return finishDetection(result, observer, target, env);
   }
   result.hasLOS = !!los.geometricLOS;
   result.visibleFraction = los.visibleFraction;
@@ -507,7 +514,7 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
   if (!los.geometricLOS) {
     result.reason = "линия перекрыта рельефом или застройкой";
     result.opticUsed = observerOpticsList(observer)[0] ?? "naked_eye";
-    return result;
+    return finishDetection(result, observer, target, env);
   }
 
   const moving = isMoving(target);
@@ -523,6 +530,12 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
   const illum = cond.illuminated && cond.light === "night";
 
   const optics = observerOpticsList(observer);
+  const zoomMode = observerZoomMode(observer);
+  const clutter = uavLookDownClutter(target, env);
+  const thermalContrast = thermalContrastFactor(target, env);
+  const terrainAtt = computeTerrainAttenuation(observer, target, los, env);
+  const terrainExplicit = terrainAtt.targetTerrainFactor < 1 || terrainAtt.observerTerrainFactor < 1;
+  const terrainK = terrainExplicit ? terrainAtt.targetTerrainFactor * terrainAtt.observerTerrainFactor : 1;
   let best = null;
   for (const oid of optics) {
     const dev = OPTICS_DEVICES[oid];
@@ -549,8 +562,16 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
     if (inForest && dev.foliageGain > 0) signature *= 1 + dev.foliageGain * 0.5;
     const foliageForest = inForest && !thermal ? 0.9 : 1;
     const transmittance = forestT * smoke.transmittance;
+    // Поле зрения: кратная оптика уже; цель вне FOV прибора данным прибором не наблюдается.
+    const fov = checkOpticFov(observer, target, oid, zoomMode);
+    const fovK = fov.inside ? 1 : 0;
+    // Взгляд БпЛА сверху: сложный фон снижает обнаружение.
+    const clutterK = dev.aerial ? clutter.factor : 1;
+    // Тепловой контраст от температуры и времени суток.
+    const thermalK = thermal ? thermalContrast.factor : 1;
     const score = clamp(
-      angularScore * rangeK * areaK * sizeK * signature * transmittance * atmos * lightK * sector.factor * obsK * foliageForest,
+      angularScore * rangeK * areaK * sizeK * signature * transmittance * atmos * lightK * sector.factor * obsK * foliageForest
+        * fovK * clutterK * thermalK * terrainK,
       0, 1,
     );
     const entry = {
@@ -558,6 +579,8 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
       smokeTransmittance: r4(smoke.transmittance), atmosphereTransmittance: r4(atmos), lightK: r4(lightK),
       angularScore: r4(angularScore), rangeK: r4(rangeK), areaK: r4(areaK), sizeK: r4(sizeK), signatureK: r4(signature),
       perceivedAngularMrad: r4(perceived), smokePathM: r3(smoke.pathInSmokeM), smokeMultispectral: smoke.multispectralCrossed,
+      fovDeg: fov.fovDeg, fovInside: fov.inside, fovOffsetDeg: fov.offsetDeg,
+      clutterK: r4(clutterK), thermalContrastK: r4(thermalK),
     };
     result.perOptic[oid] = entry;
     if (!best || entry.score > best.score + 1e-9) best = entry;
@@ -588,6 +611,16 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
     moving, firing, dugIn, camouflaged,
     sector,
     observerK: obsK,
+    fovDeg: best?.fovDeg ?? null,
+    fovInside: best?.fovInside ?? null,
+    zoomMode,
+    background: clutter.background,
+    uavClutterK: best && OPTICS_DEVICES[best.optic]?.aerial ? clutter.factor : 1,
+    thermalContrastK: thermalContrast.factor,
+    thermalContrastRegime: thermalContrast.regime,
+    targetTerrainFactor: terrainAtt.targetTerrainFactor,
+    observerTerrainFactor: terrainAtt.observerTerrainFactor,
+    losPathFactor: terrainAtt.losPathFactor,
   };
   let level = levelForScore(score);
   if (env.stochastic === true && rng && typeof rng.next === "function" && level !== "none") {
@@ -595,12 +628,60 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
     result.roll = r4(roll);
     if (roll > score) level = "none";
   }
+  // Режимы зума БпЛА: широкий поиск — максимум «обнаружен», узкий зум — возможно «опознан».
+  if (zoomMode && best && OPTICS_DEVICES[best.optic]?.aerial) {
+    result.zoomMode = zoomMode;
+    result.zoomModeRu = UAV_ZOOM_MODE_RU[zoomMode];
+    if (zoomMode === "wide_search" && level === "identified") level = "detected";
+  }
   result.level = level;
   result.canSee = level !== "none";
   result.hasLOS = !forestBlocksAll;
   if (!result.canSee) {
     result.reason = forestBlocksAll ? "лес перекрыл линию видимости"
       : (best && best.smokeTransmittance < 0.05 ? "дымовая завеса перекрыла обзор" : "оценка обнаружения ниже порога");
+  }
+  return finishDetection(result, observer, target, env);
+}
+
+/** Дополняет результат наблюдения оценкой дальности и, если наблюдатель использует РЛС GMTI, её данными. */
+function finishDetection(result, observer, target, env) {
+  attachRangeEstimate(result, observer, target, env);
+  if (result.factors.targetTerrainFactor === undefined) {
+    const ta = computeTerrainAttenuation(observer, target, result.hasLOS === false && result.visibleFraction === undefined ? { geometricLOS: false } : { geometricLOS: result.hasLOS, visibleFraction: result.visibleFraction, transmittance: result.forestTransmittance }, env);
+    result.factors.targetTerrainFactor = ta.targetTerrainFactor;
+    result.factors.observerTerrainFactor = ta.observerTerrainFactor;
+    result.factors.losPathFactor = ta.losPathFactor;
+  }
+  result.targetTerrainFactor = result.factors.targetTerrainFactor;
+  result.observerTerrainFactor = result.factors.observerTerrainFactor;
+  result.losPathFactor = result.factors.losPathFactor;
+  if (result.opticUsed) {
+    result.fovDeg = result.factors.fovDeg ?? opticFieldOfViewDeg(result.opticUsed, observerZoomMode(observer));
+  }
+  const hObs = observerEye(observer);
+  const hTgt = typeof target.heightM === "number" ? target.heightM : 1.7;
+  result.observerHeightM = hObs;
+  result.opticalHorizonM = r3(computeBandHorizonM(hObs, hTgt, "optical"));
+  result.radarHorizonM = r3(computeBandHorizonM(hObs, hTgt, "radar"));
+  result.sigintHorizonM = r3(computeBandHorizonM(hObs, hTgt, "sigint"));
+  const radar = gmtiRadarOfObserver(observer);
+  if (radar) {
+    const g = evaluateGmtiRadarDetection({ ...radar, position: radar.position ?? unitPos(observer) }, target, env);
+    result.gmti = g;
+    result.gmtiDetected = g.detected;
+    if (g.detected && levelRank(g.level) > levelRank(result.level)) {
+      // РЛС даёт обнаружение движущейся цели, но не опознание
+      const lvl = g.level === "identified" ? "detected" : g.level;
+      if (levelRank(lvl) > levelRank(result.level)) {
+        result.level = lvl;
+        result.canSee = true;
+        result.detectionScore = Math.max(result.detectionScore, Math.min(g.probability, DETECTION_THRESHOLDS.identified - 0.0001));
+        result.probability = result.detectionScore;
+        result.detectedBy = "gmti_radar";
+        result.reason = g.reasonRu;
+      }
+    }
   }
   return result;
 }
@@ -1071,6 +1152,580 @@ export function evaluateIstarZones(state, side, env = {}) {
   intel.logEntries.push(...logEntries.map(clone));
   return { side: s, turn, triggers, logEntries };
 }
+
+
+// ------------------------------------------------------------------ высота установки сенсора / НП / мачты
+
+/** Типовые высоты установки наблюдателя, сенсора или антенны над местным рельефом, м. */
+export const SENSOR_MOUNT_HEIGHTS_M = Object.freeze({
+  trench: 1.0,
+  standing: 1.7,
+  upper_floor: 10,
+  tower: 20,
+  mast: 15,
+});
+
+export const SENSOR_MOUNT_RU = Object.freeze({
+  trench: "окоп", standing: "стоя", upper_floor: "верхний этаж", tower: "вышка", mast: "мачта",
+});
+
+const MOUNT_ALIASES = Object.freeze({
+  trench: "trench", dug_in: "trench", foxhole: "trench", "окоп": "trench", "из окопа": "trench",
+  standing: "standing", stand: "standing", ground: "standing", prone_standing: "standing", "стоя": "standing",
+  upper_floor: "upper_floor", upperfloor: "upper_floor", floor: "upper_floor", building: "upper_floor", roof: "upper_floor",
+  "верхний этаж": "upper_floor", "этаж": "upper_floor", "крыша": "upper_floor",
+  tower: "tower", watchtower: "tower", "вышка": "tower", "башня": "tower",
+  mast: "mast", "мачта": "mast",
+});
+
+export function normalizeMountType(m) {
+  if (m === undefined || m === null || m === "") return null;
+  return MOUNT_ALIASES[String(m).toLowerCase().trim()] ?? null;
+}
+
+/**
+ * Высота установки наблюдателя/сенсора/антенны, м.
+ * Приоритет: явная observerHeightM -> mountHeightM -> mountType -> fallback (стойка/профиль/глаз) -> 1.7.
+ * opts.fallback вызывается или используется, если высота не задана явно.
+ */
+export function resolveObserverHeightM(observer = {}, opts = {}) {
+  const o = observer ?? {};
+  const explicit = [o.observerHeightM, o.mountHeightM, opts.observerHeightM];
+  for (const v of explicit) if (typeof v === "number" && Number.isFinite(v) && v >= 0) return v;
+  const mt = normalizeMountType(o.mountType ?? o.sensorMount ?? o.mount ?? opts.mountType);
+  if (mt) return SENSOR_MOUNT_HEIGHTS_M[mt];
+  if (typeof opts.fallback === "function") return opts.fallback(o);
+  if (typeof opts.fallback === "number") return opts.fallback;
+  return SENSOR_MOUNT_HEIGHTS_M.standing;
+}
+
+function hasExplicitMount(o) {
+  if (!o || typeof o !== "object") return false;
+  if (typeof o.observerHeightM === "number" || typeof o.mountHeightM === "number") return true;
+  return normalizeMountType(o.mountType ?? o.sensorMount ?? o.mount) !== null;
+}
+
+/** Радиогоризонт, км: d ≈ 3.57·(√h1 + √h2), высоты в метрах. */
+export const RADIO_HORIZON_FACTOR = 3.57;
+export function radioHorizonKm(h1M, h2M) {
+  return RADIO_HORIZON_FACTOR * (Math.sqrt(Math.max(0, h1M)) + Math.sqrt(Math.max(0, h2M)));
+}
+export function radioHorizonM(h1M, h2M) { return 1000 * radioHorizonKm(h1M, h2M); }
+
+// ------------------------------------------------------------------ ошибка оценки дальности без лазерного дальномера
+
+/** Характерная относительная ошибка оценки дальности без ЛД по типу прибора. */
+export const RANGE_ERROR_BY_SENSOR = Object.freeze({ optics: 0.10, thermal: 0.20, ir_simple: 0.50 });
+
+export const RANGE_SENSOR_RU = Object.freeze({
+  optics: "оптика", thermal: "тепловизор", ir_simple: "простой ИК / ПНВ", laser: "лазерный дальномер",
+});
+
+const RANGE_SENSOR_ALIASES = Object.freeze({
+  optics: "optics", optic: "optics", visual: "optics", daylight: "optics", naked_eye: "optics", eye: "optics",
+  binoculars: "optics", binocular: "optics", uav_eo: "optics", eo: "optics", day_eo: "optics", scope: "optics",
+  "оптика": "optics", "бинокль": "optics", "глаз": "optics",
+  thermal: "thermal", flir: "thermal", ti: "thermal", uav_thermal: "thermal", thermal_sight: "thermal", "тепловизор": "thermal",
+  ir_simple: "ir_simple", ir: "ir_simple", nvg: "ir_simple", night_vision: "ir_simple", nightvision: "ir_simple",
+  pnv: "ir_simple", "пнв": "ir_simple", "ик": "ir_simple",
+});
+
+export function normalizeRangeSensor(s) {
+  if (s && typeof s === "object") s = s.sensorType ?? s.optic ?? s.id ?? s.type;
+  if (s === undefined || s === null) return "optics";
+  return RANGE_SENSOR_ALIASES[String(s).toLowerCase().trim()] ?? "optics";
+}
+
+function hasLrf(opts = {}) {
+  return opts.hasLaserRangefinder === true || opts.lrf === true || opts.laserRangefinder === true
+    || opts.hasLRF === true;
+}
+
+/**
+ * Оценка дальности наблюдателем. С ЛД — точная дистанция; без ЛД — детерминированная
+ * пропорциональная ошибка (src/rng.js), зависящая от типа прибора: оптика ~10 %, тепловизор ~20 %,
+ * простой ИК ~50 %.
+ * opts: { sensorType | optic, hasLaserRangefinder | lrf, seed, observerId, targetId, turn }.
+ */
+export function estimateObservedRange(trueRangeM, opts = {}) {
+  if (typeof trueRangeM !== "number" || !Number.isFinite(trueRangeM) || trueRangeM < 0) {
+    throw new RangeError("trueRangeM must be a non-negative finite number");
+  }
+  const lrf = hasLrf(opts);
+  const sensor = normalizeRangeSensor(opts.sensorType ?? opts.optic ?? opts.sensor);
+  if (lrf) {
+    return {
+      trueRangeM, estimatedRangeM: trueRangeM, rangeErrorM: 0, rangeErrorPct: 0,
+      hasLaserRangefinder: true, rangeSensorType: "laser",
+      reasonRu: "дальность измерена лазерным дальномером — точно",
+    };
+  }
+  const nominal = RANGE_ERROR_BY_SENSOR[sensor];
+  const rng = createRng(hashSeed([
+    opts.seed ?? 1, "range", opts.observerId ?? "", opts.targetId ?? "", opts.turn ?? 0,
+    sensor, Math.round(trueRangeM * 10) / 10,
+  ].join("|")));
+  const sign = rng.next() < 0.5 ? -1 : 1;
+  // величина ошибки 0.7..1.3 от характерной (оптика 7–13 %, тепловизор 14–26 %, простой ИК 35–65 %)
+  const mag = nominal * (0.7 + 0.6 * rng.next());
+  const err = sign * mag;
+  const est = Math.max(0, trueRangeM * (1 + err));
+  return {
+    trueRangeM,
+    estimatedRangeM: Math.round(est * 10) / 10,
+    rangeErrorM: Math.round((est - trueRangeM) * 10) / 10,
+    rangeErrorPct: Math.round(err * 1000) / 10,
+    nominalRangeErrorPct: nominal * 100,
+    hasLaserRangefinder: false,
+    rangeSensorType: sensor,
+    reasonRu: "без лазерного дальномера: оценка дальности по прибору «" + RANGE_SENSOR_RU[sensor] + "» с ошибкой около "
+      + Math.round(nominal * 100) + " %",
+  };
+}
+
+function rangeSensorForOptic(opticUsed) {
+  return normalizeRangeSensor(opticUsed ?? "optics");
+}
+
+function attachRangeEstimate(result, observer, target, env) {
+  const lrf = hasLrf(observer) || hasLrf(env) || observer?.opticsLrf === true;
+  const est = estimateObservedRange(result.distanceM, {
+    sensorType: rangeSensorForOptic(result.opticUsed),
+    hasLaserRangefinder: lrf,
+    seed: env.seed ?? observer.seed ?? 1,
+    observerId: observer.id ?? "",
+    targetId: target.id ?? "",
+    turn: env.turn ?? 0,
+  });
+  result.estimatedRangeM = est.estimatedRangeM;
+  result.rangeErrorPct = est.rangeErrorPct;
+  result.hasLaserRangefinder = est.hasLaserRangefinder;
+  result.rangeSensorType = est.rangeSensorType;
+  result.rangeEstimateRu = est.reasonRu;
+  return result;
+}
+
+// ------------------------------------------------------------------ наземные РЛС разведки движения (GMTI)
+
+export function listGmtiRadars() {
+  return (EM_CATALOG.gmti_radars ?? []).map((r) => ({ ...r }));
+}
+
+const GMTI_ALIASES = Object.freeze({
+  fara_vr: "fara_vr", fara: "fara_vr", "фара": "fara_vr", "фара-вр": "fara_vr", "фара вр": "fara_vr",
+  kredo_m1: "kredo_m1", kredo: "kredo_m1", "кредо": "kredo_m1", "кредо-м1": "kredo_m1", "кредо м1": "kredo_m1",
+  go12_radar: "go12_radar", go12: "go12_radar", go_12: "go12_radar", ground_observer_12: "go12_radar",
+});
+
+/** Профиль РЛС GMTI по id/объекту (справочник + переопределения экземпляра). */
+export function resolveGmtiRadar(radar) {
+  const r = typeof radar === "string" ? { radarId: radar } : (radar ?? {});
+  const rawId = r.radarId ?? r.gmtiRadarId ?? r.typeId ?? r.specId ?? r.model ?? (typeof r.id === "string" && GMTI_ALIASES[r.id.toLowerCase()] ? r.id : null);
+  const key = rawId === undefined || rawId === null ? null : (GMTI_ALIASES[String(rawId).toLowerCase().trim()] ?? String(rawId));
+  const spec = (EM_CATALOG.gmti_radars ?? []).find((c) => c.id === key) ?? null;
+  if (!spec && !r.infantryRangeM) return null;
+  const base = spec ?? { id: key ?? "custom_gmti", name: r.name ?? "РЛС разведки движения", band: r.band ?? "J" };
+  return { ...base, ...r, specId: spec?.id ?? null, name: r.name ?? base.name };
+}
+
+/** РЛС GMTI, которую несёт/использует наблюдатель (или null). */
+export function gmtiRadarOfObserver(observer) {
+  if (!observer || typeof observer !== "object") return null;
+  const cand = observer.gmtiRadar ?? observer.gmti ?? observer.radar;
+  if (cand) {
+    const res = resolveGmtiRadar(typeof cand === "object" ? { ...cand, active: cand.active ?? observer.radarActive } : cand);
+    if (res) return { ...res, position: res.position ?? observer.position, mountType: res.mountType ?? observer.mountType, observerHeightM: res.observerHeightM ?? observer.observerHeightM };
+  }
+  const id = observer.gmtiRadarId ?? (typeof observer.id === "string" && GMTI_ALIASES[observer.id] ? observer.id : null);
+  if (id) {
+    const res = resolveGmtiRadar({ radarId: id, active: observer.radarActive ?? observer.active });
+    if (res) return { ...res, position: observer.position, mountType: observer.mountType, observerHeightM: observer.observerHeightM, facingDeg: res.facingDeg ?? observer.facingDeg };
+  }
+  return null;
+}
+
+function gmtiTargetKind(t) {
+  const tokens = [t?.type, t?.kind, t?.vehicleType, t?.class, t?.name].filter(Boolean).join(" ").toLowerCase();
+  if (t?.burst === true || t?.shellBurst === true || /burst|explosion|разрыв/.test(tokens)) return "burst";
+  const sc = classifyTargetSize(t);
+  if (sc === "infantry") return "infantry";
+  if (sc === "tank") return "tank";
+  if (sc === "light_vehicle") return "truck";
+  if (sc === "afv") return "afv";
+  return "vehicle";
+}
+
+function gmtiNominalRangeM(spec, kind) {
+  const inf = spec.infantryRangeM ?? 4000;
+  const tank = spec.tankRangeM ?? spec.vehicleRangeM ?? inf * 2;
+  const truck = spec.truckRangeM ?? spec.vehicleRangeM ?? tank;
+  if (kind === "infantry") return inf;
+  if (kind === "tank") return tank;
+  if (kind === "truck") return truck;
+  if (kind === "burst") return spec.burstRangeM ?? 0;
+  if (kind === "afv") return (tank + truck) / 2;
+  return spec.vehicleRangeM ?? tank;
+}
+
+function gmtiIsMoving(t) {
+  if (!t) return false;
+  if (t.moving === false || t.isMoving === false) {
+    const sp = t.speedMps ?? t.speedMPerS ?? t.speed;
+    return typeof sp === "number" && sp > 0.1 && t.moving !== false && t.isMoving !== false ? false : false;
+  }
+  if (t.moving === true || t.isMoving === true) return true;
+  const sp = t.speedMps ?? t.speedMPerS ?? t.speedKmh;
+  if (typeof sp === "number" && sp > 0.1) return true;
+  const m = t.movedThisTurn;
+  return m === true || m === "open" || m === "covert";
+}
+
+/** Погодный/ночной множитель для GMTI: почти 1; лишь крошечное ослабление Ku в экстремальный ливень. */
+export function gmtiWeatherFactor(spec, env = {}) {
+  const cond = resolveConditions(env);
+  const wRaw = typeof env.weather === "object" && env.weather ? (env.weather.kind ?? env.weather.type) : env.weather;
+  const w = String(wRaw ?? "clear").toLowerCase().trim();
+  const heavy = ["heavy_rain", "ливень", "storm", "thunderstorm", "гроза", "heavy_snow", "мокрый снег"].includes(w) || cond.weather === "storm";
+  let k = 1;
+  if (heavy) k = spec?.band === "Ku" ? 0.97 : 0.99;
+  else if (["rain", "дождь", "snow", "снег", "снегопад"].includes(w)) k = spec?.band === "Ku" ? 0.99 : 1;
+  return { factor: k, weather: w || cond.weather, light: cond.light, smokePenetrated: Array.isArray(env.smokeClouds) && env.smokeClouds.length > 0 };
+}
+
+/**
+ * Обнаружение цели наземной РЛС разведки движения (GMTI).
+ * radar: id справочника или объект { radarId | gmtiRadarId, position, active, facingDeg, mountType, observerHeightM }.
+ * active по умолчанию false: выключенная РЛС ничего не обнаруживает и не излучает.
+ */
+export function evaluateGmtiRadarDetection(radar, target, env = {}) {
+  const spec = resolveGmtiRadar(radar);
+  const rd = typeof radar === "object" && radar ? radar : {};
+  const active = rd.active === true || (rd.active === undefined && rd.radarActive === true);
+  const res = {
+    kind: "gmti_detection",
+    radarId: spec?.specId ?? spec?.id ?? null,
+    radarName: spec?.name ?? null,
+    targetId: target?.id ?? null,
+    active,
+    emitting: false,
+    detected: false,
+    probability: 0,
+    level: "none",
+    distanceM: null,
+    targetKind: null,
+    moving: false,
+    dugIn: false,
+    hasLOS: null,
+    effectiveRangeM: null,
+    nominalRangeM: null,
+    weatherFactor: 1,
+    observerHeightM: null,
+    reason: null,
+    reasonRu: null,
+    logEntries: [],
+  };
+  if (!spec) { res.reason = "unknown_radar"; res.reasonRu = "неизвестная РЛС разведки движения"; return res; }
+  const rPos = rd.position ?? rd.pos ?? rd.mgrs;
+  const tPos = unitPos(target);
+  const distanceM = distanceMeters(rPos, tPos);
+  res.distanceM = r3(distanceM);
+  const kind = gmtiTargetKind(target);
+  res.targetKind = kind;
+  const hObs = resolveObserverHeightM(rd, { fallback: spec.antennaHeightM ?? 1.5 });
+  res.observerHeightM = hObs;
+  const name = spec.name ?? "РЛС";
+
+  if (!active) {
+    res.reason = "radar_inactive";
+    res.reasonRu = "РЛС " + name + " выключена (излучение отключено) — обнаружения нет";
+    res.logEntries.push(res.reasonRu + ".");
+    return res;
+  }
+  res.emitting = spec.emitsWhenActive !== false;
+
+  // сектор обзора
+  const sectorW = rd.azimuthDeg ?? spec.azimuthDeg ?? 360;
+  const facing = rd.facingDeg ?? rd.azimuthCenterDeg;
+  if (sectorW < 360 && typeof facing === "number" && distanceM > 0.5) {
+    const az = azimuthDeg(rPos, tPos);
+    const diff = Math.abs(((az - facing) % 360 + 540) % 360 - 180);
+    if (diff > sectorW / 2 + 1e-9) {
+      res.reason = "out_of_sector";
+      res.reasonRu = "цель вне сектора обзора РЛС " + name + " (" + sectorW + "°)";
+      res.logEntries.push(res.reasonRu + ".");
+      return res;
+    }
+  }
+
+  const moving = kind === "burst" ? true : gmtiIsMoving(target);
+  const stance = targetStance(target, classifyTargetSize(target));
+  const dugIn = stance === "dug_in" || target.dugIn === true || target.entrenched === true;
+  res.moving = moving;
+  res.dugIn = dugIn;
+
+  const nominal = gmtiNominalRangeM(spec, kind);
+  res.nominalRangeM = nominal;
+  // Доплер: неподвижные цели почти не выделяются; окопанная неподвижная пехота — практически невидима.
+  let motionRangeK = 1;
+  let motionProbK = 1;
+  if (!moving) {
+    if (dugIn) { motionRangeK = 0.15; motionProbK = 0.03; }
+    else if (kind === "infantry") { motionRangeK = 0.25; motionProbK = 0.08; }
+    else { motionRangeK = 0.3; motionProbK = 0.1; }
+  } else if (target.movedThisTurn === "covert" || target.maneuverMode === "stealth") {
+    motionProbK = 0.8;
+  }
+  const wf = gmtiWeatherFactor(spec, env);
+  res.weatherFactor = wf.factor;
+  res.weather = wf.weather;
+  res.light = wf.light;
+  const effRange = nominal * motionRangeK * wf.factor;
+  res.effectiveRangeM = r3(effRange);
+
+  // радиогоризонт
+  const tH = typeof target.heightM === "number" ? target.heightM : (TARGET_SIZE_CLASSES[classifyTargetSize(target)].isVehicle ? 2.5 : 1.7);
+  const horizonM = radioHorizonM(hObs, tH);
+  res.radioHorizonM = r3(horizonM);
+  res.radarBandHorizonM = r3(computeBandHorizonM(hObs, tH, "radar"));
+
+  // LOS по рельефу
+  let los = null;
+  if (distanceM > 0.5) {
+    try {
+      const terrain = losTerrainFor({ position: rPos }, target, env);
+      los = computeLineOfSight({
+        observer: rPos, target: tPos,
+        observerEyeHeightM: hObs,
+        targetProfileId: targetProfileId(target, classifyTargetSize(target)),
+        targetStance: stance,
+        terrain, obstacles: env.obstacles,
+        // Кривизна Земли для радиолуча учитывается отдельно радиогоризонтом (с радиорефракцией),
+        // иначе оптическая кривизна дважды срезала бы дальность.
+        earthCurvature: env.earthCurvature ?? false,
+        sampleStepM: env.sampleStepM,
+      });
+    } catch (e) {
+      res.reason = "los_error"; res.reasonRu = "LOS не рассчитана: " + e.message; return res;
+    }
+  }
+  res.hasLOS = los ? !!los.geometricLOS : true;
+  if (los) res.blockingPoint = los.blockingPoint ?? null;
+
+  const fail = (code, ru) => {
+    res.reason = code; res.reasonRu = ru; res.probability = 0; res.level = "none"; res.detected = false;
+    res.logEntries.push(ru + ".");
+    return res;
+  };
+  if (!res.hasLOS) return fail("terrain_blocked", "РЛС " + name + ": цель закрыта складкой рельефа или преградой (нет прямой видимости)");
+  if (distanceM > horizonM) return fail("beyond_radio_horizon", "РЛС " + name + ": цель за радиогоризонтом (" + Math.round(distanceM) + " м > " + Math.round(horizonM) + " м)");
+  if (!(nominal > 0)) return fail("unsupported_target", "РЛС " + name + ": данный тип цели не обнаруживается");
+  if (distanceM > effRange) {
+    return fail(moving ? "out_of_range" : "stationary_not_detected",
+      moving ? "РЛС " + name + ": движущаяся цель вне дальности (" + Math.round(distanceM) + " м > " + Math.round(effRange) + " м)"
+        : "РЛС " + name + ": неподвижная" + (dugIn ? " окопавшаяся" : "") + " цель почти не выделяется доплеровской РЛС (эффективная дальность " + Math.round(effRange) + " м)");
+  }
+  const rangeK = clamp(1 - 0.5 * (distanceM / Math.max(1, effRange)), 0, 1);
+  const p = clamp((0.55 + 0.45 * rangeK) * motionProbK * wf.factor, 0, 1);
+  res.probability = r4(p);
+  res.level = levelForScore(p);
+  res.detected = res.level !== "none";
+  if (res.detected) {
+    res.reason = "detected";
+    res.reasonRu = "РЛС " + name + ": " + (kind === "burst" ? "разрыв снаряда" : "движущаяся цель") + " обнаружена на удалении " + Math.round(distanceM)
+      + " м (всепогодно, " + wf.light + ", погода: " + wf.weather + ")";
+  } else {
+    res.reason = moving ? "below_threshold" : "stationary_not_detected";
+    res.reasonRu = moving ? "РЛС " + name + ": сигнал движущейся цели ниже порога"
+      : "РЛС " + name + ": неподвижная" + (dugIn ? " окопавшаяся" : "") + " цель почти не выделяется доплеровской РЛС";
+  }
+  res.logEntries.push(res.reasonRu + ".");
+  return res;
+}
+
+export const detectGmtiTarget = evaluateGmtiRadarDetection;
+
+
+// ------------------------------------------------------------------ поле зрения (FOV) кратной оптики и режимы зума БпЛА
+
+/** Поле зрения невооружённого глаза (1×), градусы. */
+export const NAKED_EYE_FOV_DEG = 120;
+
+export const UAV_ZOOM_MODES = Object.freeze(["wide_search", "narrow_zoom"]);
+export const UAV_ZOOM_MODE_RU = Object.freeze({ wide_search: "широкий поиск", narrow_zoom: "узкий зум (детализация)" });
+
+const ZOOM_ALIASES = Object.freeze({
+  wide_search: "wide_search", wide: "wide_search", search: "wide_search", "широкий": "wide_search", "широкий поиск": "wide_search",
+  narrow_zoom: "narrow_zoom", narrow: "narrow_zoom", zoom: "narrow_zoom", detail: "narrow_zoom", "узкий": "narrow_zoom", "зум": "narrow_zoom",
+});
+
+export function normalizeUavZoomMode(m) {
+  if (m === undefined || m === null || m === "") return null;
+  return ZOOM_ALIASES[String(m).toLowerCase().trim()] ?? null;
+}
+
+/**
+ * Угловое поле зрения прибора, градусы: FOV = 2·atan(tan(FOV₁/2) / M).
+ * Кратность сужает поле зрения: 1× — 120°, 4× ≈ 36°, 7× ≈ 21°, 10× ≈ 15°.
+ * Для камер БпЛА режим wide_search расширяет поле (×2.5, не шире 120°), narrow_zoom сужает (×0.5).
+ */
+export function opticFieldOfViewDeg(optic, zoomMode = null) {
+  let mag;
+  let aerial = false;
+  if (typeof optic === "number") mag = optic;
+  else {
+    const id = opticIdOf(optic) ?? "naked_eye";
+    mag = OPTICS_DEVICES[id].magnification;
+    aerial = !!OPTICS_DEVICES[id].aerial;
+  }
+  mag = Math.max(0.1, mag);
+  let fov = 2 * Math.atan(Math.tan((NAKED_EYE_FOV_DEG / 2) * Math.PI / 180) / mag) * 180 / Math.PI;
+  const zm = aerial ? normalizeUavZoomMode(zoomMode) : null;
+  if (zm === "wide_search") fov = Math.min(NAKED_EYE_FOV_DEG, fov * 2.5);
+  if (zm === "narrow_zoom") fov *= 0.5;
+  return Math.round(fov * 100) / 100;
+}
+
+export function observerZoomMode(observer = {}) {
+  return normalizeUavZoomMode(observer.uavZoomMode ?? observer.zoomMode ?? observer.zoom);
+}
+
+/**
+ * Проверка попадания цели в поле зрения прибора. Без заданного направления взгляда (facingDeg)
+ * наблюдатель считается осматривающим весь сектор — цель внутри.
+ */
+export function checkOpticFov(observer, target, optic, zoomMode = undefined) {
+  const oid = typeof optic === "string" ? (opticIdOf(optic) ?? "naked_eye") : (optic?.id ?? "naked_eye");
+  const zm = zoomMode === undefined ? observerZoomMode(observer) : normalizeUavZoomMode(zoomMode);
+  const fovDeg = opticFieldOfViewDeg(oid, zm);
+  const facing = observer.facingDeg ?? observer.observe?.azimuthDeg ?? observer.observe?.azimuth;
+  const out = { optic: oid, fovDeg, zoomMode: OPTICS_DEVICES[oid]?.aerial ? zm : null, facingDeg: typeof facing === "number" ? facing : null, offsetDeg: null, inside: true };
+  if (typeof facing !== "number") return out;
+  const az = azimuthDeg(unitPos(observer), unitPos(target));
+  const diff = Math.abs(((az - facing) % 360 + 540) % 360 - 180);
+  out.offsetDeg = Math.round(diff * 100) / 100;
+  out.inside = diff <= fovDeg / 2 + 1e-9;
+  return out;
+}
+
+// ------------------------------------------------------------------ фон под целью для взгляда БпЛА сверху
+
+const BACKGROUND_ALIASES = Object.freeze({
+  open: "open", field: "open", road: "open", plain: "open", steppe: "open", "поле": "open", "дорога": "open", "открыто": "open",
+  forest: "forest", wood: "forest", "лес": "forest",
+  ruins: "ruins", rubble: "ruins", "руины": "ruins", "развалины": "ruins",
+  dense_urban: "dense_urban", urban: "dense_urban", city: "dense_urban", "плотная застройка": "dense_urban", "застройка": "dense_urban", "город": "dense_urban",
+});
+
+export const UAV_CLUTTER_FACTORS = Object.freeze({ open: 1.0, forest: 0.6, ruins: 0.55, dense_urban: 0.5 });
+
+export function normalizeBackground(b) {
+  if (b === undefined || b === null || b === "") return null;
+  return BACKGROUND_ALIASES[String(b).toLowerCase().trim()] ?? null;
+}
+
+/** Штраф взгляда БпЛА сверху по сложному фону (лес, руины, плотная застройка). */
+export function uavLookDownClutter(target = {}, env = {}) {
+  const bg = normalizeBackground(target.background ?? target.backgroundTerrain ?? target.terrainType ?? env.targetBackground ?? env.background)
+    ?? (target.inForest === true ? "forest" : "open");
+  return { background: bg, factor: UAV_CLUTTER_FACTORS[bg] ?? 1, complex: bg !== "open" };
+}
+
+// ------------------------------------------------------------------ тепловой контраст: температура и время суток
+
+/**
+ * Множитель теплового контраста. Жаркий день (≥ 28 °C), прогретый грунт/бетон или полуденное солнце —
+ * тепловое пересечение (crossover), контраст падает. Ночь и холод — контраст растёт.
+ * Без данных о температуре днём/в сумерках — 1 (обратная совместимость).
+ */
+export function thermalContrastFactor(target = {}, env = {}) {
+  const cond = resolveConditions(env);
+  const tRaw = env.temperatureC ?? env.ambientTemperatureC ?? env.tempC ?? (typeof env.weather === "object" ? env.weather?.temperatureC : undefined);
+  const temp = typeof tRaw === "number" ? tRaw : null;
+  const tod = String(env.timeOfDay ?? "").toLowerCase();
+  const midday = env.midday === true || env.sunHigh === true || ["midday", "noon", "полдень"].includes(tod);
+  const heated = env.heatedGround === true || target.onHeatedSurface === true
+    || ["concrete", "asphalt", "бетон", "асфальт"].includes(String(target.surface ?? target.groundSurface ?? "").toLowerCase()) && (temp !== null && temp >= 25);
+  const sizeClass = classifyTargetSize(target);
+  const vehicle = TARGET_SIZE_CLASSES[sizeClass].isVehicle;
+  const warm = vehicle && (isMoving(target) || isFiring(target) || target.engineRunning === true);
+  let factor = 1;
+  let regime = "neutral";
+  const hot = (temp !== null && temp >= 28) || (midday && (temp === null || temp >= 24)) || heated;
+  if (cond.light === "night") {
+    factor = temp !== null && temp <= 0 ? 1.35 : 1.25;
+    regime = "night";
+  } else if (hot) {
+    factor = warm ? 0.85 : 0.6;
+    regime = "thermal_crossover";
+  } else if ((temp !== null && temp <= 5) || ["snow", "heavy_snow"].includes(cond.weather)) {
+    factor = 1.2;
+    regime = "cold";
+  }
+  return { factor, regime, temperatureC: temp, light: cond.light };
+}
+
+// ------------------------------------------------------------------ трёхточечное ослабление рельефом
+
+const CONCEAL_TERRAIN = Object.freeze({
+  open: 1, field: 1, road: 1, "поле": 1,
+  forest: 0.7, "лес": 0.7, bushes: 0.8, "кусты": 0.8,
+  ruins: 0.65, "руины": 0.65, urban: 0.7, dense_urban: 0.6, "застройка": 0.7,
+  trench: 0.6, dug_in: 0.6, "окоп": 0.6,
+});
+
+function terrainClassFactor(v) {
+  if (typeof v === "number") return clamp(v, 0, 1);
+  if (typeof v === "string") return CONCEAL_TERRAIN[v.toLowerCase().trim()] ?? 1;
+  return 1;
+}
+
+/**
+ * Три раздельные составляющие ослабления рельефом:
+ *  (a) targetTerrainFactor — укрытие/маскировка на позиции цели;
+ *  (b) observerTerrainFactor — стеснение обзора рельефом/укрытием на позиции наблюдателя;
+ *  (c) losPathFactor — промежуточные преграды вдоль луча LOS (видимая доля силуэта × пропускание леса).
+ */
+export function computeTerrainAttenuation(observer = {}, target = {}, los = null, env = {}) {
+  let targetTerrainFactor = terrainClassFactor(target.terrainCover ?? target.concealmentTerrain ?? target.background ?? target.terrainType);
+  if (target.inForest === true) targetTerrainFactor *= 0.85;
+  if (target.camouflaged === true) targetTerrainFactor *= 0.85;
+  if (typeof target.concealmentFactor === "number") targetTerrainFactor *= clamp(target.concealmentFactor, 0, 1);
+  let observerTerrainFactor = terrainClassFactor(observer.viewTerrain ?? observer.observerTerrain ?? observer.surroundingTerrain);
+  if (observer.inForest === true) observerTerrainFactor *= 0.8;
+  if (typeof observer.viewConstrictionFactor === "number") observerTerrainFactor *= clamp(observer.viewConstrictionFactor, 0, 1);
+  let losPathFactor = 1;
+  if (los) {
+    const vf = typeof los.visibleFraction === "number" ? los.visibleFraction : (los.geometricLOS === false ? 0 : 1);
+    const ft = typeof los.transmittance === "number" ? los.transmittance : 1;
+    losPathFactor = los.geometricLOS === false ? 0 : vf * ft;
+  }
+  return {
+    targetTerrainFactor: r4(clamp(targetTerrainFactor, 0, 1)),
+    observerTerrainFactor: r4(clamp(observerTerrainFactor, 0, 1)),
+    losPathFactor: r4(clamp(losPathFactor, 0, 1)),
+  };
+}
+
+// ------------------------------------------------------------------ горизонт по диапазонам
+
+/** Коэффициенты горизонта: оптика/ИК < радиолокация < пассивная РТР. */
+export const HORIZON_BAND_COEFFICIENTS = Object.freeze({
+  optical: 1.06, optics: 1.06, ir: 1.06, thermal: 1.06,
+  radar: 1.23, cbr: 1.23, gmti: 1.23,
+  sigint: 1.5, passive_sigint: 1.5, rtr: 1.5,
+});
+
+export function horizonBandCoefficient(band = "radar") {
+  const k = HORIZON_BAND_COEFFICIENTS[String(band ?? "radar").toLowerCase().trim()];
+  if (!k) throw new RangeError("Unknown horizon band: " + band);
+  return k;
+}
+
+/** Горизонт по диапазону, км: коэффициент диапазона × 3.57·(√h1 + √h2). */
+export function computeBandHorizonKm(h1M, h2M, band = "radar") {
+  return horizonBandCoefficient(band) * RADIO_HORIZON_FACTOR * (Math.sqrt(Math.max(0, h1M)) + Math.sqrt(Math.max(0, h2M)));
+}
+export function computeBandHorizonM(h1M, h2M, band = "radar") { return 1000 * computeBandHorizonKm(h1M, h2M, band); }
 
 export default {
   FOW_ISTAR_CONTRACT_VERSION, CONTACT_LEVELS, OPTICS_DEVICES, TARGET_SIZE_CLASSES,
