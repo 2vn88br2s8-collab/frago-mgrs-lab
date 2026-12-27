@@ -55,3 +55,23 @@
 | 10 | Слой тумана войны, КБР/РТР-зоны, `ghost`-контакты и сенсоры на карте | `ui/istar_layer.js/.css`, `ui/istar_editor.js/.css`, `ui/istar_symbols.js` | `ui/mgrs_map_layer.js`, `src/sensor_viz.js` | объединено (Волна B+C в HUD; редактор NAI/TAI — в плане COA/ISTAR UI) | `tests/mgrs_map_layer.test.mjs` (27/27 PASS) |
 | 11 | Оверлеи и радиалка COA / FSCM | `ui/coa_fscm_overlay.js`, `ui/coa_map_style.js`, `ui/coa_radial.js/.css`, `ui/coa_unit_orders_radial.js/.css` | — | осталось (этап COA UI) | — |
 | 12 | Экраны MDMP, кампании, главное меню, обучение | `ui/mdmp_*.js/.css`, `ui/hq_mdmp_polish.js`, `ui/campaign_screen.js`, `ui/main_menu.js`, `ui/tutorial_coach.js` | — | осталось (этап MDMP/кампания UI) | — |
+
+## 3. Расширения тактического ядра (Блоки 1–10)
+
+| Блок | Состав | Модули | Статус | Тесты |
+|---|---|---|---|---|
+| Блок 1 | Типы службы, офицерское владение оружием, цикл OODA | `src/soldier_model.js`, `src/squad_combat.js`, `src/turn_engine.js` | в `master` | `soldier_model`, `squad_combat`, `turn_engine` |
+| Блок 2 | Сенсорная физика (GMTI, дальность без ЛД, высоты, FOV/зум, клин, горизонт, суточный ТПВ) | `src/fow_istar.js`, `src/sensor_fusion.js` | в `master` | `fow_istar`, `sensor_fusion` |
+| Блок 3 | БпЛА автономность, ложные цели, NOGNSS, OECM, NOCOMM + офлайн-буфер + бейджи HUD | `src/istar_tasks.js`, `src/comms_ew.js`, `src/fire_support.js`, `ui/mgrs_map_layer.js`, `ui/mgrs_app.js`, `ui/mgrs_card_roster.js` | в `master` | `istar_logistics`, `comms_morale`, `fire_support_engineering`, `mgrs_card_roster` |
+| Блок 4 | Доктрина (наследование, ROE/WCS, WRA, приоритеты, EMCON) | `src/doctrine_roe_wra.js`, `src/turn_engine.js` | в `master` | `doctrine_roe_wra`, `turn_engine` |
+| Блок 5 | Повреждения техники (mission kill, 4 взрывателя, 5 БЧ, КВО/отказы, пожар, КОЭП/КАЗ) | `src/vehicle_damage_ballistics.js`, `src/turn_engine.js` | в `master` | `vehicle_damage_ballistics`, `turn_engine` |
+| Блок 6 | Планировщик миссий/зон/карусель БпЛА/челнок/разделение + 2-уровневая логистика и ремонт | `src/mission_planner.js`, `src/logistics_economy.js` | в `master` | `mission_planner`, `logistics_deep` |
+| Блок 7 | Окружающая среда (11 типов Land Cover, Skyline, уклоны, облачность/осадки/ветер/луна/рефракция/зоны) | `src/environment_weather.js`, `src/terrain_dem.js` | в `master` | `environment_weather`, `terrain_dem` |
+| Блок 8 | 4-уровневая классификация контактов, условный AOU, кросс-корреляция, честная BDA, пристрелка (8.2 отклонён) | `src/sensor_fusion.js`, `src/fire_support.js` | в `master` | `sensor_fusion`, `fire_support_engineering` |
+| Блок 9 | LOS-заливка, гипсометрия, 8 тактических слоёв, инфо по точке кликом, OOB горячих точек, разбор отказа огня с ручным override, ЗСО/НЗО/ПЗО + TOT + режимы огня | `src/concentrated_fire.js`, `src/tactical_overlays.js`, `ui/tactical_panels.js`, `ui/mgrs_map_layer.js`, `ui/mgrs_app.js` | в `master` | `concentrated_fire`, `tactical_overlays`, `tactical_panels_ui`, `real_hud_shell_ui` |
+| Блок 10 | Генератор быстрого боя (ЛБС/граница кликом, авто-враг), ручное сохранение + 2D-повтор без FoW, справочник «ОВТ», резерв батальона и старший начальник (10.1/10.5/автосейв отклонены) | `src/quick_battle.js`, `ui/quick_battle_modal.js`, `src/higher_hq_reserves.js`, `src/ovt_catalog.js`, `src/battle_replay.js`, `ui/tactical_panels.js` | в `master` | `quick_battle`, `quick_battle_ui`, `higher_hq_ovt`, `battle_replay`, `tactical_panels_ui`, `real_hud_shell_ui` |
+
+## 4. Бэклог на следующие волны
+
+- **Волна провайдеров местности и подложек (в работе):** адаптер провайдеров (`FABDEM v1.2`, `Copernicus GLO-30`, `ESA WorldCover 10m`, `ISRIC SoilGrids 250m`, `OSM` гидрография/здания с локальным кэшем и 100% офлайн-откатом, без запекания тяжёлых растров в git), физика этажей/крыш OSM-зданий + тумблер «3D-здания» на 2D Canvas, подложка космической съёмки Esri World Imagery.
+- **Будущий этап (пока НЕ реализовывать):** перевод рендера карты на локальный **MapLibre GL JS** (полноценный 3D-наклон/поворот камеры, 3D-экструзия зданий и 3D-рельеф).
