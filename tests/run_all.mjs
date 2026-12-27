@@ -53,6 +53,7 @@ const specialists = [
   { name: "doctrine_roe_wra", file: "./doctrine_roe_wra.test.mjs" },
   { name: "mission_planner", file: "./mission_planner.test.mjs" },
   { name: "vehicle_damage_ballistics", file: "./vehicle_damage_ballistics.test.mjs" },
+  { name: "logistics_deep", file: "./logistics_deep.test.mjs" },
 ];
 
 function parseCounts(text) {
