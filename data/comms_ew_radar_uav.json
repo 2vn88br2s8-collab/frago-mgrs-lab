@@ -1,0 +1,1014 @@
+{
+  "schema": "frago-em-catalog-v1",
+  "note": "Открытый справочник ТТХ систем связи, РЭБ, РЭР/РТР, РЛС КББ, РЛС ПВО и тактических развед-БПЛА для тактического движка и формулы экономики FragO. Все параметры — открытые данные или явные игровые допущения, симметрично применяемые к обеим сторонам (zsu и rf).",
+  "factStatusLegend": {
+    "подтверждено": "Параметры подтверждены открытыми техническими спецификациями и публикациями.",
+    "спорно": "Открытые данные содержат расхождения или неполные ТТХ; приведена усреднённая оценка.",
+    "допущение": "Игровое/расчётное допущение для моделирования при отсутствии точных открытых ТТХ."
+  },
+  "radios": [
+    {
+      "id": "motorola_dmr",
+      "name": "Motorola DMR (DP4400e / DP4800e)",
+      "category": "radio",
+      "side": "both",
+      "echelons": [
+        "squad",
+        "stationary_arty_uav",
+        "cp"
+      ],
+      "echelonLabels": [
+        "отделения",
+        "стационарные арта/БПЛА",
+        "КСП"
+      ],
+      "deployment": "mobile",
+      "standard": "DMR Tier II",
+      "frequencyBandsMHz": [
+        [
+          136,
+          174
+        ],
+        [
+          403,
+          527
+        ]
+      ],
+      "txPowerW": {
+        "min": 4,
+        "max": 5,
+        "nominal": 5
+      },
+      "rangeKm": 5,
+      "maxRangeKm": 12,
+      "passive": false,
+      "emissionPowerW": 5,
+      "fhss": false,
+      "hasAes256": true,
+      "encryption": "AES-256 (опционально)",
+      "jamResistance": 0.25,
+      "bandwidthMbps": 0.0096,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "lybid_k2",
+      "name": "Либідь К-2РБ / К-2РН",
+      "category": "radio",
+      "side": "zsu",
+      "echelons": [
+        "platoon",
+        "armor"
+      ],
+      "echelonLabels": [
+        "взводы",
+        "бронетехника"
+      ],
+      "deployment": "mobile",
+      "standard": "DMR",
+      "frequencyBandsMHz": [
+        [
+          136,
+          174
+        ],
+        [
+          403,
+          470
+        ]
+      ],
+      "txPowerW": {
+        "vhf": 5,
+        "uhf": 4,
+        "nominal": 5
+      },
+      "rangeKm": 6,
+      "maxRangeKm": 15,
+      "passive": false,
+      "emissionPowerW": 5,
+      "fhss": false,
+      "hasAes256": true,
+      "encryption": "AES-256 (DMR)",
+      "jamResistance": 0.3,
+      "bandwidthMbps": 0.0096,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "l3harris_falcon3",
+      "name": "L3Harris Falcon III (AN/PRC-152A / RF-7800M)",
+      "category": "radio",
+      "side": "zsu",
+      "echelons": [
+        "armor",
+        "cp"
+      ],
+      "echelonLabels": [
+        "бронетехника",
+        "КСП"
+      ],
+      "deployment": "mobile",
+      "standard": "VHF/UHF Tactical SDR (Quicklook FHSS)",
+      "frequencyBandsMHz": [
+        [
+          30,
+          108
+        ]
+      ],
+      "txPowerW": {
+        "handheld": 5,
+        "vehicle": 50,
+        "nominal": 20
+      },
+      "rangeKm": 15,
+      "maxRangeKm": 40,
+      "passive": false,
+      "emissionPowerW": 20,
+      "fhss": true,
+      "fhssMode": "Quicklook",
+      "hasAes256": true,
+      "encryption": "AES-256",
+      "jamResistance": 0.8,
+      "bandwidthMbps": 1.5,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "starlink",
+      "name": "Starlink (спутниковый терминал Ku-диапазона)",
+      "category": "radio",
+      "side": "zsu",
+      "echelons": [
+        "stationary_arty_uav",
+        "cp"
+      ],
+      "echelonLabels": [
+        "стационарные арта/БПЛА",
+        "КСП"
+      ],
+      "deployment": "stationary_only",
+      "standard": "LEO Ku-band SatCom",
+      "frequencyBandsMHz": [
+        [
+          14000,
+          14500
+        ],
+        [
+          10700,
+          12700
+        ]
+      ],
+      "frequencyBandsGHz": {
+        "uplink": [
+          14,
+          14.5
+        ],
+        "downlink": [
+          10.7,
+          12.7
+        ]
+      },
+      "txPowerW": {
+        "nominal": 2.5,
+        "max": 4
+      },
+      "rangeKm": 100,
+      "maxRangeKm": 1000,
+      "passive": false,
+      "emissionPowerW": 2.5,
+      "fhss": true,
+      "hasAes256": true,
+      "encryption": "End-to-end AES-256",
+      "jamResistance": 0.85,
+      "bandwidthMbps": 100,
+      "note": "Работает только на стационарных/развёрнутых позициях (арта, пункты БПЛА, КСП).",
+      "factStatus": "подтверждено"
+    }
+  ],
+  "ew": [
+    {
+      "id": "rp377_lesochek",
+      "name": "РП-377 «Лесочек»",
+      "category": "ew",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          20,
+          1000
+        ]
+      ],
+      "bandwidthMHz": 980,
+      "rangeKm": 0.3,
+      "channels": 2,
+      "passive": false,
+      "emissionPowerW": 30,
+      "targets": [
+        "radio_fuzes",
+        "uav_control",
+        "vhf_comms"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "rb301b_borisoglebsk2",
+      "name": "РБ-301Б «Борисоглебск-2»",
+      "category": "ew",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          1.5,
+          1000
+        ]
+      ],
+      "bandwidthMHz": 998.5,
+      "rangeKm": 30,
+      "channels": 8,
+      "passive": false,
+      "emissionPowerW": 1000,
+      "targets": [
+        "hf_vhf_uhf_comms",
+        "uav_control",
+        "gnss"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "r330zh_zhitel",
+      "name": "Р-330Ж «Житель»",
+      "category": "ew",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          100,
+          2000
+        ]
+      ],
+      "bandwidthMHz": 1900,
+      "rangeKm": 25,
+      "channels": 6,
+      "passive": false,
+      "emissionPowerW": 1000,
+      "targets": [
+        "satcom",
+        "gnss",
+        "cellular"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "r340rp_pole21",
+      "name": "Р-340РП «Поле-21»",
+      "category": "ew",
+      "side": "rf",
+      "deployment": "stationary_only",
+      "frequencyBandsMHz": [
+        [
+          1164,
+          1610
+        ]
+      ],
+      "bandwidthMHz": 446,
+      "rangeKm": 25,
+      "channels": 4,
+      "passive": false,
+      "emissionPowerW": 400,
+      "targets": [
+        "gnss",
+        "uav_nav"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "volna_kupol_garant",
+      "name": "«Волна Купол Гарант»",
+      "category": "ew",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          400,
+          1000
+        ],
+        [
+          2400,
+          2500
+        ],
+        [
+          5725,
+          5850
+        ]
+      ],
+      "bandwidthMHz": 600,
+      "rangeKm": 2.5,
+      "channels": 4,
+      "passive": false,
+      "emissionPowerW": 120,
+      "targets": [
+        "fpv_uav",
+        "commercial_uav"
+      ],
+      "factStatus": "спорно"
+    },
+    {
+      "id": "bukovel_ad",
+      "name": "«Буковель-AD»",
+      "category": "ew",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          400,
+          5800
+        ]
+      ],
+      "bandwidthMHz": 1200,
+      "rangeKm": 15,
+      "channels": 6,
+      "passive": false,
+      "emissionPowerW": 300,
+      "targets": [
+        "uav_control",
+        "gnss"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "nota",
+      "name": "«Нота»",
+      "category": "ew",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          400,
+          5800
+        ]
+      ],
+      "bandwidthMHz": 1000,
+      "rangeKm": 15,
+      "channels": 5,
+      "passive": false,
+      "emissionPowerW": 250,
+      "targets": [
+        "uav_control",
+        "cellular",
+        "gnss"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "mandat_b1e",
+      "name": "«Мандат-Б1Е»",
+      "category": "ew",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          1.5,
+          1000
+        ]
+      ],
+      "bandwidthMHz": 998.5,
+      "rangeKm": 30,
+      "channels": 8,
+      "passive": false,
+      "emissionPowerW": 1000,
+      "targets": [
+        "hf_vhf_uhf_comms"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "anklav",
+      "name": "«Анклав»",
+      "category": "ew",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          400,
+          2500
+        ]
+      ],
+      "bandwidthMHz": 800,
+      "rangeKm": 20,
+      "channels": 4,
+      "passive": false,
+      "emissionPowerW": 200,
+      "targets": [
+        "gnss",
+        "uav_control"
+      ],
+      "factStatus": "подтверждено"
+    }
+  ],
+  "sigint": [
+    {
+      "id": "torn_mdm",
+      "name": "«Торн-МДМ»",
+      "category": "sigint",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          1.5,
+          3000
+        ]
+      ],
+      "rangeKm": 30,
+      "dfAccuracyDeg": 2,
+      "channels": 8,
+      "passive": true,
+      "emissionPowerW": 0,
+      "targets": [
+        "hf_vhf_uhf_comms"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "rb636am2_svet_ku",
+      "name": "РБ-636АМ2 «Свет-КУ»",
+      "category": "sigint",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          25,
+          18000
+        ]
+      ],
+      "rangeKm": 35,
+      "dfAccuracyDeg": 1.5,
+      "channels": 10,
+      "passive": true,
+      "emissionPowerW": 0,
+      "targets": [
+        "vhf_uhf_shf_comms",
+        "radar_sidelobes"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "rb341v_leer3",
+      "name": "РБ-341В «Леер-3» (пассивный режим РТР)",
+      "category": "sigint",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          800,
+          2600
+        ]
+      ],
+      "rangeKm": 100,
+      "dfAccuracyDeg": 3,
+      "channels": 6,
+      "passive": true,
+      "emissionPowerW": 0,
+      "platform": "БПЛА «Орлан-10»",
+      "targets": [
+        "cellular_gsm_lte"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "kalinka",
+      "name": "«Калинка»",
+      "category": "sigint",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          14000,
+          14500
+        ]
+      ],
+      "rangeKm": 15,
+      "dfAccuracyDeg": 2.5,
+      "channels": 4,
+      "passive": true,
+      "emissionPowerW": 0,
+      "targets": [
+        "ku_satcom_terminals"
+      ],
+      "factStatus": "спорно"
+    },
+    {
+      "id": "plastun_rp3000",
+      "name": "«Пластун» РП-3000",
+      "category": "sigint",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          25,
+          3000
+        ]
+      ],
+      "rangeKm": 15,
+      "dfAccuracyDeg": 2,
+      "channels": 6,
+      "passive": true,
+      "emissionPowerW": 0,
+      "targets": [
+        "vhf_uhf_dmr_comms"
+      ],
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "khortytsia_m",
+      "name": "«Хортиця-М»",
+      "category": "sigint",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          20,
+          6000
+        ]
+      ],
+      "rangeKm": 25,
+      "dfAccuracyDeg": 1.8,
+      "channels": 8,
+      "passive": true,
+      "emissionPowerW": 0,
+      "targets": [
+        "vhf_uhf_comms",
+        "uav_telemetry"
+      ],
+      "factStatus": "спорно"
+    },
+    {
+      "id": "anklav_n_nota_passive",
+      "name": "«Анклав-Н» / «Нота» (пассивный режим)",
+      "category": "sigint",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          400,
+          5800
+        ]
+      ],
+      "rangeKm": 20,
+      "dfAccuracyDeg": 2.5,
+      "channels": 6,
+      "passive": true,
+      "emissionPowerW": 0,
+      "targets": [
+        "uav_control",
+        "uav_telemetry"
+      ],
+      "factStatus": "допущение"
+    }
+  ],
+  "cbr": [
+    {
+      "id": "1l271_aistenok",
+      "name": "1Л271 «Аистёнок»",
+      "category": "cbr",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          13000,
+          15000
+        ]
+      ],
+      "rangeKm": 5,
+      "mortarRangeKm": 5,
+      "artyRangeKm": 5,
+      "vehicleRangeKm": 20,
+      "azimuthDeg": 60,
+      "channels": 4,
+      "cepM": 50,
+      "passive": false,
+      "emissionPowerW": 250,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "1l219m_zoopark1m",
+      "name": "1Л219М «Зоопарк-1М»",
+      "category": "cbr",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          4000,
+          8000
+        ]
+      ],
+      "rangeKm": 23,
+      "mortarRangeKm": 20,
+      "artyRangeKm": 23,
+      "mlrsRangeKm": 35,
+      "azimuthDeg": 90,
+      "channels": 12,
+      "cepM": 30,
+      "passive": false,
+      "emissionPowerW": 4000,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "an_tpq_50",
+      "name": "AN/TPQ-50",
+      "category": "cbr",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          1200,
+          1400
+        ]
+      ],
+      "rangeKm": 10,
+      "mortarRangeKm": 10,
+      "artyRangeKm": 10,
+      "azimuthDeg": 360,
+      "channels": 6,
+      "cepM": 50,
+      "passive": false,
+      "emissionPowerW": 500,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "an_tpq_36",
+      "name": "AN/TPQ-36 Firefinder",
+      "category": "cbr",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          8000,
+          10000
+        ]
+      ],
+      "rangeKm": 24,
+      "mortarRangeKm": 18,
+      "artyRangeKm": 24,
+      "mlrsRangeKm": 24,
+      "azimuthDeg": 90,
+      "channels": 10,
+      "cepM": 35,
+      "passive": false,
+      "emissionPowerW": 2300,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "azk_7",
+      "name": "АЗК-7 «Мезотрон» (акустическая разведка)",
+      "category": "cbr",
+      "side": "zsu",
+      "deployment": "stationary_only",
+      "sensorType": "acoustic",
+      "frequencyBandsMHz": [],
+      "rangeKm": 16,
+      "mortarRangeKm": 8,
+      "artyRangeKm": 16,
+      "azimuthDeg": 360,
+      "channels": 4,
+      "cepM": 60,
+      "passive": true,
+      "emissionPowerW": 0,
+      "factStatus": "подтверждено"
+    }
+  ],
+  "ad_radars": [
+    {
+      "id": "1l122_garmon",
+      "name": "1Л122 «Гармонь» (1E / 2E)",
+      "category": "ad_radar",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          1200,
+          1400
+        ]
+      ],
+      "rangeKm": 40,
+      "lowAltRangeKm": 25,
+      "ceilingM": 10000,
+      "channels": 30,
+      "is3D": true,
+      "integratedPlatform": false,
+      "passive": false,
+      "emissionPowerW": 800,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "soc_tor_m2",
+      "name": "СОЦ «Тор-М2»",
+      "category": "ad_radar",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          4000,
+          8000
+        ]
+      ],
+      "rangeKm": 32,
+      "lowAltRangeKm": 20,
+      "ceilingM": 10000,
+      "channels": 48,
+      "is3D": true,
+      "integratedPlatform": true,
+      "platformId": "tor_m2",
+      "passive": false,
+      "emissionPowerW": 1500,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "kasta_2e2",
+      "name": "«Каста-2Е2» (39Н6)",
+      "category": "ad_radar",
+      "side": "rf",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          830,
+          880
+        ]
+      ],
+      "rangeKm": 150,
+      "lowAltRangeKm": 44,
+      "ceilingM": 6000,
+      "channels": 50,
+      "is3D": true,
+      "integratedPlatform": false,
+      "passive": false,
+      "emissionPowerW": 2500,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "mpdr_gepard",
+      "name": "MPDR-12/18S «Gepard»",
+      "category": "ad_radar",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          2000,
+          4000
+        ]
+      ],
+      "rangeKm": 15,
+      "lowAltRangeKm": 15,
+      "ceilingM": 3500,
+      "channels": 16,
+      "is3D": false,
+      "integratedPlatform": true,
+      "platformId": "gepard",
+      "passive": false,
+      "emissionPowerW": 600,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "soc_osa_akm",
+      "name": "СОЦ «Оса-АКМ»",
+      "category": "ad_radar",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          6000,
+          8000
+        ]
+      ],
+      "rangeKm": 30,
+      "lowAltRangeKm": 20,
+      "ceilingM": 5000,
+      "channels": 20,
+      "is3D": false,
+      "integratedPlatform": true,
+      "platformId": "osa_akm",
+      "passive": false,
+      "emissionPowerW": 1200,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "p18_malakhit",
+      "name": "П-18 «Малахит»",
+      "category": "ad_radar",
+      "side": "zsu",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          150,
+          170
+        ]
+      ],
+      "rangeKm": 260,
+      "lowAltRangeKm": 50,
+      "ceilingM": 20000,
+      "channels": 40,
+      "is3D": false,
+      "integratedPlatform": false,
+      "passive": false,
+      "emissionPowerW": 3000,
+      "factStatus": "подтверждено"
+    }
+  ],
+  "uavs": [
+    {
+      "id": "dji_mavic_3",
+      "name": "DJI Mavic 3 / 3T",
+      "category": "uav",
+      "side": "both",
+      "airframe": "quadcopter",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          2400,
+          2483
+        ],
+        [
+          5725,
+          5850
+        ]
+      ],
+      "rangeKm": 8,
+      "enduranceMin": 42,
+      "ceilingM": 6000,
+      "optics": "day_thermal",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.2,
+      "passive": false,
+      "emissionPowerW": 1,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "leleka_100",
+      "name": "«Лелека-100»",
+      "category": "uav",
+      "side": "zsu",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          2400
+        ]
+      ],
+      "rangeKm": 50,
+      "enduranceMin": 150,
+      "ceilingM": 2000,
+      "optics": "day_thermal",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.55,
+      "passive": false,
+      "emissionPowerW": 5,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "a1sm_furia",
+      "name": "А1-СМ «Фурія»",
+      "category": "uav",
+      "side": "zsu",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          2400
+        ]
+      ],
+      "rangeKm": 50,
+      "enduranceMin": 180,
+      "ceilingM": 2500,
+      "optics": "day_thermal",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.55,
+      "passive": false,
+      "emissionPowerW": 5,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "shark",
+      "name": "«SHARK»",
+      "category": "uav",
+      "side": "zsu",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          5800
+        ]
+      ],
+      "rangeKm": 80,
+      "enduranceMin": 240,
+      "ceilingM": 3000,
+      "optics": "day_thermal_30x",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.8,
+      "passive": false,
+      "emissionPowerW": 10,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "orlan_10",
+      "name": "«Орлан-10»",
+      "category": "uav",
+      "side": "rf",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          1200
+        ]
+      ],
+      "rangeKm": 120,
+      "enduranceMin": 600,
+      "ceilingM": 5000,
+      "optics": "day_thermal",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.5,
+      "passive": false,
+      "emissionPowerW": 10,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "orlan_30",
+      "name": "«Орлан-30»",
+      "category": "uav",
+      "side": "rf",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          1200
+        ]
+      ],
+      "rangeKm": 150,
+      "enduranceMin": 480,
+      "ceilingM": 4500,
+      "optics": "day_thermal_lcd",
+      "hasThermal": true,
+      "hasLaserDesignator": true,
+      "laserDesignator": {
+        "wavelengthNm": 1064,
+        "maxRangeKm": 8
+      },
+      "jamResistance": 0.55,
+      "passive": false,
+      "emissionPowerW": 15,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "zala_z16",
+      "name": "ZALA Z-16 (421-16E)",
+      "category": "uav",
+      "side": "rf",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          2400
+        ]
+      ],
+      "rangeKm": 75,
+      "enduranceMin": 240,
+      "ceilingM": 3600,
+      "optics": "day_thermal",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.65,
+      "passive": false,
+      "emissionPowerW": 8,
+      "factStatus": "подтверждено"
+    },
+    {
+      "id": "supercam_s350",
+      "name": "Supercam S350",
+      "category": "uav",
+      "side": "rf",
+      "airframe": "fixed_wing",
+      "deployment": "mobile",
+      "frequencyBandsMHz": [
+        [
+          900,
+          2400
+        ]
+      ],
+      "rangeKm": 100,
+      "enduranceMin": 270,
+      "ceilingM": 5000,
+      "optics": "day_thermal",
+      "hasThermal": true,
+      "hasLaserDesignator": false,
+      "jamResistance": 0.75,
+      "passive": false,
+      "emissionPowerW": 10,
+      "factStatus": "подтверждено"
+    }
+  ]
+}
