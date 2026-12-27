@@ -1,0 +1,2055 @@
+{
+  "schema": "frago.theater_regions_soil.v1",
+  "title": "Театр от Житомирской области до Донецкой, Крым, Курск и приграничные области РФ: регионы, грунты, сезонная проходимость",
+  "note": "Офлайн-набор. Полигоны областей — упрощённые (огрублённые границы, вершины [lon, lat]), привязаны к реально опрошенным точкам ISRIC SoilGrids 250m. Проценты гранулометрии — средние по живым выборкам SoilGrids 0–5 см вокруг опорных точек (городские центры в SoilGrids часто NoData — застройка/вода).",
+  "theaterBounds": {
+    "latMin": 44,
+    "latMax": 53.6,
+    "lonMin": 27,
+    "lonMax": 41.5,
+    "requestedLatMax": 52.8,
+    "boundsNote": "Северная граница расширена с 52.8 до 53.6°N, чтобы включить Брянск (53.24°N), который входит в перечень регионов."
+  },
+  "mgrsZones": [
+    "35U",
+    "36U",
+    "36T",
+    "37U",
+    "37T"
+  ],
+  "sources": {
+    "soilgridsRest": {
+      "name": "ISRIC SoilGrids 250m REST v2.0",
+      "propertiesUrl": "https://rest.isric.org/soilgrids/v2.0/properties/query?lon={lon}&lat={lat}&property=clay&property=sand&property=silt&property=bdod&depth=0-5cm&value=mean",
+      "classificationUrl": "https://rest.isric.org/soilgrids/v2.0/classification/query?lon={lon}&lat={lat}",
+      "wcsCapabilities": "https://maps.isric.org/mapserv?map=/map/clay.map&SERVICE=WCS&VERSION=2.0.1&REQUEST=GetCapabilities",
+      "license": "CC-BY 4.0",
+      "liveCheck": "2026-12-27: properties/query HTTP 200; classification/query HTTP 200; WCS GetCapabilities HTTP 200 (clay_0-5cm_mean и др.)"
+    },
+    "openLandMap": {
+      "name": "OpenLandMap / OpenGeoHub STAC",
+      "browserUrl": "https://stac.openlandmap.org/",
+      "catalogUrl": "https://stac.opengeohub.org/v1/cat/openlandmap",
+      "collectionsUrl": "https://stac.opengeohub.org/v1/cat/openlandmap/collections",
+      "relevantCollections": [
+        "soil_texture_go",
+        "soil.types_ensemble_go",
+        "bd.core_iso.11272.2017.g.cm3_g_go"
+      ],
+      "liveCheck": "2026-12-27: stac.openlandmap.org HTTP 200 (STAC Browser, каталог -> stac.opengeohub.org/v1/cat/openlandmap); collections HTTP 200, 76 коллекций, включая soil_texture_go (30-m soil texture fraction) и soil.types_ensemble_go"
+    },
+    "faoHwsd": {
+      "name": "FAO Harmonized World Soil Database v2.0",
+      "url": "https://gaez.fao.org/pages/hwsd",
+      "liveCheck": "2026-12-27: https://gaez.fao.org/pages/hwsd HTTP 200; старый адрес soils-portal .../harmonized-world-soil-database-v20/en/ HTTP 404. Значения HWSD в набор не загружались."
+    },
+    "basemaps": {
+      "openTopoMap": "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+      "osmStandard": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+      "note": "Только 2D-тайлы. OpenTopoMap уже содержит горизонтали (изолинии рельефа по SRTM). Атрибуция: © OpenStreetMap contributors, SRTM, © OpenTopoMap (CC-BY-SA).",
+      "liveCheck": "2026-12-27: a.tile.opentopomap.org/7/75/43.png HTTP 200 image/png; tile.openstreetmap.org/7/75/43.png HTTP 200 image/png"
+    }
+  },
+  "liveSoilGridsSamples": [
+    {
+      "id": "hostomel",
+      "lat": 50.6,
+      "lon": 30.19,
+      "clayPct": 17.7,
+      "sandPct": 41,
+      "siltPct": 41.3,
+      "bdodKgDm3": 1.15,
+      "wrb": "Chernozems",
+      "status": "live_value"
+    },
+    {
+      "id": "zhytomyr_city",
+      "lat": 50.25,
+      "lon": 28.66,
+      "clayPct": null,
+      "sandPct": null,
+      "siltPct": null,
+      "bdodKgDm3": null,
+      "wrb": "Chernozems",
+      "status": "live_nodata_properties_wrb_ok"
+    },
+    {
+      "id": "zhytomyr_west",
+      "lat": 50.3,
+      "lon": 28.55,
+      "clayPct": 17.2,
+      "sandPct": 33.2,
+      "siltPct": 49.6,
+      "bdodKgDm3": 0.97,
+      "status": "live_value"
+    },
+    {
+      "id": "zhytomyr_se",
+      "lat": 50.15,
+      "lon": 28.8,
+      "clayPct": 19.7,
+      "sandPct": 31.5,
+      "siltPct": 48.8,
+      "bdodKgDm3": 1.12,
+      "status": "live_value"
+    },
+    {
+      "id": "polissia_north",
+      "lat": 51.2,
+      "lon": 28.6,
+      "clayPct": 14.1,
+      "sandPct": 55.3,
+      "siltPct": 30.5,
+      "bdodKgDm3": 1,
+      "wrb": "Albeluvisols",
+      "status": "live_value"
+    },
+    {
+      "id": "kyiv_south",
+      "lat": 50.3,
+      "lon": 30.52,
+      "clayPct": 19.7,
+      "sandPct": 40,
+      "siltPct": 40.3,
+      "bdodKgDm3": 1.13,
+      "status": "live_value"
+    },
+    {
+      "id": "hostomel_ne",
+      "lat": 50.7,
+      "lon": 30.34,
+      "clayPct": 17.4,
+      "sandPct": 44.3,
+      "siltPct": 38.3,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "hostomel_sw",
+      "lat": 50.5,
+      "lon": 30.04,
+      "clayPct": 19.5,
+      "sandPct": 43.6,
+      "siltPct": 36.9,
+      "bdodKgDm3": 1,
+      "status": "live_value"
+    },
+    {
+      "id": "hostomel_e",
+      "lat": 50.54,
+      "lon": 30.41,
+      "clayPct": 14.4,
+      "sandPct": 53.7,
+      "siltPct": 31.8,
+      "bdodKgDm3": 1,
+      "status": "live_value"
+    },
+    {
+      "id": "chernihiv_ne",
+      "lat": 51.6,
+      "lon": 31.44,
+      "clayPct": 12.7,
+      "sandPct": 44.3,
+      "siltPct": 43,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "chernihiv_sw",
+      "lat": 51.4,
+      "lon": 31.14,
+      "clayPct": 14,
+      "sandPct": 46.9,
+      "siltPct": 39.1,
+      "bdodKgDm3": 1,
+      "status": "live_value"
+    },
+    {
+      "id": "chernihiv_se",
+      "lat": 51.44,
+      "lon": 31.51,
+      "clayPct": 19.3,
+      "sandPct": 31.9,
+      "siltPct": 48.8,
+      "bdodKgDm3": 1.1,
+      "wrb": "Chernozems",
+      "status": "live_value"
+    },
+    {
+      "id": "sumy_ne",
+      "lat": 51.01,
+      "lon": 34.95,
+      "clayPct": 23.6,
+      "sandPct": 29.9,
+      "siltPct": 46.4,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "sumy_sw",
+      "lat": 50.81,
+      "lon": 34.65,
+      "clayPct": 21.7,
+      "sandPct": 27.9,
+      "siltPct": 50.3,
+      "bdodKgDm3": 1,
+      "status": "live_value"
+    },
+    {
+      "id": "sumy_se",
+      "lat": 50.85,
+      "lon": 35.02,
+      "clayPct": 20.7,
+      "sandPct": 32.3,
+      "siltPct": 47,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "poltava_ne",
+      "lat": 49.69,
+      "lon": 34.7,
+      "clayPct": 29.1,
+      "sandPct": 22,
+      "siltPct": 48.9,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "poltava_sw",
+      "lat": 49.49,
+      "lon": 34.4,
+      "clayPct": 27.6,
+      "sandPct": 19.5,
+      "siltPct": 52.9,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "poltava_se",
+      "lat": 49.53,
+      "lon": 34.77,
+      "clayPct": 32.1,
+      "sandPct": 19.9,
+      "siltPct": 48,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "cherkasy_ne",
+      "lat": 49.54,
+      "lon": 32.21,
+      "clayPct": 24.1,
+      "sandPct": 32.5,
+      "siltPct": 43.4,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "cherkasy_sw",
+      "lat": 49.34,
+      "lon": 31.91,
+      "clayPct": 28.2,
+      "sandPct": 21.8,
+      "siltPct": 49.9,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "kropyvnytskyi_ne",
+      "lat": 48.61,
+      "lon": 32.41,
+      "clayPct": 31.8,
+      "sandPct": 21.2,
+      "siltPct": 47,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "kropyvnytskyi_sw",
+      "lat": 48.41,
+      "lon": 32.11,
+      "clayPct": 30.6,
+      "sandPct": 18.7,
+      "siltPct": 50.7,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "kropyvnytskyi_se",
+      "lat": 48.45,
+      "lon": 32.48,
+      "clayPct": 28.8,
+      "sandPct": 19.1,
+      "siltPct": 52.1,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "dnipro_sw",
+      "lat": 48.36,
+      "lon": 34.9,
+      "clayPct": 31.7,
+      "sandPct": 16.5,
+      "siltPct": 51.8,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "kharkiv_ne",
+      "lat": 50.09,
+      "lon": 36.38,
+      "clayPct": 31.9,
+      "sandPct": 25.1,
+      "siltPct": 43,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "kharkiv_sw",
+      "lat": 49.89,
+      "lon": 36.08,
+      "clayPct": 32,
+      "sandPct": 20.6,
+      "siltPct": 47.4,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "kharkiv_se",
+      "lat": 49.93,
+      "lon": 36.45,
+      "clayPct": 24.6,
+      "sandPct": 26.9,
+      "siltPct": 48.5,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "luhansk_ne",
+      "lat": 48.67,
+      "lon": 39.46,
+      "clayPct": 34.7,
+      "sandPct": 20.9,
+      "siltPct": 44.4,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "luhansk_sw",
+      "lat": 48.47,
+      "lon": 39.16,
+      "clayPct": 29.9,
+      "sandPct": 20.8,
+      "siltPct": 49.3,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "luhansk_se",
+      "lat": 48.51,
+      "lon": 39.53,
+      "clayPct": 30.8,
+      "sandPct": 21,
+      "siltPct": 48.2,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "donetsk_ne",
+      "lat": 48.12,
+      "lon": 37.95,
+      "clayPct": 30.3,
+      "sandPct": 18.7,
+      "siltPct": 51,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "donetsk_se",
+      "lat": 47.96,
+      "lon": 38.02,
+      "clayPct": 32.3,
+      "sandPct": 17.2,
+      "siltPct": 50.5,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "donetsk_s",
+      "lat": 47.9,
+      "lon": 37.95,
+      "clayPct": 34.7,
+      "sandPct": 16.4,
+      "siltPct": 49,
+      "bdodKgDm3": 1.16,
+      "wrb": "Chernozems",
+      "status": "live_value"
+    },
+    {
+      "id": "zaporizhzhia_ne",
+      "lat": 47.94,
+      "lon": 35.29,
+      "clayPct": 36.3,
+      "sandPct": 16,
+      "siltPct": 47.6,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "zaporizhzhia_sw",
+      "lat": 47.74,
+      "lon": 34.99,
+      "clayPct": 39.6,
+      "sandPct": 11,
+      "siltPct": 49.4,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "zaporizhzhia_se",
+      "lat": 47.78,
+      "lon": 35.36,
+      "clayPct": 43.7,
+      "sandPct": 12.6,
+      "siltPct": 43.7,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "kherson_ne",
+      "lat": 46.74,
+      "lon": 32.77,
+      "clayPct": 23.6,
+      "sandPct": 41.7,
+      "siltPct": 34.7,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "kherson_sw",
+      "lat": 46.54,
+      "lon": 32.47,
+      "clayPct": 30,
+      "sandPct": 26.7,
+      "siltPct": 43.3,
+      "bdodKgDm3": 1.2,
+      "status": "live_value"
+    },
+    {
+      "id": "kherson_se",
+      "lat": 46.58,
+      "lon": 32.84,
+      "clayPct": 34.5,
+      "sandPct": 18.9,
+      "siltPct": 46.6,
+      "bdodKgDm3": 1.2,
+      "wrb": "Chernozems",
+      "status": "live_value"
+    },
+    {
+      "id": "mykolaiv_ne",
+      "lat": 47.07,
+      "lon": 32.14,
+      "clayPct": 35.2,
+      "sandPct": 12.3,
+      "siltPct": 52.5,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "mykolaiv_sw",
+      "lat": 46.87,
+      "lon": 31.84,
+      "clayPct": 37.5,
+      "sandPct": 15.9,
+      "siltPct": 46.7,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "simferopol_ne",
+      "lat": 45.05,
+      "lon": 34.25,
+      "clayPct": 32.3,
+      "sandPct": 12.4,
+      "siltPct": 55.4,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "simferopol_sw",
+      "lat": 44.85,
+      "lon": 33.95,
+      "clayPct": 36.1,
+      "sandPct": 20.2,
+      "siltPct": 43.7,
+      "bdodKgDm3": 1.3,
+      "status": "live_value"
+    },
+    {
+      "id": "simferopol_se",
+      "lat": 44.89,
+      "lon": 34.32,
+      "clayPct": 29.3,
+      "sandPct": 27.4,
+      "siltPct": 43.3,
+      "bdodKgDm3": 1.1,
+      "wrb": "Luvisols",
+      "status": "live_value"
+    },
+    {
+      "id": "crimea_foothill",
+      "lat": 44.9,
+      "lon": 34.1,
+      "clayPct": 30.7,
+      "sandPct": 23.8,
+      "siltPct": 45.5,
+      "bdodKgDm3": 1.29,
+      "status": "live_value"
+    },
+    {
+      "id": "crimea_steppe",
+      "lat": 45.6,
+      "lon": 33.8,
+      "clayPct": 40.9,
+      "sandPct": 19,
+      "siltPct": 40.1,
+      "bdodKgDm3": 1.22,
+      "wrb": "Kastanozems",
+      "status": "live_value"
+    },
+    {
+      "id": "yalta_area",
+      "lat": 44.5,
+      "lon": 34.16,
+      "clayPct": null,
+      "sandPct": null,
+      "siltPct": null,
+      "bdodKgDm3": null,
+      "wrb": "Cambisols",
+      "status": "live_nodata_properties_wrb_ok"
+    },
+    {
+      "id": "sivash",
+      "lat": 46.05,
+      "lon": 34.4,
+      "clayPct": null,
+      "sandPct": null,
+      "siltPct": null,
+      "bdodKgDm3": null,
+      "wrb": null,
+      "status": "live_nodata_water_or_saline"
+    },
+    {
+      "id": "kursk_nw",
+      "lat": 51.8,
+      "lon": 36.1,
+      "clayPct": 26.6,
+      "sandPct": 25.6,
+      "siltPct": 47.8,
+      "bdodKgDm3": 0.95,
+      "status": "live_value"
+    },
+    {
+      "id": "kursk_se",
+      "lat": 51.65,
+      "lon": 36.3,
+      "clayPct": 31.9,
+      "sandPct": 21.3,
+      "siltPct": 46.8,
+      "bdodKgDm3": 0.9,
+      "wrb": "Chernozems",
+      "status": "live_value"
+    },
+    {
+      "id": "kursk_ne",
+      "lat": 51.83,
+      "lon": 36.34,
+      "clayPct": 28.9,
+      "sandPct": 28.9,
+      "siltPct": 42.2,
+      "bdodKgDm3": 0.9,
+      "status": "live_value"
+    },
+    {
+      "id": "kursk_sw",
+      "lat": 51.63,
+      "lon": 36.04,
+      "clayPct": 26.6,
+      "sandPct": 34.2,
+      "siltPct": 39.2,
+      "bdodKgDm3": 0.9,
+      "status": "live_value"
+    },
+    {
+      "id": "kursk_ese",
+      "lat": 51.67,
+      "lon": 36.41,
+      "clayPct": 31.3,
+      "sandPct": 21.5,
+      "siltPct": 47.2,
+      "bdodKgDm3": 1,
+      "status": "live_value"
+    },
+    {
+      "id": "belgorod_ne",
+      "lat": 50.7,
+      "lon": 36.73,
+      "clayPct": 27,
+      "sandPct": 24.6,
+      "siltPct": 48.4,
+      "bdodKgDm3": 1,
+      "status": "live_value"
+    },
+    {
+      "id": "belgorod_se",
+      "lat": 50.54,
+      "lon": 36.8,
+      "clayPct": 26,
+      "sandPct": 25.1,
+      "siltPct": 48.9,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "bryansk_ne",
+      "lat": 53.34,
+      "lon": 34.52,
+      "clayPct": 15.8,
+      "sandPct": 54.1,
+      "siltPct": 30.1,
+      "bdodKgDm3": 0.8,
+      "status": "live_value"
+    },
+    {
+      "id": "bryansk_sw",
+      "lat": 53.14,
+      "lon": 34.22,
+      "clayPct": 17.1,
+      "sandPct": 41.1,
+      "siltPct": 41.9,
+      "bdodKgDm3": 0.9,
+      "wrb": "Albeluvisols",
+      "status": "live_value"
+    },
+    {
+      "id": "voronezh_ne",
+      "lat": 51.76,
+      "lon": 39.35,
+      "clayPct": 22.5,
+      "sandPct": 39.8,
+      "siltPct": 37.7,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "voronezh_sw",
+      "lat": 51.56,
+      "lon": 39.05,
+      "clayPct": 22.8,
+      "sandPct": 39.7,
+      "siltPct": 37.5,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "voronezh_se",
+      "lat": 51.6,
+      "lon": 39.42,
+      "clayPct": 24.9,
+      "sandPct": 33.8,
+      "siltPct": 41.3,
+      "bdodKgDm3": 1.1,
+      "status": "live_value"
+    },
+    {
+      "id": "rostov_se",
+      "lat": 47.18,
+      "lon": 39.92,
+      "clayPct": 32.1,
+      "sandPct": 17,
+      "siltPct": 50.9,
+      "bdodKgDm3": 1.2,
+      "wrb": "Chernozems",
+      "status": "live_value"
+    }
+  ],
+  "soilClasses": {
+    "chernozem_clay_loam": {
+      "nameRu": "Чернозём, глинистый/тяжёлый суглинок",
+      "wrb": "Chernozems",
+      "drainage": "moderate",
+      "color": "#3b2a1a",
+      "trafficability": {
+        "dry": {
+          "infantry": 1,
+          "wheeled": 0.85,
+          "tracked": 0.95
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.7,
+          "wheeled": 0.25,
+          "tracked": 0.55
+        },
+        "frozen": {
+          "infantry": 0.95,
+          "wheeled": 0.8,
+          "tracked": 0.9
+        }
+      },
+      "mobilityNote": "В распутицу липкий чернозём резко снижает проходимость колёсной техники; гусеничная сохраняет подвижность, но медленнее. Мёрзлый грунт восстанавливает проходимость."
+    },
+    "polissia_sandy_peat": {
+      "nameRu": "Полесье: пески, дерново-подзолистые почвы и торфяники",
+      "wrb": "Albeluvisols / Histosols / Gleysols",
+      "drainage": "poor",
+      "color": "#6b7a3a",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.9,
+          "wheeled": 0.6,
+          "tracked": 0.75
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.6,
+          "wheeled": 0.2,
+          "tracked": 0.4
+        },
+        "frozen": {
+          "infantry": 0.9,
+          "wheeled": 0.7,
+          "tracked": 0.85
+        }
+      },
+      "mobilityNote": "Торфяники и заболоченные участки ограничивают тяжёлую бронетехнику дорогами и гатями; после промерзания болот проходимость вне дорог восстанавливается."
+    },
+    "gray_forest_loam": {
+      "nameRu": "Серые лесные суглинки",
+      "wrb": "Luvisols / Phaeozems",
+      "drainage": "moderate",
+      "color": "#7a6a4a",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.95,
+          "wheeled": 0.75,
+          "tracked": 0.9
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.68,
+          "wheeled": 0.32,
+          "tracked": 0.6
+        },
+        "frozen": {
+          "infantry": 0.92,
+          "wheeled": 0.72,
+          "tracked": 0.86
+        }
+      },
+      "mobilityNote": "Суглинки лесостепи во влажный сезон вязкие, но легче типичного тяжёлого чернозёма."
+    },
+    "steppe_chestnut_loam": {
+      "nameRu": "Степные каштановые и южные чернозёмы, суглинок",
+      "wrb": "Kastanozems",
+      "drainage": "well",
+      "color": "#a0844a",
+      "trafficability": {
+        "dry": {
+          "infantry": 1,
+          "wheeled": 0.9,
+          "tracked": 0.95
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.78,
+          "wheeled": 0.42,
+          "tracked": 0.68
+        },
+        "frozen": {
+          "infantry": 0.95,
+          "wheeled": 0.85,
+          "tracked": 0.92
+        }
+      },
+      "mobilityNote": "Сухая степь хорошо проходима; увлажнение ухудшает проходимость слабее, чем на тяжёлом чернозёме."
+    },
+    "crimean_mountain_rocky": {
+      "nameRu": "Крымские горы: щебнистые горные почвы",
+      "wrb": "Cambisols / Leptosols",
+      "drainage": "well",
+      "color": "#8a8175",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.7,
+          "wheeled": 0.35,
+          "tracked": 0.55
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.6,
+          "wheeled": 0.25,
+          "tracked": 0.45
+        },
+        "frozen": {
+          "infantry": 0.55,
+          "wheeled": 0.28,
+          "tracked": 0.42
+        }
+      },
+      "mobilityNote": "Склоны и каменистость ограничивают технику дорогами; мороз и гололёд не улучшают проходимость."
+    },
+    "sivash_saline_marsh": {
+      "nameRu": "Сиваш: солончаки и солёные марши",
+      "wrb": "Solonchaks",
+      "drainage": "very_poor",
+      "color": "#9fb7b0",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.65,
+          "wheeled": 0.22,
+          "tracked": 0.42
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.42,
+          "wheeled": 0.08,
+          "tracked": 0.22
+        },
+        "frozen": {
+          "infantry": 0.78,
+          "wheeled": 0.48,
+          "tracked": 0.68
+        }
+      },
+      "mobilityNote": "Солёные илистые марши почти непроходимы для колёсной техники в сырой сезон; промерзание заметно улучшает проходимость."
+    },
+    "river_floodplain_alluvial": {
+      "nameRu": "Поймы рек: аллювиальные и луговые почвы",
+      "wrb": "Fluvisols / Gleysols",
+      "drainage": "poor",
+      "color": "#4f7f6a",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.88,
+          "wheeled": 0.55,
+          "tracked": 0.72
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.52,
+          "wheeled": 0.14,
+          "tracked": 0.36
+        },
+        "frozen": {
+          "infantry": 0.86,
+          "wheeled": 0.62,
+          "tracked": 0.8
+        }
+      },
+      "mobilityNote": "Поймы в половодье и распутицу вязкие; русла преодолеваются по мостам и бродам."
+    },
+    "oleshky_sand": {
+      "nameRu": "Олешковские пески",
+      "wrb": "Arenosols",
+      "drainage": "excessive",
+      "color": "#d2c08a",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.8,
+          "wheeled": 0.4,
+          "tracked": 0.7
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.78,
+          "wheeled": 0.38,
+          "tracked": 0.68
+        },
+        "frozen": {
+          "infantry": 0.82,
+          "wheeled": 0.48,
+          "tracked": 0.74
+        }
+      },
+      "mobilityNote": "Сыпучий песок держит влагу слабо, поэтому сезон влияет мало; колёсная техника вязнет в песке."
+    }
+  },
+  "seasons": [
+    {
+      "id": "dry",
+      "nameRu": "Сухо"
+    },
+    {
+      "id": "wet_rasputitsa",
+      "nameRu": "Распутица"
+    },
+    {
+      "id": "frozen",
+      "nameRu": "Мороз"
+    }
+  ],
+  "regions": [
+    {
+      "id": "zhytomyr",
+      "nameRu": "Житомирская область",
+      "country": "UA",
+      "soilClass": "gray_forest_loam",
+      "anchor": [
+        50.25,
+        28.66
+      ],
+      "polygon": [
+        [
+          27,
+          51.75
+        ],
+        [
+          29.35,
+          51.75
+        ],
+        [
+          29.45,
+          50.9
+        ],
+        [
+          29.1,
+          50.2
+        ],
+        [
+          28.6,
+          49.55
+        ],
+        [
+          27.3,
+          49.8
+        ],
+        [
+          27,
+          50.3
+        ]
+      ]
+    },
+    {
+      "id": "kyiv",
+      "nameRu": "Киевская область (вкл. Гостомель)",
+      "country": "UA",
+      "soilClass": "gray_forest_loam",
+      "anchor": [
+        50.45,
+        30.52
+      ],
+      "polygon": [
+        [
+          29.35,
+          51.55
+        ],
+        [
+          31,
+          51.5
+        ],
+        [
+          32.15,
+          50.55
+        ],
+        [
+          31.8,
+          49.6
+        ],
+        [
+          30.6,
+          49.2
+        ],
+        [
+          29.6,
+          49.55
+        ],
+        [
+          29.1,
+          50.2
+        ],
+        [
+          29.45,
+          50.9
+        ]
+      ]
+    },
+    {
+      "id": "chernihiv",
+      "nameRu": "Черниговская область",
+      "country": "UA",
+      "soilClass": "polissia_sandy_peat",
+      "anchor": [
+        51.49,
+        31.29
+      ],
+      "polygon": [
+        [
+          30.5,
+          52.4
+        ],
+        [
+          33.4,
+          52.35
+        ],
+        [
+          33.1,
+          51.3
+        ],
+        [
+          32.3,
+          50.6
+        ],
+        [
+          31,
+          51.5
+        ],
+        [
+          30.4,
+          51.6
+        ]
+      ]
+    },
+    {
+      "id": "sumy",
+      "nameRu": "Сумская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        50.91,
+        34.8
+      ],
+      "polygon": [
+        [
+          33.1,
+          52.35
+        ],
+        [
+          35.6,
+          52.3
+        ],
+        [
+          35.5,
+          51.2
+        ],
+        [
+          34.9,
+          50.3
+        ],
+        [
+          33.9,
+          50.3
+        ],
+        [
+          33.1,
+          51.3
+        ]
+      ]
+    },
+    {
+      "id": "poltava",
+      "nameRu": "Полтавская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        49.59,
+        34.55
+      ],
+      "polygon": [
+        [
+          32.3,
+          50.5
+        ],
+        [
+          33.9,
+          50.3
+        ],
+        [
+          34.9,
+          50.3
+        ],
+        [
+          35.5,
+          49.6
+        ],
+        [
+          35.1,
+          48.75
+        ],
+        [
+          33.6,
+          48.8
+        ],
+        [
+          32.6,
+          49.4
+        ]
+      ]
+    },
+    {
+      "id": "cherkasy",
+      "nameRu": "Черкасская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        49.44,
+        32.06
+      ],
+      "polygon": [
+        [
+          30.6,
+          49.2
+        ],
+        [
+          31.8,
+          49.6
+        ],
+        [
+          32.15,
+          50.55
+        ],
+        [
+          32.3,
+          50.5
+        ],
+        [
+          32.6,
+          49.4
+        ],
+        [
+          32.5,
+          48.6
+        ],
+        [
+          31,
+          48.45
+        ],
+        [
+          30.1,
+          48.8
+        ]
+      ]
+    },
+    {
+      "id": "kirovohrad",
+      "nameRu": "Кировоградская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        48.51,
+        32.26
+      ],
+      "polygon": [
+        [
+          30.1,
+          48.8
+        ],
+        [
+          31,
+          48.45
+        ],
+        [
+          32.5,
+          48.6
+        ],
+        [
+          33.6,
+          48.8
+        ],
+        [
+          33.5,
+          47.9
+        ],
+        [
+          31.9,
+          47.75
+        ],
+        [
+          30,
+          48
+        ]
+      ]
+    },
+    {
+      "id": "dnipro",
+      "nameRu": "Днепропетровская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        48.46,
+        35.05
+      ],
+      "polygon": [
+        [
+          33.6,
+          48.8
+        ],
+        [
+          35.1,
+          48.75
+        ],
+        [
+          36.9,
+          48.9
+        ],
+        [
+          36.8,
+          47.6
+        ],
+        [
+          35.9,
+          48.05
+        ],
+        [
+          34.9,
+          48
+        ],
+        [
+          33.5,
+          47.9
+        ]
+      ]
+    },
+    {
+      "id": "kharkiv",
+      "nameRu": "Харьковская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        49.99,
+        36.23
+      ],
+      "polygon": [
+        [
+          34.9,
+          50.3
+        ],
+        [
+          35.5,
+          51.2
+        ],
+        [
+          36.3,
+          50.55
+        ],
+        [
+          37.9,
+          50.4
+        ],
+        [
+          38.1,
+          49.4
+        ],
+        [
+          37.3,
+          48.9
+        ],
+        [
+          36.9,
+          48.9
+        ],
+        [
+          35.5,
+          49.6
+        ]
+      ]
+    },
+    {
+      "id": "luhansk",
+      "nameRu": "Луганская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        48.57,
+        39.31
+      ],
+      "polygon": [
+        [
+          37.9,
+          50.05
+        ],
+        [
+          39.9,
+          49.95
+        ],
+        [
+          40.2,
+          49
+        ],
+        [
+          39.8,
+          47.85
+        ],
+        [
+          38.7,
+          47.85
+        ],
+        [
+          38.1,
+          48.6
+        ],
+        [
+          38.1,
+          49.4
+        ]
+      ]
+    },
+    {
+      "id": "donetsk",
+      "nameRu": "Донецкая область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        48.02,
+        37.8
+      ],
+      "polygon": [
+        [
+          36.8,
+          47.6
+        ],
+        [
+          36.9,
+          48.9
+        ],
+        [
+          37.3,
+          48.9
+        ],
+        [
+          38.1,
+          48.6
+        ],
+        [
+          38.7,
+          47.85
+        ],
+        [
+          38,
+          46.9
+        ],
+        [
+          36.6,
+          46.85
+        ]
+      ]
+    },
+    {
+      "id": "zaporizhzhia",
+      "nameRu": "Запорожская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        47.84,
+        35.14
+      ],
+      "polygon": [
+        [
+          33.5,
+          47.9
+        ],
+        [
+          34.9,
+          48
+        ],
+        [
+          35.9,
+          48.05
+        ],
+        [
+          36.8,
+          47.6
+        ],
+        [
+          36.6,
+          46.85
+        ],
+        [
+          36.9,
+          46.2
+        ],
+        [
+          35,
+          46.1
+        ],
+        [
+          34.3,
+          46.6
+        ],
+        [
+          33.6,
+          47.1
+        ]
+      ]
+    },
+    {
+      "id": "kherson",
+      "nameRu": "Херсонская область",
+      "country": "UA",
+      "soilClass": "steppe_chestnut_loam",
+      "anchor": [
+        46.64,
+        32.62
+      ],
+      "polygon": [
+        [
+          32.35,
+          47.55
+        ],
+        [
+          33.5,
+          47.9
+        ],
+        [
+          33.6,
+          47.1
+        ],
+        [
+          34.3,
+          46.6
+        ],
+        [
+          35,
+          46.1
+        ],
+        [
+          34.9,
+          45.95
+        ],
+        [
+          33.4,
+          45.9
+        ],
+        [
+          32.3,
+          46.1
+        ],
+        [
+          31.9,
+          46.45
+        ],
+        [
+          32.2,
+          47
+        ]
+      ]
+    },
+    {
+      "id": "mykolaiv",
+      "nameRu": "Николаевская область",
+      "country": "UA",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        46.97,
+        31.99
+      ],
+      "polygon": [
+        [
+          30,
+          48
+        ],
+        [
+          31.9,
+          47.75
+        ],
+        [
+          33.5,
+          47.9
+        ],
+        [
+          32.35,
+          47.55
+        ],
+        [
+          32.2,
+          47
+        ],
+        [
+          31.9,
+          46.45
+        ],
+        [
+          31.2,
+          46.5
+        ],
+        [
+          30.4,
+          46.6
+        ],
+        [
+          30,
+          47.2
+        ]
+      ]
+    },
+    {
+      "id": "crimea",
+      "nameRu": "АР Крым",
+      "country": "UA",
+      "soilClass": "steppe_chestnut_loam",
+      "anchor": [
+        45.3,
+        34.1
+      ],
+      "polygon": [
+        [
+          32.5,
+          45.9
+        ],
+        [
+          33.4,
+          45.9
+        ],
+        [
+          34.9,
+          45.95
+        ],
+        [
+          35.6,
+          45.4
+        ],
+        [
+          36.65,
+          45.45
+        ],
+        [
+          36.5,
+          45
+        ],
+        [
+          35.4,
+          44.8
+        ],
+        [
+          34.6,
+          44.38
+        ],
+        [
+          33.5,
+          44.38
+        ],
+        [
+          32.3,
+          45.3
+        ]
+      ]
+    },
+    {
+      "id": "kursk",
+      "nameRu": "Курская область (РФ)",
+      "country": "RU",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        51.73,
+        36.19
+      ],
+      "polygon": [
+        [
+          34,
+          52.4
+        ],
+        [
+          38,
+          52.35
+        ],
+        [
+          38.1,
+          51.5
+        ],
+        [
+          37.4,
+          50.95
+        ],
+        [
+          36.3,
+          50.55
+        ],
+        [
+          35.5,
+          51.2
+        ],
+        [
+          35.6,
+          52.3
+        ]
+      ]
+    },
+    {
+      "id": "belgorod",
+      "nameRu": "Белгородская область (РФ)",
+      "country": "RU",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        50.6,
+        36.58
+      ],
+      "polygon": [
+        [
+          35.5,
+          51.2
+        ],
+        [
+          36.3,
+          50.55
+        ],
+        [
+          37.4,
+          50.95
+        ],
+        [
+          38.1,
+          51.5
+        ],
+        [
+          39.2,
+          50.6
+        ],
+        [
+          38.6,
+          49.9
+        ],
+        [
+          37.9,
+          50.4
+        ],
+        [
+          35.6,
+          50.15
+        ],
+        [
+          35.3,
+          50.6
+        ]
+      ]
+    },
+    {
+      "id": "bryansk",
+      "nameRu": "Брянская область (РФ)",
+      "country": "RU",
+      "soilClass": "polissia_sandy_peat",
+      "anchor": [
+        53.24,
+        34.37
+      ],
+      "polygon": [
+        [
+          31.3,
+          53.6
+        ],
+        [
+          35,
+          53.6
+        ],
+        [
+          35,
+          52.4
+        ],
+        [
+          34,
+          52.4
+        ],
+        [
+          33.4,
+          52.35
+        ],
+        [
+          31.3,
+          52.3
+        ]
+      ]
+    },
+    {
+      "id": "voronezh",
+      "nameRu": "Воронежская область (РФ)",
+      "country": "RU",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        51.66,
+        39.2
+      ],
+      "polygon": [
+        [
+          38,
+          52.35
+        ],
+        [
+          41.5,
+          52.3
+        ],
+        [
+          41.5,
+          50
+        ],
+        [
+          39.2,
+          50.6
+        ],
+        [
+          38.1,
+          51.5
+        ]
+      ]
+    },
+    {
+      "id": "rostov",
+      "nameRu": "Ростовская область (РФ)",
+      "country": "RU",
+      "soilClass": "chernozem_clay_loam",
+      "anchor": [
+        47.24,
+        39.7
+      ],
+      "polygon": [
+        [
+          38.7,
+          47.85
+        ],
+        [
+          39.8,
+          47.85
+        ],
+        [
+          40.2,
+          49
+        ],
+        [
+          41.5,
+          50
+        ],
+        [
+          41.5,
+          46
+        ],
+        [
+          38.2,
+          46
+        ],
+        [
+          38,
+          46.9
+        ]
+      ]
+    }
+  ],
+  "overlays": [
+    {
+      "id": "polissia_zhytomyr_north",
+      "nameRu": "Полесье, север Житомирской области",
+      "soilClass": "polissia_sandy_peat",
+      "polygon": [
+        [
+          27,
+          51.75
+        ],
+        [
+          29.35,
+          51.75
+        ],
+        [
+          29.5,
+          51.15
+        ],
+        [
+          28.2,
+          51
+        ],
+        [
+          27,
+          51.05
+        ]
+      ]
+    },
+    {
+      "id": "polissia_kyiv_north",
+      "nameRu": "Полесье, север Киевской области",
+      "soilClass": "polissia_sandy_peat",
+      "polygon": [
+        [
+          29.35,
+          51.55
+        ],
+        [
+          31,
+          51.5
+        ],
+        [
+          31.3,
+          51.15
+        ],
+        [
+          30,
+          51.05
+        ],
+        [
+          29.4,
+          51.1
+        ]
+      ]
+    },
+    {
+      "id": "crimean_mountains",
+      "nameRu": "Крымские горы",
+      "soilClass": "crimean_mountain_rocky",
+      "polygon": [
+        [
+          33.5,
+          44.38
+        ],
+        [
+          34.6,
+          44.38
+        ],
+        [
+          35.4,
+          44.8
+        ],
+        [
+          35.1,
+          44.95
+        ],
+        [
+          34.3,
+          44.85
+        ],
+        [
+          33.7,
+          44.7
+        ],
+        [
+          33.4,
+          44.55
+        ]
+      ]
+    },
+    {
+      "id": "sivash",
+      "nameRu": "Сиваш",
+      "soilClass": "sivash_saline_marsh",
+      "polygon": [
+        [
+          33.9,
+          45.85
+        ],
+        [
+          34.9,
+          45.95
+        ],
+        [
+          35.2,
+          46.15
+        ],
+        [
+          34.6,
+          46.25
+        ],
+        [
+          33.8,
+          46.1
+        ]
+      ]
+    },
+    {
+      "id": "oleshky",
+      "nameRu": "Олешковские пески",
+      "soilClass": "oleshky_sand",
+      "polygon": [
+        [
+          32.55,
+          46.62
+        ],
+        [
+          33.35,
+          46.6
+        ],
+        [
+          33.5,
+          46.35
+        ],
+        [
+          32.9,
+          46.25
+        ],
+        [
+          32.45,
+          46.4
+        ]
+      ]
+    }
+  ],
+  "rivers": [
+    {
+      "id": "dnipro",
+      "nameRu": "Днепр",
+      "bufferKm": 1.5,
+      "line": [
+        [
+          30.55,
+          51.3
+        ],
+        [
+          30.52,
+          50.45
+        ],
+        [
+          30.75,
+          50
+        ],
+        [
+          31.45,
+          49.45
+        ],
+        [
+          32.05,
+          49.42
+        ],
+        [
+          32.9,
+          49.05
+        ],
+        [
+          33.5,
+          48.9
+        ],
+        [
+          34.6,
+          48.5
+        ],
+        [
+          35.05,
+          48.45
+        ],
+        [
+          35.1,
+          47.85
+        ],
+        [
+          34.8,
+          47.1
+        ],
+        [
+          33.4,
+          46.65
+        ],
+        [
+          32.6,
+          46.63
+        ],
+        [
+          32.3,
+          46.5
+        ]
+      ]
+    },
+    {
+      "id": "prypiat",
+      "nameRu": "Припять",
+      "bufferKm": 2.5,
+      "line": [
+        [
+          27,
+          51.7
+        ],
+        [
+          28.5,
+          51.75
+        ],
+        [
+          29.6,
+          51.55
+        ],
+        [
+          30.3,
+          51.3
+        ],
+        [
+          30.55,
+          51.25
+        ]
+      ]
+    },
+    {
+      "id": "desna",
+      "nameRu": "Десна",
+      "bufferKm": 1.5,
+      "line": [
+        [
+          33.3,
+          52.3
+        ],
+        [
+          32.4,
+          51.9
+        ],
+        [
+          31.3,
+          51.5
+        ],
+        [
+          30.9,
+          51.1
+        ],
+        [
+          30.55,
+          50.55
+        ]
+      ]
+    },
+    {
+      "id": "siverskyi_donets",
+      "nameRu": "Северский Донец",
+      "bufferKm": 1.5,
+      "line": [
+        [
+          36.6,
+          50.3
+        ],
+        [
+          36.9,
+          49.9
+        ],
+        [
+          37.6,
+          49.2
+        ],
+        [
+          38.9,
+          48.9
+        ],
+        [
+          39.3,
+          48.6
+        ],
+        [
+          39.8,
+          48.3
+        ]
+      ]
+    },
+    {
+      "id": "don",
+      "nameRu": "Дон",
+      "bufferKm": 1.5,
+      "line": [
+        [
+          39.3,
+          51.7
+        ],
+        [
+          39.2,
+          50.6
+        ],
+        [
+          40,
+          49.6
+        ],
+        [
+          40.9,
+          48.4
+        ],
+        [
+          41.3,
+          47.6
+        ],
+        [
+          39.7,
+          47.25
+        ]
+      ]
+    }
+  ],
+  "polygonNote": "Полигоны упрощены и не являются официальными границами. Точка вне всех полигонов внутри рамки театра относится к ближайшей опорной точке региона; при перекрытии выбирается регион с ближайшей опорной точкой."
+}

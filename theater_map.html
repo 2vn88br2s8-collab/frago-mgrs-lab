@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>FragO — театр: 2D-топооснова, MGRS и грунты</title>
+<style>
+  :root {
+    --bg: #0b1014;
+    --panel: #121a21;
+    --panel2: #18232c;
+    --line: #2a3b48;
+    --text: #e6eef2;
+    --muted: #8ea3b0;
+    --accent: #d7b15a;
+    --ok: #7dcea0;
+    --warn: #e0a15a;
+    --bad: #e07a6a;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 "Segoe UI", "Noto Sans", sans-serif; }
+  body { display: grid; grid-template-rows: 48px 1fr; }
+  header {
+    display: flex; align-items: center; gap: 14px; padding: 0 14px;
+    background: linear-gradient(#162028, #10181e); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 14px; letter-spacing: 0.08em; text-transform: uppercase; margin: 0; font-weight: 650; }
+  header .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+  .group { display: flex; gap: 4px; align-items: center; }
+  button, select {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 4px; padding: 5px 9px; cursor: pointer; font: inherit;
+  }
+  button.active { border-color: var(--accent); color: var(--accent); background: #24303a; }
+  main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  #mapWrap { position: relative; overflow: hidden; background: #0a0e12; cursor: grab; }
+  #mapWrap.drag { cursor: grabbing; }
+  #tiles, #overlay { position: absolute; inset: 0; }
+  #tiles img { position: absolute; width: 256px; height: 256px; image-rendering: auto; filter: saturate(0.72) brightness(0.78) contrast(1.05); user-select: none; pointer-events: none; }
+  #overlay { pointer-events: none; }
+  #attrib { position: absolute; right: 8px; bottom: 6px; color: #d5dee4; background: rgba(8,12,16,0.72); padding: 2px 6px; font-size: 11px; border-radius: 3px; }
+  #cursorBox {
+    position: absolute; left: 10px; bottom: 10px; background: rgba(10,16,20,0.88);
+    border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; min-width: 250px;
+    font-variant-numeric: tabular-nums;
+  }
+  #cursorBox div { white-space: nowrap; }
+  #cursorBox .k { color: var(--muted); display: inline-block; width: 42px; }
+  aside { background: var(--panel); border-left: 1px solid var(--line); overflow: auto; padding: 12px; }
+  aside h2 { margin: 0 0 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+  .card { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+  .muted { color: var(--muted); }
+  .row { display: flex; justify-content: space-between; gap: 8px; margin: 2px 0; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 3px 4px; border-bottom: 1px solid #24323c; }
+  th:first-child, td:first-child { text-align: left; }
+  .bar { height: 8px; background: #0d1419; border-radius: 4px; overflow: hidden; display: flex; margin: 6px 0 2px; }
+  .bar span { display: block; height: 100%; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  .cities { display: flex; flex-wrap: wrap; gap: 4px; }
+  .cities button { padding: 3px 6px; font-size: 12px; }
+  #status { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Театр · 2D топооснова</h1>
+  <span class="sub">Житомир — Донбасс — Крым — Курск · MGRS · грунты</span>
+  <span class="spacer"></span>
+  <div class="group" id="providers">
+    <button data-provider="opentopomap" class="active">OpenTopoMap</button>
+    <button data-provider="osm">OSM</button>
+  </div>
+  <div class="group" id="seasons">
+    <button data-season="dry" class="active">Сухо</button>
+    <button data-season="wet_rasputitsa">Распутица</button>
+    <button data-season="frozen">Мороз</button>
+  </div>
+  <div class="group">
+    <button id="toggleGrid" class="active">Сетка MGRS</button>
+    <button id="toggleSoil" class="active">Грунты</button>
+  </div>
+</header>
+<main>
+  <div id="mapWrap">
+    <div id="tiles"></div>
+    <canvas id="overlay"></canvas>
+    <div id="cursorBox">
+      <div><span class="k">10 м</span><span id="cur10">—</span></div>
+      <div><span class="k">100 м</span><span id="cur100">—</span></div>
+      <div><span class="k">1 км</span><span id="cur1k">—</span></div>
+    </div>
+    <div id="attrib"></div>
+  </div>
+  <aside>
+    <h2>Инспектор грунта</h2>
+    <div class="card" id="inspect"><div class="muted">Кликните точку на карте от Житомира до Донбасса, Крыма или Курска.</div></div>
+    <h2>Переход</h2>
+    <div class="card cities" id="cities"></div>
+    <h2>Классы грунтов</h2>
+    <div class="card legend" id="legend"></div>
+    <div id="status">2D, без 3D. Офлайн-модель грунтов детерминирована.</div>
+  </aside>
+</main>
+<script type="module">
+import {
+  getSoilAtLatLon, latLonToTileFraction, getTopoTileUrl, tileToLatLon, TOPO_PROVIDERS, SOIL_DATA,
+} from "./src/theater_soil_map.js";
+import { latLonToUtm, utmToLatLon, latLonToMgrs } from "./src/mgrs.js";
+
+const wrap = document.getElementById("mapWrap");
+const tilesEl = document.getElementById("tiles");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+
+const state = {
+  lat: 48.8,
+  lon: 34.2,
+  z: 6,
+  provider: "opentopomap",
+  season: "dry",
+  grid: true,
+  soil: true,
+  selected: null,
+  cursor: null,
+};
+
+const CITIES = [
+  ["Житомир", 50.2547, 28.6587], ["Гостомель", 50.6035, 30.1919], ["Чернигов", 51.4982, 31.2893],
+  ["Сумы", 50.9077, 34.7981], ["Харьков", 49.9935, 36.2304], ["Донецк", 48.0159, 37.8028],
+  ["Луганск", 48.5740, 39.3078], ["Запорожье", 47.8388, 35.1396], ["Херсон", 46.6354, 32.6169],
+  ["Симферополь", 44.9521, 34.1024], ["Курск", 51.7304, 36.1926], ["Белгород", 50.5954, 36.5873],
+  ["Брянск", 53.2434, 34.3654], ["Ростов-на-Дону", 47.2357, 39.7015],
+];
+
+const citiesEl = document.getElementById("cities");
+for (const [name, lat, lon] of CITIES) {
+  const b = document.createElement("button");
+  b.textContent = name;
+  b.addEventListener("click", () => { state.lat = lat; state.lon = lon; state.z = Math.max(state.z, 8); selectPoint(lat, lon); render(); });
+  citiesEl.appendChild(b);
+}
+const legend = document.getElementById("legend");
+for (const [id, cls] of Object.entries(SOIL_DATA.soilClasses)) {
+  const s = document.createElement("span");
+  s.innerHTML = '<i style="background:' + cls.color + '"></i>' + cls.nameRu;
+  legend.appendChild(s);
+}
+
+function size() {
+  const r = wrap.getBoundingClientRect();
+  return { w: Math.max(1, Math.floor(r.width)), h: Math.max(1, Math.floor(r.height)) };
+}
+
+function project(lat, lon) {
+  const { w, h } = size();
+  const c = latLonToTileFraction(state.lat, state.lon, state.z);
+  const p = latLonToTileFraction(lat, lon, state.z);
+  return { x: (p.x - c.x) * 256 + w / 2, y: (p.y - c.y) * 256 + h / 2 };
+}
+
+function unproject(sx, sy) {
+  const { w, h } = size();
+  const c = latLonToTileFraction(state.lat, state.lon, state.z);
+  const x = c.x + (sx - w / 2) / 256;
+  const y = c.y + (sy - h / 2) / 256;
+  return tileToLatLon(x, y, state.z);
+}
+
+function renderTiles() {
+  const { w, h } = size();
+  const c = latLonToTileFraction(state.lat, state.lon, state.z);
+  const n = 2 ** state.z;
+  const left = c.x * 256 - w / 2;
+  const top = c.y * 256 - h / 2;
+  const x0 = Math.floor(left / 256);
+  const y0 = Math.floor(top / 256);
+  const x1 = Math.floor((left + w) / 256);
+  const y1 = Math.floor((top + h) / 256);
+  const keep = new Set();
+  for (let ty = y0; ty <= y1; ty++) {
+    if (ty < 0 || ty >= n) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      const wx = ((tx % n) + n) % n;
+      const key = state.provider + "/" + state.z + "/" + wx + "/" + ty;
+      keep.add(key);
+      let img = tilesEl.querySelector('[data-key="' + key + '"]');
+      if (!img) {
+        img = document.createElement("img");
+        img.dataset.key = key;
+        img.alt = "";
+        img.decoding = "async";
+        img.src = getTopoTileUrl(state.z, wx, ty, state.provider);
+        tilesEl.appendChild(img);
+      }
+      img.style.left = (tx * 256 - left) + "px";
+      img.style.top = (ty * 256 - top) + "px";
+    }
+  }
+  for (const img of [...tilesEl.children]) {
+    if (!keep.has(img.dataset.key)) img.remove();
+  }
+  document.getElementById("attrib").textContent = TOPO_PROVIDERS[state.provider].attribution;
+}
+
+function gridStepM() {
+  if (state.z <= 6) return 100000;
+  if (state.z <= 8) return 50000;
+  if (state.z <= 10) return 10000;
+  if (state.z <= 12) return 5000;
+  if (state.z <= 14) return 1000;
+  return 100;
+}
+
+function drawGrid() {
+  if (!state.grid) return;
+  const { w, h } = size();
+  const corners = [unproject(0, 0), unproject(w, 0), unproject(0, h), unproject(w, h)];
+  const step = gridStepM();
+  ctx.lineWidth = step >= 50000 ? 1.2 : 0.8;
+  ctx.strokeStyle = step >= 100000 ? "rgba(215,177,90,0.85)" : "rgba(180,210,220,0.45)";
+  ctx.fillStyle = "rgba(240,220,160,0.9)";
+  ctx.font = "11px sans-serif";
+  for (const zone of [35, 36, 37]) {
+    let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+    for (const c of corners) {
+      const u = latLonToUtm(c.lat, c.lon, { zone });
+      minE = Math.min(minE, u.eastingM); maxE = Math.max(maxE, u.eastingM);
+      minN = Math.min(minN, u.northingM); maxN = Math.max(maxN, u.northingM);
+    }
+    minE = Math.floor(minE / step) * step;
+    maxE = Math.ceil(maxE / step) * step;
+    minN = Math.floor(minN / step) * step;
+    maxN = Math.ceil(maxN / step) * step;
+    if (maxE - minE > 2500000 || maxN - minN > 2500000) continue;
+    for (let e = minE; e <= maxE; e += step) {
+      ctx.beginPath();
+      let started = false;
+      for (let nrt = minN; nrt <= maxN; nrt += Math.max(step, 2000)) {
+        const ll = utmToLatLon(zone, "N", e, nrt);
+        if (ll.lon < zone * 6 - 180 - 0.02 || ll.lon > zone * 6 - 174 + 0.02) { started = false; continue; }
+        const p = project(ll.lat, ll.lon);
+        if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    }
+    for (let nrt = minN; nrt <= maxN; nrt += step) {
+      ctx.beginPath();
+      let started = false;
+      for (let e = minE; e <= maxE; e += Math.max(step, 2000)) {
+        const ll = utmToLatLon(zone, "N", e, nrt);
+        if (ll.lon < zone * 6 - 180 - 0.02 || ll.lon > zone * 6 - 174 + 0.02) { started = false; continue; }
+        const p = project(ll.lat, ll.lon);
+        if (!started) { ctx.moveTo(p.x, p.y); started = true; } else ctx.lineTo(p.x, p.y);
+      }
+      ctx.stroke();
+    }
+    if (step >= 50000) {
+      for (let e = minE; e < maxE; e += 100000) {
+        for (let nrt = minN; nrt < maxN; nrt += 100000) {
+          const ll = utmToLatLon(zone, "N", e + 50000, nrt + 50000);
+          if (ll.lon < zone * 6 - 180 || ll.lon >= zone * 6 - 174) continue;
+          const p = project(ll.lat, ll.lon);
+          if (p.x < 0 || p.y < 0 || p.x > w || p.y > h) continue;
+          try {
+            const label = latLonToMgrs(ll.lat, ll.lon, 100000);
+            ctx.fillText(label, p.x - 16, p.y);
+          } catch { /* край зоны */ }
+        }
+      }
+    }
+  }
+}
+
+function drawSoil() {
+  if (!state.soil) return;
+  const { w, h } = size();
+  const cell = 18;
+  for (let y = 0; y < h; y += cell) {
+    for (let x = 0; x < w; x += cell) {
+      const ll = unproject(x + cell / 2, y + cell / 2);
+      if (ll.lat < 43.5 || ll.lat > 54.2 || ll.lon < 26 || ll.lon > 42.5) continue;
+      const s = getSoilAtLatLon(ll.lat, ll.lon);
+      ctx.fillStyle = s.color;
+      ctx.globalAlpha = 0.38;
+      ctx.fillRect(x, y, cell, cell);
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function drawSelection() {
+  if (!state.selected) return;
+  const p = project(state.selected.lat, state.selected.lon);
+  ctx.strokeStyle = "#f2d27a";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 8, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(p.x - 12, p.y); ctx.lineTo(p.x + 12, p.y);
+  ctx.moveTo(p.x, p.y - 12); ctx.lineTo(p.x, p.y + 12);
+  ctx.stroke();
+}
+
+function renderOverlay() {
+  const { w, h } = size();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  canvas.style.width = w + "px";
+  canvas.style.height = h + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  drawSoil();
+  drawGrid();
+  drawSelection();
+}
+
+function fmt(v) { return v.toFixed(2); }
+
+function multColor(v) {
+  if (v >= 0.75) return "var(--ok)";
+  if (v >= 0.45) return "var(--warn)";
+  return "var(--bad)";
+}
+
+function selectPoint(lat, lon) {
+  const s = getSoilAtLatLon(lat, lon);
+  state.selected = s;
+  const seasonNames = { dry: "Сухо", wet_rasputitsa: "Распутица", frozen: "Мороз" };
+  const rows = ["dry", "wet_rasputitsa", "frozen"].map((season) => {
+    const t = s.trafficability[season];
+    const mark = season === state.season ? " ◀" : "";
+    return "<tr><td>" + seasonNames[season] + mark + "</td>"
+      + "<td style='color:" + multColor(t.infantry) + "'>" + fmt(t.infantry) + "</td>"
+      + "<td style='color:" + multColor(t.wheeled) + "'>" + fmt(t.wheeled) + "</td>"
+      + "<td style='color:" + multColor(t.tracked) + "'>" + fmt(t.tracked) + "</td></tr>";
+  }).join("");
+  const sum = s.clayPct + s.sandPct + s.siltPct;
+  document.getElementById("inspect").innerHTML =
+    "<div><b>" + s.regionName + "</b></div>"
+    + "<div class='muted'>" + s.soilClassRu + (s.feature ? " · " + s.feature : "") + "</div>"
+    + "<div class='row'><span class='muted'>Класс</span><span>" + s.soilClass + "</span></div>"
+    + "<div class='row'><span class='muted'>MGRS 1 м</span><span>" + s.mgrs + "</span></div>"
+    + "<div class='row'><span class='muted'>MGRS 10 м</span><span>" + s.mgrs10 + "</span></div>"
+    + "<div class='row'><span class='muted'>MGRS 100 м</span><span>" + s.mgrs100 + "</span></div>"
+    + "<div class='row'><span class='muted'>MGRS 1 км</span><span>" + s.mgrs1000 + "</span></div>"
+    + "<div class='row'><span class='muted'>Широта / долгота</span><span>" + s.lat.toFixed(4) + ", " + s.lon.toFixed(4) + "</span></div>"
+    + "<div class='row'><span class='muted'>Дренаж</span><span>" + s.drainage + "</span></div>"
+    + "<div class='row'><span class='muted'>WRB</span><span>" + s.wrb + "</span></div>"
+    + "<div class='row'><span class='muted'>USDA</span><span>" + s.usdaTexture + "</span></div>"
+    + "<div class='bar'><span style='width:" + (s.clayPct / sum * 100) + "%;background:#8d5a3a'></span><span style='width:" + (s.sandPct / sum * 100) + "%;background:#d2c08a'></span><span style='width:" + (s.siltPct / sum * 100) + "%;background:#9aa7b0'></span></div>"
+    + "<div class='row'><span>Глина " + s.clayPct + "%</span><span>Песок " + s.sandPct + "%</span><span>Пыль " + s.siltPct + "%</span></div>"
+    + "<div class='row'><span class='muted'>Плотность</span><span>" + (s.bulkDensityKgDm3 ?? "—") + " кг/дм³</span></div>"
+    + "<div class='muted' style='margin-top:6px'>Сезон: " + seasonNames[state.season] + ". Множитель скорости относительно сухого номинала.</div>"
+    + "<table><thead><tr><th>Сезон</th><th>Пехота</th><th>Колёсные</th><th>Гусеничные</th></tr></thead><tbody>" + rows + "</tbody></table>"
+    + "<div class='muted' style='margin-top:6px'>" + s.mobilityNote + "</div>"
+    + (s.inTheater ? "" : "<div style='color:var(--warn)'>Точка вне рамки театра.</div>");
+  window.__theaterInspect = s;
+}
+
+function updateCursor(lat, lon) {
+  try {
+    document.getElementById("cur10").textContent = latLonToMgrs(lat, lon, 10);
+    document.getElementById("cur100").textContent = latLonToMgrs(lat, lon, 100);
+    document.getElementById("cur1k").textContent = latLonToMgrs(lat, lon, 1000);
+  } catch {
+    document.getElementById("cur10").textContent = "—";
+  }
+}
+
+function render() {
+  renderTiles();
+  renderOverlay();
+  if (state.selected) selectPoint(state.selected.lat, state.selected.lon);
+}
+
+document.getElementById("providers").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  state.provider = b.dataset.provider;
+  for (const x of document.querySelectorAll("#providers button")) x.classList.toggle("active", x === b);
+  tilesEl.innerHTML = "";
+  render();
+});
+document.getElementById("seasons").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  state.season = b.dataset.season;
+  for (const x of document.querySelectorAll("#seasons button")) x.classList.toggle("active", x === b);
+  if (state.selected) selectPoint(state.selected.lat, state.selected.lon);
+});
+document.getElementById("toggleGrid").addEventListener("click", (e) => {
+  state.grid = !state.grid;
+  e.currentTarget.classList.toggle("active", state.grid);
+  renderOverlay();
+});
+document.getElementById("toggleSoil").addEventListener("click", (e) => {
+  state.soil = !state.soil;
+  e.currentTarget.classList.toggle("active", state.soil);
+  renderOverlay();
+});
+
+let drag = null;
+wrap.addEventListener("pointerdown", (e) => {
+  drag = { x: e.clientX, y: e.clientY, lat: state.lat, lon: state.lon, moved: false };
+  wrap.classList.add("drag");
+  wrap.setPointerCapture(e.pointerId);
+});
+wrap.addEventListener("pointermove", (e) => {
+  const r = wrap.getBoundingClientRect();
+  const ll = unproject(e.clientX - r.left, e.clientY - r.top);
+  state.cursor = ll;
+  updateCursor(ll.lat, ll.lon);
+  if (!drag) return;
+  const dx = e.clientX - drag.x;
+  const dy = e.clientY - drag.y;
+  if (Math.hypot(dx, dy) > 4) drag.moved = true;
+  if (!drag.moved) return;
+  const c = latLonToTileFraction(drag.lat, drag.lon, state.z);
+  const ll2 = tileToLatLon(c.x - dx / 256, c.y - dy / 256, state.z);
+  state.lat = ll2.lat;
+  state.lon = ll2.lon;
+  render();
+});
+wrap.addEventListener("pointerup", (e) => {
+  wrap.classList.remove("drag");
+  if (drag && !drag.moved) {
+    const r = wrap.getBoundingClientRect();
+    const ll = unproject(e.clientX - r.left, e.clientY - r.top);
+    selectPoint(ll.lat, ll.lon);
+    renderOverlay();
+  }
+  drag = null;
+});
+wrap.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const r = wrap.getBoundingClientRect();
+  const sx = e.clientX - r.left;
+  const sy = e.clientY - r.top;
+  const before = unproject(sx, sy);
+  const next = Math.max(5, Math.min(16, state.z + (e.deltaY < 0 ? 1 : -1)));
+  if (next === state.z) return;
+  state.z = next;
+  const after = unproject(sx, sy);
+  state.lat += before.lat - after.lat;
+  state.lon += before.lon - after.lon;
+  tilesEl.innerHTML = "";
+  render();
+}, { passive: false });
+
+window.addEventListener("resize", () => render());
+
+window.__theaterReady = false;
+window.__theaterState = state;
+render();
+selectPoint(50.6035, 30.1919);
+updateCursor(state.lat, state.lon);
+window.__theaterReady = true;
+</script>
+</body>
+</html>
