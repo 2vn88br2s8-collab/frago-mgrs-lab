@@ -1,0 +1,143 @@
+/* MGRS Tactical HUD — тёмная тактическая тема (согласована с ui/tactical_tablet.css wargamer-lab). */
+:root {
+  --mh-bg: #0b0f14;
+  --mh-surface: rgba(16, 21, 28, 0.96);
+  --mh-raised: #1c232d;
+  --mh-border: #3a4656;
+  --mh-text: #f2f6fa;
+  --mh-muted: #b8c4d0;
+  --mh-cyan: #38bdf8;
+  --mh-amber: #f5b942;
+  --mh-red: #f0524f;
+  --mh-green: #3ecf8e;
+  --mh-zsu: #3b82f6;
+  --mh-rf: #ef4444;
+  --mh-top-h: 64px;
+  --mh-card-h: 0px;
+  --mh-tap: 44px;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--mh-bg); color: var(--mh-text);
+  font: 13px/1.35 "Segoe UI", "Noto Sans", system-ui, sans-serif; }
+button { font: inherit; color: var(--mh-text); background: var(--mh-raised); border: 1px solid var(--mh-border);
+  border-radius: 8px; cursor: pointer; min-height: var(--mh-tap); min-width: var(--mh-tap); padding: 4px 10px; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.active, button[aria-pressed="true"] { border-color: var(--mh-amber); color: var(--mh-amber); background: #2a3140; }
+button:focus-visible { outline: 2px solid var(--mh-cyan); outline-offset: 1px; }
+[hidden] { display: none !important; }
+
+#app { position: fixed; inset: 0; display: grid; grid-template-rows: var(--mh-top-h) 1fr; }
+
+/* ---------- шапка ---------- */
+#topbar { display: flex; align-items: center; gap: 6px; padding: 4px 8px; height: var(--mh-top-h);
+  background: linear-gradient(#16202a, #10171e); border-bottom: 1px solid var(--mh-border); overflow: hidden; z-index: 30; }
+#topbar .brand { font-weight: 700; letter-spacing: 0.06em; white-space: nowrap; color: var(--mh-amber); }
+#topbar .brand small { display: block; font-weight: 500; letter-spacing: 0; color: var(--mh-muted); font-size: 11px; }
+#topbar .spacer { flex: 1 1 auto; min-width: 0; }
+#topbar .grp { display: flex; gap: 4px; flex: 0 0 auto; }
+#topbar button { height: 48px; padding: 0 8px; white-space: nowrap; font-size: 12px; }
+#btnSymbols { min-width: 64px; }
+
+/* ---------- карта ---------- */
+#mapWrap { position: relative; overflow: hidden; background: #0a0e12; touch-action: none; cursor: grab; min-height: 0; }
+#mapWrap.drag { cursor: grabbing; }
+#mapWrap.mode-route, #mapWrap.mode-los, #mapWrap.mode-cover { cursor: crosshair; }
+#tiles, #overlay { position: absolute; inset: 0; }
+#tiles img { position: absolute; width: 256px; height: 256px; user-select: none; -webkit-user-drag: none; filter: brightness(0.82) saturate(0.85); }
+#overlay { pointer-events: none; }
+#markers { position: absolute; inset: 0; pointer-events: none; }
+.marker { position: absolute; width: 48px; height: 48px; margin: -24px 0 0 -24px; padding: 2px; border: 0; background: transparent;
+  pointer-events: auto; display: flex; align-items: center; justify-content: center; border-radius: 6px; }
+.marker svg { width: 100%; height: 100%; filter: drop-shadow(0 1px 2px rgba(0,0,0,0.9)); pointer-events: none; }
+.marker.soldier { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
+.marker.selected { outline: 3px solid var(--mh-amber); outline-offset: 0; background: rgba(245,185,66,0.18); }
+.marker .tag { position: absolute; left: 50%; top: 100%; transform: translateX(-50%); font-size: 10px; white-space: nowrap;
+  color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; pointer-events: none; }
+#attrib { position: absolute; right: 4px; bottom: calc(var(--mh-card-h) + 2px); font-size: 10px; color: #111; background: rgba(255,255,255,0.75);
+  padding: 0 4px; border-radius: 3px; z-index: 5; pointer-events: none; }
+
+/* ---------- масштаб ---------- */
+#zoomCtl { position: absolute; right: 8px; top: 8px; display: flex; flex-direction: column; gap: 6px; z-index: 12; }
+#zoomCtl button { width: 48px; height: 48px; font-size: 22px; padding: 0; background: var(--mh-surface); }
+
+/* ---------- инспектор точки #info ---------- */
+#info { position: absolute; left: 8px; top: 8px; width: min(300px, calc(100% - 76px)); z-index: 11;
+  background: #05080b; color: #ffffff; border: 1px solid #6b7c8f; border-radius: 8px; padding: 6px 8px;
+  font-size: 12px; line-height: 1.35; box-shadow: 0 2px 10px rgba(0,0,0,0.6); }
+#info .mgrs-line { display: flex; gap: 8px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
+#info .mgrs-line b { color: #ffd166; font-weight: 700; }
+#info .lbl { color: #c9d4df; }
+#info .soil { margin-top: 2px; }
+#info .traffic b { font-variant-numeric: tabular-nums; }
+#info hr { border: 0; border-top: 1px solid #2c3844; margin: 4px 0; }
+#info .result { white-space: normal; }
+#info .ok { color: #5ee6a4; font-weight: 700; }
+#info .bad { color: #ff8a80; font-weight: 700; }
+#info .tele { display: grid; grid-template-columns: auto 1fr; gap: 0 8px; font-variant-numeric: tabular-nums; }
+#btnRouteCancel { margin-top: 4px; min-height: 44px; width: 100%; }
+
+/* ---------- баннер режима ---------- */
+#modeBanner { position: absolute; left: 50%; transform: translateX(-50%); top: 8px; z-index: 13; display: flex; gap: 6px; align-items: center;
+  background: var(--mh-surface); border: 1px solid var(--mh-amber); border-radius: 10px; padding: 4px 4px 4px 10px; max-width: calc(100% - 16px); }
+#modeBanner span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--mh-amber); }
+#modeBanner button { min-height: 44px; }
+
+/* ---------- радиальное меню ---------- */
+#radialMenu { position: absolute; inset: 0; pointer-events: none; z-index: 15; }
+#radialMenu .rb { position: absolute; pointer-events: auto; width: 76px; height: 52px; margin: -26px 0 0 -38px; padding: 2px 4px;
+  font-size: 11px; line-height: 1.15; background: rgba(18, 24, 32, 0.97); border: 1px solid var(--mh-cyan); border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.7); }
+#radialMenu .rb[aria-pressed="true"] { border-color: var(--mh-amber); color: var(--mh-amber); }
+#radialMenu .hub { position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: var(--mh-amber); }
+
+/* ---------- карточка подразделения: 2 состояния ---------- */
+#unitCard { position: absolute; left: 0; right: 0; bottom: 0; z-index: 20; background: var(--mh-surface);
+  border-top: 1px solid var(--mh-border); display: flex; flex-direction: column; }
+#unitCard[data-state="collapsed"] { height: 64px; }
+#unitCard[data-state="expanded"] { height: min(62%, 520px); }
+#cardBar { display: flex; align-items: center; gap: 8px; height: 64px; flex: 0 0 64px; padding: 4px 8px; }
+#cardBar .sym { width: 48px; height: 48px; flex: 0 0 48px; display: flex; }
+#cardBar .sym svg { width: 100%; height: 100%; }
+#cardBar .title { flex: 1 1 auto; min-width: 0; }
+#cardBar .title b { display: block; white-space: nowrap; }
+#cardBar .title span { display: block; color: var(--mh-muted); font-size: 11px; white-space: nowrap; overflow: hidden; }
+#cardBar button { height: 48px; }
+#cardBody { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 4px 8px 12px; -webkit-overflow-scrolling: touch; }
+#unitCard[data-state="collapsed"] #cardBody { display: none; }
+.card-tools { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0 6px; }
+.card-tools .cls-counter { padding: 4px 8px; border: 1px solid var(--mh-border); border-radius: 8px; background: #0d1218; }
+.squad-title { margin: 8px 0 4px; color: var(--mh-amber); font-weight: 650; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+.soldier-row { display: grid; grid-template-columns: 48px 1fr; gap: 6px; padding: 6px; margin-bottom: 6px; border: 1px solid #2a3340;
+  border-radius: 8px; background: #0f141b; }
+.soldier-row.sel { border-color: var(--mh-amber); }
+.soldier-row .wsym { width: 48px; height: 48px; }
+.soldier-row .wsym svg { width: 48px; height: 48px; }
+.soldier-row .fio { font-weight: 650; }
+.soldier-row .meta { color: var(--mh-muted); font-size: 12px; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 3px 0; }
+.badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--mh-border); }
+.badge.w-none { color: #9fe8c3; border-color: #2f7d58; }
+.badge.w-light { color: #ffe08a; border-color: #9a7b1f; }
+.badge.w-moderate { color: #ffbf80; border-color: #a8641f; }
+.badge.w-severe { color: #ff9a90; border-color: #a8322c; }
+.badge.aid-yes { color: #8fd3ff; border-color: #2b6f99; }
+.badge.aid-no { color: var(--mh-muted); }
+.soldier-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.soldier-actions button { min-height: 44px; min-width: 64px; }
+#medLog { margin-top: 6px; font-size: 12px; color: #dbe5ee; }
+#medLog div { padding: 2px 0; border-bottom: 1px dashed #26313c; }
+
+/* ---------- мобильный 390×844 ---------- */
+@media (max-width: 600px) {
+  :root { --mh-top-h: 60px; }
+  #topbar { gap: 4px; padding: 4px 6px; }
+  #topbar .brand { display: none; }
+  #topbar button { padding: 0 6px; font-size: 12px; }
+  #btnSymbols { min-width: 56px; }
+  #info { width: calc(100% - 72px); font-size: 11.5px; }
+  #unitCard[data-state="expanded"] { height: 58%; }
+}
+@media (min-width: 601px) {
+  #unitCard { left: auto; width: 440px; border-left: 1px solid var(--mh-border); border-radius: 10px 0 0 0; }
+  #info { width: 320px; }
+}

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="icon" href="data:,">
+<title>FragO — MGRS Tactical HUD (Гостомель, AO)</title>
+<script type="importmap">
+{ "imports": { "node:fs": "./src/browser_node_fs.js" } }
+</script>
+<link rel="stylesheet" href="./ui/mgrs_hud.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand">MGRS HUD<small>Гостомель · AO</small></div>
+    <div class="grp" id="seasons" role="group" aria-label="Сезон">
+      <button type="button" data-season="dry" aria-pressed="true">Сухо</button>
+      <button type="button" data-season="wet_rasputitsa" aria-pressed="false">Распутица</button>
+      <button type="button" data-season="frozen" aria-pressed="false">Мороз</button>
+    </div>
+    <div class="spacer"></div>
+    <div class="grp" id="providers" role="group" aria-label="Подложка">
+      <button type="button" data-provider="opentopomap" aria-pressed="true" title="OpenTopoMap">Топо</button>
+      <button type="button" data-provider="osm" aria-pressed="false" title="OpenStreetMap">OSM</button>
+    </div>
+    <button type="button" id="btnSymbols" aria-pressed="false" title="Знаки: подразделения / бойцы">Отд.</button>
+  </header>
+  <main id="mapWrap">
+    <div id="tiles"></div>
+    <canvas id="overlay"></canvas>
+    <div id="markers"></div>
+
+    <section id="info" aria-live="polite">
+      <div class="mgrs-line"><span class="lbl">10 м</span> <b id="mgrs10">—</b></div>
+      <div class="mgrs-line"><span class="lbl">100 м</span> <b id="mgrs100">—</b> <span class="lbl">1 км</span> <b id="mgrs1k">—</b></div>
+      <div class="soil"><span class="lbl">Грунт:</span> <span id="soilName">—</span> · <span class="lbl">сезон:</span> <b id="seasonName">Сухо</b></div>
+      <div class="traffic"><span class="lbl">Проходимость</span> пех. <b id="trInf">—</b> · кол. <b id="trWheel">—</b> · гус. <b id="trTrack">—</b></div>
+      <div id="routeResult" class="result" hidden></div>
+      <div id="losResult" class="result" hidden></div>
+      <button type="button" id="btnRouteCancel" hidden>Сброс маршрута / LOS</button>
+    </section>
+
+    <div id="modeBanner" hidden>
+      <span id="modeText"></span>
+      <button type="button" id="btnModeCancel">Отмена</button>
+    </div>
+
+    <div id="zoomCtl">
+      <button type="button" id="zoomIn" aria-label="Приблизить">+</button>
+      <button type="button" id="zoomOut" aria-label="Отдалить">−</button>
+    </div>
+
+    <div id="radialMenu" hidden></div>
+
+    <section id="unitCard" data-state="hidden" hidden aria-label="Карточка подразделения">
+      <div id="cardBar">
+        <div class="sym" id="cardSym"></div>
+        <div class="title"><b id="cardTitle">—</b><span id="cardSub">—</span></div>
+        <button type="button" id="btnCardToggle" aria-expanded="false">Развернуть</button>
+        <button type="button" id="btnCardClose" aria-label="Закрыть карточку">✕</button>
+      </div>
+      <div id="cardBody"></div>
+    </section>
+
+    <div id="attrib"></div>
+  </main>
+</div>
+<script type="module" src="./src/mgrs_hud_controller.js"></script>
+</body>
+</html>
