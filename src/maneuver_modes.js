@@ -7,7 +7,9 @@ import {
   toUtm, utmToLatLon, latLonToUtm, describePosition, latitudeBand,
 } from "./mgrs.js";
 import { findPath } from "./mgrs_pathfinding.js";
-import { getSoilAtLatLon } from "./theater_soil_map.js";
+import { getSoilAtLatLon, SOIL_DATA } from "./theater_soil_map.js";
+import { createRng, hashSeed } from "./rng.js";
+import { createPhysicalEntity, computeMaxSpeedMps } from "./physics_model.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 
@@ -460,7 +462,7 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
     return {
       ...base,
       ok: false, found: false, reason: path.reason ?? "no path",
-      points: [], distanceM: 0, etaSec: 0, etaMinutes: 0, etaLabel: formatEtaLabel(0, false),
+      points: [], segments: [], distanceM: 0, etaSec: 0, etaMinutes: 0, etaLabel: formatEtaLabel(0, false),
       fuelLiters: 0, fatigueDelta: 0, elevationGainM: 0, coverFraction: 0,
       usedCrossings: [], crossedObstacles: [],
       soilFactor: round(soil.soilFactor, 4), soilClass: soil.soilClass, season: soil.season,
@@ -479,16 +481,53 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
   soil = sampleSoil(samples, profileId, env, unit);
 
   const distanceM = polylineLength(grid);
-  const soilSpeed = soil.soilFactor;
-  // если покрытие уже выведено из грунта, маршрутизатор учёл его лишь частично — коэффициент грунта
-  // применяется к скорости явно; при явном env.surface грунт тоже учитывается через soilFactor
-  const effSpeedFactor = cfg.speedFactor * soilSpeed;
   const baseEtaSec = path.etaSec ?? path.totalTimeS ?? 0;
-  const etaSec = effSpeedFactor > 0 ? baseEtaSec / effSpeedFactor : Infinity;
-  const etaMinutes = etaSec / 60;
-  const soilCost = (1 / Math.max(soilSpeed, 0.1)) * (soil.groundEffort ?? 1);
-  const fuelLiters = cls === "infantry" ? 0 : (path.fuelLiters ?? 0) * cfg.fuelFactor * soilCost;
-  const fatigueDelta = cls === "infantry" ? (path.fatigueDelta ?? 0) * cfg.fatigueFactor * soilCost : (path.fatigueDelta ?? 0);
+  const baseFuelLiters = path.fuelLiters ?? 0;
+  const baseFatigueDelta = path.fatigueDelta ?? 0;
+  const plannedDistanceM = distanceM;
+  // Посегментный расчёт: однородные участки по покрытию и классу грунта, без усреднения по всему маршруту.
+  const segments = buildRouteSegments(grid, zone, hemi, env, explicitSurface);
+  const routeCtx = {
+    mode: cfg.id, surface, baseSpeedMps: path.speedMps ?? null, baseEtaSec, baseFuelLiters, baseFatigueDelta,
+    plannedDistanceM, distanceM,
+  };
+  let etaMinutes = 0;
+  let fuelLiters = 0;
+  let fatigueDelta = 0;
+  let harm = 0;
+  let wsum = 0;
+  const segFactors = [];
+  for (const seg of segments) {
+    const ph = liveSegmentPhysics(seg, routeCtx, unit, env, cls, profileId);
+    seg.soilFactor = round(ph.soilFactor, 4);
+    seg.speedMps = ph.speedMps;
+    seg.durationMin = ph.durationMin;
+    seg.fuelLiters = ph.fuelLiters;
+    seg.fatigueDelta = ph.fatigueDelta;
+    seg.boggingRisk = ph.boggingRisk;
+    seg.groundState = ph.groundState;
+    seg.soilTrafficability = ph.soilTrafficability;
+    seg.soilTrafficabilityNumeric = ph.soilTrafficabilityNumeric;
+    etaMinutes += ph.durationMin;
+    fuelLiters += ph.fuelLiters;
+    fatigueDelta += ph.fatigueDelta;
+    if (seg.distanceM > 0 && ph.soilFactor > 0) { harm += seg.distanceM / ph.soilFactor; wsum += seg.distanceM; }
+    segFactors.push(ph.soilFactor);
+  }
+  let soilSpeed;
+  if (segments.length === 0) {
+    soilSpeed = soil.soilFactor;
+    const effSpeedFactor = cfg.speedFactor * soilSpeed;
+    etaMinutes = (effSpeedFactor > 0 ? baseEtaSec / effSpeedFactor : Infinity) / 60;
+    const soilCost = (1 / Math.max(soilSpeed, 0.1)) * (soil.groundEffort ?? 1);
+    fuelLiters = cls === "infantry" ? 0 : baseFuelLiters * cfg.fuelFactor * soilCost;
+    fatigueDelta = cls === "infantry" ? baseFatigueDelta * cfg.fatigueFactor * soilCost : baseFatigueDelta;
+  } else if (segFactors.every((f) => Math.abs(f - segFactors[0]) < 1e-12)) {
+    soilSpeed = segFactors[0];
+  } else {
+    soilSpeed = harm > 0 ? wsum / harm : soil.soilFactor;
+  }
+  const etaSec = etaMinutes * 60;
 
   const points = grid.map((g) => worldPoint(zone, hemi, g.e, g.n));
 
@@ -496,6 +535,8 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
     ...base,
     ok: true, found: true,
     points,
+    segments,
+    plannedDistanceM,
     distanceM,
     etaSec,
     etaMinutes,
@@ -568,13 +609,37 @@ function addFatigue(unit, delta) {
 
 /**
  * Продвигает отряд вдоль маршрута за dtMinutes.
- * Скорость — эффективная скорость маршрута (distanceM / etaSec), поэтому режим и грунт уже учтены.
+ * Идёт по route.segments последовательно; физика каждого участка (проходимость, скорость,
+ * топливо/усталость, риск застревания) пересчитывается заново по текущему env этого хода.
+ * Для маршрутов без segments участки синтезируются из полилинии.
+ * Застрявшая техника (unit.bogged.active) сначала выполняет самовытаскивание.
  */
 export function stepUnitAlongRoute(unit, route, dtMinutes, env = {}) {
+  const logEntries = [];
+  let dt = Number.isFinite(dtMinutes) && dtMinutes > 0 ? dtMinutes : 0;
+  let recovery = null;
+
+  const buildRemainingFromRoute = () => route ?? null;
+
+  if (unit?.bogged && unit.bogged.active) {
+    recovery = advanceSelfRecovery(unit, dt, { assist: env.assist ?? env.recoveryAssist });
+    logEntries.push(...recovery.logEntries);
+    if (!recovery.freed) {
+      const pos = pointFromAny(unitAnchorPos(unit));
+      return {
+        arrived: false, movedDistanceM: 0, position: unit.position ?? pos, bearingDeg: unit.bearingDeg ?? null,
+        fuelUsedLiters: 0, fatigueAdded: 0,
+        remainingPoints: routePointsOf(route), remainingDistanceM: route?.distanceM ?? 0,
+        remainingEtaMinutes: route?.etaMinutes ?? 0, remainingEtaLabel: route?.etaLabel ?? formatEtaLabel(0, false),
+        remainingRoute: buildRemainingFromRoute(),
+        bogged: unit.bogged, boggingEvent: "recovering", recovery, logEntries,
+      };
+    }
+    dt = recovery.leftoverMin;
+  }
+
   const { zone, hemi, grid } = gridOfRoute(route);
   const ok = route && route.ok !== false && route.found !== false && grid.length > 0;
-  const total = ok ? polylineLength(grid) : 0;
-  const routeDistance = ok && typeof route.distanceM === "number" && route.distanceM > 0 ? route.distanceM : total;
 
   if (!ok || grid.length === 0) {
     const pos = pointFromAny(unitAnchorPos(unit));
@@ -583,92 +648,216 @@ export function stepUnitAlongRoute(unit, route, dtMinutes, env = {}) {
       fuelUsedLiters: 0, fatigueAdded: 0, remainingPoints: [], remainingDistanceM: 0,
       remainingEtaMinutes: 0, remainingEtaLabel: formatEtaLabel(0, false), remainingRoute: null,
       reason: route?.reason ?? "no route",
+      ...(recovery ? { recovery, logEntries, bogged: unit.bogged ?? null, boggingEvent: "freed" } : {}),
     };
   }
 
-  let etaSec = typeof route.etaSec === "number" && route.etaSec > 0 ? route.etaSec
-    : (typeof route.etaMinutes === "number" && route.etaMinutes > 0 ? route.etaMinutes * 60 : 0);
-  if (!(etaSec > 0) && total > 0) {
-    // пересчёт по режиму, если маршрут без времени
-    const cfg = getManeuverMode(route.mode ?? env.mode ?? "contact");
-    const soilF = typeof route.soilFactor === "number" && route.soilFactor > 0 ? route.soilFactor : 1;
-    const v = typeof route.baseSpeedMps === "number" && route.baseSpeedMps > 0 ? route.baseSpeedMps : 1.2;
-    etaSec = total / (v * cfg.speedFactor * soilF);
-  }
-  const speed = etaSec > 0 ? total / etaSec : 0; // м/с по геометрии полилинии
-  const dt = Number.isFinite(dtMinutes) && dtMinutes > 0 ? dtMinutes : 0;
-  const budget = speed * dt * 60;
+  const profileId = route.profileId ?? resolveProfileId(unit, env);
+  const cls = route.moverClass && !env.mobilityClass && !unit.mobilityClass && !unit.chassis
+    ? route.moverClass
+    : resolveMobilityClass(unit, env, profileId);
 
-  // проход по сегментам
-  let remainingBudget = budget;
-  let moved = 0;
-  let idx = 0; // сегмент [idx, idx+1]
-  let cur = { ...grid[0] };
-  let bearing = null;
-  if (grid.length >= 2) {
-    for (let i = 0; i + 1 < grid.length; i++) { const b = bearingOf(grid[i], grid[i + 1]); if (b !== null) { bearing = b; break; } }
+  // участки: из маршрута или синтез для старых маршрутов
+  let segs;
+  if (Array.isArray(route.segments) && route.segments.length) {
+    segs = route.segments.map((s) => {
+      const c = cloneSegment(s);
+      c.path = pathOfSegment(c, zone, hemi);
+      return c;
+    });
+  } else {
+    segs = segmentsFromLegacyRoute(route, env, unit).segments;
   }
-  while (idx + 1 < grid.length) {
-    const a = grid[idx]; const b = grid[idx + 1];
-    const segLen = Math.hypot(b.e - cur.e, b.n - cur.n);
-    const br = bearingOf(cur, b);
-    if (segLen <= 1e-9) { idx += 1; cur = { ...b }; continue; }
-    if (remainingBudget >= segLen - 1e-9) {
-      moved += segLen;
-      remainingBudget -= segLen;
-      cur = { ...b };
+  if (!segs.length) {
+    segs = [{ surface: route.surface ?? null, soilClass: route.soilClass ?? null, path: grid.map((g) => ({ ...g })) }];
+    decorateSegmentGeometry(segs[0], zone, hemi);
+  }
+
+  const plannedDistanceM = typeof route.plannedDistanceM === "number" && route.plannedDistanceM > 0
+    ? route.plannedDistanceM
+    : (typeof route.distanceM === "number" && route.distanceM > 0 ? route.distanceM : polylineLength(grid));
+  const routeCtx = { ...route, plannedDistanceM };
+
+  // живая физика каждого участка по текущему env
+  const live = segs.map((s) => {
+    if (!s.distanceM && s.distanceM !== 0) s.distanceM = polylineLength(s.path);
+    s.distanceM = polylineLength(s.path);
+    return liveSegmentPhysics(s, routeCtx, unit, env, cls, profileId);
+  });
+
+  const total = segs.reduce((a, s) => a + s.distanceM, 0);
+  let timeLeft = dt;
+  let moved = 0;
+  let fuelUsedLiters = 0;
+  let fatigueAdded = 0;
+  let cur = { ...segs[0].path[0] };
+  let bearing = null;
+  let segIndex = 0;
+  let alongInSeg = 0; // пройдено внутри текущего участка
+  let boggedNow = false;
+  let bogInfo = null;
+  const startMgrs = unit.position?.mgrs ?? "";
+
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const ph = live[i];
+    segIndex = i;
+    alongInSeg = 0;
+    if (s.distanceM <= 1e-9) { cur = { ...s.path[s.path.length - 1] }; segIndex = i + 1; alongInSeg = 0; continue; }
+    if (timeLeft <= 1e-12) break;
+    const speed = ph.speedMps;
+    const canTravel = speed > 0 ? speed * timeLeft * 60 : 0;
+    const travel = Math.min(s.distanceM, canTravel);
+    const finishes = travel >= s.distanceM - 1e-9;
+
+    let bogAt = null;
+    if (travel > 1e-9 && ph.boggingRisk > 0 && (cls === "wheeled" || cls === "tracked")) {
+      const p = clamp(1 - (1 - ph.boggingRisk) ** (travel / 1000), 0, 0.95);
+      const salt = [unit.id ?? "", startMgrs, i, Math.round(cur.e), Math.round(cur.n), unit.boggingRollSeq ?? 0, env.turn ?? ""].join("|");
+      const rng = boggingRngFor(unit, env, salt);
+      unit.boggingRollSeq = (unit.boggingRollSeq ?? 0) + 1;
+      const roll = rng.next();
+      if (roll < p) {
+        const frac = 0.2 + 0.6 * rng.next();
+        bogAt = Math.max(0, Math.min(travel, travel * frac));
+        if (bogAt < 1e-6) bogAt = Math.min(travel, 0.5);
+      }
+    }
+
+    if (bogAt !== null) {
+      const before = slicePathTo(s.path, bogAt);
+      cur = { ...before[before.length - 1] };
+      const br = bearingOf(before.length >= 2 ? before[before.length - 2] : s.path[0], cur);
       if (br !== null) bearing = br;
-      idx += 1;
+      moved += bogAt;
+      alongInSeg = bogAt;
+      const fracSeg = s.distanceM > 0 ? bogAt / s.distanceM : 0;
+      fuelUsedLiters += ph.fuelLiters * fracSeg;
+      fatigueAdded += ph.fatigueDelta * fracSeg;
+      const usedMin = speed > 0 ? bogAt / speed / 60 : 0;
+      timeLeft = Math.max(0, timeLeft - usedMin);
+      boggedNow = true;
+      bogInfo = ph.bogging;
+      break;
+    }
+
+    const part = slicePathTo(s.path, travel);
+    cur = { ...part[part.length - 1] };
+    for (let k = 0; k + 1 < s.path.length; k++) { const b = bearingOf(s.path[k], s.path[k + 1]); if (b !== null) bearing = b; }
+    moved += travel;
+    const fracSeg = s.distanceM > 0 ? travel / s.distanceM : 1;
+    fuelUsedLiters += ph.fuelLiters * fracSeg;
+    fatigueAdded += ph.fatigueDelta * fracSeg;
+    if (finishes) {
+      alongInSeg = s.distanceM;
+      const usedMin = speed > 0 ? s.distanceM / speed / 60 : 0;
+      timeLeft = Math.max(0, timeLeft - usedMin);
+      segIndex = i + 1;
+      alongInSeg = 0;
     } else {
-      const t = remainingBudget / segLen;
-      cur = { e: cur.e + (b.e - cur.e) * t, n: cur.n + (b.n - cur.n) * t };
-      moved += remainingBudget;
-      remainingBudget = 0;
-      if (br !== null) bearing = br;
+      alongInSeg = travel;
+      timeLeft = 0;
       break;
     }
   }
-  const arrived = idx + 1 >= grid.length || total - moved <= 1e-6;
-  if (arrived) { cur = { ...grid[grid.length - 1] }; moved = total; }
+
+  const arrived = !boggedNow && segIndex >= segs.length;
+  if (arrived) {
+    const last = segs[segs.length - 1];
+    cur = { ...last.path[last.path.length - 1] };
+  }
 
   const position = worldPoint(zone, hemi, cur.e, cur.n);
-  const prevPos = unit.position;
-  if (prevPos && typeof prevPos === "object" && !Array.isArray(prevPos)) {
-    unit.position = { ...prevPos, ...position, utm: { ...(prevPos.utm && typeof prevPos.utm === "object" ? prevPos.utm : {}), ...position.utm } };
-  } else {
-    unit.position = { ...position };
-  }
-  if (bearing !== null) unit.bearingDeg = bearing;
-
-  const frac = total > 0 ? clamp(moved / total, 0, 1) : 1;
-  const routeFuel = typeof route.fuelLiters === "number" ? route.fuelLiters : 0;
-  const routeFatigue = typeof route.fatigueDelta === "number" ? route.fatigueDelta : 0;
-  const fuelUsedLiters = arrived ? routeFuel : routeFuel * frac;
-  const fatigueAdded = arrived ? routeFatigue : routeFatigue * frac;
+  applyUnitPosition(unit, position, bearing);
   deductFuel(unit, fuelUsedLiters);
   addFatigue(unit, fatigueAdded);
 
-  // остаток маршрута
-  const remGrid = arrived ? [] : [cur, ...grid.slice(idx + 1)];
-  const remainingDistanceM = arrived ? 0 : polylineLength(remGrid);
-  const remFrac = total > 0 ? remainingDistanceM / total : 0;
-  const remainingEtaSec = arrived ? 0 : (speed > 0 ? remainingDistanceM / speed : 0);
-  const remainingEtaMinutes = remainingEtaSec / 60;
-  const remainingPoints = remGrid.map((g) => worldPoint(zone, hemi, g.e, g.n));
-  const remainingRoute = {
+  if (boggedNow) {
+    const st = makeBoggedState(bogInfo, cls);
+    unit.bogged = st;
+    const name = unit.name ?? unit.id ?? "Техника";
+    logEntries.push(name + ": застревание в грунте (" + (st.soilClass ?? "грунт") + ", " + (bogInfo.groundState === "mud" ? "распутица" : "влажный грунт") + ") в " + position.mgrs
+      + ". Самовытаскивание: " + st.methodRu + ", норматив " + st.totalMin + " мин.");
+  }
+
+  // остаток маршрута: хвост текущего участка + последующие участки
+  const remSegs = [];
+  if (!arrived) {
+    if (segIndex < segs.length) {
+      const s = segs[segIndex];
+      if (alongInSeg > 1e-9 && alongInSeg < s.distanceM - 1e-9) {
+        const tail = slicePathFrom(s.path, alongInSeg);
+        const ns = { surface: s.surface, soilClass: s.soilClass, soilTrafficabilityNumeric: s.soilTrafficabilityNumeric, soilTrafficability: s.soilTrafficability, path: tail };
+        remSegs.push(ns);
+      } else if (alongInSeg <= 1e-9) {
+        remSegs.push({ surface: s.surface, soilClass: s.soilClass, soilTrafficabilityNumeric: s.soilTrafficabilityNumeric, soilTrafficability: s.soilTrafficability, path: s.path.map((p) => ({ ...p })) });
+      }
+      for (let j = segIndex + 1; j < segs.length; j++) {
+        const t = segs[j];
+        remSegs.push({ surface: t.surface, soilClass: t.soilClass, soilTrafficabilityNumeric: t.soilTrafficabilityNumeric, soilTrafficability: t.soilTrafficability, path: t.path.map((p) => ({ ...p })) });
+      }
+    }
+  }
+
+  let remainingDistanceM = 0;
+  let remainingEtaMinutes = 0;
+  let remFuel = 0;
+  let remFat = 0;
+  const remLive = [];
+  for (const rs of remSegs) {
+    decorateSegmentGeometry(rs, zone, hemi);
+    const ph = liveSegmentPhysics(rs, routeCtx, unit, env, cls, profileId);
+    rs.soilFactor = round(ph.soilFactor, 4);
+    rs.speedMps = ph.speedMps;
+    rs.durationMin = ph.durationMin;
+    rs.fuelLiters = ph.fuelLiters;
+    rs.fatigueDelta = ph.fatigueDelta;
+    rs.boggingRisk = ph.boggingRisk;
+    rs.groundState = ph.groundState;
+    rs.soilTrafficability = ph.soilTrafficability;
+    rs.soilTrafficabilityNumeric = ph.soilTrafficabilityNumeric;
+    remainingDistanceM += rs.distanceM;
+    remainingEtaMinutes += ph.durationMin;
+    remFuel += ph.fuelLiters;
+    remFat += ph.fatigueDelta;
+    remLive.push(ph);
+  }
+  const remainingPoints = [];
+  for (const rs of remSegs) {
+    const pts = rs.points;
+    for (let k = 0; k < pts.length; k++) {
+      if (remainingPoints.length && k === 0) continue;
+      remainingPoints.push(pts[k]);
+    }
+  }
+  const remainingEtaSec = remainingEtaMinutes * 60;
+  const remainingRoute = arrived ? {
     ...route,
     ok: true, found: true,
-    points: arrived ? [position] : remainingPoints,
+    points: [position],
+    segments: [],
+    distanceM: 0,
+    etaSec: 0,
+    etaMinutes: 0,
+    etaLabel: formatEtaLabel(0, true),
+    fuelLiters: 0,
+    fatigueDelta: 0,
+    plannedDistanceM,
+  } : {
+    ...route,
+    ok: true, found: true,
+    points: remainingPoints.length ? remainingPoints : [position],
+    segments: remSegs,
     distanceM: remainingDistanceM,
     etaSec: remainingEtaSec,
     etaMinutes: remainingEtaMinutes,
-    etaLabel: arrived ? formatEtaLabel(0, true) : formatEtaLabel(remainingEtaMinutes, true),
-    fuelLiters: arrived ? 0 : routeFuel * remFrac,
-    fatigueDelta: arrived ? 0 : routeFatigue * remFrac,
-    effectiveSpeedMps: speed * (total > 0 && routeDistance > 0 ? routeDistance / total : 1),
+    etaLabel: formatEtaLabel(remainingEtaMinutes, true),
+    fuelLiters: remFuel,
+    fatigueDelta: remFat,
+    plannedDistanceM,
+    effectiveSpeedMps: remainingEtaSec > 0 ? remainingDistanceM / remainingEtaSec : 0,
   };
 
-  // бойцы
   let soldiers = null;
   if (Array.isArray(unit.soldiers) && env.updateSoldiers !== false) {
     const formation = env.formation ?? route.formation
@@ -684,12 +873,595 @@ export function stepUnitAlongRoute(unit, route, dtMinutes, env = {}) {
     fuelUsedLiters,
     fatigueAdded,
     remainingPoints: arrived ? [] : remainingPoints,
-    remainingDistanceM,
-    remainingEtaMinutes,
+    remainingDistanceM: arrived ? 0 : remainingDistanceM,
+    remainingEtaMinutes: arrived ? 0 : remainingEtaMinutes,
     remainingEtaLabel: arrived ? formatEtaLabel(0, true) : formatEtaLabel(remainingEtaMinutes, true),
     remainingRoute,
+    bogged: unit.bogged ?? null,
+    boggingEvent: boggedNow ? "bogged" : (recovery && recovery.wasBogged ? "freed" : null),
+    ...(recovery ? { recovery } : {}),
+    logEntries,
     ...(soldiers ? { soldiers } : {}),
   };
+}
+
+// ------------------------------------------------------------------ посегментная физика маршрута и застревание техники
+
+const HARD_SURFACES = new Set(["asphalt", "road", "paved", "concrete", "highway", "bridge", "hard"]);
+const DIRT_ROAD_SURFACES = new Set(["dirt_road", "dirt", "unpaved", "track"]);
+const FIRM_ROAD_SURFACES = new Set(["firm", "gravel", "compacted"]);
+
+export const RECOVERY_METHODS_RU = Object.freeze({
+  self_recovery_log: "бревно самовытаскивания",
+  winch: "лебёдка",
+  track_mats: "подкладка траков и подручных средств",
+});
+
+export const RECOVERY_ASSIST_MULTIPLIER = Object.freeze({ tow: 1.7, engineers: 1.95 });
+
+const ASSIST_RU = Object.freeze({ tow: "буксировка другой техникой", engineers: "помощь сапёров" });
+
+/** Базовая восприимчивость класса грунта к застреванию (0..1+). */
+function soilBogSusceptibility(soilClass) {
+  const k = String(soilClass ?? "").toLowerCase();
+  if (!k) return 0.6;
+  if (/floodplain|пойма|alluvial/.test(k)) return 1.0;
+  if (/peat|торф|bog|marsh|болот/.test(k)) return 0.95;
+  if (/saline|солончак|sivash/.test(k)) return 1.05;
+  if (/chernozem|черноз/.test(k)) return 0.72;
+  if (/loam|clay|суглин|глин/.test(k)) return 0.62;
+  if (/sand|пес/.test(k)) return 0.25;
+  if (/rock|щеб|mountain/.test(k)) return 0.15;
+  return 0.6;
+}
+
+function isHardSurface(surface) {
+  if (surface === undefined || surface === null) return false;
+  return HARD_SURFACES.has(String(surface).trim().toLowerCase());
+}
+
+function roadKindOfSurface(surface) {
+  if (surface === undefined || surface === null) return null;
+  const k = String(surface).trim().toLowerCase();
+  if (HARD_SURFACES.has(k)) return "paved";
+  if (FIRM_ROAD_SURFACES.has(k)) return "firm";
+  if (DIRT_ROAD_SURFACES.has(k)) return "dirt";
+  return null;
+}
+
+function loadRatioOf(unit = {}, env = {}) {
+  const lr = env.loadRatio ?? unit?.loadRatio;
+  if (typeof lr === "number" && Number.isFinite(lr)) return clamp(lr, 0, 2);
+  const payload = env.payloadKg ?? unit?.payloadKg;
+  if (typeof payload === "number" && Number.isFinite(payload)) {
+    const profileId = resolveProfileId(unit ?? {}, env);
+    const max = PROFILES.profiles[profileId]?.maxPayloadKg;
+    if (typeof max === "number" && max > 0) return clamp(payload / max, 0, 2);
+  }
+  return 0;
+}
+
+function pointLatLon(pos) {
+  const u = normalizePositionUtm(pos);
+  const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+  return { lat: ll.lat, lon: ll.lon, u };
+}
+
+function asLonLat(p) {
+  if (Array.isArray(p) && p.length >= 2) {
+    // [lon, lat] если похоже на градусы, иначе считаем [easting, northing] — не используем без зоны
+    return { lon: p[0], lat: p[1] };
+  }
+  if (p && typeof p === "object") {
+    if (typeof p.lon === "number" && typeof p.lat === "number") return { lon: p.lon, lat: p.lat };
+    if (typeof p.mgrs === "string") {
+      const u = normalizePositionUtm(p);
+      const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+      return { lon: ll.lon, lat: ll.lat };
+    }
+  }
+  if (typeof p === "string") {
+    const u = normalizePositionUtm(p);
+    const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+    return { lon: ll.lon, lat: ll.lat };
+  }
+  return null;
+}
+
+function pointInLonLatPolygon(lon, lat, polygon) {
+  if (!Array.isArray(polygon) || polygon.length < 3) return false;
+  const pts = polygon.map(asLonLat).filter(Boolean);
+  if (pts.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i].lon, yi = pts[i].lat;
+    const xj = pts[j].lon, yj = pts[j].lat;
+    const hit = ((yi > lat) !== (yj > lat)) && (lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi);
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+function distPointToSegM(lat, lon, a, b) {
+  const kx = 111320 * Math.cos(lat * DEG);
+  const ky = 110574;
+  const px = lon * kx, py = lat * ky;
+  const ax = a.lon * kx, ay = a.lat * ky;
+  const bx = b.lon * kx, by = b.lat * ky;
+  const vx = bx - ax, vy = by - ay;
+  const len2 = vx * vx + vy * vy;
+  let t = len2 === 0 ? 0 : ((px - ax) * vx + (py - ay) * vy) / len2;
+  t = clamp(t, 0, 1);
+  return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+}
+
+function roadSegmentSurfaceAt(lat, lon, roadSegments) {
+  if (!Array.isArray(roadSegments)) return null;
+  for (const rs of roadSegments) {
+    if (!rs || typeof rs !== "object") continue;
+    const surface = rs.surface ?? rs.roadClass ?? rs.kind ?? "asphalt";
+    if (Array.isArray(rs.polygon) && pointInLonLatPolygon(lon, lat, rs.polygon)) return surface;
+    const line = rs.points ?? rs.line ?? rs.polyline ?? (rs.from && rs.to ? [rs.from, rs.to] : null);
+    if (Array.isArray(line) && line.length >= 2) {
+      const width = typeof rs.widthM === "number" ? rs.widthM : 8;
+      const pts = line.map(asLonLat).filter(Boolean);
+      for (let i = 0; i + 1 < pts.length; i++) {
+        if (distPointToSegM(lat, lon, pts[i], pts[i + 1]) <= width / 2 + 1e-6) return surface;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Покрытие и грунт в точке.
+ * Приоритет покрытия: env.surfaceAt → env.roadSegments → явный env.surface → fallbackSurface.
+ */
+function classifyPoint(lat, lon, env = {}, fallbackSurface = null) {
+  let surface = null;
+  let surfaceSource = null;
+  if (typeof env.surfaceAt === "function") {
+    const v = env.surfaceAt(lat, lon);
+    if (typeof v === "string") { surface = v; surfaceSource = "surfaceAt"; }
+    else if (v && typeof v === "object" && (v.surface || v.roadClass)) { surface = v.surface ?? v.roadClass; surfaceSource = "surfaceAt"; }
+  }
+  if (!surface) {
+    const rs = roadSegmentSurfaceAt(lat, lon, env.roadSegments);
+    if (rs) { surface = rs; surfaceSource = "roadSegments"; }
+  }
+  if (!surface && env.surface) { surface = env.surface; surfaceSource = "surface"; }
+  if (!surface && fallbackSurface) { surface = fallbackSurface; surfaceSource = "segment"; }
+
+  let soilClass = null;
+  let traffic = null; // функция сезона/класса -> число, либо число
+  let numeric = false;
+  let v = typeof env.soilAt === "function" ? env.soilAt(lat, lon) : null;
+  if (typeof v === "number" && Number.isFinite(v)) {
+    traffic = v; numeric = true;
+    soilClass = env.soilClass ?? null;
+  } else {
+    if (!v || typeof v !== "object" || !v.trafficability) v = getSoilAtLatLon(lat, lon);
+    soilClass = v.soilClass ?? null;
+    traffic = v.trafficability ?? null;
+  }
+  return { surface, surfaceSource, soilClass, traffic, numeric };
+}
+
+function trafficabilityFor(info, season, cls) {
+  if (info.numeric) return info.traffic;
+  if (info.traffic && typeof info.traffic === "object") {
+    const t = info.traffic?.[season]?.[cls];
+    if (typeof t === "number") return t;
+  }
+  const byClass = info.soilClass && SOIL_DATA.soilClasses?.[info.soilClass]?.trafficability?.[season]?.[cls];
+  return typeof byClass === "number" ? byClass : 1;
+}
+
+function seasonForGround(env, groundState) {
+  const explicitSeason = env.season ?? env.soilSeason;
+  if (explicitSeason !== undefined && explicitSeason !== null) return normalizeSeason(explicitSeason);
+  return groundState === "mud" ? "wet_rasputitsa" : groundState === "frozen" ? "frozen" : "dry";
+}
+
+
+function profileSurfaceSpeed(profileId, surface, env) {
+  try {
+    const ent = createPhysicalEntity({ profileId });
+    const v = computeMaxSpeedMps(ent, surface, 0, { gait: env.gait ?? "walk" });
+    return v > 0 ? v : 1.0;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Базовая скорость участка по текущему env: скорость маршрутизатора зависит от покрытия,
+ * которое выводится из грунта и погоды, поэтому она пересчитывается каждый ход.
+ * Если покрытие совпадает с покрытием планирования, используется сохранённая baseSpeedMps (полная совместимость).
+ */
+function liveBaseSpeedMps(seg, route, unit, env, cls, profileId, surface, soilFactor) {
+  const stored = typeof route?.baseSpeedMps === "number" && route.baseSpeedMps > 0
+    ? route.baseSpeedMps
+    : (typeof route?.plannedDistanceM === "number" && route.plannedDistanceM > 0 && route.baseEtaSec > 0
+      ? route.plannedDistanceM / route.baseEtaSec : 1.2);
+  const plannedSurface = route?.surface ?? null;
+  let currentSurface;
+  if (isHardSurface(surface)) currentSurface = "asphalt";
+  else if (env.surface) currentSurface = env.surface;
+  else currentSurface = surfaceForSoilFactor(soilFactor, cls);
+  if (!plannedSurface || currentSurface === plannedSurface) return stored;
+  const vNow = profileSurfaceSpeed(profileId, currentSurface, env);
+  const vPlan = profileSurfaceSpeed(profileId, plannedSurface, env);
+  if (!vNow || !vPlan) return stored;
+  return stored * (vNow / vPlan);
+}
+
+/**
+ * Живая физика участка по текущему env (погода, состояние грунта, сезон, температура, нагрузка).
+ */
+function liveSegmentPhysics(seg, route, unit, env, cls, profileId) {
+  const cfg = getManeuverMode(route?.mode ?? env.mode ?? "contact");
+  const ground = resolveGroundState(env);
+  const season = seasonForGround(env, ground.state);
+  const mid = seg.mid ?? seg.from;
+  const ll = mid && typeof mid.lat === "number" ? mid : pointLatLon(mid);
+  const fallbackSurface = seg.surface ?? null;
+  const info = classifyPoint(ll.lat, ll.lon, env, fallbackSurface);
+  // покрытие участка: если текущий env не задаёт покрытие, сохраняем покрытие геометрии участка
+  let surface = info.surface ?? fallbackSurface ?? null;
+  if (!info.surfaceSource || info.surfaceSource === "segment") surface = fallbackSurface ?? surface;
+  const soilClass = info.soilClass ?? seg.soilClass ?? null;
+  let traffic;
+  if (info.numeric) traffic = info.traffic;
+  else if (typeof env.soilAt !== "function" && seg.soilTrafficabilityNumeric && typeof seg.soilTrafficability === "number") traffic = seg.soilTrafficability;
+  else if (!info.soilClass && typeof seg.soilTrafficability === "number") traffic = seg.soilTrafficability;
+  else traffic = trafficabilityFor({ ...info, soilClass }, season, cls);
+
+  const roadKind = roadKindOfSurface(surface) ?? (env.onRoad === true && !surface ? "dirt" : null);
+  const group = cls === "infantry" ? "infantry" : "vehicle";
+  const globalRoad = roadClassOf(env);
+  const effectiveRoad = roadKind ?? (surface ? null : globalRoad);
+  const groundMultiplier = effectiveRoad
+    ? GROUND_STATE_MULTIPLIERS.road[group][effectiveRoad][ground.state]
+    : GROUND_STATE_MULTIPLIERS.offroad[group][ground.state];
+  const tempFactor = temperatureSpeedFactor(temperatureOf(env), cls);
+  const soilFactor = clamp(traffic * groundMultiplier * tempFactor, 0.05, 1);
+  const groundEffort = GROUND_STATE_EFFORT[cls]?.[ground.state] ?? 1;
+
+  const baseSpeed = liveBaseSpeedMps(seg, route, unit, env, cls, profileId, surface, soilFactor);
+  const speedMps = baseSpeed * cfg.speedFactor * soilFactor;
+  const distanceM = seg.distanceM ?? 0;
+  const durationMin = speedMps > 0 ? distanceM / speedMps / 60 : Infinity;
+
+  const plannedDistance = typeof route?.plannedDistanceM === "number" && route.plannedDistanceM > 0
+    ? route.plannedDistanceM
+    : (typeof route?.distanceM === "number" && route.distanceM > 0 ? route.distanceM : distanceM);
+  const share = plannedDistance > 0 ? distanceM / plannedDistance : 0;
+  const soilCost = (1 / Math.max(soilFactor, 0.1)) * groundEffort;
+  const baseFuel = typeof route?.baseFuelLiters === "number" ? route.baseFuelLiters : 0;
+  const baseFat = typeof route?.baseFatigueDelta === "number" ? route.baseFatigueDelta : 0;
+  const fuelLiters = cls === "infantry" ? 0 : baseFuel * share * cfg.fuelFactor * soilCost;
+  const fatigueDelta = cls === "infantry" ? baseFat * share * cfg.fatigueFactor * soilCost : baseFat * share;
+
+  const bog = evaluateBoggingRisk(unit, {
+    lat: ll.lat, lon: ll.lon, soilClass, surface, soilFactor,
+  }, { ...env, mobilityClass: cls, stepDistanceM: distanceM });
+
+  return {
+    surface, soilClass, soilFactor, speedMps, durationMin, fuelLiters, fatigueDelta,
+    boggingRisk: bog.canBog ? bog.riskPerKm : 0,
+    bogging: bog,
+    groundState: ground.state, season, soilTrafficability: traffic, groundMultiplier, groundEffort,
+    soilTrafficabilityNumeric: info.numeric || Boolean(seg.soilTrafficabilityNumeric),
+  };
+}
+
+/**
+ * Риск застревания техники.
+ * posOrSoil: позиция, либо { soilClass, surface, soilFactor, lat, lon }, либо строка класса грунта.
+ */
+export function evaluateBoggingRisk(unit = {}, posOrSoil = null, env = {}) {
+  const profileId = resolveProfileId(unit ?? {}, env);
+  const cls = resolveMobilityClass(unit ?? {}, env, profileId);
+  const ground = resolveGroundState(env);
+  const stepDistanceM = typeof env.stepDistanceM === "number" && env.stepDistanceM > 0 ? env.stepDistanceM : 1000;
+
+  let soilClass = null;
+  let surface = null;
+  let soilFactor = null;
+  let lat = null, lon = null;
+  if (typeof posOrSoil === "string") {
+    if (/^\d{2}[C-X]/.test(posOrSoil)) {
+      const ll = pointLatLon(posOrSoil); lat = ll.lat; lon = ll.lon;
+    } else soilClass = posOrSoil;
+  } else if (posOrSoil && typeof posOrSoil === "object") {
+    if (posOrSoil.soilClass !== undefined || posOrSoil.surface !== undefined || posOrSoil.soilFactor !== undefined) {
+      soilClass = posOrSoil.soilClass ?? null;
+      surface = posOrSoil.surface ?? null;
+      soilFactor = typeof posOrSoil.soilFactor === "number" ? posOrSoil.soilFactor : null;
+      lat = posOrSoil.lat ?? null; lon = posOrSoil.lon ?? null;
+    } else {
+      const ll = pointLatLon(posOrSoil); lat = ll.lat; lon = ll.lon;
+    }
+  }
+  if ((!soilClass || !surface) && typeof lat === "number" && typeof lon === "number") {
+    const info = classifyPoint(lat, lon, env, null);
+    soilClass = soilClass ?? info.soilClass;
+    surface = surface ?? info.surface;
+  }
+  if (!surface && env.surface) surface = env.surface;
+  if (!soilClass && env.soilClass) soilClass = env.soilClass;
+
+  const loadRatio = loadRatioOf(unit ?? {}, env);
+  const base = {
+    mobilityClass: cls, soilClass, groundState: ground.state, surface: surface ?? null, loadRatio,
+  };
+  const zero = (reason) => ({
+    ...base, canBog: false, riskPerKm: 0, stepProbability: 0,
+    severity: null, method: null, methodRu: null, reason,
+  });
+
+  if (cls !== "wheeled" && cls !== "tracked") return zero("пехота не застревает как техника");
+  if (env.boggingEnabled === false || env.enableBogging === false) return zero("застревание отключено");
+  const hard = isHardSurface(surface) || env.onRoad === true
+    || ["paved", "asphalt", "road", "bridge", "concrete", "highway"].includes(String(env.roadClass ?? env.roadSurface ?? "").toLowerCase());
+  if (hard) return zero("твёрдая дорога");
+  if (ground.state === "dry") return zero("сухой грунт");
+  if (ground.state === "frozen") return zero("промёрзший грунт");
+
+  const groundK = ground.state === "mud" ? 1 : 0.36;
+  const soilK = soilBogSusceptibility(soilClass);
+  const chassisK = cls === "wheeled" ? 0.62 : 0.23;
+  const loadK = 1 + 0.45 * Math.max(0, loadRatio);
+  const factorK = soilFactor !== null ? clamp(1.15 - 0.5 * soilFactor, 0.7, 1.15) : 1;
+  const dirtRoadK = roadKindOfSurface(surface) === "dirt" ? 0.75 : 1;
+  const riskPerKm = clamp(groundK * soilK * chassisK * loadK * factorK * dirtRoadK, 0, 0.9);
+  const stepProbability = clamp(1 - (1 - riskPerKm) ** (stepDistanceM / 1000), 0, 0.95);
+
+  const heavySoil = soilK >= 0.9;
+  let severity = "light";
+  if (ground.state === "mud" && heavySoil) severity = "heavy";
+  else if (ground.state === "mud" && cls === "wheeled" && soilK >= 0.6) severity = "heavy";
+  else if (cls === "wheeled" && loadRatio >= 0.75 && ground.state === "mud") severity = "heavy";
+  else if (ground.state === "wet" && heavySoil && cls === "wheeled" && loadRatio >= 0.6) severity = "heavy";
+
+  let method = "track_mats";
+  if (severity === "heavy" && cls === "tracked") method = "self_recovery_log";
+  else if (severity === "heavy" && cls === "wheeled") method = "winch";
+  else if (cls === "wheeled") method = "winch";
+  else method = "track_mats";
+
+  return {
+    ...base,
+    canBog: riskPerKm > 0,
+    riskPerKm: round(riskPerKm, 5),
+    stepProbability: round(stepProbability, 5),
+    severity,
+    method,
+    methodRu: RECOVERY_METHODS_RU[method],
+    reason: ground.state === "mud" ? "распутица вне твёрдых дорог" : "влажный грунт вне твёрдых дорог",
+  };
+}
+
+function recoveryNormMinutes(severity, cls, soilClass) {
+  const sus = soilBogSusceptibility(soilClass);
+  let t;
+  if (severity === "heavy") {
+    t = cls === "wheeled" ? 42 : 34;
+    if (sus >= 1.0) t += 3;
+    else if (sus >= 0.9) t += 2;
+    return Math.max(30, round(t, 1));
+  }
+  t = cls === "wheeled" ? 22 : 17;
+  if (sus >= 0.9) t += 2;
+  return clamp(round(t, 1), 15, 25);
+}
+
+function makeBoggedState(risk, cls) {
+  const totalMin = recoveryNormMinutes(risk.severity, cls, risk.soilClass);
+  return {
+    active: true,
+    severity: risk.severity,
+    method: risk.method,
+    methodRu: risk.methodRu,
+    totalMin,
+    remainingMin: totalMin,
+    elapsedMin: 0,
+    soilClass: risk.soilClass ?? null,
+    assistedBy: null,
+    mobilityClass: cls,
+  };
+}
+
+function normalizeAssist(v) {
+  if (!v) return null;
+  const k = String(v).toLowerCase();
+  if (["tow", "towing", "буксировка", "буксир"].includes(k)) return "tow";
+  if (["engineers", "engineer", "sappers", "сапёры", "саперы", "имр"].includes(k)) return "engineers";
+  return null;
+}
+
+/**
+ * Продвигает самовытаскивание застрявшей техники на dtMinutes бюджета хода.
+ */
+export function advanceSelfRecovery(unit, dtMinutes, options = {}) {
+  const dt = Number.isFinite(dtMinutes) && dtMinutes > 0 ? dtMinutes : 0;
+  const b = unit?.bogged;
+  if (!b || !b.active) {
+    return { freed: true, wasBogged: false, consumedMin: 0, leftoverMin: dt, logEntries: [] };
+  }
+  const assist = normalizeAssist(options.assist) ?? normalizeAssist(b.assistedBy);
+  const speedMult = assist ? RECOVERY_ASSIST_MULTIPLIER[assist] : 1;
+  if (assist) b.assistedBy = assist;
+  const name = unit.name ?? unit.id ?? "Техника";
+  const remaining = Math.max(0, Number(b.remainingMin) || 0);
+  const effective = dt * speedMult;
+  const logEntries = [];
+  const assistTxt = assist ? ", " + ASSIST_RU[assist] : "";
+  if (effective + 1e-9 < remaining) {
+    b.remainingMin = round(remaining - effective, 4);
+    b.elapsedMin = round((Number(b.elapsedMin) || 0) + dt, 4);
+    logEntries.push(name + ": самовытаскивание (" + (b.methodRu ?? b.method) + assistTxt + ") — осталось " + round(b.remainingMin, 1) + " мин нормативного времени.");
+    return { freed: false, wasBogged: true, consumedMin: dt, leftoverMin: 0, bogged: b, speedMultiplier: speedMult, logEntries };
+  }
+  const consumed = speedMult > 0 ? remaining / speedMult : dt;
+  const used = Math.min(dt, consumed);
+  b.active = false;
+  b.remainingMin = 0;
+  b.elapsedMin = round((Number(b.elapsedMin) || 0) + used, 4);
+  const leftover = Math.max(0, dt - used);
+  logEntries.push(name + ": техника освободилась из грязи (" + (b.methodRu ?? b.method) + assistTxt + "), может продолжать движение"
+    + (leftover > 1e-9 ? "; остаток хода " + round(leftover, 1) + " мин." : "."));
+  return { freed: true, wasBogged: true, consumedMin: used, leftoverMin: leftover, bogged: b, speedMultiplier: speedMult, logEntries };
+}
+
+function segmentMidpoint(path) {
+  const total = polylineLength(path);
+  if (path.length === 0) return null;
+  if (total <= 1e-9) return { ...path[0] };
+  let left = total / 2;
+  for (let i = 0; i + 1 < path.length; i++) {
+    const L = Math.hypot(path[i + 1].e - path[i].e, path[i + 1].n - path[i].n);
+    if (left <= L || i + 2 === path.length) {
+      const t = L > 0 ? clamp(left / L, 0, 1) : 0;
+      return { e: path[i].e + (path[i + 1].e - path[i].e) * t, n: path[i].n + (path[i + 1].n - path[i].n) * t };
+    }
+    left -= L;
+  }
+  return { ...path[path.length - 1] };
+}
+
+function decorateSegmentGeometry(seg, zone, hemi) {
+  const a = seg.path[0];
+  const b = seg.path[seg.path.length - 1];
+  const mid = segmentMidpoint(seg.path) ?? a;
+  seg.from = worldPoint(zone, hemi, a.e, a.n);
+  seg.to = worldPoint(zone, hemi, b.e, b.n);
+  const mll = utmToLatLon(zone, hemi, mid.e, mid.n);
+  seg.mid = { lat: mll.lat, lon: mll.lon, e: mid.e, n: mid.n };
+  seg.distanceM = polylineLength(seg.path);
+  seg.points = seg.path.map((g) => worldPoint(zone, hemi, g.e, g.n));
+  return seg;
+}
+
+/** Разбиение полилинии на однородные участки (surface + soilClass). */
+function buildRouteSegments(grid, zone, hemi, env, fallbackSurface, sampleStepM = 5) {
+  const pieces = [];
+  for (let i = 0; i + 1 < grid.length; i++) {
+    const a = grid[i], b = grid[i + 1];
+    const L = Math.hypot(b.e - a.e, b.n - a.n);
+    if (L <= 1e-9) continue;
+    const n = Math.max(1, Math.ceil(L / sampleStepM));
+    for (let k = 0; k < n; k++) {
+      const t0 = k / n, t1 = (k + 1) / n;
+      const p0 = { e: a.e + (b.e - a.e) * t0, n: a.n + (b.n - a.n) * t0 };
+      const p1 = { e: a.e + (b.e - a.e) * t1, n: a.n + (b.n - a.n) * t1 };
+      const tm = (t0 + t1) / 2;
+      const m = { e: a.e + (b.e - a.e) * tm, n: a.n + (b.n - a.n) * tm };
+      const ll = utmToLatLon(zone, hemi, m.e, m.n);
+      const info = classifyPoint(ll.lat, ll.lon, env, fallbackSurface);
+      let surface = info.surface;
+      if (!surface || (!isHardSurface(surface) && !roadKindOfSurface(surface))) surface = info.soilClass ?? surface ?? "offroad";
+      else if (isHardSurface(surface)) surface = "asphalt";
+      else if (roadKindOfSurface(surface) === "dirt") surface = "dirt_road";
+      else if (roadKindOfSurface(surface) === "firm") surface = "firm";
+      pieces.push({
+        p0, p1, surface, soilClass: info.soilClass,
+        soilTrafficabilityNumeric: info.numeric,
+        key: String(surface) + "|" + String(info.soilClass),
+      });
+    }
+  }
+  const segs = [];
+  for (const pc of pieces) {
+    const last = segs[segs.length - 1];
+    if (last && last.key === pc.key) {
+      last.path.push({ ...pc.p1 });
+    } else {
+      segs.push({
+        key: pc.key, surface: pc.surface, soilClass: pc.soilClass,
+        soilTrafficabilityNumeric: pc.soilTrafficabilityNumeric,
+        path: [{ ...pc.p0 }, { ...pc.p1 }],
+      });
+    }
+  }
+  for (const s of segs) { delete s.key; decorateSegmentGeometry(s, zone, hemi); }
+  return segs;
+}
+
+function segmentsFromLegacyRoute(route, env, unit) {
+  const { zone, hemi, grid } = gridOfRoute(route);
+  if (!grid.length) return { zone, hemi, segments: [] };
+  const fallback = route.surface ?? null;
+  const segs = buildRouteSegments(grid, zone, hemi, env ?? {}, fallback);
+  return { zone, hemi, segments: segs };
+}
+
+function cloneSegment(seg) {
+  return {
+    ...seg,
+    from: seg.from ? { ...seg.from } : seg.from,
+    to: seg.to ? { ...seg.to } : seg.to,
+    path: Array.isArray(seg.path) ? seg.path.map((p) => ({ ...p })) : seg.path,
+    points: Array.isArray(seg.points) ? seg.points.map((p) => ({ ...p })) : seg.points,
+  };
+}
+
+function pathOfSegment(seg, zone, hemi) {
+  if (Array.isArray(seg.path) && seg.path.length) return seg.path.map((p) => ({ e: p.e, n: p.n }));
+  const pts = Array.isArray(seg.points) && seg.points.length ? seg.points : [seg.from, seg.to].filter(Boolean);
+  return pts.map((p) => toZoneGrid(normalizePositionUtm(p), zone, hemi));
+}
+
+function slicePathFrom(path, distAlong) {
+  // остаток пути от точки на расстоянии distAlong
+  if (distAlong <= 1e-9) return path.map((p) => ({ ...p }));
+  let left = distAlong;
+  for (let i = 0; i + 1 < path.length; i++) {
+    const L = Math.hypot(path[i + 1].e - path[i].e, path[i + 1].n - path[i].n);
+    if (left < L - 1e-9) {
+      const t = L > 0 ? left / L : 0;
+      const cur = { e: path[i].e + (path[i + 1].e - path[i].e) * t, n: path[i].n + (path[i + 1].n - path[i].n) * t };
+      return [cur, ...path.slice(i + 1).map((p) => ({ ...p }))];
+    }
+    left -= L;
+  }
+  return [{ ...path[path.length - 1] }];
+}
+
+function slicePathTo(path, distAlong) {
+  if (distAlong <= 1e-9) return [{ ...path[0] }];
+  const out = [{ ...path[0] }];
+  let left = distAlong;
+  for (let i = 0; i + 1 < path.length; i++) {
+    const L = Math.hypot(path[i + 1].e - path[i].e, path[i + 1].n - path[i].n);
+    if (left < L - 1e-9) {
+      const t = L > 0 ? left / L : 0;
+      out.push({ e: path[i].e + (path[i + 1].e - path[i].e) * t, n: path[i].n + (path[i + 1].n - path[i].n) * t });
+      return out;
+    }
+    out.push({ ...path[i + 1] });
+    left -= L;
+  }
+  return out;
+}
+
+function boggingRngFor(unit, env, salt) {
+  if (env.boggingRng && typeof env.boggingRng.next === "function") return env.boggingRng;
+  if (env.rng && typeof env.rng.fork === "function") return env.rng.fork("bogging|" + salt);
+  if (env.rng && typeof env.rng.next === "function") return env.rng;
+  const seed = env.seed !== undefined ? env.seed : (unit?.seed ?? "bogging");
+  return createRng(hashSeed(String(seed) + "|" + salt));
+}
+
+function applyUnitPosition(unit, position, bearing) {
+  const prevPos = unit.position;
+  if (prevPos && typeof prevPos === "object" && !Array.isArray(prevPos)) {
+    unit.position = { ...prevPos, ...position, utm: { ...(prevPos.utm && typeof prevPos.utm === "object" ? prevPos.utm : {}), ...position.utm } };
+  } else {
+    unit.position = { ...position };
+  }
+  if (bearing !== null && bearing !== undefined) unit.bearingDeg = bearing;
 }
 
 // ------------------------------------------------------------------ боевые порядки
