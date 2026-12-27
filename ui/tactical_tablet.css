@@ -738,7 +738,14 @@ body.tactical-tablet-ui #handover[data-tt-side="rf"] #handoverNext { background:
    Мы не задаём ему стилей, кроме гарантии порядка слоёв. */
 body.tactical-tablet-ui #radialMenuBackdrop { z-index: 46; }
 body.tactical-tablet-ui #radialMenuHost { z-index: 47; }
-body.tactical-tablet-ui #radialPromptPill { z-index: 48; }
+body.tactical-tablet-ui #radialPromptPill {
+  z-index: 48;
+  top: calc(max(var(--tt-top-h, 64px), 64px) + var(--tt-safe-top) + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 160px);
+  box-sizing: border-box;
+}
 
 /* ==================== Планшет / десктоп ==================== */
 @media (min-width: 700px) {
@@ -1010,21 +1017,25 @@ body.tactical-tablet-ui.in-battle #info #infoClose:active {
   /* Зона нажатия ОВгП не должна вылезать за шапку и перекрывать баннер под ней */
   body.tactical-tablet-ui button.tt-chip::after { height: 100%; }
 
-  /* Баннер «Выберите гекс» — под шапкой, без перекрытия «Слои» / «Журнал» */
+  /* Баннер «Выберите гекс» — под шапкой, с зазором от #tacRightControls (0 px перекрытия) */
   body.tactical-tablet-ui #radialPromptPill {
-    top: calc(var(--tt-top-h, 72px) + var(--tt-safe-top) + 8px);
-    max-width: calc(100vw - 16px);
-    padding: 4px 6px 4px 12px;
-    gap: 8px;
+    top: calc(max(var(--tt-top-h, 72px), 72px) + var(--tt-safe-top) + 8px);
+    left: 8px;
+    right: auto;
+    transform: none;
+    max-width: calc(100vw - 84px);
+    padding: 4px 6px 4px 10px;
+    gap: 6px;
     white-space: nowrap;
-    width: max-content;
+    width: auto;
     box-sizing: border-box;
   }
   body.tactical-tablet-ui #radialPromptText {
-    overflow: visible;
-    text-overflow: clip;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
     line-height: 1.25;
+    flex: 1 1 auto;
     min-width: 0;
   }
   body.tactical-tablet-ui #radialPromptCancel {

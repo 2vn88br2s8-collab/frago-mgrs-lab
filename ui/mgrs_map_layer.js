@@ -231,7 +231,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const utm = latLonToUtm(lat, lon);
     const mgrs = latLonToMgrs(lat, lon, 1);
     const soil = getSoilAtLatLon(lat, lon);
-    return { lat, lon, utm, mgrs, soil };
+    return { lat, lon, utm, eastingM: utm.eastingM, northingM: utm.northingM, mgrs, soil };
   }
 
   function metersPerPixelAt(lat, z) {

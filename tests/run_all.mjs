@@ -37,6 +37,10 @@ const specialists = [
   { name: "maneuver_modes", file: "./maneuver_modes.test.mjs" },
   { name: "tccc_turn_bridge", file: "./tccc_turn_bridge.test.mjs" },
   { name: "victory", file: "./victory.test.mjs" },
+  { name: "ai_commander", file: "./ai_commander.test.mjs" },
+  { name: "fow_istar", file: "./fow_istar.test.mjs" },
+  { name: "fire_support_engineering", file: "./fire_support_engineering.test.mjs" },
+  { name: "comms_morale", file: "./comms_morale.test.mjs" },
 ];
 
 function parseCounts(text) {

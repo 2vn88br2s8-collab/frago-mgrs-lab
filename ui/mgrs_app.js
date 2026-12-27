@@ -470,11 +470,17 @@ export function initMgrsHud() {
   function showMapInfo(worldPos) {
     if (!infoEl || !worldPos) return;
     const soil = worldPos.soil || {};
+    const eastingM = Number.isFinite(worldPos.eastingM) ? worldPos.eastingM : worldPos.utm?.eastingM;
+    const northingM = Number.isFinite(worldPos.northingM) ? worldPos.northingM : worldPos.utm?.northingM;
+    const utmZone = worldPos.utm?.zone ? `${worldPos.utm.zone}${worldPos.utm.hemisphere || "N"} ` : "";
+    const utmStr = Number.isFinite(eastingM) && Number.isFinite(northingM)
+      ? `${utmZone}${Math.round(eastingM)}E / ${Math.round(northingM)}N`
+      : "—";
     infoEl.innerHTML = `
       <button id="infoClose" type="button" aria-label="Закрыть справку">✕</button>
       <b>Точка AO · MGRS</b>
       <div>MGRS: <b>${esc(worldPos.mgrs)}</b></div>
-      <div>UTM: ${Math.round(worldPos.eastingM)}E / ${Math.round(worldPos.northingM)}N</div>
+      <div>UTM: ${esc(utmStr)}</div>
       <div>Грунт: ${esc(soil.textureRu || soil.usdaClass || "суглинок")}</div>
       <div class="muted">Координаты: ${worldPos.lat.toFixed(5)}, ${worldPos.lon.toFixed(5)}</div>
     `;
@@ -1073,6 +1079,35 @@ export function initMgrsHud() {
     }
   }
 
+  const RADIAL_SYNTHETIC_CLICK_GUARD_MS = 450;
+  let lastRadialOpenedAt = 0;
+  let lastRadialOpenPos = null;
+
+  // Защита мобильного тапа: повторный тап по отряду на pointerup открывает меню,
+  // а прилетающий следом синтетический click по #radialMenuBackdrop не должен его закрывать.
+  document.addEventListener("click", (ev) => {
+    if (!radial.isOpen()) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const dt = now - lastRadialOpenedAt;
+    if (dt < 0 || dt > RADIAL_SYNTHETIC_CLICK_GUARD_MS) return;
+    const backdrop = document.getElementById("radialMenuBackdrop");
+    if (!backdrop) return;
+    const target = ev.target;
+    const isBackdrop = target === backdrop;
+    const inSector = Boolean(
+      target && typeof target.closest === "function" &&
+      target.closest("#radialMenuHost g[data-id], #radialMenuHost .radial-sector")
+    );
+    const nearOpenPos = lastRadialOpenPos && Number.isFinite(ev.clientX) && Number.isFinite(ev.clientY)
+      ? Math.hypot(ev.clientX - lastRadialOpenPos.x, ev.clientY - lastRadialOpenPos.y) <= 36
+      : false;
+    if (isBackdrop || (nearOpenPos && !inSector)) {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      ev.stopPropagation();
+    }
+  }, { capture: true });
+
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
@@ -1085,6 +1120,8 @@ export function initMgrsHud() {
     selectUnit(unit.id);
     const vp = mapLayer.getViewport();
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
+    lastRadialOpenedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    lastRadialOpenPos = { x: pt.x, y: pt.y };
     radial.open(unit, pt.x, pt.y);
     annotateWaveCRadialItems();
     return true;

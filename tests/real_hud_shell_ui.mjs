@@ -155,6 +155,12 @@ async function verifyViewport(label, width, height) {
       deviceScaleFactor: 1,
       mobile: width <= 600,
     });
+    if (width <= 600) {
+      await send("Emulation.setTouchEmulationEnabled", {
+        enabled: true,
+        maxTouchPoints: 5,
+      });
+    }
     await send("Page.navigate", { url: baseUrl });
 
     let ready = false;
@@ -236,6 +242,7 @@ async function verifyViewport(label, width, height) {
       const zr = zoom.getBoundingClientRect();
       return {
         visible: cs.display !== 'none',
+        infoText: info.textContent || '',
         color: cs.color,
         bg: cs.backgroundColor,
         infoRect: { left: ir.left, right: ir.right, top: ir.top, bottom: ir.bottom },
@@ -243,6 +250,10 @@ async function verifyViewport(label, width, height) {
       };
     })()`);
     assert(infoCheck.visible, `${label}: #info not visible`);
+    assert(infoCheck.infoText.trim().length > 0 && !infoCheck.infoText.includes("NaN"),
+      `${label}: #info contains NaN or is empty: ${JSON.stringify(infoCheck.infoText)}`);
+    assert(/UTM:\s*(?:\d+[NS]\s+)?\d+E\s*\/\s*\d+N/.test(infoCheck.infoText),
+      `${label}: #info missing numeric UTM coordinates: ${JSON.stringify(infoCheck.infoText)}`);
     const cr = contrastRatio(infoCheck.color, infoCheck.bg);
     const overlap = rectOverlapArea(infoCheck.infoRect, infoCheck.zoomRect);
     assert(cr >= 7, `${label}: #info contrast ${cr.toFixed(2)}:1 < 7:1`);
@@ -894,6 +905,111 @@ async function verifyViewport(label, width, height) {
       `${label}: radial Wave C pending annotation failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
     assert(tcccAndWaveCCheck.topbarH <= 72 && tcccAndWaveCCheck.overflowX <= 0,
       `${label}: final topbar/overflow regression: ${JSON.stringify(tcccAndWaveCCheck)}`);
+
+    // QA-1 (mobile 390x844): реальный двойной CDP touch-тап по своему отряду ЗСУ открывает радиальное меню
+    // и оно НЕ закрывается синтетическим click по #radialMenuBackdrop (проверка спустя 500 мс).
+    if (width <= 600) {
+      const tapTarget = await evalJs(`(() => {
+        const app = window.__MGRS_APP__;
+        app.toggleSheetExpanded(false);
+        if (app.radial.isOpen()) app.radial.close();
+        app.hideMapInfo();
+        app.selectUnit('zsu_1sq');
+        const u = app.state.units.find((x) => x.id === 'zsu_2sq');
+        const vp = app.mapLayer.getViewport();
+        const pt = vp.worldToScreen(u.position.lat, u.position.lon);
+        const cr = document.getElementById('map').getBoundingClientRect();
+        return { x: Math.round(cr.left + pt.x), y: Math.round(cr.top + pt.y), uid: u.id };
+      })()`);
+      const cdpTap = async (x, y) => {
+        await send("Input.dispatchTouchEvent", {
+          type: "touchStart",
+          touchPoints: [{ x, y, radiusX: 6, radiusY: 6, force: 1, id: 1 }],
+        });
+        await sleep(30);
+        await send("Input.dispatchTouchEvent", {
+          type: "touchEnd",
+          touchPoints: [],
+        });
+      };
+      // Первый тап — выбор отряда zsu_2sq
+      await cdpTap(tapTarget.x, tapTarget.y);
+      await sleep(160);
+      const afterFirstTap = await evalJs("window.__MGRS_APP__.state.selectedUnitId");
+      assert(afterFirstTap === "zsu_2sq", `${label}: first CDP touch tap did not select zsu_2sq (got ${afterFirstTap})`);
+
+      // Второй тап — открытие радиального меню; ждём 500 мс, чтобы синтетический click точно прилетел
+      await cdpTap(tapTarget.x, tapTarget.y);
+      await sleep(500);
+      const afterSecondTap = await evalJs(`(() => {
+        const host = document.getElementById('radialMenuHost');
+        const backdrop = document.getElementById('radialMenuBackdrop');
+        return {
+          isOpen: window.__MGRS_APP__.radial.isOpen(),
+          hostOpen: Boolean(host && host.classList.contains('open')),
+          backdropOpen: Boolean(backdrop && backdrop.classList.contains('open')),
+        };
+      })()`);
+      assert(afterSecondTap.isOpen && afterSecondTap.hostOpen && afterSecondTap.backdropOpen,
+        `${label}: radial menu closed immediately after CDP touch tap: ${JSON.stringify(afterSecondTap)}`);
+
+      // После окна защиты (>450 мс) обычный клик по backdrop должен закрыть меню
+      await evalJs("document.getElementById('radialMenuBackdrop').click()");
+      await sleep(60);
+      const afterBackdropClick = await evalJs("window.__MGRS_APP__.radial.isOpen()");
+      assert(!afterBackdropClick, `${label}: radial menu did not close on delayed backdrop click`);
+    }
+
+    // QA-3 (оба вьюпорта): #radialPromptPill имеет 0 px перекрытия с топбаром и кнопками зума
+    // как при свёрнутой, так и при раскрытой карточке отряда.
+    for (const expanded of [false, true]) {
+      const pillGeom = await evalJs(`(() => {
+        const app = window.__MGRS_APP__;
+        app.selectUnit('zsu_1sq');
+        app.toggleSheetExpanded(${expanded});
+        const btn = document.querySelector('[data-tt="fireTargetBtn"]') || document.querySelector('.mgrs-fire-target-btn');
+        if (btn) {
+          btn.click();
+        } else {
+          // Фоллбэк: активируем режим выбора маршрута через радиальное меню
+          app.openRadialForUnit('zsu_1sq');
+          const clickText = (txt) => {
+            const t = [...document.querySelectorAll('#radialMenuHost text')].find((n) => n.textContent.trim() === txt);
+            const g = t && (t.closest('[data-id]') || t.parentElement);
+            if (g) g.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          };
+          clickText('Манёвр');
+          clickText('Контакт');
+        }
+        const pill = document.getElementById('radialPromptPill');
+        const topbar = document.querySelector('.tt-topbar');
+        const zoom = document.getElementById('tacRightControls');
+        const pr = pill.getBoundingClientRect();
+        const tr = topbar.getBoundingClientRect();
+        const zr = zoom.getBoundingClientRect();
+        return {
+          visible: getComputedStyle(pill).display !== 'none' && pr.width > 0 && pr.height > 0,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          pillRect: { left: pr.left, right: pr.right, top: pr.top, bottom: pr.bottom },
+          topbarRect: { left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom },
+          zoomRect: { left: zr.left, right: zr.right, top: zr.top, bottom: zr.bottom },
+        };
+      })()`);
+      assert(pillGeom.visible, `${label} (expanded=${expanded}): #radialPromptPill not visible`);
+      const ovTopbar = rectOverlapArea(pillGeom.pillRect, pillGeom.topbarRect);
+      const ovZoom = rectOverlapArea(pillGeom.pillRect, pillGeom.zoomRect);
+      assert(ovTopbar === 0, `${label} (expanded=${expanded}): #radialPromptPill overlaps topbar by ${ovTopbar}px^2: ${JSON.stringify(pillGeom)}`);
+      assert(ovZoom === 0, `${label} (expanded=${expanded}): #radialPromptPill overlaps #tacRightControls by ${ovZoom}px^2: ${JSON.stringify(pillGeom)}`);
+      assert(
+        pillGeom.pillRect.left >= 0 &&
+        pillGeom.pillRect.right <= pillGeom.innerWidth &&
+        pillGeom.pillRect.top >= 0 &&
+        pillGeom.pillRect.bottom <= pillGeom.innerHeight,
+        `${label} (expanded=${expanded}): #radialPromptPill outside viewport: ${JSON.stringify(pillGeom)}`
+      );
+      await evalJs("document.getElementById('radialPromptCancel')?.click(); window.__MGRS_APP__.toggleSheetExpanded(false);");
+    }
 
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
