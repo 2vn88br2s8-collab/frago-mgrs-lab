@@ -12,31 +12,36 @@
       "labelRu": "лёжа",
       "exposedHeightM": 0.35,
       "speedFactor": 0.18,
-      "silhouetteWidthFactor": 1
+      "silhouetteWidthFactor": 1,
+      "eyeHeightM": 0.25
     },
     "kneeling": {
       "labelRu": "с колена",
       "exposedHeightM": 0.95,
       "speedFactor": 0.45,
-      "silhouetteWidthFactor": 0.9
+      "silhouetteWidthFactor": 0.9,
+      "eyeHeightM": 0.85
     },
     "standing": {
       "labelRu": "стоя",
       "exposedHeightM": 1.75,
       "speedFactor": 1,
-      "silhouetteWidthFactor": 0.85
+      "silhouetteWidthFactor": 0.85,
+      "eyeHeightM": 1.65
     },
     "mounted": {
       "labelRu": "на технике",
       "exposedHeightM": 2.4,
       "speedFactor": 1,
-      "silhouetteWidthFactor": 1
+      "silhouetteWidthFactor": 1,
+      "eyeHeightM": 2.2
     },
     "dug_in": {
       "labelRu": "в окопе",
       "exposedHeightM": 0.3,
       "speedFactor": 0,
-      "silhouetteWidthFactor": 0.8
+      "silhouetteWidthFactor": 0.8,
+      "eyeHeightM": 0.25
     }
   },
   "terrainSurfaces": {
@@ -64,6 +69,16 @@
       "labelRu": "застройка",
       "footFactor": 0.8,
       "vehicleFactor": 0.6
+    },
+    "grass": {
+      "labelRu": "трава",
+      "footFactor": 0.85,
+      "vehicleFactor": 0.7
+    },
+    "sand": {
+      "labelRu": "песок",
+      "footFactor": 0.7,
+      "vehicleFactor": 0.45
     }
   },
   "infantry": {
@@ -98,7 +113,10 @@
       "widthM": 0.6,
       "heightM": 1.78,
       "bodyMassKg": 80,
-      "symbolKey": "rifle"
+      "symbolKey": "rifle",
+      "clearanceRadiusM": 0.45,
+      "maxClimbDeg": 50,
+      "maxSideSlopeDeg": 45
     },
     "soldier_prone_box": {
       "kind": "soldier",
@@ -117,7 +135,46 @@
       "massKg": 14300,
       "maxRoadSpeedMps": 18.1,
       "maxOffroadSpeedMps": 11.1,
-      "symbolKey": "ifv"
+      "symbolKey": "ifv",
+      "kinematics": {
+        "runningGear": "tracked",
+        "pivotTurn": true,
+        "minTurningRadiusM": 0,
+        "nominalTurningRadiusM": 8.5,
+        "lateralGripMu": 0.6,
+        "pivotMaxSpeedMps": 2.0,
+        "accelMps2": 1.3,
+        "serviceBrakeDecelMps2": 3.5,
+        "emergencyBrakeDecelMps2": 5.5,
+        "maxSlopeDeg": 30,
+        "maxSideSlopeDeg": 25,
+        "rollingResistanceCoeff": 0.06,
+        "longitudinalGripMu": 0.7,
+        "specificPowerKwPerT": 15.4,
+        "observerEyeHeightM": 2.2,
+        "fuelLitersPerKmRoad": 1.2,
+        "fuelLitersPerKmOffroad": 2.0,
+        "fuelLitersPerMClimbPerTonne": 0.01,
+        "maxClimbDeg": 30,
+        "clearanceRadiusM": 2.075,
+        "driveType": "tracked",
+        "maxPayloadKg": 1200,
+        "loadSlopePenaltyDeg": 3.0,
+        "loadSideSlopePenaltyDeg": 3.0,
+        "cgHeightM": 1.05,
+        "terrainTraction": {
+          "asphalt": 0.8,
+          "road": 0.8,
+          "dirt": 0.7,
+          "grass": 0.62,
+          "forest": 0.58,
+          "mud": 0.5,
+          "sand": 0.48,
+          "urban": 0.75
+        }
+      },
+      "driveType": "tracked",
+      "maxPayloadKg": 1200
     },
     "btr80": {
       "kind": "vehicle",
@@ -129,7 +186,46 @@
       "massKg": 13600,
       "maxRoadSpeedMps": 22.2,
       "maxOffroadSpeedMps": 11.1,
-      "symbolKey": "apc"
+      "symbolKey": "apc",
+      "kinematics": {
+        "runningGear": "wheeled",
+        "pivotTurn": false,
+        "minTurningRadiusM": 13.0,
+        "nominalTurningRadiusM": 13.0,
+        "lateralGripMu": 0.55,
+        "pivotMaxSpeedMps": 0,
+        "accelMps2": 1.1,
+        "serviceBrakeDecelMps2": 4.0,
+        "emergencyBrakeDecelMps2": 6.0,
+        "maxSlopeDeg": 30,
+        "maxSideSlopeDeg": 20,
+        "rollingResistanceCoeff": 0.025,
+        "longitudinalGripMu": 0.65,
+        "specificPowerKwPerT": 14.1,
+        "observerEyeHeightM": 2.2,
+        "fuelLitersPerKmRoad": 0.8,
+        "fuelLitersPerKmOffroad": 1.4,
+        "fuelLitersPerMClimbPerTonne": 0.009,
+        "maxClimbDeg": 30,
+        "clearanceRadiusM": 1.95,
+        "driveType": "wheeled",
+        "maxPayloadKg": 1500,
+        "loadSlopePenaltyDeg": 4.0,
+        "loadSideSlopePenaltyDeg": 5.0,
+        "cgHeightM": 1.2,
+        "terrainTraction": {
+          "asphalt": 0.75,
+          "road": 0.75,
+          "dirt": 0.55,
+          "grass": 0.45,
+          "forest": 0.4,
+          "mud": 0.3,
+          "sand": 0.32,
+          "urban": 0.68
+        }
+      },
+      "driveType": "wheeled",
+      "maxPayloadKg": 1500
     },
     "t72b": {
       "kind": "vehicle",
@@ -141,7 +237,46 @@
       "massKg": 44500,
       "maxRoadSpeedMps": 16.7,
       "maxOffroadSpeedMps": 9.7,
-      "symbolKey": "mbt"
+      "symbolKey": "mbt",
+      "kinematics": {
+        "runningGear": "tracked",
+        "pivotTurn": true,
+        "minTurningRadiusM": 0,
+        "nominalTurningRadiusM": 10.0,
+        "lateralGripMu": 0.6,
+        "pivotMaxSpeedMps": 2.0,
+        "accelMps2": 1.0,
+        "serviceBrakeDecelMps2": 3.2,
+        "emergencyBrakeDecelMps2": 5.0,
+        "maxSlopeDeg": 30,
+        "maxSideSlopeDeg": 25,
+        "rollingResistanceCoeff": 0.07,
+        "longitudinalGripMu": 0.7,
+        "specificPowerKwPerT": 13.8,
+        "observerEyeHeightM": 2.1,
+        "fuelLitersPerKmRoad": 3.0,
+        "fuelLitersPerKmOffroad": 4.5,
+        "fuelLitersPerMClimbPerTonne": 0.03,
+        "maxClimbDeg": 30,
+        "clearanceRadiusM": 2.395,
+        "driveType": "tracked",
+        "maxPayloadKg": 1500,
+        "loadSlopePenaltyDeg": 2.0,
+        "loadSideSlopePenaltyDeg": 2.5,
+        "cgHeightM": 1.0,
+        "terrainTraction": {
+          "asphalt": 0.8,
+          "road": 0.8,
+          "dirt": 0.7,
+          "grass": 0.62,
+          "forest": 0.58,
+          "mud": 0.5,
+          "sand": 0.48,
+          "urban": 0.75
+        }
+      },
+      "driveType": "tracked",
+      "maxPayloadKg": 1500
     },
     "d30": {
       "kind": "emplacement",
@@ -163,6 +298,197 @@
       "heightM": 0,
       "massKg": 0,
       "symbolKey": "trench"
+    },
+    "ural_4320": {
+      "kind": "vehicle",
+      "vehicleClass": "truck",
+      "labelRu": "Урал-4320 (грузовой 6x6)",
+      "lengthM": 7.37,
+      "widthM": 2.5,
+      "heightM": 2.87,
+      "massKg": 8420,
+      "maxRoadSpeedMps": 23.6,
+      "maxOffroadSpeedMps": 8.3,
+      "driveType": "wheeled",
+      "maxPayloadKg": 5000,
+      "kinematics": {
+        "runningGear": "wheeled",
+        "driveType": "wheeled",
+        "pivotTurn": false,
+        "minTurningRadiusM": 10.8,
+        "nominalTurningRadiusM": 10.8,
+        "lateralGripMu": 0.5,
+        "pivotMaxSpeedMps": 0,
+        "accelMps2": 0.8,
+        "serviceBrakeDecelMps2": 3.5,
+        "emergencyBrakeDecelMps2": 5.0,
+        "maxSlopeDeg": 27,
+        "maxClimbDeg": 27,
+        "maxSideSlopeDeg": 20,
+        "rollingResistanceCoeff": 0.02,
+        "longitudinalGripMu": 0.6,
+        "specificPowerKwPerT": 13.0,
+        "observerEyeHeightM": 2.3,
+        "fuelLitersPerKmRoad": 0.4,
+        "fuelLitersPerKmOffroad": 0.7,
+        "fuelLitersPerMClimbPerTonne": 0.009,
+        "clearanceRadiusM": 1.75,
+        "maxPayloadKg": 5000,
+        "loadSlopePenaltyDeg": 6.0,
+        "loadSideSlopePenaltyDeg": 7.0,
+        "cgHeightM": 1.35,
+        "terrainTraction": {
+          "asphalt": 0.75,
+          "road": 0.75,
+          "dirt": 0.55,
+          "grass": 0.45,
+          "forest": 0.4,
+          "mud": 0.3,
+          "sand": 0.32,
+          "urban": 0.68
+        }
+      }
     }
+  },
+  "losOptics": {
+    "note": "Допущения модели видимости: высота препятствия над грунтом, коэффициент экстинкции на метр пути луча внутри препятствия (Beer-Lambert), порог пропускания для блокировки.",
+    "earthRadiusM": 6371000,
+    "refractionCoefficient": 0.13,
+    "forestBlockTransmittance": 0.05,
+    "defaultSampleStepM": 1,
+    "obstacles": {
+      "forest": {
+        "labelRu": "лес",
+        "opaque": false,
+        "defaultHeightM": 18,
+        "extinctionPerM": 0.015,
+        "defaultDensity": 1
+      },
+      "urban": {
+        "labelRu": "застройка",
+        "opaque": true,
+        "defaultHeightM": 9,
+        "extinctionPerM": null,
+        "defaultDensity": 1
+      },
+      "ridge": {
+        "labelRu": "складка местности",
+        "opaque": true,
+        "defaultHeightM": 0,
+        "extinctionPerM": null,
+        "defaultDensity": 1
+      }
+    }
+  },
+  "surfaceGrip": {
+    "asphalt": {
+      "gripFactor": 1.0,
+      "rollingResistanceFactor": 1.0
+    },
+    "dirt": {
+      "gripFactor": 0.8,
+      "rollingResistanceFactor": 1.4
+    },
+    "forest": {
+      "gripFactor": 0.6,
+      "rollingResistanceFactor": 2.2
+    },
+    "mud": {
+      "gripFactor": 0.45,
+      "rollingResistanceFactor": 3.0
+    },
+    "urban": {
+      "gripFactor": 0.85,
+      "rollingResistanceFactor": 1.2
+    },
+    "grass": {
+      "gripFactor": 0.7,
+      "rollingResistanceFactor": 1.6
+    },
+    "sand": {
+      "gripFactor": 0.5,
+      "rollingResistanceFactor": 3.2
+    }
+  },
+  "pathfinding": {
+    "note": "Допущения маршрутизации в непрерывных метрах UTM: радиусы зазора, штрафы преодоления препятствий, расход топлива и усталость — игровые допущения на основе открытых справочных порядков величин.",
+    "defaultCellM": 4,
+    "infantry": {
+      "clearanceRadiusM": 0.45,
+      "maxClimbDeg": 50,
+      "maxSideSlopeDeg": 45,
+      "fatiguePerKm": 6.0,
+      "fatiguePerMClimb": 0.25,
+      "loadFatiguePerRatio": 0.5,
+      "referenceLoadKg": 25,
+      "fenceVaultTimeS": 6,
+      "fenceCrossSpeedMps": 0.4,
+      "fenceFatigue": 1.5,
+      "railwayCrossTimeS": 8,
+      "railwayCrossSpeedMps": 0.5,
+      "railwayFatigue": 2.0
+    },
+    "fences": {
+      "light_wood": {
+        "labelRu": "лёгкий деревянный забор",
+        "infantry": "vault",
+        "tracked": "breach",
+        "wheeled": "impassable",
+        "breachTimeS": 4,
+        "breachSpeedFactor": 0.35
+      },
+      "wire": {
+        "labelRu": "проволочное заграждение",
+        "infantry": "vault",
+        "tracked": "breach",
+        "wheeled": "breach",
+        "breachTimeS": 6,
+        "breachSpeedFactor": 0.3
+      },
+      "concrete_wall": {
+        "labelRu": "бетонная стена",
+        "infantry": "impassable",
+        "tracked": "impassable",
+        "wheeled": "impassable"
+      }
+    },
+    "cover": {
+      "exposureWeight": 2.5,
+      "buildingCoverDistanceM": 12,
+      "corridorRadiusM": 10
+    },
+    "surfaceSpeedFactor": {
+      "asphalt": 1.0,
+      "dirt": 0.85,
+      "forest": 0.5,
+      "mud": 0.45,
+      "urban": 0.7,
+      "grass": 0.75,
+      "sand": 0.5
+    },
+    "surfaceFatigueFactor": {
+      "asphalt": 1.0,
+      "dirt": 1.1,
+      "forest": 1.5,
+      "mud": 1.8,
+      "urban": 1.15,
+      "grass": 1.2,
+      "sand": 1.7
+    },
+    "fordMaxDepthM": {
+      "soldier": 1.0,
+      "bmp2": 1.2,
+      "btr80": 1.0,
+      "t72b": 1.2,
+      "ural_4320": 0.7
+    }
+  },
+  "slopeLoadModel": {
+    "note": "Допущения: предельный подъём ограничен тягой atan(mu - c_rr) по типу движителя и покрытию, мощностью (обратно полной массе) и грузом; поперечная устойчивость падает с грузом из-за роста центра тяжести. Поверхности road = asphalt.",
+    "surfaceAliases": {
+      "road": "asphalt",
+      "pavement": "asphalt"
+    },
+    "overloadAllowedRatio": 1.0
   }
 }
