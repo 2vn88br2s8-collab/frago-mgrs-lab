@@ -50,6 +50,7 @@ const specialists = [
   { name: "captured_radio", file: "./captured_radio.test.mjs" },
   { name: "engineering_viz", file: "./engineering_viz.test.mjs" },
   { name: "soldier_model", file: "./soldier_model.test.mjs" },
+  { name: "doctrine_roe_wra", file: "./doctrine_roe_wra.test.mjs" },
 ];
 
 function parseCounts(text) {
