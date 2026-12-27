@@ -35,7 +35,7 @@
 | 24 | MDMP (развёртывание/подготовка) и кампания | `engine/mdmp.js`, `engine/campaign.js` | `src/mdmp_campaign.js` | объединено (ядро в `master`, экраны — этап MDMP/кампания UI) | `tests/aar_coa_mdmp.test.mjs` (15/15 PASS) |
 | 25 | Редактор замысла COA, зоны FSCM, предприказы | `engine/coa_editor.js`, `engine/coa_fscm_zones.js`, `engine/coa_preliminary_orders.js` | `src/coa_fscm.js` | перенесено (ядро в `master`, оверлеи — этап COA UI) | `tests/aar_coa_mdmp.test.mjs` (15/15 PASS) |
 | 26 | Слияние сенсоров (КБР, РТР с радиогоризонтом/DEM, 1 источник vs 2–3 источника, оптика/ghost/ОШС по РТР) и бледно-красные пунктирные зоны на карте | *(новое усиление MGRS — Волна B)* | `src/sensor_fusion.js`, `src/sensor_viz.js` | перенесено (ядро и визуализация в `master`, проводка в HUD — Волна B) | `sensor_fusion` (22/22), `sensor_viz` (23/23) |
-| 27 | Трофейная рация противника, проверка связи вышестоящим командиром и дистанционная блокировка / смена ключей (kill-switch) | *(новое усиление MGRS — стык `comms_ew` + `sensor_fusion`)* | `src/captured_radio.js` (связка с `src/comms_ew.js`, `src/sensor_fusion.js`) | в работе (`@FRAGO`) | ожидается `tests/captured_radio.test.mjs` |
+| 27 | Трофейная рация противника, проверка связи вышестоящим командиром и дистанционная блокировка / смена ключей (`arahis_rf`, `tyt_dmr_rf`) | *(новое усиление MGRS — стык `comms_ew` + `sensor_fusion`)* | `src/captured_radio.js` (связка с `src/comms_ew.js`, `src/sensor_fusion.js`) | перенесено (ядро в `master`, проводка в HUD — Волна B/C) | `tests/captured_radio.test.mjs` (10/10 PASS) |
 
 ## 2. Интерфейс и HUD (`wargamer-lab/ui/` → `frago-mgrs-lab/ui/`)
 
