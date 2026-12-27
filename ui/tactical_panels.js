@@ -25,7 +25,7 @@ import {
   HIGHER_FIRE_SALVO_PRESETS,
   HIGHER_RECON_ASSET_PRESETS,
 } from "../src/higher_hq_reserves.js";
-import { distanceMeters, azimuthDeg, utmToLatLon, mgrsToLatLon } from "../src/mgrs.js";
+import { distanceMeters, azimuthDeg, utmToLatLon, latLonToUtm, mgrsToLatLon } from "../src/mgrs.js";
 
 export const TACTICAL_PANELS_CONTRACT_VERSION = "1.0.0";
 export const BATTLE_RECORDING_STORAGE_KEY = "frago_mgrs_battle_recording_v1";
@@ -70,6 +70,13 @@ export const TACTICAL_LAYER_DEFS = Object.freeze([
   Object.freeze({ key: "commsNet", block: "9.4", labelRu: "Сеть связи (КП → отделения)", subRu: "Линии связи командного пункта с подразделениями" }),
   Object.freeze({ key: "cbr", block: "9.4", labelRu: "КБР (контрбатарейная РЛС)", subRu: "Зоны и засечки контрбатарейной РЛС" }),
   Object.freeze({ key: "ruler", block: "9.4", labelRu: "Линейка дальности / азимута", subRu: "Клик А → клик Б: метры и азимут" }),
+]);
+
+/** UX: подложки карты (переключатель в панели «Слои»). Esri World Imagery — без API-ключей, до z19. */
+export const BASEMAP_OPTIONS = Object.freeze([
+  Object.freeze({ id: "opentopomap", labelRu: "OpenTopoMap" }),
+  Object.freeze({ id: "osm", labelRu: "OpenStreetMap" }),
+  Object.freeze({ id: "esri_satellite", labelRu: "Спутник (Esri)" }),
 ]);
 
 export const LOS_HEIGHT_OPTIONS = Object.freeze(["infantry", "vehicle", "uav"].map((id) => Object.freeze({
@@ -233,6 +240,40 @@ export function describeMapPointForCard(worldPos, state = {}, opts = {}) {
   };
 }
 
+
+function finiteCoord(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * UTM точки без NaN: eastingM ?? easting (и utm.*), иначе пересчёт из lat/lon или MGRS.
+ * Возвращает null, если конечных координат получить нельзя.
+ */
+export function resolvePointUtm(worldPos) {
+  if (!worldPos || typeof worldPos !== "object") return null;
+  const u = worldPos.utm && typeof worldPos.utm === "object" ? worldPos.utm : {};
+  const e = finiteCoord(worldPos.eastingM) ?? finiteCoord(worldPos.easting) ?? finiteCoord(u.eastingM) ?? finiteCoord(u.easting);
+  const n = finiteCoord(worldPos.northingM) ?? finiteCoord(worldPos.northing) ?? finiteCoord(u.northingM) ?? finiteCoord(u.northing);
+  if (e !== null && n !== null) return { eastingM: e, northingM: n, zone: u.zone ?? worldPos.zone ?? null, hemisphere: u.hemisphere ?? worldPos.hemisphere ?? "N" };
+  let lat = finiteCoord(worldPos.lat);
+  let lon = finiteCoord(worldPos.lon);
+  if ((lat === null || lon === null) && typeof worldPos.mgrs === "string") {
+    try { const ll = mgrsToLatLon(worldPos.mgrs); lat = finiteCoord(ll?.lat); lon = finiteCoord(ll?.lon); } catch { /* нет координат */ }
+  }
+  if (lat === null || lon === null) return null;
+  try {
+    const c = latLonToUtm(lat, lon);
+    const ce = finiteCoord(c?.eastingM) ?? finiteCoord(c?.easting);
+    const cn = finiteCoord(c?.northingM) ?? finiteCoord(c?.northing);
+    if (ce === null || cn === null) return null;
+    return { eastingM: ce, northingM: cn, zone: c.zone ?? null, hemisphere: c.hemisphere ?? "N" };
+  } catch {
+    return null;
+  }
+}
+
 export function buildMapPointCardHtml(worldPos, state = {}, opts = {}) {
   let d;
   try {
@@ -240,10 +281,8 @@ export function buildMapPointCardHtml(worldPos, state = {}, opts = {}) {
   } catch {
     d = null;
   }
-  const eastingM = isNum(worldPos?.eastingM) ? worldPos.eastingM : worldPos?.utm?.eastingM;
-  const northingM = isNum(worldPos?.northingM) ? worldPos.northingM : worldPos?.utm?.northingM;
-  const utmZone = worldPos?.utm?.zone ? worldPos.utm.zone + (worldPos.utm.hemisphere || "N") + " " : "";
-  const utmStr = isNum(eastingM) && isNum(northingM) ? utmZone + r0(eastingM) + "E / " + r0(northingM) + "N" : "—";
+  const utm = resolvePointUtm(worldPos);
+  const utmStr = utm ? (utm.zone ? utm.zone + (utm.hemisphere || "N") + " " : "") + r0(utm.eastingM) + "E / " + r0(utm.northingM) + "N" : "—";
   const coords = isNum(worldPos?.lat) && isNum(worldPos?.lon) ? worldPos.lat.toFixed(5) + ", " + worldPos.lon.toFixed(5) : "—";
   const rows = d ? [
     ["MGRS", d.mgrs],
@@ -295,6 +334,12 @@ export function buildOobInput(state = {}) {
     }
   }
   return { friendlyUnits, contacts };
+}
+
+/** Дистанция для OOB — целые метры (499.01 → 499). */
+export function fmtDistM(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? String(Math.round(n)) : "—";
 }
 
 export function buildOobViewModel(state = {}, opts = {}) {
@@ -589,8 +634,17 @@ export function mountTacticalPanels(deps) {
         <span class="tt-toggle" aria-hidden="true"></span>
       </button>`).join("");
     const heights = LOS_HEIGHT_OPTIONS.map((h) => `<button type="button" class="tp-seg" data-tp-los-preset="${h.id}" aria-pressed="${losPreset === h.id}">${escHtml(h.labelRu)}</button>`).join("");
+    const curBase = typeof mapLayer.getTopoProvider === "function" ? mapLayer.getTopoProvider() : "opentopomap";
+    const baseHtml = BASEMAP_OPTIONS.map((b) => `<button type="button" class="tp-seg" data-tp-basemap="${b.id}" aria-pressed="${curBase === b.id}">${escHtml(b.labelRu)}</button>`).join("");
+    const b3d = typeof mapLayer.getBuildings3d === "function" ? !!mapLayer.getBuildings3d() : false;
     return `
       <div class="tp-layers" data-tp="layersPanel">
+        <div class="tp-section-title">Подложка карты <small>офлайн — векторный фон</small></div>
+        <div class="tp-los-opts tp-basemap" data-tp="basemap">${baseHtml}</div>
+        <button type="button" class="tt-layer-row tp-layer-row" data-tp-buildings3d aria-pressed="${b3d}">
+          <span class="tt-layer-txt"><strong>3D-здания</strong><small>Объёмная экструзия контуров зданий на 2D-карте, выключено по умолчанию</small></span>
+          <span class="tt-toggle" aria-hidden="true"></span>
+        </button>
         <div class="tp-section-title">Тактические слои <small>все выключены по умолчанию</small></div>
         ${rows}
         <div class="tp-los-opts" data-tp="losHeight">
@@ -607,6 +661,20 @@ export function mountTacticalPanels(deps) {
         setLayer(key, !flags[key]);
         btn.setAttribute("aria-pressed", String(!!flags[key]));
       });
+    });
+    host.querySelectorAll("[data-tp-basemap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.tpBasemap;
+        try { mapLayer.setTopoProvider(id); } catch { /* неизвестная подложка */ }
+        const cur = typeof mapLayer.getTopoProvider === "function" ? mapLayer.getTopoProvider() : id;
+        host.querySelectorAll("[data-tp-basemap]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tpBasemap === cur)));
+      });
+    });
+    host.querySelector("[data-tp-buildings3d]")?.addEventListener("click", (ev) => {
+      const btn = ev.currentTarget;
+      const next = !(typeof mapLayer.getBuildings3d === "function" && mapLayer.getBuildings3d());
+      if (typeof mapLayer.setBuildings3d === "function") mapLayer.setBuildings3d(next);
+      btn.setAttribute("aria-pressed", String(next));
     });
     host.querySelectorAll("[data-tp-los-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -675,14 +743,14 @@ export function mountTacticalPanels(deps) {
     const view = buildOobViewModel(state);
     const hot = view.hotspots.length ? view.hotspots.map((h) => `
       <div class="tp-oob-hot">
-        <button type="button" class="tp-oob-hot-title" data-tp-cam-lat="${cameraTargetToLatLon(h.cameraTarget)?.lat ?? ""}" data-tp-cam-lon="${cameraTargetToLatLon(h.cameraTarget)?.lon ?? ""}">${escHtml(h.labelRu)} · ${h.minDistanceM} м</button>
+        <button type="button" class="tp-oob-hot-title" data-tp-cam-lat="${cameraTargetToLatLon(h.cameraTarget)?.lat ?? ""}" data-tp-cam-lon="${cameraTargetToLatLon(h.cameraTarget)?.lon ?? ""}">${escHtml(h.labelRu)} · ${fmtDistM(h.minDistanceM)} м</button>
         <div class="tp-oob-cols">
-          <div>${h.friendly.map((f) => oobRow(f.name, f.nearestContactDistanceM != null ? f.nearestContactDistanceM + " м" : "", f.cameraTarget, "friendly")).join("")}</div>
-          <div>${h.enemyContacts.map((c) => oobRow(c.labelRu, c.distanceM != null ? c.distanceM + " м" : "", c.cameraTarget, "enemy")).join("")}</div>
+          <div>${h.friendly.map((f) => oobRow(f.name, f.nearestContactDistanceM != null ? fmtDistM(f.nearestContactDistanceM) + " м" : "", f.cameraTarget, "friendly")).join("")}</div>
+          <div>${h.enemyContacts.map((c) => oobRow(c.labelRu, c.distanceM != null ? fmtDistM(c.distanceM) + " м" : "", c.cameraTarget, "enemy")).join("")}</div>
         </div>
       </div>`).join("") : `<div class="tp-empty">Горячих точек нет</div>`;
-    const idle = view.friendlyIdle.length ? view.friendlyIdle.map((f) => oobRow(f.name, f.nearestContactDistanceM != null ? "ближайший контакт " + f.nearestContactDistanceM + " м" : "", f.cameraTarget, "friendly")).join("") : `<div class="tp-empty">—</div>`;
-    const uneng = view.unengagedEnemyContacts.length ? view.unengagedEnemyContacts.map((c) => oobRow(c.labelRu, c.nearestFriendlyDistanceM != null ? "ближайшие свои " + c.nearestFriendlyDistanceM + " м" : "", c.cameraTarget, "enemy")).join("") : `<div class="tp-empty">—</div>`;
+    const idle = view.friendlyIdle.length ? view.friendlyIdle.map((f) => oobRow(f.name, f.nearestContactDistanceM != null ? "ближайший контакт " + fmtDistM(f.nearestContactDistanceM) + " м" : "", f.cameraTarget, "friendly")).join("") : `<div class="tp-empty">—</div>`;
+    const uneng = view.unengagedEnemyContacts.length ? view.unengagedEnemyContacts.map((c) => oobRow(c.labelRu, c.nearestFriendlyDistanceM != null ? "ближайшие свои " + fmtDistM(c.nearestFriendlyDistanceM) + " м" : "", c.cameraTarget, "enemy")).join("") : `<div class="tp-empty">—</div>`;
     const body = showModal("oob", "Состав сил (OOB)", `
       <div class="tp-oob" data-tp="oob">
         <div class="tp-section-title">Горячие точки / в контакте <small>свои ↔ противник</small></div>
