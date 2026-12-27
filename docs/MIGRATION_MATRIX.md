@@ -34,7 +34,7 @@
 | 23 | Логистика, тыл и экономика подготовки | `engine/logistics.js`, `engine/economy.js` | `src/logistics_economy.js` | объединено (ядро в `master`, проводка в HUD — Волна C UI) | `tests/istar_logistics.test.mjs` (16/16 PASS) |
 | 24 | MDMP (развёртывание/подготовка) и кампания | `engine/mdmp.js`, `engine/campaign.js` | `src/mdmp_campaign.js` | объединено (ядро в `master`, экраны — этап MDMP/кампания UI) | `tests/aar_coa_mdmp.test.mjs` (15/15 PASS) |
 | 25 | Редактор замысла COA, зоны FSCM, предприказы | `engine/coa_editor.js`, `engine/coa_fscm_zones.js`, `engine/coa_preliminary_orders.js` | `src/coa_fscm.js` | перенесено (ядро в `master`, оверлеи — этап COA UI) | `tests/aar_coa_mdmp.test.mjs` (15/15 PASS) |
-| 26 | Слияние сенсоров (КБР, РТР с радиогоризонтом/DEM, 1 источник vs 2–3 источника) и бледно-красные пунктирные зоны на карте | *(новое усиление MGRS — Волна B)* | `src/sensor_fusion.js`, `src/sensor_viz.js` | в работе (`@FRAGO` + `@MAPSIGNS`) | ожидаются `tests/sensor_fusion.test.mjs`, `tests/sensor_viz.test.mjs` |
+| 26 | Слияние сенсоров (КБР, РТР с радиогоризонтом/DEM, 1 источник vs 2–3 источника, оптика/ghost/ОШС по РТР) и бледно-красные пунктирные зоны на карте | *(новое усиление MGRS — Волна B)* | `src/sensor_fusion.js`, `src/sensor_viz.js` | перенесено (ядро и визуализация в `master`, проводка в HUD — Волна B) | `sensor_fusion` (22/22), `sensor_viz` (23/23) |
 
 ## 2. Интерфейс и HUD (`wargamer-lab/ui/` → `frago-mgrs-lab/ui/`)
 
