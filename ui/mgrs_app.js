@@ -6,7 +6,7 @@ import { createRadialMenu } from "./radial_menu.js";
 import * as cardRoster from "./mgrs_card_roster.js";
 import { createMgrsMapLayer } from "./mgrs_map_layer.js";
 import * as symbolsLayer from "./mgrs_symbols_layer.js";
-import { resolveSquadVolley } from "../src/squad_combat.js";
+import { resolveSquadVolley, weaponProfile } from "../src/squad_combat.js";
 import { createRng } from "../src/rng.js";
 import { latLonToMgrs, distanceMeters, azimuthDeg } from "../src/mgrs.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
@@ -393,7 +393,7 @@ function buildInitialState() {
 
     // Приводим начальный журнал к единому формату renderBattleLog ({ time, kind, text })
   gameState.log = [
-    { time: gameState.clock, kind: "система", text: "Dark Tactical Command HUD инициализирован (Волна A: turn_engine + MGRS, без гексов)." },
+    { time: gameState.clock, kind: "система", text: "Операция начата: район операции готов к планированию." },
     { time: gameState.clock, kind: "разведка", text: `Обнаружен контакт: ${gameState.units[3].name} в ${gameState.units[3].mgrs}.` },
   ];
 
@@ -720,9 +720,13 @@ export function initMgrsHud() {
     }
 
     const hasGhost = fusionInputs.some((c) => c.ghost || c.status === "ghost");
+    // Синтетический ghost_recon_1 остаётся в данных (контракт слияния сенсоров), но помечен
+    // unitId/targetUnitId: слой карты не рисует «Послед. поз.», пока этот отряд наблюдается вживую.
     if (!hasGhost && rfFirst?.position) {
       fusionInputs.push({
         id: "ghost_recon_1",
+        unitId: rfFirst.id,
+        targetUnitId: rfFirst.id,
         sourceType: "uav_eo",
         position: { lat: rfFirst.position.lat + 0.0026, lon: rfFirst.position.lon - 0.0022 },
         status: "ghost",
@@ -965,6 +969,113 @@ export function initMgrsHud() {
     return { ok: false, error: "Неизвестная инженерная задача: " + kind };
   }
 
+  const VP_CATEGORY_LABELS_RU = {
+    zonePoints: "Ключевые зоны района операции",
+    lossPoints: "Потери противника",
+    tempoBonus: "Темп (все зоны захвачены до срока)",
+    delayPoints: "Выигрыш времени до срока",
+    pursuitBonus: "Выход отходящих сил к рубежу",
+    keyTerrainBlockPoints: "Блокирование ключевой местности",
+  };
+
+  /** Строки «ОП по пунктам»: breakdown по сторонам { zsu: {...}, rf: {...} } -> категории со сравнением ЗСУ/ВС РФ, без сырых ключей. */
+  function buildVpBreakdownRows(breakdown) {
+    const rows = [];
+    if (!breakdown || typeof breakdown !== "object") return rows;
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    const sideKeyed = (breakdown.zsu && typeof breakdown.zsu === "object") || (breakdown.rf && typeof breakdown.rf === "object");
+    const line = (label, z, r) => rows.push('<div class="tt-aar-kv" data-aar-vp-row="1"><span>' + esc(label) + '</span><b>ЗСУ: ' + esc(String(z)) + ' · ВС РФ: ' + esc(String(r)) + '</b></div>');
+    if (sideKeyed) {
+      const z = breakdown.zsu && typeof breakdown.zsu === "object" ? breakdown.zsu : {};
+      const r = breakdown.rf && typeof breakdown.rf === "object" ? breakdown.rf : {};
+      const keys = [];
+      for (const src of [z, r]) {
+        if (Array.isArray(src.items)) {
+          for (const it of src.items) if (it && it.id && !keys.includes(it.id)) keys.push(it.id);
+        }
+        for (const k of Object.keys(src)) {
+          if (["items", "zones", "total", "hiddenBonuses"].includes(k)) continue;
+          if (typeof src[k] === "number" && !keys.includes(k)) keys.push(k);
+        }
+      }
+      for (const k of keys) {
+        const itemZ = Array.isArray(z.items) ? z.items.find((it) => it && it.id === k) : null;
+        const itemR = Array.isArray(r.items) ? r.items.find((it) => it && it.id === k) : null;
+        const label = (itemZ && itemZ.labelRu) || (itemR && itemR.labelRu) || VP_CATEGORY_LABELS_RU[k];
+        if (!label) continue;
+        const vz = itemZ ? num(itemZ.points) : num(z[k]);
+        const vr = itemR ? num(itemR.points) : num(r[k]);
+        line(label, vz, vr);
+      }
+      if (typeof z.total === "number" || typeof r.total === "number") line("Итого по пунктам", num(z.total), num(r.total));
+      return rows;
+    }
+    for (const [k, v] of Object.entries(breakdown)) {
+      if (v == null || k === "zsu" || k === "rf") continue;
+      const label = VP_CATEGORY_LABELS_RU[k] || (/^[a-zA-Z_]+$/.test(k) ? null : k);
+      if (!label) continue;
+      if (typeof v === "object") line(label, num(v.zsu), num(v.rf));
+      else rows.push('<div class="tt-aar-kv" data-aar-vp-row="1"><span>' + esc(label) + '</span><b>' + esc(String(v)) + '</b></div>');
+    }
+    return rows;
+  }
+
+  function ammoRoundsOfSoldier(s) {
+    if (!s || typeof s !== "object") return null;
+    let n = null;
+    const add = (v) => { if (typeof v === "number" && Number.isFinite(v)) n = (n ?? 0) + v; };
+    const a = s.combat && s.combat.ammo;
+    if (a && typeof a === "object" && Object.keys(a).some((k) => typeof a[k] === "number")) {
+      for (const k of Object.keys(a)) add(a[k]);
+      return n;
+    }
+    if (typeof s.ammo === "number") return s.ammo;
+    if (s.ammo && typeof s.ammo === "object") {
+      for (const k of Object.keys(s.ammo)) add(s.ammo[k]);
+      if (n != null) return n;
+    }
+    // Боезапас ещё не инициализирован боем — штатная норма оружия бойца.
+    const primary = s.weaponId ?? s.loadout?.primaryWeaponId ?? s.primaryWeaponId ?? s.equipment?.primaryWeapon?.weaponId ?? "ak74";
+    const secondary = s.secondaryWeaponId ?? s.loadout?.secondaryWeaponId ?? s.equipment?.secondaryWeapon?.weaponId ?? null;
+    let base = 0;
+    try {
+      base += Number(weaponProfile(primary).ammo) || 0;
+      if (secondary) base += Number(weaponProfile(secondary).ammo) || 0;
+    } catch { base = 0; }
+    return base;
+  }
+
+  function ammoRoundsOfUnit(u) {
+    if (!u) return null;
+    let n = null;
+    for (const s of Array.isArray(u.soldiers) ? u.soldiers : []) {
+      const v = ammoRoundsOfSoldier(s);
+      if (v != null) n = (n ?? 0) + v;
+    }
+    if (n == null && typeof u.ammoRemaining === "number") n = u.ammoRemaining;
+    return n;
+  }
+
+  /** Честный расход БК по сторонам из боезапаса бойцов относительно начального снимка. */
+  function computeAmmoExpenditureFromUnits() {
+    const out = { zsu: { tracked: false, spent: 0, remaining: 0 }, rf: { tracked: false, spent: 0, remaining: 0 } };
+    const init = Array.isArray(state.initialUnitsSnapshot) ? state.initialUnitsSnapshot : [];
+    for (const u of Array.isArray(state.units) ? state.units : []) {
+      if (!u) continue;
+      const sd = String(u.side || "").toLowerCase();
+      const key = ["rf", "hostile", "ru", "red", "enemy", "opfor"].includes(sd) ? "rf" : (["zsu", "friendly", "ua", "ukr", "blue", "friend", "allied"].includes(sd) ? "zsu" : null);
+      if (!key) continue;
+      const rem = ammoRoundsOfUnit(u);
+      if (rem == null) continue;
+      const iu = init.find((x) => x && x.id === u.id) || null;
+      const start = iu ? ammoRoundsOfUnit(iu) : null;
+      out[key].tracked = true;
+      out[key].remaining += rem;
+      out[key].spent += Math.max(0, (start == null ? rem : start) - rem);
+    }
+    return out;
+  }
+
   function getAarReport() {
     return buildAarReport(state.causalityLog, state, {
       doctrineConfig: state.doctrineConfig,
@@ -984,16 +1095,7 @@ export function initMgrsHud() {
     const ammoZsu = rep.ammoExpenditure?.bySide?.zsu || {};
     const ammoRf = rep.ammoExpenditure?.bySide?.rf || {};
 
-    const vpBreakdownRows = [];
-    if (vp.breakdown && typeof vp.breakdown === "object") {
-      for (const [k, v] of Object.entries(vp.breakdown)) {
-        if (v == null) continue;
-        const valText = typeof v === "object"
-          ? ("ЗСУ " + (v.zsu ?? 0) + " · РФ " + (v.rf ?? 0))
-          : String(v);
-        vpBreakdownRows.push(`<div class="tt-aar-kv"><span>${esc(k)}</span><b>${esc(valText)}</b></div>`);
-      }
-    }
+    const vpBreakdownRows = buildVpBreakdownRows(vp.breakdown);
 
     const fmtCas = (c) => {
       const kia = c.kia ?? 0;
@@ -1003,8 +1105,14 @@ export function initMgrsHud() {
       return `KIA: ${kia} · WIA: ${wia} · CASEVAC: ${ev} · Золотой час просрочен: ${gh}`;
     };
 
-    const fmtAmmo = (a) => {
-      if (!a || !a.tracked) return "расход не зафиксирован";
+    const ammoFallback = computeAmmoExpenditureFromUnits();
+    const fmtAmmo = (a, side) => {
+      if (!a || !a.tracked) {
+        const fb = ammoFallback[side];
+        if (fb && fb.tracked) return "израсходовано " + fb.spent + " · остаток " + fb.remaining;
+        if (fb && fb.fromLog) return "израсходовано " + fb.spent + " (по журналу боя)";
+        return "расход не зафиксирован";
+      }
       const sp = a.spent && typeof a.spent === "object" ? Object.values(a.spent).reduce((s, n) => s + (Number(n) || 0), 0) : (a.spent ?? 0);
       const rem = a.remaining && typeof a.remaining === "object" ? Object.values(a.remaining).reduce((s, n) => s + (Number(n) || 0), 0) : (a.remaining ?? 0);
       return `израсходовано ${sp} · остаток ${rem}`;
@@ -1037,8 +1145,8 @@ export function initMgrsHud() {
       </div>
       <div class="tt-aar-section" data-aar-section="ammo">
         <h4>Расход боекомплекта (БК)</h4>
-        <div class="tt-aar-kv"><span>ЗСУ</span><b>${esc(fmtAmmo(ammoZsu))}</b></div>
-        <div class="tt-aar-kv"><span>ВС РФ</span><b>${esc(fmtAmmo(ammoRf))}</b></div>
+        <div class="tt-aar-kv"><span>ЗСУ</span><b>${esc(fmtAmmo(ammoZsu, "zsu"))}</b></div>
+        <div class="tt-aar-kv"><span>ВС РФ</span><b>${esc(fmtAmmo(ammoRf, "rf"))}</b></div>
       </div>
       <div class="tt-aar-section" data-aar-section="turning">
         <h4>Точки перелома</h4>
@@ -1234,7 +1342,12 @@ export function initMgrsHud() {
     q("layersBtn")?.setAttribute("aria-expanded", String(isLayers));
     q("logBtn")?.setAttribute("aria-expanded", String(isLog));
     if (isLayers) renderLayersDrawer();
-    if (isLog) renderLogDrawer();
+    if (isLog) {
+      logDrawerTab = "journal";
+      applyLogDrawerTabSafe();
+      renderLogDrawer();
+    }
+    syncOverlayOpenClassSafe();
   }
 
   function renderLogDrawer() {
@@ -1487,6 +1600,20 @@ export function initMgrsHud() {
         onWaveCAction: (uid, actionId) => handleWaveCAction(uid, actionId),
       });
       renderOrderQueueSection(unit);
+      // Единая «Готовн.»: шкала «Готовность» в «5 шкал» показывает то же значение, что и полоса карточки.
+      const readyVal = summary && summary.metrics ? summary.metrics.readinessPct : null;
+      const ueReady = q("details")?.querySelector('[data-ue-scale="readiness"]');
+      if (ueReady && Number.isFinite(Number(readyVal))) {
+        const rv = Math.max(0, Math.min(100, Math.round(Number(readyVal))));
+        const valEl = ueReady.querySelector(".mgrs-ue-val");
+        if (valEl) valEl.textContent = String(rv);
+        const fillEl = ueReady.querySelector(".mgrs-ue-fill");
+        if (fillEl) {
+          fillEl.style.width = rv + "%";
+          fillEl.dataset.level = rv >= 65 ? "high" : rv >= 35 ? "mid" : "low";
+        }
+        ueReady.setAttribute("data-ue-readiness-unified", String(rv));
+      }
     }
     if (enemyCard) applyEnemyIntelCard(unit, stEl);
     syncCssMetrics();
@@ -2552,6 +2679,51 @@ export function initMgrsHud() {
     return historyListTurns();
   }
 
+  /** Чистая новая партия: без ранений/потерь, полная готовность и мораль, пустой журнал событий. */
+  function makeBattleClean(st) {
+    for (const u of Array.isArray(st.units) ? st.units : []) {
+      if (!u) continue;
+      for (const s of Array.isArray(u.soldiers) ? u.soldiers : []) {
+        if (!s) continue;
+        s.alive = true;
+        if (s.statuses && typeof s.statuses === "object") {
+          s.statuses.wounds = [];
+          if (s.statuses.casualtyStatus === "dead") s.statuses.casualtyStatus = "healthy";
+          if (s.statuses.consciousness === "dead" || s.statuses.consciousness === "unconscious") s.statuses.consciousness = "conscious";
+          try { refreshSoldierMedicalState(s); } catch {}
+        }
+        if (typeof s.morale === "number") s.morale = 100;
+      }
+      if (typeof u.morale === "number") u.morale = 100;
+      if (typeof u.readinessPct === "number") u.readinessPct = 100;
+      u.suppression = 0;
+    }
+    st.log = [
+      { time: st.clock, kind: "система", text: "Операция начата: район операции готов к планированию." },
+    ];
+    st.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+    st.initialUnitsSnapshot = serializeGameState({ units: st.units }).units;
+    st.turn = 1;
+  }
+
+  /** Кнопка «Новая партия»: полный чистый сброс боя к ходу 1 и закрытие «Журнал и история». */
+  function startCleanNewGame() {
+    const storage = getStorage();
+    try { storage?.removeItem(DEFAULT_STORAGE_KEY); } catch {}
+    const fresh = buildInitialState();
+    makeBattleClean(fresh);
+    const snap0 = serializeGameState(fresh);
+    if (fresh.rng && typeof fresh.rng.getState === "function") snap0.rngState = fresh.rng.getState();
+    historyStore = createHistoryStore(snap0, { seed: 20220224, summary: "Старт партии" });
+    const snap = rewindToTurn(historyStore, historyStore.currentTurn);
+    applySnapshotState(snap);
+    persistHistory();
+    if (openDrawer) setDrawer(null);
+    try { closeAar(); } catch {}
+    renderAll();
+    return historyListTurns();
+  }
+
   function resetCampaign() {
     const storage = getStorage();
     try { storage?.removeItem(DEFAULT_STORAGE_KEY); } catch {}
@@ -2562,6 +2734,52 @@ export function initMgrsHud() {
     const snap = rewindToTurn(historyStore, historyStore.currentTurn);
     applySnapshotState(snap);
     persistHistory();
+    // «Новая партия»: закрыть «Журнал и история» и прочие оверлеи, вернуть чистый ход 1.
+    if (openDrawer) setDrawer(null);
+    try { if (typeof closeAar === "function") closeAar(); } catch {}
+    renderAll();
+    return historyListTurns();
+  }
+
+  /** Число видимых контактов противника в снимке хода (без точной численности врага). */
+  function visibleContactsForTurn(turn) {
+    const snap = historyStore?.snapshots?.find((x) => x && x.turn === turn)?.state;
+    if (!snap || typeof snap !== "object") return 0;
+    const ids = new Set();
+    let counted = false;
+    if (Array.isArray(snap.intelVisibleEnemyIds)) {
+      counted = true;
+      for (const id of snap.intelVisibleEnemyIds) if (id != null) ids.add(String(id));
+    }
+    const enemyContacts = snap.intelView && Array.isArray(snap.intelView.enemyContacts) ? snap.intelView.enemyContacts : null;
+    if (enemyContacts) {
+      counted = true;
+      for (const c of enemyContacts) {
+        if (!c || c.stale) continue;
+        const id = c.unitId || c.contactId || c.id;
+        if (id != null) ids.add(String(id));
+      }
+    }
+    if (counted) return ids.size;
+    if (Array.isArray(snap.fusedContacts)) {
+      return snap.fusedContacts.filter((c) => c && !(c.ghost || c.status === "ghost" || c.stale)).length;
+    }
+    return 0;
+  }
+
+  /** Убирает из подписи хода точную численность противника вида «РФ 16». */
+  function sanitizeHistorySummary(text) {
+    return String(text ?? "").replace(/РФ\s*[:·]?\s*\d+/g, "РФ ?");
+  }
+
+  /** Очищает накопленную историю ходов, сохраняя текущее живое состояние партии. */
+  function clearTurnHistory() {
+    const snap = snapshotPayload();
+    const seed = historyStore?.meta?.seed ?? state.seed ?? 20220224;
+    historyStore = createHistoryStore(snap, { seed, summary: "История очищена" });
+    persistHistory();
+    renderHistoryBox();
+    addLog("система", "История ходов очищена; текущее состояние (ход " + state.turn + ") сохранено.");
     return historyListTurns();
   }
 
@@ -2578,6 +2796,7 @@ export function initMgrsHud() {
         <button type="button" class="tt-history-btn primary" data-history-action="export">Сохранить JSON</button>
         <button type="button" class="tt-history-btn" data-history-action="import">Загрузить JSON</button>
         <button type="button" class="tt-history-btn danger" data-history-action="reset">Новая партия</button>
+        <button type="button" class="tt-history-btn" data-history-action="clear" title="Очистить накопленную историю ходов, текущее состояние партии сохраняется">Очистить историю</button>
         <input type="file" accept=".json,application/json" hidden data-history-file>
       </div>
       <div class="tt-history-list" role="list">
@@ -2585,7 +2804,7 @@ export function initMgrsHud() {
           <div class="tt-history-row${t.isCurrent ? " is-current" : ""}" role="listitem" data-history-turn="${t.turn}">
             <div class="tt-history-row-meta">
               <strong>Ход ${t.turn}${t.simTime ? " · " + esc(t.simTime) : ""}</strong>
-              <small>ЗСУ ${t.zsuReady} · РФ ${t.rfReady}${t.summary ? " · " + esc(t.summary) : ""}</small>
+              <small>ЗСУ ${t.zsuReady} · Контакты: ${visibleContactsForTurn(t.turn)}${t.summary ? " · " + esc(sanitizeHistorySummary(t.summary)) : ""}</small>
             </div>
             <button type="button" class="tt-history-rewind" data-rewind-turn="${t.turn}"${t.isCurrent ? " disabled" : ""}>${t.isCurrent ? "Текущий" : "Откатить"}</button>
           </div>
@@ -2618,7 +2837,10 @@ export function initMgrsHud() {
       fileInput.value = "";
     });
     host.querySelector('[data-history-action="reset"]')?.addEventListener("click", () => {
-      resetCampaign();
+      startCleanNewGame();
+    });
+    host.querySelector('[data-history-action="clear"]')?.addEventListener("click", () => {
+      clearTurnHistory();
     });
     host.querySelectorAll("[data-rewind-turn]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2960,6 +3182,7 @@ export function initMgrsHud() {
     exportSaveJson: historyExportSaveJson,
     importSaveJson: historyImportSaveJson,
     resetCampaign,
+    clearTurnHistory,
     newGame: resetCampaign,
     recordTurnSnapshot: (summary = "") => {
       const entry = recordTurnSnapshot(historyStore, snapshotPayload(), summary);
@@ -3033,6 +3256,63 @@ export function initMgrsHud() {
     tacticalPanels,
     loadQuickBattleScenario,
   };
+  // ---------- Мобильный HUD: вкладки «Журнал» / «История» и скрытие нижней карточки при открытых оверлеях
+  let logDrawerTab = "journal";
+  function applyLogDrawerTabSafe() { applyLogDrawerTab(); }
+  function syncOverlayOpenClassSafe() { syncOverlayOpenClass(); }
+  function ensureLogDrawerTabs() {
+    const drawer = document.getElementById("ttLogDrawer");
+    if (!drawer || drawer.querySelector("[data-log-tabs]")) return;
+    const tabs = document.createElement("div");
+    tabs.className = "tt-log-tabs";
+    tabs.setAttribute("data-log-tabs", "1");
+    tabs.setAttribute("role", "tablist");
+    tabs.innerHTML = '<button type="button" class="tt-log-tab" role="tab" data-log-tab="journal">Журнал</button>'
+      + '<button type="button" class="tt-log-tab" role="tab" data-log-tab="history">История</button>';
+    const head = drawer.querySelector(".tt-drawer-head");
+    if (head && head.nextSibling) drawer.insertBefore(tabs, head.nextSibling);
+    else drawer.appendChild(tabs);
+    tabs.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-log-tab]");
+      if (!btn) return;
+      logDrawerTab = btn.dataset.logTab === "history" ? "history" : "journal";
+      applyLogDrawerTab();
+    });
+  }
+  function applyLogDrawerTab() {
+    const drawer = document.getElementById("ttLogDrawer");
+    if (!drawer) return;
+    ensureLogDrawerTabs();
+    drawer.dataset.logTab = logDrawerTab;
+    drawer.querySelectorAll("[data-log-tab]").forEach((b) => {
+      const on = b.dataset.logTab === logDrawerTab;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-selected", String(on));
+    });
+  }
+  applyLogDrawerTab();
+
+  function isOverlayShown(el) {
+    if (!el || el.hidden) return false;
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+    return !cs || (cs.display !== "none" && cs.visibility !== "hidden");
+  }
+  function anyOverlayOpen() {
+    const sels = ["#ttLogDrawer", "#ttLayersDrawer", ".tp-modal", "#ttAarModal", ".tt-qb-modal", "#ttPreTurnModal"];
+    return sels.some((sel) => Array.from(document.querySelectorAll(sel)).some(isOverlayShown));
+  }
+  function syncOverlayOpenClass() {
+    document.body.classList.toggle("ux-overlay-open", anyOverlayOpen());
+  }
+  if (typeof MutationObserver === "function") {
+    const obs = new MutationObserver(() => syncOverlayOpenClass());
+    obs.observe(document.body, { attributes: true, attributeFilter: ["hidden", "class", "style"], childList: true, subtree: true });
+  }
+  syncOverlayOpenClass();
+  // Синхронно после обработчиков клика/клавиш (MutationObserver срабатывает лишь микрозадачей позже).
+  document.addEventListener("click", () => syncOverlayOpenClass(), false);
+  document.addEventListener("keyup", () => syncOverlayOpenClass(), false);
+
   window.__MGRS_APP__ = api;
   return api;
 }

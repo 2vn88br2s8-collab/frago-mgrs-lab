@@ -1753,16 +1753,94 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
   }
 
+  // Дедупликация: вражеский юнит, уже нарисованный слоем знаков (renderSymbolsLayer по visibleUnitsOf),
+  // не должен повторно рисоваться как fused-контакт. Собираем id + экранные и метровые координаты.
+  function renderedVisibleEnemiesForDedup(st) {
+    if (!layerFlags.units || !symbolsLayer || typeof symbolsLayer.renderSymbols !== "function") return [];
+    const out = [];
+    for (const u of visibleUnitsOf(st)) {
+      if (!u || !u.position) continue;
+      if (normalizeRouteSide(u.side) !== "rf" && normalizeRouteSide(u.affiliation) !== "rf") continue;
+      // renderSymbols рисует только юниты с lat/lon в position
+      if (!isFiniteNum(u.position.lat) || !isFiniteNum(u.position.lon)) continue;
+      const sp = worldToScreen(u.position.lat, u.position.lon);
+      if (!sp || !isFiniteNum(sp.x) || !isFiniteNum(sp.y)) continue;
+      let e = null;
+      let n = null;
+      try {
+        const utm = latLonToUtm(u.position.lat, u.position.lon);
+        if (utm && isFiniteNum(utm.eastingM) && isFiniteNum(utm.northingM)) { e = utm.eastingM; n = utm.northingM; }
+      } catch { /* без метровых координат сравниваем только экран */ }
+      out.push({ id: u.id != null ? String(u.id) : null, sx: sp.x, sy: sp.y, e, n });
+    }
+    return out;
+  }
+
+  function sensorPointMeters(raw) {
+    let pt = raw;
+    if (!pt) return null;
+    if (typeof pt === "object" && !isFiniteNum(pt.lat) && pt.position && !pt.mgrs && !isFiniteNum(pt.eastingM) && !isFiniteNum(pt.easting)) pt = pt.position;
+    if (pt && typeof pt === "object") {
+      const e = isFiniteNum(pt.eastingM) ? pt.eastingM : (isFiniteNum(pt.easting) ? pt.easting : null);
+      const n = isFiniteNum(pt.northingM) ? pt.northingM : (isFiniteNum(pt.northing) ? pt.northing : null);
+      if (e !== null && n !== null && !(isFiniteNum(pt.lat) && isFiniteNum(pt.lon))) return { e, n };
+    }
+    try {
+      const ll = toLatLon(pt);
+      if (!ll || !isFiniteNum(ll.lat) || !isFiniteNum(ll.lon)) return null;
+      const utm = latLonToUtm(ll.lat, ll.lon);
+      if (utm && isFiniteNum(utm.eastingM) && isFiniteNum(utm.northingM)) return { e: utm.eastingM, n: utm.northingM };
+    } catch { /* нет координат */ }
+    return null;
+  }
+
+  function contactLinkedUnitIds(c) {
+    const ids = [];
+    for (const k of ["unitId", "targetUnitId", "linkedUnitId", "contactId"]) {
+      if (c[k] !== undefined && c[k] !== null) ids.push(String(c[k]));
+    }
+    if (Array.isArray(c.sourceUnitIds)) {
+      for (const id of c.sourceUnitIds) if (id !== undefined && id !== null) ids.push(String(id));
+    }
+    return ids;
+  }
+
+  const LIVE_DUP_SCREEN_PX = 36;
+  const LIVE_DUP_GROUND_M = 60;
+  const GHOST_DUP_SCREEN_PX = 28;
+
+  function fusedContactDuplicatesRenderedEnemy(c, pt, rawPos, isGhost, enemies) {
+    if (!enemies.length) return false;
+    // Совпадение по id (в т.ч. contactId) скрывает и живой дубль, и «Послед. поз.» того же
+    // отряда, который сейчас наблюдается вживую — даже если призрак далеко в пикселях.
+    const ids = contactLinkedUnitIds(c);
+    if (ids.length && enemies.some((en) => en.id !== null && ids.includes(en.id))) return true;
+    const m = isGhost ? null : sensorPointMeters(rawPos);
+    for (const en of enemies) {
+      const dPx = Math.hypot(pt.x - en.sx, pt.y - en.sy);
+      if (isGhost) {
+        if (dPx <= GHOST_DUP_SCREEN_PX) return true;
+        continue;
+      }
+      if (dPx <= LIVE_DUP_SCREEN_PX) return true;
+      if (m && en.e !== null && Math.hypot(m.e - en.e, m.n - en.n) <= LIVE_DUP_GROUND_M) return true;
+    }
+    return false;
+  }
+
   function drawFusedContacts(st) {
     if (!layerFlags.sensors || !st) return;
     const contacts = Array.isArray(st.fusedContacts) ? st.fusedContacts : [];
     if (!contacts.length) return;
     const size = 46;
+    const renderedEnemies = renderedVisibleEnemiesForDedup(st);
     for (const c of contacts) {
       if (!c) continue;
-      const pt = projectSensorPoint(c.position || c.estimatedPosition || c.lastKnownPosition);
+      const rawPos = c.position || c.estimatedPosition || c.lastKnownPosition;
+      const pt = projectSensorPoint(rawPos);
       if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
       const isGhost = c.status === "ghost" || c.ghost === true || c.stale === true;
+      if (fusedContactDuplicatesRenderedEnemy(c, pt, rawPos, isGhost, renderedEnemies)) continue;
       const alpha = isGhost ? GHOST_CONTACT_OPACITY : 1;
       let svgStr = null;
       try {

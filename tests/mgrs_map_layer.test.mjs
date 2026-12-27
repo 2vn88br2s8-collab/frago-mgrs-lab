@@ -838,6 +838,128 @@ test("Wave B+C: FOW getVisibleUnits скрывает необнаруженны�
   layer.destroy();
 });
 
+test("Дедупликация: живой видимый враг и его fusedContact дают ровно один маркер", () => {
+  const C = { lat: 50.6035, lon: 30.1919 };
+  const mLat = 1 / 111320;
+  const shift = (northM, eastM) => ({
+    lat: C.lat + northM * mLat,
+    lon: C.lon + eastM * mLat / Math.cos(C.lat * Math.PI / 180),
+  });
+  const enemy = { id: "rf_1sq", side: "rf", shortName: "1-я РФ", position: { ...C } };
+  const friend = { id: "zsu_1", side: "zsu", shortName: "1-е отд.", position: shift(-200, -200) };
+  const fow = {
+    fowEnabled: true,
+    intelView: { enemyContacts: [{ contactId: "c1", contactLevel: "identified", unitId: "rf_1sq", stale: false }] },
+    intelVisibleEnemyIds: ["rf_1sq"],
+  };
+  const run = (contacts, extra = {}, zoom = 14) => {
+    const { layer, ops } = makeLayer({}, 640, 480);
+    layer.setZoom(zoom);
+    if (extra.flags) layer.setLayerFlags(extra.flags);
+    ops.length = 0;
+    layer.render({ ...fow, units: [friend, enemy], fusedContacts: contacts, ...(extra.state || {}) });
+    const t = texts(ops);
+    layer.destroy();
+    return {
+      unitLabels: t.filter((x) => x.startsWith("1-я РФ")).length,
+      live: t.filter((x) => x === "1 ист. (?)" || x.includes("ORBAT")).length,
+      ghosts: t.filter((x) => x === "Послед. поз.").length,
+      texts: t,
+    };
+  };
+
+  const byId = run([{ id: "fc_id", unitId: "rf_1sq", position: shift(400, 300), category: "infantry" }]);
+  assertEqual(byId.unitLabels, 1, "знак врага нарисован один раз: " + JSON.stringify(byId.texts));
+  assertEqual(byId.live, 0, "fusedContact с тем же unitId не дублирует знак: " + JSON.stringify(byId.texts));
+
+  const byTarget = run([{ id: "fc_t", targetUnitId: "rf_1sq", position: shift(-500, 450), category: "infantry" }]);
+  assertEqual(byTarget.live, 0, "совпадение по targetUnitId скрывает дубль");
+  const byLinked = run([{ id: "fc_l", linkedUnitId: "rf_1sq", position: shift(500, -450), category: "infantry" }]);
+  assertEqual(byLinked.live, 0, "совпадение по linkedUnitId скрывает дубль");
+  const bySource = run([{ id: "fc_s", sourceUnitIds: ["sig", "rf_1sq"], position: shift(-450, -500), category: "infantry" }]);
+  assertEqual(bySource.live, 0, "совпадение по sourceUnitIds скрывает дубль");
+
+  const nearPx = run([{ id: "fc_near", position: shift(20, 15), category: "infantry" }]);
+  assertEqual(nearPx.unitLabels, 1, "знак врага есть");
+  assertEqual(nearPx.live, 0, "живой контакт рядом (<= 36 px) не рисуется вторым ромбом: " + JSON.stringify(nearPx.texts));
+
+  // На крупном зуме 45 м — это больше 36 px, но не больше 60 м: срабатывает порог по местности.
+  const nearM = run([{ id: "fc_m", position: shift(0, 45), category: "infantry" }], {}, 18);
+  assertEqual(nearM.live, 0, "живой контакт в пределах 60 м скрыт даже дальше 36 px: " + JSON.stringify(nearM.texts));
+
+  const distant = run([{ id: "fc_far", position: shift(0, 700), category: "vehicle" }]);
+  assertEqual(distant.unitLabels, 1, "знак врага есть");
+  assertEqual(distant.live, 1, "дальний неопознанный контакт без совпадения рисуется: " + JSON.stringify(distant.texts));
+
+  const farM = run([{ id: "fc_far_m", position: shift(0, 120), category: "vehicle" }], {}, 18);
+  assertEqual(farM.live, 1, "контакт дальше 60 м и дальше 36 px рисуется: " + JSON.stringify(farM.texts));
+
+  const unitsOff = run([{ id: "fc_off", position: { ...C }, category: "infantry" }], { flags: { units: false } });
+  assertEqual(unitsOff.unitLabels, 0, "слой юнитов выключен");
+  assertEqual(unitsOff.live, 1, "без слоя юнитов контакт не дедуплицируется: " + JSON.stringify(unitsOff.texts));
+
+  const hiddenEnemy = run(
+    [{ id: "fc_hidden", unitId: "rf_hidden", position: shift(300, 300), category: "infantry" }],
+    { state: { units: [friend, enemy, { id: "rf_hidden", side: "rf", shortName: "2-я РФ", position: shift(300, 300) }] } },
+  );
+  assertEqual(hiddenEnemy.live, 1, "контакт скрытого туманом врага рисуется: " + JSON.stringify(hiddenEnemy.texts));
+});
+
+test("Дедупликация: «Послед. поз.» скрыт для наблюдаемого отряда, показан для потерянной цели", () => {
+  const C = { lat: 50.6035, lon: 30.1919 };
+  const mLat = 1 / 111320;
+  const shift = (northM, eastM) => ({
+    lat: C.lat + northM * mLat,
+    lon: C.lon + eastM * mLat / Math.cos(C.lat * Math.PI / 180),
+  });
+  const enemy = { id: "rf_1sq", side: "rf", shortName: "1-я РФ", position: { ...C } };
+  const run = (contacts) => {
+    const { layer, ops } = makeLayer({}, 640, 480);
+    ops.length = 0;
+    layer.render({
+      fowEnabled: true,
+      intelView: { enemyContacts: [{ contactId: "c1", contactLevel: "identified", unitId: "rf_1sq", stale: false }] },
+      intelVisibleEnemyIds: ["rf_1sq"],
+      units: [enemy],
+      fusedContacts: contacts,
+    });
+    const t = texts(ops);
+    layer.destroy();
+    return { ghosts: t.filter((x) => x === "Послед. поз.").length, texts: t };
+  };
+  const ghost = (extra) => ({ id: "g", status: "ghost", ghost: true, stale: true, category: "infantry", ...extra });
+
+  const separate = run([ghost({ position: shift(290, -220) })]);
+  assertEqual(separate.ghosts, 1, "отдельный ghost потерянной цели (> 28 px) рисуется: " + JSON.stringify(separate.texts));
+
+  const overlap = run([ghost({ position: shift(8, 6) })]);
+  assertEqual(overlap.ghosts, 0, "ghost поверх живого видимого врага (<= 28 px) скрыт: " + JSON.stringify(overlap.texts));
+
+  const sameUnitFar = run([ghost({ unitId: "rf_1sq", position: shift(290, -220) })]);
+  assertEqual(sameUnitFar.ghosts, 0, "ghost того же наблюдаемого отряда (unitId) скрыт даже далеко: " + JSON.stringify(sameUnitFar.texts));
+
+  const sameTargetFar = run([ghost({ targetUnitId: "rf_1sq", position: shift(-320, 260) })]);
+  assertEqual(sameTargetFar.ghosts, 0, "ghost по targetUnitId наблюдаемого отряда скрыт");
+
+  const sameLinkedFar = run([ghost({ linkedUnitId: "rf_1sq", position: shift(340, 300) })]);
+  assertEqual(sameLinkedFar.ghosts, 0, "ghost по linkedUnitId наблюдаемого отряда скрыт");
+
+  const sameContactFar = run([ghost({ contactId: "rf_1sq", position: shift(-300, -340) })]);
+  assertEqual(sameContactFar.ghosts, 0, "ghost по contactId наблюдаемого отряда скрыт");
+
+  const sameSourceFar = run([ghost({ sourceUnitIds: ["rf_1sq"], position: shift(360, -300) })]);
+  assertEqual(sameSourceFar.ghosts, 0, "ghost по sourceUnitIds наблюдаемого отряда скрыт");
+
+  const lostOther = run([ghost({ unitId: "rf_2sq", position: shift(290, -220) })]);
+  assertEqual(lostOther.ghosts, 1, "ghost другого, потерянного из вида отряда рисуется: " + JSON.stringify(lostOther.texts));
+
+  const mixed = run([
+    ghost({ id: "g_same", unitId: "rf_1sq", position: shift(290, -220) }),
+    ghost({ id: "g_lost", unitId: "rf_2sq", position: shift(-300, 260) }),
+  ]);
+  assertEqual(mixed.ghosts, 1, "из двух ghost остаётся только потерянная цель: " + JSON.stringify(mixed.texts));
+});
+
 // ---------------------------------------------------------------- статика
 test("Статика: 0 Math." + "random(, 0 запрещённой аббревиатуры, 0 гексов, 0 3D/WebGL в ui/mgrs_map_layer.js", () => {
   const src = fs.readFileSync(path.join(ROOT, "ui/mgrs_map_layer.js"), "utf8");

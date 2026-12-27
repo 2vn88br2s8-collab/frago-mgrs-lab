@@ -1911,6 +1911,167 @@ async function verifyViewport(label, width, height) {
 
 
 
+
+    if (width <= 768) {
+      const mobileFix = await evalJs(`(() => {
+        const app = window.__MGRS_APP__;
+        app.history.resetCampaign();
+        const zsu = app.state.units.find((u) => u.side === 'zsu');
+        if (zsu) app.selectUnit(zsu.id);
+        const sheet = document.querySelector('.tt-unit-sheet');
+        const sheetVisible = () => !!sheet && !sheet.hidden && getComputedStyle(sheet).display !== 'none' && getComputedStyle(sheet).visibility !== 'hidden';
+        const sheetBefore = sheetVisible();
+
+        // Накопить историю ходов
+        document.querySelector('[data-tt="endBtn"]').click();
+        if (!document.getElementById('ttPreTurnModal')?.hidden) document.querySelector('[data-tt="confirmEndTurn"]').click();
+        if (zsu) app.selectUnit(zsu.id);
+
+        app.setDrawer('log');
+        const drawer = document.getElementById('ttLogDrawer');
+        const logOpen = !!drawer && !drawer.hidden;
+        const sheetHiddenWithLog = !sheetVisible();
+        const tabs = Array.from(drawer.querySelectorAll('[data-log-tab]')).map((b) => b.textContent.trim());
+        const histBox = drawer.querySelector('[data-tt="historyBox"]');
+        const logBody = drawer.querySelector('[data-tt="logBody"]');
+        const shown = (el) => !!el && getComputedStyle(el).display !== 'none';
+
+        // По умолчанию активна вкладка «Журнал»
+        const defaultTab = drawer.dataset.logTab;
+        const journalTabActive = !!drawer.querySelector('[data-log-tab="journal"].is-active');
+        const journalShownByDefault = shown(logBody);
+        const historyHiddenByDefault = !shown(histBox);
+        const journalScroll = logBody ? getComputedStyle(logBody).overflowY : '';
+        const journalH = logBody ? Math.round(logBody.getBoundingClientRect().height) : 0;
+        const drawerH = Math.round(drawer.getBoundingClientRect().height);
+
+        drawer.querySelector('[data-log-tab="history"]')?.click();
+        const historyTabActive = !!drawer.querySelector('[data-log-tab="history"].is-active');
+        const historyShown = shown(histBox);
+        const journalHiddenOnHistory = !shown(logBody);
+        const historyScroll = getComputedStyle(histBox).overflowY;
+        const historyTitle = histBox.querySelector('.tt-history-title')?.textContent.trim() || '';
+        const rows = Array.from(histBox.querySelectorAll('[data-history-turn]'));
+        const rowTexts = rows.map((r) => r.textContent.replace(/\\s+/g, ' ').trim());
+        const rfLeak = rowTexts.some((t) => /РФ\\s*\\d+/.test(t));
+        const contactsShown = rows.length > 0 && rowTexts.every((t) => /Контакты:\\s*\\d+/.test(t));
+        const clearBtn = histBox.querySelector('[data-history-action="clear"]');
+        const clearLabel = clearBtn ? clearBtn.textContent.trim() : '';
+        const clearVisible = shown(clearBtn) && shown(histBox);
+
+        const turnsBeforeClear = app.history.listTurns().length;
+        const turnBeforeClear = app.state.turn;
+        const unitsBeforeClear = app.state.units.length;
+        const posBefore = { ...app.state.units.find((u) => u.id === zsu.id).position };
+        clearBtn?.click();
+        const turnsAfterClear = app.history.listTurns().length;
+        const statePreserved = app.state.turn === turnBeforeClear
+          && app.state.units.length === unitsBeforeClear
+          && Math.hypot(app.state.units.find((u) => u.id === zsu.id).position.lat - posBefore.lat, app.state.units.find((u) => u.id === zsu.id).position.lon - posBefore.lon) < 1e-9;
+
+        app.setDrawer(null);
+        const sheetRestored = sheetVisible();
+        // Повторное открытие — снова «Журнал» по умолчанию
+        app.setDrawer('log');
+        const reopenTab = drawer.dataset.logTab;
+        const reopenJournal = shown(logBody) && !shown(histBox);
+        app.setDrawer(null);
+
+        const overlayChecks = {};
+        const layersBtn = document.querySelector('[data-tt="layersBtn"]');
+        layersBtn?.click();
+        overlayChecks.layers = !document.getElementById('ttLayersDrawer').hidden && !sheetVisible();
+        if (!document.getElementById('ttLayersDrawer').hidden) layersBtn?.click();
+        overlayChecks.layersClosedRestores = sheetVisible();
+
+        const tracks = Array.from(document.querySelectorAll('.tt-unit-sheet .tt-bar-track')).map((el) => Math.round(el.getBoundingClientRect().width));
+        app.history.resetCampaign();
+        return {
+          sheetBefore, logOpen, sheetHiddenWithLog, tabs, defaultTab, journalTabActive, journalShownByDefault, historyHiddenByDefault,
+          journalScroll, journalH, drawerH, historyTabActive, historyShown, journalHiddenOnHistory, historyScroll, historyTitle,
+          rowTexts, rfLeak, contactsShown, clearLabel, clearVisible, turnsBeforeClear, turnsAfterClear, statePreserved,
+          reopenTab, reopenJournal, sheetRestored, overlayChecks, tracks,
+        };
+      })()`);
+      assert(mobileFix.logOpen && mobileFix.sheetHiddenWithLog, label + ": bottom unit drawer not hidden while journal open " + JSON.stringify(mobileFix));
+      assert(mobileFix.tabs.includes("Журнал") && mobileFix.tabs.includes("История")
+        && mobileFix.defaultTab === "journal" && mobileFix.journalTabActive && mobileFix.journalShownByDefault && mobileFix.historyHiddenByDefault
+        && mobileFix.reopenTab === "journal" && mobileFix.reopenJournal,
+        label + ": «Журнал» tab is not default " + JSON.stringify(mobileFix));
+      assert(mobileFix.historyTabActive && mobileFix.historyShown && mobileFix.journalHiddenOnHistory && mobileFix.historyTitle === "История и сохранение" && mobileFix.clearVisible,
+        label + ": «История» tab does not reveal history + clear button " + JSON.stringify(mobileFix));
+      assert(/auto|scroll/.test(mobileFix.journalScroll) && /auto|scroll/.test(mobileFix.historyScroll),
+        label + ": tabs lack independent scroll containers " + JSON.stringify(mobileFix));
+      assert(!mobileFix.rfLeak && mobileFix.contactsShown, label + ": turn history leaks exact enemy strength " + JSON.stringify(mobileFix));
+      assert(mobileFix.clearLabel === "Очистить историю" && mobileFix.turnsBeforeClear >= 2 && mobileFix.turnsAfterClear === 1 && mobileFix.statePreserved,
+        label + ": clear history button missing or broken " + JSON.stringify(mobileFix));
+      assert(mobileFix.overlayChecks.layers && mobileFix.overlayChecks.layersClosedRestores, label + ": layers overlay does not hide/restore bottom card " + JSON.stringify(mobileFix));
+      assert(mobileFix.tracks.length >= 4 && mobileFix.tracks.every((w) => w >= 48), label + ": progress bar tracks narrower than 48px " + JSON.stringify(mobileFix.tracks));
+      console.log("PASS  Chrome " + label + ": mobile overlays hide bottom card, journal default tab/history tab, no RF strength leak, clear history, bar tracks " + mobileFix.tracks.join("/"));
+    }
+
+    if (width <= 768) {
+      const aarTap = async (selector, desc) => {
+        const pt = await evalJs(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { missing: true };
+          el.scrollIntoView({ block: 'center' });
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2; const cy = r.top + r.height / 2;
+          const top = document.elementFromPoint(cx, cy);
+          return { x: cx, y: cy, w: r.width, h: r.height, pe: getComputedStyle(el).pointerEvents, topmost: !!top && (top === el || el.contains(top)), topDesc: top ? (top.tagName + '.' + top.className + '#' + top.id) : null };
+        })()`);
+        assert(!pt.missing && pt.w > 0 && pt.h > 0, label + ": " + desc + " not found/visible " + JSON.stringify(pt));
+        assert(pt.topmost, label + ": " + desc + " is covered by another element " + JSON.stringify(pt));
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: pt.x, y: pt.y, radiusX: 6, radiusY: 6, force: 1, id: 1 }] });
+        await sleep(40);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(250);
+        return pt;
+      };
+      await evalJs(`(() => {
+        const app = window.__MGRS_APP__;
+        app.history.resetCampaign();
+        if (app.radial.isOpen()) app.radial.close();
+        app.closeAar();
+        const zsu = app.state.units.find((u) => u.side === 'zsu');
+        if (zsu) app.selectUnit(zsu.id);
+        app.setDrawer('log');
+      })()`);
+      await sleep(120);
+      await aarTap('[data-tt="aarBtn"]', 'AAR trigger');
+      const aarOpen1 = await evalJs(`(() => {
+        const modal = document.getElementById('ttAarModal');
+        const sheet = document.querySelector('.tt-unit-sheet');
+        const vp = document.querySelector('#ttAarModal [data-aar-section="vp"]');
+        const labels = vp ? [...vp.querySelectorAll('.tt-aar-kv span')].map((s) => s.textContent.trim()) : [];
+        const rawRows = labels.filter((t) => /^(rf|zsu)$/i.test(t));
+        const ammo = document.querySelector('#ttAarModal [data-aar-section="ammo"]')?.textContent.replace(/\\s+/g, ' ').trim() || '';
+        return {
+          open: !!modal && !modal.hidden && getComputedStyle(modal).display !== 'none',
+          sheetHidden: !sheet || sheet.hidden || getComputedStyle(sheet).display === 'none',
+          labels, rawRows, ammo,
+          modalPE: modal ? getComputedStyle(modal).pointerEvents : null,
+        };
+      })()`);
+      assert(aarOpen1.open, label + ": AAR did not open by real tap " + JSON.stringify(aarOpen1));
+      assert(aarOpen1.sheetHidden, label + ": bottom unit drawer not hidden while AAR open " + JSON.stringify(aarOpen1));
+      assert(aarOpen1.rawRows.length === 0 && aarOpen1.labels.length >= 1, label + ": AAR VP breakdown shows raw rf/zsu rows " + JSON.stringify(aarOpen1));
+      await aarTap('#ttAarModal [data-tt="closeAar"]', 'AAR close x');
+      const aarClosedX = await evalJs(`document.getElementById('ttAarModal').hidden === true && getComputedStyle(document.getElementById('ttAarModal')).display === 'none'`);
+      assert(aarClosedX, label + ": AAR not closed by real touch tap on closeAar (x)");
+
+      await evalJs(`window.__MGRS_APP__.openAar()`);
+      await sleep(120);
+      const aarOpen2 = await evalJs(`!document.getElementById('ttAarModal').hidden`);
+      assert(aarOpen2, label + ": AAR did not reopen");
+      await aarTap('#ttAarModal [data-tt="closeAarBtn"]', 'AAR close button');
+      const aarClosedBtn = await evalJs(`document.getElementById('ttAarModal').hidden === true && getComputedStyle(document.getElementById('ttAarModal')).display === 'none'`);
+      assert(aarClosedBtn, label + ": AAR not closed by real touch tap on closeAarBtn");
+      await evalJs(`(() => { const app = window.__MGRS_APP__; app.setDrawer(null); app.history.resetCampaign(); })()`);
+      console.log("PASS  Chrome " + label + ": AAR real touch close (x and Закрыть), bottom card hidden, VP rows " + JSON.stringify(aarOpen1.labels) + ", ammo " + aarOpen1.ammo);
+    }
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 
