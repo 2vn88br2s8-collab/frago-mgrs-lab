@@ -894,7 +894,220 @@ function drawSectorRayArrow(ctx, x1, y1, x2, y2, strokeColor, dashed) {
   ctx.restore();
 }
 
-function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady) {
+
+// ---------- Широкая стрелка приказа отделения и разведвеер-молнии (крупный зум, раскрытое отделение) ----------
+
+const PREV_ACTION_ARROW_WIDTH_PX = 28;
+const SQUAD_ARROW_MIN_SCALE = 4;
+const FORMATION_ENVELOPE_PAD_PX = 16;
+
+function bearingAxes(bearingDeg) {
+  const fwdRad = ((finiteNum(bearingDeg, 90) - 90) * Math.PI) / 180;
+  const fx = Math.cos(fwdRad);
+  const fy = Math.sin(fwdRad);
+  return { fx, fy, rx: -fy, ry: fx };
+}
+
+/**
+ * Поперечный габарит раскрытого отделения вдоль фронта (перпендикулярно bearingDeg),
+ * включая размер значков бойцов и отступ контура позиции отделения.
+ */
+export function computeSquadFormationSpan(layout, anchorX, anchorY, bearingDeg, soldierSizePx = 22) {
+  const axes = bearingAxes(bearingDeg);
+  let minLat = 0;
+  let maxLat = 0;
+  let maxFwd = 0;
+  let any = false;
+  for (const sl of layout || []) {
+    if (!sl || !Number.isFinite(sl.x) || !Number.isFinite(sl.y)) continue;
+    const dx = sl.x - anchorX;
+    const dy = sl.y - anchorY;
+    const lat = dx * axes.rx + dy * axes.ry;
+    const fwd = dx * axes.fx + dy * axes.fy;
+    if (!any) {
+      minLat = lat;
+      maxLat = lat;
+      maxFwd = fwd;
+      any = true;
+    } else {
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (fwd > maxFwd) maxFwd = fwd;
+    }
+  }
+  const glyph = Math.max(12, finiteNum(soldierSizePx, 22));
+  const formationWidthPx = any
+    ? (maxLat - minLat) + glyph + FORMATION_ENVELOPE_PAD_PX * 2
+    : glyph + FORMATION_ENVELOPE_PAD_PX * 2;
+  return {
+    formationWidthPx,
+    lateralCenterPx: any ? (minLat + maxLat) / 2 : 0,
+    frontExtentPx: any ? maxFwd + glyph / 2 : 0,
+    minLat,
+    maxLat,
+    soldierCount: any ? (layout || []).filter((sl) => sl && Number.isFinite(sl.x) && Number.isFinite(sl.y)).length : 0,
+  };
+}
+
+/**
+ * Геометрия широкой стрелки тактического действия/приказа раскрытого отделения.
+ * Ширина стрелки = max(ширина построения отделения, прежняя ширина значка * 4),
+ * основание — во всю ширину фронта отделения, наконечник — по bearingDeg.
+ */
+export function computeSquadActionArrowGeometry(opts = {}) {
+  const anchorX = finiteNum(opts.anchorX ?? opts.cx, 0);
+  const anchorY = finiteNum(opts.anchorY ?? opts.cy, 0);
+  const bearingDeg = finiteNum(opts.bearingDeg, 90);
+  const layout = Array.isArray(opts.layout) ? opts.layout : [];
+  const soldierSizePx = finiteNum(opts.soldierSizePx, 22);
+  const prevArrowWidthPx = finiteNum(opts.prevArrowWidthPx, PREV_ACTION_ARROW_WIDTH_PX);
+  const span = computeSquadFormationSpan(layout, anchorX, anchorY, bearingDeg, soldierSizePx);
+  const formationWidthPx = span.formationWidthPx;
+  const arrowSpanWidthPx = Math.max(formationWidthPx, prevArrowWidthPx * SQUAD_ARROW_MIN_SCALE);
+  const axes = bearingAxes(bearingDeg);
+  const lengthPx = clamp(arrowSpanWidthPx * 0.78, 84, 210);
+  const headStart = lengthPx * 0.56;
+  const baseDist = Math.max(span.frontExtentPx + 10, 30);
+  const latC = span.lateralCenterPx;
+
+  const toWorld = (fwd, lat) => ({
+    x: anchorX + axes.fx * (baseDist + fwd) + axes.rx * (latC + lat),
+    y: anchorY + axes.fy * (baseDist + fwd) + axes.ry * (latC + lat),
+  });
+
+  const half = arrowSpanWidthPx / 2;
+  const baseLeft = toWorld(0, -half);
+  const baseRight = toWorld(0, half);
+  const headLeft = toWorld(headStart, -half);
+  const headRight = toWorld(headStart, half);
+  const tip = toWorld(lengthPx, 0);
+
+  return {
+    origin: { x: anchorX, y: anchorY },
+    baseCenter: toWorld(0, 0),
+    tip,
+    bearingDeg,
+    formationWidthPx,
+    prevArrowWidthPx,
+    arrowSpanWidthPx,
+    widthRatio: arrowSpanWidthPx / prevArrowWidthPx,
+    lengthPx,
+    baseLeft,
+    baseRight,
+    headLeft,
+    headRight,
+    polygon: [baseLeft, headLeft, tip, headRight, baseRight],
+  };
+}
+
+function buildLightningRay(cx, cy, sideDeg, centerDeg, rangePx) {
+  const rad = ((sideDeg - 90) * Math.PI) / 180;
+  const ux = Math.cos(rad);
+  const uy = Math.sin(rad);
+  const cRad = ((centerDeg - 90) * Math.PI) / 180;
+  const cxu = Math.cos(cRad);
+  const cyu = Math.sin(cRad);
+  // Нормаль, направленная наружу от оси сектора (зеркально для левого и правого луча).
+  let nx = -uy;
+  let ny = ux;
+  if (nx * cxu + ny * cyu > 0) {
+    nx = -nx;
+    ny = -ny;
+  }
+  const jog = clamp(rangePx * 0.12, 7, 15);
+  const at = (t, off) => ({
+    x: cx + ux * rangePx * t + nx * off,
+    y: cy + uy * rangePx * t + ny * off,
+  });
+  const points = [
+    { x: cx, y: cy },
+    at(0.30, 0),
+    at(0.42, jog),
+    at(0.56, -jog * 0.55),
+    at(0.68, 0),
+  ];
+  const tip = at(1, 0);
+  points.push(tip);
+  const prev = points[points.length - 2];
+  const ang = Math.atan2(tip.y - prev.y, tip.x - prev.x);
+  const head = clamp(rangePx * 0.13, 8, 14);
+  const arrowHead = [
+    { x: tip.x - head * Math.cos(ang - 0.46), y: tip.y - head * Math.sin(ang - 0.46) },
+    { x: tip.x, y: tip.y },
+    { x: tip.x - head * Math.cos(ang + 0.46), y: tip.y - head * Math.sin(ang + 0.46) },
+  ];
+  return { sideDeg, points, tip, arrowHead, jogPx: jog };
+}
+
+/**
+ * Геометрия разведвеера: две стрелки-молнии, выходящие из центра отделения (cx, cy)
+ * вдоль левой (bearingDeg - widthDeg/2) и правой (bearingDeg + widthDeg/2) границ сектора.
+ */
+export function computeReconLightningRaysGeometry(opts = {}) {
+  const cx = finiteNum(opts.cx ?? opts.anchorX ?? (opts.origin && opts.origin.x), 0);
+  const cy = finiteNum(opts.cy ?? opts.anchorY ?? (opts.origin && opts.origin.y), 0);
+  const bearingDeg = finiteNum(opts.bearingDeg, 90);
+  const widthDeg = clamp(finiteNum(opts.widthDeg ?? opts.spanDeg, 60), 15, 160);
+  const rangePx = clamp(finiteNum(opts.rangePx, 78), 44, 150);
+  const half = widthDeg / 2;
+  return {
+    origin: { x: cx, y: cy },
+    bearingDeg,
+    widthDeg,
+    rangePx,
+    leftRay: buildLightningRay(cx, cy, bearingDeg - half, bearingDeg, rangePx),
+    rightRay: buildLightningRay(cx, cy, bearingDeg + half, bearingDeg, rangePx),
+  };
+}
+
+function squadArrowStroke(aff) {
+  return aff === "hostile" ? "#CC1111" : "#80E0FF";
+}
+
+function drawSquadActionArrow(ctx, geom, aff) {
+  const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+  const pts = geom.polygon;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+  ctx.fillStyle = pal.fillAlpha;
+  ctx.fill();
+  ctx.strokeStyle = squadArrowStroke(aff);
+  ctx.lineWidth = 2.6;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawLightningRay(ctx, ray, strokeColor) {
+  ctx.beginPath();
+  ctx.moveTo(ray.points[0].x, ray.points[0].y);
+  for (let i = 1; i < ray.points.length; i++) ctx.lineTo(ray.points[i].x, ray.points[i].y);
+  ctx.stroke();
+  const h = ray.arrowHead;
+  ctx.beginPath();
+  ctx.moveTo(h[0].x, h[0].y);
+  ctx.lineTo(h[1].x, h[1].y);
+  ctx.lineTo(h[2].x, h[2].y);
+  ctx.stroke();
+}
+
+function drawReconLightningRays(ctx, geom, aff) {
+  ctx.save();
+  ctx.strokeStyle = squadArrowStroke(aff);
+  ctx.lineWidth = 2.4;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+  drawLightningRay(ctx, geom.leftRay, squadArrowStroke(aff));
+  drawLightningRay(ctx, geom.rightRay, squadArrowStroke(aff));
+  ctx.restore();
+}
+
+function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady, lightningFromCenter = false) {
   const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
   const bearingDeg = finiteNum(sector.bearingDeg ?? sector.centerBearingDeg, aff === "hostile" ? 270 : 90);
   const widthDeg = clamp(finiteNum(sector.widthDeg ?? sector.spanDeg, 60), 15, 160);
@@ -912,6 +1125,20 @@ function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady) {
   ctx.arc(x, y, rangePx, leftRad, rightRad);
   ctx.closePath();
   ctx.fill();
+
+  if (lightningFromCenter) {
+    // Раскрытое отделение: границы сектора — две чёткие стрелки-молнии из центра отделения,
+    // без мелких оторванных значков разведки по краям.
+    ctx.restore();
+    drawReconLightningRays(ctx, computeReconLightningRaysGeometry({
+      cx: x,
+      cy: y,
+      bearingDeg,
+      widthDeg,
+      rangePx,
+    }), aff);
+    return;
+  }
 
   ctx.strokeStyle = pal.sectorStroke;
   ctx.lineWidth = 1.4;
@@ -954,7 +1181,7 @@ function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady) {
   );
 }
 
-function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady) {
+function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, skipSign = false) {
   const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
   const bearingDeg = unitBearingDeg(unit);
   const widthDeg = clamp(finiteNum((unit.ambushSector && unit.ambushSector.widthDeg) ?? unit.sectorWidthDeg, 46), 18, 120);
@@ -978,6 +1205,8 @@ function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady) {
   const tipY = y + Math.sin(centerRad) * rangePx;
   drawSectorRayArrow(ctx, x + Math.cos(centerRad) * 18, y + Math.sin(centerRad) * 18, tipX, tipY, pal.sectorStroke, true);
 
+  if (skipSign) return;
+
   const actionLogical = 28;
   const actionPixel = Math.round(actionLogical * dpr);
   const svgRot = Math.round(bearingDeg - 90);
@@ -993,22 +1222,42 @@ function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady) {
   );
 }
 
-function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady) {
+function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady, deployed = null) {
   const actionKey = normalizeActionKey(unit.tacticalAction || unit.action || unit.orderAction);
   const obsSector = unit.observationSector || unit.reconSector || null;
 
+  const deployedSquad = Boolean(deployed && Array.isArray(deployed.layout) && deployed.layout.length > 0);
+
   if (obsSector) {
-    drawObservationSector(ctx, x, y, obsSector, aff, dpr, onAssetReady);
+    drawObservationSector(ctx, x, y, obsSector, aff, dpr, onAssetReady, deployedSquad);
   } else if (actionKey === "recon") {
     drawObservationSector(ctx, x, y, {
       bearingDeg: unitBearingDeg(unit),
       widthDeg: unit.sectorWidthDeg ?? 60,
       rangePx: unit.sectorRangePx ?? 74,
-    }, aff, dpr, onAssetReady);
+    }, aff, dpr, onAssetReady, deployedSquad);
     return;
   }
 
   if (!actionKey || STAGING_POSTURES.has(actionKey)) return;
+  // Сектор наблюдения уже отрисован; на раскрытом отделении не добавляем мелкий значок recon поверх молний.
+  if (deployedSquad && actionKey === "recon") return;
+
+  if (deployedSquad && actionKey !== "recon") {
+    // Приказ раскрытого отделения: стрелка во всю ширину построения (не значок одного бойца).
+    if (actionKey === "ambush") {
+      drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, true);
+    }
+    const arrowGeom = computeSquadActionArrowGeometry({
+      anchorX: x,
+      anchorY: y,
+      bearingDeg: unitBearingDeg(unit),
+      layout: deployed.layout,
+      soldierSizePx: deployed.soldierSizePx,
+    });
+    drawSquadActionArrow(ctx, arrowGeom, aff);
+    return;
+  }
 
   if (actionKey === "ambush") {
     drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady);
@@ -1111,7 +1360,10 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
     }
 
     // 2. Тактические сектора и знаки действий
-    drawTacticalActionOverlay(ctx, pt.x, pt.y, unit, aff, dpr, onAssetReady);
+    drawTacticalActionOverlay(ctx, pt.x, pt.y, unit, aff, dpr, onAssetReady, {
+      layout,
+      soldierSizePx: logicalSoldierSize,
+    });
 
     // 3. Подсветка выбранного подразделения
     if (selected) {
