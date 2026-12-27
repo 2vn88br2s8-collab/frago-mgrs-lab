@@ -6,6 +6,7 @@ import { offsetMeters } from "../src/mgrs.js";
 import { computeLineOfSight } from "../src/physical_los.js";
 import {
   SQUAD_COMBAT_CONTRACT_VERSION, canSquadEngage, resolveSquadVolley, soldierAmmoFor,
+  resolveSquadEngagement, resolveSoldierCover,
 } from "../src/squad_combat.js";
 
 let passed = 0; let failed = 0;
@@ -286,6 +287,243 @@ test("стрелковое оружие не пробивает броню БТ�
   const t2 = clone(btr);
   resolveSquadVolley(clone(rifles), t2, { seed: 1 });
   assert(t2.suppression > 0, "non-penetrating fire suppresses vehicle");
+});
+
+
+// ------------------------------------------------------------------ человек-в-человека, личное укрытие, ответный огонь
+
+function personalAmmo(s) {
+  const ids = [s.equipment?.primaryWeapon?.weaponId, s.secondaryWeaponId, s.loadout?.secondaryWeaponId].filter(Boolean);
+  const out = {};
+  for (const w of new Set(ids)) out[w] = soldierAmmoFor(s, w);
+  return out;
+}
+function ammoMap(u) { const m = {}; for (const s of u.soldiers) m[s.id] = personalAmmo(s); return m; }
+function ammoDelta(before, u) {
+  const after = ammoMap(u);
+  const d = {};
+  for (const id of Object.keys(before)) {
+    let n = 0;
+    for (const w of Object.keys(before[id])) n += before[id][w] - (after[id][w] ?? 0);
+    d[id] = n;
+  }
+  return d;
+}
+function platoonUnit(id, side, east, north, seed, sign = 1) {
+  const p = generatePlatoon({ side, templateId: "mechanized_platoon", seed });
+  const soldiers = p.soldiers.map((s, i) => ({ ...clone(s), position: pos(east + (i - p.soldiers.length / 2) * 4, north + (i % 3) * 3 * sign) }));
+  return { id, name: id, side, position: pos(east, north), suppression: 0, soldiers };
+}
+const DANGEROUS = /machine_gun|grenadier|sniper|leader|commander|sergeant|atgm/;
+
+test("человек-в-человека: взвод на взвод — конкретные стрелки по конкретным видимым бойцам, приоритет опасных целей", () => {
+  const A0 = platoonUnit("Взвод ЗСУ", "zsu", 0, 0, 3, 1);
+  const B0 = platoonUnit("Взвод РФ", "rf", 0, 220, 4, -1);
+  assert(A0.soldiers.length >= 18 && B0.soldiers.length >= 18, "platoon sized");
+  const aimed = {}; let shotsTotal = 0;
+  for (let seed = 1; seed <= 30; seed++) {
+    const A = clone(A0); const B = clone(B0);
+    const e = resolveSquadEngagement(A, B, { seed });
+    assert(e.ok, e.attackerVolley.reason);
+    eq(e.contractVersion, "1.0.0");
+    assert(e.attackerVolley.shots.length >= 18, "many individual shooters " + e.attackerVolley.shots.length);
+    for (const sh of e.attackerVolley.shots) {
+      const shooter = A.soldiers.find((s) => s.id === sh.shooterId);
+      const tgt = B0.soldiers.find((s) => s.id === sh.targetSoldierId);
+      assert(shooter && tgt, "shot names a concrete shooter and a concrete target soldier");
+      assert(typeof sh.distM === "number" && sh.distM > 150 && sh.distM < 300, "individual distance " + sh.distM);
+      if (sh.hit) eq(sh.victimId, sh.targetSoldierId, "hit lands on the aimed soldier, not a random pool member");
+      aimed[tgt.billetId] = (aimed[tgt.billetId] || 0) + 1;
+      shotsTotal++;
+    }
+    for (const c of e.attackerVolley.casualties) assert(B.soldiers.some((s) => s.id === c.victimId), "casualty belongs to side B");
+  }
+  // приоритет: опасные роли (пулемётчик, гранатомётчик, снайпер, командир) получают больше огня на одного бойца
+  const countRole = (pred) => B0.soldiers.filter((s) => pred(s.billetId)).length;
+  const sumRole = (pred) => Object.entries(aimed).filter(([b]) => pred(b)).reduce((n, [, v]) => n + v, 0);
+  const dangPer = sumRole((b) => DANGEROUS.test(b)) / countRole((b) => DANGEROUS.test(b));
+  const riflePer = sumRole((b) => b === "rifleman" || b === "senior_rifleman") / Math.max(1, countRole((b) => b === "rifleman" || b === "senior_rifleman"));
+  assert(dangPer > riflePer * 1.15, `dangerous roles prioritized: ${dangPer.toFixed(2)} vs riflemen ${riflePer.toFixed(2)}`);
+  assert(Object.keys(aimed).length >= 8, "fire is distributed, not stacked on one soldier: " + Object.keys(aimed).length);
+  assert(shotsTotal > 0);
+});
+
+test("ответный огонь: уцелевшие бойцы B стреляют по конкретным бойцам A, тратят свой БК, наносят TCCC-ранения", () => {
+  let returnShots = 0; let returnWounds = 0; const sev = new Set();
+  for (let seed = 1; seed <= 30; seed++) {
+    const A = platoonUnit("Взвод ЗСУ", "zsu", 0, 0, 3, 1);
+    const B = platoonUnit("Взвод РФ", "rf", 0, 220, 4, -1);
+    const a0 = ammoMap(A); const b0 = ammoMap(B);
+    const e = resolveSquadEngagement(A, B, { seed });
+    const ret = e.returnFireVolley;
+    assert(ret.shots.length > 0, "defenders return fire, seed " + seed);
+    returnShots += ret.shots.length;
+    const dA = ammoDelta(a0, A); const dB = ammoDelta(b0, B);
+    for (const sh of ret.shots) {
+      assert(B.soldiers.some((s) => s.id === sh.shooterId), "return shooter is from side B");
+      assert(A.soldiers.some((s) => s.id === sh.targetSoldierId), "return target is a concrete soldier of side A");
+      eq(sh.returnFire, true);
+      if (sh.hit) eq(sh.victimId, sh.targetSoldierId);
+    }
+    // расход БК совпадает с выстрелами каждой стороны
+    const spentBy = (vol, d) => {
+      const per = {};
+      for (const sh of vol.shots) per[sh.shooterId] = (per[sh.shooterId] || 0) + sh.rounds;
+      for (const id of Object.keys(d)) eq(d[id], per[id] || 0, "ammo decrement matches shots for " + id);
+    };
+    spentBy(e.attackerVolley, dA);
+    spentBy(ret, dB);
+    eq(e.ammoSpent.attacker, e.attackerVolley.ammoSpent);
+    eq(e.ammoSpent.defender, ret.ammoSpent);
+    assert(e.ammoSpent.defender > 0, "side B spent ammo");
+    for (const c of ret.casualties) {
+      returnWounds++;
+      sev.add(c.severity);
+      const v = A.soldiers.find((s) => s.id === c.victimId);
+      assert(v, "return-fire casualty is on side A");
+      assert(["light", "moderate", "severe"].includes(c.severity));
+      eq(v.statuses.aidReceived, false, "aidReceived false");
+      assert(v.statuses.wounds.length >= 1);
+    }
+    const retLogs = ret.logEntries;
+    assert(retLogs.length > 0 && retLogs.every((l) => l.text.startsWith("Ответный огонь:")), "return logs marked");
+    assert(e.logEntries.length === e.attackerVolley.logEntries.length + retLogs.length);
+    // выбывшие / подавленные бойцы B не отвечают
+    for (const sh of ret.shots) {
+      const s = B.soldiers.find((x) => x.id === sh.shooterId);
+      assert(s.statuses.woundLevel !== "severe", "severely wounded defender must not return fire");
+    }
+  }
+  assert(returnShots > 0 && returnWounds > 0, "return fire inflicts wounds");
+  assert(sev.size >= 2, "varied return-fire severities");
+});
+
+test("ответный огонь: тяжелораненые и подавленные защитники не отвечают; resolveSquadVolley с returnFire", () => {
+  const A = platoonUnit("Взвод ЗСУ", "zsu", 0, 0, 5, 1);
+  const B = platoonUnit("Взвод РФ", "rf", 0, 200, 6, -1);
+  const severe = B.soldiers[3];
+  inflictWound(severe, { severity: "severe", location: "torso" }); refreshSoldierMedicalState(severe);
+  const sup = B.soldiers[5];
+  sup.statuses.suppression = 90;
+  const e = resolveSquadEngagement(clone(A), clone(B), { seed: 2 });
+  const retIds = new Set(e.returnFireVolley.shots.map((s) => s.shooterId));
+  assert(!retIds.has(severe.id), "severe defender silent");
+  assert(!retIds.has(sup.id), "suppressed defender silent");
+  assert(retIds.size > 5, "others return fire");
+
+  const v1 = resolveSquadVolley(clone(A), clone(B), { seed: 9, returnFire: true });
+  assert(v1.returnFire && Array.isArray(v1.returnFire.shots), "returnFire attached");
+  eq(JSON.stringify(v1.shots), JSON.stringify(resolveSquadEngagement(clone(A), clone(B), { seed: 9 }).attackerVolley.shots), "resolveSquadVolley returnFire initial volley equals engagement volley");
+  assert(v1.logEntries.some((l) => l.text.startsWith("Ответный огонь:")), "return logs appended");
+  const v2 = resolveSquadVolley(clone(A), clone(B), { seed: 9, returnFire: true });
+  eq(JSON.stringify(v1), JSON.stringify(v2), "deterministic with returnFire");
+  eq(JSON.stringify(v1.shots), JSON.stringify(resolveSquadVolley(clone(A), clone(B), { seed: 9 }).shots), "initial volley identical with or without returnFire");
+});
+
+test("обратная совместимость: без returnFire — односторонний залп, сторона B не тратит БК", () => {
+  const [a, b] = freshPair(200);
+  const b0 = ammoMap(b);
+  const r = resolveSquadVolley(a, b, { seed: 5 });
+  assert(!("returnFire" in r), "no returnFire field");
+  assert(!r.logEntries.some((l) => l.text.startsWith("Ответный огонь:")), "no return-fire logs");
+  const dB = ammoDelta(b0, b);
+  for (const id of Object.keys(dB)) eq(dB[id], 0, "defender ammo untouched");
+  for (const s of a.soldiers) eq(s.statuses.wounds.length, 0, "attacker unwounded");
+});
+
+function coverStats(mode, seeds = 60) {
+  const res = { open: { aimed: 0, hits: 0, sup: 0, severe: 0, pHit: [] }, hard: { aimed: 0, hits: 0, sup: 0, severe: 0, pHit: [] } };
+  for (let seed = 1; seed <= seeds; seed++) {
+    const shooters = ["rifleman", "rifleman", "rifleman", "rifleman", "machine_gunner", "sniper"].map((b, i) => soldier(b, "zsu", { position: pos((i - 2.5) * 5, 0) }));
+    const openS = soldier("rifleman", "rf", { position: pos(-6, 200) });
+    const hardS = soldier("rifleman", "rf", { position: pos(6, 200) });
+    const ctx = { seed };
+    if (mode === "soldier.cover") { openS.cover = "open"; hardS.cover = "trench"; }
+    else if (mode === "building") { openS.cover = "open"; hardS.cover = "building"; }
+    else if (mode === "coverBySoldierId") { openS.cover = "trench"; ctx.coverBySoldierId = new Map([[openS.id, "open"], [hardS.id, "trench"]]); }
+    else if (mode === "coverBySoldierId-object") { ctx.coverBySoldierId = { [openS.id]: "open", [hardS.id]: { type: "dugout" } }; }
+    else if (mode === "position") {
+      openS.cover = undefined;
+      ctx.coverAreas = [{ type: "trench", polygon: [pos(2, 196), pos(10, 196), pos(10, 204), pos(2, 204)] }];
+    }
+    const A = unit("A", "zsu", shooters, 0, 0);
+    const B = unit("B", "rf", [openS, hardS], 0, 200);
+    const r = resolveSquadVolley(A, B, ctx);
+    for (const sh of r.shots) {
+      const key = sh.targetSoldierId === openS.id ? "open" : sh.targetSoldierId === hardS.id ? "hard" : null;
+      assert(key, "shot aimed at one of the two soldiers");
+      res[key].aimed++;
+      res[key].pHit.push(sh.pHit);
+      if (sh.hit) {
+        res[key].hits++;
+        eq(sh.victimId, sh.targetSoldierId);
+        if (sh.severity === "severe") res[key].severe++;
+      }
+      if (mode === "soldier.cover") eq(sh.targetCover, key === "open" ? "open" : "trench", "shot records target cover");
+    }
+    res.open.sup += openS.statuses.suppression;
+    res.hard.sup += hardS.statuses.suppression;
+  }
+  return res;
+}
+
+test("индивидуальное укрытие внутри одного отделения: окоп/здание против открытого места", () => {
+  for (const mode of ["soldier.cover", "building", "coverBySoldierId", "coverBySoldierId-object", "position"]) {
+    const s = coverStats(mode);
+    const avg = (a) => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+    const po = avg(s.open.pHit); const ph = avg(s.hard.pHit);
+    assert(s.open.aimed > s.hard.aimed * 1.5, `${mode}: exposed soldier draws more fire ${s.open.aimed} vs ${s.hard.aimed}`);
+    assert(ph < po * 0.6, `${mode}: covered soldier much harder to hit pHit ${ph.toFixed(3)} vs ${po.toFixed(3)}`);
+    assert(s.hard.hits * 3 < s.open.hits, `${mode}: far fewer hits on covered soldier ${s.hard.hits} vs ${s.open.hits}`);
+    assert(s.hard.sup * 2 < s.open.sup, `${mode}: lower suppression on covered soldier ${s.hard.sup.toFixed(1)} vs ${s.open.sup.toFixed(1)}`);
+    assert(s.hard.severe < s.open.severe, `${mode}: fewer severe wounds ${s.hard.severe} vs ${s.open.severe}`);
+  }
+  // resolveSoldierCover: приоритет источников
+  const t = soldier("rifleman", "rf", { cover: "forest" });
+  eq(resolveSoldierCover(t, { soldiers: [t] }, {}).cover.id, "forest");
+  eq(resolveSoldierCover(t, { soldiers: [t] }, { coverBySoldierId: { [t.id]: "trench" } }).cover.id, "trench");
+  const u = soldier("rifleman", "rf");
+  eq(resolveSoldierCover(u, { soldiers: [u], cover: "building" }, {}).cover.id, "building", "unit fallback");
+  eq(resolveSoldierCover(u, { soldiers: [u] }, {}).cover, null, "unspecified");
+});
+
+test("индивидуальная LOS: стрелки бьют только видимого бойца, боец за препятствием не поражается", () => {
+  const shooters = [soldier("rifleman", "zsu", { position: pos(-5, 0) }), soldier("rifleman", "zsu", { position: pos(0, 0) }), soldier("machine_gunner", "zsu", { position: pos(5, 0) })];
+  const hidden = soldier("rifleman", "rf", { position: pos(-40, 200) });
+  const visible = soldier("rifleman", "rf", { position: pos(40, 200) });
+  const wall = { type: "building", heightM: 12, polygon: [pos(-32, 90), pos(-8, 90), pos(-8, 110), pos(-32, 110)] };
+  assert(!computeLineOfSight({ observer: pos(0, 0), target: pos(-40, 200), obstacles: [{ type: "building", startM: 95, endM: 115, heightM: 12 }] }).hasLOS, "sanity hidden");
+  assert(computeLineOfSight({ observer: pos(0, 0), target: pos(40, 200), obstacles: [] }).hasLOS, "sanity visible");
+  for (let seed = 1; seed <= 15; seed++) {
+    const B = unit("B", "rf", [clone(hidden), clone(visible)], 0, 200);
+    const r = resolveSquadVolley(unit("A", "zsu", clone(shooters), 0, 0), B, { seed, obstacles: [wall] });
+    assert(r.ok, r.reason);
+    eq(r.shots.length, 3, "all shooters fire at the visible soldier");
+    for (const sh of r.shots) eq(sh.targetSoldierId, visible.id, "only visible target engaged");
+    assert(!r.casualties.some((c) => c.victimId === hidden.id), "occluded soldier never hit");
+    eq(B.soldiers[0].statuses.suppression, 0, "occluded soldier not suppressed by aimed fire");
+  }
+  // losByPair перекрывает LOS конкретной пары
+  const B2 = unit("B", "rf", [clone(hidden), clone(visible)], 0, 200);
+  const pair = {};
+  for (const s of shooters) pair[`${s.id}|${visible.id}`] = false;
+  const r2 = resolveSquadVolley(unit("A", "zsu", clone(shooters), 0, 0), B2, { seed: 3, losByPair: pair });
+  for (const sh of r2.shots) eq(sh.targetSoldierId, hidden.id, "pair override hides the other soldier");
+});
+
+test("детерминизм двустороннего контакта и расход БК обеих сторон", () => {
+  const run = (seed) => {
+    const A = platoonUnit("A", "zsu", 0, 0, 8, 1);
+    const B = platoonUnit("B", "rf", 0, 240, 9, -1);
+    return resolveSquadEngagement(A, B, { seed });
+  };
+  eq(JSON.stringify(run(21)), JSON.stringify(run(21)), "same seed identical");
+  assert(JSON.stringify(run(21)) !== JSON.stringify(run(22)), "different seeds differ");
+  const e = run(4);
+  assert(e.ammoSpent.attacker > 0 && e.ammoSpent.defender > 0, "both sides spend ammo");
+  eq(e.ammoSpent.total, e.ammoSpent.attacker + e.ammoSpent.defender);
+  eq(e.attackerVolley.ammoSpent, e.attackerVolley.shots.reduce((n, s) => n + s.rounds, 0));
+  eq(e.returnFireVolley.ammoSpent, e.returnFireVolley.shots.reduce((n, s) => n + s.rounds, 0));
 });
 
 test("нет Math.random и запрещённой аббревиатуры в исходниках", () => {

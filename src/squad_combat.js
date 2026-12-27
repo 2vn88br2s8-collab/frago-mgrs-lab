@@ -112,6 +112,8 @@ export const SKIP_REASON_RU = Object.freeze({
   aa_no_air_target: "ПЗРК — нет воздушной цели",
   no_weapon: "нет вооружения",
   vehicle_destroyed: "техника выведена из строя",
+  no_visible_target: "нет видимой цели в пределах дальности",
+  no_target: "живых целей не осталось",
 });
 
 // ------------------------------------------------------------------ состояние бойца
@@ -330,7 +332,7 @@ export function checkShooterLos(from, to, shooter, targetUnit, context = {}, opt
     observerStance: opts.observerStance ?? "standing",
     observerProfileId: opts.observerProfileId ?? "soldier",
     targetProfileId: targetProfile ?? "soldier",
-    targetStance: targetUnit?.posture ?? (targetProfile ? "mounted" : "standing"),
+    targetStance: opts.targetStance ?? targetUnit?.posture ?? (targetProfile ? "mounted" : "standing"),
     obstacles: losObstaclesFor(context, from, to),
   };
   if (context.terrain !== undefined) spec.terrain = context.terrain;
@@ -470,7 +472,230 @@ export function canSquadEngage(attackerUnit, targetUnit, context = {}) {
 
 // ------------------------------------------------------------------ попадания
 
-function hitProbability(sh, w, rangeM, targetUnit, victimStance, context, los) {
+// ------------------------------------------------------------------ индивидуальное укрытие бойца
+
+// hit — множитель вероятности попадания; suppression — множитель входящего подавления;
+// severity — множитель вероятности тяжёлого ранения; exposure — заметность цели для выбора стрелком.
+export const COVER_PROFILES = Object.freeze({
+  open: { id: "open", labelRu: "открытое место", hit: 1.0, suppression: 1.0, severity: 1.0, exposure: 1.0 },
+  fold: { id: "fold", labelRu: "складка местности", hit: 0.65, suppression: 0.75, severity: 0.75, exposure: 0.65 },
+  crater: { id: "crater", labelRu: "воронка", hit: 0.62, suppression: 0.72, severity: 0.72, exposure: 0.62 },
+  forest: { id: "forest", labelRu: "лес", hit: 0.60, suppression: 0.70, severity: 0.70, exposure: 0.55 },
+  building: { id: "building", labelRu: "здание", hit: 0.40, suppression: 0.50, severity: 0.45, exposure: 0.40 },
+  trench: { id: "trench", labelRu: "окоп", hit: 0.28, suppression: 0.38, severity: 0.30, exposure: 0.28 },
+  dugout: { id: "dugout", labelRu: "блиндаж", hit: 0.22, suppression: 0.30, severity: 0.25, exposure: 0.22 },
+  armor: { id: "armor", labelRu: "за бронёй", hit: 0.35, suppression: 0.45, severity: 0.40, exposure: 0.35 },
+});
+
+const COVER_ALIASES = {
+  open: "open", none: "open", field: "open", "открыто": "open", "открытое место": "open",
+  fold: "fold", terrain_fold: "fold", depression: "fold", "складка": "fold",
+  crater: "crater", shell_hole: "crater", "воронка": "crater",
+  forest: "forest", woods: "forest", wood: "forest", trees: "forest", "лес": "forest",
+  building: "building", urban: "building", house: "building", ruins: "building", "здание": "building",
+  trench: "trench", foxhole: "trench", "окоп": "trench",
+  dugout: "dugout", bunker: "dugout", dug_in: "dugout", "блиндаж": "dugout",
+  armor: "armor", vehicle: "armor", "броня": "armor",
+};
+
+const COVER_RANK = { open: 0, fold: 1, crater: 1, forest: 2, armor: 3, building: 4, trench: 5, dugout: 6 };
+
+function coverFromFraction(v) {
+  // Числовое укрытие 0..1: 0 — открыто, 1 — полное укрытие.
+  const c = clamp(v, 0, 1);
+  const hit = clamp(1 - c, 0.15, 1);
+  return { id: "custom", labelRu: `укрытие ${Math.round(c * 100)}%`, hit, suppression: clamp(1 - 0.65 * c, 0.3, 1), severity: clamp(1 - 0.7 * c, 0.25, 1), exposure: hit, fraction: c };
+}
+
+/** Нормализует описание укрытия (строка / число / объект) в профиль укрытия либо null. */
+export function normalizeCover(desc) {
+  if (desc === undefined || desc === null || desc === "") return null;
+  if (typeof desc === "number") return Number.isFinite(desc) ? coverFromFraction(desc > 1 ? desc / 100 : desc) : null;
+  if (typeof desc === "string") {
+    const k = COVER_ALIASES[desc.toLowerCase().trim()];
+    return k ? { ...COVER_PROFILES[k] } : null;
+  }
+  if (typeof desc === "object") {
+    const t = desc.type ?? desc.kind ?? desc.cover ?? desc.id ?? desc.name;
+    if (typeof t === "string") {
+      const base = normalizeCover(t);
+      if (base) {
+        if (typeof desc.hitMultiplier === "number") base.hit = clamp(desc.hitMultiplier, 0.05, 1.5);
+        return base;
+      }
+    }
+    if (typeof desc.factor === "number") return coverFromFraction(desc.factor);
+    if (typeof desc.value === "number") return coverFromFraction(desc.value);
+    if (typeof t === "number") return coverFromFraction(t);
+  }
+  return null;
+}
+
+function lookupById(map, id) {
+  if (!map || id == null) return undefined;
+  if (typeof map.get === "function") return map.get(id);
+  return map[id];
+}
+
+function coverAreasOf(context) {
+  const areas = [];
+  const push = (o, fallbackType) => {
+    if (o && Array.isArray(o.polygon) && o.polygon.length >= 3) areas.push({ polygon: o.polygon, type: o.cover ?? o.coverType ?? o.type ?? fallbackType });
+  };
+  if (Array.isArray(context.coverAreas)) for (const a of context.coverAreas) push(a);
+  if (Array.isArray(context.obstacles)) for (const o of context.obstacles) push(o);
+  for (const b of context.scene?.buildings ?? []) push(b, "building");
+  for (const f of context.scene?.forests ?? []) push(f, "forest");
+  for (const t of context.scene?.trenches ?? []) push(t, "trench");
+  const terr = context.terrain;
+  if (terr && typeof terr === "object" && !Array.isArray(terr)) {
+    if (Array.isArray(terr.coverAreas)) for (const a of terr.coverAreas) push(a);
+    if (Array.isArray(terr.areas)) for (const a of terr.areas) push(a);
+  }
+  return areas;
+}
+
+function localCoverAt(position, context) {
+  if (!position) return null;
+  if (typeof context.coverAtPosition === "function") {
+    try {
+      const v = normalizeCover(context.coverAtPosition(position));
+      if (v) return v;
+    } catch { /* ignore */ }
+  }
+  const areas = coverAreasOf(context);
+  if (!areas.length) return null;
+  let p;
+  try { p = xy(position); } catch { return null; }
+  let best = null;
+  for (const a of areas) {
+    let poly;
+    try { poly = a.polygon.map((q) => xy(q)); } catch { continue; }
+    if (!pointInPoly(p, poly)) continue;
+    const c = normalizeCover(a.type);
+    if (!c) continue;
+    if (!best || (COVER_RANK[c.id] ?? 0) > (COVER_RANK[best.id] ?? 0)) best = c;
+  }
+  return best;
+}
+
+function hasExplicitPos(s) {
+  const p = s?.combatPosition ?? s?.position;
+  return Boolean((p && typeof p.lat === "number" && typeof p.lon === "number") || (typeof s?.lat === "number" && typeof s?.lon === "number"));
+}
+
+/**
+ * Персональное укрытие конкретного бойца:
+ * context.coverBySoldierId → soldier.cover → локальное укрытие в точке бойца → укрытие подразделения.
+ * Возвращает { cover, source }; cover = null, если укрытие не задано.
+ */
+export function resolveSoldierCover(soldier, unit, context = {}) {
+  const byId = normalizeCover(lookupById(context.coverBySoldierId, soldier?.id));
+  if (byId) return { cover: byId, source: "context.coverBySoldierId" };
+  const own = normalizeCover(soldier?.cover ?? soldier?.coverType ?? soldier?.inCover);
+  if (own) return { cover: own, source: "soldier.cover" };
+  if (hasExplicitPos(soldier)) {
+    const local = localCoverAt(shooterPos(soldier, unit), context);
+    if (local) return { cover: local, source: "position" };
+  } else if (!(unit?.soldiers || []).some((s) => s && s !== soldier && hasExplicitPos(s))) {
+    // Ни у кого в подразделении нет своих координат — локальное укрытие по точке подразделения.
+    const local = localCoverAt(unitAnchor(unit), context);
+    if (local) return { cover: local, source: "position" };
+  }
+  const unitCover = normalizeCover(unit?.coverType ?? (typeof unit?.cover === "string" || (unit?.cover && typeof unit.cover === "object") ? unit.cover : undefined));
+  if (unitCover) return { cover: unitCover, source: "unit" };
+  return { cover: null, source: "none" };
+}
+
+function threatOf(s) {
+  const role = String(s?.billetId ?? s?.role ?? "").toLowerCase();
+  const w = String(primaryWeaponId(s) ?? "");
+  let t = 1.0;
+  if (/machine_gun|machinegun/.test(role) || w === "pkm" || w === "rpk74" || w === "nsv") t = Math.max(t, 1.6);
+  if (/grenadier/.test(role) || /^rpg/.test(w) || w === "gp25" || w === "ags17") t = Math.max(t, 1.55);
+  if (/atgm/.test(role) || ["fagot", "stugna", "javelin"].includes(w)) t = Math.max(t, 1.6);
+  if (/sniper/.test(role) || w === "svd") t = Math.max(t, 1.7);
+  if (/leader|commander|sergeant|officer/.test(role)) t = Math.max(t, 1.4);
+  if (/gunner/.test(role)) t = Math.max(t, 1.45);
+  return t;
+}
+
+function exposureOf(soldier, unit, cover) {
+  const stanceExp = STANCE_EXPOSURE[stanceOf(soldier, unit)] ?? 1;
+  const coverExp = cover ? cover.exposure : 0.85;
+  return clamp(stanceExp * coverExp, 0.03, 1.2);
+}
+
+function pairDistance(sh, targetSoldier, targetUnit, context) {
+  const shooterHas = sh.soldier && (sh.soldier.combatPosition || sh.soldier.position);
+  const targetHas = targetSoldier && (targetSoldier.combatPosition || targetSoldier.position);
+  if (typeof context.rangeM === "number" && !shooterHas && !targetHas) return context.rangeM;
+  const a = shooterPos(sh.soldier, sh.unit);
+  const b = targetSoldier ? shooterPos(targetSoldier, targetUnit) : unitAnchor(targetUnit);
+  if (a && b) {
+    try { return distanceMeters(a, b); } catch { /* fallthrough */ }
+  }
+  return typeof context.rangeM === "number" ? context.rangeM : 250;
+}
+
+function pairLosOverride(context, shooterId, targetId) {
+  const m = context.losByPair;
+  if (!m || shooterId == null || targetId == null) return undefined;
+  const get = (k) => (typeof m.get === "function" ? m.get(k) : m[k]);
+  for (const k of [`${shooterId}|${targetId}`, `${shooterId}->${targetId}`, `${shooterId}:${targetId}`]) {
+    const v = get(k);
+    if (v !== undefined) return v;
+  }
+  const row = get(shooterId);
+  if (row && typeof row === "object") {
+    const v = typeof row.get === "function" ? row.get(targetId) : row[targetId];
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function losOverrideValue(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v === "boolean") return { hasLOS: v, visibleFraction: v ? 1 : 0, distanceM: null, override: true };
+  if (typeof v === "number") return { hasLOS: v > 0, visibleFraction: clamp(v, 0, 1), distanceM: null, override: true };
+  if (typeof v === "object") {
+    const has = v.hasLOS ?? v.visible ?? v.los;
+    const frac = typeof v.visibleFraction === "number" ? v.visibleFraction : (has ? 1 : 0);
+    return { hasLOS: Boolean(has ?? frac > 0), visibleFraction: frac, distanceM: null, override: true };
+  }
+  return null;
+}
+
+/** Индивидуальная LOS стрелок → конкретный боец цели. */
+function checkPairLos(sh, targetSoldier, targetUnit, context, w) {
+  if (context.hasLos === false) return { hasLOS: false, visibleFraction: 0 };
+  if (w?.indirect) return { hasLOS: true, visibleFraction: 1, indirect: true };
+  const sid = sh.soldier?.id;
+  const pair = losOverrideValue(pairLosOverride(context, sid, targetSoldier?.id ?? null));
+  if (pair) return pair;
+  const byShooter = losOverrideValue(sid != null ? lookupById(context.losByShooter, sid) : undefined);
+  if (byShooter) return byShooter;
+  const from = shooterPos(sh.soldier, sh.unit);
+  const to = targetSoldier ? shooterPos(targetSoldier, targetUnit) : unitAnchor(targetUnit);
+  return checkShooterLos(from, to, sh.soldier, targetUnit, context, {
+    observerStance: stanceOf(sh.soldier, sh.unit),
+    observerProfileId: sh.vehicle ? vehicleProfileOf(sh.unit) : "soldier",
+    targetStance: targetSoldier ? stanceOf(targetSoldier, targetUnit) : undefined,
+  });
+}
+
+function weightedPick(cands, rng) {
+  const total = cands.reduce((s, c) => s + c.weight, 0);
+  let r = rng.next() * total;
+  for (const c of cands) {
+    r -= c.weight;
+    if (r <= 0) return c;
+  }
+  return cands[cands.length - 1];
+}
+
+
+function hitProbability(sh, w, rangeM, targetUnit, victimStance, context, los, coverProfile = null) {
   const eff = w.effectiveRangeM;
   let rangeFactor;
   if (w.guided) rangeFactor = rangeM <= eff ? 1 : clamp(1 - 0.5 * (rangeM - eff) / Math.max(1, w.maxRangeM - eff), 0.4, 1);
@@ -488,18 +713,26 @@ function hitProbability(sh, w, rangeM, targetUnit, victimStance, context, los) {
   const moraleFactor = clamp(0.6 + 0.4 * morale / 100, 0.6, 1);
   const marks = shooter?.attributes?.marksmanship;
   const marksFactor = typeof marks === "number" ? clamp(0.7 + 0.6 * marks / 100, 0.7, 1.3) : 1;
-  const cover = typeof context.coverFactor === "number" ? clamp(context.coverFactor, 0.15, 1) : 0.7;
-  const targetCover = typeof targetUnit?.cover === "number" ? clamp(1 - targetUnit.cover, 0.15, 1) : 1;
+  let cover;
+  let targetCover;
+  if (coverProfile) {
+    // Индивидуальное укрытие конкретного бойца.
+    cover = coverProfile.hit;
+    targetCover = typeof context.coverFactor === "number" ? clamp(context.coverFactor, 0.15, 1) : 1;
+  } else {
+    cover = typeof context.coverFactor === "number" ? clamp(context.coverFactor, 0.15, 1) : 0.7;
+    targetCover = typeof targetUnit?.cover === "number" ? clamp(1 - targetUnit.cover, 0.15, 1) : 1;
+  }
   const vis = los && typeof los.visibleFraction === "number" && los.visibleFraction > 0 ? clamp(0.4 + 0.6 * los.visibleFraction, 0.4, 1) : 1;
   const burst = clamp(1 + 0.12 * (w.rounds - 1), 1, 1.8);
   const p = w.baseHit * rangeFactor * stability * exposure * woundPenalty * supPenalty * moraleFactor * marksFactor * cover * targetCover * vis * burst;
   return clamp(p, 0.02, 0.9);
 }
 
-function rollSeverity(rng, w, armorStopped) {
+function rollSeverity(rng, w, armorStopped, coverSeverityMul = 1) {
   const r = rng.next();
   const leth = w.lethality ?? 1;
-  const pSevere = clamp(0.15 * leth + (w.blast ? 0.1 : 0), 0.05, 0.6);
+  const pSevere = clamp(0.15 * leth + (w.blast ? 0.1 : 0), 0.05, 0.6) * coverSeverityMul;
   const pModerate = clamp(0.35 * leth, 0.1, 0.5);
   if (armorStopped) return r < 0.7 ? "light" : "moderate";
   if (r < pSevere) return "severe";
@@ -557,28 +790,89 @@ function damageVehicle(unit, dmg) {
   return next;
 }
 
+const STRUCTURAL_FAIL = /Нет стрелка|по своим|Нет боеспособных|выведена из строя/;
+
 /**
- * Разрешает залп подразделения: каждый боеспособный боец ведёт индивидуальный огонь.
+ * Выбирает для стрелка конкретного живого бойца цели: индивидуальная дистанция,
+ * индивидуальная LOS, приоритет открытых и опасных целей, взвешенный детерминированный выбор.
+ */
+function selectIndividualTarget(sh, w, targetUnit, context, rng) {
+  const pool = (targetUnit.soldiers || []).filter(isAliveTarget);
+  const maxR = maxRangeFor(sh, context);
+  const minR = w.minRangeM ?? 0;
+  const cands = [];
+  let anyInRange = false;
+  let anyTooFar = false;
+  let anyTooClose = false;
+  let anyLosBlocked = false;
+  for (const t of pool) {
+    const d = pairDistance(sh, t, targetUnit, context);
+    if (d > maxR) { anyTooFar = true; continue; }
+    if (d < minR) { anyTooClose = true; continue; }
+    anyInRange = true;
+    const los = checkPairLos(sh, t, targetUnit, context, w);
+    if (!los.hasLOS) { anyLosBlocked = true; continue; }
+    const { cover, source } = resolveSoldierCover(t, targetUnit, context);
+    const exposure = exposureOf(t, targetUnit, cover);
+    const threat = threatOf(t);
+    const rangeScore = clamp(1.2 - d / Math.max(200, maxR) * 0.6, 0.5, 1.2);
+    const vis = typeof los.visibleFraction === "number" && los.visibleFraction > 0 ? clamp(los.visibleFraction, 0.2, 1) : 1;
+    const score = exposure * threat * rangeScore * (0.6 + 0.4 * vis);
+    cands.push({ soldier: t, distM: d, los, cover, coverSource: source, exposure, threat, score, weight: Math.max(1e-4, score) ** 2.2 });
+  }
+  if (!cands.length) {
+    let reason = "no_visible_target";
+    if (pool.length === 0) reason = "no_target";
+    else if (!anyInRange && anyTooFar && !anyTooClose) reason = "out_of_range";
+    else if (!anyInRange && anyTooClose && !anyTooFar) reason = "too_close";
+    else if (anyInRange && anyLosBlocked) reason = "los_blocked";
+    return { chosen: null, reason, candidates: 0, poolSize: pool.length };
+  }
+  const chosen = weightedPick(cands, rng);
+  return { chosen, candidates: cands.length, poolSize: pool.length };
+}
+
+function failedVolley(attackerUnit, check) {
+  return {
+    ok: false,
+    reason: check.reason,
+    rangeM: check.rangeM,
+    shots: [],
+    skipped: [],
+    hits: 0,
+    casualties: [],
+    suppressionDelta: 0,
+    ammoSpent: 0,
+    logEntries: [{ kind: "combat", text: `${attackerUnit?.name || "Отряд"}: ${check.reason}` }],
+  };
+}
+
+/**
+ * Разрешает залп подразделения: каждый боеспособный боец выбирает конкретного живого
+ * видимого бойца цели и ведёт по нему индивидуальный огонь с учётом его личного укрытия.
+ * context.returnFire === true — после залпа уцелевшие бойцы цели ведут ответный огонь.
  * @param {object} attackerUnit
  * @param {object} targetUnit
- * @param {object} [context] { rng, seed, rangeM, coverFactor, hasLos, obstacles, terrain, turn }
+ * @param {object} [context] { rng, seed, rangeM, coverFactor, hasLos, obstacles, terrain, turn, coverBySoldierId, losByPair, returnFire }
  */
 export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
+  const result = resolveOneWayVolley(attackerUnit, targetUnit, context);
+  if (!context.returnFire) return result;
+  const retCtx = { ...context, returnFire: false };
+  if (context.rng) retCtx.rng = context.rng;
+  else retCtx.rng = createRng(`${context.seed ?? 1337}:return`);
+  const ret = resolveOneWayVolley(targetUnit, attackerUnit, retCtx, { returnFire: true });
+  result.returnFire = ret;
+  result.logEntries = [...result.logEntries, ...ret.logEntries];
+  return result;
+}
+
+function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) {
+  const isReturn = Boolean(opts.returnFire);
+  const tag = isReturn ? "Ответный огонь: " : "";
   const check = canSquadEngage(attackerUnit, targetUnit, context);
-  if (!check.ok) {
-    return {
-      ok: false,
-      reason: check.reason,
-      rangeM: check.rangeM,
-      shots: [],
-      skipped: [],
-      hits: 0,
-      casualties: [],
-      suppressionDelta: 0,
-      ammoSpent: 0,
-      logEntries: [{ kind: "combat", text: `${attackerUnit?.name || "Отряд"}: ${check.reason}` }],
-    };
-  }
+  if (!check.ok && STRUCTURAL_FAIL.test(check.reason || "")) return failedVolley(attackerUnit, check);
+  if (!attackerUnit || !targetUnit) return failedVolley(attackerUnit, check);
 
   const rng = context.rng || createRng(context.seed ?? 1337);
   const shooters = buildShooters(attackerUnit);
@@ -605,32 +899,52 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
     if (pool.length === 0 && !vehicleTargetAlive) break;
 
     const w = weaponProfile(sh.weaponId);
-    const dist = shooterRange(sh, targetUnit, context);
-    const distR = Math.round(dist);
-    const name = soldierName(sh.soldier);
+    const unitDist = shooterRange(sh, targetUnit, context);
 
     const why = staticSkip(sh);
-    if (why) { skip(sh, why, dist); continue; }
-    if (dist > maxRangeFor(sh, context)) { skip(sh, "out_of_range", dist); continue; }
-    if (dist < (w.minRangeM ?? 0)) { skip(sh, "too_close", dist); continue; }
+    if (why) { skip(sh, why, unitDist); continue; }
 
-    const from = shooterPos(sh.soldier, sh.unit);
-    const los = checkShooterLos(from, unitAnchor(targetUnit), sh.soldier, targetUnit, context, {
-      shooterId: sh.soldier?.id,
-      observerStance: stanceOf(sh.soldier, sh.unit),
-      observerProfileId: sh.vehicle ? vehicleProfileOf(sh.unit) : "soldier",
-      indirect: w.indirect,
-    });
-    if (!los.hasLOS) { skip(sh, "los_blocked", dist); continue; }
+    let victim = null;
+    let dist;
+    let los;
+    let coverProfile = null;
+    let coverSource = "none";
+    let selection = null;
+
+    if (armor) {
+      // Цель — техника: корпус как единая цель, экипаж внутри брони.
+      dist = pairDistance(sh, null, targetUnit, context);
+      if (dist > maxRangeFor(sh, context)) { skip(sh, "out_of_range", dist); continue; }
+      if (dist < (w.minRangeM ?? 0)) { skip(sh, "too_close", dist); continue; }
+      los = checkPairLos(sh, null, targetUnit, context, w);
+      if (!los.hasLOS) { skip(sh, "los_blocked", dist); continue; }
+      victim = pool.length ? pool[Math.floor(rng.next() * pool.length) % pool.length] : null;
+    } else {
+      selection = selectIndividualTarget(sh, w, targetUnit, context, rng);
+      if (!selection.chosen) {
+        const d = pool.length ? Math.min(...pool.map((t) => pairDistance(sh, t, targetUnit, context))) : unitDist;
+        skip(sh, selection.reason, d);
+        continue;
+      }
+      victim = selection.chosen.soldier;
+      dist = selection.chosen.distM;
+      los = selection.chosen.los;
+      coverProfile = selection.chosen.cover;
+      coverSource = selection.chosen.coverSource;
+    }
+    const distR = Math.round(dist);
+    const name = soldierName(sh.soldier);
 
     const rounds = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, w.rounds) : spendAmmo(sh.soldier, sh.weaponId, w.rounds);
     ammoSpent += rounds;
 
-    // Выбор конкретной цели: боец (или член экипажа) из живых.
-    const victim = pool.length ? pool[Math.floor(rng.next() * pool.length) % pool.length] : null;
     const victimStance = victim ? stanceOf(victim, targetUnit) : "mounted";
-    const pHit = hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los);
+    const pHit = hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile);
     const hit = rng.next() < pHit;
+    const coverMul = coverProfile ? coverProfile.suppression : 1;
+    const sevMul = coverProfile ? coverProfile.severity : 1;
+    const coverId = armor ? "armor" : (coverProfile ? coverProfile.id : null);
+    const coverRu = armor ? "броня" : (coverProfile ? coverProfile.labelRu : "без указанного укрытия");
 
     const shot = {
       shooterId: sh.soldier?.id ?? null,
@@ -639,21 +953,31 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
       weaponLabelRu: w.labelRu,
       rounds,
       rangeM: distR,
+      distM: distR,
       pHit: r3(pHit),
       hit,
+      targetSoldierId: victim?.id ?? null,
+      targetSoldierName: victim ? soldierName(victim) : null,
+      targetCover: coverId,
+      targetCoverSource: armor ? "vehicle" : coverSource,
       victimId: null,
       severity: null,
       result: hit ? "hit" : "miss",
+      returnFire: isReturn,
     };
+    if (selection) {
+      shot.targetScore = r3(selection.chosen.score);
+      shot.visibleCandidates = selection.candidates;
+    }
 
-    const prefix = `${name} (${w.labelRu}, ${distR} м, ${rounds} ${w.kind === "anti_armor" || w.kind === "tank_gun" || w.kind === "frag" ? "выстр." : "патр."})`;
+    const aimedRu = victim ? ` по ${soldierName(victim)} (${distR} м, укрытие: ${coverRu})` : ` по ${targetUnit.name} (${distR} м)`;
+    const prefix = `${tag}${name} (${w.labelRu}, ${distR} м, ${rounds} ${w.kind === "anti_armor" || w.kind === "tank_gun" || w.kind === "frag" ? "выстр." : "патр."})${armor ? "" : aimedRu}`;
 
     if (!hit) {
-      // Промах / близкий разрыв: подавление цели.
-      const sup = w.suppression * 0.6 + (w.blast ? 3 : 0);
+      const sup = (w.suppression * 0.6 + (w.blast ? 3 : 0)) * coverMul;
       suppressionAccum += sup;
-      if (victim) { addSuppression(victim, sup * 0.5); addMoraleLoss(victim, 1); }
-      moraleLossAccum += 1;
+      if (victim) { addSuppression(victim, sup * 0.5); addMoraleLoss(victim, 1 * coverMul); }
+      moraleLossAccum += 1 * coverMul;
       logEntries.push({ kind: "combat", text: `${prefix}: ${w.blast ? "разрыв рядом с целью" : "промах"}, цель подавлена` });
       shots.push(shot);
       continue;
@@ -662,7 +986,6 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
     hits += 1;
 
     if (armor) {
-      // Цель — техника: сравнение пробития оружия и брони.
       const pen = w.penetrationMm ?? 0;
       const penetrates = pen > 0 && pen >= armor.armorMm;
       shot.armorMm = armor.armorMm;
@@ -696,7 +1019,7 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
         shot.victimId = victim.id;
         shot.severity = severity;
         casualties.push({ shooterId: shot.shooterId, victimId: victim.id, victimName: victim.fullName || victim.name || victim.id, severity, location, crew: true });
-        logEntries.push({ kind: "medical", text: `Экипаж ${armor.labelRu}: ${soldierName(victim)} — ${SEV_RU[severity]} ранение (${LOC_RU[location]}), помощь не оказана` });
+        logEntries.push({ kind: "medical", text: `${tag}Экипаж ${armor.labelRu}: ${soldierName(victim)} — ${SEV_RU[severity]} ранение (${LOC_RU[location]}), помощь не оказана` });
       }
       shots.push(shot);
       continue;
@@ -704,16 +1027,15 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
 
     if (!victim) { shots.push(shot); continue; }
 
-    // Пехотная цель: индивидуальная защита (бронежилет) против пробития.
     const bodyArmorMm = typeof victim.armorMm === "number" ? victim.armorMm : (victim.equipment?.armor ? 4 : 0);
     const stopped = w.kind === "small_arms" && bodyArmorMm > (w.penetrationMm ?? 0) && rng.next() < 0.5;
-    const severity = rollSeverity(rng, w, stopped);
+    const severity = rollSeverity(rng, w, stopped, sevMul);
     const location = LOCATIONS[Math.floor(rng.next() * LOCATIONS.length) % LOCATIONS.length];
     applyWound(victim, severity, location, w.blast ? "shrapnel" : "gunshot");
-    addSuppression(victim, 15 + w.suppression);
-    addMoraleLoss(victim, severity === "severe" ? 12 : severity === "moderate" ? 8 : 5);
-    suppressionAccum += w.suppression + 6;
-    moraleLossAccum += 3;
+    addSuppression(victim, (15 + w.suppression) * coverMul);
+    addMoraleLoss(victim, (severity === "severe" ? 12 : severity === "moderate" ? 8 : 5) * coverMul);
+    suppressionAccum += (w.suppression + 6) * coverMul;
+    moraleLossAccum += 3 * coverMul;
     shot.victimId = victim.id;
     shot.severity = severity;
     shot.location = location;
@@ -724,6 +1046,7 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
       victimName: victim.fullName || victim.name || victim.id,
       severity,
       location,
+      targetCover: coverId,
     });
     const vName = victim.fullName || victim.name || victim.id;
     logEntries.push({
@@ -733,8 +1056,13 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
     shots.push(shot);
   }
 
+  if (!check.ok && shots.length === 0) return failedVolley(attackerUnit, check);
+  if (shots.length === 0 && skipped.length > 0 && skipped.every((s) => ["los_blocked", "out_of_range", "too_close", "no_visible_target"].includes(s.reason)) && !check.ok) {
+    return failedVolley(attackerUnit, check);
+  }
+
   for (const sk of skipped) {
-    logEntries.push({ kind: "combat", text: `${sk.shooterName} (${weaponProfile(sk.weaponId).labelRu}${sk.rangeM != null ? `, ${sk.rangeM} м` : ""}): огонь не вёлся — ${SKIP_REASON_RU[sk.reason] || sk.reason}` });
+    logEntries.push({ kind: "combat", text: `${tag}${sk.shooterName} (${weaponProfile(sk.weaponId).labelRu}${sk.rangeM != null ? `, ${sk.rangeM} м` : ""}): огонь не вёлся — ${SKIP_REASON_RU[sk.reason] || sk.reason}` });
   }
 
   const suppressionDelta = Math.min(60, Math.round(suppressionAccum));
@@ -743,20 +1071,20 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
   else if (moraleLossAccum > 0) targetUnit.morale = clamp(100 - moraleLossAccum, 0, 100);
 
   const rangeM = check.rangeM;
-  const summaryText = `${attackerUnit.name} → ${targetUnit.name} (${rangeM} м): ${shots.length} стрелков, ${ammoSpent} патр., попаданий: ${hits}, подавление +${suppressionDelta}%${skipped.length ? `, не вели огонь: ${skipped.length}` : ""}`;
+  const summaryText = `${tag}${attackerUnit.name} → ${targetUnit.name} (${rangeM} м): ${shots.length} стрелков, ${ammoSpent} патр., попаданий: ${hits}, подавление +${suppressionDelta}%${skipped.length ? `, не вели огонь: ${skipped.length}` : ""}`;
   logEntries.unshift({ kind: "combat", text: summaryText });
   for (const c of casualties) {
     if (c.crew) continue;
     const sevRu = SEV_RU[c.severity];
     logEntries.push({
       kind: "medical",
-      text: `Ранение: ${c.victimName} (${targetUnit.name}) — ${sevRu} (${LOC_RU[c.location] || c.location}), помощь не оказана`,
+      text: `${tag}Ранение: ${c.victimName} (${targetUnit.name}) — ${sevRu} (${LOC_RU[c.location] || c.location}), помощь не оказана`,
     });
   }
 
   return {
     ok: true,
-    reason: shots.length ? "Залп выполнен" : "Ни один стрелок не смог вести огонь",
+    reason: shots.length ? (isReturn ? "Ответный огонь выполнен" : "Залп выполнен") : "Ни один стрелок не смог вести огонь",
     rangeM,
     shots,
     skipped,
@@ -765,5 +1093,40 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
     suppressionDelta,
     ammoSpent,
     logEntries,
+  };
+}
+
+/**
+ * Двусторонний огневой контакт: залп стороны A по конкретным бойцам стороны B,
+ * затем ответный огонь уцелевших боеспособных бойцов B по конкретным бойцам A.
+ */
+export function resolveSquadEngagement(unitA, unitB, context = {}) {
+  const baseCtx = { ...context, returnFire: false };
+  const rng = context.rng || createRng(context.seed ?? 1337);
+  const attackerVolley = resolveOneWayVolley(unitA, unitB, { ...baseCtx, rng });
+  const returnFireVolley = resolveOneWayVolley(unitB, unitA, { ...baseCtx, rng }, { returnFire: true });
+  const ammoA = attackerVolley.ammoSpent;
+  const ammoB = returnFireVolley.ammoSpent;
+  const logEntries = [...attackerVolley.logEntries, ...returnFireVolley.logEntries];
+  const shots = [...attackerVolley.shots, ...returnFireVolley.shots];
+  const casualties = [
+    ...attackerVolley.casualties.map((c) => ({ ...c, side: unitB?.side ?? null, unitId: unitB?.id ?? null })),
+    ...returnFireVolley.casualties.map((c) => ({ ...c, side: unitA?.side ?? null, unitId: unitA?.id ?? null, returnFire: true })),
+  ];
+  const summary = `${unitA?.name || "A"} ↔ ${unitB?.name || "B"}: залп A — ${attackerVolley.shots.length} стрелков, ${attackerVolley.hits} попаданий; ответный огонь B — ${returnFireVolley.shots.length} стрелков, ${returnFireVolley.hits} попаданий`;
+  return {
+    ok: attackerVolley.ok || returnFireVolley.ok,
+    contractVersion: SQUAD_COMBAT_CONTRACT_VERSION,
+    rangeM: attackerVolley.rangeM ?? returnFireVolley.rangeM,
+    attackerVolley,
+    defenderVolley: returnFireVolley,
+    initialVolley: attackerVolley,
+    returnFireVolley,
+    shots,
+    wounds: casualties,
+    casualties,
+    ammoSpent: { attacker: ammoA, defender: ammoB, total: ammoA + ammoB },
+    logEntries,
+    summary: { text: summary, attackerShots: attackerVolley.shots.length, returnFireShots: returnFireVolley.shots.length, attackerHits: attackerVolley.hits, returnFireHits: returnFireVolley.hits },
   };
 }
