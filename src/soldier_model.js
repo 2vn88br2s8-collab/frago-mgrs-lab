@@ -2,7 +2,7 @@
 // статусы по словарю лаборатории, снаряжение с IFAK / CLS bag, TCCC-помощь,
 // физическая сущность и тактический знак по оружию в руках.
 import { readFileSync } from "node:fs";
-import { createRng } from "./rng.js";
+import { createRng, hashSeed } from "./rng.js";
 import { describePosition, offsetMeters, latLonToMgrs } from "./mgrs.js";
 import { createPhysicalEntity, computeMass, weaponMapSymbol } from "./physics_model.js";
 
@@ -279,6 +279,8 @@ export function createSoldier(opts = {}) {
     }),
   };
   setPrimaryWeapon(soldier, billet.primaryWeapon);
+  // Тип службы и выучка: без расхода общего потока rng, чтобы прежние seed давали те же ФИО/возраст/звания.
+  assignTraining(soldier, opts.serviceType);
   return soldier;
 }
 
@@ -287,7 +289,8 @@ export function createSoldier(opts = {}) {
 /**
  * generatePlatoon({ side, templateId, anchorMgrs, seed }) — детерминированно.
  */
-export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon", anchorMgrs = "36UUB0129709498", seed = 1 } = {}) {
+export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon", anchorMgrs = "36UUB0129709498", seed = 1, serviceType } = {}) {
+  if (serviceType !== undefined) normalizeServiceType(serviceType);
   const s = sideOf(side);
   const tpl = RANKS.templates[templateId];
   if (!tpl) throw new RangeError(`Unknown templateId: ${templateId}`);
@@ -304,7 +307,7 @@ export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon
   tpl.hq.forEach((billetId, i) => {
     n++;
     const p = offsetMeters(anchor, (i - (tpl.hq.length - 1) / 2) * sp.soldierSpacingM, -sp.hqBehindM);
-    soldiers.push(createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position: p, id: mkId(`hq_${i + 1}`), squadId: "hq" }));
+    soldiers.push(createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position: p, id: mkId(`hq_${i + 1}`), squadId: "hq", serviceType }));
   });
   if (tpl.hq.length) squads.push({ squadId: "hq", titleRu: "Управление взвода", soldierIds: soldiers.map((x) => x.id) });
 
@@ -315,7 +318,7 @@ export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon
       n++;
       const dx = (si - (sqCount - 1) / 2) * sp.squadSeparationM + (bi - (sq.billets.length - 1) / 2) * sp.soldierSpacingM;
       const p = offsetMeters(anchor, dx, 0);
-      const sol = createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position: p, id: mkId(`${sq.squadId}_${bi + 1}`), squadId: sq.squadId });
+      const sol = createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position: p, id: mkId(`${sq.squadId}_${bi + 1}`), squadId: sq.squadId, serviceType });
       soldiers.push(sol);
       ids.push(sol.id);
     });
@@ -351,7 +354,8 @@ export function templateBillets(templateId) {
  * потому что все подразделения используют общие множества usedNames / usedCallsigns.
  * Детерминированно по seed.
  */
-export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0129709498" } = {}) {
+export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0129709498", serviceType } = {}) {
+  if (serviceType !== undefined) normalizeServiceType(serviceType);
   const s = sideOf(side);
   const bn = RANKS.battalions?.[s];
   if (!bn) throw new RangeError(`No battalion composition for side: ${s}`);
@@ -373,7 +377,7 @@ export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0
     const squads = [];
     const mkId = (suffix) => `${s}_battalion_${u.unitId}_${suffix}`;
     const add = (billetId, position, id, squadId) => {
-      const sol = createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position, id, squadId });
+      const sol = createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position, id, squadId, serviceType });
       sol.unitId = u.unitId;
       soldiers.push(sol);
       ids.push(sol.id);
@@ -411,6 +415,465 @@ export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0
     rngState: rng.getState(),
   };
 }
+
+
+// ---------- тип службы и выучка ----------
+//
+// Тип службы: volunteer (доброволец), conscript (срочник), contract (контрактник).
+// "mobilized" (мобилизованный) — совместимое значение: принимается явно и сохраняется как есть;
+// по выучке мобилизованный приравнен к добровольцу.
+//
+// Уровни выучки (trainingScore 0..1):
+//   рядовые / младшие сержанты: база по типу службы conscript < mobilized = volunteer < contract,
+//     плюс небольшая надбавка младшим сержантам (junior_sergeant, sergeant);
+//   старшие сержанты и выше среди сержантского состава (старшина, прапорщик, головний/штаб-/майстер-сержант):
+//     единый повышенный уровень SENIOR_NCO_TRAINING — выше любого рядового/младшего сержанта и ниже офицеров;
+//   офицеры (все офицерские звания ЗСУ и РФ): единый высший уровень OFFICER_TRAINING,
+//     одинаковый для всех офицерских чинов; офицер владеет всем оружием подчинённых
+//     (proficientWithAllSubordinateWeapons = true).
+//
+// Множители modifiers:
+//   oodaSecMult            — множитель времени реакции OODA: меньше = быстрее;
+//   accuracyMult           — множитель точности: больше = точнее;
+//   digSpeedMult           — множитель скорости отрывки: больше = быстрее;
+//   suppressionResistMult  — множитель устойчивости к подавлению: больше = устойчивее;
+//   tcccSpeedMult          — множитель скорости оказания TCCC-помощи: больше = быстрее (как digSpeedMult).
+
+export const SERVICE_TYPES = Object.freeze(["volunteer", "conscript", "contract"]);
+export const SERVICE_TYPE_ALIASES = Object.freeze(["mobilized"]);
+export const SERVICE_TYPE_LABELS = Object.freeze({
+  volunteer: "доброволец",
+  conscript: "срочник",
+  contract: "контрактник",
+  mobilized: "мобилизованный",
+});
+
+export const TRAINING_LEVELS = Object.freeze(["novice", "regular", "experienced", "veteran", "elite"]);
+export const TRAINING_LEVEL_LABELS = Object.freeze({
+  novice: "начальная",
+  regular: "базовая",
+  experienced: "хорошая",
+  veteran: "высокая (старший сержантский состав)",
+  elite: "высшая (офицерская)",
+});
+
+/** Базовая выучка рядового по типу службы. */
+export const SERVICE_TYPE_BASE_TRAINING = Object.freeze({
+  conscript: 0.3,
+  mobilized: 0.45,
+  volunteer: 0.45,
+  contract: 0.62,
+});
+/** Надбавка младшим сержантам (младший сержант, сержант). */
+export const JUNIOR_SERGEANT_TRAINING_BONUS = 0.06;
+export const SENIOR_NCO_TRAINING = Object.freeze({ tier: "veteran", score: 0.82 });
+export const OFFICER_TRAINING = Object.freeze({ tier: "elite", score: 0.95 });
+
+const SENIOR_NCO_RANK_IDS = new Set([
+  "senior_sergeant", "chief_sergeant", "staff_sergeant", "master_sergeant", "sergeant_major",
+  "starshina", "praporshchik", "senior_praporshchik",
+]);
+const JUNIOR_SERGEANT_RANK_IDS = new Set(["junior_sergeant", "sergeant", "corporal"]);
+const OFFICER_RANK_IDS = new Set([
+  "junior_lieutenant", "lieutenant", "senior_lieutenant", "captain", "major",
+  "lieutenant_colonel", "colonel", "brigadier_general", "major_general", "lieutenant_general", "general",
+]);
+
+function lookupRank(soldier) {
+  const rankId = soldier?.rankId;
+  if (!rankId) return null;
+  const side = soldier?.side;
+  if (side === "zsu" || side === "rf") {
+    const r = RANKS.sides[side].ranks.find((x) => x.rankId === rankId);
+    if (r) return r;
+  }
+  for (const s of ["zsu", "rf"]) {
+    const r = RANKS.sides[s].ranks.find((x) => x.rankId === rankId);
+    if (r) return r;
+  }
+  return null;
+}
+
+/**
+ * Категория выучки по званию: "officer" | "senior_nco" | "junior_sergeant" | "enlisted".
+ * Работает и для синтетических объектов { rankId } / { rankTitleRu } / { rankCategory }.
+ */
+export function trainingRankGroup(soldier) {
+  const rankId = String(soldier?.rankId ?? "");
+  const info = lookupRank(soldier);
+  const category = info?.category ?? soldier?.rankCategory ?? null;
+  const title = String(info?.rankTitleRu ?? soldier?.rankTitleRu ?? soldier?.rank ?? "").toLowerCase();
+  const code = String(info?.rankCode ?? soldier?.rankCode ?? "");
+  if (category === "officer" || OFFICER_RANK_IDS.has(rankId) || /^OF-/.test(code) || /лейтенант|капитан|майор|полковник|генерал/.test(title)) {
+    return "officer";
+  }
+  if (SENIOR_NCO_RANK_IDS.has(rankId) || category === "warrant"
+    || /старший сержант|головний сержант|главный сержант|штаб-сержант|майстер-сержант|мастер-сержант|старшина|прапорщик/.test(title)) {
+    return "senior_nco";
+  }
+  if (JUNIOR_SERGEANT_RANK_IDS.has(rankId) || /младший сержант|^сержант$|капрал/.test(title)) return "junior_sergeant";
+  return "enlisted";
+}
+
+/** Проверяет тип службы; возвращает его без изменений. Бросает RangeError для неизвестного значения. */
+export function normalizeServiceType(serviceType) {
+  if (SERVICE_TYPES.includes(serviceType) || SERVICE_TYPE_ALIASES.includes(serviceType)) return serviceType;
+  throw new RangeError("Unknown serviceType: " + JSON.stringify(serviceType) + " (expected one of " + [...SERVICE_TYPES, ...SERVICE_TYPE_ALIASES].join(", ") + ")");
+}
+
+// Веса назначения типа службы рядовым и младшим сержантам: [conscript, volunteer, contract].
+const SPECIALIST_BILLETS = new Set([
+  "sniper", "scout_sniper", "driver_mechanic", "gunner_operator", "btr_driver", "atgm_crew", "manpads_crew",
+  "scout", "senior_scout", "scout_machine_gunner", "scout_radiotelephonist", "vehicle_commander_bmp", "vehicle_commander_btr",
+]);
+function serviceWeights(soldier, group) {
+  if (group === "junior_sergeant") return [0.15, 0.3, 0.55];
+  if (SPECIALIST_BILLETS.has(soldier?.billetId) || String(soldier?.squadId ?? "").startsWith("recon")) return [0.25, 0.4, 0.35];
+  return [0.4, 0.35, 0.25];
+}
+
+/** Детерминированный тип службы: старший сержант и выше — контрактники; остальные — по роли и личности. */
+export function assignServiceType(soldier, explicit) {
+  if (explicit !== undefined && explicit !== null) return normalizeServiceType(explicit);
+  const group = trainingRankGroup(soldier);
+  if (group === "officer" || group === "senior_nco") return "contract";
+  const key = [soldier?.side, soldier?.billetId, soldier?.rankId, soldier?.fullName, soldier?.callsign, soldier?.age].join("|");
+  const u = hashSeed("service|" + key) / 4294967296;
+  const [pc, pv] = serviceWeights(soldier, group);
+  if (u < pc) return "conscript";
+  if (u < pc + pv) return "volunteer";
+  return "contract";
+}
+
+function r3t(v) { return Math.round(v * 1000) / 1000; }
+
+function modifiersForScore(score) {
+  return {
+    oodaSecMult: r3t(1.4 - 0.6 * score),
+    accuracyMult: r3t(0.75 + 0.45 * score),
+    digSpeedMult: r3t(0.7 + 0.55 * score),
+    suppressionResistMult: r3t(0.7 + 0.5 * score),
+    tcccSpeedMult: r3t(0.7 + 0.55 * score),
+  };
+}
+
+function tierForScore(score) {
+  if (score < 0.38) return "novice";
+  if (score < 0.56) return "regular";
+  return "experienced";
+}
+
+/**
+ * computeSoldierTraining(soldier) — чистая функция.
+ * Возвращает { serviceType, serviceTypeLabel, trainingTier, trainingLabel, trainingScore,
+ *   rankGroup, proficientWithAllSubordinateWeapons, modifiers }.
+ */
+export function computeSoldierTraining(soldier) {
+  const s = soldier ?? {};
+  const group = trainingRankGroup(s);
+  let serviceType;
+  if (s.serviceType !== undefined && s.serviceType !== null) serviceType = normalizeServiceType(s.serviceType);
+  else serviceType = assignServiceType(s);
+  let score;
+  let tier;
+  if (group === "officer") {
+    score = OFFICER_TRAINING.score;
+    tier = OFFICER_TRAINING.tier;
+  } else if (group === "senior_nco") {
+    score = SENIOR_NCO_TRAINING.score;
+    tier = SENIOR_NCO_TRAINING.tier;
+  } else {
+    score = SERVICE_TYPE_BASE_TRAINING[serviceType] + (group === "junior_sergeant" ? JUNIOR_SERGEANT_TRAINING_BONUS : 0);
+    score = r3t(Math.min(score, SENIOR_NCO_TRAINING.score - 0.1));
+    tier = tierForScore(score);
+  }
+  return {
+    serviceType,
+    serviceTypeLabel: SERVICE_TYPE_LABELS[serviceType],
+    trainingTier: tier,
+    trainingLabel: TRAINING_LEVEL_LABELS[tier],
+    trainingScore: score,
+    rankGroup: group,
+    proficientWithAllSubordinateWeapons: group === "officer",
+    modifiers: modifiersForScore(score),
+  };
+}
+
+/** Записывает поля типа службы и выучки на объект бойца (JSON-сериализуемо). */
+export function assignTraining(soldier, explicitServiceType) {
+  soldier.serviceType = assignServiceType(soldier, explicitServiceType);
+  const t = computeSoldierTraining(soldier);
+  soldier.serviceTypeLabel = t.serviceTypeLabel;
+  soldier.trainingTier = t.trainingTier;
+  soldier.trainingLabel = t.trainingLabel;
+  soldier.trainingScore = t.trainingScore;
+  soldier.trainingModifiers = { ...t.modifiers };
+  soldier.proficientWithAllSubordinateWeapons = t.proficientWithAllSubordinateWeapons;
+  return soldier;
+}
+
+function weaponIdOf(w) {
+  if (w === null || w === undefined) return null;
+  if (typeof w === "string") return w;
+  if (typeof w === "object") return w.weaponId ?? w.id ?? null;
+  return null;
+}
+
+/** Собственное закреплённое оружие бойца (основное, дополнительное, weaponId). */
+export function ownWeaponIds(soldier) {
+  const out = new Set();
+  const eq = soldier?.equipment ?? {};
+  for (const w of [eq.primaryWeapon, eq.secondaryWeapon, soldier?.weaponId, soldier?.primaryWeapon, soldier?.combat?.weaponId]) {
+    const id = weaponIdOf(w);
+    if (id) out.add(id);
+  }
+  if (out.size === 0 && soldier?.billetId && RANKS.billets[soldier.billetId]?.primaryWeapon) out.add(RANKS.billets[soldier.billetId].primaryWeapon);
+  return out;
+}
+
+function unitWeaponSet(unitWeapons) {
+  if (unitWeapons === undefined || unitWeapons === null) return null;
+  const list = unitWeapons instanceof Set ? [...unitWeapons] : Array.isArray(unitWeapons) ? unitWeapons : [unitWeapons];
+  const out = new Set();
+  for (const w of list) {
+    const id = weaponIdOf(w);
+    if (id) out.add(id);
+  }
+  return out;
+}
+
+/**
+ * canOperateWeaponWithoutPenalty(soldier, weaponId, unitWeapons) — чистая функция.
+ * Офицер: true для своего оружия и любого оружия из unitWeapons; если unitWeapons не задан — true для любого оружия;
+ *   если unitWeapons задан и weaponId не входит в него и не является своим — false.
+ * Не офицер: true только для своего закреплённого оружия.
+ * unitWeapons — Array, Set или не задан; элементы — строки weaponId или объекты { weaponId }.
+ */
+export function canOperateWeaponWithoutPenalty(soldier, weaponId, unitWeapons) {
+  const wid = weaponIdOf(weaponId);
+  if (!wid) return false;
+  const own = ownWeaponIds(soldier);
+  if (own.has(wid)) return true;
+  const officer = trainingRankGroup(soldier) === "officer" || soldier?.proficientWithAllSubordinateWeapons === true;
+  if (!officer) return false;
+  const set = unitWeaponSet(unitWeapons);
+  if (set === null) return true;
+  return set.has(wid);
+}
+
+// ---------- OODA подразделения ----------
+
+export const DEFAULT_BASE_OODA_SEC = 14;
+export const OODA_COMMANDER_LOST_MULT = 1.35;
+export const OODA_NO_EFFECTIVE_SOLDIERS_MULT = 1.5;
+/** Подготовленность позиции: меньше = быстрее реакция. */
+export const OODA_POSITION_MULT = Object.freeze({ ambush: 0.7, prepared: 0.8, dug_in: 0.85, hasty: 0.93, none: 1 });
+/** Состояние развёртывания: deployed / prepared < stationary < on_the_move / moving. */
+export const OODA_DEPLOYMENT_MULT = Object.freeze({
+  deployed: 0.8, prepared: 0.8,
+  stationary: 1, halted: 1,
+  on_the_move: 1.3, moving: 1.3,
+});
+/** Управление огнём: radar_fcs < fcs < manual. */
+export const OODA_FIRE_CONTROL_MULT = Object.freeze({ radar_fcs: 0.7, fcs: 0.85, manual: 1 });
+export const OODA_FATIGUE_MAX_PENALTY = 0.5; // при усталости 1.0 время ×1.5
+export const OODA_COMMS_MAX_PENALTY = 0.6;   // при качестве связи 0 время ×1.6
+
+const COMMANDER_RE = /(leader|commander|командир|sergeant_major)/i;
+const COMMANDER_BILLETS = new Set(["platoon_sergeant", "company_sergeant", "battalion_sergeant_major"]);
+
+function isCommanderSoldier(s) {
+  if (!s || typeof s !== "object") return false;
+  if (s.isCommander === true || s.commander === true) return true;
+  const b = String(s.billetId ?? "");
+  if (COMMANDER_BILLETS.has(b)) return true;
+  return COMMANDER_RE.test(b) || COMMANDER_RE.test(String(s.role ?? "")) || COMMANDER_RE.test(String(s.billetTitleRu ?? ""));
+}
+
+function isDeadSoldier(s) {
+  if (!s) return true;
+  if (s.alive === false || s.isAlive === false || s.dead === true || s.kia === true) return true;
+  const st = s.statuses || s.medical || {};
+  const tags = [s.status, s.tcccStatus, s.casualtyStatus, st.casualtyStatus, st.consciousness, s.consciousness, st.woundLevel]
+    .filter((x) => typeof x === "string").map((x) => x.toLowerCase());
+  return tags.some((t) => t === "dead" || t === "kia" || t === "killed");
+}
+
+function isCombatEffective(s) {
+  if (isDeadSoldier(s)) return false;
+  if (s.incapacitated === true) return false;
+  const st = s.statuses || s.medical || {};
+  const cons = st.consciousness ?? s.consciousness;
+  if (cons === "unconscious") return false;
+  const cs = String(st.casualtyStatus ?? s.casualtyStatus ?? "").toLowerCase();
+  if (cs === "wounded_incapacitated" || cs === "incapacitated" || cs === "evacuated") return false;
+  const wl = st.woundLevel ?? s.woundLevel;
+  if (wl === "severe") return false;
+  const ce = st.combatEffectiveness ?? s.combatEffectiveness;
+  if (typeof ce === "number" && ce <= 0) return false;
+  return true;
+}
+
+/** Собирает бойцов из разных форм подразделения: массив, { soldiers }, { members }, взвод { squads, hq }, { units }. */
+export function collectUnitSoldiers(unit) {
+  const out = [];
+  const seen = new Set();
+  const push = (s) => {
+    if (!s || typeof s !== "object" || seen.has(s)) return;
+    seen.add(s);
+    out.push(s);
+  };
+  const looksLikeSoldier = (o) => o && typeof o === "object" && !Array.isArray(o)
+    && (o.billetId !== undefined || o.rankId !== undefined || o.statuses !== undefined || o.fullName !== undefined
+      || o.serviceType !== undefined || o.trainingScore !== undefined);
+  const walk = (u, depth) => {
+    if (!u || depth > 6) return;
+    if (Array.isArray(u)) {
+      for (const x of u) {
+        if (looksLikeSoldier(x)) push(x);
+        else walk(x, depth + 1);
+      }
+      return;
+    }
+    if (typeof u !== "object") return;
+    let nested = false;
+    for (const key of ["soldiers", "members"]) {
+      if (Array.isArray(u[key])) {
+        nested = true;
+        for (const x of u[key]) { if (looksLikeSoldier(x)) push(x); }
+      }
+    }
+    if (u.hq && typeof u.hq === "object") { nested = true; walk(u.hq, depth + 1); }
+    for (const key of ["squads", "units", "subunits"]) {
+      if (Array.isArray(u[key])) {
+        for (const x of u[key]) {
+          if (x && typeof x === "object" && (Array.isArray(x.soldiers) || Array.isArray(x.members) || looksLikeSoldier(x))) {
+            nested = true;
+            walk(x, depth + 1);
+          }
+        }
+      }
+    }
+    if (!nested && looksLikeSoldier(u)) push(u);
+  };
+  walk(unit, 0);
+  return out;
+}
+
+function norm01(v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) return null;
+  const x = v > 1 ? v / 100 : v;
+  return clamp(x, 0, 1);
+}
+
+function positionMultiplier(unit, ctx) {
+  let best = 1;
+  const consider = (key) => {
+    if (typeof key !== "string") return;
+    const k = key.toLowerCase();
+    const map = {
+      ambush: "ambush", hold_fire_ambush: "ambush",
+      prepared: "prepared", prepared_defense: "prepared", overhead_cover: "prepared", dugout: "prepared",
+      dug_in: "dug_in", standing_trench: "dug_in", trench: "dug_in",
+      hasty: "hasty",
+    };
+    const m = OODA_POSITION_MULT[map[k]];
+    if (m !== undefined && m < best) best = m;
+  };
+  if (ctx.ambush === true || unit?.ambush === true) consider("ambush");
+  if (ctx.prepared === true || unit?.prepared === true) consider("prepared");
+  if (ctx.dugIn === true || ctx.dug_in === true || unit?.dugIn === true) consider("dug_in");
+  for (const v of [ctx.stance, ctx.positionState, ctx.position, unit?.stance, unit?.positionState, unit?.posture, unit?.fortificationStage]) consider(v);
+  const f = ctx.fortification ?? unit?.fortification;
+  if (typeof f === "string") consider(f);
+  else if (f && typeof f === "object") { consider(f.stage); consider(f.id); }
+  return best;
+}
+
+function deploymentMultiplier(unit, ctx) {
+  const v = ctx.deploymentState ?? unit?.deploymentState;
+  if (typeof v !== "string") return 1;
+  return OODA_DEPLOYMENT_MULT[v.toLowerCase()] ?? 1;
+}
+
+function fireControlMultiplier(unit, ctx) {
+  const v = ctx.fireControl ?? unit?.fireControl;
+  if (typeof v === "string") return OODA_FIRE_CONTROL_MULT[v.toLowerCase()] ?? 1;
+  if (v && typeof v === "object" && typeof v.type === "string") return OODA_FIRE_CONTROL_MULT[v.type.toLowerCase()] ?? 1;
+  return 1;
+}
+
+function fatigueFraction(unit, ctx, effective) {
+  const direct = norm01(ctx.fatigue) ?? norm01(unit?.fatigue);
+  if (direct !== null) return direct;
+  const vals = effective.map((s) => norm01(s.statuses?.fatigue ?? s.fatigue)).filter((x) => x !== null);
+  if (!vals.length) return 0;
+  return vals.reduce((a, b) => a + b, 0) / vals.length;
+}
+
+function commsFraction(unit, ctx) {
+  for (const c of [ctx.commsQuality, unit?.commsQuality, unit?.comms?.quality]) {
+    if (typeof c === "number" && Number.isFinite(c)) return clamp(c, 0, 1);
+  }
+  const status = unit?.comms?.status;
+  if (status === "lost") return 0;
+  if (status === "degraded") return 0.5;
+  return 1;
+}
+
+function trainingOodaMult(s) {
+  if (s.rankId === undefined && s.serviceType === undefined && typeof s.trainingModifiers?.oodaSecMult === "number") {
+    return s.trainingModifiers.oodaSecMult;
+  }
+  return computeSoldierTraining(s).modifiers.oodaSecMult;
+}
+
+/**
+ * computeUnitOodaSeconds(unit, ctx = {}) — время реакции OODA подразделения в секундах (конечное, > 0).
+ *
+ * unit: массив бойцов | { soldiers } | { members } | взвод { soldiers, squads, hq } | батальон { units } | один боец.
+ * ctx (те же поля читаются с unit, если в ctx не заданы):
+ *   baseOodaSec       — базовая величина, по умолчанию DEFAULT_BASE_OODA_SEC = 14 с;
+ *   stance / positionState / ambush / dugIn / prepared / fortification — подготовленность позиции;
+ *   deploymentState   — "deployed" | "prepared" | "stationary" | "halted" | "on_the_move" | "moving";
+ *   fireControl       — "radar_fcs" | "fcs" | "manual";
+ *   fatigue           — 0..1 (значения > 1 трактуются как шкала 0..100, как statuses.fatigue);
+ *   commsQuality      — 0..1, по умолчанию 1;
+ *   commanderAlive    — явное указание наличия боеспособного командира (true/false).
+ * Итог = base × средняя выучка боеспособных × командир × позиция × развёртывание × СУО × усталость × связь.
+ */
+export function computeUnitOodaSeconds(unit, ctx = {}) {
+  const c = ctx ?? {};
+  const all = collectUnitSoldiers(unit);
+  const effective = all.filter(isCombatEffective);
+  const base = typeof c.baseOodaSec === "number" && c.baseOodaSec > 0 ? c.baseOodaSec : DEFAULT_BASE_OODA_SEC;
+
+  let trainMult;
+  if (effective.length) trainMult = effective.reduce((a, s) => a + trainingOodaMult(s), 0) / effective.length;
+  else trainMult = OODA_NO_EFFECTIVE_SOLDIERS_MULT;
+
+  const commanders = all.filter(isCommanderSoldier);
+  let commanderOk;
+  if (typeof c.commanderAlive === "boolean") commanderOk = c.commanderAlive;
+  else if (unit && !Array.isArray(unit) && unit.commanderKia === true) commanderOk = false;
+  else if (commanders.length) commanderOk = commanders.some(isCombatEffective);
+  else commanderOk = false;
+  const cmdMult = commanderOk ? 1 : OODA_COMMANDER_LOST_MULT;
+
+  const u = unit && !Array.isArray(unit) && typeof unit === "object" ? unit : null;
+  const posMult = positionMultiplier(u, c);
+  const depMult = deploymentMultiplier(u, c);
+  const fcMult = fireControlMultiplier(u, c);
+  const fat = fatigueFraction(u, c, effective);
+  const fatMult = 1 + OODA_FATIGUE_MAX_PENALTY * fat;
+  const cq = commsFraction(u, c);
+  const commsMult = 1 + OODA_COMMS_MAX_PENALTY * (1 - cq);
+
+  let sec = base * trainMult * cmdMult * posMult * depMult * fcMult * fatMult * commsMult;
+  if (!Number.isFinite(sec) || sec <= 0) sec = base;
+  return Math.round(sec * 100) / 100;
+}
+
 
 // ---------- ранения и помощь ----------
 
