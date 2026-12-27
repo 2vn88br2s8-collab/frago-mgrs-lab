@@ -1,0 +1,394 @@
+// tests/mgrs_card_roster.test.mjs — Волна 2 (@FRAGO): карточка подразделения, личный состав,
+// IFAK/CLS, телеметрия шапки и журнал боя (ui/mgrs_card_roster.js).
+// Чистая логика проверяется в Node; DOM-рендер и клики — в headless Chrome на 390×844 и 1280×800.
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import * as roster from "../ui/mgrs_card_roster.js";
+import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
+import { getSoilAtLatLon } from "../src/theater_soil_map.js";
+import { latLonToMgrs } from "../src/mgrs.js";
+import { createRng } from "../src/rng.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let passed = 0;
+const failures = [];
+function check(cond, msg) {
+  if (cond) { passed += 1; console.log("  PASS  " + msg); }
+  else { failures.push(msg); console.log("  FAIL  " + msg); }
+}
+
+// ---------------------------------------------------------------- минимальный DOM для Node
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  toggle(c, force) { const on = force === undefined ? !this.set.has(c) : !!force; if (on) this.set.add(c); else this.set.delete(c); return on; }
+  contains(c) { return this.set.has(c); }
+}
+class FakeEl {
+  constructor(name) { this.name = name; this.textContent = ""; this.title = ""; this.dataset = {}; this.classList = new FakeClassList(); this.innerHTML = ""; }
+  querySelectorAll() { return []; }
+}
+function fakeRoot() {
+  const els = {};
+  for (const n of ["scenario", "turn", "time", "phase", "sideDot", "weather", "layer"]) els[n] = new FakeEl(n);
+  return { els, querySelector: (sel) => { const m = /\[data-tt="([^"]+)"\]/.exec(sel); return m ? els[m[1]] || null : null; } };
+}
+
+console.log("[contract]");
+check(roster.CARD_ROSTER_CONTRACT_VERSION === "1.0.0", "CARD_ROSTER_CONTRACT_VERSION === 1.0.0");
+for (const fn of ["renderHeaderTelemetry", "renderUnitCardSummary", "renderUnitCardRoster", "renderBattleLog"]) {
+  check(typeof roster[fn] === "function", "export " + fn + " is a function");
+}
+
+console.log("[renderHeaderTelemetry]");
+{
+  const lat = 50.6025, lon = 30.1895;
+  const soil = getSoilAtLatLon(lat, lon);
+  const mgrs = latLonToMgrs(lat, lon, 1);
+  const state = { scenarioName: "Гостомель · AO (MGRS)", turn: 3, maxTurns: 33, clock: "11:24", phaseLabel: "Планирование: ЗСУ", activeSide: "zsu", activeMgrs: "36UUB0000000000", season: "wet_rasputitsa" };
+  const root = fakeRoot();
+  roster.renderHeaderTelemetry({ root, state, viewport: { scaleLabel: "1:25 000", centerLat: 50.61, centerLon: 30.2 }, cursorWorld: { lat, lon, mgrs, soil } });
+  check(root.els.weather.textContent === "MGRS " + mgrs, "live MGRS from cursorWorld: " + root.els.weather.textContent);
+  check(root.els.layer.textContent.includes(soil.soilClassRu), "soil class from theater_soil_map: " + root.els.layer.textContent);
+  const wetInf = Math.round(soil.trafficability.wet_rasputitsa.infantry * 100);
+  check(root.els.layer.textContent.includes("Распутица") && root.els.layer.textContent.includes(wetInf + "%"), "seasonal passability (wet_rasputitsa, infantry " + wetInf + "%)");
+  check(root.els.layer.textContent.includes("1:25 000") && root.els.layer.textContent.includes("2D"), "layer and scale in chip");
+  check(root.els.turn.textContent === "Ход 3/33" && root.els.time.textContent === "11:24", "turn and time");
+
+  const dry = fakeRoot();
+  roster.renderHeaderTelemetry({ root: dry, state: { ...state, season: "dry" }, viewport: { scaleLabel: "1:50 000" }, cursorWorld: { lat, lon, mgrs, soil } });
+  const dryInf = Math.round(soil.trafficability.dry.infantry * 100);
+  check(dry.els.layer.textContent.includes("Сухо") && dry.els.layer.textContent.includes(dryInf + "%") && dry.els.layer.textContent.includes("1:50 000"), "season switch changes passability (dry " + dryInf + "%)");
+
+  const nul = fakeRoot();
+  roster.renderHeaderTelemetry({ root: nul, state, viewport: { scaleLabel: "1:25 000", centerLat: lat, centerLon: lon }, cursorWorld: null });
+  check(nul.els.weather.textContent === "MGRS " + mgrs && nul.els.weather.dataset.source === "center", "null cursorWorld falls back to viewport center: " + nul.els.weather.textContent);
+  check(nul.els.layer.textContent.includes(soil.soilClassRu), "null cursorWorld still resolves soil");
+
+  const act = fakeRoot();
+  roster.renderHeaderTelemetry({ root: act, state: { ...state, activeMgrs: mgrs }, viewport: null, cursorWorld: null });
+  check(act.els.weather.textContent === "MGRS " + mgrs && act.els.layer.textContent.includes(soil.soilClassRu), "null cursorWorld and no viewport falls back to state.activeMgrs");
+
+  let threw = false;
+  try { roster.renderHeaderTelemetry({}); roster.renderHeaderTelemetry(); roster.renderHeaderTelemetry({ root: fakeRoot(), state, cursorWorld: { lat: NaN } }); } catch (_) { threw = true; }
+  check(!threw, "missing root/state/invalid cursor do not throw");
+}
+
+console.log("[renderUnitCardSummary]");
+const zsu = generatePlatoon({ side: "zsu", templateId: "mechanized_platoon", anchorMgrs: "36UUB0129709498", seed: 101 });
+const rf = generatePlatoon({ side: "rf", templateId: "mechanized_platoon", anchorMgrs: "36UUB0149709498", seed: 202 });
+const mkUnit = (id, name, side, soldiers) => ({ id, name, shortName: name, side, mgrs: "36UUB0129709498", soilLabel: "суглинок", suppression: 0, ammoPct: 100, soldiers });
+{
+  const unit = mkUnit("zsu_1sq", "1-е мех. отделение (ЗСУ)", "zsu", zsu.soldiers.slice(0, 8));
+  const s = roster.renderUnitCardSummary(unit, {});
+  check(s.name === unit.name, "summary name");
+  check(s.sideLabel.startsWith("ЗСУ"), "summary side ZSU: " + s.sideLabel);
+  check(s.statusKey === "ready" && s.statusLabel === "ГОТОВ", "summary status ready");
+  check(/<svg/.test(s.symbolHtml) && /data-affiliation="friendly"/.test(s.symbolHtml), "summary APP-6D SVG sign (friendly)");
+  for (const [k, label] of [["readiness", "Готовн."], ["ammo", "БК"], ["morale", "Мораль"], ["fuel", "Топливо"]]) {
+    check(s.barsHtml.includes('data-kind="' + k + '"') && s.barsHtml.includes(label), "bar " + k);
+  }
+  check(/data-kind="fuel" data-level="na"/.test(s.barsHtml) && s.barsHtml.includes("н/д"), "fuel N/A for foot infantry");
+
+  const r = roster.renderUnitCardSummary(mkUnit("rf_1sq", "1-я штурм. группа (РФ)", "rf", rf.soldiers.slice(0, 8)), {});
+  check(r.sideLabel.startsWith("РФ") && /data-affiliation="hostile"/.test(r.symbolHtml), "RF side label and hostile sign");
+
+  const veh = roster.renderUnitCardSummary({ ...unit, fuelPct: 62 }, {});
+  check(veh.barsHtml.includes('data-kind="fuel" data-level="mid"') && veh.barsHtml.includes("62%"), "fuel bar for vehicle with fuelPct");
+
+  inflictWound(unit.soldiers[1], { severity: "moderate", location: "leg" });
+  const w = roster.renderUnitCardSummary(unit, {});
+  check(w.statusKey === "suppressed" && /РАН\. 1/.test(w.statusLabel), "wounded status from statuses.woundLevel: " + w.statusLabel);
+  check(w.metrics.readinessPct < 100, "readiness drops with wounded soldier (" + w.metrics.readinessPct + "%)");
+
+  const evil = roster.renderUnitCardSummary({ ...unit, shortName: "<b>x</b>", symbolKey: "nope", profileId: "nope" }, {});
+  check(!evil.symbolHtml.includes("<b>x</b>"), "summary escapes fallback label");
+}
+
+// ---------------------------------------------------------------- headless Chrome
+function contentType(file) {
+  if (file.endsWith(".html")) return "text/html; charset=utf-8";
+  if (file.endsWith(".js") || file.endsWith(".mjs")) return "text/javascript; charset=utf-8";
+  if (file.endsWith(".css")) return "text/css; charset=utf-8";
+  if (file.endsWith(".json")) return "application/json; charset=utf-8";
+  if (file.endsWith(".svg")) return "image/svg+xml";
+  return "application/octet-stream";
+}
+const server = http.createServer((req, res) => {
+  const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+  const rel = urlPath === "/" ? "/index.html" : urlPath;
+  const file = path.normalize(path.join(ROOT, rel));
+  if (!file.startsWith(ROOT)) { res.writeHead(403); res.end(); return; }
+  fs.readFile(file, (err, buf) => {
+    if (err) { res.writeHead(404); res.end("not found"); return; }
+    res.writeHead(200, { "content-type": contentType(file) });
+    res.end(buf);
+  });
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const baseUrl = `http://127.0.0.1:${server.address().port}/index.html`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function withChrome(label, width, height, fn) {
+  const cdpPort = 9700 + (process.pid % 150) + (width === 390 ? 1 : 2);
+  const profile = `/tmp/chrome-mgrs-roster-${process.pid}-${width}`;
+  const chrome = spawn("google-chrome", ["--headless=new", "--no-sandbox", "--disable-gpu", `--remote-debugging-port=${cdpPort}`, `--window-size=${width},${height}`, `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore" });
+  let ws;
+  try {
+    let page = null;
+    for (let i = 0; i < 60 && !page; i++) {
+      try { page = (await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json()).find((t) => t.type === "page") || null; } catch {}
+      if (!page) await sleep(150);
+    }
+    if (!page) throw new Error("Chrome CDP did not start for " + label);
+    ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+    let id = 0;
+    const pending = new Map();
+    const errors = [];
+    ws.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+      if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails?.exception?.description || m.params.exceptionDetails?.text);
+    };
+    const send = (method, params = {}) => new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+    const evalJs = async (expression) => {
+      const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (r.result?.exceptionDetails) throw new Error("Eval error: " + (r.result.exceptionDetails.exception?.description || r.result.exceptionDetails.text));
+      return r.result?.result?.value;
+    };
+    await send("Runtime.enable");
+    await send("Page.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width <= 600 });
+    await send("Page.navigate", { url: baseUrl });
+    let ready = false;
+    for (let i = 0; i < 40 && !ready; i++) { await sleep(150); ready = await evalJs("Boolean(window.__MGRS_APP__)"); }
+    if (!ready) throw new Error("__MGRS_APP__ not ready on " + label);
+    await sleep(300);
+    await fn(evalJs, label);
+    check(errors.length === 0, label + ": no page exceptions" + (errors.length ? ": " + errors.join(" | ") : ""));
+  } finally {
+    if (ws) try { ws.close(); } catch {}
+    chrome.kill("SIGKILL");
+    fs.rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+// Сценарий в браузере: строит подразделение с медиком, наносит ранения разных степеней и рендерит карточку.
+const SETUP = `(async () => {
+  const R = await import('/ui/mgrs_card_roster.js');
+  const SM = await import('/src/soldier_model.js');
+  const RNG = await import('/src/rng.js');
+  const p = SM.generatePlatoon({ side: 'zsu', templateId: 'mechanized_platoon', anchorMgrs: '36UUB0129709498', seed: 101 });
+  const soldiers = p.soldiers.slice(0, 8);
+  const recon = p.soldiers.slice(8, 13);
+  const unit = { id: 'zsu_1sq', name: '1-е мех. отделение (ЗСУ)', side: 'zsu', mgrs: '36UUB0129709498', soilLabel: 'суглинок', suppression: 0, ammoPct: 100, soldiers };
+  const reconUnit = { id: 'zsu_recon', name: 'Разведгруппа (ЗСУ)', side: 'zsu', mgrs: '36UUB0130009500', soldiers: recon };
+  SM.inflictWound(soldiers[1], { severity: 'light', location: 'arm', woundType: 'shrapnel' });
+  SM.inflictWound(soldiers[2], { severity: 'moderate', location: 'leg' });
+  SM.inflictWound(soldiers[3], { severity: 'severe', location: 'torso' });
+  SM.inflictWound(soldiers[4], { severity: 'severe', location: 'leg' });
+  soldiers[4].statuses.casualtyStatus = 'dead';
+  SM.inflictWound(recon[0], { severity: 'light', location: 'arm' });
+  soldiers[5].fullName = '<img src=x onerror=alert(1)> Тест';
+  const state = { units: [unit, reconUnit], season: 'dry', clock: '11:00' };
+  const medic = soldiers.find((s) => s.isPlatoonMedic);
+  window.__T = { R, SM, RNG, unit, reconUnit, state, medic, calls: [], radial: [] };
+  const host = document.createElement('div');
+  host.id = 'rosterTestHost';
+  document.body.appendChild(host);
+  window.__T.render = () => R.renderUnitCardRoster(host, unit, state, {
+    onMedicalAction: (u, s, a) => window.__T.calls.push([u, s, a]),
+    onOpenRadial: (u) => window.__T.radial.push(u),
+  });
+  window.__T.renderRecon = () => R.renderUnitCardRoster(host, reconUnit, state, {
+    onMedicalAction: (u, s, a) => window.__T.calls.push([u, s, a]),
+  });
+  window.__T.render();
+  return { medicId: medic && medic.id, ids: soldiers.map((s) => s.id), reconIds: recon.map((s) => s.id), names: soldiers.map((s) => s.fullName), ages: soldiers.map((s) => s.age), ranks: soldiers.map((s) => s.rankTitleRu) };
+})()`;
+
+async function browserSuite(evalJs, label) {
+  console.log("[browser " + label + "]");
+  const info = await evalJs(SETUP);
+  check(Boolean(info.medicId), label + ": platoon medic present in unit (" + info.medicId + ")");
+
+  // Шапка в реальном DOM
+  const head = await evalJs(`(() => {
+    const app = window.__MGRS_APP__;
+    const root = document.getElementById('ttHudRoot');
+    const top = document.querySelector('.tt-topbar').getBoundingClientRect().height;
+    return { weather: root.querySelector('[data-tt="weather"]').textContent, layer: root.querySelector('[data-tt="layer"]').textContent, turn: root.querySelector('[data-tt="turn"]').textContent, top: Math.round(top), overflowX: document.documentElement.scrollWidth - innerWidth, mgrs: app.state.activeMgrs };
+  })()`);
+  check(/^MGRS 36U/.test(head.weather), label + ": header MGRS " + head.weather);
+  check(/2D/.test(head.layer) && /1:\d/.test(head.layer) && /(Сухо|Распутица|Мороз)/.test(head.layer), label + ": header layer/scale/soil/season: " + head.layer);
+  check(/^Ход \d+\/\d+/.test(head.turn), label + ": header turn " + head.turn);
+  check(head.top <= 72, label + ": topbar height " + head.top + "px <= 72");
+
+  // Ровно 2 состояния карточки
+  const states = await evalJs(`(() => {
+    const sheet = document.querySelector('.tt-unit-sheet');
+    const a = sheet.classList.contains('expanded');
+    document.querySelector('[data-tt="more"]').click();
+    const b = sheet.classList.contains('expanded');
+    const detailsVisible = getComputedStyle(document.querySelector('.tt-details')).display !== 'none';
+    const peekVisible = getComputedStyle(document.querySelector('.tt-peek')).display !== 'none';
+    document.querySelector('[data-tt="more"]').click();
+    const c = sheet.classList.contains('expanded');
+    return { a, b, c, detailsVisible, peekVisible, peek: document.querySelectorAll('.tt-peek').length, details: document.querySelectorAll('.tt-details').length };
+  })()`);
+  check(!states.a && states.b && !states.c && states.peek === 1 && states.details === 1 && states.detailsVisible && states.peekVisible, label + ": exactly 2 card states (.tt-peek / .tt-details) " + JSON.stringify(states));
+
+  // Личный состав
+  const rows = await evalJs(`(() => {
+    const host = document.getElementById('rosterTestHost');
+    const rows = [...host.querySelectorAll('.mgrs-soldier-row')];
+    return {
+      count: rows.length,
+      text: rows.map((r) => r.textContent),
+      wounds: rows.map((r) => r.dataset.wound),
+      weaponSvg: rows.every((r) => { const s = r.querySelector('.mgrs-soldier-weapon svg'); return !!s; }),
+      imgs: host.querySelectorAll('img, [class*="portrait"], [class*="avatar"], [data-portrait]').length,
+      injected: host.querySelectorAll('img').length,
+      escaped: host.innerHTML.includes('&lt;img src=x'),
+      aid: rows.map((r) => r.dataset.aid),
+      hostOverflow: host.scrollWidth - host.clientWidth,
+      docOverflow: document.documentElement.scrollWidth - innerWidth,
+      btnSizes: [...host.querySelectorAll('.mgrs-ifak-btn, .mgrs-cls-btn, [data-roster-radial]')].map((b) => { const r = b.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; }),
+      clsSummary: host.querySelector('.mgrs-cls-summary')?.dataset.clsCharges,
+    };
+  })()`);
+  check(rows.count === 8, label + ": 8 soldier rows");
+  const identOk = info.ids.every((id, i) => i === 5 || (rows.text[i].includes(info.names[i]) && rows.text[i].includes(info.ages[i] + " лет") && rows.text[i].includes(info.ranks[i])));
+  check(identOk, label + ": each row shows ФИО, возраст, звание по должности");
+  check(rows.weaponSvg, label + ": each row has APP-6D weapon SVG");
+  check(rows.imgs === 0 && rows.injected === 0 && rows.escaped, label + ": no portraits/img, dynamic text escaped");
+  check(rows.wounds[0] === "none" && rows.wounds[1] === "light" && rows.wounds[2] === "moderate" && rows.wounds[3] === "severe" && rows.wounds[4] === "dead", label + ": TCCC wound statuses " + rows.wounds.join(","));
+  check(rows.hostOverflow <= 0 && rows.docOverflow <= 0, label + ": no horizontal overflow (host " + rows.hostOverflow + ", doc " + rows.docOverflow + ")");
+  check(rows.btnSizes.length >= 16 && rows.btnSizes.every(([w, h]) => w >= 44 && h >= 44), label + ": action buttons >= 44px " + JSON.stringify(rows.btnSizes.slice(0, 3)));
+  check(rows.clsSummary === "2/2", label + ": CLS charges start 2/2");
+
+  const btn = (id, action) => `document.querySelector('#rosterTestHost [data-soldier-id="${id}"] .mgrs-${action === "ifak" ? "ifak" : "cls"}-btn')`;
+  const ids = info.ids;
+  // IFAK
+  const ifak0 = await evalJs(`(() => ({ healthy: ${btn(ids[0], "ifak")}.disabled, light: ${btn(ids[1], "ifak")}.disabled, dead: ${btn(ids[4], "ifak")}.disabled }))()`);
+  check(ifak0.healthy === true && ifak0.light === false && ifak0.dead === true, label + ": IFAK disabled for uninjured/dead, enabled for wounded " + JSON.stringify(ifak0));
+  await evalJs(`${btn(ids[0], "ifak")}.click(); ${btn(ids[1], "ifak")}.click()`);
+  let calls = await evalJs("window.__T.calls");
+  check(calls.length === 1 && calls[0][0] === "zsu_1sq" && calls[0][1] === ids[1] && calls[0][2] === "ifak", label + ": IFAK click calls onMedicalAction(unitId, soldierId, 'ifak') once " + JSON.stringify(calls));
+
+  const ifakApplied = await evalJs(`(() => {
+    const T = window.__T; const s = T.unit.soldiers[1];
+    const res = T.SM.applyTcccTreatment({ medicOrSelf: s, patient: s, actionId: 'ifak', rng: T.RNG.createRng(5) });
+    T.SM.refreshSoldierMedicalState(s);
+    T.render();
+    const row = document.querySelector('#rosterTestHost [data-soldier-id="${ids[1]}"]');
+    return { ok: res.ok, disabled: row.querySelector('.mgrs-ifak-btn').disabled, aid: row.dataset.aid, aidText: row.textContent };
+  })()`);
+  check(ifakApplied.ok && ifakApplied.disabled === true, label + ": IFAK disabled after being used on that wound");
+  check(ifakApplied.aid === "yes" && /IFAK/.test(ifakApplied.aidText), label + ": aidReceived shown after IFAK");
+
+  // CLS: только при санинструкторе, заряды 2/2 → 1/2 → 0/2
+  const cls0 = await evalJs(`(() => ({ healthy: ${btn(ids[0], "cls")}.disabled, mod: ${btn(ids[2], "cls")}.disabled, sev: ${btn(ids[3], "cls")}.disabled, dead: ${btn(ids[4], "cls")}.disabled, label: ${btn(ids[2], "cls")}.textContent.trim() }))()`);
+  check(cls0.healthy && !cls0.mod && !cls0.sev && cls0.dead, label + ": CLS enabled only for living wounded " + JSON.stringify(cls0));
+  check(/2\/2/.test(cls0.label), label + ": CLS button shows 2/2");
+  await evalJs(`window.__T.calls = []; ${btn(ids[2], "cls")}.click()`);
+  calls = await evalJs("window.__T.calls");
+  check(calls.length === 1 && calls[0][1] === ids[2] && calls[0][2] === "cls", label + ": CLS click calls onMedicalAction(..., 'cls') " + JSON.stringify(calls));
+
+  const step = (patientIdx) => `(() => {
+    const T = window.__T; const p = T.unit.soldiers[${patientIdx}];
+    const res = T.SM.applyTcccTreatment({ medicOrSelf: T.medic, patient: p, actionId: 'cls', rng: T.RNG.createRng(9 + ${patientIdx}) });
+    T.render();
+    const host = document.getElementById('rosterTestHost');
+    return { ok: res.ok, summary: host.querySelector('.mgrs-cls-summary').dataset.clsCharges, btn: host.querySelector('[data-soldier-id="${ids[3]}"] .mgrs-cls-btn').disabled, treated: host.querySelector('[data-soldier-id="' + p.id + '"] .mgrs-cls-btn').disabled };
+  })()`;
+  const c1 = await evalJs(step(2));
+  check(c1.ok && c1.summary === "1/2" && c1.treated === true, label + ": CLS 2/2 → 1/2, treated wound disables CLS " + JSON.stringify(c1));
+  const c2 = await evalJs(step(3));
+  check(c2.ok && c2.summary === "0/2", label + ": CLS 1/2 → 0/2 " + JSON.stringify(c2));
+  const c3 = await evalJs(`(() => {
+    const T = window.__T; const s = T.unit.soldiers[6];
+    T.SM.inflictWound(s, { severity: 'light', location: 'arm' });
+    T.render();
+    const b = document.querySelector('#rosterTestHost [data-soldier-id="' + s.id + '"] .mgrs-cls-btn');
+    T.calls = []; b.click();
+    return { disabled: b.disabled, label: b.textContent.trim(), calls: T.calls.length };
+  })()`);
+  check(c3.disabled === true && /0\/2/.test(c3.label) && c3.calls === 0, label + ": CLS disabled at 0/2 " + JSON.stringify(c3));
+
+  // Разведгруппа без медика в составе, но санинструктор есть во взводе (другом подразделении стороны)
+  const recon = await evalJs(`(() => {
+    const T = window.__T; T.renderRecon();
+    const host = document.getElementById('rosterTestHost');
+    const b = host.querySelector('[data-soldier-id="${info.reconIds[0]}"] .mgrs-cls-btn');
+    return { summary: host.querySelector('.mgrs-cls-summary').dataset.clsCharges, disabled: b.disabled };
+  })()`);
+  check(recon.summary === "0/2", label + ": recon unit sees platoon medic bag " + JSON.stringify(recon));
+  const noMedic = await evalJs(`(() => {
+    const T = window.__T;
+    const host = document.getElementById('rosterTestHost');
+    T.R.renderUnitCardRoster(host, T.reconUnit, { units: [T.reconUnit] }, {});
+    const b = host.querySelector('[data-soldier-id="${info.reconIds[0]}"] .mgrs-cls-btn');
+    return { disabled: b.disabled, summary: host.querySelector('.mgrs-cls-summary').textContent };
+  })()`);
+  check(noMedic.disabled === true && /нет/.test(noMedic.summary), label + ": CLS unavailable without medic/санинструктор " + JSON.stringify(noMedic));
+
+  // Радиальное меню
+  const rad = await evalJs(`(() => { const T = window.__T; T.render(); T.radial = []; document.querySelector('#rosterTestHost [data-roster-radial]').click(); return T.radial; })()`);
+  check(rad.length === 1 && rad[0] === "zsu_1sq", label + ": radial button calls onOpenRadial(unitId) " + JSON.stringify(rad));
+
+  // Реальная карточка приложения: строки бойцов и кнопки
+  const appCard = await evalJs(`(() => {
+    const d = document.querySelector('[data-tt="details"]');
+    return { rows: d.querySelectorAll('.mgrs-soldier-row').length, ifak: d.querySelectorAll('.mgrs-ifak-btn').length, imgs: d.querySelectorAll('img').length };
+  })()`);
+  check(appCard.rows >= 5 && appCard.imgs === 0, label + ": app details card rows " + JSON.stringify(appCard));
+
+  // Журнал
+  const log = await evalJs(`(() => {
+    const T = window.__T;
+    const box = document.createElement('div');
+    T.R.renderBattleLog(box, [], T.state);
+    const empty = box.querySelector('[data-log-empty]') ? box.textContent.trim() : null;
+    T.R.renderBattleLog(box, [
+      { time: '11:00', kind: 'система', text: 'Инициализация' },
+      { time: '11:12', kind: 'combat', text: '1-е ЗСУ → 1-я РФ (320 м): 6 стрелков, 18 патр., попаданий: 2', turn: 2 },
+      { time: '11:12', kind: 'shot', text: 'Выстрел: сержант Иванов (АК-74), 3 патр.' },
+      { time: '11:12', kind: 'hit', text: 'Попадание: Петров (1-я РФ)' },
+      { time: '11:12', kind: 'medical', text: 'Ранение: Петров — лёгкое (arm)', causes: ['попадание', 'осколок'] },
+      { time: '11:12', kind: 'медицина', text: 'IFAK/TCCC (Петров): помощь оказана' },
+      { time: '11:12', kind: 'медицина', text: 'CLS санинструктор: осталось 1/2' },
+      { time: '11:24', kind: 'манёвр', text: 'Маршрут 420 м, усталость +6, топливо −3 л' },
+      { time: '11:24', kind: 'x', text: '<script>bad()</' + 'script>' },
+    ], T.state);
+    const items = [...box.querySelectorAll('.tt-log-item')];
+    return { empty, count: items.length, cats: items.map((i) => i.dataset.logCat), first: items[0].textContent, script: box.querySelectorAll('script').length, cause: box.querySelectorAll('.tt-log-cause').length, turnShown: items.some((i) => /ход 2/.test(i.textContent)) };
+  })()`);
+  check(Boolean(log.empty) && /пуст/.test(log.empty), label + ": battle log empty state");
+  check(log.count === 9, label + ": battle log renders all entries");
+  const cats = log.cats.slice().reverse();
+  check(cats[1] === "shot" && cats[2] === "shot" && cats[3] === "hit", label + ": log shot/hit categories " + cats.join(","));
+  check(cats[4] === "medical" && cats[5] === "medical" && cats[6] === "medical", label + ": log wound/IFAK/CLS category");
+  check(cats[7] === "move", label + ": log movement/fatigue/fuel category");
+  check(log.script === 0 && log.cause === 1 && log.turnShown, label + ": log escapes HTML, shows cause chain and turn");
+
+  const shot = null;
+  void shot;
+}
+
+try {
+  await withChrome("390x844", 390, 844, browserSuite);
+  await withChrome("1280x800", 1280, 800, browserSuite);
+} catch (e) {
+  failures.push(String(e && e.stack || e));
+  console.log("  FAIL  " + (e && e.stack || e));
+} finally {
+  server.close();
+}
+
+console.log(`\n[mgrs_card_roster] ${passed}/${passed + failures.length} passed, ${failures.length} failed`);
+if (failures.length) process.exit(1);
