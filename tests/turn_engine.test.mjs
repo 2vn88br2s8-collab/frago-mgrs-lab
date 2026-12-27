@@ -3,7 +3,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as TE from "../src/turn_engine.js";
 import * as SH from "../src/save_history.js";
-import { planManeuverRoute } from "../src/maneuver_modes.js";
+import { planManeuverRoute, MANEUVER_MODES as MODEL_MODES } from "../src/maneuver_modes.js";
+import { enqueueOrder } from "../src/order_queue.js";
+import { startDigging, placeMinefield } from "../src/engineering.js";
+import { addIstarZone } from "../src/fow_istar.js";
+import { addUav, assignUavMission, assignSigintTask } from "../src/istar_tasks.js";
+import { addBattery, requestFireMission } from "../src/fire_support.js";
+import { addSupplyDepot, addSupplyCarrier, dispatchSupplyRun } from "../src/logistics_economy.js";
+import { buildDoctrineBattleConfig } from "../src/victory.js";
 import { offsetMeters, distanceMeters } from "../src/mgrs.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment } from "../src/soldier_model.js";
 import { describePosition } from "../src/mgrs.js";
@@ -493,6 +500,302 @@ test("Единая шкала времени TCCC: минуты в журнал�
   assert.deepEqual(trace.slice(0, 5), [10, 20, 30, 40, 50]);
   assert.ok(checkedLogs >= 2, "в журнале должны быть записи с минутами");
   assert.ok(checkedEvents >= 5);
+});
+
+// ------------------------------------------------------------------ Интеграционные тесты Волн B+C
+
+test("Волна B+C: синхронизация MANEUVER_MODES с src/maneuver_modes.js", () => {
+  for (const id of TE.MANEUVER_MODE_IDS) {
+    assert.equal(TE.MANEUVER_MODES[id].speedMul, MODEL_MODES[id].speedFactor, "speedMul для " + id);
+    assert.equal(TE.MANEUVER_MODES[id].fuelMul, MODEL_MODES[id].fuelFactor, "fuelMul для " + id);
+    assert.equal(TE.MANEUVER_MODES[id].detectabilityFactor, MODEL_MODES[id].detectabilityFactor, "detectabilityFactor для " + id);
+  }
+});
+
+test("Волна B+C Фаза 1: связь, РЭБ, блокировка приказов при потере связи и Actual vs Known", () => {
+  const hqNear = offsetMeters(ANCHOR, 0, -100);
+  const hqFar = offsetMeters(ANCHOR, 0, -12000);
+  const st = TE.createGameState({
+    seed: 101,
+    units: isolatedUnits(),
+    hq: [{ id: "hq_z", side: "zsu", position: { lat: hqFar.lat, lon: hqFar.lon } }],
+  });
+  const rep = TE.resolveTurn(st);
+  assert.ok(st.commsNetwork && st.commsNetwork.units.z1, "сеть связи должна сохраняться в state.commsNetwork");
+  assert.equal(st.units[0].comms.status, "lost");
+  const blocked = TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+  assert.equal(blocked.ok, false, "при потере связи новый приказ должен блокироваться");
+  assert.equal(blocked.blockedByComms, true);
+  assert.ok(st.knownState && Array.isArray(st.knownState.units), "knownState (Actual vs Known) должен обновляться");
+  assert.ok(rep.commsNetwork && rep.commsNetwork.units >= 2);
+
+  // Проверка ближнего КП с задержкой донесений и доставкой отчёта
+  const stOk = TE.createGameState({
+    seed: 102,
+    units: isolatedUnits(),
+    hq: [{ id: "hq_z", side: "zsu", position: { lat: hqNear.lat, lon: hqNear.lon } }],
+  });
+  TE.resolveTurn(stOk);
+  assert.equal(stOk.units[0].comms.status, "linked");
+  const kUnit = stOk.knownState.units.find((x) => x.unitId === "z1");
+  assert.ok(kUnit && kUnit.known && kUnit.staleTurns === 0, "при устойчивой связи Known совпадает с Actual без задержки");
+});
+
+test("Волна B+C Фаза 2: очередь приказов (order_queue), честный ИИ (ai_commander) и SOP (sop_engine)", () => {
+  const st = TE.createGameState({ seed: 103, units: isolatedUnits() });
+  const enq = enqueueOrder(st.orderQueue, {
+    unitId: "z1",
+    order: { tacticalAction: "defend", maneuverMode: "stealth" },
+    trigger: { type: "on_turn", turn: 2 },
+    planned: true,
+    labelRu: "Перейти к скрытной обороне на ходе 2",
+  }, { state: st });
+  assert.equal(enq.ok, true);
+
+  TE.resolveTurn(st); // ход 1 -> 2
+  assert.notEqual(st.units[0].tacticalAction, "defend", "приказ на ход 2 не должен сработать на ходе 1");
+  assert.ok(Array.isArray(st.sopDecisions) && st.sopDecisions.length >= 2, "SOP решения должны вычисляться");
+  // Честный ИИ: скрытый противник на 2500 м не должен получить fireTargetId
+  assert.equal(st.units[1].fireTargetId, null, "ИИ не подглядывает в скрытого противника");
+
+  TE.resolveTurn(st); // ход 2 -> 3
+  assert.equal(st.units[0].tacticalAction, "defend", "отложенный приказ из order_queue должен выполниться на ходе 2");
+  assert.equal(st.units[0].maneuverMode, "stealth");
+});
+
+test("Волна B+C Фаза 3: инженерное обеспечение (окапывание, мины) и DEM-высоты", () => {
+  const st = TE.createGameState({ seed: 104, units: isolatedUnits() });
+  const z1 = st.units[0];
+  const digStart = startDigging(st.engineering, { unitId: z1.id, position: z1.position, season: "dry" }, z1);
+  assert.equal(digStart.ok, true);
+  const minePos = offsetMeters(ANCHOR, 120, 0);
+  const mf = placeMinefield(st.engineering, { side: "rf", center: minePos, radiusM: 50, mineType: "ap", density: 0.9 });
+  assert.ok(mf && mf.id, "минное поле должно быть создано");
+
+  // Ход 1: z1 окапывается на месте
+  TE.resolveTurn(st);
+  const fort = st.engineering.fortifications.find((f) => f.unitId === z1.id);
+  assert.ok(fort && fort.progress > 0, "прогресс окапывания должен расти за ход");
+
+  // Ход 2: z1 выдвигается через минное поле
+  const dest = offsetMeters(ANCHOR, 350, 0);
+  TE.setUnitRoute(st, z1.id, [{ lat: dest.lat, lon: dest.lon }], { maneuverMode: "fast" });
+  const rep2 = TE.resolveTurn(st);
+  assert.ok(Number.isFinite(z1.elevationM), "высота подразделения из Hostomel DEM должна записываться");
+  assert.ok(rep2.engineering && rep2.engineering.transits >= 1, "пересечение минного поля должно проверяться в фазе движения");
+});
+
+test("Волна B+C Фаза 4: ISTAR-патрули (БпЛА + РТР), FOW + NAI и ghost-трек sensor_fusion", () => {
+  const st = TE.createGameState({ seed: 105, units: contactUnits() });
+  const r1 = st.units[1];
+  addIstarZone(st, { id: "nai_1", side: "zsu", kind: "NAI", name: "Подход восточный", center: r1.position, radiusM: 200 });
+  const uav = addUav(st.istarTasks, { id: "uav_z1", side: "zsu", typeId: "dji_mavic_3", position: ANCHOR });
+  assignUavMission(st.istarTasks, { uavId: uav.id, zone: { id: "nai_1", side: "zsu", kind: "NAI", name: "Подход восточный", center: r1.position, radiusM: 200 } });
+  assignSigintTask(st.istarTasks, { side: "zsu", typeId: "plastun_rp3000", position: ANCHOR });
+
+  const rep1 = TE.resolveTurn(st);
+  assert.ok(st.intelViews?.zsu && st.intelViews.zsu.enemyContacts.length >= 1, "fow_istar должен фиксировать обнаруженный контакт");
+  assert.ok(rep1.detectionMeta?.sensorFusion?.activeTracks >= 1, "sensor_fusion должен вести активный трек");
+  assert.ok(rep1.detectionMeta?.istar?.uavsStepped >= 1, "БпЛА ISTAR должен выполнять шаг патруля");
+
+  // Переносим противника далеко за пределы видимости -> визуальный контакт потерян -> ghost-трек
+  const away = offsetMeters(ANCHOR, 4500, 0);
+  r1.position = { lat: away.lat, lon: away.lon };
+  r1.mgrs = describePosition(away).mgrs;
+  const rep2 = TE.resolveTurn(st);
+  assert.ok(rep2.detectionMeta?.sensorFusion?.ghostTracks >= 1, "при потере визуала должен формироваться ghost-трек");
+});
+
+test("Волна B+C Фаза 5: ОВгП (fire_support) + передача выстрела в КБР (sensor_fusion) + дымы", () => {
+  const st = TE.createGameState({ seed: 106, units: isolatedUnits() });
+  const btyPos = offsetMeters(ANCHOR, -1500, 0);
+  const bty = addBattery(st.fireSupport, { id: "bty_z1", side: "zsu", asset: "mortar_120", position: btyPos });
+  const req = requestFireMission(st.fireSupport, {
+    batteryId: bty.id,
+    side: "zsu",
+    target: st.units[1].position,
+    ammoType: "smoke",
+    salvos: 1,
+    observer: { position: ANCHOR },
+  }, st.units);
+  assert.equal(req.ok, true);
+  // Добавляем станцию КБР противника для засечки выстрела
+  const cbrPos = offsetMeters(ANCHOR, 2000, 500);
+  st.cbrRadars.push({ id: "cbr_rf_1", side: "rf", typeId: "1l219m_zoopark1m", position: cbrPos, active: true });
+
+  let salvos = 0;
+  let cbrCount = 0;
+  let smokeCount = 0;
+  for (let i = 0; i < 4; i++) {
+    const rep = TE.resolveTurn(st);
+    salvos += (rep.fireSupport.artilleryEvents || []).filter((e) => e.type === "salvo").length;
+    cbrCount += (rep.fireSupport.cbrTracks || []).length;
+    smokeCount = Math.max(smokeCount, rep.fireSupport.smokeScreens || 0);
+  }
+  assert.ok(salvos >= 1, "ОВгП должна выполнить залп по заявке");
+  assert.ok(smokeCount >= 1, "дымовой залп должен создать дымовую завесу");
+  assert.ok(cbrCount >= 1 || st.log.some((l) => l.category === "КБР"), "выстрел артиллерии должен передаваться в КБР sensor_fusion");
+});
+
+test("Волна B+C Фаза 6: мораль, строго 1× тик TCCC, снабжение, 5 шкал Unit Entity, Победа и AAR", () => {
+  const doctrineConfig = buildDoctrineBattleConfig({ combatType: "breakthrough", transitionMode: "direct_contact", playerSide: "zsu" });
+  const st = TE.createGameState({ seed: 107, units: isolatedUnits(), doctrineConfig, turnDurationMin: 10 });
+  const z1 = st.units[0];
+  const wounded = z1.soldiers.find((x) => !x.isPlatoonMedic);
+  inflictWound(wounded, { severity: "moderate", location: "leg" });
+
+  // Снабжение: склад + транспорт + рейс к z1
+  const depotPos = offsetMeters(ANCHOR, -300, 0);
+  const depot = addSupplyDepot(st.logistics, { id: "dep_z1", side: "zsu", position: depotPos, stocks: { ammo: { "5.45x39": 2000 }, fuelLiters: 500, ifak: 10, cls: 2 } });
+  addSupplyCarrier(st.logistics, { id: "car_z1", side: "zsu", type: "truck", position: depotPos });
+  dispatchSupplyRun(st.logistics, depot, z1, { ammo: { "5.45x39": 300 }, ifak: 2 });
+
+  const rep1 = TE.resolveTurn(st);
+  // Строго 1× тик TCCC за ход!
+  assert.equal(wounded.goldenHourElapsedMin, 10, "TCCC должен тикать строго 1× за ход (10 мин)");
+  const rep2 = TE.resolveTurn(st);
+  assert.equal(wounded.goldenHourElapsedMin, 20, "за 2 хода TCCC должен продвинуться ровно на 20 мин");
+
+  // Мораль, 5 шкал Unit Entity, Победа, AAR
+  assert.ok(st.moraleStates && typeof st.moraleStates.z1 === "string", "состояния морали из src/morale.js должны обновляться");
+  const ent = st.unitEntities?.z1;
+  assert.ok(ent && ent.scales, "5 шкал Unit Entity должны вычисляться");
+  for (const k of ["readiness", "controllability", "resilience", "awareness", "signature"]) {
+    assert.ok(ent.scales[k] && typeof ent.scales[k].value === "number", "шкала " + k + " должна содержать числовое value");
+  }
+  assert.ok(st.victory && typeof st.victory.status === "string", "доктринальная победа должна оцениваться");
+  assert.ok(st.aar && Array.isArray(st.aar.events) && st.aar.events.length > 0, "журнал причин AAR должен накапливать события");
+  assert.ok(rep1.aarEventsCount > 0 && rep2.aarEventsCount >= rep1.aarEventsCount);
+});
+
+test("Волна B+C: полный детерминизм и JSON round-trip через src/save_history.js", () => {
+  const mkFull = () => {
+    const doctrineConfig = buildDoctrineBattleConfig({ combatType: "meeting", transitionMode: "direct_contact", playerSide: "zsu" });
+    const hqPos = offsetMeters(ANCHOR, 0, -600);
+    const st = TE.createGameState({
+      seed: 2026,
+      units: contactUnits(),
+      hq: [{ id: "hq_z", side: "zsu", position: { lat: hqPos.lat, lon: hqPos.lon } }],
+      doctrineConfig,
+    });
+    TE.setUnitFireTarget(st, "z1", "r1");
+    startDigging(st.engineering, { unitId: "z1", position: st.units[0].position }, st.units[0]);
+    return st;
+  };
+  const a = mkFull();
+  const b = mkFull();
+  for (let i = 0; i < 3; i++) {
+    TE.resolveTurn(a);
+    TE.resolveTurn(b);
+  }
+  assert.equal(JSON.stringify(TE.serializeGameState(a)), JSON.stringify(TE.serializeGameState(b)), "одинаковый seed даёт побайтно одинаковое состояние Волн B+C");
+
+  // Round-trip через save_history.js
+  const store = SH.createHistoryStore(a, { seed: 2026 });
+  const rep = TE.resolveTurn(a);
+  SH.recordTurnSnapshot(store, a, rep.summary);
+  const loaded = SH.importSaveJson(SH.exportSaveJson(store));
+  const rewound = SH.rewindToTurn(loaded, a.turn - 1);
+  TE.resolveTurn(rewound);
+  assert.equal(JSON.stringify(TE.serializeGameState(rewound)), JSON.stringify(TE.serializeGameState(a)), "откат и продолжение Волн B+C детерминированы");
+});
+
+test("Волна B+C Фаза 5: fireIntensity в приказе и общий firedSoldierIds за ход", () => {
+  const st = TE.createGameState({ seed: 109, units: contactUnits() });
+  const ord = TE.setUnitOrder(st, "z1", { fireTargetId: "r1", fireIntensity: "suppress" });
+  assert.equal(ord.ok, true);
+  assert.equal(st.units[0].fireIntensity, "suppress", "setUnitOrder должен сохранять fireIntensity");
+  const rep = TE.resolveTurn(st);
+  assert.ok(rep.engagements.length >= 1, "должен состояться огневой контакт");
+  assert.equal(rep.engagements[0].fireIntensity, "suppress", "fireIntensity должен пробрасываться в фазу боя");
+  const cleared = TE.setUnitOrder(st, "z1", { fireIntensity: null });
+  assert.equal(cleared.ok, true);
+  assert.equal(st.units[0].fireIntensity, null);
+});
+
+test("Волна B+C WEGO: одновременные подшаги и честная остановка в точке встречного контакта в тумане войны", () => {
+  const startZ = { ...ANCHOR };
+  const startR = offsetMeters(ANCHOR, 1400, 0);
+  const units = [
+    { id: "z1", name: "ЗСУ-1", side: "zsu", position: { ...startZ }, soldiers: squad("zsu", startZ, 81, ["sq2"]), maneuverMode: "contact" },
+    { id: "r1", name: "РФ-1", side: "rf", position: { lat: startR.lat, lon: startR.lon }, soldiers: squad("rf", startR, 82, ["sq2"]), maneuverMode: "contact" },
+  ];
+  const st = TE.createGameState({ seed: 301, units, aiEnabled: false });
+  // Задаём встречные маршруты через центр (1400 м навстречу друг другу)
+  TE.setUnitRoute(st, "z1", [{ lat: startR.lat, lon: startR.lon }], { maneuverMode: "contact" });
+  const rRoute = planManeuverRoute(st.units[1], startZ, "contact", { season: "dry" });
+  st.units[1].route = { waypoints: [{ lat: startZ.lat, lon: startZ.lon }], maneuverRoute: rRoute, maneuverMode: "contact", waypointsReached: 0, totalM: rRoute.distanceM, remainingM: rRoute.distanceM };
+
+  const rep1 = TE.resolveTurn(st, { subStepMin: 0.5 });
+  const z1 = st.units[0];
+  const r1 = st.units[1];
+  const zMoved = distanceMeters(startZ, z1.position);
+  const rMoved = distanceMeters(startR, r1.position);
+  const sepAfter1 = distanceMeters(z1.position, r1.position);
+
+  assert.ok(z1.contactHalt && r1.contactHalt, "оба подразделения должны остановиться в точке встречного контакта");
+  assert.ok(zMoved > 10 && zMoved < 500, "ЗСУ должна пройти лишь часть 10-минутного маршрута до точки контакта: " + zMoved);
+  assert.ok(rMoved > 10 && rMoved < 500, "РФ должна пройти лишь часть 10-минутного маршрута до точки контакта: " + rMoved);
+  assert.ok(sepAfter1 > 400 && sepAfter1 < 1200, "подразделения не должны пролетать сквозь друг друга (дистанция " + sepAfter1 + " м)");
+  assert.ok(rep1.logEntries.some((l) => l.phase === "movement" && l.category === "встречный бой"), "в журнале фиксируется точка встречного контакта");
+
+  // На следующем ходе оба подразделения остаются в точке контакта (не продолжают старый маршрут)
+  const posZ1 = { ...z1.position };
+  const posR1 = { ...r1.position };
+  TE.resolveTurn(st, { subStepMin: 0.5 });
+  assert.ok(distanceMeters(posZ1, z1.position) < 1, "ЗСУ остаётся в точке контакта на следующем ходе");
+  assert.ok(distanceMeters(posR1, r1.position) < 1, "РФ остаётся в точке контакта на следующем ходе");
+});
+
+test("Волна B+C WEGO: разная реакция SOP в точке контакта (огонь vs prone + постепенная отрывка без мгновенного dug_in)", () => {
+  const startZ = { ...ANCHOR };
+  const startR = offsetMeters(ANCHOR, 1400, 0);
+  const units = [
+    { id: "z1", name: "ЗСУ-Огонь", side: "zsu", position: { ...startZ }, soldiers: squad("zsu", startZ, 83, ["sq2"]), maneuverMode: "contact", roe: "weapons_free" },
+    { id: "r1", name: "РФ-Укрытие", side: "rf", position: { lat: startR.lat, lon: startR.lon }, soldiers: squad("rf", startR, 84, ["sq2"]), maneuverMode: "contact", onContact: "dig_in", roe: "hold_fire" },
+  ];
+  const st = TE.createGameState({ seed: 302, units, aiEnabled: false });
+  TE.setUnitRoute(st, "z1", [{ lat: startR.lat, lon: startR.lon }], { maneuverMode: "contact" });
+  const rRoute = planManeuverRoute(st.units[1], startZ, "contact", { season: "dry" });
+  st.units[1].route = { waypoints: [{ lat: startZ.lat, lon: startZ.lon }], maneuverRoute: rRoute, maneuverMode: "contact", waypointsReached: 0, totalM: rRoute.distanceM, remainingM: rRoute.distanceM };
+
+  TE.resolveTurn(st, { subStepMin: 0.5 });
+  const z1 = st.units[0];
+  const r1 = st.units[1];
+
+  // z1 реагирует открытием огня
+  assert.ok(z1.contactReaction && z1.contactReaction.holdFire === false);
+  assert.equal(z1.fireTargetId, "r1", "ЗСУ с SOP/ROE на открытие огня берёт РФ на прицел в точке контакта");
+
+  // r1 залегает (prone), удерживает огонь, начинает постепенную отрывку, но НЕ получает мгновенного dug_in в 1-й ход!
+  assert.ok(r1.contactReaction && r1.contactReaction.holdFire === true && r1.contactReaction.diggingStarted === true);
+  assert.equal(r1.stance, "prone", "РФ должна залечь (prone) в точке контакта");
+  assert.ok(r1.soldiers.filter((s) => s.statuses?.woundLevel !== "kia").every((s) => s.stance === "prone"), "бойцы РФ переведены в prone");
+  assert.equal(r1.holdFire, true, "РФ удерживает огонь по своему SOP");
+  assert.equal(r1.dugIn, false, "НЕЛЬЗЯ выдавать мгновенный dug_in в 1-й ход встречного контакта");
+  assert.equal(r1.fortificationStage, "none", "в 1-й ход стадия фортификации остаётся none (постепенная отрывка)");
+  const fort = st.engineering.fortifications.find((f) => f.unitId === "r1");
+  assert.ok(fort && fort.active === true && fort.progress > 0 && fort.progress < 25, "отрывка запущена в src/engineering.js и идёт постепенно");
+});
+
+test("Волна B+C Фаза 3: замедление отрывки под огнём и пауза при подавлении >= 70 в turn_engine", () => {
+  const runDig = (underFire, sup) => {
+    const st = TE.createGameState({ seed: 303, units: isolatedUnits(), aiEnabled: false });
+    const z1 = st.units[0];
+    z1.underFireThisTurn = underFire;
+    z1.suppression = sup;
+    for (const s of z1.soldiers) s.statuses.suppression = sup;
+    startDigging(st.engineering, { unitId: z1.id, position: z1.position, soilClass: "loam", season: "dry" }, z1);
+    TE.resolveTurn(st);
+    const f = st.engineering.fortifications.find((x) => x.unitId === z1.id);
+    return { progress: f.progress, active: f.active };
+  };
+  const norm = runDig(false, 0);
+  const mod = runDig(true, 35);
+  const pin = runDig(true, 75);
+  assert.ok(norm.progress > mod.progress && mod.progress > 0, "норма (" + norm.progress + ") > под огнём (" + mod.progress + ") > 0");
+  assert.equal(pin.progress, 0, "при подавлении >= 70 прирост отрывки равен 0");
+  assert.equal(pin.active, true, "статус digging сохраняется при паузе");
 });
 
 test("Статическая проверка: без DOM, без Math.random, без запрещённой аббревиатуры", () => {

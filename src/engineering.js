@@ -284,6 +284,8 @@ export const FORTIFICATION_STAGE_INFO = Object.freeze({
 
 // Прирост прогресса (0..100) за ход для пехотного отделения в эталонном суглинке.
 export const DIG_PROGRESS_PER_TURN = 14;
+export const DIGGING_SUPPRESSION_HALT_THRESHOLD = 70;
+export const DEFAULT_TRENCH_COVER_DISTANCE_M = 10;
 
 function stageForProgress(p) {
   let st = "none";
@@ -338,6 +340,123 @@ function fortProgressView(f) {
  * startDigging(state, spec, unit?)
  * spec: { unitId?, position?, soilClass?, season?, targetStage?, engineerSupport?, radiusM?, applyToUnit = true }
  */
+function pointXY(p) {
+  if (!p || typeof p !== "object") return null;
+  if (isNum(p.x) && isNum(p.y)) return { x: p.x, y: p.y };
+  if (isNum(p.e) && isNum(p.n)) return { x: p.e, y: p.n };
+  if (isNum(p.easting) && isNum(p.northing)) return { x: p.easting, y: p.northing };
+  if (isNum(p.eastingM) && isNum(p.northingM)) return { x: p.eastingM, y: p.northingM };
+  return null;
+}
+
+/**
+ * Точное евклидово расстояние (м) от точки pos до ближайшей точки на ломаной line.
+ * pos: { x, y } | { e, n } | { easting, northing } | MGRS/lat-lon (если передан state в 3-м аргументе).
+ * line: [{ x, y }, ...] (не менее 1 точки).
+ */
+export function pointToPolylineDistanceM(pos, line, state = null) {
+  if (!Array.isArray(line) || line.length === 0) return Infinity;
+  let p = pointXY(pos);
+  if (!p) {
+    try {
+      const g = state ? toGrid(state, pos) : toMetricPoint(pos);
+      p = { x: g.e ?? g.easting, y: g.n ?? g.northing };
+    } catch {
+      return Infinity;
+    }
+  }
+  const pts = [];
+  for (const v of line) {
+    let q = pointXY(v);
+    if (!q && state) {
+      try { const g = toGrid(state, v); q = { x: g.e, y: g.n }; } catch { q = null; }
+    }
+    if (q) pts.push(q);
+  }
+  if (!pts.length) return Infinity;
+  if (pts.length === 1) return Math.hypot(p.x - pts[0].x, p.y - pts[0].y);
+  let best = Infinity;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const vx = b.x - a.x;
+    const vy = b.y - a.y;
+    const len2 = vx * vx + vy * vy;
+    let d;
+    if (len2 <= 1e-12) {
+      d = Math.hypot(p.x - a.x, p.y - a.y);
+    } else {
+      const t = clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / len2, 0, 1);
+      d = Math.hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
+    }
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function polylineLengthM(line) {
+  if (!Array.isArray(line) || line.length < 2) return 0;
+  let sum = 0;
+  for (let i = 0; i < line.length - 1; i++) {
+    sum += Math.hypot(line[i + 1].x - line[i].x, line[i + 1].y - line[i].y);
+  }
+  return sum;
+}
+
+function normalizeFacingDeg(v) {
+  if (!isNum(v)) return 0;
+  return ((v % 360) + 360) % 360;
+}
+
+function buildFortLine(state, g, spec, unit) {
+  const facingDeg = normalizeFacingDeg(spec.facingDeg ?? spec.azimuthDeg ?? unit?.facingDeg ?? unit?.sector?.azimuthDeg ?? 0);
+  const rawLine = Array.isArray(spec.line) && spec.line.length >= 2
+    ? spec.line
+    : (Array.isArray(spec.polyline) && spec.polyline.length >= 2 ? spec.polyline : null);
+  let line;
+  if (rawLine) {
+    line = rawLine.map((pt) => {
+      const xy = pointXY(pt);
+      const gp = xy ? { e: xy.x, n: xy.y } : toGrid(state, pt);
+      const desc = describeGrid(state, gp);
+      return { x: r2(gp.e), y: r2(gp.n), ...desc };
+    });
+  } else {
+    const activeSoldiers = unit ? listUnitSoldiers(unit).filter((s) => s && s.alive !== false && !s.evacuated).length : 0;
+    const targetLen = isNum(spec.lengthM) && spec.lengthM > 0
+      ? spec.lengthM
+      : (activeSoldiers > 0 ? Math.max(30, activeSoldiers * 10) : 90);
+    const half = targetLen / 2;
+    // Фронт обороны смотрит по facingDeg (0° = север, +y), линия окопа перпендикулярна (+90° -> при 0° горизонтально вдоль X).
+    const perpRad = ((facingDeg + 90) % 360) * Math.PI / 180;
+    const dx = Math.sin(perpRad) * half;
+    const dy = Math.cos(perpRad) * half;
+    const p0 = { e: g.e - dx, n: g.n - dy };
+    const p1 = { e: g.e + dx, n: g.n + dy };
+    line = [
+      { x: r2(p0.e), y: r2(p0.n), ...describeGrid(state, p0) },
+      { x: r2(p1.e), y: r2(p1.n), ...describeGrid(state, p1) },
+    ];
+  }
+  const lengthM = r1(polylineLengthM(line));
+  return { line, facingDeg: r1(facingDeg), lengthM };
+}
+
+function fortCoverThresholdM(f) {
+  if (Array.isArray(f?.line) && f.line.length >= 2) {
+    return isNum(f.coverDistanceM) && f.coverDistanceM > 0 ? f.coverDistanceM : DEFAULT_TRENCH_COVER_DISTANCE_M;
+  }
+  return f?.radiusM || 30;
+}
+
+function distanceToFortificationM(state, f, pos) {
+  const g = toGrid(state, pos);
+  if (Array.isArray(f?.line) && f.line.length >= 2) {
+    return pointToPolylineDistanceM({ x: g.e, y: g.n }, f.line, state);
+  }
+  return dist({ e: f.position.easting, n: f.position.northing }, g);
+}
+
 export function startDigging(state, spec = {}, unit = null) {
   const u = unit || (spec && spec.soldiers ? spec : null);
   const unitId = spec.unitId ?? u?.id ?? null;
@@ -345,38 +464,52 @@ export function startDigging(state, spec = {}, unit = null) {
   if (posRaw === null || posRaw === undefined) return { ok: false, reason: "Не указана позиция для отрывки." };
   adoptFrame(state, posRaw);
   const g = toGrid(state, posRaw);
-  let f = state.fortifications.find((x) => (unitId !== null && x.unitId === unitId) || (unitId === null && dist({ e: x.position.easting, n: x.position.northing }, g) <= (x.radiusM || 30)));
+  const coverDistanceM = isNum(spec.coverDistanceM) && spec.coverDistanceM > 0 ? spec.coverDistanceM : DEFAULT_TRENCH_COVER_DISTANCE_M;
+  let f = state.fortifications.find((x) => {
+    const d = distanceToFortificationM(state, x, g);
+    if (d > fortCoverThresholdM(x)) return false;
+    return unitId === null || x.unitId === unitId;
+  });
   if (f && f.active) return { ok: true, alreadyDigging: true, fortification: clone(f) };
   const soil = lookupSoil(state, g, spec.soilClass ?? spec.soil ?? null);
   const season = spec.season ?? state.season ?? "dry";
   const rate = soilDigRate(soil.soilClass, season);
+  const geom = buildFortLine(state, g, spec, u);
   if (!f) {
     f = {
-      id: "fort_" + state.nextId++,
+      id: spec.id ?? "fort_" + state.nextId++,
       unitId,
       side: spec.side ?? u?.side ?? null,
       position: describeGrid(state, g),
-      radiusM: isNum(spec.radiusM) ? spec.radiusM : 30,
-      progress: isNum(spec.initialProgress) ? clamp(spec.initialProgress, 0, 100) : 0,
-      stage: "none",
-      targetStage: FORTIFICATION_STAGES.includes(spec.targetStage) ? spec.targetStage : "overhead_cover",
+      line: geom.line,
+      facingDeg: geom.facingDeg,
+      lengthM: geom.lengthM,
+      coverDistanceM,
+      radiusM: spec.radiusM ?? coverDistanceM,
       soilClass: soil.soilClass,
-      soilSource: soil.source,
+      soilClassRu: soil.soilClassRu ?? soil.soilClass,
+      soilSource: soil.source ?? null,
       season,
-      digRate: rate.rate,
+      digRate: r3(rate.rate ?? rate),
       engineerSupport: Boolean(spec.engineerSupport),
-      applyToUnit: spec.applyToUnit !== false,
+      targetStage: FORTIFICATION_STAGES.includes(spec.targetStage) ? spec.targetStage : "overhead_cover",
+      stage: "none",
+      progress: 0,
       active: true,
       startedTurn: state.turn,
       completedTurn: null,
+      applyToUnit: spec.applyToUnit !== false,
     };
-    f.stage = stageForProgress(f.progress);
     state.fortifications.push(f);
   } else {
     f.active = true;
+    f.season = season;
+    f.digRate = r3(rate);
+    if (spec.targetStage && FORTIFICATION_STAGES.includes(spec.targetStage)) f.targetStage = spec.targetStage;
+    if (spec.engineerSupport !== undefined) f.engineerSupport = Boolean(spec.engineerSupport);
   }
   log(state, state.turn, "digging_started",
-    "Инженерное обеспечение: подразделение " + (unitId ?? "—") + " начало отрывку укрытий в точке " + fmtPoint(f.position)
+    "Инженерное обеспечение: подразделение " + (unitId ?? "—") + " приступило к отрывке позиции (" + f.id + ", фронт " + Math.round(f.lengthM) + " м) в " + f.position.mgrs
     + " (грунт: " + (soil.soilClassRu ?? soil.soilClass) + ", коэффициент отрывки " + f.digRate + ").",
     { fortificationId: f.id, unitId });
   return { ok: true, fortification: clone(f) };
@@ -405,6 +538,51 @@ function applyFortToUnit(f, unit) {
   }
 }
 
+function clearFortFromUnit(f, unit) {
+  if (!unit) return;
+  if (unit.fortification && unit.fortification.id === f.id) unit.fortification = null;
+  if (unit.dugIn) unit.dugIn = false;
+  if (unit.posture === "dug_in") unit.posture = "prone";
+  if (unit.fortificationStage && unit.fortificationStage !== "none") unit.fortificationStage = "none";
+  if (unit.cover === "trench" || unit.cover === "overhead_cover" || unit.cover === "hasty") unit.cover = "open";
+  if (unit.overheadCover) unit.overheadCover = false;
+  for (const s of listUnitSoldiers(unit)) {
+    if (!s || s.alive === false || s.evacuated) continue;
+    if (s.fortificationStage && s.fortificationStage !== "none") s.fortificationStage = "none";
+    if (s.posture === "dug_in") {
+      s.posture = "prone";
+      if (s.physics && typeof s.physics === "object") s.physics.posture = "prone";
+    }
+    if (s.overheadCover) s.overheadCover = false;
+  }
+}
+
+function unitSuppressionOf(unit, opts = {}) {
+  const uid = unit?.id ?? null;
+  if (uid !== null && opts?.suppressionByUnit && isNum(opts.suppressionByUnit[uid])) {
+    return clamp(opts.suppressionByUnit[uid], 0, 100);
+  }
+  if (isNum(opts?.suppression)) return clamp(opts.suppression, 0, 100);
+  if (!unit) return 0;
+  let sup = isNum(unit.suppression) ? unit.suppression : 0;
+  for (const s of listUnitSoldiers(unit)) {
+    if (!s || s.alive === false || s.evacuated) continue;
+    const ps = s.statuses?.suppression;
+    if (isNum(ps) && ps > sup) sup = ps;
+  }
+  return clamp(sup, 0, 100);
+}
+
+function unitUnderFireOf(unit, opts = {}) {
+  const uid = unit?.id ?? null;
+  if (uid !== null && opts?.underFireByUnit && typeof opts.underFireByUnit[uid] === "boolean") {
+    return opts.underFireByUnit[uid];
+  }
+  if (typeof opts?.underFire === "boolean") return opts.underFire;
+  if (!unit) return false;
+  return Boolean(unit.underFireThisTurn || unit.underFire);
+}
+
 /** Один ход отрывки для всех активных позиций. units — подразделения для обновления укрытия. */
 export function advanceDigging(state, units = [], opts = {}) {
   const events = [];
@@ -416,14 +594,75 @@ export function advanceDigging(state, units = [], opts = {}) {
     if (f.progress >= target) { f.active = false; continue; }
     const unit = f.unitId !== null ? byId.get(f.unitId) : null;
     if (unit && unit.alive === false) continue;
+
+    // Если подразделение покинуло радиус фортификации — отрывка останавливается, сооружение остаётся на местности.
+    if (unit) {
+      const upos = unitPosition(unit);
+      if (upos) {
+        try {
+          const d = distanceToFortificationM(state, f, upos);
+          if (d > fortCoverThresholdM(f)) {
+            f.active = false;
+            f.pausedBySuppression = false;
+            clearFortFromUnit(f, unit);
+            log(state, state.turn, "digging_abandoned",
+              "Инженерное обеспечение: подразделение " + (f.unitId ?? "—") + " покинуло позицию (" + Math.round(d) + " м от фортификации " + f.id + ") — отрывка остановлена, сооружение осталось на местности.",
+              { fortificationId: f.id, unitId: f.unitId, distanceM: r1(d) });
+            events.push({ fortificationId: f.id, unitId: f.unitId, ...fortProgressView(f), stageChanged: false, abandoned: true, delta: 0 });
+            continue;
+          }
+        } catch { /* позиция не разобрана */ }
+      }
+    }
+
+    const underFire = unitUnderFireOf(unit, opts);
+    const suppression = unitSuppressionOf(unit, opts);
+
+    // Тяжёлое подавление (>= 70): бойцы прижаты и не могут копать — пауза без сброса статуса digging.
+    if (suppression >= DIGGING_SUPPRESSION_HALT_THRESHOLD) {
+      f.pausedBySuppression = true;
+      log(state, state.turn, "digging_paused_suppression",
+        "Инженерное обеспечение: подразделение " + (f.unitId ?? "—") + " прижато тяжёлым подавлением (" + Math.round(suppression) + ") — отрывка приостановлена на этот ход (прогресс " + Math.round(f.progress) + "%).",
+        { fortificationId: f.id, unitId: f.unitId, suppression: r1(suppression) });
+      events.push({
+        fortificationId: f.id,
+        unitId: f.unitId,
+        ...fortProgressView(f),
+        stageChanged: false,
+        delta: 0,
+        paused: true,
+        pauseReason: "heavy_suppression",
+        underFire,
+        suppression: r1(suppression),
+      });
+      continue;
+    }
+
+    f.pausedBySuppression = false;
     let mult = f.digRate;
     if (f.engineerSupport) mult *= 1.6;
     if (opts.engineerSupport && f.unitId && opts.engineerSupport === f.unitId) mult *= 1.6;
+    if (underFire) mult *= 0.5;
+    if (suppression > 0) {
+      const supFactor = clamp(1 - (suppression / DIGGING_SUPPRESSION_HALT_THRESHOLD) * 0.65, 0.2, 1);
+      mult *= supFactor;
+    }
     const before = f.stage;
+    const prevProgress = f.progress;
     f.progress = clamp(f.progress + DIG_PROGRESS_PER_TURN * mult, 0, target);
+    const delta = r1(f.progress - prevProgress);
     f.stage = stageForProgress(f.progress);
     if (unit) applyFortToUnit(f, unit);
-    const ev = { fortificationId: f.id, unitId: f.unitId, ...fortProgressView(f), stageChanged: before !== f.stage };
+    const ev = {
+      fortificationId: f.id,
+      unitId: f.unitId,
+      ...fortProgressView(f),
+      stageChanged: before !== f.stage,
+      delta,
+      paused: false,
+      underFire,
+      suppression: r1(suppression),
+    };
     events.push(ev);
     if (before !== f.stage) {
       log(state, state.turn, "fortification_stage",
@@ -442,9 +681,12 @@ export function advanceDigging(state, units = [], opts = {}) {
   return events;
 }
 
+const STAGE_RANK = Object.freeze({ none: 0, hasty: 1, standing_trench: 2, overhead_cover: 3 });
+
 /**
- * Укрытие фортификации для подразделения или точки.
- * posOrUnit: unit (id + position) | { unitId } | позиция.
+ * Укрытие фортификации в точке или для подразделения.
+ * Всегда проверяет физическую дистанцию d <= radiusM (фортификация привязана к координатам на карте,
+ * а не к unitId — покинув радиус, подразделение теряет бонус, а любое вошедшее подразделение его получает).
  */
 export function getFortificationCoverAt(state, posOrUnit) {
   const none = {
@@ -452,24 +694,29 @@ export function getFortificationCoverAt(state, posOrUnit) {
     dugIn: false, fragmentMultiplier: 1, suppressionMultiplier: 1, fortificationId: null,
   };
   if (!state || !Array.isArray(state.fortifications) || !state.fortifications.length) return none;
+  let pos = null;
+  if (typeof posOrUnit === "string") {
+    pos = posOrUnit;
+  } else if (posOrUnit && typeof posOrUnit === "object") {
+    if (posOrUnit.position !== undefined && posOrUnit.position !== null) pos = posOrUnit.position;
+    else pos = unitPosition(posOrUnit);
+  }
+  if (!pos) return none;
   let f = null;
-  const unitId = posOrUnit && typeof posOrUnit === "object" ? (posOrUnit.unitId ?? (posOrUnit.id !== undefined && (posOrUnit.soldiers || posOrUnit.side) ? posOrUnit.id : undefined)) : undefined;
-  if (unitId !== undefined && unitId !== null) f = state.fortifications.find((x) => x.unitId === unitId) || null;
-  if (!f) {
-    let pos = null;
-    if (posOrUnit && typeof posOrUnit === "object" && posOrUnit.position && posOrUnit.unitId !== undefined) pos = posOrUnit.position;
-    else pos = typeof posOrUnit === "string" ? posOrUnit : (unitPosition(posOrUnit) ?? posOrUnit);
-    if (pos) {
-      try {
-        const g = toGrid(state, pos);
-        let best = null;
-        for (const x of state.fortifications) {
-          const d = dist({ e: x.position.easting, n: x.position.northing }, g);
-          if (d <= (x.radiusM || 30) && (!best || d < best.d)) best = { x, d };
-        }
-        if (best) f = best.x;
-      } catch { /* нет позиции */ }
+  try {
+    let best = null;
+    for (const x of state.fortifications) {
+      if (!x?.position && !Array.isArray(x?.line)) continue;
+      const d = distanceToFortificationM(state, x, pos);
+      if (d > fortCoverThresholdM(x)) continue;
+      const rank = STAGE_RANK[x.stage] ?? 0;
+      if (!best || rank > best.rank || (rank === best.rank && d < best.d)) {
+        best = { x, d, rank };
+      }
     }
+    if (best) f = best.x;
+  } catch {
+    return none;
   }
   if (!f) return none;
   const info = FORTIFICATION_STAGE_INFO[f.stage];
@@ -487,6 +734,11 @@ export function getFortificationCoverAt(state, posOrUnit) {
     fragmentMultiplier: info.fragmentMultiplier,
     suppressionMultiplier: f.stage === "overhead_cover" ? 0.3 : f.stage === "standing_trench" ? 0.42 : f.stage === "hasty" ? 0.7 : 1,
     soilClass: f.soilClass,
+    distanceM: r1(distanceToFortificationM(state, f, pos)),
+    coverDistanceM: fortCoverThresholdM(f),
+    lengthM: f.lengthM ?? null,
+    facingDeg: f.facingDeg ?? null,
+    line: Array.isArray(f.line) ? clone(f.line) : null,
   };
 }
 
