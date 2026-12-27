@@ -86,7 +86,7 @@ const mkUnit = (id, name, side, soldiers) => ({ id, name, shortName: name, side,
   const s = roster.renderUnitCardSummary(unit, {});
   check(s.name === unit.name, "summary name");
   check(s.sideLabel.startsWith("ЗСУ"), "summary side ZSU: " + s.sideLabel);
-  check(s.statusKey === "ready" && s.statusLabel === "ГОТОВ", "summary status ready");
+  check(s.statusLabel === "Без приказа" && !/ГОТОВ/.test(s.statusLabel), "summary status without order: " + s.statusLabel);
   check(/<svg/.test(s.symbolHtml) && /data-affiliation="friendly"/.test(s.symbolHtml), "summary APP-6D SVG sign (friendly)");
   for (const [k, label] of [["readiness", "Готовн."], ["ammo", "БК"], ["morale", "Мораль"], ["fuel", "Топливо"]]) {
     check(s.barsHtml.includes('data-kind="' + k + '"') && s.barsHtml.includes(label), "bar " + k);
@@ -101,11 +101,66 @@ const mkUnit = (id, name, side, soldiers) => ({ id, name, shortName: name, side,
 
   inflictWound(unit.soldiers[1], { severity: "moderate", location: "leg" });
   const w = roster.renderUnitCardSummary(unit, {});
-  check(w.statusKey === "suppressed" && /РАН\. 1/.test(w.statusLabel), "wounded status from statuses.woundLevel: " + w.statusLabel);
+  check(w.statusKey === "suppressed" && /РАН\. 1/.test(w.statusLabel) && /Без приказа/.test(w.statusLabel) && !/ГОТОВ/.test(w.statusLabel), "wounded status from statuses.woundLevel: " + w.statusLabel);
   check(w.metrics.readinessPct < 100, "readiness drops with wounded soldier (" + w.metrics.readinessPct + "%)");
 
   const evil = roster.renderUnitCardSummary({ ...unit, shortName: "<b>x</b>", symbolKey: "nope", profileId: "nope" }, {});
   check(!evil.symbolHtml.includes("<b>x</b>"), "summary escapes fallback label");
+}
+
+console.log("[orders status]");
+{
+  const fresh = generatePlatoon({ side: "zsu", templateId: "mechanized_platoon", anchorMgrs: "36UUB0129709498", seed: 101 });
+  const base = () => mkUnit("zsu_x", "Отделение (ЗСУ)", "zsu", fresh.soldiers.slice(0, 8));
+  const label = (patch) => roster.renderUnitCardSummary({ ...base(), ...patch }, {}).statusLabel;
+  const cases = [
+    [{ tacticalAction: "ambush" }, "Засада"],
+    [{ tacticalAction: "defend" }, "Оборона"],
+    [{ tacticalAction: "dig_in" }, "Оборона"],
+    [{ tacticalAction: "attack_by_fire" }, "Атака огнём"],
+    [{ tacticalAction: "support_by_fire" }, "Поддержка огнём"],
+    [{ tacticalAction: "assault" }, "Штурм"],
+    [{ tacticalAction: "recon" }, "Разведка"],
+    [{ tacticalAction: "withdraw" }, "Отход"],
+    [{ route: [{ lat: 50.6, lon: 30.19 }, { lat: 50.61, lon: 30.2 }] }, "Маршрут"],
+    [{ waypoints: [{ lat: 50.6, lon: 30.19 }] }, "Маршрут"],
+    [{ fireTarget: "rf_1sq" }, "Огонь"],
+    [{ observationSector: { bearingDeg: 90, arcDeg: 60, rangeM: 300 } }, "Наблюдение"],
+  ];
+  for (const [patch, want] of cases) {
+    const got = label(patch);
+    check(got === want, "order status " + JSON.stringify(Object.keys(patch)) + " → " + got + " (want " + want + ")");
+  }
+  check(label({}) === "Без приказа", "no order → Без приказа");
+  check(label({ tacticalAction: null, observationSector: null, sectorArcDeg: 60, sectorBearingDeg: null }) === "Без приказа", "default ambush arc alone is not an order");
+  const allLabels = cases.map(([p]) => label(p)).concat([label({})]);
+  check(allLabels.every((t) => !/ГОТОВ/.test(t)), "no dry «ГОТОВ» in any summary status");
+
+  const wounded = base();
+  inflictWound(wounded.soldiers[1], { severity: "light", location: "arm" });
+  const wo = roster.renderUnitCardSummary({ ...wounded, tacticalAction: "ambush" }, {});
+  check(wo.statusLabel === "Засада · РАН. 1", "order + wounded: " + wo.statusLabel);
+  const wn = roster.renderUnitCardSummary(wounded, {});
+  check(/Без приказа/.test(wn.statusLabel) && /РАН\. 1/.test(wn.statusLabel), "no order + wounded: " + wn.statusLabel);
+
+  // Счётчик приказов ЗСУ
+  const mk = (id, side, patch = {}) => ({ ...mkUnit(id, id, side, zsu.soldiers.slice(0, 8)), ...patch });
+  const dead = zsu.soldiers.slice(0, 8).map((x) => ({ ...x, alive: false }));
+  const st = { units: [mk("zsu_1sq", "zsu"), mk("zsu_2sq", "zsu"), mk("zsu_3sq", "zsu"), mk("zsu_dead", "zsu", { soldiers: dead }), mk("rf_1sq", "rf", { tacticalAction: "assault" })] };
+  const prog = [];
+  prog.push(roster.countZsuOrders(st));
+  st.units[0].route = [{ lat: 50.6, lon: 30.19 }, { lat: 50.61, lon: 30.2 }];
+  prog.push(roster.countZsuOrders(st));
+  st.units[1].tacticalAction = "ambush";
+  prog.push(roster.countZsuOrders(st));
+  st.units[2].fireTarget = "rf_1sq";
+  prog.push(roster.countZsuOrders(st));
+  check(prog.map((c) => c.ordered + "/" + c.total).join(" ") === "0/3 1/3 2/3 3/3", "orders counter progression " + prog.map((c) => c.ordered + "/" + c.total).join(" "));
+  check(prog[2].allOrdered === false && prog[3].allOrdered === true, "allOrdered only at 3/3");
+  const sec = { units: [mk("a", "zsu", { observationSector: { bearingDeg: 10, arcDeg: 60, rangeM: 200 } }), mk("b", "friendly")] };
+  check(roster.countZsuOrders(sec).ordered === 1 && roster.countZsuOrders(sec).total === 2, "sector order counted; friendly affiliation counted");
+  check(roster.countZsuOrders({ units: { a: mk("a", "zsu", { tacticalAction: "defend" }) } }).ordered === 1, "units as object map");
+  check(roster.countZsuOrders({}, { units: [mk("a", "zsu")] }).total === 1, "units from ctx");
 }
 
 // ---------------------------------------------------------------- headless Chrome
@@ -375,6 +430,94 @@ async function browserSuite(evalJs, label) {
   check(cats[4] === "medical" && cats[5] === "medical" && cats[6] === "medical", label + ": log wound/IFAK/CLS category");
   check(cats[7] === "move", label + ": log movement/fatigue/fuel category");
   check(log.script === 0 && log.cause === 1 && log.turnShown, label + ": log escapes HTML, shows cause chain and turn");
+
+  // Понятный статус приказов: счётчик в шапке и статус свёрнутой карточки
+  const orders = await evalJs(`(() => {
+    const app = window.__MGRS_APP__;
+    const st = app.state;
+    const zsu = st.units.filter((u) => u.side === 'zsu');
+    for (const u of st.units) { u.tacticalAction = null; u.observationSector = null; delete u.route; delete u.fireTarget; }
+    const sheet = document.querySelector('.tt-unit-sheet');
+    if (sheet.classList.contains('expanded')) document.querySelector('[data-tt="more"]').click();
+    const topbar = document.querySelector('.tt-topbar');
+    const chip = () => topbar.querySelector('[data-tt="orders"]');
+    const statusEl = document.querySelector('[data-tt="status"]');
+    const clip = (el) => !el ? true : (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1);
+    const snap = () => {
+      app.renderAll();
+      const c = chip();
+      const cr = c ? c.getBoundingClientRect() : null;
+      const tb = topbar.getBoundingClientRect();
+      return {
+        text: c ? c.textContent.trim() : null,
+        all: c ? c.dataset.allOrdered : null,
+        color: c ? getComputedStyle(c).color : null,
+        inTopbar: Boolean(cr && cr.width > 0 && cr.left >= tb.left - 1 && cr.right <= tb.right + 1 && cr.top >= tb.top - 1 && cr.bottom <= tb.bottom + 1),
+        chipClip: clip(c),
+        topH: Math.round(tb.height),
+        overflowX: document.documentElement.scrollWidth - innerWidth,
+        topOverflow: topbar.scrollWidth - topbar.clientWidth,
+      };
+    };
+    const card = (id) => {
+      app.selectUnit(id);
+      app.renderAll();
+      const sr = statusEl.getBoundingClientRect();
+      const sheetR = sheet.getBoundingClientRect();
+      return {
+        text: statusEl.textContent.trim(),
+        visible: sr.width > 0 && sr.height > 0,
+        clip: clip(statusEl),
+        inside: sr.left >= sheetR.left - 1 && sr.right <= sheetR.right + 1,
+        sheetOverflow: sheet.scrollWidth - sheet.clientWidth,
+        overflowX: document.documentElement.scrollWidth - innerWidth,
+        peek: getComputedStyle(document.querySelector('.tt-peek')).display !== 'none',
+        expanded: sheet.classList.contains('expanded'),
+        portraits: sheet.querySelectorAll('img, [class*="portrait"]').length,
+      };
+    };
+    const steps = [snap()];
+    zsu[0].route = [zsu[0].position, { lat: zsu[0].position.lat + 0.002, lon: zsu[0].position.lon }];
+    steps.push(snap());
+    app.setUnitTacticalAction(zsu[1].id, 'ambush');
+    steps.push(snap());
+    zsu[2].fireTarget = 'rf_1sq';
+    steps.push(snap());
+    const cards = {};
+    cards.route = card(zsu[0].id);
+    cards.ambush = card(zsu[1].id);
+    cards.fire = card(zsu[2].id);
+    app.setUnitTacticalAction(zsu[1].id, 'defend'); cards.defend = card(zsu[1].id);
+    app.setUnitTacticalAction(zsu[1].id, 'attack_by_fire'); cards.abf = card(zsu[1].id);
+    app.setUnitTacticalAction(zsu[1].id, 'recon'); cards.recon = card(zsu[1].id);
+    app.setUnitTacticalAction(zsu[1].id, 'withdraw'); cards.withdraw = card(zsu[1].id);
+    app.setUnitTacticalAction(zsu[1].id, null); zsu[1].observationSector = null; cards.none = card(zsu[1].id);
+    delete zsu[2].fireTarget;
+    app.setUnitObservationSector(zsu[2].id, { bearingDeg: 45 });
+    const sectorStep = snap();
+    for (const u of st.units) { u.tacticalAction = null; u.observationSector = null; delete u.route; delete u.fireTarget; }
+    app.selectUnit(zsu[0].id);
+    const reset = snap();
+    return { steps, cards, sectorStep, reset, zsuCount: zsu.length };
+  })()`);
+  const prog = orders.steps.map((x) => x.text).join(" | ");
+  check(orders.steps.map((x) => x.text).join("|") === "Приказы: 0/3|Приказы: 1/3|Приказы: 2/3|Приказы: 3/3", label + ": topbar orders counter progression: " + prog);
+  check(orders.steps.slice(0, 3).every((x) => x.all === "0") && orders.steps[3].all === "1", label + ": 3/3 highlight flag " + orders.steps.map((x) => x.all).join(","));
+  check(orders.steps[3].color !== orders.steps[0].color, label + ": 3/3 counter visually highlighted (" + orders.steps[0].color + " → " + orders.steps[3].color + ")");
+  check(orders.sectorStep.text === "Приказы: 2/3", label + ": sector-only order counted in counter (route + sector): " + orders.sectorStep.text);
+  check(orders.reset.text === "Приказы: 0/3", label + ": counter resets: " + orders.reset.text);
+  const allSteps = orders.steps.concat([orders.sectorStep, orders.reset]);
+  check(allSteps.every((x) => x.inTopbar && !x.chipClip), label + ": orders chip inside topbar and not clipped " + JSON.stringify(allSteps.map((x) => [x.text, x.inTopbar, x.chipClip])));
+  check(allSteps.every((x) => x.topH <= 72 && x.overflowX <= 0 && x.topOverflow <= 0), label + ": topbar compact, no overflow " + JSON.stringify(allSteps.map((x) => [x.topH, x.overflowX, x.topOverflow])));
+  const c = orders.cards;
+  const want = { route: "Маршрут", ambush: "Засада", fire: "Огонь", defend: "Оборона", abf: "Атака огнём", recon: "Разведка", withdraw: "Отход", none: "Без приказа" };
+  for (const [k, w] of Object.entries(want)) {
+    check(c[k].text === w || c[k].text.startsWith(w + " · РАН. "), label + ": collapsed card status " + k + " → " + c[k].text + " (want " + w + ")");
+  }
+  const cv = Object.values(c);
+  check(cv.every((x) => !/ГОТОВ/.test(x.text)), label + ": no dry «ГОТОВ» in collapsed card");
+  check(cv.every((x) => x.visible && !x.clip && x.inside && x.sheetOverflow <= 0 && x.overflowX <= 0), label + ": card status not clipped, no overflow " + JSON.stringify(cv.map((x) => [x.text, x.clip, x.inside, x.sheetOverflow, x.overflowX])));
+  check(cv.every((x) => x.peek && !x.expanded && x.portraits === 0), label + ": card stays collapsed (peek), no portraits");
 
   const shot = null;
   void shot;

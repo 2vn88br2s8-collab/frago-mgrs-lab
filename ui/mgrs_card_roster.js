@@ -130,6 +130,150 @@ export function renderHeaderTelemetry({ root, state, viewport, cursorWorld } = {
       inf == null ? null : `Сезон: ${seasonRu}; проходимость — пехота ${pct(inf)}, колёсные ${pct(whl)}, гусеничные ${pct(trk)} (${passabilityWord(inf)})`,
     ].filter(Boolean).join(". ");
   }
+
+  renderOrdersCounter(root, state, { root, state, viewport, cursorWorld });
+}
+
+// ---------------------------------------------------------------- приказы: статус
+
+const ORDER_LABELS_RU = Object.freeze({
+  ambush: "Засада",
+  defend: "Оборона",
+  hold: "Оборона",
+  dig_in: "Оборона",
+  defense: "Оборона",
+  attack_by_fire: "Атака огнём",
+  fire_attack: "Атака огнём",
+  support_by_fire: "Поддержка огнём",
+  fire_support: "Поддержка огнём",
+  attack: "Атака",
+  advance: "Атака",
+  assault: "Штурм",
+  maneuver_assault: "Штурм",
+  block: "Блокирование",
+  suppress: "Подавление",
+  recon: "Разведка",
+  screen: "Разведка",
+  observe: "Наблюдение",
+  observation: "Наблюдение",
+  withdraw: "Отход",
+  retreat: "Отход",
+  maneuver_withdraw: "Отход",
+  move: "Маршрут",
+  route: "Маршрут",
+  move_route: "Маршрут",
+});
+
+function filled(v) {
+  if (v == null || v === false) return false;
+  if (Array.isArray(v)) return v.length > 0;
+  if (typeof v === "string") return v.trim() !== "";
+  if (typeof v === "object") return Object.keys(v).length > 0;
+  return true;
+}
+
+function actionKeyOf(unit) {
+  const o = unit?.order;
+  const raw = unit?.tacticalAction ?? unit?.action
+    ?? (typeof o === "string" ? o : (o && typeof o === "object" ? (o.tacticalAction ?? o.action ?? o.type ?? o.kind) : null));
+  if (raw == null) return null;
+  const k = String(raw).trim().toLowerCase();
+  return k && k !== "none" && k !== "null" ? k : null;
+}
+
+function hasRouteOrder(unit) {
+  const o = unit?.order && typeof unit.order === "object" ? unit.order : null;
+  return filled(unit?.route) || filled(unit?.waypoints) || filled(unit?.moveTarget) || filled(unit?.plannedRoute)
+    || filled(unit?.routePoints) || filled(unit?.moveRoute)
+    || Boolean(o && (filled(o.route) || filled(o.waypoints) || filled(o.moveTarget)));
+}
+
+function hasFireOrder(unit) {
+  const o = unit?.order && typeof unit.order === "object" ? unit.order : null;
+  return filled(unit?.fireTarget) || filled(unit?.targetId) || filled(unit?.attackTarget) || filled(unit?.fireTargetId)
+    || filled(unit?.targetUnitId) || Boolean(o && (filled(o.fireTarget) || filled(o.targetId)));
+}
+
+function hasSectorOrder(unit) {
+  const o = unit?.order && typeof unit.order === "object" ? unit.order : null;
+  return filled(unit?.observationSector) || filled(unit?.watchSector) || filled(unit?.ambushSector) || filled(unit?.sector)
+    || Boolean(o && filled(o.sector));
+}
+
+/** Есть ли у подразделения активный приказ (действие, маршрут, цель огня или сектор). */
+export function unitHasActiveOrder(unit) {
+  if (!unit) return false;
+  return Boolean(actionKeyOf(unit)) || hasRouteOrder(unit) || hasFireOrder(unit) || hasSectorOrder(unit);
+}
+
+/** Понятное русское название активного приказа или null, если приказа нет. */
+export function unitOrderLabel(unit) {
+  if (!unit) return null;
+  const key = actionKeyOf(unit);
+  if (key) return ORDER_LABELS_RU[key] || String(unit.tacticalActionLabel || unit.actionLabel || key);
+  if (hasRouteOrder(unit)) return "Маршрут";
+  if (hasFireOrder(unit)) return "Огонь";
+  if (hasSectorOrder(unit)) return filled(unit.ambushSector) ? "Засада" : "Наблюдение";
+  return null;
+}
+
+function isFriendlyZsu(u) {
+  const s = String(u?.side ?? u?.affiliation ?? "").toLowerCase();
+  return s === "zsu" || s === "friendly" || s === "ua" || s === "ukr" || s === "ukraine";
+}
+
+function isCombatCapableUnit(u) {
+  if (!u || u.destroyed === true || u.alive === false || u.combatCapable === false) return false;
+  const st = String(u.status ?? "").toLowerCase();
+  if (st === "destroyed" || st === "dead" || st === "broken") return false;
+  const soldiers = Array.isArray(u.soldiers) ? u.soldiers : null;
+  if (soldiers && soldiers.length && soldiers.every((s) => isDead(s))) return false;
+  return true;
+}
+
+function unitsListOf(state, ctx) {
+  const pick = (v) => (Array.isArray(v) ? v : (v && typeof v === "object" ? Object.values(v) : null));
+  return pick(state?.units) || pick(ctx?.units) || [];
+}
+
+/** Счётчик приказов дружественных боеспособных подразделений ЗСУ. */
+export function countZsuOrders(state, ctx) {
+  const units = unitsListOf(state, ctx).filter((u) => u && isFriendlyZsu(u) && isCombatCapableUnit(u));
+  const ordered = units.filter((u) => unitHasActiveOrder(u)).length;
+  return { ordered, total: units.length, allOrdered: units.length > 0 && ordered === units.length };
+}
+
+function ensureOrdersChip(root) {
+  if (!root || typeof root.querySelector !== "function") return null;
+  let el = root.querySelector('[data-tt="orders"]');
+  if (el) return el;
+  const chips = root.querySelector(".tt-chips");
+  if (!chips || typeof chips.appendChild !== "function" || typeof document === "undefined") return null;
+  el = document.createElement("span");
+  el.className = "tt-chip tt-chip-orders";
+  el.setAttribute("data-tt", "orders");
+  el.style.flex = "0 0 auto";
+  chips.appendChild(el);
+  return el;
+}
+
+function renderOrdersCounter(root, state, ctx) {
+  const el = ensureOrdersChip(root);
+  if (!el) return;
+  const c = countZsuOrders(state, ctx);
+  el.textContent = `Приказы: ${c.ordered}/${c.total}`;
+  el.dataset.ordered = String(c.ordered);
+  el.dataset.total = String(c.total);
+  el.dataset.allOrdered = c.allOrdered ? "1" : "0";
+  if (el.classList && typeof el.classList.toggle === "function") el.classList.toggle("tt-orders-all", c.allOrdered);
+  if (el.style) {
+    el.style.color = c.allOrdered ? "#7ee2b0" : "";
+    el.style.borderColor = c.allOrdered ? "rgba(62, 207, 142, 0.6)" : "";
+    el.style.background = c.allOrdered ? "rgba(62, 207, 142, 0.16)" : "";
+  }
+  el.title = c.allOrdered
+    ? `Все боеспособные подразделения ЗСУ получили приказы (${c.ordered} из ${c.total})`
+    : `Приказы получили ${c.ordered} из ${c.total} боеспособных подразделений ЗСУ`;
 }
 
 // ---------------------------------------------------------------- карточка: состояние 1
@@ -201,8 +345,16 @@ export function renderUnitCardSummary(unit, state) {
   const hasFuel = fuelPct != null;
   if (hasFuel) fuelPct = clampPct(fuelPct);
 
-  const statusKey = total && alive === 0 ? "broken" : (wia > 0 || (num(unit.suppression) || 0) >= 40 ? "suppressed" : "ready");
-  const statusLabel = total && alive === 0 ? "ВЫБЫЛ" : (wia > 0 ? `РАН. ${wia}` : ((num(unit.suppression) || 0) >= 40 ? "ПОДАВЛЕН" : "ГОТОВ"));
+  // Статус приказа вместо сухого «ГОТОВ»: название приказа либо «Без приказа»; потери — «РАН. N».
+  const orderLabel = unitOrderLabel(unit);
+  const wiped = Boolean(total && alive === 0);
+  const suppressed = (num(unit.suppression) || 0) >= 40;
+  const statusKey = wiped ? "broken" : (wia > 0 || suppressed ? "suppressed" : (orderLabel ? "ready" : "contact"));
+  let statusLabel;
+  if (wiped) statusLabel = "ВЫБЫЛ";
+  else if (orderLabel) statusLabel = wia > 0 ? `${orderLabel} · РАН. ${wia}` : orderLabel;
+  else if (wia > 0) statusLabel = `Без приказа · РАН. ${wia}`;
+  else statusLabel = suppressed ? "Без приказа · подавлен" : "Без приказа";
   const sideName = unit.side === "rf" ? "РФ" : "ЗСУ";
   const sideLabel = sideName + (unit.mgrs ? " · " + unit.mgrs : "");
 
