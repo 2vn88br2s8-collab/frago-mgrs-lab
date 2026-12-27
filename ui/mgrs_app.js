@@ -1160,6 +1160,20 @@ export function initMgrsHud() {
       } else if (fortPeek) {
         fortPeek.remove();
       }
+      // Блок 3B: компактные бейджи NOCOMM (с причиной) и NOGNSS в свёрнутой карточке.
+      let linkPeek = headSub.querySelector('[data-link-badges="card"]');
+      const badgesHtml = summary.statusBadgesHtml || "";
+      if (badgesHtml) {
+        if (!linkPeek) {
+          linkPeek = document.createElement("span");
+          linkPeek.className = "mgrs-link-badges";
+          linkPeek.setAttribute("data-link-badges", "card");
+          headSub.appendChild(linkPeek);
+        }
+        if (linkPeek.innerHTML !== badgesHtml) linkPeek.innerHTML = badgesHtml;
+      } else if (linkPeek) {
+        linkPeek.remove();
+      }
     }
     q("bars").innerHTML = summary.barsHtml;
 

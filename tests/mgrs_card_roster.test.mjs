@@ -163,6 +163,70 @@ console.log("[orders status]");
   check(roster.countZsuOrders({}, { units: [mk("a", "zsu")] }).total === 1, "units from ctx");
 }
 
+
+console.log("[block 3B: NOCOMM / NOGNSS / last report / captured radio / ROE·EMCON]");
+{
+  const reasons = [["ew", "РЭБ"], ["terrain", "рельеф"], ["range", "дальность"], ["emcon", "EMCON"]];
+  for (const [reason, ru] of reasons) {
+    const a = roster.resolveUnitNocomm({ id: "u", comms: { nocomm: true, nocommReason: reason } });
+    check(a.nocomm && a.text === "NOCOMM · " + ru, "NOCOMM reason " + reason + " -> " + a.text);
+    const b = roster.resolveUnitNocomm({ id: "u", nocomm: true, nocommReason: reason });
+    check(b.text === "NOCOMM · " + ru, "NOCOMM via unit.nocomm, reason " + reason);
+    const c = roster.resolveUnitNocomm({ id: "u", comms: { status: "lost", nocommReason: reason } });
+    check(c.text === "NOCOMM · " + ru, "NOCOMM via comms.status lost, reason " + reason);
+  }
+  check(roster.resolveUnitNocomm({ id: "u", comms: { nocomm: true } }).text === "NOCOMM", "NOCOMM without reason -> plain NOCOMM");
+  check(roster.resolveUnitNocomm({ id: "u", comms: { nocomm: true, nocommReason: "weird" } }).text === "NOCOMM", "NOCOMM unknown reason -> plain NOCOMM");
+  check(roster.resolveUnitNocomm({ id: "u", comms: { status: "ok" } }).nocomm === false, "no NOCOMM when comms ok");
+  const net = roster.resolveUnitNocomm({ id: "u" }, { commsNetwork: { units: { u: { nocomm: true, nocommReason: "range" } } } });
+  check(net.text === "NOCOMM · дальность", "NOCOMM reason from state.commsNetwork: " + net.text);
+  const netReason = roster.resolveUnitNocomm({ id: "u", comms: { status: "lost" } }, { commsNetwork: { units: { u: { nocomm: true, nocommReason: "terrain" } } } });
+  check(netReason.text === "NOCOMM · рельеф", "NOCOMM reason falls back to network entry: " + netReason.text);
+
+  check(roster.resolveUnitNognss({ nognss: true }) === true, "NOGNSS when unit.nognss");
+  check(roster.resolveUnitNognss({ gnssJamming: { nognss: true } }) === true, "NOGNSS when gnssJamming.nognss");
+  check(roster.resolveUnitNognss({ nognss: false }) === false && roster.resolveUnitNognss({}) === false, "no NOGNSS when false/absent");
+  const both = roster.describeUnitStatusBadges({ id: "u", nocomm: true, nocommReason: "ew", nognss: true });
+  check(both.length === 2 && both[0].text === "NOCOMM · РЭБ" && both[1].text === "NOGNSS", "NOCOMM and NOGNSS badges together: " + JSON.stringify(both.map((b) => b.text)));
+  check(roster.describeUnitStatusBadges({ id: "u" }).length === 0, "no badges for healthy unit");
+  const bh = roster.renderUnitStatusBadgesHtml({ id: "u", nognss: true });
+  check(bh.includes('data-link-badge="nognss"') && bh.includes("NOGNSS") && !bh.includes("NOCOMM"), "NOGNSS badge html only");
+  const sum = roster.renderUnitCardSummary({ id: "u", name: "x", side: "zsu", soldiers: [], nocomm: true, nocommReason: "range" }, {});
+  check(sum.statusBadgesHtml.includes("NOCOMM · дальность"), "summary exposes NOCOMM badge for collapsed card");
+
+  const lr1 = roster.describeLastReport({ id: "u", knownState: { lastReportTurn: 4 }, offlineIntelBuffer: [{}, {}, {}] });
+  check(lr1.reportText === "Последний доклад: ход 4" && lr1.bufferText === "В буфере: 3", "last report from unit.knownState.lastReportTurn + buffer: " + lr1.reportText + " / " + lr1.bufferText);
+  const lr2 = roster.describeLastReport({ id: "u" }, { knownState: { turn: 6, units: [{ unitId: "u", knownAsOfTurn: 2 }] } });
+  check(lr2.reportText === "Последний доклад: ход 2", "last report from state.knownState knownAsOfTurn: " + lr2.reportText);
+  const lr3 = roster.describeLastReport({ id: "u" }, { knownState: { turn: 6, units: [{ unitId: "u", knownAsOfTurn: null }] } });
+  check(lr3.reportText === "Последний доклад: нет данных", "last report missing -> нет данных");
+  const lr4 = roster.describeLastReport({ id: "u", knownState: { turn: 3 } });
+  check(lr4.reportText === "Последний доклад: ход 3", "last report from unit.knownState.turn");
+  const html = roster.renderUnitLinkIntelHtml({ id: "u", comms: { status: "lost", nocommReason: "emcon" }, knownState: { lastReportTurn: 5 }, offlineIntelBuffer: [{}] });
+  check(html.includes("NOCOMM · EMCON") && html.includes("Последний доклад: ход 5") && html.includes("В буфере: 1"), "inspector NOCOMM + last report + buffer");
+  check(!roster.renderUnitLinkIntelHtml({ id: "u", comms: { status: "ok" } }).includes("Последний доклад"), "no last report line without NOCOMM");
+
+  check(roster.describeCapturedRadio({ capturedRadio: { status: "active", compromiseStage: "unnoticed" } })?.text === "Трофейная рация: активна", "captured radio active");
+  check(roster.describeCapturedRadio({ capturedRadio: { status: "killed", compromiseStage: "killed", killedAtTurn: 3 } })?.text === "Трофейная рация: отключена (kill-switch)", "captured radio killed -> kill-switch");
+  check(roster.describeCapturedRadio({ capturedRadio: { active: false } })?.active === false, "captured radio active:false -> disabled");
+  check(roster.describeCapturedRadio({}) === null && roster.describeCapturedRadio({ capturedRadio: null }) === null, "no captured radio -> null");
+  check(roster.renderUnitLinkIntelHtml({ id: "u", capturedRadio: { status: "active" } }).includes('data-captured-radio="active"'), "captured radio line in inspector html");
+
+  const roeCases = [["weapons_tight", "ROE: по врагу"], ["return_fire", "ROE: по врагу"], ["weapons_free", "ROE: свободный огонь"], ["free_fire", "ROE: свободный огонь"], ["weapons_hold", "ROE: запрет огня"], ["hold_fire", "ROE: запрет огня"], ["hold", "ROE: запрет огня"]];
+  for (const [v, exp] of roeCases) check(roster.describeDoctrineLine({ roe: v }) === exp, "ROE " + v + " -> " + roster.describeDoctrineLine({ roe: v }));
+  const emCases = [["radio_silence", "EMCON: радиотишина"], ["silent", "EMCON: радиотишина"], [true, "EMCON: радиотишина"], ["radar_off", "EMCON: РЛС выкл"], ["passive", "EMCON: РЛС выкл"], ["lifted_under_fire", "EMCON: снят под огнём"], ["broken_under_fire", "EMCON: снят под огнём"]];
+  for (const [v, exp] of emCases) check(roster.describeDoctrineLine({ emcon: v }) === exp, "EMCON " + JSON.stringify(v) + " -> " + roster.describeDoctrineLine({ emcon: v }));
+  check(roster.describeDoctrineLine({ emcon: { radio: false, radar: true } }) === "EMCON: радиотишина", "EMCON object radio:false");
+  check(roster.describeDoctrineLine({ emcon: { radio: true, radar: false } }) === "EMCON: РЛС выкл", "EMCON object radar:false");
+  check(roster.describeDoctrineLine({ emcon: { radio: false, radar: false }, emconLiftedUnderFire: true }) === "EMCON: снят под огнём", "EMCON lifted under fire");
+  check(roster.describeDoctrineLine({ roe: "weapons_tight", emcon: "radio_silence" }) === "ROE: по врагу · EMCON: радиотишина", "ROE + EMCON one line");
+  check(roster.describeDoctrineLine({ side: "zsu", roe: "inherited" }, { sideDoctrine: { zsu: { roe: "weapons_free", emcon: "radar_off" } } }) === "ROE: свободный огонь · EMCON: РЛС выкл", "doctrine inherited from side");
+  check(roster.describeDoctrineLine({ side: "zsu" }, {}) === "", "no doctrine line when neither set");
+  check(roster.describeDoctrineLine({ emcon: { radio: true, radar: true } }) === "", "no EMCON label when all emitters on");
+  check(roster.renderUnitLinkIntelHtml({ id: "u", side: "zsu" }) === "", "no link intel block for plain unit");
+}
+
+
 // ---------------------------------------------------------------- headless Chrome
 function contentType(file) {
   if (file.endsWith(".html")) return "text/html; charset=utf-8";
@@ -671,6 +735,61 @@ async function browserSuite(evalJs, label) {
 
   const shot = null;
   void shot;
+
+  // Блок 3B: NOCOMM / NOGNSS / последний доклад / трофейная рация / ROE·EMCON в живом HUD
+  const b3 = await evalJs(`(() => {
+    const app = window.__MGRS_APP__;
+    const u = app.state.units.find((x) => x.id === 'zsu_1sq');
+    const saved = { comms: u.comms ? { ...u.comms } : u.comms, nocomm: u.nocomm, nognss: u.nognss, knownState: u.knownState, buf: u.offlineIntelBuffer, cr: u.capturedRadio, roe: u.roe, emcon: u.emcon };
+    const sheet = document.querySelector('.tt-unit-sheet');
+    app.selectUnit(u.id);
+    if (sheet.classList.contains('expanded')) app.toggleSheetExpanded(false);
+    u.comms = { ...(u.comms || {}), nocomm: true, nocommReason: 'ew' };
+    u.nognss = true;
+    u.knownState = { lastReportTurn: 2 };
+    u.offlineIntelBuffer = [{}, {}];
+    u.capturedRadio = { status: 'active' };
+    u.roe = 'weapons_hold';
+    u.emcon = 'radio_silence';
+    app.renderAll();
+    const cardBadges = [...document.querySelectorAll('.tt-unit-sheet [data-link-badges="card"] [data-link-badge]')].map((e) => e.textContent.trim());
+    const collapsedH = Math.round(sheet.getBoundingClientRect().height);
+    const collapsedOverflow = document.documentElement.scrollWidth - innerWidth;
+    const sheetOverflowCollapsed = sheet.scrollWidth - sheet.clientWidth;
+    app.toggleSheetExpanded(true);
+    app.renderAll();
+    const d = document.querySelector('[data-tt="details"]');
+    const inspBadges = [...d.querySelectorAll('[data-link-badge]')].map((e) => e.textContent.trim());
+    const lastReport = d.querySelector('[data-last-report]')?.textContent.trim() || null;
+    const radio1 = d.querySelector('[data-captured-radio]')?.textContent.trim() || null;
+    const doctrine = d.querySelector('[data-doctrine-line]')?.textContent.trim() || null;
+    const expandedH = Math.round(sheet.getBoundingClientRect().height);
+    const sheetOverflowExpanded = sheet.scrollWidth - sheet.clientWidth;
+    u.capturedRadio = { status: 'killed' };
+    u.comms = { ...(u.comms || {}), nocommReason: 'terrain' };
+    app.renderAll();
+    const radio2 = d.querySelector('[data-captured-radio]')?.textContent.trim() || null;
+    const terrainBadge = d.querySelector('[data-link-badge="nocomm"]')?.textContent.trim() || null;
+    // restore
+    if (saved.comms === undefined) delete u.comms; else u.comms = saved.comms;
+    for (const [k, v] of [['nocomm', saved.nocomm], ['nognss', saved.nognss], ['knownState', saved.knownState], ['offlineIntelBuffer', saved.buf], ['capturedRadio', saved.cr], ['roe', saved.roe], ['emcon', saved.emcon]]) {
+      if (v === undefined) delete u[k]; else u[k] = v;
+    }
+    app.toggleSheetExpanded(false);
+    app.renderAll();
+    const afterBadges = document.querySelectorAll('.tt-unit-sheet [data-link-badges="card"] [data-link-badge]').length;
+    return { cardBadges, collapsedH, collapsedOverflow, sheetOverflowCollapsed, inspBadges, lastReport, radio1, doctrine, expandedH, sheetOverflowExpanded, radio2, terrainBadge, afterBadges };
+  })()`);
+  check(b3.cardBadges.includes('NOCOMM · РЭБ') && b3.cardBadges.includes('NOGNSS'), label + ": collapsed card NOCOMM/NOGNSS badges " + JSON.stringify(b3.cardBadges));
+  check(b3.inspBadges.includes('NOCOMM · РЭБ') && b3.inspBadges.includes('NOGNSS'), label + ": inspector NOCOMM/NOGNSS badges " + JSON.stringify(b3.inspBadges));
+  check(Boolean(b3.lastReport) && b3.lastReport.includes('Последний доклад: ход 2') && b3.lastReport.includes('В буфере: 2'), label + ": inspector last report + buffer " + b3.lastReport);
+  check(b3.radio1 === 'Трофейная рация: активна' && b3.radio2 === 'Трофейная рация: отключена (kill-switch)', label + ": captured radio status " + JSON.stringify([b3.radio1, b3.radio2]));
+  check(b3.terrainBadge === 'NOCOMM · рельеф', label + ": NOCOMM terrain reason " + b3.terrainBadge);
+  check(b3.doctrine === 'ROE: запрет огня · EMCON: радиотишина', label + ": doctrine line " + b3.doctrine);
+  check(b3.expandedH > b3.collapsedH && b3.collapsedOverflow <= 0 && b3.sheetOverflowCollapsed <= 0 && b3.sheetOverflowExpanded <= 0, label + ": badges keep 2-state card and no overflow " + JSON.stringify(b3));
+  check(b3.afterBadges === 0, label + ": badges removed after restore (" + b3.afterBadges + ")");
+
+
 }
 
 try {

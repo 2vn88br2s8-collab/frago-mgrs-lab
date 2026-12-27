@@ -1955,3 +1955,34 @@ body.tactical-tablet-ui #radialPromptCancel {
   gap: 4px;
   font-size: 12px;
 }
+
+/* Блок 3B: NOCOMM / NOGNSS / последний доклад / трофейная рация / ROE·EMCON */
+.tt-head-sub { flex-wrap: wrap; row-gap: 2px; }
+.mgrs-link-badges { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; max-width: 100%; }
+.mgrs-link-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.mgrs-link-badge[data-link-badge="nocomm"] {
+  color: #fecaca;
+  background: rgba(240, 82, 79, 0.18);
+  border: 1px dashed rgba(248, 113, 113, 0.75);
+}
+.mgrs-link-badge[data-link-badge="nognss"] {
+  color: #fde68a;
+  background: rgba(245, 185, 66, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.7);
+}
+.mgrs-link-intel { display: flex; flex-direction: column; gap: 3px; margin: 4px 0 2px; min-width: 0; }
+.mgrs-link-intel .mgrs-meta-line { overflow-wrap: anywhere; }
+.mgrs-last-report { color: #fca5a5; }
+.mgrs-captured-radio[data-captured-radio="active"] { color: #86efac; }
+.mgrs-captured-radio[data-captured-radio="disabled"] { color: #fbbf24; }
+.mgrs-doctrine-line { color: #cbd5e1; font-size: 11.5px; }

@@ -434,6 +434,8 @@ export function renderUnitCardSummary(unit, state) {
     symbolHtml,
     barsHtml,
     fortificationCover,
+    statusBadges: describeUnitStatusBadges(unit, state),
+    statusBadgesHtml: renderUnitStatusBadgesHtml(unit, state, "card"),
     metrics: { readinessPct: readyPct, ammoPct, moralePct, fuelPct: hasFuel ? fuelPct : null, alive, total, wounded: wia },
   };
 }
@@ -534,6 +536,182 @@ const COMMS_STATUS_RU = Object.freeze({
   degraded: "Помехи (задержка)",
   lost: "Потеряна — приказы заблокированы",
 });
+
+
+// ---------------------------------------------------------------- Блок 3B: NOCOMM / NOGNSS / последний доклад / трофейная рация / ROE·EMCON
+
+export const NOCOMM_REASON_RU = Object.freeze({
+  ew: "РЭБ",
+  terrain: "рельеф",
+  range: "дальность",
+  emcon: "EMCON",
+});
+
+function commsNetworkEntry(unit, state) {
+  const net = state?.commsNetwork?.units;
+  if (!net || unit?.id == null) return null;
+  return net[unit.id] || null;
+}
+
+/** NOCOMM: unit.comms.nocomm | unit.nocomm | unit.comms.status === "lost" (+ запись сети связи state.commsNetwork). */
+export function resolveUnitNocomm(unit, state = null) {
+  if (!unit) return { nocomm: false, reason: null, reasonRu: null, text: null };
+  const net = commsNetworkEntry(unit, state);
+  const nocomm = unit.comms?.nocomm === true || unit.nocomm === true || unit.comms?.status === "lost"
+    || (unit.comms?.nocomm === undefined && unit.nocomm === undefined && unit.comms?.status == null && net?.nocomm === true);
+  if (!nocomm) return { nocomm: false, reason: null, reasonRu: null, text: null };
+  const raw = unit.comms?.nocommReason ?? unit.nocommReason ?? net?.nocommReason ?? null;
+  const reason = raw == null ? null : String(raw).toLowerCase();
+  const reasonRu = reason ? (NOCOMM_REASON_RU[reason] || null) : null;
+  return { nocomm: true, reason, reasonRu, text: reasonRu ? "NOCOMM · " + reasonRu : "NOCOMM" };
+}
+
+/** NOGNSS: unit.nognss === true | unit.gnssJamming.nognss === true. */
+export function resolveUnitNognss(unit) {
+  return Boolean(unit && (unit.nognss === true || unit.gnssJamming?.nognss === true));
+}
+
+/** Компактные бейджи состояния связи/навигации для карточки и карты. */
+export function describeUnitStatusBadges(unit, state = null) {
+  const out = [];
+  const nc = resolveUnitNocomm(unit, state);
+  if (nc.nocomm) out.push({ kind: "nocomm", text: nc.text, reason: nc.reason });
+  if (resolveUnitNognss(unit)) out.push({ kind: "nognss", text: "NOGNSS", reason: null });
+  return out;
+}
+
+export function renderUnitStatusBadgesHtml(unit, state = null, where = "card") {
+  return describeUnitStatusBadges(unit, state).map((b) =>
+    `<span class="mgrs-link-badge" data-link-badge="${b.kind}" data-link-badge-where="${esc(where)}"${b.reason ? ` data-nocomm-reason="${esc(b.reason)}"` : ""}>${esc(b.text)}</span>`
+  ).join("");
+}
+
+function knownReportTurn(ks, unitId) {
+  if (!ks || typeof ks !== "object") return undefined;
+  if (Array.isArray(ks.units)) {
+    const e = ks.units.find((x) => x && (x.unitId === unitId || x.id === unitId));
+    if (!e) return null;
+    const t = num(e.lastReportTurn ?? e.knownAsOfTurn ?? e.reportTurn);
+    return t;
+  }
+  if (ks.knownState && typeof ks.knownState === "object" && !("lastReportTurn" in ks) && !("knownAsOfTurn" in ks)) {
+    return knownReportTurn(ks.knownState, unitId);
+  }
+  const t = num(ks.lastReportTurn ?? ks.knownAsOfTurn ?? ks.reportTurn ?? ks.turn);
+  return t;
+}
+
+/** «Последний доклад» и офлайн-буфер донесений (показываются при NOCOMM). */
+export function describeLastReport(unit, state = null) {
+  let turn;
+  if (unit?.knownState != null) turn = knownReportTurn(unit.knownState, unit.id);
+  if (turn === undefined && state?.knownState != null) turn = knownReportTurn(state.knownState, unit?.id);
+  if (turn === undefined || turn === null) turn = num(unit?.lastReportTurn);
+  const reportText = turn != null ? "Последний доклад: ход " + turn : "Последний доклад: нет данных";
+  const buf = Array.isArray(unit?.offlineIntelBuffer) ? unit.offlineIntelBuffer.length : null;
+  return { turn: turn ?? null, reportText, bufferCount: buf, bufferText: buf != null ? "В буфере: " + buf : null };
+}
+
+/** Трофейная радиостанция (src/captured_radio.js: status "active" | "killed"). */
+export function describeCapturedRadio(unit) {
+  const cr = unit?.capturedRadio;
+  if (cr == null || cr === false) return null;
+  if (cr === true) return { active: true, text: "Трофейная рация: активна" };
+  if (typeof cr !== "object") return null;
+  const st = String(cr.status ?? "").toLowerCase();
+  const disabled = cr.active === false || cr.killed === true || cr.killSwitched === true || cr.killSwitch === true
+    || cr.compromiseStage === "killed" || ["disabled", "killed", "kill_switched", "killswitched", "off", "failed"].includes(st);
+  return disabled
+    ? { active: false, text: "Трофейная рация: отключена (kill-switch)" }
+    : { active: true, text: "Трофейная рация: активна" };
+}
+
+const ROE_RU = Object.freeze({
+  weapons_tight: "по врагу", tight: "по врагу", engage: "по врагу", hostile: "по врагу", return_fire: "по врагу", on_contact: "по врагу",
+  weapons_free: "свободный огонь", free: "свободный огонь", free_fire: "свободный огонь", open_fire: "свободный огонь",
+  weapons_hold: "запрет огня", hold: "запрет огня", hold_fire: "запрет огня", no_fire: "запрет огня",
+});
+
+function roeLabel(v) {
+  if (v == null || v === "" || v === "inherited") return null;
+  if (typeof v === "object") return roeLabel(v.mode ?? v.roe ?? v.id ?? v.value);
+  return ROE_RU[String(v).toLowerCase()] || null;
+}
+
+function emconLabels(v, unit) {
+  const out = [];
+  const liftedFlag = unit?.emconLiftedUnderFire === true || unit?.emconBroken === true;
+  if (v == null || v === "" || v === "inherited") {
+    if (liftedFlag) out.push("снят под огнём");
+    return out;
+  }
+  if (typeof v === "boolean") {
+    if (liftedFlag) out.push("снят под огнём");
+    else if (v) out.push("радиотишина");
+    return out;
+  }
+  if (typeof v === "string") {
+    const s = v.toLowerCase();
+    if (liftedFlag || ["lifted_under_fire", "broken_under_fire", "lifted", "broken"].includes(s)) out.push("снят под огнём");
+    else if (["radio_silence", "silent", "full", "silence", "emcon_full"].includes(s)) out.push("радиотишина");
+    else if (["radar_off", "no_radar", "passive"].includes(s)) out.push("РЛС выкл");
+    return out;
+  }
+  if (typeof v === "object") {
+    if (liftedFlag || v.liftedUnderFire === true || v.brokenUnderFire === true || v.emconBroken === true || v.lifted === true) {
+      out.push("снят под огнём");
+      return out;
+    }
+    if (typeof v.mode === "string" || typeof v.state === "string") return emconLabels(v.mode ?? v.state, unit);
+    if (v.radio === false || v.radioSilence === true) out.push("радиотишина");
+    if (v.radar === false || v.radarOff === true) out.push("РЛС выкл");
+  }
+  return out;
+}
+
+function doctrineSource(unit, state, key) {
+  if (unit && unit[key] != null && unit[key] !== "inherited") return unit[key];
+  if (unit?.doctrine?.[key] != null && unit.doctrine[key] !== "inherited") return unit.doctrine[key];
+  if (unit?.effectiveDoctrine?.[key] != null) return unit.effectiveDoctrine[key];
+  const side = unit?.side;
+  const cands = [
+    state?.sideDoctrine?.[side], state?.doctrine?.[side], state?.sides?.[side]?.doctrine, state?.sides?.[side],
+    state?.doctrine, state?.doctrineConfig?.doctrine?.[side], state?.doctrineConfig?.sides?.[side],
+  ];
+  for (const c of cands) {
+    if (c && typeof c === "object" && c[key] != null && c[key] !== "inherited") return c[key];
+  }
+  return null;
+}
+
+/** Одна компактная строка доктрины: «ROE: … · EMCON: …» (или "" если ничего не задано). */
+export function describeDoctrineLine(unit, state = null) {
+  const parts = [];
+  const roe = roeLabel(doctrineSource(unit, state, "roe"));
+  if (roe) parts.push("ROE: " + roe);
+  const em = emconLabels(doctrineSource(unit, state, "emcon"), unit);
+  if (em.length) parts.push("EMCON: " + em.join(" · "));
+  return parts.join(" · ");
+}
+
+/** HTML блока связи/доктрины для развёрнутой карточки (инспектора). */
+export function renderUnitLinkIntelHtml(unit, state = null) {
+  const nc = resolveUnitNocomm(unit, state);
+  const badges = renderUnitStatusBadgesHtml(unit, state, "inspector");
+  const lines = [];
+  if (badges) lines.push(`<div class="mgrs-link-badges" data-link-badges="inspector">${badges}</div>`);
+  if (nc.nocomm) {
+    const lr = describeLastReport(unit, state);
+    lines.push(`<div class="mgrs-meta-line mgrs-last-report" data-last-report="${lr.turn != null ? lr.turn : "none"}">${esc(lr.reportText)}${lr.bufferText ? ` · <span data-offline-buffer="${lr.bufferCount}">${esc(lr.bufferText)}</span>` : ""}</div>`);
+  }
+  const cr = describeCapturedRadio(unit);
+  if (cr) lines.push(`<div class="mgrs-meta-line mgrs-captured-radio" data-captured-radio="${cr.active ? "active" : "disabled"}">${esc(cr.text)}</div>`);
+  const doc = describeDoctrineLine(unit, state);
+  if (doc) lines.push(`<div class="mgrs-meta-line mgrs-doctrine-line" data-doctrine-line="true">${esc(doc)}</div>`);
+  if (!lines.length) return "";
+  return `<div class="mgrs-link-intel" data-link-intel="true">${lines.join("")}</div>`;
+}
+
 
 export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
   if (!container || !unit) return;
@@ -720,6 +898,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
           <span class="mgrs-pill-badge mgrs-comms-badge" data-comms-status="${esc(commsStatus)}">Связь: <b>${esc(commsLabel)}</b></span>
           <span class="mgrs-pill-badge mgrs-morale-badge" data-morale-state="${esc(moraleState)}">Мораль: <b>${moraleVal}% (${esc(moraleLabel)})</b></span>
         </div>
+        ${renderUnitLinkIntelHtml(unit, state)}
         ${fortCoverHtml}
         ${engStatusHtml}
         <div class="mgrs-ue-box" data-unit-entity="true">
