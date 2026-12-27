@@ -322,7 +322,8 @@ function mobilitySvg(code, style) {
   const stroke = 'fill="none" stroke="' + style.stroke + '" stroke-width="2"';
   switch (code) {
     case "33": return '<path class="mobility mobility-tracked" d="M20 62 a3 3 0 0 1 0 -6 h24 a3 3 0 0 1 0 6 z" ' + stroke + "/>";
-    case "31": case "32": return '<g class="mobility mobility-wheeled"><circle cx="22" cy="60" r="2.5" ' + stroke + '/><circle cx="32" cy="60" r="2.5" ' + stroke + '/><circle cx="42" cy="60" r="2.5" ' + stroke + "/></g>";
+    case "31": return '<g class="mobility mobility-wheeled mobility-wheeled-limited"><circle cx="26" cy="60" r="2.5" ' + stroke + '/><circle cx="38" cy="60" r="2.5" ' + stroke + "/></g>";
+    case "32": return '<g class="mobility mobility-wheeled mobility-wheeled-cross-country"><circle cx="22" cy="60" r="2.5" ' + stroke + '/><circle cx="32" cy="60" r="2.5" ' + stroke + '/><circle cx="42" cy="60" r="2.5" ' + stroke + "/></g>";
     case "34": return '<g class="mobility mobility-wheeled-tracked"><path d="M18 62 a3 3 0 0 1 0 -6 h28 a3 3 0 0 1 0 6 z" ' + stroke + '/><circle cx="32" cy="59" r="2" ' + stroke + "/></g>";
     case "35": return '<g class="mobility mobility-towed"><circle cx="26" cy="60" r="2.5" ' + stroke + '/><circle cx="38" cy="60" r="2.5" ' + stroke + "/></g>";
     default: return "";

@@ -1787,6 +1787,158 @@
           }
         ]
       }
+    },
+    "truck": {
+      "symbolKey": "truck",
+      "labelRu": "Грузовой автомобиль повышенной проходимости",
+      "symbolId": "eq_truck",
+      "sidcEquipment": "10031500321408000000",
+      "geometrySpec": {
+        "glyph": "грузовой кузов с кабиной на трёх осях",
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 12,
+            "y": 30,
+            "width": 26,
+            "height": 12,
+            "rx": 1,
+            "fill": "none"
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                38,
+                42
+              ],
+              [
+                38,
+                26
+              ],
+              [
+                46,
+                26
+              ],
+              [
+                52,
+                33
+              ],
+              [
+                52,
+                42
+              ]
+            ],
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 46,
+            "y1": 28,
+            "x2": 50,
+            "y2": 33
+          },
+          {
+            "type": "circle",
+            "cx": 19,
+            "cy": 45,
+            "r": 3.5,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 31,
+            "cy": 45,
+            "r": 3.5,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 46,
+            "cy": 45,
+            "r": 3.5,
+            "fill": "none"
+          }
+        ]
+      },
+      "legacySidcEquipment": null,
+      "symbolSet": "15",
+      "entityCode": "140800",
+      "entityName": "Cross Country Truck",
+      "sidcStatus": "verified",
+      "mobilityCode": "32",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 12,
+            "y": 30,
+            "width": 26,
+            "height": 12,
+            "rx": 1,
+            "fill": "none"
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                38,
+                42
+              ],
+              [
+                38,
+                26
+              ],
+              [
+                46,
+                26
+              ],
+              [
+                52,
+                33
+              ],
+              [
+                52,
+                42
+              ]
+            ],
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 46,
+            "y1": 28,
+            "x2": 50,
+            "y2": 33
+          },
+          {
+            "type": "circle",
+            "cx": 19,
+            "cy": 45,
+            "r": 3.5,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 31,
+            "cy": 45,
+            "r": 3.5,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 46,
+            "cy": 45,
+            "r": 3.5,
+            "fill": "none"
+          }
+        ]
+      }
     }
   },
   "profileAliases": {
@@ -1823,6 +1975,10 @@
     "trench": {
       "target": "equipmentClass",
       "key": "trench"
+    },
+    "ural_4320": {
+      "target": "equipmentClass",
+      "key": "truck"
     }
   },
   "sidcNote": "sidcEquipment — проверенный 20-значный SIDC APP-6D (реальность, принадлежность «свой» 03; рендерер подставляет принадлежность по стороне). legacySidcEquipment — прежний условный код. Коды сущностей сверены с таблицами MIL-STD-2525D (land equipment, control measures); sidcStatus=assumption — приближение, если отдельной сущности нет. Украинская система знаков — наказ № 140 від 11.09.2020 (в задании также упоминается «Наказ №40»).",
