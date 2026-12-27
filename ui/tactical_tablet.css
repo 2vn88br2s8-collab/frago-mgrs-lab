@@ -2669,14 +2669,20 @@ body.tactical-tablet-ui.in-battle #info { z-index: 34 !important; }
 }
 
 /* ===== Universal iOS Safari modal/drawer touch-scroll & pointer-events ===== */
-.tt-aar-modal, .tt-drawer, .tp-modal, .qb-modal, .tp-fire-card, .tp-replay-bar, .tp-hint, .tt-unit-sheet {
+/* .tt-root имеет pointer-events: none — каждый оверлей внутри явно принимает касания */
+.tt-aar-modal, .tt-drawer, .tp-modal, .qb-modal, .tt-qb-modal, .tp-fire-card, .tp-replay-bar, .tp-hint,
+.tt-sheet, .tt-unit-sheet, .tt-preturn-modal {
   pointer-events: auto;
 }
-.tp-body, .tt-aar-body, .tt-drawer-body, .qb-body, #ttLogDrawer .tt-drawer-body.tt-log, #ttLogDrawer[data-log-tab="history"] .tt-history-box {
+.tp-body, .tt-aar-body, .tt-drawer-body, .qb-body, .tt-qb-body, .tt-sheet-body, .tt-details,
+#ttLogDrawer .tt-drawer-body.tt-log, #ttLogDrawer .tt-history-box {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
   overscroll-behavior: contain;
+}
+.tp-modal .tp-card, .tt-aar-modal .tt-aar-card, .tt-qb-modal .tt-qb-card, #ttLogDrawer {
+  min-height: 0;
 }

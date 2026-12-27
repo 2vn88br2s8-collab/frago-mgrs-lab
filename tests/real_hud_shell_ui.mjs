@@ -2072,6 +2072,98 @@ async function verifyViewport(label, width, height) {
       console.log("PASS  Chrome " + label + ": AAR real touch close (x and Закрыть), bottom card hidden, VP rows " + JSON.stringify(aarOpen1.labels) + ", ammo " + aarOpen1.ammo);
     }
 
+    if (width <= 768) {
+      const peScroll = await evalJs(`(async () => {
+        const app = window.__MGRS_APP__;
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const pe = (el) => el ? getComputedStyle(el).pointerEvents : 'missing';
+        const out = { pointer: {}, scroll: {} };
+        const closeTp = () => document.querySelector('.tp-modal [data-tp="modalClose"]')?.click();
+        app.history.resetCampaign();
+        if (app.radial.isOpen()) app.radial.close();
+        app.setDrawer(null);
+        closeTp();
+
+        // Layers
+        app.setDrawer('layers');
+        await sleep(60);
+        out.pointer.layers = pe(document.getElementById('ttLayersDrawer'));
+        // OOB / Reserves / ОВТ
+        for (const kind of ['oob', 'reserves', 'ovt']) {
+          document.querySelector('[data-tp-open="' + kind + '"]')?.click();
+          await sleep(80);
+          const modal = document.querySelector('.tp-modal');
+          out.pointer[kind] = modal && !modal.hidden ? pe(modal) : 'closed';
+          if (kind === 'ovt') {
+            const body = modal.querySelector('.tp-body');
+            const cs = getComputedStyle(body);
+            body.scrollTop = 0;
+            body.scrollTop = 400;
+            await sleep(60);
+            out.scroll.ovt = { scrollTop: body.scrollTop, scrollHeight: body.scrollHeight, clientHeight: body.clientHeight, overflowY: cs.overflowY, minHeight: cs.minHeight, touchAction: cs.touchAction };
+          }
+          closeTp();
+          await sleep(40);
+        }
+        app.setDrawer(null);
+
+        // Journal + History
+        for (let i = 0; i < 40; i++) app.state.log.push({ time: app.state.clock, kind: 'система', text: 'Тестовая запись журнала №' + (i + 1) });
+        app.setDrawer('log');
+        await sleep(80);
+        const logDrawer = document.getElementById('ttLogDrawer');
+        out.pointer.journal = pe(logDrawer);
+        logDrawer.querySelector('[data-log-tab="journal"]')?.click();
+        const logBody = logDrawer.querySelector('[data-tt="logBody"]');
+        let cs = getComputedStyle(logBody);
+        logBody.scrollTop = 0;
+        logBody.scrollTop = 300;
+        await sleep(60);
+        out.scroll.journal = { scrollTop: logBody.scrollTop, scrollHeight: logBody.scrollHeight, clientHeight: logBody.clientHeight, overflowY: cs.overflowY, minHeight: cs.minHeight, touchAction: cs.touchAction };
+        logDrawer.querySelector('[data-log-tab="history"]')?.click();
+        const hist = logDrawer.querySelector('[data-tt="historyBox"]');
+        cs = getComputedStyle(hist);
+        out.scroll.history = { overflowY: cs.overflowY, minHeight: cs.minHeight, touchAction: cs.touchAction, display: cs.display };
+        app.setDrawer(null);
+
+        // AAR
+        app.openAar();
+        await sleep(100);
+        const aar = document.getElementById('ttAarModal');
+        out.pointer.aar = pe(aar);
+        const aarBody = aar.querySelector('.tt-aar-body');
+        cs = getComputedStyle(aarBody);
+        aarBody.scrollTop = 0;
+        aarBody.scrollTop = 300;
+        await sleep(60);
+        out.scroll.aar = { scrollTop: aarBody.scrollTop, scrollHeight: aarBody.scrollHeight, clientHeight: aarBody.clientHeight, overflowY: cs.overflowY, minHeight: cs.minHeight, touchAction: cs.touchAction };
+        app.closeAar();
+
+        // Quick battle
+        app.quickBattle.open();
+        await sleep(100);
+        const qb = document.querySelector('.tt-qb-modal');
+        out.pointer.quickBattle = qb && !qb.hidden ? pe(qb) : 'closed';
+        const qbBody = qb?.querySelector('.tt-qb-body');
+        if (qbBody) { const q = getComputedStyle(qbBody); out.scroll.quickBattle = { overflowY: q.overflowY, minHeight: q.minHeight }; }
+        app.quickBattle.close();
+        out.pointer.sheet = pe(document.querySelector('.tt-unit-sheet'));
+        out.pointer.preTurn = pe(document.getElementById('ttPreTurnModal'));
+        app.history.resetCampaign();
+        return out;
+      })()`);
+      const p = peScroll.pointer;
+      assert(["aar", "journal", "layers", "oob", "reserves", "ovt", "quickBattle", "sheet", "preTurn"].every((k) => p[k] === "auto"),
+        label + ": overlay pointer-events is not auto " + JSON.stringify(p));
+      for (const k of ["ovt", "journal", "aar"]) {
+        const s = peScroll.scroll[k];
+        assert(s && s.overflowY === "auto" && s.minHeight === "0px", label + ": " + k + " body lacks flex scroll setup " + JSON.stringify(s));
+        if (s.scrollHeight > s.clientHeight) assert(s.scrollTop > 0, label + ": " + k + " body did not scroll " + JSON.stringify(s));
+      }
+      assert(peScroll.scroll.history.overflowY === "auto" && peScroll.scroll.history.minHeight === "0px", label + ": history tab lacks scroll setup " + JSON.stringify(peScroll.scroll.history));
+      console.log("PASS  Chrome " + label + ": overlay pointer-events auto " + JSON.stringify(p) + "; scroll " + JSON.stringify(peScroll.scroll));
+    }
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 
