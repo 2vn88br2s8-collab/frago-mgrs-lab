@@ -1,0 +1,1098 @@
+/* ui/tactical_tablet.css — Dark Tactical Command UI («цифровой штабной планшет»), mobile-first 390×844 → desktop 1280×800.
+   Активируется классом body.tactical-tablet-ui (его ставит initTacticalTabletHUD()).
+   Слои: HUD 30–34 < шторки 38–39 < #handover 45 < радиальное меню 46–48 (всегда сверху). */
+
+body.tactical-tablet-ui {
+  --tt-bg: #12161c;
+  --tt-surface: rgba(18, 22, 28, 0.92);
+  --tt-surface-2: rgba(26, 32, 41, 0.96);
+  --tt-raised: #1c232d;
+  --tt-border: #2a3340;
+  --tt-border-strong: #3a4656;
+  --tt-text: #e6edf3;
+  --tt-muted: #9aa7b5;
+  --tt-cyan: #38bdf8;
+  --tt-amber: #f5b942;
+  --tt-red: #f0524f;
+  --tt-green: #3ecf8e;
+  --tt-zsu: #3b82f6;
+  --tt-rf: #ef4444;
+  --tt-top-h: 96px;
+  --tt-sheet-h: 0px;
+  --tt-safe-top: env(safe-area-inset-top, 0px);
+  --tt-safe-bot: env(safe-area-inset-bottom, 0px);
+  background: #0b0e12;
+  color: var(--tt-text);
+}
+
+/* ==================== Скрытие старого светлого хрома (DOM и обработчики остаются) ==================== */
+body.tactical-tablet-ui.in-battle #tacTopLeft,
+body.tactical-tablet-ui.in-battle #tacTurnBadge,
+body.tactical-tablet-ui.in-battle #tacBottomDock,
+body.tactical-tablet-ui.in-battle #tacStatusPill,
+body.tactical-tablet-ui.in-battle #tacLayersRail,
+body.tactical-tablet-ui.in-battle #mobileTopbar,
+body.tactical-tablet-ui.in-battle #mobileMapControls,
+body.tactical-tablet-ui.in-battle #victoryScorePill {
+  display: none !important;
+}
+
+/* Старая левая панель приказов: скрыта, но открывается тёмной (меню ☰ / панель ОВгП живут внутри неё) */
+body.tactical-tablet-ui.in-battle #tools {
+  display: none !important;
+  top: calc(var(--tt-top-h) + var(--tt-safe-top) + 6px) !important;
+  left: max(8px, env(safe-area-inset-left, 0px)) !important;
+  width: min(340px, calc(100vw - 16px)) !important;
+  max-height: calc(100dvh - var(--tt-top-h) - var(--tt-safe-top) - var(--tt-sheet-h) - 24px) !important;
+  background: var(--tt-surface-2) !important;
+  color: var(--tt-text) !important;
+  border: 1px solid var(--tt-border) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55) !important;
+  z-index: 41 !important;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+body.tactical-tablet-ui.in-battle #tools.tac-open,
+body.tactical-tablet-ui.in-battle #tools.mobile-open {
+  display: block !important;
+}
+body.tactical-tablet-ui.in-battle #tools h1,
+body.tactical-tablet-ui.in-battle #tools h3,
+body.tactical-tablet-ui.in-battle #tools .exHead,
+body.tactical-tablet-ui.in-battle #tools b {
+  color: var(--tt-text);
+}
+body.tactical-tablet-ui.in-battle #tools .muted,
+body.tactical-tablet-ui.in-battle #tools #modeLabel,
+body.tactical-tablet-ui.in-battle #tools .hint {
+  color: var(--tt-muted) !important;
+}
+body.tactical-tablet-ui.in-battle #tools #condLabel { color: #b9d7ea !important; }
+body.tactical-tablet-ui.in-battle #tools button,
+body.tactical-tablet-ui.in-battle #tools select,
+body.tactical-tablet-ui.in-battle #tools input[type="number"] {
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  border: 1px solid var(--tt-border-strong);
+  border-radius: 8px;
+  min-height: 36px;
+}
+body.tactical-tablet-ui.in-battle #tools button.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--tt-cyan);
+}
+body.tactical-tablet-ui.in-battle #tools button:disabled { opacity: 0.45; }
+body.tactical-tablet-ui.in-battle #tools #sheetHandle { display: none; }
+body.tactical-tablet-ui.in-battle #tools #explain,
+body.tactical-tablet-ui.in-battle #tools #detect {
+  background: rgba(10, 13, 17, 0.7);
+  border-color: var(--tt-border);
+  color: var(--tt-text);
+}
+body.tactical-tablet-ui.in-battle #tools .uRow.sel { background: rgba(245, 185, 66, 0.25); }
+body.tactical-tablet-ui.in-battle #tools .clog-card {
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  border-color: var(--tt-border);
+}
+body.tactical-tablet-ui.in-battle #tools a { color: var(--tt-cyan); }
+body.tactical-tablet-ui.in-battle #tools #unitCard,
+body.tactical-tablet-ui.in-battle #tools #moreOrdersDetails,
+body.tactical-tablet-ui.in-battle #tools .v4Box,
+body.tactical-tablet-ui.in-battle #tools #unitList,
+body.tactical-tablet-ui.in-battle #tools details.fold {
+  background: rgba(10, 13, 17, 0.6) !important;
+  color: var(--tt-text) !important;
+  border-color: var(--tt-border) !important;
+}
+body.tactical-tablet-ui.in-battle #tools #unitCard .v4Tag {
+  background: var(--tt-raised) !important;
+  border-color: var(--tt-border) !important;
+  color: var(--tt-text) !important;
+}
+body.tactical-tablet-ui.in-battle #jfsPanel,
+body.tactical-tablet-ui.in-battle #jfsPanel * {
+  color: var(--tt-text) !important;
+}
+body.tactical-tablet-ui.in-battle #jfsPanel .jfs-targeting-tip,
+body.tactical-tablet-ui.in-battle #jfsPanel .jfs-warn-badge {
+  background: rgba(245, 185, 66, 0.14) !important;
+  border-color: rgba(245, 185, 66, 0.5) !important;
+  color: #f8d58a !important;
+}
+body.tactical-tablet-ui.in-battle #jfsPanel {
+  background: rgba(10, 13, 17, 0.6) !important;
+  border: 1px solid var(--tt-border);
+  border-radius: 10px;
+  padding: 6px;
+}
+body.tactical-tablet-ui.in-battle #jfsPanel button {
+  background: var(--tt-raised) !important;
+  color: var(--tt-text) !important;
+  border: 1px solid var(--tt-border-strong) !important;
+  min-height: 44px;
+}
+body.tactical-tablet-ui.in-battle #jfsPanel button.active {
+  background: rgba(56, 189, 248, 0.22) !important;
+  border-color: var(--tt-cyan) !important;
+}
+body.tactical-tablet-ui.in-battle #jfsPanel .muted,
+body.tactical-tablet-ui.in-battle #jfsPanel small { color: var(--tt-muted) !important; }
+
+/* Погода VWTF — тёмная панель под верхней строкой */
+body.tactical-tablet-ui.in-battle #weather {
+  top: calc(var(--tt-top-h) + var(--tt-safe-top) + 6px) !important;
+  right: max(8px, env(safe-area-inset-right, 0px)) !important;
+  width: min(360px, calc(100vw - 16px)) !important;
+  background: var(--tt-surface-2) !important;
+  color: var(--tt-text) !important;
+  border-color: var(--tt-border) !important;
+  z-index: 41 !important;
+}
+body.tactical-tablet-ui.in-battle #weather td { border-bottom-color: var(--tt-border); }
+body.tactical-tablet-ui.in-battle #weather td:first-child,
+body.tactical-tablet-ui.in-battle #weather .muted { color: var(--tt-muted); }
+body.tactical-tablet-ui.in-battle #weather .weather-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px;
+}
+body.tactical-tablet-ui.in-battle #weather .weather-head h2 { margin: 0; }
+body.tactical-tablet-ui.in-battle #weather button {
+  background: var(--tt-raised); color: var(--tt-text); border: 1px solid var(--tt-border-strong);
+  border-radius: 8px; min-width: 44px; min-height: 36px; cursor: pointer;
+}
+body.tactical-tablet-ui.in-battle #weather button.weather-close {
+  min-width: 36px; min-height: 36px; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+  font-size: 16px; line-height: 1;
+}
+body.tactical-tablet-ui.in-battle #attr {
+  background: rgba(18, 22, 28, 0.78) !important;
+  color: var(--tt-muted) !important;
+  border-top-left-radius: 6px;
+  padding: 2px 8px;
+}
+body.tactical-tablet-ui.in-battle #attr a { color: #7dd3fc !important; }
+
+/* Правая колонка масштаба — над карточкой отряда */
+body.tactical-tablet-ui.in-battle #tacRightControls {
+  bottom: calc(var(--tt-sheet-h) + var(--tt-safe-bot) + 12px) !important;
+  z-index: 31;
+  transition: bottom 0.18s ease;
+}
+body.tactical-tablet-ui.in-battle #legend {
+  bottom: calc(var(--tt-sheet-h) + var(--tt-safe-bot) + 12px);
+  background: var(--tt-surface);
+  color: var(--tt-text);
+  border-color: var(--tt-border);
+}
+body.tactical-tablet-ui.in-battle #geo25dHud {
+  top: calc(var(--tt-top-h) + var(--tt-safe-top) + 6px) !important;
+  left: max(8px, env(safe-area-inset-left, 0px)) !important;
+}
+
+/* ==================== Корень HUD ==================== */
+.tt-root {
+  position: fixed;
+  inset: 0;
+  z-index: 37;
+  pointer-events: none;
+  font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--tt-text, #e6edf3);
+  -webkit-tap-highlight-color: transparent;
+}
+.tt-root[hidden] { display: none !important; }
+.tt-root *, .tt-root *::before, .tt-root *::after { box-sizing: border-box; }
+.tt-root button {
+  font: inherit;
+  color: inherit;
+  margin: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.tt-root button:focus-visible { outline: 2px solid var(--tt-cyan); outline-offset: 2px; }
+
+/* ==================== Верхняя статус-строка ==================== */
+.tt-topbar {
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  pointer-events: auto;
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  grid-template-areas:
+    "menu info actions"
+    "chips chips chips";
+  align-items: center;
+  gap: 4px 6px;
+  padding: calc(var(--tt-safe-top) + 4px) max(6px, env(safe-area-inset-right, 0px)) 4px max(6px, env(safe-area-inset-left, 0px));
+  background: var(--tt-surface);
+  border-bottom: 1px solid var(--tt-border);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  z-index: 32;
+}
+.tt-menu-btn { grid-area: menu; }
+.tt-info {
+  grid-area: info;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-height: 44px;
+}
+.tt-scenario {
+  font-weight: 700;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: 0.01em;
+}
+.tt-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--tt-muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.tt-side-dot {
+  width: 9px; height: 9px; border-radius: 50%;
+  background: var(--tt-zsu);
+  flex: 0 0 auto;
+  box-shadow: 0 0 6px rgba(59, 130, 246, 0.7);
+}
+.tt-side-dot.rf { background: var(--tt-rf); box-shadow: 0 0 6px rgba(239, 68, 68, 0.7); }
+.tt-turn { color: var(--tt-text); font-weight: 700; }
+.tt-time { font-variant-numeric: tabular-nums; }
+.tt-phase { overflow: hidden; text-overflow: ellipsis; }
+.tt-actions { grid-area: actions; display: flex; gap: 4px; }
+.tt-chips {
+  grid-area: chips;
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  overflow: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.tt-chips::-webkit-scrollbar { display: none; }
+.tt-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--tt-border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--tt-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+/* Чип ОВгП — интерактивный: зона нажатия ≥44px через невидимое расширение, визуально компактный */
+button.tt-chip { position: relative; min-height: 44px; min-width: 44px; }
+button.tt-chip::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 44px; transform: translateY(-50%); }
+span.tt-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.tt-chip-weather { flex: 0 0 auto; min-width: max-content; }
+.tt-chip .tt-k { color: var(--tt-muted); font-weight: 500; }
+.tt-chip-weather { color: #bfe3f7; }
+.tt-chip-layer { color: #d6c8ff; }
+.tt-chip-jfs { border-color: rgba(245, 185, 66, 0.45); color: #f8d58a; }
+.tt-chip-jfs.active { background: rgba(245, 185, 66, 0.2); }
+.tt-chip-obj { border-color: rgba(62, 207, 142, 0.4); color: #a7ecc9; }
+
+.tt-btn {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 3px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+.tt-btn svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.tt-btn:hover { border-color: var(--tt-border-strong); background: #232c38; }
+.tt-btn.active, .tt-btn[aria-expanded="true"] { background: rgba(56, 189, 248, 0.2); border-color: var(--tt-cyan); color: #d6f1ff; }
+.tt-btn.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; font-weight: 700; }
+.tt-btn.primary:hover { background: #1e40af; }
+.tt-btn:disabled { opacity: 0.42; cursor: default; }
+.tt-icon-only { padding: 0; }
+
+/* ==================== Нижняя карточка отряда ==================== */
+.tt-unit-sheet {
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  pointer-events: auto;
+  z-index: 33;
+  background: var(--tt-surface);
+  border-top: 1px solid var(--tt-border);
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  padding: 0 max(10px, env(safe-area-inset-right, 0px)) calc(var(--tt-safe-bot) + 8px) max(10px, env(safe-area-inset-left, 0px));
+  transition: transform 0.18s ease;
+}
+.tt-unit-sheet[hidden] { display: none !important; }
+.tt-unit-sheet::before {
+  content: "";
+  position: absolute;
+  left: 0; top: 0; bottom: 0;
+  width: 3px;
+  background: var(--tt-zsu);
+  border-radius: 16px 0 0 0;
+}
+.tt-unit-sheet[data-side="rf"]::before { background: var(--tt-rf); }
+.tt-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  touch-action: none;
+}
+.tt-handle span { width: 44px; height: 4px; border-radius: 2px; background: rgba(230, 237, 243, 0.35); }
+.tt-peek {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) auto;
+  grid-template-areas:
+    "sym head more"
+    "bars bars bars";
+  gap: 6px 10px;
+  align-items: center;
+}
+.tt-sym {
+  grid-area: sym;
+  width: 56px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--tt-border);
+  overflow: hidden;
+}
+.tt-sym svg, .tt-sym canvas, .tt-sym img { max-width: 100%; max-height: 100%; display: block; }
+.tt-head { grid-area: head; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.tt-unit-name {
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tt-head-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11.5px; color: var(--tt-muted); }
+.tt-unit-side { font-weight: 700; color: #93c5fd; }
+.tt-unit-sheet[data-side="rf"] .tt-unit-side { color: #fca5a5; }
+.tt-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.tt-status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.tt-status[data-status="ready"] { color: #7ee2b0; background: rgba(62, 207, 142, 0.14); border-color: rgba(62, 207, 142, 0.45); }
+.tt-status[data-status="suppressed"] { color: #ffd27a; background: rgba(245, 185, 66, 0.14); border-color: rgba(245, 185, 66, 0.5); }
+.tt-status[data-status="nocomms"] { color: #ff9b99; background: rgba(240, 82, 79, 0.14); border-color: rgba(240, 82, 79, 0.5); border-style: dashed; }
+.tt-status[data-status="contact"] { color: #c9d3dd; background: rgba(255, 255, 255, 0.06); border-color: var(--tt-border-strong); }
+.tt-more {
+  grid-area: more;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--tt-border-strong);
+  background: var(--tt-raised);
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.tt-bars { grid-area: bars; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.tt-bar { min-width: 0; }
+.tt-bar-top { display: flex; justify-content: space-between; gap: 4px; font-size: 11px; margin-bottom: 3px; }
+.tt-bar-label { color: var(--tt-muted); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tt-bar-val { font-weight: 800; font-variant-numeric: tabular-nums; }
+.tt-bar-track { height: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.08); overflow: hidden; border: 1px solid rgba(255, 255, 255, 0.06); }
+.tt-bar-fill { height: 100%; width: 0; border-radius: 4px; transition: width 0.2s ease; background: var(--tt-green); }
+.tt-bar[data-level="mid"] .tt-bar-fill { background: var(--tt-amber); }
+.tt-bar[data-level="low"] .tt-bar-fill { background: var(--tt-red); }
+.tt-bar[data-level="na"] .tt-bar-fill { background: transparent; }
+.tt-bar[data-kind="readiness"] .tt-bar-fill { background: var(--tt-cyan); }
+.tt-bar[data-kind="readiness"][data-level="mid"] .tt-bar-fill { background: var(--tt-amber); }
+.tt-bar[data-kind="readiness"][data-level="low"] .tt-bar-fill { background: var(--tt-red); }
+
+.tt-details {
+  display: none;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--tt-border);
+  max-height: calc(62dvh - 150px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.tt-unit-sheet.expanded .tt-details { display: block; }
+.tt-detail-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.tt-detail-block {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--tt-border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.tt-detail-block h4 {
+  margin: 0 0 5px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--tt-muted);
+}
+.tt-kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
+.tt-kv dt { color: var(--tt-muted); }
+.tt-kv dd { margin: 0; font-weight: 600; }
+.tt-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.tt-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--tt-raised);
+  border: 1px solid var(--tt-border);
+  font-size: 12px;
+  font-weight: 600;
+}
+.tt-tag.empty { color: var(--tt-red); border-color: rgba(240, 82, 79, 0.5); }
+.tt-tag.warn { color: #ffd27a; border-color: rgba(245, 185, 66, 0.5); }
+.tt-tag.crit { color: #ff9b99; border-color: rgba(240, 82, 79, 0.5); }
+.tt-detail-text { white-space: pre-line; }
+.tt-detail-text .muted { color: var(--tt-muted); }
+.tt-dom-card .v4Tag { display: inline-block; margin: 2px 4px 2px 0; padding: 2px 7px; border-radius: 6px; background: var(--tt-raised); border: 1px solid var(--tt-border); }
+.tt-dom-card .wOver, .tt-dom-card .cCrit { color: #ff9b99; }
+.tt-dom-card .wWarn, .tt-dom-card .cWarn { color: #ffd27a; }
+.tt-dom-card .supBar { background: rgba(255,255,255,0.1) !important; border-color: var(--tt-border-strong) !important; }
+.tt-dom-card .cardHead { display: flex; gap: 8px; align-items: center; }
+.tt-collapse-row { display: flex; justify-content: flex-end; margin-top: 8px; }
+.tt-collapse {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid var(--tt-border-strong);
+  background: var(--tt-raised);
+  font-weight: 700;
+}
+
+/* Пустая подсказка, когда отряд не выбран */
+.tt-empty-hint {
+  position: absolute;
+  left: 50%;
+  bottom: calc(var(--tt-safe-bot) + 10px);
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 31;
+  max-width: calc(100vw - 80px);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--tt-surface);
+  border: 1px solid var(--tt-border);
+  color: var(--tt-muted);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.tt-empty-hint[hidden] { display: none !important; }
+
+/* ==================== Шторки ==================== */
+.tt-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 38;
+  pointer-events: auto;
+  background: rgba(4, 6, 9, 0.45);
+}
+.tt-scrim[hidden] { display: none !important; }
+.tt-drawer {
+  position: absolute;
+  z-index: 39;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--tt-surface-2);
+  border: 1px solid var(--tt-border);
+  color: var(--tt-text);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  left: 8px;
+  right: 8px;
+  top: calc(var(--tt-top-h) + var(--tt-safe-top) + 6px);
+  max-height: calc(100dvh - var(--tt-top-h) - var(--tt-safe-top) - var(--tt-sheet-h) - 20px);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.tt-drawer[hidden] { display: none !important; }
+.tt-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  border-bottom: 1px solid var(--tt-border);
+  font-size: 14px;
+  font-weight: 800;
+}
+.tt-drawer-close {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  font-size: 18px;
+  line-height: 1;
+}
+.tt-drawer-body {
+  padding: 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.tt-layer-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.tt-layer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 52px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  text-align: left;
+  font-size: 13px;
+  font-weight: 700;
+}
+.tt-layer small { display: block; font-weight: 500; font-size: 11px; color: var(--tt-muted); }
+.tt-switch {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 24px;
+  border-radius: 12px;
+  background: #303a48;
+  border: 1px solid var(--tt-border-strong);
+  position: relative;
+  transition: background 0.15s ease;
+}
+.tt-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px; left: 2px;
+  width: 18px; height: 18px;
+  border-radius: 50%;
+  background: #c9d3dd;
+  transition: transform 0.15s ease;
+}
+.tt-layer[aria-pressed="true"] { border-color: var(--tt-cyan); background: rgba(56, 189, 248, 0.14); }
+.tt-layer[aria-pressed="true"] .tt-switch { background: #0e7490; }
+.tt-layer[aria-pressed="true"] .tt-switch::after { transform: translateX(16px); background: #fff; }
+.tt-layer.action .tt-switch { display: none; }
+.tt-layer.action::after { content: "›"; color: var(--tt-muted); font-size: 20px; }
+.tt-layer-group { margin: 10px 2px 6px; font-size: 11px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; color: var(--tt-muted); }
+.tt-layer-group:first-child { margin-top: 0; }
+
+/* Журнал */
+.tt-log-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.tt-log-filters .clog-pill,
+.tt-log-pill {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.tt-log-filters .clog-pill.active { background: rgba(56, 189, 248, 0.2); border-color: var(--tt-cyan); color: #d6f1ff; }
+.tt-log .clog-turn-group { margin-bottom: 10px; }
+.tt-log .clog-turn-head {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--tt-cyan);
+  margin: 4px 0 6px;
+}
+.tt-log .clog-card {
+  position: relative;
+  padding: 8px 10px 8px 12px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  background: var(--tt-raised);
+  border: 1px solid var(--tt-border);
+  border-left: 3px solid var(--tt-cyan);
+  font-size: 12.5px;
+}
+.tt-log .clog-card.sev-warn { border-left-color: var(--tt-amber); }
+.tt-log .clog-card.sev-crit { border-left-color: var(--tt-red); }
+.tt-log .clog-title { font-weight: 700; }
+.tt-log .clog-summary { color: #c9d3dd; margin-top: 2px; }
+.tt-log .clog-why { margin-top: 4px; }
+.tt-log .clog-why summary { cursor: pointer; color: var(--tt-muted); min-height: 28px; display: flex; align-items: center; }
+.tt-log .clog-why ul { margin: 4px 0 0; padding-left: 18px; color: #c9d3dd; }
+.tt-log .muted { color: var(--tt-muted); }
+.tt-log-empty { color: var(--tt-muted); padding: 8px 2px; }
+
+/* ==================== Передача хода (Hotseat) ==================== */
+body.tactical-tablet-ui #handover.overlay {
+  z-index: 45;
+  background:
+    radial-gradient(120% 80% at 50% 0%, rgba(42, 51, 64, 0.55) 0%, rgba(11, 14, 18, 0.96) 60%),
+    #0b0e12;
+  color: var(--tt-text);
+  padding: max(16px, var(--tt-safe-top)) 16px max(16px, var(--tt-safe-bot));
+}
+body.tactical-tablet-ui #handover .box {
+  position: relative;
+  width: min(440px, 100%);
+  max-width: 440px;
+  padding: 28px 20px 22px;
+  background: var(--tt-surface-2);
+  border: 1px solid var(--tt-border-strong);
+  border-top: 6px solid var(--tt-zsu);
+  border-radius: 16px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+  text-align: center;
+  overflow: hidden;
+}
+body.tactical-tablet-ui #handover[data-tt-side="rf"] .box { border-top-color: var(--tt-rf); }
+body.tactical-tablet-ui #handover .box::before {
+  content: "ПЕРЕДАЧА ХОДА · ЗСУ";
+  display: inline-block;
+  margin-bottom: 12px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #dbeafe;
+  background: rgba(59, 130, 246, 0.22);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+}
+body.tactical-tablet-ui #handover[data-tt-side="rf"] .box::before {
+  content: "ПЕРЕДАЧА ХОДА · РФ";
+  color: #fee2e2;
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(252, 165, 165, 0.55);
+}
+body.tactical-tablet-ui #handover h2 { margin: 0 0 10px; font-size: 22px; color: #fff; }
+body.tactical-tablet-ui #handover p { font-size: 15px; line-height: 1.5; text-align: center; color: #d5dde6; margin: 0; }
+body.tactical-tablet-ui #handover #handoverNext {
+  min-height: 52px;
+  min-width: 220px;
+  width: 100%;
+  padding: 0 18px;
+  border-radius: 12px;
+  border: 1px solid #60a5fa;
+  background: #1d4ed8;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+body.tactical-tablet-ui #handover[data-tt-side="rf"] #handoverNext { background: #b91c1c; border-color: #f87171; }
+
+/* ==================== Защита радиального меню приказов ====================
+   Радиальное меню (backdrop 46, host 47, подсказка 48) всегда выше HUD и шторок.
+   Мы не задаём ему стилей, кроме гарантии порядка слоёв. */
+body.tactical-tablet-ui #radialMenuBackdrop { z-index: 46; }
+body.tactical-tablet-ui #radialMenuHost { z-index: 47; }
+body.tactical-tablet-ui #radialPromptPill { z-index: 48; }
+
+/* ==================== Планшет / десктоп ==================== */
+@media (min-width: 700px) {
+  body.tactical-tablet-ui { --tt-top-h: 56px; }
+  .tt-topbar {
+    grid-template-columns: 44px minmax(140px, 240px) minmax(0, 1fr) auto;
+    grid-template-areas: "menu info chips actions";
+    gap: 8px;
+    padding-top: calc(var(--tt-safe-top) + 5px);
+    padding-bottom: 5px;
+  }
+  .tt-info { flex-direction: column; align-items: flex-start; gap: 1px; }
+  .tt-chips {
+    min-width: 0;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    gap: 5px;
+  }
+  .tt-chip { min-height: 32px; font-size: 12px; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  button.tt-chip { min-height: 44px; flex: 0 0 auto; }
+  .tt-btn { flex-direction: row; gap: 6px; font-size: 12.5px; padding: 0 12px; }
+  .tt-unit-sheet {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: min(560px, calc(100vw - 140px));
+    bottom: 10px;
+    border: 1px solid var(--tt-border);
+    border-radius: 16px;
+    padding-bottom: 10px;
+  }
+  .tt-unit-sheet::before { border-radius: 16px 0 0 16px; }
+  .tt-peek {
+    grid-template-columns: 60px minmax(0, 1fr) minmax(220px, 1.2fr) auto;
+    grid-template-areas: "sym head bars more";
+  }
+  .tt-detail-grid { grid-template-columns: 1fr 1fr; }
+  .tt-drawer {
+    left: auto;
+    right: 12px;
+    width: 420px;
+  }
+  .tt-drawer-layers { right: auto; left: 12px; }
+  .tt-empty-hint { bottom: 16px; }
+}
+
+@media (min-width: 1100px) {
+  .tt-unit-sheet { width: 640px; }
+}
+
+/* Узкие экраны: ничего не вылезает по горизонтали */
+@media (max-width: 359px) {
+  .tt-more { padding: 0 8px; font-size: 12px; }
+  .tt-bars { gap: 5px; }
+}
+
+/* Единая карточка отряда: только свёрнутый и раскрытый Bottom Sheet.
+   Старая панель #tools (приказы / инфо отряда) и плавающая мини-карточка #tacUnitDrawer
+   в бою не показываются. DOM и обработчики остаются для совместимости. */
+body.tactical-tablet-ui.in-battle #tools,
+body.tactical-tablet-ui.in-battle #tools.tac-open,
+body.tactical-tablet-ui.in-battle #tools.mobile-open,
+body.tactical-tablet-ui.in-battle #tacUnitDrawer,
+body.tactical-tablet-ui.in-battle #tacUnitDrawer.open {
+  display: none !important;
+}
+/* Исключение: панель ОВгП (#jfsPanel) живёт внутри #tools. Когда ОВгП открыта,
+   #tools показывается только как контейнер ОВгП — все блоки приказов/инфо отряда скрыты. */
+body.tactical-tablet-ui.in-battle #tools.tac-open:has(> #jfsPanel[style*="block"]) {
+  display: block !important;
+  bottom: auto !important;
+  height: auto !important;
+  min-height: 0 !important;
+  padding: 6px !important;
+}
+body.tactical-tablet-ui.in-battle #tools.tac-open:has(> #jfsPanel[style*="block"]) > *:not(#jfsPanel) {
+  display: none !important;
+}
+
+
+/* ==================== Тёмная высококонтрастная справка о гексе #info (контраст >= 7:1, 0 px перекрытия с #tacRightControls) ==================== */
+body.tactical-tablet-ui.in-battle #info {
+  position: fixed;
+  left: 12px;
+  right: auto;
+  bottom: calc(var(--tt-sheet-h) + var(--tt-safe-bot) + 14px);
+  max-width: min(400px, calc(100vw - 88px));
+  max-height: calc(100dvh - var(--tt-top-h) - var(--tt-safe-top) - 36px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  background: #0b111a !important;
+  color: #f1f5f9 !important;
+  border: 1px solid #334155 !important;
+  border-radius: 12px !important;
+  padding: 10px 12px !important;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.68) !important;
+  font-size: 12.5px;
+  line-height: 1.44;
+  z-index: 34 !important;
+}
+body.tactical-tablet-ui.in-battle #info b,
+body.tactical-tablet-ui.in-battle #info strong {
+  color: #f8fafc !important;
+}
+body.tactical-tablet-ui.in-battle #info .muted {
+  color: #cbd5e1 !important;
+  font-size: 11.5px;
+}
+body.tactical-tablet-ui.in-battle #info #infoClose {
+  float: right;
+  margin-left: 8px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #475569;
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+body.tactical-tablet-ui.in-battle #info #infoClose:hover,
+body.tactical-tablet-ui.in-battle #info #infoClose:active {
+  background: #334155;
+  border-color: #64748b;
+}
+@media (max-width: 900px) {
+  body.tactical-tablet-ui.in-battle #info {
+    left: 8px !important;
+    right: 68px !important;
+    width: auto !important;
+    max-width: calc(100vw - 76px) !important;
+    bottom: calc(var(--tt-sheet-h) + var(--tt-safe-bot) + 12px) !important;
+  }
+}
+
+/* ==================== Компактный попап выбора отряда из стопки (строки >= 44 px) ==================== */
+.unit-stack-picker {
+  position: fixed;
+  z-index: 49;
+  min-width: 224px;
+  max-width: min(304px, calc(100vw - 16px));
+  background: #0d141f;
+  color: #f1f5f9;
+  border: 1px solid #3a4656;
+  border-radius: 12px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.72);
+  overflow: hidden;
+  box-sizing: border-box;
+  font: 13px/1.35 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.unit-stack-picker .usp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  background: #141e2e;
+  border-bottom: 1px solid #2a3340;
+}
+.unit-stack-picker .usp-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #cbd5e1;
+}
+.unit-stack-picker .usp-close {
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border: 1px solid #475569;
+  border-radius: 8px;
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.unit-stack-picker .usp-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(260px, 48dvh);
+  overflow-y: auto;
+  padding: 4px;
+  gap: 4px;
+}
+.unit-stack-picker .usp-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 7px 10px;
+  border: 1px solid #2a3340;
+  border-radius: 9px;
+  background: #151e2b;
+  color: #f1f5f9;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  touch-action: manipulation;
+}
+.unit-stack-picker .usp-row:hover,
+.unit-stack-picker .usp-row:active {
+  background: #1f2d40;
+  border-color: #38bdf8;
+}
+.unit-stack-picker .usp-side-dot {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.unit-stack-picker .usp-side-dot.side-zsu { background: #3b82f6; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35); }
+.unit-stack-picker .usp-side-dot.side-rf { background: #ef4444; box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35); }
+.unit-stack-picker .usp-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+.unit-stack-picker .usp-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.unit-stack-picker .usp-meta {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* ==================== Мобильная шапка боя 390×844: ≤72 px, фаза целиком ====================
+   Две текстовые строки (сценарий; ход · время · фаза) слева от кнопок 44 px,
+   чипы — двумя компактными строками под ними на всю ширину. */
+@media (max-width: 699px) {
+  body.tactical-tablet-ui .tt-topbar {
+    grid-template-columns: 44px minmax(0, 1fr) max-content;
+    grid-template-areas:
+      "menu scenario actions"
+      "menu meta actions"
+      "chips chips chips";
+    padding: 0 3px 1px;
+    gap: 0 3px;
+    align-items: center;
+  }
+  body.tactical-tablet-ui .tt-info { display: contents; }
+  body.tactical-tablet-ui .tt-menu-btn { align-self: center; }
+  body.tactical-tablet-ui .tt-scenario { grid-area: scenario; font-size: 12px; line-height: 14px; }
+  body.tactical-tablet-ui .tt-meta { grid-area: meta; font-size: 9px; line-height: 12px; gap: 3px; }
+  body.tactical-tablet-ui .tt-actions { grid-area: actions; gap: 2px; align-self: center; }
+  body.tactical-tablet-ui .tt-actions .tt-btn { padding: 0 4px; min-width: 44px; min-height: 44px; }
+  body.tactical-tablet-ui .tt-chips {
+    grid-area: chips;
+    flex-wrap: wrap;
+    gap: 0 2px;
+    justify-content: flex-start;
+    min-width: 0;
+  }
+  body.tactical-tablet-ui .tt-chip { min-height: 12px; padding: 0 3px; font-size: 9px; line-height: 11px; }
+  body.tactical-tablet-ui button.tt-chip { min-height: 12px; min-width: 0; }
+  /* Зона нажатия ОВгП не должна вылезать за шапку и перекрывать баннер под ней */
+  body.tactical-tablet-ui button.tt-chip::after { height: 100%; }
+
+  /* Баннер «Выберите гекс» — под шапкой, без перекрытия «Слои» / «Журнал» */
+  body.tactical-tablet-ui #radialPromptPill {
+    top: calc(var(--tt-top-h, 72px) + var(--tt-safe-top) + 8px);
+    max-width: calc(100vw - 16px);
+    padding: 4px 6px 4px 12px;
+    gap: 8px;
+    white-space: nowrap;
+    width: max-content;
+    box-sizing: border-box;
+  }
+  body.tactical-tablet-ui #radialPromptText {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: nowrap;
+    line-height: 1.25;
+    min-width: 0;
+  }
+  body.tactical-tablet-ui #radialPromptCancel {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 13px;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+  }
+  body.tactical-tablet-ui.in-battle #flash {
+    top: calc(var(--tt-top-h, 72px) + var(--tt-safe-top) + 72px);
+    z-index: 49;
+    max-width: calc(100vw - 24px);
+  }
+}
+/* Переключатель своих отрядов «‹ Отряд ›» */
+.tac-unit-cycler {
+  position: fixed;
+  left: 8px;
+  bottom: calc(var(--tt-sheet-h, 92px) + var(--tt-safe-bot, 0px) + 14px);
+  z-index: 36;
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e6edf3;
+  pointer-events: auto;
+  max-width: calc(100vw - 96px);
+}
+body.in-battle .tac-unit-cycler { display: flex; }
+.tac-unit-cycler button {
+  min-width: 40px;
+  min-height: 40px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font-size: 22px;
+  line-height: 1;
+}
+.tac-unit-cycler span {
+  min-width: 52px;
+  text-align: center;
+  font-size: 12px;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+.endturn-summary { margin: 0 0 12px; }
+.endturn-summary-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 14px;
+  color: #e2e8f0;
+  margin-bottom: 8px;
+}
+.endturn-noorders {
+  margin: 0;
+  padding: 6px 8px 6px 26px;
+  max-height: 28vh;
+  overflow: auto;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #fde68a;
+  font-size: 13px;
+}
+#endTurnConfirmText.endturn-warn { color: #fcd34d; font-weight: 600; }
+.endturn-confirm-card { max-width: min(420px, calc(100vw - 20px)); }

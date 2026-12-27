@@ -1,0 +1,493 @@
+// ui/mgrs_app.js — Оркестратор боевого Dark Tactical Command HUD для frago-mgrs-lab.
+// Подключает неизменённый ui/radial_menu.js и 4 изолированных хук-модуля Волны 2:
+//   @FRAGO:    ./mgrs_card_roster.js
+//   @MGRSPHYS: ./mgrs_map_layer.js
+//   @MAPSIGNS: ./mgrs_symbols_layer.js
+//   @WARNO:    ../src/squad_combat.js
+
+import { createRadialMenu } from "./radial_menu.js";
+import * as cardRoster from "./mgrs_card_roster.js";
+import { createMgrsMapLayer } from "./mgrs_map_layer.js";
+import * as symbolsLayer from "./mgrs_symbols_layer.js";
+import { resolveSquadVolley } from "../src/squad_combat.js";
+import { createRng } from "../src/rng.js";
+import { latLonToMgrs, distanceMeters, azimuthDeg } from "../src/mgrs.js";
+import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
+import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
+import { getSoilAtLatLon } from "../src/theater_soil_map.js";
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+function buildInitialState() {
+  const rng = createRng(20220224);
+  const zsuAnchor = { lat: 50.6025, lon: 30.1895 };
+  const rfAnchor = { lat: 50.6052, lon: 30.1948 };
+
+  const zsuPlatoon = generatePlatoon({
+    side: "zsu",
+    templateId: "mechanized_platoon",
+    anchorMgrs: latLonToMgrs(zsuAnchor.lat, zsuAnchor.lon, 1),
+    seed: 101,
+  });
+  const rfPlatoon = generatePlatoon({
+    side: "rf",
+    templateId: "mechanized_platoon",
+    anchorMgrs: latLonToMgrs(rfAnchor.lat, rfAnchor.lon, 1),
+    seed: 202,
+  });
+
+  const zsuSoldiers = (zsuPlatoon.soldiers || []).slice(0, 8);
+  const zsuReconSoldiers = (zsuPlatoon.soldiers || []).slice(8, 13);
+  const rfSoldiers = (rfPlatoon.soldiers || []).slice(0, 8);
+
+  // Одно лёгкое ранение для демонстрации IFAK/CLS в карточке бойцов
+  if (zsuSoldiers[1]) {
+    inflictWound(zsuSoldiers[1], { severity: "light", location: "arm", woundType: "shrapnel" });
+    refreshSoldierMedicalState(zsuSoldiers[1]);
+  }
+
+  const mkUnit = (id, name, shortName, side, lat, lon, soldiers) => {
+    const soil = getSoilAtLatLon(lat, lon);
+    return {
+      id,
+      name,
+      shortName,
+      side,
+      position: { lat, lon },
+      mgrs: latLonToMgrs(lat, lon, 1),
+      soilLabel: soil?.textureRu || soil?.usdaClass || "суглинок",
+      suppression: 0,
+      ammoPct: 100,
+      soldiers,
+    };
+  };
+
+  const units = [
+    mkUnit("zsu_1sq", "1-е мех. отделение (ЗСУ)", "1-е ЗСУ", "zsu", zsuAnchor.lat, zsuAnchor.lon, zsuSoldiers),
+    mkUnit("zsu_recon", "Разведгруппа (ЗСУ)", "Разведка", "zsu", zsuAnchor.lat + 0.0012, zsuAnchor.lon + 0.0016, zsuReconSoldiers),
+    mkUnit("rf_1sq", "1-я штурм. группа (РФ)", "1-я РФ", "rf", rfAnchor.lat, rfAnchor.lon, rfSoldiers),
+  ];
+
+  return {
+    rng,
+    scenarioName: "Гостомель · AO (MGRS)",
+    turn: 1,
+    maxTurns: 33,
+    clock: "11:00",
+    activeSide: "zsu",
+    phaseLabel: "Планирование: ЗСУ",
+    activeMgrs: units[0].mgrs,
+    activeSoilLabel: units[0].soilLabel,
+    selectedUnitId: units[0].id,
+    sheetExpanded: false,
+    pendingAction: null,
+    units,
+    log: [
+      { time: "11:00", kind: "система", text: "Dark Tactical Command HUD инициализирован (2D MGRS, без гексов)." },
+      { time: "11:00", kind: "разведка", text: `Обнаружен контакт: ${units[2].name} в ${units[2].mgrs}.` },
+    ],
+  };
+}
+
+const LAYER_META = [
+  { key: "topo", label: "Топокарта OpenTopoMap / OSM", sub: "2D подложка без 3D" },
+  { key: "mgrsGrid", label: "Координатная сетка MGRS", sub: "Метровая сетка без гексов" },
+  { key: "soil", label: "Грунты и проходимость", sub: "Слой почв AO" },
+  { key: "units", label: "Знаки APP-6D", sub: "Подразделения и бойцы" },
+  { key: "routes", label: "Маршруты движения", sub: "Непрерывные траектории" },
+  { key: "los", label: "Линия видимости (LOS)", sub: "Физический луч обзора" },
+];
+
+export function initMgrsHud() {
+  const root = document.getElementById("ttHudRoot");
+  const canvas = document.getElementById("map");
+  const infoEl = document.getElementById("info");
+  const promptPill = document.getElementById("radialPromptPill");
+  const promptText = document.getElementById("radialPromptText");
+  const promptCancel = document.getElementById("radialPromptCancel");
+  const zoomValEl = document.getElementById("tacZoomVal");
+  const stackPickerEl = document.getElementById("unitStackPicker");
+
+  const state = buildInitialState();
+  let lastCursorWorld = null;
+  let openDrawer = null;
+
+  const q = (name) => root.querySelector(`[data-tt="${name}"]`);
+  const sheetEl = q("sheet");
+  const emptyEl = q("empty");
+  const scrimEl = q("scrim");
+  const layersDrawer = document.getElementById("ttLayersDrawer");
+  const logDrawer = document.getElementById("ttLogDrawer");
+
+  function selectedUnit() {
+    return state.units.find((u) => u.id === state.selectedUnitId) || null;
+  }
+
+  function addLog(kind, text) {
+    state.log.push({ time: state.clock, kind, text });
+    if (openDrawer === "log") {
+      cardRoster.renderBattleLog(q("logBody"), state.log, state);
+    }
+  }
+
+  function syncCssMetrics() {
+    const topbar = root.querySelector(".tt-topbar");
+    if (topbar) {
+      const h = Math.round(topbar.getBoundingClientRect().height);
+      if (h > 0) document.body.style.setProperty("--tt-top-h", h + "px");
+    }
+    let sheetH = 0;
+    if (sheetEl && !sheetEl.hidden) {
+      sheetH = Math.round(sheetEl.getBoundingClientRect().height);
+    } else if (emptyEl && !emptyEl.hidden) {
+      sheetH = Math.round(emptyEl.getBoundingClientRect().height) + 12;
+    }
+    document.body.style.setProperty("--tt-sheet-h", sheetH + "px");
+  }
+
+  function hideStackPicker() {
+    if (stackPickerEl) {
+      stackPickerEl.hidden = true;
+      stackPickerEl.innerHTML = "";
+    }
+  }
+
+  function showStackPicker(hits, screenPos) {
+    if (!stackPickerEl) return;
+    stackPickerEl.innerHTML = `
+      <div class="usp-head"><span>Выбор отряда (${hits.length})</span><button type="button" class="usp-close" aria-label="Закрыть">✕</button></div>
+      ${hits.map((h) => `
+        <button type="button" class="usp-row" data-pick-unit="${esc(h.unit.id)}">
+          <span class="usp-dot ${h.unit.side}"></span>
+          <span class="usp-body">
+            <span class="usp-name">${esc(h.unit.name)}</span>
+            <span class="usp-meta">${esc(h.unit.mgrs)}</span>
+          </span>
+        </button>
+      `).join("")}
+    `;
+    stackPickerEl.hidden = false;
+    const x = Math.max(8, Math.min(window.innerWidth - 260, screenPos.x - 120));
+    const y = Math.max(84, Math.min(window.innerHeight - 220, screenPos.y - 20));
+    stackPickerEl.style.left = x + "px";
+    stackPickerEl.style.top = y + "px";
+
+    stackPickerEl.querySelector(".usp-close")?.addEventListener("click", hideStackPicker);
+    stackPickerEl.querySelectorAll("[data-pick-unit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectUnit(btn.dataset.pickUnit);
+        hideStackPicker();
+      });
+    });
+  }
+
+  function showMapInfo(worldPos) {
+    if (!infoEl || !worldPos) return;
+    const soil = worldPos.soil || {};
+    infoEl.innerHTML = `
+      <button id="infoClose" type="button" aria-label="Закрыть справку">✕</button>
+      <b>Точка AO · MGRS</b>
+      <div>MGRS: <strong>${esc(worldPos.mgrs)}</strong></div>
+      <div class="muted">WGS-84: ${worldPos.lat.toFixed(5)}, ${worldPos.lon.toFixed(5)}</div>
+      <div>Грунт: <strong>${esc(soil.textureRu || soil.usdaClass || "суглинок")}</strong></div>
+      ${soil.regionRu ? `<div class="muted">Район: ${esc(soil.regionRu)}</div>` : ""}
+    `;
+    infoEl.style.display = "block";
+    document.getElementById("infoClose")?.addEventListener("click", () => {
+      infoEl.style.display = "none";
+    });
+  }
+
+  function hideMapInfo() {
+    if (infoEl) infoEl.style.display = "none";
+  }
+
+  function setPrompt(text) {
+    if (!promptPill || !promptText) return;
+    if (!text) {
+      promptPill.classList.remove("show");
+      return;
+    }
+    promptText.textContent = text;
+    promptPill.classList.add("show");
+  }
+
+  function setDrawer(name) {
+    openDrawer = openDrawer === name ? null : name;
+    if (layersDrawer) layersDrawer.hidden = openDrawer !== "layers";
+    if (logDrawer) logDrawer.hidden = openDrawer !== "log";
+    if (scrimEl) scrimEl.hidden = !openDrawer;
+    q("layersBtn")?.setAttribute("aria-expanded", String(openDrawer === "layers"));
+    q("logBtn")?.setAttribute("aria-expanded", String(openDrawer === "log"));
+    if (openDrawer === "layers") renderLayersDrawer();
+    if (openDrawer === "log") cardRoster.renderBattleLog(q("logBody"), state.log, state);
+  }
+
+  function renderLayersDrawer() {
+    const body = q("layersBody");
+    if (!body) return;
+    const flags = mapLayer.getLayerFlags();
+    body.innerHTML = LAYER_META.map((item) => {
+      const on = !!flags[item.key];
+      return `
+        <button type="button" class="tt-layer-row" data-layer-key="${item.key}" aria-pressed="${on}">
+          <span class="tt-layer-txt">
+            <strong>${esc(item.label)}</strong>
+            <small>${esc(item.sub)}</small>
+          </span>
+          <span class="tt-toggle" aria-hidden="true"></span>
+        </button>
+      `;
+    }).join("");
+    body.querySelectorAll("[data-layer-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.layerKey;
+        const cur = mapLayer.getLayerFlags();
+        mapLayer.setLayerFlags({ [key]: !cur[key] });
+        renderLayersDrawer();
+      });
+    });
+  }
+
+  function renderUnitSheet() {
+    const unit = selectedUnit();
+    if (!unit) {
+      sheetEl.hidden = true;
+      emptyEl.hidden = false;
+      syncCssMetrics();
+      return;
+    }
+    emptyEl.hidden = true;
+    sheetEl.hidden = false;
+    sheetEl.dataset.side = unit.side;
+    sheetEl.classList.toggle("expanded", !!state.sheetExpanded);
+
+    const summary = cardRoster.renderUnitCardSummary(unit, state);
+    q("sym").innerHTML = summary.symbolHtml;
+    q("name").textContent = summary.name;
+    q("side").textContent = summary.sideLabel;
+    const stEl = q("status");
+    stEl.textContent = summary.statusLabel;
+    stEl.dataset.status = summary.statusKey;
+    q("bars").innerHTML = summary.barsHtml;
+
+    const moreBtn = q("more");
+    moreBtn.textContent = state.sheetExpanded ? "Свернуть ↓" : "Подробнее →";
+    moreBtn.setAttribute("aria-expanded", String(!!state.sheetExpanded));
+
+    if (state.sheetExpanded) {
+      cardRoster.renderUnitCardRoster(q("details"), unit, state, {
+        onMedicalAction: handleMedicalAction,
+        onOpenRadial: (uid) => openRadialForUnit(uid),
+      });
+    }
+    syncCssMetrics();
+  }
+
+  function handleMedicalAction(unitId, soldierId, actionId) {
+    const unit = state.units.find((u) => u.id === unitId);
+    const patient = unit?.soldiers?.find((s) => s.id === soldierId);
+    if (!unit || !patient) return;
+    const res = applyTcccTreatment({
+      medicOrSelf: patient,
+      patient,
+      actionId: actionId || "tourniquet",
+      rng: state.rng,
+    });
+    refreshSoldierMedicalState(patient);
+    addLog("медицина", `IFAK/TCCC (${patient.fullName || patient.id}): ${res?.ok ? "помощь оказана" : (res?.reason || "обработано")}`);
+    renderAll();
+  }
+
+  function selectUnit(unitId) {
+    state.selectedUnitId = unitId;
+    const u = selectedUnit();
+    if (u) {
+      state.activeMgrs = u.mgrs;
+      state.activeSoilLabel = u.soilLabel;
+    }
+    hideMapInfo();
+    renderAll();
+  }
+
+  function toggleSheetExpanded(force) {
+    state.sheetExpanded = typeof force === "boolean" ? force : !state.sheetExpanded;
+    renderUnitSheet();
+  }
+
+  // Подключаем НЕИЗМЕНЁННЫЙ ui/radial_menu.js
+  const radial = createRadialMenu({
+    onAction(item, u) {
+      const actionId = typeof item === "string" ? item : (item?.id || "");
+      const unit = u || selectedUnit();
+      if (!unit) return;
+      if (actionId === "unit_info") {
+        toggleSheetExpanded(true);
+        return;
+      }
+      if (actionId === "unit_cancel") {
+        state.pendingAction = null;
+        setPrompt(null);
+        mapLayer.setActiveRoute(null);
+        mapLayer.setLosRay(null);
+        addLog("приказ", `${unit.name}: сброс активного приказа.`);
+        return;
+      }
+      if (actionId === "fire_target") {
+        const enemy = state.units.find((u) => u.side !== unit.side);
+        if (enemy) {
+          const res = resolveSquadVolley(unit, enemy, { rng: state.rng, turn: state.turn });
+          for (const e of res.logEntries) addLog(e.kind, e.text);
+          mapLayer.setLosRay({ from: unit.position, to: enemy.position, clear: true });
+          renderAll();
+        }
+        return;
+      }
+      if (actionId.startsWith("maneuver_")) {
+        state.pendingAction = { type: "move", actionId, label: item?.label || "Манёвр" };
+        setPrompt(`${item?.prompt || "Выберите точку маршрута"} — коснитесь карты`);
+        return;
+      }
+      addLog("приказ", `${unit.name}: ${item?.label || actionId}`);
+    },
+    onClose() {},
+  });
+
+  function openRadialForUnit(unitId, screenPos) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit) return;
+    selectUnit(unit.id);
+    const vp = mapLayer.getViewport();
+    const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
+    radial.open(unit, pt.x, pt.y);
+  }
+
+  const mapLayer = createMgrsMapLayer(canvas, {
+    symbolsLayer,
+    onMapTap({ worldPos, screenPos, hitUnits }) {
+      lastCursorWorld = worldPos;
+      hideStackPicker();
+
+      if (state.pendingAction && state.pendingAction.type === "move") {
+        const unit = selectedUnit();
+        if (unit) {
+          const dist = Math.round(distanceMeters(unit.position, worldPos));
+          const az = Math.round(azimuthDeg(unit.position, worldPos));
+          mapLayer.setActiveRoute([unit.position, { lat: worldPos.lat, lon: worldPos.lon }]);
+          const los = computeLineOfSight({
+            observer: { lat: unit.position.lat, lon: unit.position.lon },
+            target: { lat: worldPos.lat, lon: worldPos.lon },
+          });
+          mapLayer.setLosRay({ from: unit.position, to: worldPos, clear: !!los.clear });
+          addLog("манёвр", `${unit.name}: маршрут в ${worldPos.mgrs} (${dist} м, азимут ${az}°).`);
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
+        return;
+      }
+
+      if (hitUnits.length > 1) {
+        showStackPicker(hitUnits, screenPos);
+        return;
+      }
+      if (hitUnits.length === 1) {
+        const hit = hitUnits[0].unit;
+        if (hit.id === state.selectedUnitId) {
+          openRadialForUnit(hit.id, screenPos);
+        } else {
+          selectUnit(hit.id);
+        }
+        return;
+      }
+      // Тап по пустой карте — тёмная контрастная справка #info
+      showMapInfo(worldPos);
+      cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
+    },
+    onLongPress({ screenPos, hitUnits }) {
+      if (hitUnits.length > 0) {
+        openRadialForUnit(hitUnits[0].unit.id, screenPos);
+      }
+    },
+    onViewportChange(vp) {
+      if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
+      cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
+    },
+  });
+
+  function renderAll() {
+    const vp = mapLayer.getViewport();
+    if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
+    cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
+    renderUnitSheet();
+    mapLayer.render(state);
+  }
+
+  // Привязка кнопок HUD
+  q("layersBtn")?.addEventListener("click", () => setDrawer("layers"));
+  q("logBtn")?.addEventListener("click", () => setDrawer("log"));
+  q("closeLayers")?.addEventListener("click", () => setDrawer(null));
+  q("closeLog")?.addEventListener("click", () => setDrawer(null));
+  scrimEl?.addEventListener("click", () => setDrawer(null));
+  q("handle")?.addEventListener("click", () => toggleSheetExpanded());
+  q("more")?.addEventListener("click", () => toggleSheetExpanded());
+  q("menu")?.addEventListener("click", () => setDrawer("layers"));
+  q("endBtn")?.addEventListener("click", () => {
+    state.turn = Math.min(state.maxTurns, state.turn + 1);
+    const totalMin = 11 * 60 + (state.turn - 1) * 12;
+    state.clock = String(Math.floor(totalMin / 60) % 24).padStart(2, "0") + ":" + String(totalMin % 60).padStart(2, "0");
+    addLog("ход", `Переход на ход ${state.turn}/${state.maxTurns} (${state.clock}).`);
+    renderAll();
+  });
+
+  document.getElementById("tacZoomIn")?.addEventListener("click", () => mapLayer.zoomIn());
+  document.getElementById("tacZoomOut")?.addEventListener("click", () => mapLayer.zoomOut());
+  document.getElementById("tacBtnCenter")?.addEventListener("click", () => {
+    const u = selectedUnit();
+    if (u) mapLayer.centerOn(u.position.lat, u.position.lon);
+    else mapLayer.resetView();
+  });
+  promptCancel?.addEventListener("click", () => {
+    state.pendingAction = null;
+    setPrompt(null);
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (radial.isOpen()) radial.close();
+      else if (openDrawer) setDrawer(null);
+      else if (state.pendingAction) { state.pendingAction = null; setPrompt(null); }
+      else hideMapInfo();
+    }
+  });
+
+  renderAll();
+
+  const api = {
+    state,
+    mapLayer,
+    radial,
+    hooks: { cardRoster, symbolsLayer, resolveSquadVolley },
+    selectUnit,
+    toggleSheetExpanded,
+    openRadialForUnit,
+    setDrawer,
+    showMapInfo,
+    hideMapInfo,
+    renderAll,
+  };
+  window.__MGRS_APP__ = api;
+  return api;
+}
+
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => initMgrsHud(), { once: true });
+  } else {
+    initMgrsHud();
+  }
+}
