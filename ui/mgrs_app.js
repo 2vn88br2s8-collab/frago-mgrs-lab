@@ -91,6 +91,8 @@ import {
 } from "../src/engineering.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal } from "./quick_battle_modal.js";
+import { mountTacticalPanels, buildMapPointCardHtml } from "./tactical_panels.js";
+import { stepHigherHqTurn } from "../src/higher_hq_reserves.js";
 import {
   createCausalityLog,
   recordCausalEvent,
@@ -418,6 +420,7 @@ export function initMgrsHud() {
   let lastCursorWorld = null;
   let openDrawer = null;
   let historyStore = null;
+  let tacticalPanels = null;
   let legendTooltip = null;
   let flashTimer = null;
 
@@ -1026,14 +1029,8 @@ export function initMgrsHud() {
     const utmStr = Number.isFinite(eastingM) && Number.isFinite(northingM)
       ? `${utmZone}${Math.round(eastingM)}E / ${Math.round(northingM)}N`
       : "—";
-    infoEl.innerHTML = `
-      <button id="infoClose" type="button" aria-label="Закрыть справку">✕</button>
-      <b>Точка AO · MGRS</b>
-      <div>MGRS: <b>${esc(worldPos.mgrs)}</b></div>
-      <div>UTM: ${esc(utmStr)}</div>
-      <div>Грунт: ${esc(soil.textureRu || soil.usdaClass || "суглинок")}</div>
-      <div class="muted">Координаты: ${worldPos.lat.toFixed(5)}, ${worldPos.lon.toFixed(5)}</div>
-    `;
+    // Блок 9.3: справка по точке (MGRS, высота земли, Skyline, местность/грунт, уклон, локальная погода) — только по клику / long-press.
+    infoEl.innerHTML = buildMapPointCardHtml(worldPos, state);
     infoEl.style.display = "block";
     infoEl.querySelector("#infoClose")?.addEventListener("click", hideMapInfo);
   }
@@ -1109,6 +1106,7 @@ export function initMgrsHud() {
       setDrawer(null);
       quickBattleModal.open();
     });
+    tacticalPanels?.decorateLayersDrawer();
   }
 
   function syncActiveRouteForUnit(unit) {
@@ -1346,7 +1344,7 @@ export function initMgrsHud() {
     return unit;
   }
 
-  function setFireTarget(unitId, targetUnitId) {
+  function setFireTarget(unitId, targetUnitId, opts = {}) {
     const unit = state.units.find((u) => u.id === unitId);
     if (!unit) return { ok: false, error: "Подразделение не найдено" };
     if (!checkControllable(unit)) {
@@ -1356,6 +1354,11 @@ export function initMgrsHud() {
     if (targetUnitId) {
       const commsCheck = checkCommsForOrder(unit);
       if (!commsCheck.ok) return commsCheck;
+    }
+    // Блок 9.6: разбор причин отказа огня (жёсткие физические / мягкие ROE/WRA).
+    if (targetUnitId && tacticalPanels && tacticalPanels.checkFireOrder(unitId, targetUnitId, opts)) {
+      showFlash("Огневой приказ отклонён — см. разбор причин");
+      return { ok: false, refused: true, error: "Огневой приказ отклонён" };
     }
     const res = engineSetUnitFireTarget(state, unitId, targetUnitId);
     normalizeEngineLogEntries();
@@ -1794,6 +1797,7 @@ export function initMgrsHud() {
       lastCursorWorld = worldPos;
       hideStackPicker();
       if (legendTooltip) legendTooltip.hide();
+      if (!state.pendingAction && tacticalPanels && tacticalPanels.handleMapTap({ worldPos, hitUnits })) return;
 
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
         const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
@@ -1897,14 +1901,24 @@ export function initMgrsHud() {
       showMapInfo(worldPos);
       cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
     },
-    onLongPress({ screenPos, hitUnits, pointerType }) {
+    onLongPress({ worldPos, screenPos, hitUnits, pointerType }) {
+      // Блок 9.3: long-press по пустой карте (тач/перо) — справка по точке.
+      if ((pointerType === "touch" || pointerType === "pen") && (!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
+        showMapInfo(worldPos);
+        return;
+      }
       if (pointerType === "touch" || pointerType === "pen") return;
+      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
+        showMapInfo(worldPos);
+        return;
+      }
       if (legendTooltip && legendTooltip.isVisible()) return;
       if (hitUnits.length > 0 && checkControllable(hitUnits[0].unit)) {
         openRadialForUnit(hitUnits[0].unit.id, screenPos);
       }
     },
     onViewportChange(vp) {
+      tacticalPanels?.onViewportChanged();
       if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
       cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
     },
@@ -1944,6 +1958,7 @@ export function initMgrsHud() {
     renderUnitSheet();
     renderVictoryBanner();
     mapLayer.render(state);
+    tacticalPanels?.onStateRendered();
   }
 
   // Предходовая сводка (Pre-turn summary)
@@ -2322,6 +2337,17 @@ export function initMgrsHud() {
     }
 
     state.phaseLabel = "Планирование: ЗСУ";
+    // Блок 10.6: продвижение резервов батальона и запросов старшему начальнику.
+    if (state.higherHqState) {
+      try {
+        const hqStep = stepHigherHqTurn(state.higherHqState, {
+          turn: state.turn,
+          enemyUnits: (state.units || []).filter((u) => u.side === "rf"),
+        });
+        for (const e of hqStep.logEntries || []) addLog("штаб", e.messageRu || String(e));
+        for (const u of hqStep.newlyCommittedUnits || []) tacticalPanels?.materializeReserve?.(u);
+      } catch (_) { /* состояние штаба необязательно */ }
+    }
     recordTurnSnapshot(historyStore, snapshotPayload(), `Ход ${state.turn} (${state.clock})`);
     persistHistory();
     renderAll();
@@ -2462,6 +2488,19 @@ export function initMgrsHud() {
     return state;
   }
 
+  tacticalPanels = mountTacticalPanels({
+    root,
+    state,
+    mapLayer,
+    addLog,
+    showFlash,
+    renderAll,
+    closeDrawer: () => { if (openDrawer) setDrawer(null); },
+    getHistoryStore: () => historyStore,
+    getStorage,
+    assignFireTarget: (unitId, targetId, o) => setFireTarget(unitId, targetId, o),
+  });
+
   const quickBattleModal = createQuickBattleModal({
     mount: document.body,
     onLaunch: (scenario) => { loadQuickBattleScenario(scenario); },
@@ -2588,6 +2627,7 @@ export function initMgrsHud() {
     setPreviewPoint,
     setUnitCommsStatus,
     quickBattle: quickBattleModal,
+    tacticalPanels,
     loadQuickBattleScenario,
   };
   window.__MGRS_APP__ = api;
