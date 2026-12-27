@@ -64,6 +64,7 @@ const specialists = [
   { name: "tactical_panels_ui", file: "./tactical_panels_ui.test.mjs" },
   { name: "terrain_providers", file: "./terrain_providers.test.mjs" },
   { name: "casevac_shuttle", file: "./casevac_shuttle.test.mjs" },
+  { name: "ux_wave_ui", file: "./ux_wave_ui.test.mjs" },
 ];
 
 function parseCounts(text) {
