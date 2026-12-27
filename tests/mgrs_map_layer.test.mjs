@@ -803,6 +803,41 @@ await testAsync("Перетаскивание не вызывает onMapTap; lo
   layer.destroy();
 });
 
+test("Wave B+C: FOW getVisibleUnits скрывает необнаруженных РФ, рендер зон сенсоров, дыма и минных полей", () => {
+  const { canvas } = createMockCanvas(640, 480);
+  const layer = Layer.createMgrsMapLayer(canvas, { width: 640, height: 480 });
+  const mockState = {
+    fowEnabled: true,
+    intelView: { enemyContacts: [{ contactId: "c1", contactLevel: "identified", unitId: "rf_1", stale: false }] },
+    intelVisibleEnemyIds: ["rf_1"],
+    units: [
+      { id: "zsu_1", side: "zsu", position: { lat: 50.6025, lon: 30.1895 } },
+      { id: "rf_1", side: "rf", position: { lat: 50.6052, lon: 30.1948 } },
+      { id: "rf_hidden", side: "rf", position: { lat: 50.6185, lon: 30.2145 } },
+    ],
+    fusedContacts: [
+      { id: "fc1", status: "ghost", ghost: true, position: { lat: 50.606, lon: 30.192 }, category: "infantry" },
+      { id: "fc2", orbatKnown: false, position: { lat: 50.607, lon: 30.196 }, category: "vehicle" },
+    ],
+    fireSupport: {
+      smokeClouds: [{ center: { lat: 50.604, lon: 30.192 }, radiusM: 120, turnsRemaining: 2 }],
+      missions: [{ id: "m1", status: "scheduled", ammoType: "he", target: { lat: 50.605, lon: 30.195 }, radiusM: 80 }],
+    },
+    engineering: {
+      minefields: [{ id: "mf1", side: "zsu", center: { lat: 50.603, lon: 30.190 }, radiusM: 50 }],
+      fortifications: [{ unitId: "zsu_1", position: { lat: 50.6025, lon: 30.1895 }, active: true, progress: 28, stage: "hasty" }],
+    },
+  };
+  layer.render(mockState);
+  const visOn = layer.getVisibleUnits().map((u) => u.id);
+  assert(visOn.includes("zsu_1") && visOn.includes("rf_1") && !visOn.includes("rf_hidden"), "FOW скрывает rf_hidden: " + JSON.stringify(visOn));
+  mockState.fowEnabled = false;
+  layer.render(mockState);
+  const visOff = layer.getVisibleUnits().map((u) => u.id);
+  assert(visOff.includes("rf_hidden"), "При выключенном FOW rf_hidden виден: " + JSON.stringify(visOff));
+  layer.destroy();
+});
+
 // ---------------------------------------------------------------- статика
 test("Статика: 0 Math." + "random(, 0 запрещённой аббревиатуры, 0 гексов, 0 3D/WebGL в ui/mgrs_map_layer.js", () => {
   const src = fs.readFileSync(path.join(ROOT, "ui/mgrs_map_layer.js"), "utf8");

@@ -2,6 +2,8 @@
 // Карточка подразделения и бойцов, IFAK/CLS медпомощь, MGRS/грунт в шапке и журнал боя.
 
 import { renderTacticalSymbolSvg, renderSoldierSvg, renderActionSvg } from "../src/nato_symbol_renderer.js";
+import { computeUnitEntity, SCALE_IDS } from "../src/unit_entity.js";
+import { MORALE_STATE_RU } from "../src/morale.js";
 import { snapshotMedical } from "../src/soldier_model.js";
 import { getSoilAtLatLon, getSoilAtMgrs } from "../src/theater_soil_map.js";
 import { latLonToMgrs } from "../src/mgrs.js";
@@ -476,11 +478,19 @@ const MANEUVER_MODE_BUTTONS = [
   { id: "assault", label: "Штурм" },
   { id: "withdraw", label: "Отход" },
 ];
-const WAVE_C_PENDING_BUTTONS = [
-  { id: "fire_jfs", label: "ОВгП (Волна C)" },
-  { id: "fire_smoke", label: "Дымы (Волна C)" },
-  { id: "def_mines", label: "Инженерка / Мины (Волна C)" },
-];
+const WAVE_C_ACTION_BUTTONS = Object.freeze([
+  { id: "fire_jfs", label: "ОВгП (огонь)" },
+  { id: "fire_smoke", label: "Дымовая завеса" },
+  { id: "def_dig", label: "Окопаться" },
+  { id: "def_mines", label: "Минное поле" },
+  { id: "def_breach", label: "Разминирование" },
+]);
+
+const COMMS_STATUS_RU = Object.freeze({
+  ok: "Устойчивая",
+  degraded: "Помехи (задержка)",
+  lost: "Потеряна — приказы заблокированы",
+});
 
 export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
   if (!container || !unit) return;
@@ -600,6 +610,58 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
     </div>
   `;
 
+  const ue = computeUnitEntity(unit, {
+    state,
+    commsState: state?.commsNetwork || null,
+    turn: state?.turn ?? null,
+  });
+  const commsStatus = unit?.comms?.status || ue.commsStatus || "ok";
+  const commsLabel = COMMS_STATUS_RU[commsStatus] || commsStatus;
+  const moraleVal = Math.round(Number(ue?.morale?.morale ?? unit?.morale ?? 100));
+  const moraleState = ue?.morale?.state || unit?.moraleState || "steady";
+  const moraleLabel = MORALE_STATE_RU[moraleState] || moraleState;
+
+  const ueScalesHtml = SCALE_IDS.map((id) => {
+    const sc = ue.scales[id];
+    const val = Math.round(Number(sc?.value ?? 0));
+    const tone = id === "signature"
+      ? (val >= 65 ? "low" : val >= 35 ? "mid" : "high")
+      : (val >= 65 ? "high" : val >= 35 ? "mid" : "low");
+    const reasons = Array.isArray(sc?.reasons) ? sc.reasons : [];
+    const chainItems = reasons.length
+      ? reasons.map((r) => {
+          const d = Number(r.delta);
+          const dStr = Number.isFinite(d) && d !== 0 ? (d > 0 ? "+" + Math.round(d) : String(Math.round(d))) : "0";
+          return `<div class="mgrs-ue-reason"><span class="mgrs-ue-delta ${d < 0 ? "neg" : "pos"}">${esc(dStr)}</span><span>${esc(r.text || r.factor || "")}</span></div>`;
+        }).join("")
+      : `<div class="mgrs-ue-reason"><span>Базовый уровень без штрафов</span></div>`;
+    return `
+      <div class="mgrs-ue-item" data-ue-item="${id}">
+        <button type="button" class="mgrs-ue-row" data-ue-scale="${id}" aria-expanded="false">
+          <span class="mgrs-ue-label">${esc(sc?.label || id)}</span>
+          <span class="mgrs-ue-track"><span class="mgrs-ue-fill" data-level="${tone}" style="width:${Math.max(0, Math.min(100, val))}%"></span></span>
+          <span class="mgrs-ue-val">${val}</span>
+          <span class="mgrs-ue-chev" aria-hidden="true">▸</span>
+        </button>
+        <div class="mgrs-ue-chain" data-ue-chain="${id}" hidden>${chainItems}</div>
+      </div>
+    `;
+  }).join("");
+
+  const engFort = (state?.engineering?.fortifications || []).find((f) => f && f.unitId === unit.id);
+  const engBreach = (state?.engineering?.breaches || []).find((b) => b && b.unitId === unit.id && !b.cleared);
+  const engStatusParts = [];
+  if (engFort) {
+    const pct = Math.round(Number(engFort.progress) || 0);
+    engStatusParts.push(engFort.active ? `Окапывание: ${pct}% (${engFort.stageRu || engFort.stage})` : `Укрепление: ${engFort.stageRu || engFort.stage}`);
+  }
+  if (engBreach) {
+    engStatusParts.push(`Разминирование: ${Math.round((Number(engBreach.progress) || 0) * 100)}%`);
+  }
+  const engStatusHtml = engStatusParts.length
+    ? `<div class="mgrs-meta-line mgrs-eng-status" data-eng-status="active">Инженерка: <b>${esc(engStatusParts.join(" · "))}</b></div>`
+    : "";
+
   container.innerHTML = `
     <div class="tt-detail-grid" data-card-state="expanded">
       <div class="tt-detail-block">
@@ -607,6 +669,15 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
         <div class="mgrs-meta-line">MGRS: <b>${esc(unit.mgrs || "—")}</b></div>
         <div class="mgrs-meta-line">Грунт: <b>${esc(unit.soilLabel || "суглинок")}</b> · Подавление: <b>${clampPct(unit.suppression)}%</b></div>
         <div class="mgrs-meta-line mgrs-cls-summary" data-cls-charges="${charges}/${maxCharges}">Санинструктор: <b>${esc(medicLabel || "нет")}</b> · CLS bag: <b>${medic ? `${charges}/${maxCharges}` : "—"}</b></div>
+        <div class="mgrs-status-pills">
+          <span class="mgrs-pill-badge mgrs-comms-badge" data-comms-status="${esc(commsStatus)}">Связь: <b>${esc(commsLabel)}</b></span>
+          <span class="mgrs-pill-badge mgrs-morale-badge" data-morale-state="${esc(moraleState)}">Мораль: <b>${moraleVal}% (${esc(moraleLabel)})</b></span>
+        </div>
+        ${engStatusHtml}
+        <div class="mgrs-ue-box" data-unit-entity="true">
+          <div class="mgrs-mode-title">Состояние подразделения (5 шкал · нажмите для причин)</div>
+          ${ueScalesHtml}
+        </div>
         ${(() => {
           const controllable = typeof callbacks.isControllable === "function"
             ? callbacks.isControllable(unit)
@@ -630,7 +701,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
             : `<div class="mgrs-route-eta" data-tt-route-eta="none"><span>Маршрут: <b>не задан</b></span></div>`;
           const ftUnit = unit.fireTargetId ? unitsListOf(state).find((o) => o && o.id === unit.fireTargetId) : null;
           const fireLine = `<div class="mgrs-fire-line" data-tt-fire-target="${esc(unit.fireTargetId || "")}"><span>Цель огня: <b>${esc(ftUnit ? (ftUnit.name || ftUnit.id) : (unit.fireTargetId || "не назначена"))}</b></span>${typeof callbacks.onStartFireTarget === "function" ? `<button type="button" class="tt-btn mgrs-primary-action-btn" data-start-fire-target="${esc(unit.id)}" style="min-height:48px;padding:0 10px">${unit.fireTargetId ? "Сменить цель" : "Выбрать цель огня"}</button>` : ""}</div>`;
-          const waveCHtml = `<div class="mgrs-wave-c-box"><div class="mgrs-mode-title">Скоро (Волна C — недоступно)</div><div class="mgrs-wave-c-grid">${WAVE_C_PENDING_BUTTONS.map((b) => `<button type="button" class="mgrs-wave-c-btn" disabled data-wave-pending="C" data-wave-c-id="${b.id}" title="Недоступно до Волны C">${esc(b.label)}</button>`).join("")}</div></div>`;
+          const waveCHtml = `<div class="mgrs-wave-c-box" data-wave-c-active="true"><div class="mgrs-mode-title">ОВгП и инженерное обеспечение</div><div class="mgrs-wave-c-grid">${WAVE_C_ACTION_BUTTONS.map((b) => `<button type="button" class="mgrs-wave-c-btn active-c" data-wave-c-action="${b.id}" data-unit-id="${esc(unit.id)}">${esc(b.label)}</button>`).join("")}</div></div>`;
           return `
             <div class="mgrs-mode-box">
               <div class="mgrs-mode-title">Режим манёвра</div>
@@ -742,7 +813,25 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
       }
     });
   });
-  container.querySelector("[data-obs-clear]")?.addEventListener("click", (ev) => {
+  container.querySelectorAll("[data-ue-scale]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.ueScale;
+      const chain = container.querySelector(`[data-ue-chain="${id}"]`);
+      if (!chain) return;
+      const nextOpen = chain.hidden;
+      chain.hidden = !nextOpen;
+      btn.setAttribute("aria-expanded", String(nextOpen));
+      btn.classList.toggle("open", nextOpen);
+    });
+  });
+  container.querySelectorAll("[data-wave-c-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof callbacks.onWaveCAction === "function") {
+        callbacks.onWaveCAction(btn.dataset.unitId, btn.dataset.waveCAction);
+      }
+    });
+  });
+    container.querySelector("[data-obs-clear]")?.addEventListener("click", (ev) => {
     if (typeof callbacks.onSetObservationSector === "function") {
       callbacks.onSetObservationSector(ev.currentTarget.dataset.obsClear, null);
     }

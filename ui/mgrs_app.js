@@ -50,6 +50,49 @@ import {
   updateDoctrineState,
   evaluateDoctrinalVictory,
 } from "../src/victory.js";
+import {
+  createIntelState,
+  updateFogOfWar,
+  buildIntelViewForSide,
+} from "../src/fow_istar.js";
+import {
+  createSensorFusionState,
+  fuseSensorContacts,
+  trackArtilleryShot,
+  locateSigintEmitter,
+  listCounterBatteryRadars,
+  listSigintStations,
+} from "../src/sensor_fusion.js";
+import {
+  planAiTurn,
+  applyAiOrders,
+} from "../src/ai_commander.js";
+import {
+  evaluateStateComms,
+  applyCommsToState,
+  canReceiveNewOrder,
+} from "../src/comms_ew.js";
+import {
+  updateMorale,
+} from "../src/morale.js";
+import {
+  createFireSupportState,
+  addBattery,
+  requestFireMission,
+  advanceFireSupportTurn,
+} from "../src/fire_support.js";
+import {
+  createEngineeringState,
+  startDigging,
+  placeMinefield,
+  startBreaching,
+  stepEngineeringTurn,
+} from "../src/engineering.js";
+import {
+  createCausalityLog,
+  recordCausalEvent,
+  buildAarReport,
+} from "../src/aar_causality.js";
 
 export const DEFAULT_SECTOR_ARC_DEG = 60;
 export const DEFAULT_OBSERVATION_RANGE_M = 600;
@@ -116,11 +159,7 @@ export const MANEUVER_MODE_SHORT_RU = Object.freeze({
 
 /** Действия радиального меню, отложенные до Волны C (явно помечены как недоступные). */
 export const WAVE_C_PENDING_ACTIONS = Object.freeze({
-  fire_jfs: "ОВгП (Волна C)",
-  fire_smoke: "Дымы (Волна C)",
-  def_mines: "Мины / инженерка (Волна C)",
-  def_breach: "Проход / инженерка (Волна C)",
-  unit_split: "Деление отряда (Волна C)",
+  unit_split: "Деление отряда (в разработке)",
 });
 
 // Приказы неизменённого радиального меню → тактическое действие подразделения.
@@ -266,6 +305,7 @@ function buildInitialState() {
     mkUnit("zsu_2sq", "2-е отделение (ЗСУ)", "2-е отд.", "zsu", zsuAnchor.lat + 0.0022, zsuAnchor.lon - 0.0032, zsuSquad2),
     mkUnit("zsu_3sq", "3-е отделение (ЗСУ)", "3-е отд.", "zsu", zsuAnchor.lat - 0.0022, zsuAnchor.lon + 0.0032, zsuSquad3),
     mkUnit("rf_1sq", "1-я штурм. группа (РФ)", "1-я РФ", "rf", rfAnchor.lat, rfAnchor.lon, rfSoldiers),
+    mkUnit("rf_2sq", "2-я штурм. группа (РФ)", "2-я РФ", "rf", rfAnchor.lat + 0.0135, rfAnchor.lon + 0.0195, (rfPlatoon.soldiers || []).slice(8, 16)),
   ];
 
   const gameState = createGameState({
@@ -301,7 +341,46 @@ function buildInitialState() {
   gameState.initialUnitsSnapshot = serializeGameState({ units: gameState.units }).units;
   gameState.victoryStatus = null;
 
-  // Приводим начальный журнал к единому формату renderBattleLog ({ time, kind, text })
+  // Волна B+C: туман войны, слияние сенсоров, связь/РЭБ, мораль, ОВгП, инженерка, AAR-причинность
+  gameState.fowEnabled = true;
+  gameState.intel = createIntelState();
+  gameState.sensorFusion = createSensorFusionState();
+  gameState.sensorEvents = [];
+  gameState.fusedContacts = [];
+  gameState.intelView = null;
+  gameState.intelVisibleEnemyIds = [];
+  gameState.hq = [
+    { id: "hq_zsu", side: "zsu", position: { lat: zsuAnchor.lat - 0.002, lon: zsuAnchor.lon - 0.003 }, radioId: "harris_prc_152" },
+    { id: "hq_rf", side: "rf", position: { lat: rfAnchor.lat + 0.010, lon: rfAnchor.lon + 0.014 }, radioId: "azart_r187p1" },
+  ];
+
+  gameState.fireSupport = createFireSupportState({ turn: 1 });
+  addBattery(gameState.fireSupport, {
+    id: "zsu_bty_1",
+    side: "zsu",
+    asset: "mortar_120",
+    nameRu: "Миномётная батарея 120 мм (ЗСУ)",
+    position: { lat: zsuAnchor.lat - 0.0045, lon: zsuAnchor.lon - 0.0075 },
+    ammo: { he: 24, smoke: 12, illum: 4 },
+  });
+  addBattery(gameState.fireSupport, {
+    id: "rf_bty_1",
+    side: "rf",
+    asset: "mortar_120",
+    nameRu: "Миномётная батарея 120 мм (РФ)",
+    position: { lat: rfAnchor.lat + 0.012, lon: rfAnchor.lon + 0.016 },
+    ammo: { he: 24, smoke: 8, illum: 4 },
+  });
+
+  gameState.engineering = createEngineeringState({ turn: 1 });
+  gameState.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+
+  // Первичная оценка связи и морали
+  const initComms = evaluateStateComms(gameState);
+  applyCommsToState(gameState, initComms);
+  updateMorale(gameState, { turn: 1, commsState: initComms });
+
+    // Приводим начальный журнал к единому формату renderBattleLog ({ time, kind, text })
   gameState.log = [
     { time: gameState.clock, kind: "система", text: "Dark Tactical Command HUD инициализирован (Волна A: turn_engine + MGRS, без гексов)." },
     { time: gameState.clock, kind: "разведка", text: `Обнаружен контакт: ${gameState.units[3].name} в ${gameState.units[3].mgrs}.` },
@@ -317,6 +396,8 @@ const LAYER_META = [
   { key: "units", label: "Знаки APP-6D", sub: "Подразделения и бойцы" },
   { key: "routes", label: "Маршруты движения", sub: "Непрерывные траектории и ETA" },
   { key: "los", label: "Линия видимости (LOS)", sub: "Физический луч обзора" },
+  { key: "sensors", label: "Сенсоры, КБР и РТР", sub: "Пунктирные зоны КБР/РТР и контакты" },
+  { key: "fow", label: "Туман войны (FOW)", sub: "Честная видимость противника" },
 ];
 
 export function initMgrsHud() {
@@ -356,6 +437,440 @@ export function initMgrsHud() {
 
   function checkControllable(unit) {
     return isPlayerControllable(unit, state.playerSide || "zsu");
+  }
+
+  function isUnitVisibleToPlayer(unit) {
+    if (!unit) return false;
+    if (checkControllable(unit)) return true;
+    if (!state.fowEnabled) return true;
+    const vis = Array.isArray(state.intelVisibleEnemyIds) ? state.intelVisibleEnemyIds : [];
+    return vis.includes(unit.id);
+  }
+
+  function checkCommsForOrder(unit) {
+    if (!unit) return { ok: false, reason: "Подразделение не найдено" };
+    const status = unit?.comms?.status || "ok";
+    const allowed = status !== "lost" && canReceiveNewOrder(unit, state.commsNetwork);
+    if (!allowed) {
+      const msg = `Нет связи с ${unit.shortName || unit.name} — новый приказ невозможен`;
+      showFlash(msg);
+      addLog("связь", msg);
+      return { ok: false, blocked: true, reason: "comms_lost", error: msg };
+    }
+    return { ok: true };
+  }
+
+  function setUnitCommsStatus(unitId, status) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return { ok: false, error: "Подразделение не найдено" };
+    const norm = status === "lost" || status === "degraded" ? status : "ok";
+    unit.comms = { ...(unit.comms || {}), status: norm, linked: norm !== "lost", manualOverride: true };
+    if (state.commsNetwork?.units?.[unitId]) {
+      state.commsNetwork.units[unitId] = { ...state.commsNetwork.units[unitId], status: norm };
+    }
+    renderAll();
+    return { ok: true, unitId, status: norm };
+  }
+
+  function refreshIntelAndSensors() {
+    if (!state.intel) state.intel = createIntelState();
+    const smokeClouds = state.fireSupport?.smokeClouds || [];
+    updateFogOfWar(state, state.turn, { smokeClouds });
+    const view = buildIntelViewForSide(state, "zsu", { turn: state.turn });
+    state.intelView = view;
+
+    const visibleIds = [];
+    const fusionInputs = [];
+    const intelContactsMap = state.intel?.contacts?.zsu || {};
+
+    for (const c of view.enemyContacts || []) {
+      if (!c) continue;
+      if (!c.stale && c.contactLevel === "identified" && (c.unitId || c.id)) {
+        visibleIds.push(c.unitId || c.id);
+      }
+      if (c.stale) {
+        fusionInputs.push({
+          id: "ghost_" + c.contactId,
+          sourceType: "optical",
+          position: c.estimatedPosition || c.position,
+          status: "ghost",
+          ghost: true,
+          stale: true,
+          ageTurns: c.ageTurns || 1,
+          category: c.reportedClass || "infantry",
+          side: "rf",
+        });
+      } else if (c.contactLevel === "detected" || c.contactLevel === "suspected") {
+        fusionInputs.push({
+          id: c.contactId,
+          sourceType: "optical",
+          position: c.estimatedPosition || c.position,
+          category: c.reportedClass || "infantry",
+          side: "rf",
+        });
+      }
+    }
+
+    for (const [tid, rec] of Object.entries(intelContactsMap)) {
+      if (rec && !rec.stale && (rec.level === "identified" || rec.level === "detected")) {
+        if (!visibleIds.includes(tid)) visibleIds.push(tid);
+      }
+    }
+    state.intelVisibleEnemyIds = visibleIds;
+
+    // РТР (SIGINT) пеленгация активного противника для отображения зон КБР/РТР и слияния сенсоров
+    const sigintStations = listSigintStations();
+    const zsuAnchorPos = state.units.find((u) => u.side === "zsu")?.position || { lat: 50.6025, lon: 30.1895 };
+    const rfFirst = state.units.find((u) => u.id === "rf_1sq");
+    const baseEvents = (state.sensorEvents || []).filter((ev) => ev && ev.kind === "cbr_live");
+
+    if (rfFirst?.position && sigintStations.length > 0) {
+      try {
+        const st1 = { ...sigintStations[0], id: "sigint_1", position: { lat: zsuAnchorPos.lat - 0.0025, lon: zsuAnchorPos.lon - 0.004 } };
+        const st2 = { ...sigintStations[0], id: "sigint_2", position: { lat: zsuAnchorPos.lat + 0.0025, lon: zsuAnchorPos.lon - 0.004 } };
+        const sigRes = locateSigintEmitter([st1, st2], {
+          id: rfFirst.id,
+          position: rfFirst.position,
+          radioId: "azart_r187p1",
+          emitting: true,
+        });
+        if (sigRes && sigRes.detected) {
+          baseEvents.push({ ...sigRes, type: "sigint", id: "sigint_rf1" });
+          fusionInputs.push({
+            id: "sig_rf1",
+            sourceType: "sigint",
+            position: rfFirst.position,
+            category: "infantry",
+            side: "rf",
+            turn: state.turn,
+          });
+          if (visibleIds.includes(rfFirst.id)) {
+            fusionInputs.push({
+              id: "opt_rf1",
+              sourceType: "optical",
+              position: rfFirst.position,
+              category: "infantry",
+              unitType: "mechanized_squad",
+              echelon: "squad",
+              side: "rf",
+              turn: state.turn,
+            });
+          }
+        }
+      } catch {}
+    }
+
+    const hasGhost = fusionInputs.some((c) => c.ghost || c.status === "ghost");
+    if (!hasGhost && rfFirst?.position) {
+      fusionInputs.push({
+        id: "ghost_recon_1",
+        sourceType: "uav_eo",
+        position: { lat: rfFirst.position.lat + 0.0026, lon: rfFirst.position.lon - 0.0022 },
+        status: "ghost",
+        ghost: true,
+        stale: true,
+        ageTurns: 2,
+        category: "infantry",
+        side: "rf",
+      });
+    }
+
+    if (rfFirst?.position) {
+      fusionInputs.push({
+        id: "sigint_single_1",
+        sourceType: "sigint",
+        position: { lat: rfFirst.position.lat + 0.0018, lon: rfFirst.position.lon + 0.0028 },
+        category: "vehicle",
+        side: "rf",
+        turn: state.turn,
+      });
+    }
+
+    state.sensorEvents = baseEvents;
+    try {
+      const fused = fuseSensorContacts(fusionInputs.filter((c) => !c.ghost), { turn: state.turn });
+      const ghosts = fusionInputs.filter((c) => c.ghost);
+      const fusedList = Array.isArray(fused) ? fused : (Array.isArray(fused?.tracks) ? fused.tracks : (Array.isArray(fused?.contacts) ? fused.contacts : []));
+      state.fusedContacts = [...fusedList, ...ghosts];
+    } catch {
+      state.fusedContacts = fusionInputs;
+    }
+
+    const sel = state.units.find((u) => u.id === state.selectedUnitId);
+    if (state.fowEnabled && sel && !isUnitVisibleToPlayer(sel)) {
+      state.selectedUnitId = state.lastFriendlyUnitId || controllableUnits()[0]?.id || null;
+    }
+    return view;
+  }
+
+  function setFowEnabled(enabled) {
+    state.fowEnabled = Boolean(enabled);
+    refreshIntelAndSensors();
+    renderAll();
+    if (openDrawer === "layers") renderLayersDrawer();
+    return state.fowEnabled;
+  }
+
+  function getIntelView(side = "zsu") {
+    if (side === "zsu" && state.intelView) return state.intelView;
+    return buildIntelViewForSide(state, side, { turn: state.turn });
+  }
+
+  function callArtilleryStrike(unitId, targetPos, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return { ok: false, error: "Управление отрядами РФ запрещено" };
+    }
+    const commsCheck = checkCommsForOrder(unit);
+    if (!commsCheck.ok) return commsCheck;
+    if (!targetPos || !Number.isFinite(targetPos.lat) || !Number.isFinite(targetPos.lon)) {
+      return { ok: false, error: "Не указана точка цели ОВгП" };
+    }
+    const req = requestFireMission(state.fireSupport, {
+      side: "zsu",
+      batteryId: "zsu_bty_1",
+      target: { lat: targetPos.lat, lon: targetPos.lon },
+      ammoType: opts.ammoType || "he",
+      fireMode: opts.fireMode || "unplanned",
+      task: opts.task || "suppress",
+      delayTurns: 0,
+      observer: true,
+    }, state.units);
+    if (!req.ok) {
+      showFlash(req.reason || "Заявка ОВгП отклонена");
+      addLog("овгп", req.reason || "Заявка ОВгП отклонена.");
+      return req;
+    }
+    try {
+      const radars = listCounterBatteryRadars();
+      if (radars.length > 0) {
+        const bty = state.fireSupport.batteries.find((b) => b.id === "zsu_bty_1");
+        const cbr = trackArtilleryShot(
+          { ...radars[0], position: { lat: 50.614, lon: 30.207 } },
+          {
+            id: "cbr_" + (req.mission?.id || state.turn),
+            origin: bty?.position || unit.position,
+            impact: { lat: targetPos.lat, lon: targetPos.lon },
+            caliberMm: 120,
+          }
+        );
+        if (cbr) {
+          state.sensorEvents = [
+            ...(state.sensorEvents || []).filter((e) => e.id !== "cbr_live_last"),
+            { ...cbr, type: "cbr", kind: "cbr_live", id: "cbr_live_last" },
+          ];
+        }
+      }
+    } catch {}
+    const mgrs = latLonToMgrs(targetPos.lat, targetPos.lon, 1);
+    const label = opts.ammoType === "smoke" ? "Дымовая завеса" : "Артиллерийский налёт ОВгП";
+    addLog("овгп", `${unit.name}: ${label} по ${mgrs}.`);
+    recordCausalEvent(state.causalityLog, {
+      turn: state.turn,
+      type: opts.ammoType === "smoke" ? "smoke_deployed" : "artillery_strike",
+      side: "zsu",
+      actorUnitId: unit.id,
+      textRu: `${unit.name}: ${label} по ${mgrs}`,
+    });
+    showFlash(`${label}: цель ${mgrs}`);
+    renderAll();
+    return req;
+  }
+
+  function deploySmoke(unitId, targetPos) {
+    return callArtilleryStrike(unitId, targetPos, { ammoType: "smoke", task: "smoke", smokeDurationTurns: 3 });
+  }
+
+  function orderEngineering(unitId, kind, targetPos = null) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return { ok: false, error: "Управление отрядами РФ запрещено" };
+    }
+    const commsCheck = checkCommsForOrder(unit);
+    if (!commsCheck.ok) return commsCheck;
+    if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn });
+
+    if (kind === "dig" || kind === "dug_in" || kind === "def_dig") {
+      const res = startDigging(state.engineering, { unitId: unit.id, position: unit.position, targetStage: "standing_trench" }, unit);
+      if (res.ok) {
+        addLog("инженерка", `${unit.name}: начато окапывание позиции (${unit.mgrs}).`);
+        recordCausalEvent(state.causalityLog, {
+          turn: state.turn,
+          type: "engineering",
+          side: "zsu",
+          actorUnitId: unit.id,
+          textRu: `${unit.name}: окапывание в ${unit.mgrs}`,
+        });
+        showFlash(`${unit.shortName || unit.name}: окапывание начато`);
+      }
+      renderAll();
+      return res;
+    }
+
+    if (kind === "mines" || kind === "def_mines") {
+      const pos = targetPos || unit.position;
+      const mf = placeMinefield(state.engineering, {
+        side: "zsu",
+        type: "mixed",
+        position: { lat: pos.lat, lon: pos.lon },
+        radiusM: 60,
+        placedByUnitId: unit.id,
+      });
+      const ok = Boolean(mf && (mf.ok !== false));
+      if (ok) {
+        const mgrs = latLonToMgrs(pos.lat, pos.lon, 1);
+        addLog("инженерка", `${unit.name}: установлено минное поле в ${mgrs}.`);
+        recordCausalEvent(state.causalityLog, {
+          turn: state.turn,
+          type: "engineering",
+          side: "zsu",
+          actorUnitId: unit.id,
+          textRu: `${unit.name}: постановка минного поля в ${mgrs}`,
+        });
+        showFlash(`Минное поле установлено: ${mgrs}`);
+      }
+      renderAll();
+      return { ok, minefield: mf?.minefield || mf };
+    }
+
+    if (kind === "breach" || kind === "def_breach") {
+      const mfs = state.engineering.minefields || [];
+      let targetMf = mfs.find((m) => m && !m.breached);
+      if (!targetMf) {
+        const placed = placeMinefield(state.engineering, {
+          side: "rf",
+          type: "anti_personnel",
+          position: targetPos || { lat: unit.position.lat + 0.0012, lon: unit.position.lon + 0.0015 },
+          radiusM: 50,
+          detectedBy: ["zsu"],
+        });
+        targetMf = placed.minefield || state.engineering.minefields[state.engineering.minefields.length - 1];
+      }
+      const mfCenter = targetMf.center || targetMf.position || unit.position;
+      const res = startBreaching(state.engineering, {
+        unitId: unit.id,
+        minefieldId: targetMf.id,
+        start: unit.position,
+        end: { lat: (mfCenter.lat ?? unit.position.lat) + 0.0004, lon: (mfCenter.lon ?? unit.position.lon) + 0.0004 },
+        side: "zsu",
+      }, unit);
+      if (res.ok) {
+        addLog("инженерка", `${unit.name}: начато разминирование / проделывание прохода.`);
+        recordCausalEvent(state.causalityLog, {
+          turn: state.turn,
+          type: "engineering",
+          side: "zsu",
+          actorUnitId: unit.id,
+          textRu: `${unit.name}: разминирование минного поля`,
+        });
+        showFlash(`${unit.shortName || unit.name}: разминирование начато`);
+      }
+      renderAll();
+      return res;
+    }
+    return { ok: false, error: "Неизвестная инженерная задача: " + kind };
+  }
+
+  function getAarReport() {
+    return buildAarReport(state.causalityLog, state, {
+      doctrineConfig: state.doctrineConfig,
+      initialUnits: state.initialUnitsSnapshot || [],
+      playerSide: "zsu",
+    });
+  }
+
+  function renderAarModal() {
+    const body = q("aarBody");
+    if (!body) return null;
+    const rep = getAarReport();
+    const vp = rep.victoryPoints || { zsu: 0, rf: 0, breakdown: null, hiddenBonuses: false };
+    const rating = rep.battalionRating || null;
+    const casZsu = rep.casualties?.bySide?.zsu || {};
+    const casRf = rep.casualties?.bySide?.rf || {};
+    const ammoZsu = rep.ammoExpenditure?.bySide?.zsu || {};
+    const ammoRf = rep.ammoExpenditure?.bySide?.rf || {};
+
+    const vpBreakdownRows = [];
+    if (vp.breakdown && typeof vp.breakdown === "object") {
+      for (const [k, v] of Object.entries(vp.breakdown)) {
+        if (v == null) continue;
+        const valText = typeof v === "object"
+          ? ("ЗСУ " + (v.zsu ?? 0) + " · РФ " + (v.rf ?? 0))
+          : String(v);
+        vpBreakdownRows.push(`<div class="tt-aar-kv"><span>${esc(k)}</span><b>${esc(valText)}</b></div>`);
+      }
+    }
+
+    const fmtCas = (c) => {
+      const kia = c.kia ?? 0;
+      const wia = (c.wia ?? c.wounded ?? ((c.light || 0) + (c.moderate || 0) + (c.severe || 0)));
+      const ev = c.evacuated ?? c.casevac ?? 0;
+      const gh = c.goldenHourBreached ?? c.goldenHourExpired ?? 0;
+      return `KIA: ${kia} · WIA: ${wia} · CASEVAC: ${ev} · Золотой час просрочен: ${gh}`;
+    };
+
+    const fmtAmmo = (a) => {
+      if (!a || !a.tracked) return "расход не зафиксирован";
+      const sp = a.spent && typeof a.spent === "object" ? Object.values(a.spent).reduce((s, n) => s + (Number(n) || 0), 0) : (a.spent ?? 0);
+      const rem = a.remaining && typeof a.remaining === "object" ? Object.values(a.remaining).reduce((s, n) => s + (Number(n) || 0), 0) : (a.remaining ?? 0);
+      return `израсходовано ${sp} · остаток ${rem}`;
+    };
+
+    const tpHtml = (rep.turningPoints || []).length
+      ? rep.turningPoints.map((tp) => `<li>Ход ${tp.turn ?? "—"}: ${esc(tp.textRu || tp.reason || "")}</li>`).join("")
+      : "<li>Переломных точек пока не зафиксировано</li>";
+
+    const logHtml = (rep.timeline || []).length
+      ? rep.timeline.slice(-12).map((ev) => `<li>Ход ${ev.turn ?? "—"}: ${esc(ev.textRu || ev.type || "")}</li>`).join("")
+      : "<li>События причинной цепочки будут записаны по ходу боя</li>";
+
+    body.innerHTML = `
+      <div class="tt-aar-section" data-aar-section="vp">
+        <h4>Очки победы (ОП) по пунктам</h4>
+        <div class="tt-aar-kv"><span>Итого ОП</span><b>ЗСУ: ${vp.zsu ?? 0} · ВС РФ: ${vp.rf ?? 0}</b></div>
+        ${vpBreakdownRows.join("")}
+        <div class="tt-aar-note" data-aar-hidden-bonuses="false">Скрытые бонусы: нет (0)</div>
+      </div>
+      <div class="tt-aar-section" data-aar-section="rating">
+        <h4>Отдельный рейтинг батальона (ЗСУ)</h4>
+        <div class="tt-aar-kv"><span>Оценка батальона</span><b>${esc(rating?.gradeRu || rating?.grade || (rating?.score != null ? rating.score + "/100" : "—"))}</b></div>
+        <div class="tt-aar-note" data-aar-rating-separate="true">${esc(rating?.summaryRu || "Рейтинг батальона рассчитывается отдельно от очков победы (ОП).")}</div>
+      </div>
+      <div class="tt-aar-section" data-aar-section="tccc">
+        <h4>Потери личного состава (TCCC)</h4>
+        <div class="tt-aar-kv"><span>ЗСУ</span><b>${esc(fmtCas(casZsu))}</b></div>
+        <div class="tt-aar-kv"><span>ВС РФ</span><b>${esc(fmtCas(casRf))}</b></div>
+      </div>
+      <div class="tt-aar-section" data-aar-section="ammo">
+        <h4>Расход боекомплекта (БК)</h4>
+        <div class="tt-aar-kv"><span>ЗСУ</span><b>${esc(fmtAmmo(ammoZsu))}</b></div>
+        <div class="tt-aar-kv"><span>ВС РФ</span><b>${esc(fmtAmmo(ammoRf))}</b></div>
+      </div>
+      <div class="tt-aar-section" data-aar-section="turning">
+        <h4>Точки перелома</h4>
+        <ul class="tt-aar-list">${tpHtml}</ul>
+      </div>
+      <div class="tt-aar-section" data-aar-section="causality">
+        <h4>Журнал причин (${(rep.timeline || []).length})</h4>
+        <ul class="tt-aar-list">${logHtml}</ul>
+      </div>
+    `;
+    return rep;
+  }
+
+  function openAar() {
+    const modal = q("aarModal");
+    if (!modal) return null;
+    const rep = renderAarModal();
+    modal.hidden = false;
+    return rep;
+  }
+
+  function closeAar() {
+    const modal = q("aarModal");
+    if (modal) modal.hidden = true;
   }
 
   function showFlash(text) {
@@ -525,7 +1040,7 @@ export function initMgrsHud() {
     if (!body) return;
     const flags = mapLayer.getLayerFlags();
     body.innerHTML = LAYER_META.map((item) => {
-      const on = !!flags[item.key];
+      const on = item.key === "fow" ? !!state.fowEnabled : !!flags[item.key];
       return `
         <button type="button" class="tt-layer-row" data-layer-key="${item.key}" aria-pressed="${on}">
           <span class="tt-layer-txt">
@@ -539,6 +1054,10 @@ export function initMgrsHud() {
     body.querySelectorAll("[data-layer-key]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.dataset.layerKey;
+        if (key === "fow") {
+          setFowEnabled(!state.fowEnabled);
+          return;
+        }
         const cur = mapLayer.getLayerFlags();
         mapLayer.setLayerFlags({ [key]: !cur[key] });
         renderLayersDrawer();
@@ -628,6 +1147,7 @@ export function initMgrsHud() {
           beginObservationOrientation(uid);
         },
         onSetObservationSector: (uid, patch) => setUnitObservationSector(uid, patch),
+        onWaveCAction: (uid, actionId) => handleWaveCAction(uid, actionId),
       });
     }
     syncCssMetrics();
@@ -690,6 +1210,7 @@ export function initMgrsHud() {
 
   function selectUnit(unitId) {
     const unit = state.units.find((u) => u.id === unitId) || null;
+    if (unit && !isUnitVisibleToPlayer(unit)) return;
     state.selectedUnitId = unit ? unit.id : null;
     if (unit && checkControllable(unit)) {
       state.lastFriendlyUnitId = unit.id;
@@ -716,6 +1237,8 @@ export function initMgrsHud() {
       showFlash("Управление отрядами РФ запрещено");
       return { ok: false, error: "Управление отрядами РФ запрещено" };
     }
+    const commsCheck = checkCommsForOrder(unit);
+    if (!commsCheck.ok) return commsCheck;
     if (!ENGINE_MANEUVER_MODES[mode]) {
       return { ok: false, error: "Неизвестный режим манёвра: " + mode };
     }
@@ -749,6 +1272,10 @@ export function initMgrsHud() {
       showFlash("Управление отрядами РФ запрещено");
       return { ok: false, error: "Управление отрядами РФ запрещено" };
     }
+    if (targetUnitId) {
+      const commsCheck = checkCommsForOrder(unit);
+      if (!commsCheck.ok) return commsCheck;
+    }
     const res = engineSetUnitFireTarget(state, unitId, targetUnitId);
     normalizeEngineLogEntries();
     if (res.ok) {
@@ -776,6 +1303,10 @@ export function initMgrsHud() {
     if (!checkControllable(unit)) {
       showFlash("Управление отрядами РФ запрещено");
       return null;
+    }
+    if (Array.isArray(points) && points.length > 0) {
+      const commsCheck = checkCommsForOrder(unit);
+      if (!commsCheck.ok) return null;
     }
     const pts = Array.isArray(points)
       ? points.filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)).map((p) => ({
@@ -972,7 +1503,47 @@ export function initMgrsHud() {
     return unit;
   }
 
-  /** Пометка пунктов Волны C в DOM неизменённого ui/radial_menu.js. */
+  function handleWaveCAction(unitId, actionId) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return false;
+    }
+    const commsCheck = checkCommsForOrder(unit);
+    if (!commsCheck.ok) return false;
+    if (actionId === "fire_jfs") {
+      toggleSheetExpanded(false);
+      state.pendingAction = { type: "artillery", unitId: unit.id };
+      setPrompt(`${unit.shortName || unit.name}: ОВгП — выберите точку артударa на карте`);
+      renderAll();
+      return true;
+    }
+    if (actionId === "fire_smoke") {
+      toggleSheetExpanded(false);
+      state.pendingAction = { type: "smoke", unitId: unit.id };
+      setPrompt(`${unit.shortName || unit.name}: Дымы — выберите точку завесы на карте`);
+      renderAll();
+      return true;
+    }
+    if (actionId === "def_dig") {
+      orderEngineering(unit.id, "dig");
+      return true;
+    }
+    if (actionId === "def_mines") {
+      toggleSheetExpanded(false);
+      state.pendingAction = { type: "mines", unitId: unit.id };
+      setPrompt(`${unit.shortName || unit.name}: Инженерка — выберите точку для минного поля`);
+      renderAll();
+      return true;
+    }
+    if (actionId === "def_breach") {
+      orderEngineering(unit.id, "breach");
+      return true;
+    }
+    return false;
+  }
+
+    /** Пометка пунктов Волны C в DOM неизменённого ui/radial_menu.js. */
   function annotateWaveCRadialItems() {
     const host = document.getElementById("radialMenuHost");
     if (!host) return;
@@ -1038,7 +1609,13 @@ export function initMgrsHud() {
         beginObservationOrientation(unit.id);
         return;
       }
+      if (actionId === "fire_jfs" || actionId === "fire_smoke" || actionId === "def_dig" || actionId === "def_mines" || actionId === "def_breach") {
+        handleWaveCAction(unit.id, actionId);
+        return;
+      }
       if (actionId === "fire_target") {
+        const commsCheck = checkCommsForOrder(unit);
+        if (!commsCheck.ok) return;
         beginFireTargetSelection(unit.id);
         return;
       }
@@ -1168,6 +1745,30 @@ export function initMgrsHud() {
         }
         state.pendingAction = null;
         setPrompt(null);
+        return;
+      }
+
+      if (state.pendingAction && state.pendingAction.type === "artillery") {
+        const uid = state.pendingAction.unitId || selectedUnit()?.id;
+        state.pendingAction = null;
+        setPrompt(null);
+        callArtilleryStrike(uid, worldPos);
+        return;
+      }
+
+      if (state.pendingAction && state.pendingAction.type === "smoke") {
+        const uid = state.pendingAction.unitId || selectedUnit()?.id;
+        state.pendingAction = null;
+        setPrompt(null);
+        deploySmoke(uid, worldPos);
+        return;
+      }
+
+      if (state.pendingAction && state.pendingAction.type === "mines") {
+        const uid = state.pendingAction.unitId || selectedUnit()?.id;
+        state.pendingAction = null;
+        setPrompt(null);
+        orderEngineering(uid, "mines", worldPos);
         return;
       }
 
@@ -1386,6 +1987,13 @@ export function initMgrsHud() {
     const sel = selectedUnit() || controllableUnits()[0] || state.units?.[0] || null;
     state.selectedUnitId = sel ? sel.id : null;
     if (sel && checkControllable(sel)) state.lastFriendlyUnitId = sel.id;
+    if (!state.causalityLog) state.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+    if (!state.fireSupport) {
+      state.fireSupport = createFireSupportState({ turn: state.turn || 1 });
+      addBattery(state.fireSupport, { id: "zsu_bty_1", side: "zsu", asset: "mortar_120", position: { lat: 50.598, lon: 30.182 }, ammo: { he: 24, smoke: 12, illum: 4 } });
+    }
+    if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn || 1 });
+    refreshIntelAndSensors();
     syncActiveRouteForUnit(sel);
     mapLayer.setLosRay(null);
     renderAll();
@@ -1509,10 +2117,82 @@ export function initMgrsHud() {
    * Реальное разрешение хода Волны A через src/turn_engine.js (включая фазу 6 TCCC) + src/victory.js.
    */
   function advanceTurn(options = {}) {
-    // Фаза 6 src/turn_engine.js сама продвигает таймлайн TCCC через мост tccc_turn_bridge
-    // и записывает русскоязычные события/логи в state.log и report.tcccEvents.
+    // 1. ИИ противника (RF AI) планирует и применяет приказы строго по честной проекции buildIntelViewForSide("rf")
+    let aiPlan = null;
+    let aiApplied = null;
+    try {
+      const rfIntelView = buildIntelViewForSide(state, "rf", { turn: state.turn });
+      aiPlan = planAiTurn(state, "rf", { view: rfIntelView });
+      aiApplied = applyAiOrders(state, aiPlan, { side: "rf" });
+    } catch {
+      aiPlan = null;
+      aiApplied = null;
+    }
+
+    // 2. Разрешение хода движком turn_engine (фаза 6 сама продвигает TCCC 1× за ход)
     const report = engineResolveTurn(state, { returnFire: true, ...options });
     normalizeEngineLogEntries();
+
+    // 3. ОВгП (артиллерия, дымы) и Инженерка (окапывание, мины, разминирование)
+    let fireSupportReport = null;
+    let engineeringReport = null;
+    try {
+      if (state.fireSupport) {
+        fireSupportReport = advanceFireSupportTurn(state.fireSupport, state.units, { turn: state.turn });
+        for (const le of fireSupportReport?.logEntries || []) {
+          addLog("овгп", le.text || String(le));
+        }
+      }
+    } catch {}
+    try {
+      if (state.engineering) {
+        engineeringReport = stepEngineeringTurn(state.engineering, { units: state.units, turn: state.turn });
+        for (const le of engineeringReport?.logEntries || []) {
+          addLog("инженерка", le.text || String(le));
+        }
+      }
+    } catch {}
+
+    // 4. Связь/РЭБ и Мораль
+    try {
+      const overrides = new Map();
+      for (const u of state.units || []) {
+        if (u?.comms?.manualOverride) overrides.set(u.id, u.comms.status);
+      }
+      const commsState = evaluateStateComms(state);
+      applyCommsToState(state, commsState);
+      for (const [uid, stStatus] of overrides.entries()) {
+        const u = state.units.find((x) => x.id === uid);
+        if (u) u.comms = { ...(u.comms || {}), status: stStatus, linked: stStatus !== "lost", manualOverride: true };
+      }
+      updateMorale(state, { turn: state.turn, commsState });
+    } catch {}
+
+    // 5. Запись причинных событий для AAR
+    try {
+      for (const eng of report?.engagements || []) {
+        recordCausalEvent(state.causalityLog, {
+          turn: state.turn,
+          type: "fire_exchange",
+          side: eng.attackerSide || "zsu",
+          actorUnitId: eng.attackerId || null,
+          targetUnitId: eng.targetId || null,
+          textRu: `Огневой контакт: ${eng.attackerName || eng.attackerId || "отряд"} → ${eng.targetName || eng.targetId || "цель"} (выстрелов: ${eng.shots || 0}, попаданий: ${eng.hits || 0})`,
+        });
+      }
+      for (const te of report?.tcccEvents || []) {
+        recordCausalEvent(state.causalityLog, {
+          turn: state.turn,
+          type: "tccc",
+          side: te.side || "zsu",
+          actorUnitId: te.unitId || null,
+          textRu: te.text || te.summaryRu || "Событие TCCC",
+        });
+      }
+    } catch {}
+
+    // 6. Обновление Тумана войны и Слияния сенсоров
+    refreshIntelAndSensors();
 
     // Обновляем грунт/MGRS для всех отрядов после реального движения.
     for (const u of state.units || []) {
@@ -1537,6 +2217,7 @@ export function initMgrsHud() {
         if (state.victoryStatus?.status === "finished" && state.victoryStatus.result) {
           const w = state.victoryStatus.result.winner === "zsu" ? "ЗСУ" : state.victoryStatus.result.winner === "rf" ? "РФ" : "Ничья";
           addLog("ход", `Итог боя: ${w} — ${state.victoryStatus.result.reasonRu || state.victoryStatus.result.labelRu || "условие выполнено"}.`);
+          openAar();
         }
       }
     } catch (_) {
@@ -1548,10 +2229,15 @@ export function initMgrsHud() {
     persistHistory();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
-    return { ...report, victoryStatus: state.victoryStatus };
+    return { ...report, victoryStatus: state.victoryStatus, aiPlan, aiApplied, fireSupportReport, engineeringReport };
   }
 
   q("endBtn")?.addEventListener("click", () => openPreTurnSummary());
+  q("aarBtn")?.addEventListener("click", () => { setDrawer(null); openAar(); });
+  q("victoryAarBtn")?.addEventListener("click", () => openAar());
+  q("closeAar")?.addEventListener("click", () => closeAar());
+  q("closeAarBtn")?.addEventListener("click", () => closeAar());
+  q("aarModal")?.addEventListener("click", (ev) => { if (ev.target === q("aarModal")) closeAar(); });
 
   document.getElementById("tacZoomIn")?.addEventListener("click", () => mapLayer.zoomIn());
   document.getElementById("tacZoomOut")?.addEventListener("click", () => mapLayer.zoomOut());
@@ -1567,7 +2253,8 @@ export function initMgrsHud() {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
+      if (q("aarModal") && !q("aarModal").hidden) closeAar();
+      else if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
       else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
       else if (radial.isOpen()) radial.close();
       else if (openDrawer) setDrawer(null);
@@ -1582,6 +2269,7 @@ export function initMgrsHud() {
     historyStore = loadedSave.store;
     applySnapshotState(rewindToTurn(historyStore, historyStore.currentTurn));
   } else {
+    refreshIntelAndSensors();
     historyStore = createHistoryStore(snapshotPayload(), { seed: 20220224, summary: "Старт партии" });
     persistHistory();
     renderAll();
@@ -1650,6 +2338,16 @@ export function initMgrsHud() {
     importSaveJson: historyImportSaveJson,
     resetCampaign,
     newGame: resetCampaign,
+    setFowEnabled,
+    getIntelView,
+    refreshIntelAndSensors,
+    openAar,
+    closeAar,
+    getAarReport,
+    callArtilleryStrike,
+    deploySmoke,
+    orderEngineering,
+    setUnitCommsStatus,
   };
   window.__MGRS_APP__ = api;
   return api;
