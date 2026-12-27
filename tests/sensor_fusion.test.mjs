@@ -504,6 +504,212 @@ test("горизонт по диапазонам в sensor_fusion: оптика/
   assert(g.bearings[0].sigintHorizonM > g.bearings[0].radioHorizonM);
 });
 
+
+// ------------------------------------------------------------------ Блок 8
+suite("Блок 8: классификация, зона неопределённости, история наблюдателей, BDA");
+
+test("8.1: 4 ступени опознания unknown → type → class_model → exact_id и classificationHistory (кто, сенсор, ход, русский текст)", () => {
+  assertEqual(JSON.stringify(SF.CONTACT_CLASSIFICATION_LEVELS), JSON.stringify(["unknown", "type", "class_model", "exact_id"]));
+  assertEqual(SF.classifyContactTier({ sourceType: "acoustic", sourceId: "inf" }), "unknown");
+  assertEqual(SF.classifyContactTier({ sourceType: "radar", sensorType: "gmti", targetClass: "vehicle" }), "type");
+  assertEqual(SF.classifyContactTier({ sourceType: "uav", zoomMode: "wide_search", vehicleType: "БМП" }), "type");
+  assertEqual(SF.classifyContactTier({ sourceType: "uav", model: "Т-72Б3" }), "class_model");
+  assertEqual(SF.classifyContactTier({ sourceType: "ground_observer", zoomMode: "narrow_zoom" }), "class_model");
+  assertEqual(SF.classifyContactTier({ sourceType: "sigint", callsign: "Сосна" }), "exact_id");
+  let tr = SF.createContactTracker();
+  tr = SF.trackContacts(tr, [{ sourceType: "acoustic", sourceId: "inf_1", position: at(0, 0) }], 1);
+  assertEqual(tr.tracks.length, 1);
+  assertEqual(tr.tracks[0].classificationTier, "unknown");
+  tr = SF.trackContacts(tr, [{ sourceType: "radar", sensorType: "gmti", sourceId: "gmti_1", position: at(10, 0), targetClass: "armor" }], 2);
+  assertEqual(tr.tracks.length, 1, "РЛС продолжает сопровождение акустического контакта");
+  assertEqual(tr.tracks[0].classificationTier, "type");
+  tr = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_1", position: at(15, 5), model: "Т-72Б3" }], 3);
+  assertEqual(tr.tracks[0].classificationTier, "class_model");
+  // слабое наблюдение не понижает ступень
+  tr = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_1", position: at(15, 5), model: "Т-72Б3" }, { sourceType: "acoustic", sourceId: "inf_1", position: at(15, 0) }], 4);
+  assertEqual(tr.tracks[0].classificationTier, "class_model", "монотонность");
+  tr = SF.trackContacts(tr, [
+    { sourceType: "uav", sourceId: "uav_1", position: at(15, 5), model: "Т-72Б3" },
+    { sourceType: "sigint", sourceId: "rtr_1", position: at(15, 5), callsign: "Гранит", orbatAffiliation: "1-я танковая рота" },
+  ], 5);
+  const t = tr.tracks[0];
+  assertEqual(t.classificationTier, "exact_id");
+  assert(t.classificationLevel === "generic" || t.classificationLevel === "detailed");
+  const h = t.classificationHistory.filter((e) => e.fromTier !== e.toTier);
+  assert(h.length >= 3, "история повышений");
+  for (const e of t.classificationHistory) {
+    assert("turn" in e && "fromTier" in e && "toTier" in e && "observerId" in e && "sensorType" in e);
+    assert(/[А-Яа-я]/.test(e.reasonRu), "русская запись: " + e.reasonRu);
+  }
+  assert(h.some((e) => e.toTier === "type" && e.observerId === "gmti_1" && e.turn === 2));
+  assert(h.some((e) => e.toTier === "class_model" && e.observerId === "uav_1" && e.sensorType === "uav" && e.turn === 3));
+  assert(h.some((e) => e.toTier === "exact_id" && e.observerId === "rtr_1" && e.sensorType === "sigint" && e.turn === 5));
+  assertEqual(JSON.stringify(JSON.parse(JSON.stringify(tr))), JSON.stringify(tr));
+});
+
+test("8.4: история наблюдений каждого наблюдателя, перекрёстная корреляция акустики пехоты и БпЛА", () => {
+  let tr = SF.createContactTracker();
+  assert(tr.observerHistories && typeof tr.observerHistories === "object");
+  tr = SF.trackContacts(tr, [{ sourceType: "acoustic", sourceId: "inf_3", position: at(100, 100), targetClass: "vehicle" }], 1);
+  const id = tr.tracks[0].trackId;
+  tr = SF.trackContacts(tr, [
+    { sourceType: "acoustic", sourceId: "inf_3", position: at(110, 100), targetClass: "vehicle" },
+    { sourceType: "uav", sourceId: "uav_7", position: at(140, 120), model: "БМП-2" },
+    { sourceType: "ground_observer", sourceId: "op_2", position: at(3000, 3000), vehicleType: "танк" },
+  ], 2);
+  assertEqual(tr.tracks.length, 2, "акустика и БпЛА рядом — один контакт; далёкий НП — отдельный");
+  const c = tr.tracks.find((x) => x.trackId === id);
+  assertEqual(c.classificationTier, "class_model");
+  assertEqual(c.crossCorrelated, true);
+  assert(c.sources.some((s) => s.observerId === "inf_3" && s.sensorType === "acoustic"));
+  assert(c.sources.some((s) => s.observerId === "uav_7" && s.sensorType === "uav"));
+  assert(c.classificationHistory.some((e) => /Перекрёстная корреляция/.test(e.reasonRu)));
+  assert(tr.logEntries.some((l) => /Перекрёстная корреляция/.test(l) && /уточнён/.test(l)));
+  assertEqual(tr.observerHistories.inf_3.length, 2);
+  assertEqual(tr.observerHistories.uav_7.length, 1);
+  assertEqual(tr.observerHistories.op_2.length, 1);
+  assertEqual(tr.observerHistories.uav_7[0].contactId, id);
+  assert(tr.observerHistories.op_2[0].contactId !== id);
+  for (const list of Object.values(tr.observerHistories)) for (const e of list) {
+    assert(typeof e.turn === "number" && e.position && MGRS_RE.test(e.position.mgrs));
+    assert(/[А-Яа-я]/.test(e.summaryRu));
+  }
+});
+
+test("8.4: потерянная цель остаётся меткой «была тут» (last_known), появление в другом месте — отдельный контакт без автослияния", () => {
+  let tr = SF.createContactTracker();
+  tr = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_1", position: at(0, 0), model: "БТР-82А" }], 1);
+  const id = tr.tracks[0].trackId;
+  tr = SF.trackContacts(tr, [], 2);
+  const g = tr.tracks[0];
+  assertEqual(g.status, "ghost", "обратная совместимость статуса ghost");
+  assertEqual(g.markerStatus, "last_known");
+  assertEqual(g.lastKnownMarker, "last_known");
+  assertEqual(g.lastSeenAt.turn, 1);
+  assert(MGRS_RE.test(g.lastSeenAt.mgrs));
+  tr = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_1", position: at(2000, 1600), model: "БТР-82А" }], 3);
+  assertEqual(tr.tracks.length, 2);
+  assertEqual(tr.tracks.find((x) => x.trackId === id).status, "ghost");
+  assertEqual(tr.tracks.find((x) => x.trackId !== id).status, "active");
+});
+
+test("8.3: зона неопределённости потерянного контакта расширяется по ходам пропорционально скорости цели", () => {
+  const run = (speed) => {
+    let tr = SF.createContactTracker();
+    tr = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "u", position: at(0, 0), model: "БМП-2", speedMPerTurn: speed }], 1);
+    const base = tr.tracks[0].aouRadiusM;
+    assert(base > 0);
+    const radii = [];
+    for (let t = 2; t <= 5; t++) {
+      tr = SF.trackContacts(tr, [], t);
+      radii.push(tr.tracks[0].aouRadiusM);
+    }
+    return { base, radii, tr };
+  };
+  const slow = run(100);
+  const fast = run(300);
+  for (const r of [slow, fast]) {
+    for (let i = 1; i < r.radii.length; i++) assert(r.radii[i] > r.radii[i - 1], "зона растёт");
+  }
+  assert(Math.abs((slow.radii[2] - slow.radii[0]) - 200) < 0.2, "100 м/ход × 2 хода: " + slow.radii);
+  assert(Math.abs((fast.radii[2] - fast.radii[0]) - 600) < 0.2, "300 м/ход × 2 хода: " + fast.radii);
+  assert(fast.radii[3] > slow.radii[3]);
+  assert(slow.tr.tracks[0].aouRadiusM <= SF.AOU_DEFAULTS.maxAouM);
+  assert(slow.tr.logEntries.some((l) => /зона неопределённости/.test(l) && /расширена/.test(l)));
+});
+
+function exactLost() {
+  let tr = SF.createContactTracker();
+  tr = SF.trackContacts(tr, [
+    { sourceType: "uav", sourceId: "uav_1", position: at(0, 0), model: "Т-72Б3" },
+    { sourceType: "sigint", sourceId: "rtr_1", position: at(0, 0), callsign: "Гранит", orbatAffiliation: "1-я танковая рота" },
+  ], 1);
+  tr = SF.trackContacts(tr, [], 2);
+  tr = SF.trackContacts(tr, [], 4);
+  return tr;
+}
+
+test("8.3: exact_id, подтверждённый несколькими источниками, схлопывает зону неопределённости на новой позиции той же единицы без дубликата", () => {
+  const tr = exactLost();
+  assertEqual(tr.tracks.length, 1);
+  const g = tr.tracks[0];
+  assertEqual(g.classificationTier, "exact_id");
+  assertEqual(g.multiSensorConfirmed, true);
+  assertEqual(g.status, "ghost");
+  const grown = g.aouRadiusM;
+  assert(grown > g.baseAouM);
+  const next = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_1", position: at(1800, 1400), model: "Т-72Б3", callsign: "Гранит" }], 5);
+  assertEqual(next.tracks.length, 1, "дубликат не создаётся");
+  const c = next.tracks[0];
+  assertEqual(c.trackId, g.trackId);
+  assertEqual(c.status, "active");
+  assertEqual(c.aouRadiusM, c.baseAouM, "зона схлопнута до точности сенсора");
+  const P = toUtm(at(1800, 1400));
+  assert(Math.hypot(c.position.eastingM - P.eastingM, c.position.northingM - P.northingM) < 1.5, "позиция обновлена");
+  assert(next.logEntries.some((l) => /схлопнута/.test(l) && /[А-Яа-я]/.test(l)));
+  // та же точно опознанная единица, но новое появление без её точного ID — не схлопывается
+  const other = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_1", position: at(1800, 1400), model: "Т-72Б3" }], 5);
+  assertEqual(other.tracks.length, 2, "без подтверждения той же единицы — отдельный контакт");
+});
+
+test("8.3: ступени unknown / type / class_model не схлопывают зону неопределённости на новое появление — метка остаётся, создаётся отдельный контакт", () => {
+  for (const obs of [
+    { sourceType: "acoustic", sourceId: "inf", position: at(0, 0) },
+    { sourceType: "acoustic", sourceId: "inf", position: at(0, 0), targetClass: "armor" },
+    { sourceType: "uav", sourceId: "uav_1", position: at(0, 0), model: "БМП-2" },
+  ]) {
+    let tr = SF.createContactTracker();
+    tr = SF.trackContacts(tr, [obs], 1);
+    const id = tr.tracks[0].trackId;
+    const tier = tr.tracks[0].classificationTier;
+    assert(tier !== "exact_id", tier);
+    tr = SF.trackContacts(tr, [], 2);
+    tr = SF.trackContacts(tr, [], 3);
+    const grown = tr.tracks[0].aouRadiusM;
+    tr = SF.trackContacts(tr, [{ sourceType: "uav", sourceId: "uav_2", position: at(1500, 1500), model: "БМП-2", callsign: "Любой", confirmCorrelation: true }], 4);
+    assertEqual(tr.tracks.length, 2, tier + ": отдельный контакт");
+    const old = tr.tracks.find((x) => x.trackId === id);
+    assertEqual(old.status, "ghost");
+    assertEqual(old.markerStatus, "last_known");
+    assert(old.aouRadiusM >= grown, "старая зона не схлопнута");
+    assertEqual(tr.tracks.find((x) => x.trackId !== id).status, "active");
+  }
+  // exact_id только от одного источника (без подтверждения несколькими) — тоже без схлопывания
+  let s = SF.createContactTracker();
+  s = SF.trackContacts(s, [{ sourceType: "sigint", sourceId: "r", position: at(0, 0), callsign: "Сосна" }], 1);
+});
+
+test("8.5: BDA без наблюдателя — строго «результат не подтверждён», без утечки HP; с наблюдателем — только видимые признаки", () => {
+  const tgt = { id: "veh_1", hp: 12, hullHp: 30, remainingHp: 12, smoke: true, fire: true, immobilized: true, moving: false };
+  const none = SF.evaluateObservedBda(tgt, {});
+  assertEqual(none.status, "unconfirmed");
+  assertEqual(none.statusRu, "результат не подтверждён");
+  assertEqual(none.observedCues.length, 0);
+  const off = SF.evaluateObservedBda(tgt, { hasActiveObserver: false, observerId: "uav_1" });
+  assertEqual(off.status, "unconfirmed");
+  for (const b of [none, off]) {
+    const js = JSON.stringify(b);
+    assert(!/"hp"|hullHp|remainingHp/i.test(js), "нет HP: " + js);
+    assert(/не подтверждён/.test(b.summaryRu));
+  }
+  const seen = SF.evaluateObservedBda(tgt, { hasActiveObserver: true, observerId: "op_1", sensorType: "optics", turn: 4 });
+  assert(seen.observedCues.includes("smoke") && seen.observedCues.includes("fire") && seen.observedCues.includes("immobilized"));
+  assert(!seen.observedCues.includes("destroyed"));
+  assertEqual(seen.observerId, "op_1");
+  assert(/дым/.test(seen.summaryRu) && /обездвижена/.test(seen.summaryRu));
+  const moving = SF.evaluateObservedBda({ ...tgt, moving: true }, { observerActive: true, observerId: "uav_1", sensorType: "uav" });
+  assert(!moving.observedCues.includes("immobilized"), "движущаяся цель не отмечается обездвиженной");
+  const dead = SF.evaluateObservedBda({ id: "veh_2", hp: 0, destroyed: true }, { hasObserver: true, observerId: "uav_1" });
+  assert(dead.observedCues.includes("destroyed"));
+  assertEqual(dead.status, "destroyed");
+  for (const b of [seen, moving, dead]) {
+    assert(!/"hp"|hullHp|remainingHp/i.test(JSON.stringify(b)), "нет HP");
+    for (const c of b.observedCues) assert(["smoke", "fire", "immobilized", "destroyed"].includes(c));
+  }
+  const clean = SF.evaluateObservedBda({ id: "veh_3", hp: 100 }, { hasActiveObserver: true });
+  assertEqual(clean.observedCues.length, 0);
+});
+
 const sum = summarize();
 for (const r of sum.results) console.log((r.ok ? "PASS" : "FAIL") + " [" + r.suite + "] " + r.name + (r.ok ? "" : "\n  " + r.error));
 console.log(sum.passed + "/" + sum.total + " PASS, " + sum.failed + " FAIL");

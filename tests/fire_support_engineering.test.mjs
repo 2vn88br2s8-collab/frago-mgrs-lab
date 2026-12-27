@@ -644,6 +644,74 @@ test("GPS/GNSS-боеприпас в зоне NOGNSS получает замет
   assertEqual(dJam.salvo.nognss, undefined);
 });
 
+
+// ------------------------------------------------------------------ Блок 8.6
+suite("Блок 8.6: пристрелка по наблюдаемым разрывам (Walking the Guns)");
+
+test("8.6: непрерывные корректируемые залпы сужают КВО до физического минимума орудия, не ниже", () => {
+  let s = fs.createFireAdjustmentState({ asset: "howitzer_152", targetId: "T1", aimPoint: at(0, 0) });
+  assertEqual(s.observedAdjustmentStreak, 0);
+  assertEqual(s.effectiveCepM, s.baselineCepM);
+  assert(s.minCepM > 0 && s.minCepM < s.baselineCepM);
+  const seq = [];
+  for (const n of [1, 2, 3, 4, 5]) {
+    s = fs.stepFireAdjustment(s, { observerActive: true, targetId: "T1", aimPoint: at(5 * n, 0), turn: n });
+    assertEqual(s.observedAdjustmentStreak, n);
+    seq.push(s.effectiveCepM);
+  }
+  assert(seq[0] < s.baselineCepM, "сужение после первого корректируемого залпа");
+  assert(seq[1] < seq[0] && seq[2] < seq[1], "прогрессивное сужение: " + seq);
+  for (const c of seq) assert(c >= s.minCepM, "не ниже минимума: " + c);
+  assertEqual(seq[4], s.minCepM, "на 5-м залпе достигнут физический минимум");
+  assertEqual(s.minCepM, fs.weaponCepFloorM("howitzer_152"));
+  for (const e of s.logEntries) assert(/[А-Яа-я]/.test(e), "русский журнал");
+  assert(s.logEntries.some((e) => /физический минимум/.test(e)));
+  assertEqual(JSON.stringify(JSON.parse(JSON.stringify(s))), JSON.stringify(s));
+});
+
+test("8.6: потеря наблюдателя или перенос огня сбрасывают серию до 0 и возвращают исходный КВО", () => {
+  let s = fs.createFireAdjustmentState({ asset: "mortar_120", targetId: "T1", aimPoint: at(0, 0) });
+  for (let n = 1; n <= 3; n++) s = fs.stepFireAdjustment(s, { observerActive: true, targetId: "T1", turn: n });
+  assertEqual(s.observedAdjustmentStreak, 3);
+  assert(s.effectiveCepM < s.baselineCepM);
+  const lost = fs.stepFireAdjustment(s, { observerActive: false, targetId: "T1", turn: 4 });
+  assertEqual(lost.observedAdjustmentStreak, 0);
+  assertEqual(lost.effectiveCepM, lost.baselineCepM);
+  assert(/наблюдатель потерян/.test(lost.logEntries.at(-1)) && /сброшена/.test(lost.logEntries.at(-1)));
+  const shifted = fs.stepFireAdjustment(s, { observerActive: true, targetId: "T2", turn: 4 });
+  assertEqual(shifted.observedAdjustmentStreak, 0);
+  assertEqual(shifted.effectiveCepM, shifted.baselineCepM);
+  assert(/перенесён/.test(shifted.logEntries.at(-1)));
+  const moved = fs.stepFireAdjustment(s, { observerActive: true, targetId: "T1", aimPoint: at(900, 0), turn: 4 });
+  assertEqual(moved.observedAdjustmentStreak, 0, "смещение точки прицеливания дальше порога");
+  assertEqual(moved.effectiveCepM, moved.baselineCepM);
+  const same = fs.stepFireAdjustment(s, { observerActive: true, targetId: "T1", aimPoint: at(40, 0), turn: 4 });
+  assertEqual(same.observedAdjustmentStreak, 4, "малое смещение — та же цель");
+});
+
+test("8.6: интеграция в заявку walkingTheGuns — КВО залпов сужается; без флага поведение прежнее", () => {
+  const run = (extra) => {
+    const st = fs.createFireSupportState({ seed: 5, batteries: [{ id: "b1", side: "zsu", asset: "howitzer_152", position: at(0, -8000) }] });
+    fs.requestFireMission(st, { batteryId: "b1", target: at(0, 0), salvos: 4, observer: true, ...extra });
+    const ceps = [];
+    for (let i = 0; i < 8; i++) {
+      const t = fs.advanceFireSupportTurn(st, []);
+      for (const e of t.events) if (e.type === "salvo") ceps.push(e.cepM);
+    }
+    return { ceps, st };
+  };
+  const plain = run({});
+  const walk = run({ walkingTheGuns: true, targetId: "T1" });
+  assertEqual(walk.ceps.length, 4);
+  assert(walk.ceps[1] < walk.ceps[0] && walk.ceps[2] < walk.ceps[1], "сужение: " + walk.ceps);
+  assert(plain.ceps.every((c) => c === plain.ceps[0]), "без флага КВО постоянный: " + plain.ceps);
+  assert(walk.st.logEntries.some((l) => l.type === "fire_walking_guns" && /[А-Яа-я]/.test(l.text)));
+  const src = readFileSync(new URL("../src/fire_support.js", import.meta.url), "utf8");
+  assert(!src.includes("Math." + "random("));
+  assert(!/\b(document|window)\b/.test(src));
+  assert(!/from\s+["']node:/.test(src));
+});
+
 const { results, passed, failed, total } = summarize();
 let cur = "";
 for (const r of results) {

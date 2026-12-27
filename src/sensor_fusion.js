@@ -953,7 +953,7 @@ function genericClassOf(c) {
  * options: { correlationRadiusM = 350, turnWindow? }
  * Возвращает { tracks, logEntries }.
  */
-export function fuseSensorContacts(contacts, options = {}) {
+function fuseSensorContactsCore(contacts, options = {}) {
   const radius = typeof options.correlationRadiusM === "number" ? options.correlationRadiusM : DEFAULT_CORRELATION_RADIUS_M;
   const turnWindow = typeof options.turnWindow === "number" ? options.turnWindow : Infinity;
   const list = (Array.isArray(contacts) ? contacts : []).map((c, i) => ({ c, i, p: contactPosition(c) })).filter((x) => x.p !== null);
@@ -1146,7 +1146,7 @@ export function orbatFromObservations(observations) {
 
 // ------------------------------------------------------------------ трекер контактов с «призраками»
 
-export function createContactTracker(options = {}) {
+function createContactTrackerCore(options = {}) {
   return {
     version: SENSOR_FUSION_VERSION,
     kind: "contact_tracker",
@@ -1156,6 +1156,7 @@ export function createContactTracker(options = {}) {
     tracks: [],
     retiredTracks: [],
     logEntries: [],
+    observerHistories: {},
   };
 }
 
@@ -1175,7 +1176,7 @@ function trackerVehicleType(c) {
  * Подтверждение РТР: наблюдение sigint с confirmCorrelation: true (и/или ghostTrackId / trackId,
  * совпадающим позывным) связывает новый активный контакт со старым «призраком» и снимает дубликат.
  */
-export function trackContacts(state, observations, turn, options = {}) {
+function trackContactsCore(state, observations, turn, options = {}) {
   const st = state ? clone(state) : createContactTracker(options);
   const radius = typeof options.correlationRadiusM === "number" ? options.correlationRadiusM : (st.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M);
   const obs = (Array.isArray(observations) ? observations : []).filter(Boolean);
@@ -1335,3 +1336,544 @@ export function trackContacts(state, observations, turn, options = {}) {
 }
 
 export { distanceMeters, azimuthDeg, offsetMeters };
+
+// ================================================================== Блок 8: 8.1 классификация, 8.3 зона неопределённости, 8.4 история наблюдателей, 8.5 BDA
+
+export const CONTACT_CLASSIFICATION_LEVELS = Object.freeze(["unknown", "type", "class_model", "exact_id"]);
+
+export const CONTACT_CLASSIFICATION_TIER_RU = Object.freeze({
+  unknown: "неопознанный контакт (только факт наличия)",
+  type: "тип цели (техника / пехота)",
+  class_model: "класс и модель",
+  exact_id: "точная идентификация (подразделение / ОРБАТ)",
+});
+
+const TIER_RANK = { unknown: 0, type: 1, class_model: 2, exact_id: 3 };
+
+export const AOU_DEFAULTS = Object.freeze({
+  baseAouM: 60,
+  maxAouM: 6000,
+  speedMPerTurn: Object.freeze({ infantry: 120, vehicle: 400, armor: 350, artillery: 250, hq: 200 }),
+});
+
+function block8SensorKind(c) {
+  const raw = String(c?.sensorType ?? c?.sourceType ?? c?.source ?? "").toLowerCase().trim();
+  if (/acoustic|acoust|sound|акуст|звук|слухов/.test(raw)) return "acoustic";
+  if (/gmti/.test(raw)) return "gmti";
+  if (/sigint|rtr|ртр|intercept|перехват|elint|comint/.test(raw)) return "sigint";
+  if (/cbr|counter_battery|counterbattery|кбр/.test(raw)) return "cbr";
+  if (/radar|рлс/.test(raw)) return "radar";
+  if (/uav|drone|aerial|бпла/.test(raw)) return "uav";
+  if (/optic|thermal|visual|observer|ground|опт|теплов|наблюдат|нп/.test(raw)) return "optics";
+  return raw || "unknown";
+}
+
+function isPresenceSensor(kind) { return kind === "acoustic" || kind === "radar" || kind === "gmti" || kind === "cbr"; }
+function isVisualSensor(kind) { return kind === "uav" || kind === "optics"; }
+
+function hasTypeInfo(c) {
+  return [c.targetClass, c.genericClass, c.category, c.contactClass, c.vehicleType, c.vehicleClass, c.model].some((v) => v !== undefined && v !== null && v !== "");
+}
+
+function opticsSufficientDetail(c) {
+  if (c.identified === true || c.sufficientDetail === true || c.detailSufficient === true) return true;
+  if (c.zoomMode === "narrow_zoom" || c.uavZoom === "narrow_zoom" || c.detectionLevel === "identified" || c.observationLevel === "identified") return true;
+  if (c.model || c.vehicleModel || c.exactModel) return true;
+  if (typeof c.visibility === "number" && c.visibility >= 0.6) return true;
+  if (typeof c.visibility === "string" && /good|clear|excellent|хорош|ясн/.test(c.visibility.toLowerCase())) return true;
+  return false;
+}
+
+function exactIdentityOf(c) {
+  const v = c.unitId ?? c.exactId ?? c.callsign ?? c.callSign ?? c.orbatAffiliation ?? c.orbat ?? c.unitName ?? null;
+  return v === null || v === undefined ? null : String(v);
+}
+
+/** Ступень опознания, которую даёт одно наблюдение: unknown → type → class_model → exact_id. */
+export function classifyContactTier(observation) {
+  const c = observation ?? {};
+  const kind = block8SensorKind(c);
+  const exact = exactIdentityOf(c);
+  if (kind === "sigint" && exact !== null) return "exact_id";
+  if ((c.crossSensorIntel === true || c.crossIntel === true) && exact !== null) return "exact_id";
+  if (c.exactIdConfirmed === true && exact !== null) return "exact_id";
+  if (isVisualSensor(kind)) {
+    if (opticsSufficientDetail(c)) return "class_model";
+    return hasTypeInfo(c) ? "type" : "type";
+  }
+  if (isPresenceSensor(kind)) return hasTypeInfo(c) ? "type" : "unknown";
+  if (kind === "sigint") return hasTypeInfo(c) ? "type" : "unknown";
+  return hasTypeInfo(c) ? "type" : "unknown";
+}
+
+function tierReasonRu(kind, tier, c) {
+  const who = observerIdOf(c);
+  if (tier === "exact_id") return "Наблюдатель " + who + " (" + sensorRu(kind) + ") установил точную принадлежность контакта" + (exactIdentityOf(c) ? " — «" + exactIdentityOf(c) + "»" : "") + ".";
+  if (tier === "class_model") return "Наблюдатель " + who + " (" + sensorRu(kind) + ") различил класс/модель цели" + (c.model ? " — " + c.model : "") + ".";
+  if (tier === "type") return "Наблюдатель " + who + " (" + sensorRu(kind) + ") определил тип цели.";
+  return "Наблюдатель " + who + " (" + sensorRu(kind) + ") зафиксировал только факт наличия цели.";
+}
+
+function sensorRu(kind) {
+  return { acoustic: "акустика", radar: "РЛС", gmti: "РЛС разведки движения", cbr: "контрбатарейный радар", sigint: "радиоперехват/РТР", uav: "БпЛА", optics: "оптика/НП" }[kind] ?? kind;
+}
+
+function observerIdOf(c) {
+  return String(c?.observerId ?? c?.sourceId ?? c?.sensorId ?? c?.id ?? "наблюдатель");
+}
+
+function ensureTierFields(tr) {
+  if (!Array.isArray(tr.classificationHistory)) tr.classificationHistory = [];
+  if (!tr.classificationTier) tr.classificationTier = "unknown";
+  if (!Array.isArray(tr.sources)) tr.sources = [];
+}
+
+/** Монотонное повышение ступени опознания контакта с записью в classificationHistory. */
+export function upgradeContactClassification(contact, observation, ctx = {}) {
+  const tr = contact;
+  ensureTierFields(tr);
+  const c = observation ?? {};
+  const kind = block8SensorKind(c);
+  const tier = ctx.tier ?? classifyContactTier(c);
+  const from = tr.classificationTier;
+  if (TIER_RANK[tier] > TIER_RANK[from]) {
+    tr.classificationTier = tier;
+    tr.classificationTierRu = CONTACT_CLASSIFICATION_TIER_RU[tier];
+    tr.classificationHistory.push({
+      turn: ctx.turn ?? c.turn ?? null,
+      fromTier: from,
+      toTier: tier,
+      observerId: observerIdOf(c),
+      sensorType: kind,
+      reasonRu: ctx.reasonRu ?? tierReasonRu(kind, tier, c),
+    });
+  }
+  return tr;
+}
+
+function recordSource(tr, c) {
+  ensureTierFields(tr);
+  const kind = block8SensorKind(c);
+  const id = observerIdOf(c);
+  if (!tr.sources.some((s) => s.observerId === id && s.sensorType === kind)) tr.sources.push({ observerId: id, sensorType: kind });
+  const kinds = new Set(tr.sources.map((s) => s.sensorType));
+  const ids = new Set(tr.sources.map((s) => s.observerId));
+  tr.independentSourceCount = Math.max(kinds.size, 1);
+  tr.multiSensorConfirmed = kinds.size >= 2 && ids.size >= 2;
+}
+
+function defaultSpeedMPerTurn(tr) {
+  if (typeof tr.speedMPerTurn === "number") return tr.speedMPerTurn;
+  const cls = tr.targetClass ?? "vehicle";
+  return AOU_DEFAULTS.speedMPerTurn[cls] ?? AOU_DEFAULTS.speedMPerTurn.vehicle;
+}
+
+function baseAouFor(c, tr) {
+  if (typeof c?.uncertaintyM === "number") return c.uncertaintyM;
+  const kind = c ? block8SensorKind(c) : null;
+  if (kind && isPresenceSensor(kind)) return kind === "acoustic" ? 150 : 100;
+  if (kind === "sigint") return 300;
+  return tr?.baseAouM ?? AOU_DEFAULTS.baseAouM;
+}
+
+function initAou(tr, c) {
+  if (typeof tr.baseAouM !== "number") tr.baseAouM = baseAouFor(c, tr);
+  if (typeof tr.aouRadiusM !== "number") tr.aouRadiusM = tr.baseAouM;
+  if (typeof tr.speedMPerTurn !== "number") {
+    const sp = c?.speedMPerTurn ?? c?.plausibleSpeedMPerTurn;
+    tr.speedMPerTurn = typeof sp === "number" ? sp : defaultSpeedMPerTurn(tr);
+  }
+}
+
+function pushObserverHistory(hist, c, turn, contactId, tier) {
+  const id = observerIdOf(c);
+  if (!Array.isArray(hist[id])) hist[id] = [];
+  const p = contactPosition(c);
+  const kind = block8SensorKind(c);
+  hist[id].push({
+    turn,
+    contactId,
+    sensorType: kind,
+    position: p ? gridPoint(p.e, p.n) : null,
+    tier,
+    summaryRu: "Наблюдатель " + id + " (" + sensorRu(kind) + "), ход " + turn + ": контакт " + (contactId ?? "—") + ", ступень опознания «" + (CONTACT_CLASSIFICATION_TIER_RU[tier] ?? tier) + "».",
+  });
+}
+
+function newBlock8Track(st, c, p, t) {
+  const id = "trk_" + st.nextTrackSeq++;
+  const kind = block8SensorKind(c);
+  const cls = genericClassOf(c) ?? "vehicle";
+  const tr = {
+    trackId: id,
+    status: "active",
+    position: gridPoint(p.e, p.n),
+    lastKnownPosition: null,
+    lostAtTurn: null,
+    firstSeenTurn: t,
+    lastSeenTurn: t,
+    vehicleType: isVisualSensor(kind) ? trackerVehicleType(c) : (c.vehicleType ?? null),
+    targetClass: cls,
+    targetClassRu: GENERIC_CLASS_RU[cls] ?? "Техника",
+    sourceTypes: [normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType)],
+    observations: [clone(c)],
+    classificationLevel: "generic",
+    echelon: null,
+    model: null,
+    orbatKnown: false,
+    orbatAffiliation: null,
+    orbatEchelon: null,
+    orbatEchelonRu: null,
+    callsign: null,
+    correlatedGhostIds: [],
+    renderStyle: RENDER_STYLE_UNCERTAIN,
+  };
+  return tr;
+}
+
+function markLost(tr) {
+  tr.markerStatus = "last_known";
+  tr.lastKnownMarker = "last_known";
+  const lp = tr.lastKnownPosition ?? tr.position;
+  tr.lastSeenAt = { turn: tr.lastSeenTurn ?? null, lostAtTurn: tr.lostAtTurn ?? null, position: lp, mgrs: lp?.mgrs ?? null };
+}
+
+function sameExactIdentity(ghost, c) {
+  const ids = [ghost.exactIdentity, ghost.callsign, ghost.unitId, ghost.orbatAffiliation].filter((v) => v !== null && v !== undefined).map(String);
+  const cid = exactIdentityOf(c);
+  if (cid !== null && ids.includes(cid)) return true;
+  if (c.unitId !== undefined && ghost.unitId !== undefined && String(c.unitId) === String(ghost.unitId)) return true;
+  return false;
+}
+
+export function createContactTracker(options = {}) {
+  const st = createContactTrackerCore(options);
+  st.observerHistories = {};
+  return st;
+}
+
+/**
+ * Обновление трекера контактов (Блок 8 поверх базового трекера):
+ * ступени опознания, история наблюдателей, межисточниковая корреляция акустики/РЛС с оптикой,
+ * метка «была тут», расширение зоны неопределённости и её схлопывание только для exact_id.
+ */
+export function trackContacts(state, observations, turn, options = {}) {
+  const prev = state ? clone(state) : createContactTracker(options);
+  if (!prev.observerHistories) prev.observerHistories = {};
+  const radius = typeof options.correlationRadiusM === "number" ? options.correlationRadiusM : (prev.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M);
+  const obs = (Array.isArray(observations) ? observations : []).filter(Boolean);
+  const prevIds = new Set((prev.tracks ?? []).map((x) => x.trackId));
+  const prevById = new Map((prev.tracks ?? []).map((x) => [x.trackId, x]));
+
+  const res = trackContactsCore(prev, obs, turn, options);
+  const t = res.turn;
+  const tracks = res.tracks;
+  const log = [];
+  const hist = prev.observerHistories;
+  const retired = [...(res.retiredTracks ?? [])];
+
+  // Перенос полей Блока 8 с предыдущего состояния.
+  for (const tr of tracks) {
+    const p = prevById.get(tr.trackId);
+    if (p) {
+      for (const k of ["classificationTier", "classificationTierRu", "classificationHistory", "sources", "multiSensorConfirmed", "independentSourceCount",
+        "baseAouM", "aouRadiusM", "speedMPerTurn", "exactIdentity", "unitId", "markerStatus", "lastKnownMarker", "lastSeenAt", "aouCollapsedTurn"]) {
+        if (p[k] !== undefined && tr[k] === undefined) tr[k] = clone(p[k]);
+      }
+      if (p.exactIdentity !== undefined) tr.exactIdentity = p.exactIdentity;
+    }
+    ensureTierFields(tr);
+    if (!prevIds.has(tr.trackId)) {
+      tr.classificationTier = "unknown";
+      tr.classificationHistory = [];
+      tr.sources = [];
+    }
+    initAou(tr, (tr.observations ?? [])[0]);
+  }
+
+  const visual = obs.filter((c) => isVisualSensor(block8SensorKind(c)) && c.lost !== true && contactPosition(c) !== null);
+  const presence = obs.filter((c) => isPresenceSensor(block8SensorKind(c)) && c.lost !== true && contactPosition(c) !== null);
+  const sigint = obs.filter((c) => block8SensorKind(c) === "sigint");
+
+  const nearestActive = (p, excludeGhosts = true) => {
+    let best = null;
+    for (const tr of tracks) {
+      if (excludeGhosts && tr.status !== "active") continue;
+      const d = dist(p, { e: tr.position.eastingM, n: tr.position.northingM });
+      if (d <= radius && (!best || d < best.d)) best = { tr, d };
+    }
+    return best?.tr ?? null;
+  };
+
+  // Визуальные наблюдения: привязка к активному треку рядом.
+  const assigned = new Map();
+  for (const c of visual) {
+    const p = contactPosition(c);
+    const tr = nearestActive(p);
+    if (!tr) continue;
+    if (!assigned.has(tr.trackId)) assigned.set(tr.trackId, []);
+    assigned.get(tr.trackId).push(c);
+  }
+
+  // 8.3: схлопывание зоны неопределённости — только exact_id + несколько независимых источников + подтверждение той же единицы.
+  const collapsedNew = new Set();
+  for (const tr of tracks) {
+    if (prevIds.has(tr.trackId) || tr.status !== "active") continue;
+    const obsOfNew = assigned.get(tr.trackId) ?? [];
+    const ghosts = tracks.filter((g) => g.status === "ghost" && prevById.get(g.trackId)?.status === "ghost" || (g.status === "ghost" && prevIds.has(g.trackId)));
+    for (const g of ghosts) {
+      if (g.trackId === tr.trackId) continue;
+      if (g.classificationTier !== "exact_id" || g.multiSensorConfirmed !== true) continue;
+      const explicit = obsOfNew.some((c) => c.confirmCorrelation === true && (c.ghostTrackId === undefined || c.ghostTrackId === g.trackId));
+      const sameId = obsOfNew.some((c) => sameExactIdentity(g, c)) || sigint.some((s) => {
+        const sp = contactPosition(s);
+        const near = !sp || dist(sp, { e: tr.position.eastingM, n: tr.position.northingM }) <= radius;
+        return near && sameExactIdentity(g, s) && (s.confirmCorrelation === true || block8SensorKind(s) === "sigint");
+      });
+      // Новое наблюдение той же точно опознанной единицы: совпадение точного ID, либо явное подтверждение.
+      if (!(sameId || (explicit && obsOfNew.some((c) => sameExactIdentity(g, c))))) continue;
+      if (!sameId) continue;
+      g.status = "active";
+      g.position = tr.position;
+      g.lastSeenTurn = t;
+      g.lostAtTurn = null;
+      g.lastKnownPosition = null;
+      g.markerStatus = null;
+      g.lastKnownMarker = null;
+      g.lastSeenAt = { turn: t, position: g.position, mgrs: g.position.mgrs };
+      const before = g.aouRadiusM;
+      g.aouRadiusM = g.baseAouM ?? AOU_DEFAULTS.baseAouM;
+      g.aouCollapsedTurn = t;
+      for (const c of obsOfNew) {
+        g.observations = [...(g.observations ?? []), clone(c)];
+        recordSource(g, c);
+        upgradeContactClassification(g, c, { turn: t });
+      }
+      collapsedNew.add(tr.trackId);
+      log.push("Зона неопределённости контакта " + g.trackId + " схлопнута: точно опознанная единица («" + (g.exactIdentity ?? g.callsign ?? g.orbatAffiliation ?? "exact_id")
+        + "», подтверждена несколькими независимыми источниками) вновь обнаружена в " + g.position.mgrs + "; радиус зоны " + Math.round(before ?? 0) + " м → " + Math.round(g.aouRadiusM) + " м, дубликат " + tr.trackId + " не создаётся.");
+      for (const c of obsOfNew) {
+        const lst = assigned.get(tr.trackId);
+        if (!assigned.has(g.trackId)) assigned.set(g.trackId, []);
+        assigned.get(g.trackId).push(c);
+        void lst;
+      }
+      break;
+    }
+  }
+  let live = tracks.filter((x) => !collapsedNew.has(x.trackId));
+
+  // Контакт, переведённый в «призрак» на этом ходу только из-за отсутствия оптики, остаётся активным,
+  // если его продолжает наблюдать акустика/РЛС рядом с последней позицией.
+  if (presence.length && visual.length === 0) {
+    for (const tr of tracks) {
+      if (tr.status !== "ghost" || tr.lostAtTurn !== t || !prevIds.has(tr.trackId)) continue;
+      const lp = tr.lastKnownPosition ?? tr.position;
+      const hit = presence.find((c) => dist(contactPosition(c), { e: lp.eastingM, n: lp.northingM }) <= radius);
+      if (!hit) continue;
+      tr.status = "active";
+      tr.lostAtTurn = null;
+      tr.lastKnownPosition = null;
+      tr.markerStatus = null;
+      tr.lastKnownMarker = null;
+      log.push("Контакт " + tr.trackId + " продолжает наблюдаться средством «" + sensorRu(block8SensorKind(hit)) + "» — активное сопровождение сохранено.");
+    }
+  }
+
+  // Акустика / РЛС: корреляция с активным контактом рядом либо отдельный контакт.
+  for (const c of presence) {
+    const p = contactPosition(c);
+    const kind = block8SensorKind(c);
+    let best = null;
+    for (const tr of live) {
+      if (tr.status !== "active") continue;
+      const d = dist(p, { e: tr.position.eastingM, n: tr.position.northingM });
+      if (d <= radius && (!best || d < best.d)) best = { tr, d };
+    }
+    let tr = best?.tr ?? null;
+    if (!tr) {
+      tr = newBlock8Track(res, c, p, t);
+      ensureTierFields(tr);
+      initAou(tr, c);
+      live.push(tr);
+      log.push("Контакт " + tr.trackId + " обнаружен средством «" + sensorRu(kind) + "» в " + tr.position.mgrs + ".");
+    } else {
+      const hadVisual = (tr.sources ?? []).some((s) => isVisualSensor(s.sensorType)) || (assigned.get(tr.trackId) ?? []).length > 0
+        || (tr.sourceTypes ?? []).some((s) => s === "uav" || s === "ground_observer");
+      tr.observations = [...(tr.observations ?? []), clone(c)];
+      const stn = normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType);
+      if (!(tr.sourceTypes ?? []).includes(kind)) tr.sourceTypes = [...(tr.sourceTypes ?? []), kind];
+      void stn;
+      if (hadVisual) {
+        ensureTierFields(tr);
+        tr.classificationHistory.push({
+          turn: t, fromTier: tr.classificationTier, toTier: tr.classificationTier, observerId: observerIdOf(c), sensorType: kind,
+          reasonRu: "Перекрёстная корреляция: " + sensorRu(kind) + " (наблюдатель " + observerIdOf(c) + ") и визуальное наблюдение рядом отнесены к одному контакту " + tr.trackId + ".",
+        });
+        tr.crossCorrelated = true;
+        log.push("Перекрёстная корреляция: данные «" + sensorRu(kind) + "» от наблюдателя " + observerIdOf(c) + " соотнесены с визуальным контактом " + tr.trackId + " в " + tr.position.mgrs + " — контакт уточнён.");
+      }
+    }
+    if (!assigned.has(tr.trackId)) assigned.set(tr.trackId, []);
+    assigned.get(tr.trackId).push(c);
+  }
+
+  // Ступени опознания по наблюдениям этого хода.
+  for (const tr of live) {
+    ensureTierFields(tr);
+    const list = assigned.get(tr.trackId) ?? [];
+    for (const c of list) {
+      recordSource(tr, c);
+      upgradeContactClassification(tr, c, { turn: t });
+      if (exactIdentityOf(c) !== null && classifyContactTier(c) === "exact_id") tr.exactIdentity = tr.exactIdentity ?? exactIdentityOf(c);
+      if (c.unitId !== undefined && tr.unitId === undefined) tr.unitId = c.unitId;
+      if (typeof c.speedMPerTurn === "number") tr.speedMPerTurn = c.speedMPerTurn;
+    }
+    // РТР, привязанная базовым трекером (ОРБАТ раскрыт).
+    if (tr.orbatKnown && tr.classificationTier !== "exact_id") {
+      const s = sigint.find((x) => x.trackId === tr.trackId) ?? sigint[0] ?? { sourceType: "sigint" };
+      recordSource(tr, s);
+      upgradeContactClassification(tr, { ...s, sourceType: "sigint", orbatAffiliation: tr.orbatAffiliation ?? s.orbatAffiliation, callsign: tr.callsign ?? s.callsign }, { turn: t, tier: "exact_id" });
+      tr.exactIdentity = tr.exactIdentity ?? tr.callsign ?? tr.orbatAffiliation ?? null;
+    }
+    // Перекрёстные данные нескольких разных типов сенсоров, раскрывающие принадлежность.
+    const kinds = new Set((tr.sources ?? []).map((s) => s.sensorType));
+    if (kinds.size >= 2 && list.some((c) => c.crossSensorIntel === true && exactIdentityOf(c) !== null) && tr.classificationTier !== "exact_id") {
+      const c = list.find((x) => x.crossSensorIntel === true);
+      upgradeContactClassification(tr, c, { turn: t, tier: "exact_id" });
+    }
+    tr.classificationTierRu = CONTACT_CLASSIFICATION_TIER_RU[tr.classificationTier];
+    pushHistoryFor(hist, list, t, tr);
+  }
+
+  // Метки «была тут» и расширение зоны неопределённости.
+  for (const tr of live) {
+    initAou(tr, null);
+    if (tr.status === "ghost") {
+      markLost(tr);
+      const elapsed = Math.max(0, t - (tr.lostAtTurn ?? t));
+      const grown = Math.min(AOU_DEFAULTS.maxAouM, (tr.baseAouM ?? AOU_DEFAULTS.baseAouM) + tr.speedMPerTurn * elapsed);
+      if (grown > (tr.aouRadiusM ?? 0) || elapsed === 0) tr.aouRadiusM = r1(Math.max(grown, tr.baseAouM ?? AOU_DEFAULTS.baseAouM));
+      tr.aouElapsedTurns = elapsed;
+      if (elapsed > 0 && prevById.get(tr.trackId)) {
+        log.push("Контакт " + tr.trackId + " не наблюдается " + elapsed + " ход(ов): зона неопределённости («была тут», " + (tr.lastSeenAt?.mgrs ?? "—") + ") расширена до " + Math.round(tr.aouRadiusM) + " м с учётом возможной скорости цели " + tr.speedMPerTurn + " м/ход.");
+      }
+    } else if (tr.status === "active") {
+      if (tr.markerStatus === "last_known" && tr.aouCollapsedTurn !== t) {
+        tr.markerStatus = null;
+        tr.lastKnownMarker = null;
+      }
+      if (tr.aouCollapsedTurn !== t) tr.aouRadiusM = tr.baseAouM ?? AOU_DEFAULTS.baseAouM;
+    }
+  }
+
+  // Явное подтверждение РТР, снявшее «призрак»: зона неопределённости surviving-контакта схлопнута.
+  for (const r of retired) {
+    if ((prev.retiredTracks ?? []).some((x) => x.trackId === r.trackId)) continue;
+    const tgt = live.find((x) => x.trackId === r.mergedIntoTrackId);
+    if (tgt) {
+      tgt.aouRadiusM = tgt.baseAouM ?? AOU_DEFAULTS.baseAouM;
+      tgt.aouCollapsedTurn = t;
+    }
+  }
+
+  return { ...res, tracks: live, retiredTracks: retired, observerHistories: hist, logEntries: [...(res.logEntries ?? []), ...log] };
+}
+
+function pushHistoryFor(hist, list, t, tr) {
+  for (const c of list) pushObserverHistory(hist, c, t, tr.trackId, classifyContactTier(c));
+}
+
+/** Слияние контактов с добавлением ступени опознания Блока 8 (существующие поля не меняются). */
+export function fuseSensorContacts(contacts, options = {}) {
+  const out = fuseSensorContactsCore(contacts, options);
+  const radius = out.correlationRadiusM;
+  const list = (Array.isArray(contacts) ? contacts : []).filter((c) => c && contactPosition(c) !== null);
+  for (const tr of out.tracks) {
+    const members = list.filter((c) => dist(contactPosition(c), { e: tr.position.eastingM, n: tr.position.northingM }) <= radius + (tr.uncertaintyM ?? 0) + Math.max(0, ...list.map((x) => contactUncertainty(x))));
+    ensureTierFields(tr);
+    tr.classificationTier = "unknown";
+    tr.classificationHistory = [];
+    tr.sources = [];
+    const pool = members.length ? members : list;
+    for (const c of pool) {
+      recordSource(tr, c);
+      upgradeContactClassification(tr, c, { turn: c.turn ?? null });
+    }
+    if (tr.orbatKnown && tr.classificationTier !== "exact_id") {
+      const s = pool.find((c) => block8SensorKind(c) === "sigint") ?? { sourceType: "sigint" };
+      upgradeContactClassification(tr, { ...s, sourceType: "sigint", callsign: tr.callsign, orbatAffiliation: tr.orbatAffiliation }, { turn: s.turn ?? null, tier: "exact_id" });
+    }
+    tr.classificationTierRu = CONTACT_CLASSIFICATION_TIER_RU[tr.classificationTier];
+  }
+  return out;
+}
+
+export const BDA_CUE_RU = Object.freeze({ smoke: "дым", fire: "пожар", immobilized: "обездвижена", destroyed: "уничтожена" });
+
+function bdaHasObserver(ctx) {
+  if (!ctx || typeof ctx !== "object") return false;
+  if (ctx.hasActiveObserver === false || ctx.observerActive === false || ctx.hasObserver === false) return false;
+  if (ctx.hasActiveObserver === true || ctx.observerActive === true || ctx.hasObserver === true || ctx.observed === true) return true;
+  const obs = ctx.observer ?? ctx.observers ?? null;
+  if (Array.isArray(obs)) return obs.some((o) => o && o.active !== false);
+  if (obs && typeof obs === "object") return obs.active !== false;
+  if (typeof obs === "string") return true;
+  if (ctx.sensorType || ctx.observerId) return ctx.active !== false;
+  return false;
+}
+
+/**
+ * Честная оценка результата поражения (BDA) строго по наблюдению.
+ * Без активного наблюдателя — «результат не подтверждён». С наблюдателем — только видимые признаки.
+ */
+export function evaluateObservedBda(target, observationCtx = {}) {
+  const tg = target ?? {};
+  const ctx = observationCtx ?? {};
+  const targetId = tg.targetId ?? tg.id ?? tg.unitId ?? null;
+  if (!bdaHasObserver(ctx)) {
+    return {
+      targetId,
+      status: "unconfirmed",
+      statusRu: "результат не подтверждён",
+      labelRu: "результат не подтверждён",
+      observed: false,
+      observedCues: [],
+      observedCuesRu: [],
+      observerId: null,
+      sensorType: null,
+      summaryRu: "BDA по цели " + (targetId ?? "—") + ": результат не подтверждён — активного наблюдения (БпЛА, НП, оптика) нет.",
+    };
+  }
+  const ds = tg.damageState ?? {};
+  const cues = [];
+  const destroyed = tg.destroyed === true || ds.destroyed === true || tg.catastrophicKill === true || ds.catastrophicKill === true
+    || tg.status === "destroyed" || ds.fire?.burnedOut === true || tg.ammoDetonation === true;
+  const fire = tg.fire === true || tg.burning === true || tg.onFire === true || ds.fire === true || ds.fire?.active === true || ds.burning === true;
+  const smoke = tg.smoke === true || tg.smoking === true || ds.smoke === true || ds.smoking === true || fire || destroyed;
+  const moving = tg.moving === true || tg.isMoving === true || (typeof tg.speedMps === "number" && tg.speedMps > 0.1);
+  const immobileFlag = tg.immobilized === true || tg.mobilityKill === true || ds.immobilized === true || ds.mobilityKill === true || tg.moving === false;
+  if (smoke) cues.push("smoke");
+  if (fire && !destroyed) cues.push("fire");
+  if (destroyed) cues.push("fire");
+  if (immobileFlag && !moving && !destroyed) cues.push("immobilized");
+  if (destroyed) cues.push("destroyed");
+  const uniq = [...new Set(cues)];
+  const observerId = ctx.observerId ?? ctx.observer?.observerId ?? ctx.observer?.id ?? (typeof ctx.observer === "string" ? ctx.observer : null);
+  const sensorType = ctx.sensorType ?? ctx.observer?.sensorType ?? null;
+  const status = destroyed ? "destroyed" : uniq.length ? "damaged_observed" : "no_visible_damage";
+  const statusRu = destroyed ? "уничтожена (наблюдается)" : uniq.length ? "наблюдаются признаки поражения" : "видимых признаков поражения нет";
+  return {
+    targetId,
+    status,
+    statusRu,
+    observed: true,
+    observedCues: uniq,
+    observedCuesRu: uniq.map((c) => BDA_CUE_RU[c]),
+    observerId,
+    sensorType,
+    turn: ctx.turn ?? null,
+    summaryRu: "BDA по цели " + (targetId ?? "—") + " по данным наблюдателя " + (observerId ?? "—") + (sensorType ? " (" + sensorType + ")" : "") + ": "
+      + (uniq.length ? uniq.map((c) => BDA_CUE_RU[c]).join(", ") : "видимых признаков поражения нет") + ".",
+  };
+}
