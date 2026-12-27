@@ -2543,3 +2543,127 @@ body.tactical-tablet-ui.in-battle #info { z-index: 34 !important; }
   .tt-unit-cycler { border-radius: 10px; }
   .tt-cycler-label { font-size: 11.5px; padding: 0 4px; }
 }
+
+
+/* ===== Мобильные правки: оверлеи на весь экран, вкладки журнала, шкалы iOS Safari ===== */
+/* Шкалы Готовн./БК/Мораль/Топливо: дорожка не схлопывается в вертикальную полоску на iOS Safari */
+.tt-bar-track {
+  display: block;
+  width: 100%;
+  min-width: 48px;
+  height: 4px;
+  flex: 0 0 auto;
+}
+.tt-bar-fill { display: block; height: 100%; }
+
+/* Вкладки «Журнал» / «История» в шторке «Журнал и история» */
+.tt-log-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--tt-border);
+  flex: 0 0 auto;
+}
+.tt-log-tab {
+  flex: 1 1 0;
+  min-height: 40px;
+  border-radius: 10px;
+  border: 1px solid var(--tt-border);
+  background: var(--tt-raised);
+  color: var(--tt-text);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.tt-log-tab.is-active { border-color: #38bdf8; background: rgba(56, 189, 248, 0.16); color: #e0f2fe; }
+#ttLogDrawer[data-log-tab="journal"] .tt-history-box { display: none; }
+#ttLogDrawer[data-log-tab="history"] .tt-log { display: none; }
+#ttLogDrawer[data-log-tab="history"] .tt-history-box { flex: 1 1 auto; min-height: 0; overflow-y: auto; border-bottom: 0; }
+#ttLogDrawer[data-log-tab="history"] .tt-history-list { max-height: none; }
+
+@media (max-width: 768px) {
+  /* Любой открытый оверлей/модалка прячет нижнюю карточку отряда и циклер */
+  body.ux-overlay-open .tt-unit-sheet,
+  body.ux-overlay-open .tt-unit-cycler { display: none !important; }
+  body.ux-overlay-open .tt-drawer,
+  body.ux-overlay-open .tt-drawer-log,
+  body.ux-overlay-open .tt-drawer-layers {
+    max-height: calc(100dvh - var(--tt-top-h) - var(--tt-safe-top) - var(--tt-safe-bot) - 16px);
+    bottom: calc(var(--tt-safe-bot) + 8px);
+  }
+}
+
+/* «Журнал» и «История» — отдельные вкладки, каждая со своим независимым скроллом, без общей вертикальной стопки */
+#ttLogDrawer .tt-drawer-body.tt-log {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+#ttLogDrawer[data-log-tab="history"] .tt-history-box {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* ===== iPhone touch: #ttAarModal внутри .tt-root (pointer-events: none) не получал касаний — тап проходил на карту ===== */
+.tt-aar-modal,
+.tt-aar-modal .tt-aar-card,
+.tt-aar-modal button {
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+.tt-aar-modal[hidden] { display: none !important; }
+.tt-aar-modal .tt-drawer-close,
+.tt-aar-modal [data-tt="closeAarBtn"] {
+  position: relative;
+  z-index: 3;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Развёрнутая мобильная карточка отряда: почти до верхней шапки.
+   Липкой остаётся только компактная 1-строчная шапка (ручка + значок + имя + статус);
+   шкалы Готовн./БК/Мораль/Топливо и все детали прокручиваются вместе в теле карточки. */
+@media (max-width: 768px) {
+  .tt-unit-sheet.expanded {
+    max-height: calc(100dvh - var(--tt-top-h, 64px) - var(--tt-safe-top, 0px) - 8px);
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  .tt-unit-sheet.expanded .tt-details {
+    display: block;
+    flex: 0 0 auto;
+    min-height: 0;
+    max-height: none;
+    overflow: visible;
+  }
+  .tt-unit-sheet.expanded .tt-peek,
+  .tt-unit-sheet.expanded .tt-bars { flex: 0 0 auto; }
+  .tt-unit-sheet.expanded .tt-handle {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    height: 16px;
+    min-height: 16px;
+    background: var(--tt-surface);
+  }
+  .tt-unit-sheet.expanded .tt-sym,
+  .tt-unit-sheet.expanded .tt-head {
+    position: sticky;
+    top: 16px;
+    z-index: 4;
+    background: var(--tt-surface);
+  }
+  .tt-unit-sheet.expanded .tt-sym { height: 28px; width: 38px; }
+  .tt-unit-sheet.expanded .tt-head { align-self: start; }
+}
