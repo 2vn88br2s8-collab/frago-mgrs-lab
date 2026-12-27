@@ -863,15 +863,27 @@ async function verifyViewport(label, width, height) {
       const cvBtn = document.querySelector('[data-casevac-action]');
       const cvBtnPresent = !!cvBtn;
       if (cvBtn) cvBtn.click();
+      const turnDurationMin = Number(app.state.turnDurationMin) || 10;
       const tcccBefore = app.getUnitTcccStatus('zsu_1sq');
       const queuedBefore = (tcccBefore.casualties || []).some((c) => c.casevac?.status === 'requested');
+      const trackedBefore = (tcccBefore.casualties || []).find((c) => c.alive && !c.evacuated) || null;
+      const goldenBefore = trackedBefore ? Number(trackedBefore.goldenHourElapsedMin ?? 0) : null;
 
-      // Продвигаем 2 хода (20 мин > 15 мин CASEVAC ETA) и проверяем тик TCCC + завершение CASEVAC
-      app.resolveTurn();
+      // Ход 1: проверяем, что goldenHourElapsedMin растёт ровно на turnDurationMin (без двойного тика 2x)
+      const rep1Tccc = app.resolveTurn();
+      const tcccAfter1 = app.getUnitTcccStatus('zsu_1sq');
+      const trackedAfter1 = trackedBefore
+        ? (tcccAfter1.casualties || []).find((c) => c.soldierId === trackedBefore.soldierId) || null
+        : null;
+      const goldenAfter1 = trackedAfter1 ? Number(trackedAfter1.goldenHourElapsedMin ?? 0) : null;
+      const goldenDelta1 = (goldenBefore !== null && goldenAfter1 !== null) ? (goldenAfter1 - goldenBefore) : null;
+
+      // Ход 2 (20 мин > 15 мин CASEVAC ETA): проверяем завершение CASEVAC и русскоязычный журнал TCCC
       app.resolveTurn();
       const tcccAfter = app.getUnitTcccStatus('zsu_1sq');
-      const hasEvacOrTick = (tcccAfter.casualties || []).some((c) => c.evacuated || c.goldenHourElapsedMin >= 10);
+      const hasEvacOrTick = (tcccAfter.casualties || []).some((c) => c.evacuated || c.goldenHourElapsedMin >= turnDurationMin);
       const hasRuTcccLog = app.state.log.some((e) => /CASEVAC|эвакуац|ранен|кровопотер|золот/i.test(String(e.text || '')));
+      const tcccEventsTurn1 = Array.isArray(rep1Tccc?.tcccEvents) ? rep1Tccc.tcccEvents.length : 0;
 
       // Проверяем пометку Волны C в радиальном меню
       app.toggleSheetExpanded(false);
@@ -888,7 +900,12 @@ async function verifyViewport(label, width, height) {
       return {
         waveCCardBtns,
         cvBtnPresent,
+        turnDurationMin,
         queuedBefore,
+        goldenBefore,
+        goldenAfter1,
+        goldenDelta1,
+        tcccEventsTurn1,
         hasEvacOrTick,
         hasRuTcccLog,
         jfsPending,
@@ -901,6 +918,8 @@ async function verifyViewport(label, width, height) {
       `${label}: Wave C card buttons must be explicitly disabled: ${JSON.stringify(tcccAndWaveCCheck.waveCCardBtns)}`);
     assert(tcccAndWaveCCheck.cvBtnPresent && tcccAndWaveCCheck.queuedBefore && tcccAndWaveCCheck.hasEvacOrTick && tcccAndWaveCCheck.hasRuTcccLog,
       `${label}: TCCC turn bridge / CASEVAC check failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
+    assert(tcccAndWaveCCheck.goldenDelta1 === tcccAndWaveCCheck.turnDurationMin,
+      `${label}: TCCC goldenHourElapsedMin must advance by exactly turnDurationMin (${tcccAndWaveCCheck.turnDurationMin}), got delta=${tcccAndWaveCCheck.goldenDelta1}: ${JSON.stringify(tcccAndWaveCCheck)}`);
     assert(tcccAndWaveCCheck.jfsPending === 'C' && tcccAndWaveCCheck.smokePending === 'C',
       `${label}: radial Wave C pending annotation failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
     assert(tcccAndWaveCCheck.topbarH <= 72 && tcccAndWaveCCheck.overflowX <= 0,
