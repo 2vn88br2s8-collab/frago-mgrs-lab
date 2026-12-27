@@ -1,9 +1,6 @@
 // ui/mgrs_app.js — Оркестратор боевого Dark Tactical Command HUD для frago-mgrs-lab.
-// Подключает неизменённый ui/radial_menu.js и 4 изолированных хук-модуля Волны 2:
-//   @FRAGO:    ./mgrs_card_roster.js
-//   @MGRSPHYS: ./mgrs_map_layer.js
-//   @MAPSIGNS: ./mgrs_symbols_layer.js
-//   @WARNO:    ../src/squad_combat.js
+// Волна A4: подключение реального игрового цикла (turn_engine, maneuver_modes, tccc_turn_bridge, victory)
+// при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
 import * as cardRoster from "./mgrs_card_roster.js";
@@ -28,6 +25,32 @@ import {
   loadFromStorage,
 } from "../src/save_history.js";
 import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
+import {
+  createGameState,
+  resolveTurn as engineResolveTurn,
+  setUnitOrder as engineSetUnitOrder,
+  setUnitFireTarget as engineSetUnitFireTarget,
+  setUnitRoute as engineSetUnitRoute,
+  isPlayerControllable,
+  serializeGameState,
+  MANEUVER_MODES as ENGINE_MANEUVER_MODES,
+} from "../src/turn_engine.js";
+import {
+  MANEUVER_MODE_LIST,
+  getManeuverMode,
+  formatEtaLabel,
+} from "../src/maneuver_modes.js";
+import {
+  advanceUnitTcccForTurn,
+  requestCasevac as bridgeRequestCasevac,
+  getUnitTcccStatus,
+} from "../src/tccc_turn_bridge.js";
+import {
+  buildDoctrineBattleConfig,
+  createDoctrineState,
+  updateDoctrineState,
+  evaluateDoctrinalVictory,
+} from "../src/victory.js";
 
 export const DEFAULT_SECTOR_ARC_DEG = 60;
 export const DEFAULT_OBSERVATION_RANGE_M = 600;
@@ -84,6 +107,23 @@ export const TACTICAL_ACTION_LABELS_RU = Object.freeze({
   withdraw: "Отход",
 });
 
+export const MANEUVER_MODE_SHORT_RU = Object.freeze({
+  fast: "Быстро",
+  stealth: "Скрытно",
+  contact: "Контакт",
+  assault: "Штурм",
+  withdraw: "Отход",
+});
+
+/** Действия радиального меню, отложенные до Волны C (явно помечены как недоступные). */
+export const WAVE_C_PENDING_ACTIONS = Object.freeze({
+  fire_jfs: "ОВгП (Волна C)",
+  fire_smoke: "Дымы (Волна C)",
+  def_mines: "Мины / инженерка (Волна C)",
+  def_breach: "Проход / инженерка (Волна C)",
+  unit_split: "Деление отряда (Волна C)",
+});
+
 // Приказы неизменённого радиального меню → тактическое действие подразделения.
 const RADIAL_TO_TACTICAL_ACTION = Object.freeze({
   maneuver_assault: "assault",
@@ -98,11 +138,18 @@ const RADIAL_TO_TACTICAL_ACTION = Object.freeze({
   def_mines: "block",
 });
 
+const RADIAL_TO_MANEUVER_MODE = Object.freeze({
+  maneuver_fast: "fast",
+  maneuver_stealth: "stealth",
+  maneuver_contact: "contact",
+  maneuver_assault: "assault",
+  maneuver_withdraw: "withdraw",
+});
+
 function isSoldierDead(s) {
   return !s || s.alive === false || s.statuses?.casualtyStatus === "dead" || s.statuses?.consciousness === "dead";
 }
 
-/** Боеспособный санинструктор: жив, в сознании и не выведен из строя тяжёлым ранением. */
 function isAbleBodied(s) {
   if (isSoldierDead(s)) return false;
   const st = s.statuses || {};
@@ -117,11 +164,6 @@ function clsChargesOf(s) {
   return Number.isFinite(n) ? n : 0;
 }
 
-/**
- * Санинструктор для CLS: сначала в самом подразделении, затем в других подразделениях той же стороны.
- * Приоритет — боеспособный медик с оставшимися зарядами CLS bag.
- * Если таких нет — любой медик с CLS bag (модель вернёт cls_bag_depleted), иначе null.
- */
 export function findClsProvider(unit, state) {
   const pools = [];
   const medicsOf = (u) => {
@@ -153,8 +195,15 @@ function esc(s) {
   }[c]));
 }
 
+function routePointsOf(route) {
+  if (!route) return null;
+  if (Array.isArray(route)) return route.length ? route : null;
+  if (Array.isArray(route.points) && route.points.length) return route.points;
+  if (Array.isArray(route.waypoints) && route.waypoints.length) return route.waypoints;
+  return null;
+}
+
 function buildInitialState() {
-  const rng = createRng(20220224);
   const zsuAnchor = { lat: 50.6025, lon: 30.1895 };
   const rfAnchor = { lat: 50.6052, lon: 30.1948 };
 
@@ -171,9 +220,6 @@ function buildInitialState() {
     seed: 202,
   });
 
-  // Механизированный взвод ЗСУ делится на 3 отделения (а не на 2 подгруппы).
-  // Управление взвода (включая санинструктора с CLS bag) входит в 1-е отделение;
-  // 2-е и 3-е отделения получают помощь CLS через поиск санинструктора на той же стороне.
   const zsuAll = zsuPlatoon.soldiers || [];
   const bySquad = (...ids) => zsuAll.filter((s) => ids.includes(s.squadId));
   const zsuSquad1 = bySquad("hq", "sq1");
@@ -181,8 +227,6 @@ function buildInitialState() {
   const zsuSquad3 = bySquad("sq3");
   const rfSoldiers = (rfPlatoon.soldiers || []).slice(0, 8);
 
-  // Лёгкие ранения у обычных бойцов для демонстрации IFAK/CLS в карточке бойцов
-  // (по одному во 2-м и 3-м отделениях — сквозной поток CLS 2/2 → 1/2 → 0/2).
   const demoWounded = [
     zsuSquad1.find((s) => !s.isPlatoonMedic && s.billetId === "platoon_sergeant"),
     zsuSquad2.find((s) => s.billetId === "rifleman"),
@@ -207,46 +251,64 @@ function buildInitialState() {
       suppression: 0,
       ammoPct: 100,
       soldiers,
-      // Единый цвет стороны: все дружественные отделения ЗСУ — один светло-голубой.
       color: side === "rf" ? HOSTILE_COLOR : FRIENDLY_COLOR,
-      // Текущее тактическое действие (для знаков @MAPSIGNS): null = не назначено.
+      maneuverMode: "contact",
       tacticalAction: null,
-      // Направление и ширина сектора засады (компасный азимут 0°=север, по часовой).
       sectorBearingDeg: null,
       sectorArcDeg: DEFAULT_SECTOR_ARC_DEG,
-      // Сектор наблюдения { bearingDeg, arcDeg, rangeM } | null (для границ recon).
       observationSector: null,
-      // Плановый маршрут движения [{ lat, lon, mgrs }, ...] | null (для Приказы: N/M и статуса «Маршрут»).
       route: null,
+      fireTargetId: null,
     };
   };
 
-  const units = [
+  const rawUnits = [
     mkUnit("zsu_1sq", "1-е отделение (ЗСУ)", "1-е отд.", "zsu", zsuAnchor.lat, zsuAnchor.lon, zsuSquad1),
     mkUnit("zsu_2sq", "2-е отделение (ЗСУ)", "2-е отд.", "zsu", zsuAnchor.lat + 0.0022, zsuAnchor.lon - 0.0032, zsuSquad2),
     mkUnit("zsu_3sq", "3-е отделение (ЗСУ)", "3-е отд.", "zsu", zsuAnchor.lat - 0.0022, zsuAnchor.lon + 0.0032, zsuSquad3),
     mkUnit("rf_1sq", "1-я штурм. группа (РФ)", "1-я РФ", "rf", rfAnchor.lat, rfAnchor.lon, rfSoldiers),
   ];
 
-  return {
-    rng,
-    scenarioName: "Гостомель · AO (MGRS)",
+  const gameState = createGameState({
+    seed: 20220224,
     turn: 1,
+    turnDurationMin: 10,
+    startClock: "11:00",
+    season: "summer",
+    playerSide: "zsu",
+    scenarioName: "Гостомель · AO (MGRS)",
+    units: rawUnits,
+  });
+
+  const doctrineConfig = buildDoctrineBattleConfig({
+    combatType: "defense",
+    attackerSide: "rf",
+    defenderSide: "zsu",
     maxTurns: 33,
-    clock: "11:00",
-    activeSide: "zsu",
-    phaseLabel: "Планирование: ЗСУ",
-    activeMgrs: units[0].mgrs,
-    activeSoilLabel: units[0].soilLabel,
-    selectedUnitId: units[0].id,
-    sheetExpanded: false,
-    pendingAction: null,
-    units,
-    log: [
-      { time: "11:00", kind: "система", text: "Dark Tactical Command HUD инициализирован (2D MGRS, без гексов)." },
-      { time: "11:00", kind: "разведка", text: `Обнаружен контакт: ${units[2].name} в ${units[2].mgrs}.` },
-    ],
-  };
+  });
+  const doctrineState = createDoctrineState(doctrineConfig);
+
+  gameState.maxTurns = 33;
+  gameState.activeSide = "zsu";
+  gameState.phaseLabel = "Планирование: ЗСУ";
+  gameState.activeMgrs = gameState.units[0].mgrs;
+  gameState.activeSoilLabel = gameState.units[0].soilLabel;
+  gameState.selectedUnitId = gameState.units[0].id;
+  gameState.lastFriendlyUnitId = gameState.units[0].id;
+  gameState.sheetExpanded = false;
+  gameState.pendingAction = null;
+  gameState.doctrineConfig = doctrineConfig;
+  gameState.doctrineState = doctrineState;
+  gameState.initialUnitsSnapshot = serializeGameState({ units: gameState.units }).units;
+  gameState.victoryStatus = null;
+
+  // Приводим начальный журнал к единому формату renderBattleLog ({ time, kind, text })
+  gameState.log = [
+    { time: gameState.clock, kind: "система", text: "Dark Tactical Command HUD инициализирован (Волна A: turn_engine + MGRS, без гексов)." },
+    { time: gameState.clock, kind: "разведка", text: `Обнаружен контакт: ${gameState.units[3].name} в ${gameState.units[3].mgrs}.` },
+  ];
+
+  return gameState;
 }
 
 const LAYER_META = [
@@ -254,7 +316,7 @@ const LAYER_META = [
   { key: "mgrsGrid", label: "Координатная сетка MGRS", sub: "Метровая сетка без гексов" },
   { key: "soil", label: "Грунты и проходимость", sub: "Слой почв AO" },
   { key: "units", label: "Знаки APP-6D", sub: "Подразделения и бойцы" },
-  { key: "routes", label: "Маршруты движения", sub: "Непрерывные траектории" },
+  { key: "routes", label: "Маршруты движения", sub: "Непрерывные траектории и ETA" },
   { key: "los", label: "Линия видимости (LOS)", sub: "Физический луч обзора" },
 ];
 
@@ -262,6 +324,7 @@ export function initMgrsHud() {
   const root = document.getElementById("ttHudRoot");
   const canvas = document.getElementById("map");
   const infoEl = document.getElementById("info");
+  const flashEl = document.getElementById("flash");
   const promptPill = document.getElementById("radialPromptPill");
   const promptText = document.getElementById("radialPromptText");
   const promptCancel = document.getElementById("radialPromptCancel");
@@ -273,6 +336,7 @@ export function initMgrsHud() {
   let openDrawer = null;
   let historyStore = null;
   let legendTooltip = null;
+  let flashTimer = null;
 
   const q = (name) => root.querySelector(`[data-tt="${name}"]`);
   const sheetEl = q("sheet");
@@ -280,9 +344,39 @@ export function initMgrsHud() {
   const scrimEl = q("scrim");
   const layersDrawer = document.getElementById("ttLayersDrawer");
   const logDrawer = document.getElementById("ttLogDrawer");
+  const preTurnModal = document.getElementById("ttPreTurnModal");
+  const victoryBanner = document.getElementById("ttVictoryBanner");
 
   function selectedUnit() {
     return state.units.find((u) => u.id === state.selectedUnitId) || null;
+  }
+
+  function controllableUnits() {
+    return (state.units || []).filter((u) => isPlayerControllable(u, state.playerSide || "zsu"));
+  }
+
+  function checkControllable(unit) {
+    return isPlayerControllable(unit, state.playerSide || "zsu");
+  }
+
+  function showFlash(text) {
+    if (!flashEl || !text) return;
+    flashEl.textContent = text;
+    flashEl.style.display = "block";
+    if (flashTimer) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      if (flashEl) flashEl.style.display = "none";
+    }, 2600);
+  }
+
+  function normalizeEngineLogEntries() {
+    if (!Array.isArray(state.log)) state.log = [];
+    for (let i = 0; i < state.log.length; i++) {
+      const e = state.log[i];
+      if (!e || typeof e !== "object") continue;
+      if (!e.time) e.time = e.clock || state.clock;
+      if (!e.kind) e.kind = e.category || e.phase || "ход";
+    }
   }
 
   function addLog(kind, text) {
@@ -305,6 +399,36 @@ export function initMgrsHud() {
       sheetH = Math.round(emptyEl.getBoundingClientRect().height) + 12;
     }
     document.body.style.setProperty("--tt-sheet-h", sheetH + "px");
+  }
+
+  function renderUnitCycler() {
+    const lbl = q("cycleLabel");
+    const list = controllableUnits();
+    if (!lbl) return;
+    if (!list.length) {
+      lbl.textContent = "0/0";
+      return;
+    }
+    let idx = list.findIndex((u) => u.id === state.selectedUnitId);
+    if (idx < 0) idx = list.findIndex((u) => u.id === state.lastFriendlyUnitId);
+    if (idx < 0) idx = 0;
+    const u = list[idx];
+    lbl.textContent = `${idx + 1}/${list.length} · ${u.shortName || u.name || u.id}`;
+  }
+
+  function cycleFriendlyUnit(delta = 1) {
+    const list = controllableUnits();
+    if (!list.length) return null;
+    let idx = list.findIndex((u) => u.id === state.selectedUnitId);
+    if (idx < 0) {
+      idx = delta >= 0 ? 0 : list.length - 1;
+    } else {
+      idx = (idx + (delta >= 0 ? 1 : -1) + list.length) % list.length;
+    }
+    const next = list[idx];
+    selectUnit(next.id);
+    if (next.position) mapLayer.centerOn(next.position.lat, next.position.lon);
+    return next;
   }
 
   function hideStackPicker() {
@@ -349,15 +473,13 @@ export function initMgrsHud() {
     infoEl.innerHTML = `
       <button id="infoClose" type="button" aria-label="Закрыть справку">✕</button>
       <b>Точка AO · MGRS</b>
-      <div>MGRS: <strong>${esc(worldPos.mgrs)}</strong></div>
-      <div class="muted">WGS-84: ${worldPos.lat.toFixed(5)}, ${worldPos.lon.toFixed(5)}</div>
-      <div>Грунт: <strong>${esc(soil.textureRu || soil.usdaClass || "суглинок")}</strong></div>
-      ${soil.regionRu ? `<div class="muted">Район: ${esc(soil.regionRu)}</div>` : ""}
+      <div>MGRS: <b>${esc(worldPos.mgrs)}</b></div>
+      <div>UTM: ${Math.round(worldPos.eastingM)}E / ${Math.round(worldPos.northingM)}N</div>
+      <div>Грунт: ${esc(soil.textureRu || soil.usdaClass || "суглинок")}</div>
+      <div class="muted">Координаты: ${worldPos.lat.toFixed(5)}, ${worldPos.lon.toFixed(5)}</div>
     `;
     infoEl.style.display = "block";
-    document.getElementById("infoClose")?.addEventListener("click", () => {
-      infoEl.style.display = "none";
-    });
+    infoEl.querySelector("#infoClose")?.addEventListener("click", hideMapInfo);
   }
 
   function hideMapInfo() {
@@ -366,24 +488,31 @@ export function initMgrsHud() {
 
   function setPrompt(text) {
     if (!promptPill || !promptText) return;
-    if (!text) {
-      promptPill.classList.remove("open", "show");
-      return;
+    if (text) {
+      promptText.textContent = text;
+      promptPill.classList.add("show");
+    } else {
+      promptPill.classList.remove("show");
     }
-    promptText.textContent = text;
-    promptPill.classList.add("open", "show");
   }
 
-  function setDrawer(name) {
-    if (legendTooltip) legendTooltip.hide();
-    openDrawer = openDrawer === name ? null : name;
-    if (layersDrawer) layersDrawer.hidden = openDrawer !== "layers";
-    if (logDrawer) logDrawer.hidden = openDrawer !== "log";
+  function setDrawer(which) {
+    openDrawer = openDrawer === which ? null : which;
+    const isLayers = openDrawer === "layers";
+    const isLog = openDrawer === "log";
+    if (layersDrawer) layersDrawer.hidden = !isLayers;
+    if (logDrawer) logDrawer.hidden = !isLog;
     if (scrimEl) scrimEl.hidden = !openDrawer;
-    q("layersBtn")?.setAttribute("aria-expanded", String(openDrawer === "layers"));
-    q("logBtn")?.setAttribute("aria-expanded", String(openDrawer === "log"));
-    if (openDrawer === "layers") renderLayersDrawer();
-    if (openDrawer === "log") renderLogDrawer();
+    q("layersBtn")?.setAttribute("aria-expanded", String(isLayers));
+    q("logBtn")?.setAttribute("aria-expanded", String(isLog));
+    if (isLayers) renderLayersDrawer();
+    if (isLog) renderLogDrawer();
+  }
+
+  function renderLogDrawer() {
+    normalizeEngineLogEntries();
+    renderHistoryBox();
+    cardRoster.renderBattleLog(q("logBody"), state.log, state);
   }
 
   function renderLayersDrawer() {
@@ -412,8 +541,28 @@ export function initMgrsHud() {
     });
   }
 
+  function syncActiveRouteForUnit(unit) {
+    if (!unit) {
+      mapLayer.setActiveRoute(null);
+      return;
+    }
+    const pts = routePointsOf(unit.route);
+    if (!pts || pts.length < 2) {
+      mapLayer.setActiveRoute(null);
+      return;
+    }
+    const modeShort = MANEUVER_MODE_SHORT_RU[unit.maneuverMode || "contact"] || "Контакт";
+    const etaMin = Number.isFinite(Number(unit.etaMin)) ? Number(unit.etaMin) : (unit.route?.etaMin ?? null);
+    const etaTurns = Number.isFinite(Number(unit.etaTurns)) ? Number(unit.etaTurns) : (unit.route?.etaTurns ?? null);
+    const etaLabel = etaMin != null
+      ? `ETA ${formatEtaLabel(etaMin)}${etaTurns != null ? ` (${etaTurns} ход.)` : ""}`
+      : null;
+    mapLayer.setActiveRoute(pts, { side: unit.side, modeLabel: modeShort, etaLabel });
+  }
+
   function renderUnitSheet() {
     const unit = selectedUnit();
+    renderUnitCycler();
     if (!unit) {
       sheetEl.hidden = true;
       emptyEl.hidden = false;
@@ -440,8 +589,21 @@ export function initMgrsHud() {
 
     if (state.sheetExpanded) {
       cardRoster.renderUnitCardRoster(q("details"), unit, state, {
+        isControllable: (u) => checkControllable(u),
         onMedicalAction: handleMedicalAction,
+        onRequestCasevac: (uid, sid) => handleRequestCasevac(uid, sid),
         onOpenRadial: (uid) => openRadialForUnit(uid),
+        onSelectManeuverMode: (uid, mode) => setManeuverMode(uid, mode),
+        onStartFireTarget: (uid) => beginFireTargetSelection(uid),
+        onAssignFireTarget: (enemyId) => {
+          const shooterId = state.lastFriendlyUnitId || controllableUnits()[0]?.id;
+          if (!shooterId) return;
+          const res = setFireTarget(shooterId, enemyId);
+          if (res?.ok) {
+            selectUnit(shooterId);
+            showFlash(`Цель огня назначена: ${unit.shortName || unit.name}`);
+          }
+        },
         onSelectTacticalAction: (uid, actionKey) => {
           const u = setUnitTacticalAction(uid, actionKey, {
             promptOrient: actionKey === "ambush" || actionKey === "recon",
@@ -468,11 +630,14 @@ export function initMgrsHud() {
 
   function handleMedicalAction(unitId, soldierId, actionId) {
     const unit = state.units.find((u) => u.id === unitId);
-    const patient = unit?.soldiers?.find((s) => s.id === soldierId);
-    if (!unit || !patient) return;
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление подразделениями РФ запрещено");
+      return { ok: false, reason: "not_controllable" };
+    }
+    const patient = unit.soldiers?.find((s) => s.id === soldierId);
+    if (!patient) return { ok: false, reason: "soldier_not_found" };
     const act = actionId || "tourniquet";
     const isCls = ["cls", "cls_bag", "apply_cls_bag"].includes(act);
-    // CLS оказывает санинструктор с CLS bag, а не сам раненый боец (IFAK — само-/взаимопомощь).
     const provider = isCls ? (findClsProvider(unit, state) || patient) : patient;
     const res = applyTcccTreatment({
       medicOrSelf: provider,
@@ -490,60 +655,150 @@ export function initMgrsHud() {
         ? `CLS (${who}) → ${patient.fullName || patient.id}: помощь оказана${left ? `, CLS bag ${left}` : ""}`
         : `CLS → ${patient.fullName || patient.id}: отказ (${res?.reason || "не выполнено"})`);
     } else {
-      addLog("медицина", `IFAK/TCCC (${patient.fullName || patient.id}): ${res?.ok ? "помощь оказана" : (res?.reason || "обработано")}`);
+      addLog("медицина", res?.ok
+        ? `IFAK → ${patient.fullName || patient.id}: помощь оказана (${act})`
+        : `IFAK → ${patient.fullName || patient.id}: отказ (${res?.reason || "не выполнено"})`);
+    }
+    renderAll();
+    return res;
+  }
+
+  function handleRequestCasevac(unitId, soldierId, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление подразделениями РФ запрещено");
+      return { ok: false, reason: "not_controllable" };
+    }
+    const res = bridgeRequestCasevac(unit, soldierId, {
+      turnNumber: state.turn,
+      etaMinutes: opts.etaMinutes,
+    });
+    if (res.ok) {
+      for (const line of res.logEntries || []) addLog("эвакуация", line);
+      showFlash(`CASEVAC запрошен (ETA ${res.etaMinutes} мин)`);
+    } else {
+      addLog("эвакуация", `CASEVAC отклонён: ${res.reason || "недоступно"}`);
     }
     renderAll();
     return res;
   }
 
   function selectUnit(unitId) {
-    state.selectedUnitId = unitId;
-    const u = selectedUnit();
-    if (u) {
-      state.activeMgrs = u.mgrs;
-      state.activeSoilLabel = u.soilLabel;
-      if (Array.isArray(u.route) && u.route.length >= 2) {
-        mapLayer.setActiveRoute(u.route, { side: u.side });
-      } else {
-        mapLayer.setActiveRoute(null);
+    const unit = state.units.find((u) => u.id === unitId) || null;
+    state.selectedUnitId = unit ? unit.id : null;
+    if (unit && checkControllable(unit)) {
+      state.lastFriendlyUnitId = unit.id;
+    }
+    if (unit) {
+      state.activeMgrs = unit.mgrs;
+      state.activeSoilLabel = unit.soilLabel;
+    }
+    syncActiveRouteForUnit(unit);
+    if (unit && unit.fireTargetId) {
+      const target = state.units.find((o) => o.id === unit.fireTargetId);
+      if (target?.position && unit.position) {
+        const los = computeLineOfSight({ observer: unit.position, target: target.position });
+        mapLayer.setLosRay({ from: unit.position, to: target.position, clear: !!los.clear });
       }
     }
-    hideMapInfo();
     renderAll();
   }
 
-  function setUnitRoute(unitId, waypoints, opts = {}) {
+  function setManeuverMode(unitId, mode) {
     const unit = state.units.find((u) => u.id === unitId);
-    if (!unit) return null;
-    if (!waypoints || !Array.isArray(waypoints) || waypoints.length === 0) {
-      unit.route = null;
-      if (unit.id === state.selectedUnitId) {
-        mapLayer.setActiveRoute(null);
+    if (!unit) return { ok: false, error: "Подразделение не найдено" };
+    if (!checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return { ok: false, error: "Управление отрядами РФ запрещено" };
+    }
+    if (!ENGINE_MANEUVER_MODES[mode]) {
+      return { ok: false, error: "Неизвестный режим манёвра: " + mode };
+    }
+    const res = engineSetUnitOrder(state, unitId, { maneuverMode: mode });
+    normalizeEngineLogEntries();
+    if (res.ok) {
+      syncActiveRouteForUnit(unit);
+      renderAll();
+    }
+    return res;
+  }
+
+  function beginFireTargetSelection(unitId) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return null;
+    }
+    selectUnit(unit.id);
+    toggleSheetExpanded(false);
+    state.pendingAction = { type: "fire_target", unitId: unit.id };
+    setPrompt(`${unit.shortName || unit.name}: выберите цель огня (тап по отряду РФ)`);
+    renderAll();
+    return unit;
+  }
+
+  function setFireTarget(unitId, targetUnitId) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return { ok: false, error: "Подразделение не найдено" };
+    if (!checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return { ok: false, error: "Управление отрядами РФ запрещено" };
+    }
+    const res = engineSetUnitFireTarget(state, unitId, targetUnitId);
+    normalizeEngineLogEntries();
+    if (res.ok) {
+      if (state.pendingAction?.type === "fire_target" && state.pendingAction.unitId === unit.id) {
+        state.pendingAction = null;
+        setPrompt(null);
+      }
+      if (targetUnitId) {
+        const target = state.units.find((o) => o.id === targetUnitId);
+        if (target?.position && unit.position) {
+          const los = computeLineOfSight({ observer: unit.position, target: target.position });
+          mapLayer.setLosRay({ from: unit.position, to: target.position, clear: !!los.clear });
+        }
+      } else {
         mapLayer.setLosRay(null);
       }
       renderAll();
-      return unit;
     }
-    const pts = waypoints
-      .filter((p) => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lon)))
-      .map((p) => {
-        const lat = Number(p.lat);
-        const lon = Number(p.lon);
-        return { lat, lon, mgrs: p.mgrs || latLonToMgrs(lat, lon, 1) };
-      });
-    if (!pts.length) {
+    return res;
+  }
+
+  function setUnitRoute(unitId, points, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return null;
+    if (!checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return null;
+    }
+    const pts = Array.isArray(points)
+      ? points.filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)).map((p) => ({
+          lat: p.lat,
+          lon: p.lon,
+          mgrs: p.mgrs || latLonToMgrs(p.lat, p.lon, 1),
+        }))
+      : null;
+    if (!pts || pts.length === 0) {
       unit.route = null;
-      if (unit.id === state.selectedUnitId) mapLayer.setActiveRoute(null);
+      unit.etaMin = null;
+      unit.etaTurns = null;
+      mapLayer.setActiveRoute(null);
+      mapLayer.setLosRay(null);
       renderAll();
       return unit;
     }
-    const normalized = pts.length === 1 && unit.position
-      ? [{ lat: unit.position.lat, lon: unit.position.lon, mgrs: unit.mgrs || latLonToMgrs(unit.position.lat, unit.position.lon, 1) }, pts[0]]
-      : pts;
-    unit.route = normalized;
-    mapLayer.setActiveRoute(normalized, { side: unit.side });
-    if (opts.computeLos !== false && normalized.length >= 2) {
-      const dest = normalized[normalized.length - 1];
+    const mode = opts.maneuverMode || opts.mode || unit.maneuverMode || "contact";
+    const res = engineSetUnitRoute(state, unitId, pts, { maneuverMode: mode });
+    normalizeEngineLogEntries();
+    if (!res.ok) {
+      showFlash(res.error || "Маршрут невозможен");
+      renderAll();
+      return null;
+    }
+    syncActiveRouteForUnit(unit);
+    if (opts.computeLos !== false && unit.route?.points?.length >= 2) {
+      const dest = unit.route.points[unit.route.points.length - 1];
       const los = computeLineOfSight({
         observer: { lat: unit.position.lat, lon: unit.position.lon },
         target: { lat: dest.lat, lon: dest.lon },
@@ -574,7 +829,7 @@ export function initMgrsHud() {
 
   function beginAmbushOrientation(unitId) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
-    if (!unit) return null;
+    if (!unit || !checkControllable(unit)) return null;
     unit.tacticalAction = "ambush";
     if (!Number.isFinite(Number(unit.sectorBearingDeg))) {
       unit.sectorBearingDeg = defaultBearingForUnit(unit);
@@ -588,7 +843,7 @@ export function initMgrsHud() {
 
   function beginObservationOrientation(unitId) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
-    if (!unit) return null;
+    if (!unit || !checkControllable(unit)) return null;
     const arcDeg = clampSectorArcDeg(unit.observationSector?.arcDeg, DEFAULT_SECTOR_ARC_DEG);
     state.pendingAction = { type: "orient_observation", unitId: unit.id };
     setPrompt(`Тап по карте: сектор наблюдения (${Math.round(arcDeg)}°)`);
@@ -598,7 +853,7 @@ export function initMgrsHud() {
 
   function setUnitAmbushSector(unitId, opts = {}) {
     const unit = state.units.find((u) => u.id === unitId);
-    if (!unit) return null;
+    if (!unit || !checkControllable(unit)) return null;
     unit.tacticalAction = "ambush";
     const curBearing = Number.isFinite(Number(unit.sectorBearingDeg))
       ? Number(unit.sectorBearingDeg)
@@ -617,7 +872,7 @@ export function initMgrsHud() {
 
   function setUnitObservationSector(unitId, spec) {
     const unit = state.units.find((u) => u.id === unitId);
-    if (!unit) return null;
+    if (!unit || !checkControllable(unit)) return null;
     if (spec === null) {
       unit.observationSector = null;
       if (state.pendingAction?.type === "orient_observation" && state.pendingAction.unitId === unit.id) {
@@ -651,10 +906,12 @@ export function initMgrsHud() {
 
   function setUnitTacticalAction(unitId, action, opts = {}) {
     const unit = state.units.find((u) => u.id === unitId);
-    if (!unit) return null;
+    if (!unit || !checkControllable(unit)) return null;
     if (action !== null && !TACTICAL_ACTIONS.includes(action)) return null;
     unit.tacticalAction = action;
     if (action === null) {
+      if (unit.order && typeof unit.order === "object") unit.order.tacticalAction = null;
+      if (!unit.route && !unit.fireTargetId) unit.order = null;
       if (state.pendingAction && state.pendingAction.unitId === unit.id) {
         state.pendingAction = null;
         setPrompt(null);
@@ -662,6 +919,8 @@ export function initMgrsHud() {
       renderAll();
       return unit;
     }
+    engineSetUnitOrder(state, unitId, { tacticalAction: action });
+    normalizeEngineLogEntries();
     if (action === "ambush") {
       const curBearing = Number.isFinite(Number(unit.sectorBearingDeg))
         ? Number(unit.sectorBearingDeg)
@@ -680,7 +939,7 @@ export function initMgrsHud() {
       }
     } else if (action === "recon") {
       if (!unit.observationSector || opts.bearingDeg !== undefined || opts.arcDeg !== undefined || opts.rangeM !== undefined) {
-        const prev = unit.observationSector || {};
+        const prev = unit.observationSector && typeof unit.observationSector === "object" ? unit.observationSector : {};
         const fallbackBearing = Number.isFinite(Number(prev.bearingDeg))
           ? Number(prev.bearingDeg)
           : defaultBearingForUnit(unit);
@@ -708,7 +967,21 @@ export function initMgrsHud() {
     return unit;
   }
 
-  // Подключаем ui/radial_menu.js с каноническими SVG-знаками действий из renderActionSvg
+  /** Пометка пунктов Волны C в DOM неизменённого ui/radial_menu.js. */
+  function annotateWaveCRadialItems() {
+    const host = document.getElementById("radialMenuHost");
+    if (!host) return;
+    for (const [id, label] of Object.entries(WAVE_C_PENDING_ACTIONS)) {
+      const node = host.querySelector(`[data-radial-id="${id}"]`);
+      if (node) {
+        node.classList.add("radial-wave-c-disabled");
+        node.setAttribute("data-wave-pending", "C");
+        node.setAttribute("aria-disabled", "true");
+        node.setAttribute("title", `${label} — недоступно до Волны C`);
+      }
+    }
+  }
+
   const radial = createRadialMenu({
     renderActionIcon(item, u) {
       const actionKey = RADIAL_TO_TACTICAL_ACTION[item?.id];
@@ -727,6 +1000,16 @@ export function initMgrsHud() {
       const actionId = typeof item === "string" ? item : (item?.id || "");
       const unit = u || selectedUnit();
       if (!unit) return;
+      if (!checkControllable(unit)) {
+        showFlash("Управление отрядами РФ запрещено");
+        return;
+      }
+      if (WAVE_C_PENDING_ACTIONS[actionId]) {
+        const msg = `${WAVE_C_PENDING_ACTIONS[actionId]}: функция появится в Волне C.`;
+        addLog("система", msg);
+        showFlash(msg);
+        return;
+      }
       if (actionId === "unit_info") {
         toggleSheetExpanded(true);
         return;
@@ -734,11 +1017,33 @@ export function initMgrsHud() {
       if (actionId === "unit_cancel") {
         unit.tacticalAction = null;
         unit.route = null;
+        unit.etaMin = null;
+        unit.etaTurns = null;
+        unit.fireTargetId = null;
+        unit.order = null;
         state.pendingAction = null;
         setPrompt(null);
         mapLayer.setActiveRoute(null);
         mapLayer.setLosRay(null);
-        addLog("приказ", `${unit.name}: сброс активного приказа.`);
+        addLog("приказ", `${unit.name}: сброс активного приказа, маршрута и цели огня.`);
+        renderAll();
+        return;
+      }
+      if (actionId === "unit_front") {
+        beginObservationOrientation(unit.id);
+        return;
+      }
+      if (actionId === "fire_target") {
+        beginFireTargetSelection(unit.id);
+        return;
+      }
+      const modeFromRadial = RADIAL_TO_MANEUVER_MODE[actionId];
+      if (modeFromRadial) {
+        setManeuverMode(unit.id, modeFromRadial);
+        const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
+        if (tactical) setUnitTacticalAction(unit.id, tactical);
+        state.pendingAction = { type: "move", actionId, maneuverMode: modeFromRadial, label: item?.label || "Манёвр", unitId: unit.id };
+        setPrompt(`${item?.prompt || "Выберите точку маршрута"} (${MANEUVER_MODE_SHORT_RU[modeFromRadial]}) — коснитесь карты`);
         renderAll();
         return;
       }
@@ -750,37 +1055,39 @@ export function initMgrsHud() {
       }
       if (tactical) {
         setUnitTacticalAction(unit.id, tactical);
-      }
-      if (actionId === "fire_target") {
-        const enemy = state.units.find((o) => o.side !== unit.side);
-        if (enemy) {
-          const res = resolveSquadVolley(unit, enemy, { rng: state.rng, turn: state.turn });
-          for (const e of res.logEntries) addLog(e.kind, e.text);
-          mapLayer.setLosRay({ from: unit.position, to: enemy.position, clear: true });
-          renderAll();
-        }
+        addLog("приказ", `${unit.name}: ${item?.label || actionId} → ${TACTICAL_ACTION_LABELS_RU[tactical]}`);
+        renderAll();
         return;
       }
-      if (actionId.startsWith("maneuver_")) {
-        state.pendingAction = { type: "move", actionId, label: item?.label || "Манёвр", unitId: unit.id };
-        setPrompt(`${item?.prompt || "Выберите точку маршрута"} — коснитесь карты`);
-        if (tactical) renderAll();
-        return;
-      }
-      addLog("приказ", `${unit.name}: ${item?.label || actionId}${tactical ? ` → ${TACTICAL_ACTION_LABELS_RU[tactical]}` : ""}`);
-      if (tactical) renderAll();
+      addLog("приказ", `${unit.name}: ${item?.label || actionId}`);
     },
     onClose() {},
   });
 
+  // Следим за перерисовкой внешнего кольца радиального меню для пометки пунктов Волны C.
+  if (typeof MutationObserver !== "undefined") {
+    const radHost = document.getElementById("radialMenuHost");
+    if (radHost) {
+      new MutationObserver(() => annotateWaveCRadialItems()).observe(radHost, { childList: true, subtree: true });
+      radHost.addEventListener("click", () => annotateWaveCRadialItems());
+    }
+  }
+
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
-    if (!unit) return;
+    if (!unit) return false;
+    if (!checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      addLog("система", `${unit.name}: управление отрядами противника запрещено.`);
+      return false;
+    }
     if (legendTooltip) legendTooltip.hide();
     selectUnit(unit.id);
     const vp = mapLayer.getViewport();
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
     radial.open(unit, pt.x, pt.y);
+    annotateWaveCRadialItems();
+    return true;
   }
 
   const mapLayer = createMgrsMapLayer(canvas, {
@@ -790,77 +1097,88 @@ export function initMgrsHud() {
       hideStackPicker();
       if (legendTooltip) legendTooltip.hide();
 
+      if (state.pendingAction && state.pendingAction.type === "fire_target") {
+        const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        const enemyHit = hitUnits.find((h) => h.unit && !checkControllable(h.unit));
+        if (shooter && enemyHit) {
+          const res = setFireTarget(shooter.id, enemyHit.unit.id);
+          if (res.ok) showFlash(`Цель огня: ${enemyHit.unit.shortName || enemyHit.unit.name}`);
+          else showFlash(res.error || "Не удалось назначить цель");
+          return;
+        }
+        showFlash("Коснитесь отряда противника (РФ) для назначения цели огня");
+        return;
+      }
+
       if (state.pendingAction && state.pendingAction.type === "orient_ambush") {
         const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         if (unit && unit.position) {
-          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), 90);
-          unit.tacticalAction = "ambush";
-          unit.sectorBearingDeg = bearing;
-          unit.sectorArcDeg = clampSectorArcDeg(unit.sectorArcDeg, DEFAULT_SECTOR_ARC_DEG);
-          addLog("приказ", `${unit.name}: сектор засады ориентирован на ${Math.round(bearing)}° (дуга ${Math.round(unit.sectorArcDeg)}°).`);
+          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), defaultBearingForUnit(unit));
+          setUnitAmbushSector(unit.id, { bearingDeg: bearing });
+          addLog("приказ", `${unit.name}: сектор засады ориентирован на ${Math.round(unit.sectorBearingDeg)}° (дуга ${Math.round(unit.sectorArcDeg)}°).`);
         }
         state.pendingAction = null;
         setPrompt(null);
-        renderAll();
         return;
       }
 
       if (state.pendingAction && state.pendingAction.type === "orient_observation") {
         const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         if (unit && unit.position) {
-          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), 90);
-          const dist = distanceMeters(unit.position, worldPos);
-          const arcDeg = clampSectorArcDeg(unit.observationSector?.arcDeg, DEFAULT_SECTOR_ARC_DEG);
-          const rangeM = clampObservationRangeM(dist, unit.observationSector?.rangeM ?? DEFAULT_OBSERVATION_RANGE_M);
-          unit.observationSector = { bearingDeg: bearing, arcDeg, rangeM };
-          addLog("разведка", `${unit.name}: сектор наблюдения ${Math.round(bearing)}° (дуга ${Math.round(arcDeg)}°, дальность ${rangeM} м).`);
+          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), defaultBearingForUnit(unit));
+          const distM = clampObservationRangeM(distanceMeters(unit.position, worldPos), DEFAULT_OBSERVATION_RANGE_M);
+          setUnitObservationSector(unit.id, { bearingDeg: bearing, rangeM: distM });
+          addLog("приказ", `${unit.name}: сектор наблюдения → ${Math.round(unit.observationSector.bearingDeg)}°, дуга ${Math.round(unit.observationSector.arcDeg)}°, дальность ${unit.observationSector.rangeM} м.`);
         }
         state.pendingAction = null;
         setPrompt(null);
-        renderAll();
         return;
       }
 
       if (state.pendingAction && state.pendingAction.type === "move") {
         const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        const mode = state.pendingAction.maneuverMode || unit?.maneuverMode || "contact";
+        if (unit) {
+          const ok = setUnitRoute(unit.id, [{ lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs }], { maneuverMode: mode });
+          if (ok && unit.etaMin != null) {
+            showFlash(`Маршрут (${MANEUVER_MODE_SHORT_RU[mode]}): ETA ≈ ${Math.round(unit.etaMin)} мин`);
+          }
+        }
         state.pendingAction = null;
         setPrompt(null);
-        if (unit) {
-          const dist = Math.round(distanceMeters(unit.position, worldPos));
-          const az = Math.round(azimuthDeg(unit.position, worldPos));
-          setUnitRoute(unit.id, [
-            { lat: unit.position.lat, lon: unit.position.lon, mgrs: unit.mgrs },
-            { lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs },
-          ]);
-          addLog("манёвр", `${unit.name}: маршрут в ${worldPos.mgrs} (${dist} м, азимут ${az}°).`);
-        } else {
-          renderAll();
-        }
         return;
       }
 
-      if (hitUnits.length > 1) {
-        showStackPicker(hitUnits, screenPos);
-        return;
-      }
       if (hitUnits.length === 1) {
         const hit = hitUnits[0].unit;
-        if (hit.id === state.selectedUnitId) {
+        if (!checkControllable(hit)) {
+          // Строгий запрет управления РФ: только просмотр разведданных (без радиального меню).
+          selectUnit(hit.id);
+          hideMapInfo();
+          return;
+        }
+        if (state.selectedUnitId === hit.id) {
           openRadialForUnit(hit.id, screenPos);
         } else {
           selectUnit(hit.id);
         }
+        hideMapInfo();
         return;
       }
-      // Тап по пустой карте — тёмная контрастная справка #info
+      if (hitUnits.length > 1) {
+        showStackPicker(hitUnits, screenPos);
+        return;
+      }
+
+      state.activeMgrs = worldPos.mgrs;
+      state.activeSoilLabel = worldPos.soil?.textureRu || worldPos.soil?.usdaClass || "суглинок";
       showMapInfo(worldPos);
       cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
     },
     onLongPress({ screenPos, hitUnits, pointerType }) {
-      // На мобильных долгий тап (>=450 мс) показывает легенду-тултип (без конфликта с радиальным меню).
       if (pointerType === "touch" || pointerType === "pen") return;
       if (legendTooltip && legendTooltip.isVisible()) return;
-      if (hitUnits.length > 0) {
+      if (hitUnits.length > 0 && checkControllable(hitUnits[0].unit)) {
         openRadialForUnit(hitUnits[0].unit.id, screenPos);
       }
     },
@@ -870,12 +1188,85 @@ export function initMgrsHud() {
     },
   });
 
+  function renderVictoryBanner() {
+    if (!victoryBanner) return;
+    const vs = state.victoryStatus;
+    if (!vs || vs.status !== "finished" || !vs.result) {
+      victoryBanner.hidden = true;
+      return;
+    }
+    const textEl = q("victoryText");
+    const winnerRu = vs.result.winner === "zsu" ? "Победа ЗСУ" : vs.result.winner === "rf" ? "Победа РФ" : "Бой завершён";
+    const reason = vs.result.reasonRu || vs.result.labelRu || "";
+    if (textEl) textEl.textContent = `${winnerRu}${reason ? " · " + reason : ""} (ЗСУ ${vs.victoryPoints?.zsu ?? 0} : РФ ${vs.victoryPoints?.rf ?? 0})`;
+    victoryBanner.hidden = false;
+  }
+
   function renderAll() {
     const vp = mapLayer.getViewport();
     if (zoomValEl) zoomValEl.textContent = "z" + vp.zoom;
+    normalizeEngineLogEntries();
     cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
     renderUnitSheet();
+    renderVictoryBanner();
     mapLayer.render(state);
+  }
+
+  // Предходовая сводка (Pre-turn summary)
+  function openPreTurnSummary() {
+    if (!preTurnModal) {
+      advanceTurn();
+      return;
+    }
+    const titleEl = q("preTurnTitle");
+    const bodyEl = q("preTurnBody");
+    const friendly = controllableUnits();
+    let orderedCount = 0;
+    let idleCount = 0;
+    const rowsHtml = friendly.map((u) => {
+      const hasOrder = cardRoster.unitHasActiveOrder(u);
+      if (hasOrder) orderedCount++; else idleCount++;
+      const parts = [];
+      const modeLabel = MANEUVER_MODE_SHORT_RU[u.maneuverMode || "contact"] || "Контакт";
+      if (routePointsOf(u.route)) {
+        const rem = Math.round(u.route?.remainingM ?? u.route?.totalM ?? 0);
+        const eta = u.etaMin != null ? `, ETA ≈ ${Math.round(u.etaMin)} мин` : "";
+        parts.push(`Маршрут (${modeLabel}, ${rem} м${eta})`);
+      }
+      if (u.fireTargetId) {
+        const tgt = state.units.find((o) => o.id === u.fireTargetId);
+        parts.push(`Огонь → ${tgt ? (tgt.shortName || tgt.name) : u.fireTargetId}`);
+      }
+      if (u.tacticalAction) {
+        parts.push(`Задача: ${TACTICAL_ACTION_LABELS_RU[u.tacticalAction] || u.tacticalAction}`);
+      }
+      if (u.observationSector) {
+        parts.push(`Наблюдение ${Math.round(u.observationSector.bearingDeg)}°`);
+      }
+      const tccc = getUnitTcccStatus(u);
+      const activeCas = (tccc.casualties || []).filter((c) => c.alive && !c.evacuated);
+      if (activeCas.length) {
+        const cv = activeCas.filter((c) => c.casevac?.status === "requested").length;
+        parts.push(`Раненых: ${activeCas.length}${cv ? ` (CASEVAC: ${cv})` : ""}`);
+      }
+      const desc = parts.length ? parts.join(" · ") : "Без приказа (удержание позиции)";
+      return `<div class="tt-preturn-row${hasOrder ? "" : " is-idle"}" data-preturn-unit="${esc(u.id)}"><strong>${esc(u.name)}</strong><small>${esc(desc)}</small></div>`;
+    }).join("");
+
+    if (titleEl) titleEl.textContent = `Сводка перед ходом ${state.turn} → ${state.turn + 1}`;
+    if (bodyEl) {
+      bodyEl.innerHTML = `
+        <div class="tt-preturn-summary-note">
+          Приказы: <b>${orderedCount}/${friendly.length}</b> · Без приказа: <b>${idleCount}</b> · Длительность хода: <b>${state.turnDurationMin} мин</b>
+        </div>
+        ${rowsHtml}
+      `;
+    }
+    preTurnModal.hidden = false;
+  }
+
+  function closePreTurnSummary() {
+    if (preTurnModal) preTurnModal.hidden = true;
   }
 
   // Привязка кнопок HUD
@@ -887,6 +1278,18 @@ export function initMgrsHud() {
   q("handle")?.addEventListener("click", () => toggleSheetExpanded());
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
   q("menu")?.addEventListener("click", () => setDrawer("layers"));
+  q("cyclePrev")?.addEventListener("click", () => cycleFriendlyUnit(-1));
+  q("cycleNext")?.addEventListener("click", () => cycleFriendlyUnit(1));
+  q("cancelEndTurn")?.addEventListener("click", () => closePreTurnSummary());
+  q("cancelEndTurnBtn")?.addEventListener("click", () => closePreTurnSummary());
+  q("confirmEndTurn")?.addEventListener("click", () => {
+    closePreTurnSummary();
+    advanceTurn();
+  });
+  q("victoryClose")?.addEventListener("click", () => {
+    if (victoryBanner) victoryBanner.hidden = true;
+  });
+
   // P2: Легенда-тултип (наведение на десктопе, долгий тап >=450 мс на мобильном)
   legendTooltip = createLegendTooltip({
     canvas,
@@ -896,7 +1299,7 @@ export function initMgrsHud() {
     moveThresholdPx: 10,
     layerButtonSelector: `${DEFAULT_LAYER_BUTTON_SELECTOR}, [data-tt="layersBtn"]`,
     getUnitAtPoint(canvasX, canvasY, meta) {
-      if (radial.isOpen() || openDrawer) return null;
+      if (radial.isOpen() || openDrawer || (preTurnModal && !preTurnModal.hidden)) return null;
       const radius = (meta?.pointerType === "touch" || meta?.pointerType === "pen") ? 28 : 22;
       const hits = symbolsLayer.hitTestSymbols(canvasX, canvasY, state.units || [], mapLayer.getViewport(), radius);
       return Array.isArray(hits) && hits.length ? hits[0] : null;
@@ -906,41 +1309,48 @@ export function initMgrsHud() {
     },
   });
 
-  // P0: История ходов и автосохранение (src/save_history.js)
+  // P0: Сохранение партии с историей ходов (localStorage + JSON export/import + rewind)
   function getStorage() {
-    try {
-      return typeof window !== "undefined" ? window.localStorage : null;
-    } catch {
-      return null;
+    try { return typeof window !== "undefined" ? window.localStorage : null; } catch { return null; }
+  }
+
+  function snapshotPayload() {
+    const snap = serializeGameState(state);
+    if (state.rng && typeof state.rng.getState === "function") {
+      snap.rngState = state.rng.getState();
     }
+    return snap;
   }
 
   function persistHistory() {
-    if (!historyStore) return { ok: false, error: "История не инициализирована." };
-    return saveToStorage(historyStore, getStorage(), DEFAULT_STORAGE_KEY);
+    const storage = getStorage();
+    if (!storage || !historyStore) return;
+    try { saveToStorage(historyStore, storage, DEFAULT_STORAGE_KEY); } catch {}
   }
 
-  function applySnapshotState(snapState) {
-    if (!snapState || typeof snapState !== "object") return;
+  function applySnapshotState(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    const savedRng = snapshot.rngState;
+    for (const k of Object.keys(state)) {
+      if (k === "rng") continue;
+      delete state[k];
+    }
+    Object.assign(state, snapshot);
+    if (savedRng && typeof savedRng.seed === "number") {
+      state.rng = createRng(savedRng.seed, savedRng.state, savedRng.calls);
+    } else {
+      state.rng = createRng(state.seed ?? 20220224);
+    }
+    state.pendingAction = null;
+    setPrompt(null);
+    closePreTurnSummary();
     if (radial.isOpen()) radial.close();
-    if (legendTooltip) legendTooltip.hide();
     hideStackPicker();
     hideMapInfo();
-    setPrompt(null);
-    for (const k of Object.keys(state)) delete state[k];
-    Object.assign(state, snapState);
-    state.pendingAction = null;
-    if (Array.isArray(state.units)) {
-      for (const u of state.units) {
-        if (u && u.route === undefined) u.route = null;
-      }
-    }
-    const sel = selectedUnit();
-    if (sel && Array.isArray(sel.route) && sel.route.length >= 2) {
-      mapLayer.setActiveRoute(sel.route, { side: sel.side });
-    } else {
-      mapLayer.setActiveRoute(null);
-    }
+    const sel = selectedUnit() || controllableUnits()[0] || state.units?.[0] || null;
+    state.selectedUnitId = sel ? sel.id : null;
+    if (sel && checkControllable(sel)) state.lastFriendlyUnitId = sel.id;
+    syncActiveRouteForUnit(sel);
     mapLayer.setLosRay(null);
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
@@ -987,7 +1397,9 @@ export function initMgrsHud() {
     const storage = getStorage();
     try { storage?.removeItem(DEFAULT_STORAGE_KEY); } catch {}
     const fresh = buildInitialState();
-    historyStore = createHistoryStore(fresh, { seed: 20220224, summary: "Старт партии" });
+    const snap0 = serializeGameState(fresh);
+    if (fresh.rng && typeof fresh.rng.getState === "function") snap0.rngState = fresh.rng.getState();
+    historyStore = createHistoryStore(snap0, { seed: 20220224, summary: "Старт партии" });
     const snap = rewindToTurn(historyStore, historyStore.currentTurn);
     applySnapshotState(snap);
     persistHistory();
@@ -1026,66 +1438,122 @@ export function initMgrsHud() {
     host.querySelector('[data-history-action="export"]')?.addEventListener("click", () => {
       const json = historyExportSaveJson();
       triggerJsonDownload(`frago-mgrs-turn-${state.turn}.json`, json);
-      addLog("система", `Сохранение экспортировано (ход ${state.turn}, ${turns.length} снимков).`);
+      addLog("система", `Сохранение экспортировано в JSON (ходов: ${turns.length}).`);
     });
     host.querySelector('[data-history-action="import"]')?.addEventListener("click", () => {
       fileInput?.click();
     });
-    fileInput?.addEventListener("change", async () => {
+    fileInput?.addEventListener("change", () => {
       const file = fileInput.files && fileInput.files[0];
       if (!file) return;
-      try {
-        const text = await file.text();
-        historyImportSaveJson(text);
-        addLog("система", `Партия загружена из ${file.name} (ход ${state.turn}).`);
-      } catch (err) {
-        addLog("система", `Ошибка загрузки JSON: ${err?.message || String(err)}`);
-      } finally {
-        fileInput.value = "";
-      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          historyImportSaveJson(String(reader.result || ""));
+          addLog("система", `Загружено сохранение: ход ${state.turn} (${state.clock}).`);
+        } catch (err) {
+          addLog("система", `Ошибка загрузки JSON: ${err?.message || "некорректный файл"}.`);
+        }
+      };
+      reader.readAsText(file);
+      fileInput.value = "";
     });
     host.querySelector('[data-history-action="reset"]')?.addEventListener("click", () => {
       resetCampaign();
     });
     host.querySelectorAll("[data-rewind-turn]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const t = Number(btn.dataset.rewindTurn);
-        if (Number.isFinite(t)) historyRewindToTurn(t);
+        const tn = Number(btn.dataset.rewindTurn);
+        if (Number.isFinite(tn)) historyRewindToTurn(tn);
       });
     });
   }
 
-  function renderLogDrawer() {
-    renderHistoryBox();
-    cardRoster.renderBattleLog(q("logBody"), state.log, state);
-  }
+  /**
+   * Реальное разрешение хода Волны A через src/turn_engine.js + src/tccc_turn_bridge.js + src/victory.js.
+   */
+  function advanceTurn(options = {}) {
+    const resolvingTurn = state.turn;
 
-  function advanceTurn() {
-    // Выполняем назначенные маршруты и очищаем unit.route после выполнения.
-    for (const u of state.units) {
-      if (Array.isArray(u.route) && u.route.length >= 2) {
-        const dest = u.route[u.route.length - 1];
-        const soil = getSoilAtLatLon(dest.lat, dest.lon);
-        u.position = { lat: dest.lat, lon: dest.lon };
-        u.mgrs = dest.mgrs || latLonToMgrs(dest.lat, dest.lon, 1);
-        u.soilLabel = soil?.textureRu || soil?.usdaClass || u.soilLabel;
-        u.route = null;
-        addLog("манёвр", `${u.name}: прибытие в ${u.mgrs}.`);
+    // Сохраняем состояние моста TCCC (casevac + pre-turn casualty), чтобы turn_engine.phaseTccc не перезаписал очередь CASEVAC
+    // и не было двойного начисления кровопотери.
+    const savedBridgeBySoldier = new Map();
+    for (const u of state.units || []) {
+      for (const s of u.soldiers || []) {
+        if (!s) continue;
+        if (s.tccc && (s.tccc.casevac || s.tccc.casualty)) {
+          savedBridgeBySoldier.set(s.id, {
+            casevac: s.tccc.casevac ? JSON.parse(JSON.stringify(s.tccc.casevac)) : null,
+            casualty: s.tccc.casualty ? JSON.parse(JSON.stringify(s.tccc.casualty)) : null,
+          });
+        }
       }
     }
-    mapLayer.setActiveRoute(null);
-    mapLayer.setLosRay(null);
-    state.turn = Math.min(state.maxTurns, state.turn + 1);
-    const totalMin = 11 * 60 + (state.turn - 1) * 12;
-    state.clock = String(Math.floor(totalMin / 60) % 24).padStart(2, "0") + ":" + String(totalMin % 60).padStart(2, "0");
-    addLog("ход", `Переход на ход ${state.turn}/${state.maxTurns} (${state.clock}).`);
-    recordTurnSnapshot(historyStore, state, `Ход ${state.turn} (${state.clock})`);
+
+    const report = engineResolveTurn(state, { returnFire: true, ...options });
+    normalizeEngineLogEntries();
+
+    // Подключаем таймлайн TCCC (золотой час, CASEVAC ETA, русскоязычные записи моста).
+    const tcccBridgeReports = [];
+    for (const u of state.units || []) {
+      for (const s of u.soldiers || []) {
+        if (!s) continue;
+        const prev = savedBridgeBySoldier.get(s.id);
+        if (prev) {
+          if (!s.tccc || typeof s.tccc !== "object") s.tccc = {};
+          if (prev.casualty) s.tccc.casualty = prev.casualty;
+          if (prev.casevac) s.tccc.casevac = prev.casevac;
+        }
+      }
+      const tr = advanceUnitTcccForTurn(u, {
+        turnMinutes: state.turnDurationMin,
+        rng: state.rng,
+        turnNumber: resolvingTurn,
+      });
+      tcccBridgeReports.push(tr);
+      for (const line of tr.logEntries || []) {
+        addLog("медицина", line);
+      }
+    }
+
+    // Обновляем грунт/MGRS для всех отрядов после реального движения.
+    for (const u of state.units || []) {
+      if (u.position) {
+        const soil = getSoilAtLatLon(u.position.lat, u.position.lon);
+        u.soilLabel = soil?.textureRu || soil?.usdaClass || u.soilLabel || "суглинок";
+      }
+    }
+    const sel = selectedUnit();
+    if (sel) {
+      state.activeMgrs = sel.mgrs;
+      state.activeSoilLabel = sel.soilLabel;
+    }
+    syncActiveRouteForUnit(sel);
+    if (!sel?.fireTargetId) mapLayer.setLosRay(null);
+
+    // Оценка доктринальной победы/поражения.
+    try {
+      if (state.doctrineConfig) {
+        updateDoctrineState(state, state.doctrineConfig);
+        state.victoryStatus = evaluateDoctrinalVictory(state, state.doctrineConfig, state.initialUnitsSnapshot || []);
+        if (state.victoryStatus?.status === "finished" && state.victoryStatus.result) {
+          const w = state.victoryStatus.result.winner === "zsu" ? "ЗСУ" : state.victoryStatus.result.winner === "rf" ? "РФ" : "Ничья";
+          addLog("ход", `Итог боя: ${w} — ${state.victoryStatus.result.reasonRu || state.victoryStatus.result.labelRu || "условие выполнено"}.`);
+        }
+      }
+    } catch (_) {
+      // не прерываем ход при отсутствии опциональной геометрии зон
+    }
+
+    state.phaseLabel = "Планирование: ЗСУ";
+    recordTurnSnapshot(historyStore, snapshotPayload(), `Ход ${state.turn} (${state.clock})`);
     persistHistory();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
+    return { ...report, tcccBridgeReports, victoryStatus: state.victoryStatus };
   }
 
-  q("endBtn")?.addEventListener("click", () => advanceTurn());
+  q("endBtn")?.addEventListener("click", () => openPreTurnSummary());
 
   document.getElementById("tacZoomIn")?.addEventListener("click", () => mapLayer.zoomIn());
   document.getElementById("tacZoomOut")?.addEventListener("click", () => mapLayer.zoomOut());
@@ -1101,7 +1569,8 @@ export function initMgrsHud() {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
+      if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
+      else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
       else if (radial.isOpen()) radial.close();
       else if (openDrawer) setDrawer(null);
       else if (state.pendingAction) { state.pendingAction = null; setPrompt(null); }
@@ -1115,7 +1584,7 @@ export function initMgrsHud() {
     historyStore = loadedSave.store;
     applySnapshotState(rewindToTurn(historyStore, historyStore.currentTurn));
   } else {
-    historyStore = createHistoryStore(state, { seed: 20220224, summary: "Старт партии" });
+    historyStore = createHistoryStore(snapshotPayload(), { seed: 20220224, summary: "Старт партии" });
     persistHistory();
     renderAll();
   }
@@ -1128,7 +1597,7 @@ export function initMgrsHud() {
     resetCampaign,
     newGame: resetCampaign,
     recordTurnSnapshot: (summary = "") => {
-      const entry = recordTurnSnapshot(historyStore, state, summary);
+      const entry = recordTurnSnapshot(historyStore, snapshotPayload(), summary);
       persistHistory();
       if (openDrawer === "log") renderHistoryBox();
       return entry;
@@ -1142,7 +1611,9 @@ export function initMgrsHud() {
     legendTooltip,
     history: historyApi,
     hooks: { cardRoster, symbolsLayer, resolveSquadVolley },
+    getGameState: () => serializeGameState(state),
     selectUnit,
+    cycleFriendlyUnit,
     toggleSheetExpanded,
     openRadialForUnit,
     setDrawer,
@@ -1150,9 +1621,25 @@ export function initMgrsHud() {
     hideMapInfo,
     renderAll,
     advanceTurn,
+    resolveTurn: advanceTurn,
+    endTurn: advanceTurn,
+    openPreTurnSummary,
+    closePreTurnSummary,
     handleMedicalAction,
+    requestCasevac: handleRequestCasevac,
+    getUnitTcccStatus: (unitId) => getUnitTcccStatus(state.units.find((u) => u.id === unitId)),
     findClsProvider: (unitId) => findClsProvider(state.units.find((u) => u.id === unitId), state),
+    isPlayerControllable: (uOrId) => {
+      const u = typeof uOrId === "string" ? state.units.find((x) => x.id === uOrId) : uOrId;
+      return checkControllable(u);
+    },
     tacticalActions: TACTICAL_ACTIONS,
+    maneuverModes: MANEUVER_MODE_LIST,
+    getManeuverMode,
+    waveCPendingActions: WAVE_C_PENDING_ACTIONS,
+    setManeuverMode,
+    setFireTarget,
+    beginFireTargetSelection,
     setUnitTacticalAction,
     setUnitRoute,
     setUnitAmbushSector,

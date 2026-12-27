@@ -1331,3 +1331,289 @@ body.in-battle .tac-unit-cycler { display: flex; }
   border-color: #38bdf8;
   color: #93c5fd;
 }
+
+
+/* ==================== Волна A4: хитбоксы >= 48 px, циклер, сводка хода, режимы манёвра, Волна C ==================== */
+body.tactical-tablet-ui .tt-topbar .tt-btn,
+body.tactical-tablet-ui .tt-topbar .tt-menu-btn {
+  min-width: 48px;
+  min-height: 48px;
+}
+body.tactical-tablet-ui #tacRightControls button,
+body.tactical-tablet-ui #tacRightControls .tac-icon-btn {
+  min-width: 48px;
+  min-height: 48px;
+  width: 48px;
+  height: 48px;
+}
+body.tactical-tablet-ui #radialPromptCancel {
+  min-width: 48px;
+  min-height: 48px;
+}
+@media (max-width: 699px) {
+  body.tactical-tablet-ui .tt-topbar {
+    grid-template-columns: 48px minmax(0, 1fr) max-content;
+  }
+  body.tactical-tablet-ui .tt-actions .tt-btn {
+    min-width: 48px;
+    min-height: 48px;
+    padding: 0 4px;
+  }
+  body.tactical-tablet-ui .tt-chips {
+    flex-wrap: nowrap;
+    gap: 2px;
+    overflow: hidden;
+  }
+  body.tactical-tablet-ui .tt-chip {
+    min-height: 12px;
+    padding: 0 3px;
+    font-size: 8.5px;
+    line-height: 11px;
+    white-space: nowrap;
+  }
+  body.tactical-tablet-ui .tt-chip-weather,
+  body.tactical-tablet-ui .tt-chip-layer {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  body.tactical-tablet-ui .tt-chip-orders {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+  body.tactical-tablet-ui #radialPromptCancel {
+    min-width: 48px;
+    min-height: 48px;
+  }
+}
+
+.tt-unit-cycler {
+  position: absolute;
+  left: max(8px, env(safe-area-inset-left, 0px));
+  bottom: calc(var(--tt-sheet-h) + var(--tt-safe-bot) + 12px);
+  z-index: 31;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--tt-surface, rgba(11, 17, 26, 0.94));
+  border: 1px solid var(--tt-border-strong, #3b4758);
+  border-radius: 12px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  transition: bottom 0.18s ease;
+}
+.tt-cycler-btn {
+  min-width: 48px;
+  min-height: 48px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 0;
+  color: #e6edf3;
+  font-size: 20px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tt-cycler-btn:hover { background: rgba(56, 189, 248, 0.18); color: #fff; }
+.tt-cycler-label {
+  padding: 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #cbd5e1;
+  white-space: nowrap;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tt-victory-banner {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top) + 8px);
+  z-index: 47;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.96);
+  border: 1px solid #38bdf8;
+  color: #f8fafc;
+  font-weight: 700;
+  font-size: 13px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+}
+.tt-victory-banner[hidden] { display: none !important; }
+.tt-victory-close {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 6px;
+  border: 1px solid #334155;
+  background: transparent;
+  color: #cbd5e1;
+}
+
+.tt-preturn-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(5, 8, 13, 0.68);
+  backdrop-filter: blur(4px);
+}
+.tt-preturn-modal[hidden] { display: none !important; }
+.tt-preturn-card {
+  width: min(440px, calc(100vw - 24px));
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
+  background: #121821;
+  border: 1px solid #3b4758;
+  border-radius: 14px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+.tt-preturn-body {
+  padding: 10px 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #dbe4ee;
+}
+.tt-preturn-row {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid #283344;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tt-preturn-row.is-idle { border-color: rgba(245, 185, 66, 0.45); }
+.tt-preturn-row strong { color: #f8fafc; font-size: 12.5px; }
+.tt-preturn-row small { color: #9fb0c3; font-size: 11.5px; }
+.tt-preturn-summary-note {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #e0f2fe;
+  font-size: 12px;
+}
+.tt-preturn-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid #263140;
+}
+.tt-preturn-actions .tt-btn {
+  min-height: 48px;
+  min-width: 96px;
+  padding: 0 14px;
+}
+
+.mgrs-mode-box { margin: 8px 0; }
+.mgrs-mode-title { font-size: 11px; color: #9aa7b5; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
+.mgrs-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: 5px;
+}
+.mgrs-mode-btn {
+  min-height: 36px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  border: 1px solid #2d3848;
+  background: rgba(255, 255, 255, 0.03);
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.mgrs-mode-btn.active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.2);
+  color: #e0f2fe;
+}
+.mgrs-route-eta, .mgrs-fire-line {
+  font-size: 12px;
+  color: #cbd5e1;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid #263140;
+  margin-bottom: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.mgrs-enemy-readonly {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.mgrs-wave-c-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #2a3444;
+}
+.mgrs-wave-c-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.mgrs-wave-c-btn {
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px dashed #475569;
+  background: rgba(148, 163, 184, 0.08);
+  color: #94a3b8;
+  font-size: 11px;
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+.mgrs-casevac-btn {
+  min-height: 34px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fef3c7;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.mgrs-casevac-btn:disabled { opacity: 0.45; cursor: default; }
+.mgrs-primary-action-btn {
+  min-height: 48px;
+  padding: 0 12px;
+}
+/* Пометка неподключённых действий Волны C в радиальном меню без правки ui/radial_menu.css */
+#radialMenuHost .radial-sector.radial-wave-c-disabled {
+  opacity: 0.42;
+}
+#radialMenuHost .radial-sector.radial-wave-c-disabled .sector-bg {
+  stroke-dasharray: 3 3;
+}
