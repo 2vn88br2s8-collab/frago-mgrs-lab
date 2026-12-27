@@ -54,6 +54,7 @@ const specialists = [
   { name: "mission_planner", file: "./mission_planner.test.mjs" },
   { name: "vehicle_damage_ballistics", file: "./vehicle_damage_ballistics.test.mjs" },
   { name: "logistics_deep", file: "./logistics_deep.test.mjs" },
+  { name: "quick_battle", file: "./quick_battle.test.mjs" },
 ];
 
 function parseCounts(text) {
