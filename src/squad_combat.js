@@ -114,6 +114,8 @@ export const SKIP_REASON_RU = Object.freeze({
   vehicle_destroyed: "техника выведена из строя",
   no_visible_target: "нет видимой цели в пределах дальности",
   no_target: "живых целей не осталось",
+  already_fired: "боевой ресурс ствола уже израсходован в этом ходу (1 ствол = 1 ресурс за ход)",
+  not_assigned: "ствол распределён на другое атакующее отделение",
 });
 
 // ------------------------------------------------------------------ состояние бойца
@@ -893,6 +895,14 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     skipped.push({ shooterId: sh.soldier?.id ?? null, shooterName: soldierName(sh.soldier), weaponId: sh.weaponId, reason, rangeM: dist == null ? null : Math.round(dist) });
   };
 
+  // Честный ресурс огня «1 ствол = 1 ресурс за ход»: снимок уже отстрелявших на начало залпа.
+  const firedSet = normalizeFiredIds(context.firedSoldierIds);
+  const firedBefore = firedSet ? new Set(firedSet) : null;
+  const firedNow = [];
+  const allowed = context.allowedShooterIds ? new Set([...context.allowedShooterIds].map(String)) : null;
+  const intensity = fireIntensityOf(context.fireIntensity);
+  const calibratedAmmo = context.calibratedAmmo !== false;
+
   for (const sh of shooters) {
     const pool = aliveTargets();
     const vehicleTargetAlive = targetProfile && targetUnit.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
@@ -901,6 +911,9 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     const w = weaponProfile(sh.weaponId);
     const unitDist = shooterRange(sh, targetUnit, context);
 
+    const sid = sh.soldier?.id != null ? String(sh.soldier.id) : null;
+    if (allowed && (sid == null || !allowed.has(sid))) { skip(sh, "not_assigned", unitDist); continue; }
+    if (firedBefore && sid != null && firedBefore.has(sid)) { skip(sh, "already_fired", unitDist); continue; }
     const why = staticSkip(sh);
     if (why) { skip(sh, why, unitDist); continue; }
 
@@ -935,13 +948,23 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     const distR = Math.round(dist);
     const name = soldierName(sh.soldier);
 
-    const rounds = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, w.rounds) : spendAmmo(sh.soldier, sh.weaponId, w.rounds);
+    let wantRounds = w.rounds;
+    const ttx = calibratedAmmo ? combatRofFor(sh.weaponId) : null;
+    if (ttx) {
+      const remaining = sh.vehicle ? vehicleAmmoFor(sh.unit, sh.weaponId) : soldierAmmoFor(sh.soldier, sh.weaponId);
+      wantRounds = Math.max(1, computeTurnAmmoExpenditure(sh.weaponId, {
+        fireIntensity: intensity.id, turnDurationMin: context.turnDurationMin, contactDutyFactor: context.contactDutyFactor, remainingAmmo: remaining,
+      }).rounds);
+    }
+    const rounds = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, wantRounds) : spendAmmo(sh.soldier, sh.weaponId, wantRounds);
     ammoSpent += rounds;
+    if (firedSet && sid != null && !firedSet.has(sid)) { firedSet.add(sid); firedNow.push(sh.soldier.id); }
 
     const victimStance = victim ? stanceOf(victim, targetUnit) : "mounted";
     const pHit = hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile);
     const hit = rng.next() < pHit;
-    const coverMul = coverProfile ? coverProfile.suppression : 1;
+    const preparedMul = preparedDefenseSuppressionFactor(victim, targetUnit, armor ? null : coverProfile, w);
+    const coverMul = (coverProfile ? coverProfile.suppression : 1) * preparedMul * intensity.suppressionFactor;
     const sevMul = coverProfile ? coverProfile.severity : 1;
     const coverId = armor ? "armor" : (coverProfile ? coverProfile.id : null);
     const coverRu = armor ? "броня" : (coverProfile ? coverProfile.labelRu : "без указанного укрытия");
@@ -1072,7 +1095,7 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
 
   const rangeM = check.rangeM;
   const summaryText = `${tag}${attackerUnit.name} → ${targetUnit.name} (${rangeM} м): ${shots.length} стрелков, ${ammoSpent} патр., попаданий: ${hits}, подавление +${suppressionDelta}%${skipped.length ? `, не вели огонь: ${skipped.length}` : ""}`;
-  logEntries.unshift({ kind: "combat", text: summaryText });
+  logEntries.unshift({ kind: "combat", text: summaryText + (intensity.id !== "normal" ? `, режим огня: ${intensity.labelRu.toLowerCase()}` : "") });
   for (const c of casualties) {
     if (c.crew) continue;
     const sevRu = SEV_RU[c.severity];
@@ -1092,6 +1115,8 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     casualties,
     suppressionDelta,
     ammoSpent,
+    fireIntensity: intensity.id,
+    firedSoldierIds: firedNow,
     logEntries,
   };
 }
@@ -1100,11 +1125,157 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
  * Двусторонний огневой контакт: залп стороны A по конкретным бойцам стороны B,
  * затем ответный огонь уцелевших боеспособных бойцов B по конкретным бойцам A.
  */
+
+// ------------------------------------------------------------------ калибровка БК за 10-мин ход и режимы интенсивности огня
+
+export const TURN_DURATION_MIN = 10;
+// Доля 10-мин хода, в течение которой стрелок реально ведёт огонь по цели (огневой контакт).
+export const CONTACT_DUTY_FACTOR = 0.036;
+
+// Справочные ТТХ боевой скорострельности (выстр./мин). Диапазоны хранятся как [min, max].
+export const WEAPON_COMBAT_ROF = Object.freeze({
+  ak74: { labelRu: "АК-74", combatRofSingle: 40, combatRofBurst: 100, magSize: 30, carryAmmo: 180 },
+  ak74m: { labelRu: "АК-74М", combatRofSingle: 40, combatRofBurst: 100, magSize: 30, carryAmmo: 180 },
+  akm: { labelRu: "АКМ", combatRofSingle: 40, combatRofBurst: 100, magSize: 30, carryAmmo: 180 },
+  aks74u: { labelRu: "АКС-74У", combatRofSingle: 40, combatRofBurst: 100, magSize: 30, carryAmmo: 180 },
+  rpk74: { labelRu: "РПК-74", combatRofSingle: 50, combatRofBurst: 150, magSize: 45, carryAmmo: 450, machineGun: true },
+  pk: { labelRu: "ПК", combatRofBurst: 250, magSize: 200, carryAmmo: 600, barrelLimit: 500, machineGun: true },
+  pkm: { labelRu: "ПКМ", combatRofBurst: 250, magSize: 100, carryAmmo: 600, barrelLimit: 400, machineGun: true },
+  pkt: { labelRu: "ПКТ", combatRofBurst: 250, magSize: 250, carryAmmo: 2000, barrelLimit: 500, machineGun: true },
+  pkt_coax: { labelRu: "ПКТ спаренный", combatRofBurst: 250, magSize: 250, carryAmmo: 2000, barrelLimit: 500, machineGun: true },
+  m249: { labelRu: "M249", combatRofBurst: 150, combatRofBurstRange: [100, 200], magSize: 200, carryAmmo: 600, barrelLimit: 400, machineGun: true },
+  m240b: { labelRu: "M240B", combatRofBurst: 160, combatRofBurstRange: [120, 200], magSize: 100, carryAmmo: 800, barrelLimit: 500, machineGun: true },
+  mg3: { labelRu: "MG-3", combatRofBurst: 200, combatRofBurstRange: [150, 250], magSize: 100, carryAmmo: 800, barrelLimit: 500, machineGun: true },
+  mg42: { labelRu: "MG-42", combatRofBurst: 75, combatRofBurstRange: [50, 100], magSize: 50, carryAmmo: 500, barrelLimit: 400, machineGun: true },
+  m4a1: { labelRu: "M4A1", combatRofSingle: 45, combatRofBurst: 90, magSize: 30, carryAmmo: 210 },
+  m16a2: { labelRu: "M16A2", combatRofSingle: 45, combatRofBurst: 90, magSize: 30, carryAmmo: 210 },
+  uar15: { labelRu: "UAR-15", combatRofSingle: 45, combatRofBurst: 90, magSize: 30, carryAmmo: 210 },
+  scar_l: { labelRu: "SCAR-L", combatRofSingle: 45, combatRofBurst: 90, magSize: 30, carryAmmo: 210 },
+  scar_h: { labelRu: "SCAR-H", combatRofSingle: 40, combatRofBurst: 90, magSize: 20, carryAmmo: 160 },
+  hk416: { labelRu: "HK416", combatRofSingle: 45, combatRofBurst: 90, magSize: 30, carryAmmo: 210 },
+  sig516: { labelRu: "SIG 516", combatRofSingle: 45, combatRofBurst: 90, magSize: 30, carryAmmo: 210 },
+  rpg7: { labelRu: "РПГ-7", combatRofSingle: 5, combatRofBurst: 5, combatRofRange: [4, 6], magSize: 1, carryAmmo: 3 },
+  rpg7_pg7vl: { labelRu: "РПГ-7 (ПГ-7ВЛ)", combatRofSingle: 5, combatRofBurst: 5, combatRofRange: [4, 6], magSize: 1, carryAmmo: 3 },
+  lmp2017: { labelRu: "60-мм миномёт LMP-2017", combatRofSingle: 10, combatRofBurst: 10, magSize: 1, carryAmmo: 20, indirect: true },
+  mortar60: { labelRu: "60-мм миномёт", combatRofSingle: 10, combatRofBurst: 10, magSize: 1, carryAmmo: 20, indirect: true },
+});
+
+const ROF_ALIASES = {
+  ak_74: "ak74", "ак-74": "ak74", ak74m_: "ak74m", "ак-74м": "ak74m", "акм": "akm",
+  rpk: "rpk74", "рпк-74": "rpk74", "пк": "pk", "пкм": "pkm", "пкт": "pkt",
+  m249_saw: "m249", saw: "m249", m240: "m240b", mg_3: "mg3", mg_42: "mg42",
+  m4: "m4a1", m16: "m16a2", uar_15: "uar15", scarl: "scar_l", scarh: "scar_h", hk_416: "hk416", sig_516: "sig516",
+  rpg_7: "rpg7", "рпг-7": "rpg7", lmp_2017: "lmp2017", "lmp-2017": "lmp2017", mortar_60: "mortar60", "60mm_mortar": "mortar60",
+};
+
+/** ТТХ боевой скорострельности оружия либо null, если для оружия калибровка не задана. */
+export function combatRofFor(weaponId) {
+  if (!weaponId) return null;
+  const k = String(weaponId).toLowerCase().trim();
+  const id = WEAPON_COMBAT_ROF[k] ? k : ROF_ALIASES[k];
+  return id ? { weaponId: id, ...WEAPON_COMBAT_ROF[id] } : null;
+}
+
+export const FIRE_INTENSITY_MODES = Object.freeze({
+  economical: Object.freeze({ id: "economical", labelRu: "Экономный", ammoFactor: 0.5, suppressionFactor: 0.7 }),
+  normal: Object.freeze({ id: "normal", labelRu: "Обычный", ammoFactor: 1.0, suppressionFactor: 1.0 }),
+  intensive: Object.freeze({ id: "intensive", labelRu: "Интенсивный-подавляющий", ammoFactor: 2.0, suppressionFactor: 1.5 }),
+});
+
+const INTENSITY_ALIASES = {
+  economical: "economical", economy: "economical", eco: "economical", "экономный": "economical", "экономно": "economical",
+  normal: "normal", standard: "normal", "обычный": "normal", "обычный огонь": "normal",
+  intensive: "intensive", suppressive: "intensive", intense: "intensive", "интенсивный": "intensive", "интенсивный-подавляющий": "intensive", "подавляющий": "intensive",
+};
+
+/** Режим интенсивности огня по строке (англ./рус.) либо объект режима; по умолчанию «Обычный». */
+export function fireIntensityOf(mode) {
+  if (mode && typeof mode === "object" && FIRE_INTENSITY_MODES[mode.id]) return FIRE_INTENSITY_MODES[mode.id];
+  if (typeof mode === "string") {
+    const k = INTENSITY_ALIASES[mode.toLowerCase().trim()];
+    if (k) return FIRE_INTENSITY_MODES[k];
+  }
+  return FIRE_INTENSITY_MODES.normal;
+}
+
+/**
+ * Расход БК за ход: боевая скорострельность × длительность хода × коэффициент огневого контакта × режим интенсивности,
+ * с ограничением по остатку БК и пределу непрерывного огня ствола (пулемёты).
+ * fireMode: "burst" (по умолчанию) | "single".
+ */
+export function computeTurnAmmoExpenditure(weaponId, opts = {}) {
+  const ttx = combatRofFor(weaponId);
+  const intensity = fireIntensityOf(opts.fireIntensity);
+  const turnDurationMin = typeof opts.turnDurationMin === "number" && opts.turnDurationMin > 0 ? opts.turnDurationMin : TURN_DURATION_MIN;
+  const duty = typeof opts.contactDutyFactor === "number" && opts.contactDutyFactor >= 0 ? opts.contactDutyFactor : CONTACT_DUTY_FACTOR;
+  if (!ttx) {
+    const legacy = weaponProfile(weaponId).rounds;
+    const rounds = typeof opts.remainingAmmo === "number" ? Math.min(legacy, Math.max(0, opts.remainingAmmo)) : legacy;
+    return { weaponId, rounds, rawRounds: legacy, fireIntensity: intensity.id, turnDurationMin, calibrated: false };
+  }
+  const rof = opts.fireMode === "single" && typeof ttx.combatRofSingle === "number" ? ttx.combatRofSingle : (ttx.combatRofBurst ?? ttx.combatRofSingle);
+  const raw = rof * turnDurationMin * duty * intensity.ammoFactor;
+  let rounds = Math.round(raw);
+  if (typeof ttx.barrelLimit === "number") rounds = Math.min(rounds, Math.round(ttx.barrelLimit * turnDurationMin / TURN_DURATION_MIN));
+  if (typeof opts.remainingAmmo === "number") rounds = Math.min(rounds, Math.max(0, Math.floor(opts.remainingAmmo)));
+  return {
+    weaponId: ttx.weaponId, rounds, rawRounds: r3(raw), combatRof: rof, contactDutyFactor: duty,
+    fireIntensity: intensity.id, fireIntensityLabelRu: intensity.labelRu, turnDurationMin, carryAmmo: ttx.carryAmmo, calibrated: true,
+  };
+}
+
+function normalizeFiredIds(v) {
+  if (!v) return null;
+  if (v instanceof Set) return v;
+  if (Array.isArray(v)) {
+    // Массив: синхронизируем через обёртку Set, которая дописывает новые id в массив.
+    const set = new Set(v.map(String));
+    return {
+      has: (x) => set.has(x),
+      add: (x) => { if (!set.has(x)) { set.add(x); v.push(x); } },
+      [Symbol.iterator]: () => set[Symbol.iterator](),
+    };
+  }
+  return null;
+}
+
+// Подготовленная оборона: боец в стойке dug_in в окопе / блиндаже / укрытии.
+export const PREPARED_DEFENSE_SUPPRESSION_FACTOR = 0.65;
+const PREPARED_COVER_IDS = new Set(["trench", "dugout", "building"]);
+
+function preparedDefenseSuppressionFactor(victim, targetUnit, coverProfile, w) {
+  if (!w || w.kind !== "small_arms") return 1;
+  const stance = victim ? stanceOf(victim, targetUnit) : (targetUnit?.posture ?? "standing");
+  const unitDug = targetUnit?.posture === "dug_in" || targetUnit?.dugIn === true;
+  if (stance !== "dug_in" && !unitDug) return 1;
+  const coverId = coverProfile?.id ?? null;
+  const covered = coverId ? PREPARED_COVER_IDS.has(coverId) || (coverProfile.fraction ?? 0) >= 0.5 : false;
+  if (!covered) return 1;
+  return PREPARED_DEFENSE_SUPPRESSION_FACTOR;
+}
+
+function firedIdsOut(v) {
+  if (!v) return [];
+  if (v instanceof Set) return [...v];
+  if (Array.isArray(v)) return [...v];
+  return [];
+}
+
+/**
+ * Двусторонний огневой контакт: залп стороны A по конкретным бойцам стороны B,
+ * затем ответный огонь уцелевших боеспособных бойцов B по конкретным бойцам A.
+ * context.firedSoldierIds (Set | Array) — стволы, уже израсходовавшие ресурс огня в этом ходу;
+ * они не стреляют повторно, а отстрелявшие в этом контакте дописываются в набор.
+ * context.fireIntensity / attackerFireIntensity / defenderFireIntensity — режим интенсивности огня.
+ */
 export function resolveSquadEngagement(unitA, unitB, context = {}) {
-  const baseCtx = { ...context, returnFire: false };
   const rng = context.rng || createRng(context.seed ?? 1337);
-  const attackerVolley = resolveOneWayVolley(unitA, unitB, { ...baseCtx, rng });
-  const returnFireVolley = resolveOneWayVolley(unitB, unitA, { ...baseCtx, rng }, { returnFire: true });
+  const aCtx = { ...context, returnFire: false, rng, fireIntensity: context.attackerFireIntensity ?? context.fireIntensity };
+  const bCtx = { ...context, returnFire: false, rng, fireIntensity: context.defenderFireIntensity ?? context.fireIntensity };
+  if (context.defenderAllowedShooterIds) delete aCtx.allowedShooterIds;
+  if (context.defenderAllowedShooterIds) bCtx.allowedShooterIds = context.defenderAllowedShooterIds;
+  const attackerVolley = resolveOneWayVolley(unitA, unitB, aCtx);
+  const returnFireVolley = resolveOneWayVolley(unitB, unitA, bCtx, { returnFire: true });
   const ammoA = attackerVolley.ammoSpent;
   const ammoB = returnFireVolley.ammoSpent;
   const logEntries = [...attackerVolley.logEntries, ...returnFireVolley.logEntries];
@@ -1126,7 +1297,81 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
     wounds: casualties,
     casualties,
     ammoSpent: { attacker: ammoA, defender: ammoB, total: ammoA + ammoB },
+    firedSoldierIds: firedIdsOut(context.firedSoldierIds),
+    firedThisEngagement: [...(attackerVolley.firedSoldierIds || []), ...(returnFireVolley.firedSoldierIds || [])],
     logEntries,
     summary: { text: summary, attackerShots: attackerVolley.shots.length, returnFireShots: returnFireVolley.shots.length, attackerHits: attackerVolley.hits, returnFireHits: returnFireVolley.hits },
+  };
+}
+
+function shooterIdsOf(unit) {
+  const ids = [];
+  for (const sh of buildShooters(unit || {})) {
+    const id = sh.soldier?.id;
+    if (id != null && !ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Один 10-мин ход: несколько атакующих отделений против одного обороняющегося.
+ * Стволы обороняющегося честно распределяются между атакующими (по кругу), поэтому каждый
+ * ствол обороны ведёт ответный огонь не более одного раза за ход. Уже отстрелявшие в этом ходу
+ * стволы (opts.firedSoldierIds) повторно не стреляют.
+ */
+export function resolveMultiSquadEngagement(attackers, defender, opts = {}) {
+  const list = (Array.isArray(attackers) ? attackers : [attackers]).filter(Boolean);
+  const fired = opts.firedSoldierIds ?? new Set();
+  const rng = opts.rng || createRng(opts.seed ?? 1337);
+  const defIds = shooterIdsOf(defender);
+  const already = new Set(firedIdsOut(fired).map(String));
+  const available = defIds.filter((id) => !already.has(String(id)));
+  const assignment = list.map(() => []);
+  available.forEach((id, i) => { if (list.length) assignment[i % list.length].push(id); });
+
+  const engagements = [];
+  const logEntries = [];
+  let attackerShots = 0; let defenderShots = 0; let attackerHits = 0; let defenderHits = 0;
+  let attackerAmmo = 0; let defenderAmmo = 0;
+  const casualtiesOnDefense = []; const casualtiesOnAttackers = [];
+
+  list.forEach((atk, i) => {
+    const ctx = {
+      ...opts,
+      rng,
+      firedSoldierIds: fired,
+      defenderAllowedShooterIds: assignment[i],
+      fireIntensity: opts.fireIntensity,
+      attackerFireIntensity: opts.attackerFireIntensity ?? opts.fireIntensity,
+      defenderFireIntensity: opts.defenderFireIntensity ?? opts.fireIntensity,
+    };
+    const e = resolveSquadEngagement(atk, defender, ctx);
+    engagements.push({ attackerId: atk?.id ?? null, assignedDefenderIds: [...assignment[i]], result: e });
+    attackerShots += e.attackerVolley.shots.length;
+    defenderShots += e.returnFireVolley.shots.length;
+    attackerHits += e.attackerVolley.hits;
+    defenderHits += e.returnFireVolley.hits;
+    attackerAmmo += e.ammoSpent.attacker;
+    defenderAmmo += e.ammoSpent.defender;
+    casualtiesOnDefense.push(...e.attackerVolley.casualties);
+    casualtiesOnAttackers.push(...e.returnFireVolley.casualties);
+    logEntries.push(...e.logEntries);
+  });
+
+  const summaryText = `${defender?.name || "Оборона"} против ${list.length} атакующих отделений: огонь атакующих — ${attackerShots} стрелков, ${attackerHits} попаданий, расход ${attackerAmmo} патр.; ответный огонь обороны — ${defenderShots} стволов (каждый ствол не более одного раза за ход), ${defenderHits} попаданий, расход ${defenderAmmo} патр.; потери обороны: ${casualtiesOnDefense.length}, потери атакующих: ${casualtiesOnAttackers.length}`;
+  logEntries.push({ kind: "combat", text: summaryText });
+  return {
+    ok: engagements.some((x) => x.result.ok),
+    contractVersion: SQUAD_COMBAT_CONTRACT_VERSION,
+    engagements,
+    defenderAssignment: assignment.map((ids, i) => ({ attackerId: list[i]?.id ?? null, defenderIds: [...ids] })),
+    shots: { attackers: attackerShots, defender: defenderShots },
+    hits: { attackers: attackerHits, defender: defenderHits },
+    ammoSpent: { attackers: attackerAmmo, defender: defenderAmmo, total: attackerAmmo + defenderAmmo },
+    casualties: { defense: casualtiesOnDefense, attackers: casualtiesOnAttackers },
+    firedSoldierIds: firedIdsOut(fired),
+    firedSoldierIdsRef: fired,
+    logEntries,
+    summary: { text: summaryText },
   };
 }
