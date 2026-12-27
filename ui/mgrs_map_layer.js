@@ -17,6 +17,7 @@ import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
 import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPACITY } from "../src/sensor_viz.js";
 import { drawEngineeringOnCanvas, drawEngineeringCoverIndicators } from "../src/engineering_viz.js";
 import { getEngineeringView } from "../src/engineering.js";
+import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -1481,6 +1482,47 @@ export function createMgrsMapLayer(canvas, options = {}) {
       });
     }
     drawEngineeringCoverLayer(lastState);
+    if (layerFlags.units) drawUnitLinkBadges(lastState);
+    ctx.restore();
+  }
+
+  // Блок 3B: бейджи NOCOMM (с причиной) и NOGNSS справа от знака подразделения.
+  function drawUnitLinkBadges(st) {
+    const units = visibleUnitsOf(st);
+    if (!units.length) return;
+    const logicalUnitSize = clamp(Math.round(36 + (zoom - 13) * 2), 34, 46);
+    ctx.save();
+    ctx.font = "700 9px system-ui, -apple-system, sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    for (const u of units) {
+      if (!u || !u.position) continue;
+      const badges = describeUnitStatusBadges(u, st);
+      if (!badges.length) continue;
+      const pt = worldToScreen(u.position.lat, u.position.lon);
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      const x0 = pt.x + logicalUnitSize * 0.5 + 3;
+      const bh = 12;
+      const gap = 2;
+      const totalH = badges.length * bh + (badges.length - 1) * gap;
+      let y = pt.y - totalH / 2;
+      for (const b of badges) {
+        const tw = ctx.measureText(b.text).width;
+        const bw = tw + 8;
+        const bx = clamp(x0, 2, Math.max(2, width - bw - 2));
+        const by = clamp(y, 2, Math.max(2, height - bh - 2));
+        ctx.fillStyle = "rgba(11, 17, 26, 0.9)";
+        ctx.strokeStyle = b.kind === "nocomm" ? "#f87171" : "#fbbf24";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.rect(bx, by, bw, bh);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = b.kind === "nocomm" ? "#fecaca" : "#fde68a";
+        ctx.fillText(b.text, bx + 4, by + bh / 2 + 0.5);
+        y += bh + gap;
+      }
+    }
     ctx.restore();
   }
 
