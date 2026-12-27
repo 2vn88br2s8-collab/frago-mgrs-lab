@@ -274,5 +274,100 @@
         "severe": 180
       }
     }
+  },
+  "timeline": {
+    "note": "Поминутная модель TCCC до CASEVAC. Параметры — игровые допущения; все броски только детерминированным ГПСЧ. Золотой час = 60 минут.",
+    "goldenHourMin": 60,
+    "ifakUsesPerSoldier": 2,
+    "initialBloodLoss": {
+      "light": 0.03,
+      "moderate": 0.08,
+      "severe": 0.15
+    },
+    "bloodLossPerMin": {
+      "untreated": {
+        "light": 0.0015,
+        "moderate": 0.005,
+        "severe": 0.011
+      },
+      "treated": {
+        "light": 0.0003,
+        "moderate": 0.0012,
+        "severe": 0.0035
+      }
+    },
+    "shockBloodLossReference": 0.5,
+    "shockFollowRate": 0.5,
+    "fatalBloodLoss": 0.6,
+    "worsenPerMin": {
+      "none": {
+        "light": 0.004,
+        "moderate": 0.008
+      },
+      "ifak": {
+        "light": 0.0015,
+        "moderate": 0.0035
+      },
+      "cls_bag": {
+        "light": 0.001,
+        "moderate": 0.002
+      },
+      "ifak_cls_bag": {
+        "light": 0.0008,
+        "moderate": 0.0015
+      }
+    },
+    "shockWorsenFactor": 1,
+    "deathPerMin": {
+      "none": {
+        "light": 0.0002,
+        "moderate": 0.002,
+        "severe": 0.009
+      },
+      "ifak": {
+        "light": 0.0001,
+        "moderate": 0.0008,
+        "severe": 0.004
+      },
+      "cls_bag": {
+        "light": 0.00005,
+        "moderate": 0.0004,
+        "severe": 0.002
+      },
+      "ifak_cls_bag": {
+        "light": 0.00005,
+        "moderate": 0.0003,
+        "severe": 0.0012
+      }
+    },
+    "shockDeathFactor": 1.5,
+    "bloodLossSurvivalPenalty": 0.6,
+    "shockSurvivalPenalty": 0.3,
+    "preGoldenHourDecayPerMin": {
+      "light": 0.0003,
+      "moderate": 0.001,
+      "severe": 0.0025
+    },
+    "postGoldenHourHazardPerMin": 0.012,
+    "referenceWindowMin": 90,
+    "partialAssistMaxEffectiveness": 0.6,
+    "selfAid": {
+      "allowedSeverities": [
+        "light",
+        "moderate"
+      ],
+      "blockedSeverities": [
+        "severe"
+      ],
+      "moderateHemostasisQuality": 0.45,
+      "moderateOutcomeQuality": 0.4
+    },
+    "clsBag": {
+      "charges": 2,
+      "bleedingMultiplier": 0.6,
+      "shockRelief": 0.08,
+      "shockFollowRate": 0.25,
+      "survivalBonus": 0.06
+    }
   }
 }
