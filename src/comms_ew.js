@@ -65,6 +65,9 @@ const RADIO_ALIASES = Object.freeze({
   lybid: "lybid_k2", "либідь": "lybid_k2", libid: "lybid_k2", lybid_k2: "lybid_k2",
   harris: "l3harris_falcon3", l3harris: "l3harris_falcon3", l3harris_falcon3: "l3harris_falcon3", falcon: "l3harris_falcon3",
   starlink: "starlink", satcom: "starlink",
+  arahis: "arahis_rf", arahis_rf: "arahis_rf", "арахис": "arahis_rf",
+  tyt: "tyt_dmr_rf", tyt_dmr_rf: "tyt_dmr_rf", tyt_dmr: "tyt_dmr_rf", md380: "tyt_dmr_rf", md_380: "tyt_dmr_rf", md_uv390: "tyt_dmr_rf",
+  hf: "hf_manpack", "кв": "hf_manpack",
 });
 
 function radioClassOf(spec) {
@@ -105,6 +108,7 @@ export function getRadioSpec(idOrSpec, options = {}) {
 
 const ARMOR_RE = /(tank|mbt|armor|armou?red|ifv|apc|btr|bmp|бмп|бтр|танк|брон)/i;
 const PLATOON_RE = /(platoon|plt|взвод)/i;
+const RF_SENIOR_RE = /(battalion|brigade|regiment|division|company|commander|senior|батальон|бригад|полк|дивиз|командир)/i;
 const HQ_RE = /(^|[^a-zа-яіїєё0-9])(hq|cp|ksp|command|staff|кп|ксп|штаб)([^a-zа-яіїєё0-9]|$)/i;
 
 /** Штатная радиостанция подразделения (по явному полю или по эшелону/типу). */
@@ -113,7 +117,12 @@ export function resolveUnitRadio(unit, options = {}) {
   if (explicit) return getRadioSpec(explicit, options);
   const text = [unit?.kind, unit?.type, unit?.echelon, unit?.role, unit?.name, unit?.id].filter(Boolean).join(" ");
   const side = sideGroup(unit?.side);
-  if (unit?.isHq || HQ_RE.test(text)) return getRadioSpec(side === "rf" ? "motorola_dmr" : "l3harris_falcon3", options);
+  if (side === "rf") {
+    // РФ: КП / старшие командиры — военная «Арахис», линейные отделения — коммерческая TYT DMR.
+    const senior = unit?.isHq || unit?.isCommand || unit?.commandNode || HQ_RE.test(text) || RF_SENIOR_RE.test(text);
+    return getRadioSpec(senior ? "arahis_rf" : "tyt_dmr_rf", options);
+  }
+  if (unit?.isHq || HQ_RE.test(text)) return getRadioSpec("l3harris_falcon3", options);
   if (side !== "rf" && (ARMOR_RE.test(text) || PLATOON_RE.test(text) || unit?.echelon === "platoon")) {
     return getRadioSpec(ARMOR_RE.test(text) ? "l3harris_falcon3" : "lybid_k2", options);
   }
@@ -350,6 +359,195 @@ export function jammingOnLink(nodeA, nodeB, radioA, radioB, jammers, options = {
   return { rawLevel: r3(raw), effectiveLevel: r3(effective), resistance, sources };
 }
 
+
+// ------------------------------------------------------------------ погода и диапазоны
+
+/** Канонические погодные условия для расчёта связи. */
+export const COMMS_WEATHER_KEYS = Object.freeze([
+  "clear", "overcast", "fog", "dense_fog", "rain", "heavy_rain", "thunderstorm", "snow", "heavy_snow",
+]);
+
+const COMMS_WEATHER_LABELS_RU = Object.freeze({
+  clear: "ясно", overcast: "пасмурно", fog: "туман", dense_fog: "густой туман", rain: "дождь",
+  heavy_rain: "ливень", thunderstorm: "гроза", snow: "снегопад", heavy_snow: "сильный снегопад",
+});
+
+const COMMS_WEATHER_ALIASES = Object.freeze({
+  clear: "clear", fair: "clear", sunny: "clear", "ясно": "clear", "ясная": "clear", "солнечно": "clear",
+  overcast: "overcast", cloudy: "overcast", clouds: "overcast", "пасмурно": "overcast", "облачно": "overcast", "облачность": "overcast",
+  fog: "fog", mist: "fog", haze: "fog", "туман": "fog", "дымка": "fog",
+  dense_fog: "dense_fog", thick_fog: "dense_fog", heavy_fog: "dense_fog", "густой туман": "dense_fog", "плотный туман": "dense_fog", "сильный туман": "dense_fog",
+  rain: "rain", light_rain: "rain", drizzle: "rain", "дождь": "rain", "небольшой дождь": "rain", "морось": "rain",
+  heavy_rain: "heavy_rain", downpour: "heavy_rain", "ливень": "heavy_rain", "сильный дождь": "heavy_rain", "проливной дождь": "heavy_rain",
+  storm: "thunderstorm", thunderstorm: "thunderstorm", thunder: "thunderstorm", squall: "thunderstorm",
+  "гроза": "thunderstorm", "шторм": "thunderstorm", "буря": "thunderstorm", "гроза с ливнем": "thunderstorm",
+  snow: "snow", snowfall: "snow", light_snow: "snow", "снег": "snow", "снегопад": "snow",
+  heavy_snow: "heavy_snow", wet_snow: "heavy_snow", blizzard: "heavy_snow", snowstorm: "heavy_snow", sleet: "heavy_snow",
+  "сильный снегопад": "heavy_snow", "мокрый снег": "heavy_snow", "мокрый снегопад": "heavy_snow", "метель": "heavy_snow", "сильный снег": "heavy_snow",
+});
+
+function weatherToken(v) {
+  return String(v ?? "").toLowerCase().trim().replace(/[\s-]+/g, "_");
+}
+
+function lookupWeather(v) {
+  if (v === undefined || v === null) return null;
+  const raw = String(v).toLowerCase().trim().replace(/\s+/g, " ");
+  if (COMMS_WEATHER_ALIASES[raw]) return COMMS_WEATHER_ALIASES[raw];
+  const tok = weatherToken(v);
+  if (COMMS_WEATHER_ALIASES[tok]) return COMMS_WEATHER_ALIASES[tok];
+  const spaced = tok.replace(/_/g, " ");
+  return COMMS_WEATHER_ALIASES[spaced] ?? null;
+}
+
+/** Приводит погоду (строка, русское название или объект) к каноническому ключу; неизвестное → clear. */
+export function normalizeCommsWeather(weather) {
+  if (weather === undefined || weather === null) return "clear";
+  if (typeof weather === "object") {
+    if (weather.thunderstorm === true || weather.storm === true) return "thunderstorm";
+    const cands = [weather.condition, weather.weather, weather.kind, weather.type, weather.precipitation];
+    for (const c of cands) {
+      if (c === undefined || c === null || typeof c === "object") continue;
+      const k = lookupWeather(c);
+      if (k) {
+        // «дождь» + признак грозы → гроза; «снег» + мокрый → сильный/мокрый снегопад
+        if (k === "snow" && (weather.wet === true || weather.wetSnow === true)) return "heavy_snow";
+        return k;
+      }
+    }
+    if (typeof weather.precipitation === "object" && weather.precipitation) return normalizeCommsWeather(weather.precipitation);
+    return "clear";
+  }
+  return lookupWeather(weather) ?? "clear";
+}
+
+const BAND_LABELS_RU = Object.freeze({ satcom: "SATCOM (Ku/Ka)", hf: "КВ (HF)", vhf: "УКВ (VHF)", uhf: "ДЦВ (UHF)", vhf_uhf: "УКВ/ДЦВ (VHF/UHF)" });
+
+/**
+ * Диапазон/класс радиостанции для погодной модели: "satcom" | "hf" | "vhf" | "uhf" | "vhf_uhf".
+ * Принимает профиль справочника, нормализованное описание getRadioSpec, id-строку или { band, type, id, name, freqMHz }.
+ */
+export function resolveRadioBand(radio, options = {}) {
+  if (radio === undefined || radio === null) return "vhf_uhf";
+  if (typeof radio === "string") {
+    const k = radio.trim().toLowerCase();
+    if (/satcom|starlink|спутник|ku|ka/.test(k) && !/кв/.test(k)) return "satcom";
+    if (/^(hf|кв)$/.test(k) || /\bhf\b|кв[- ]|коротковолн/.test(k)) return "hf";
+    if (/^(uhf|дцв)$/.test(k)) return "uhf";
+    if (/^(vhf|укв)$/.test(k)) return "vhf";
+    const spec = getRadioSpec(radio, options);
+    return resolveRadioBand({ ...spec, id: spec.id, name: spec.name }, options);
+  }
+  const textBand = [radio.band, radio.bandClass, radio.radioBand, radio.frequencyBand].filter((x) => typeof x === "string").join(" ").toLowerCase();
+  if (textBand) {
+    if (/sat|ku|ka|спутник/.test(textBand)) return "satcom";
+    if (/(^|[^a-z])hf([^a-z]|$)|кв/.test(textBand)) return "hf";
+    if (/vhf.*uhf|uhf.*vhf|укв.*дцв/.test(textBand)) return "vhf_uhf";
+    if (/uhf|дцв/.test(textBand)) return "uhf";
+    if (/vhf|укв/.test(textBand)) return "vhf";
+  }
+  const text = [radio.id, radio.name, radio.type, radio.model, radio.standard].filter(Boolean).join(" ").toLowerCase();
+  if (/satcom|starlink|спутник|ku-band|ka-band/.test(text)) return "satcom";
+  let bands = radio.frequencyBandsMHz ?? radio.bandsMHz ?? null;
+  if ((!bands || !bands.length) && typeof radio.freqMHz === "number") bands = [[radio.freqMHz, radio.freqMHz]];
+  if ((!bands || !bands.length) && typeof radio.frequencyMHz === "number") bands = [[radio.frequencyMHz, radio.frequencyMHz]];
+  if (/\bhf\b|кв\b|коротковолн/.test(text) && (!bands || !bands.length)) return "hf";
+  if (bands && bands.length) {
+    const lo = Math.min(...bands.map((b) => (Array.isArray(b) ? b[0] : b)));
+    const hi = Math.max(...bands.map((b) => (Array.isArray(b) ? b[1] : b)));
+    if (lo >= 3000) return "satcom";
+    if (hi <= 30) return "hf";
+    if (hi <= 300) return "vhf";
+    if (lo >= 300) return "uhf";
+    return "vhf_uhf";
+  }
+  if (radio.radioClass === "satcom" || radio.radioClass === "hf") return radio.radioClass;
+  if (/\bhf\b|кв\b|коротковолн/.test(text)) return "hf";
+  return "vhf_uhf";
+}
+
+// Погодное ослабление по диапазонам: [ослабление, дБ] и доля дополнительных шумов (0..1).
+// SATCOM Ku/Ka — дождевое ослабление (rain fade); УКВ/ДЦВ — умеренное ослабление в осадках и тумане,
+// рост атмосферных помех в грозу; КВ — устойчив к осадкам/туману, но резкий всплеск разрядных помех в грозу.
+const WEATHER_BAND_TABLE = Object.freeze({
+  satcom: Object.freeze({
+    clear: [0, 0], overcast: [0.1, 0], fog: [0.2, 0], dense_fog: [0.4, 0.01], rain: [3, 0.03],
+    heavy_rain: [10, 0.08], thunderstorm: [12, 0.12], snow: [2.5, 0.02], heavy_snow: [8, 0.06],
+  }),
+  hf: Object.freeze({
+    clear: [0, 0], overcast: [0, 0], fog: [0, 0], dense_fog: [0.1, 0], rain: [0.1, 0.01],
+    heavy_rain: [0.3, 0.02], thunderstorm: [6, 0.6], snow: [0.1, 0.01], heavy_snow: [0.2, 0.02],
+  }),
+  vhf: Object.freeze({
+    clear: [0, 0], overcast: [0.1, 0], fog: [0.4, 0.01], dense_fog: [1.5, 0.04], rain: [1.2, 0.03],
+    heavy_rain: [2.8, 0.06], thunderstorm: [4, 0.28], snow: [1.2, 0.03], heavy_snow: [2.4, 0.05],
+  }),
+  uhf: Object.freeze({
+    clear: [0, 0], overcast: [0.1, 0], fog: [0.6, 0.01], dense_fog: [2, 0.05], rain: [1.8, 0.04],
+    heavy_rain: [3.6, 0.08], thunderstorm: [4.5, 0.3], snow: [1.6, 0.04], heavy_snow: [3, 0.06],
+  }),
+  vhf_uhf: Object.freeze({
+    clear: [0, 0], overcast: [0.1, 0], fog: [0.5, 0.01], dense_fog: [1.8, 0.045], rain: [1.5, 0.035],
+    heavy_rain: [3.2, 0.07], thunderstorm: [4.2, 0.29], snow: [1.4, 0.035], heavy_snow: [2.7, 0.055],
+  }),
+});
+
+/**
+ * Погодное ослабление радиосвязи для радиостанции.
+ * Возвращает { weatherKey, weatherLabel, band, bandLabel, attenuationDb, rangeMultiplier, qualityPenalty,
+ *   noiseFactor, factor, summaryRu }. При ясной/неизвестной погоде ослабления нет
+ *   (rangeMultiplier 1, qualityPenalty 0, attenuationDb 0, factor 1).
+ */
+export function computeWeatherCommsAttenuation(radio, weather) {
+  const weatherKey = normalizeCommsWeather(weather);
+  const band = resolveRadioBand(radio);
+  const [attenuationDb, noise] = (WEATHER_BAND_TABLE[band] ?? WEATHER_BAND_TABLE.vhf_uhf)[weatherKey] ?? [0, 0];
+  // Мощность ~ дальность^2 для наземной связи; спутниковая трасса почти фиксированной длины,
+  // поэтому дождевое ослабление бьёт по запасу линии напрямую.
+  const rangeExp = band === "satcom" ? 10 : 20;
+  const rangeMultiplier = Math.pow(10, -attenuationDb / rangeExp);
+  const noiseFactor = clamp(noise, 0, 1);
+  const factor = clamp(rangeMultiplier * (1 - noiseFactor), 0, 1);
+  const qualityPenalty = r3(1 - factor);
+  const weatherLabel = COMMS_WEATHER_LABELS_RU[weatherKey];
+  const bandLabel = BAND_LABELS_RU[band] ?? band;
+  let summaryRu;
+  if (attenuationDb === 0 && noiseFactor === 0) summaryRu = "погода «" + weatherLabel + "» не влияет на связь " + bandLabel;
+  else if (band === "hf" && weatherKey === "thunderstorm") summaryRu = "гроза: резкий рост атмосферных разрядных помех на КВ (" + bandLabel + ")";
+  else if (band === "satcom" && attenuationDb >= 6) summaryRu = "погода «" + weatherLabel + "»: сильное дождевое ослабление спутниковой линии " + bandLabel + " (" + r1(attenuationDb) + " дБ)";
+  else summaryRu = "погода «" + weatherLabel + "»: ослабление связи " + bandLabel + " " + r1(attenuationDb) + " дБ, дальность ×" + r3(rangeMultiplier);
+  return {
+    weatherKey,
+    weatherLabel,
+    band,
+    bandLabel,
+    attenuationDb: r1(attenuationDb),
+    rangeMultiplier: r3(rangeMultiplier),
+    qualityPenalty,
+    noiseFactor: r3(noiseFactor),
+    factor: r3(factor),
+    summaryRu,
+  };
+}
+
+/** Худшее из погодных ослаблений двух концов линии. */
+function linkWeatherAttenuation(radioA, radioB, weather) {
+  const a = computeWeatherCommsAttenuation(radioA, weather);
+  const b = computeWeatherCommsAttenuation(radioB, weather);
+  if (b.weatherKey === a.weatherKey && b.factor < a.factor) return b;
+  return a;
+}
+
+/** Погода из options / env / вложенных world|env|state. */
+function weatherFromContext(env, options) {
+  const pick = (o) => (o && typeof o === "object" ? (o.weather ?? o.weatherCondition ?? o.world?.weather ?? o.env?.weather ?? o.state?.weather) : undefined);
+  if (options && options.weather !== undefined && options.weather !== null) return options.weather;
+  const e = pick(env);
+  if (e !== undefined && e !== null) return e;
+  const o = pick(options);
+  return o ?? null;
+}
+
 // ------------------------------------------------------------------ прямая линия
 
 /**
@@ -370,10 +568,15 @@ export function evaluateDirectLink(a, b, env = {}, options = {}) {
     maxRangeM *= mul;
   }
   const reasons = [];
+  const weatherAttenuation = linkWeatherAttenuation(radioA, radioB, weatherFromContext(env, options));
+  const nominalRangeM = rangeM;
+  const nominalMaxRangeM = maxRangeM;
+  rangeM *= weatherAttenuation.rangeMultiplier;
+  maxRangeM *= weatherAttenuation.rangeMultiplier;
   let quality = 0;
   if (D <= rangeM) quality = 1 - 0.15 * (rangeM > 0 ? D / rangeM : 0);
   else if (D < maxRangeM) quality = 0.5 * (1 - (D - rangeM) / Math.max(1, maxRangeM - rangeM)) + 0.05;
-  else { quality = 0; reasons.push("вне предельной дальности радиосвязи"); }
+  else { quality = 0; reasons.push(weatherAttenuation.rangeMultiplier < 1 && D < nominalMaxRangeM ? "вне предельной дальности радиосвязи с учётом погоды" : "вне предельной дальности радиосвязи"); }
 
   const terrainImmune = radioA.terrainImmune || radioB.terrainImmune;
   let los = { checked: false, clear: true, blocked: false, minClearanceM: null, blockedAtM: null };
@@ -396,6 +599,11 @@ export function evaluateDirectLink(a, b, env = {}, options = {}) {
   }
   if (jam.effectiveLevel >= 0.8) quality = Math.min(quality, 0.1);
 
+  // Погодные потери запаса линии действуют и внутри номинальной дальности (дождь на Ku/Ka, помехи в грозу).
+  if (weatherAttenuation.rangeMultiplier < 1) quality *= weatherAttenuation.rangeMultiplier;
+  if (weatherAttenuation.noiseFactor > 0) quality *= 1 - weatherAttenuation.noiseFactor;
+  if (weatherAttenuation.qualityPenalty > 0) reasons.push(weatherAttenuation.summaryRu);
+
   quality = clamp(quality, 0, 1);
   let status = quality >= 0.55 ? "good" : quality >= 0.22 ? "degraded" : "lost";
   if (jam.effectiveLevel >= 0.8) status = "lost";
@@ -403,9 +611,14 @@ export function evaluateDirectLink(a, b, env = {}, options = {}) {
     status,
     quality: r3(quality),
     distanceM: r1(D),
-    rangeM: r1(rangeM),
-    maxRangeM: r1(maxRangeM),
+    rangeM: r1(nominalRangeM),
+    maxRangeM: r1(nominalMaxRangeM),
+    effectiveRangeM: r1(rangeM),
+    effectiveMaxRangeM: r1(maxRangeM),
     radios: [radioA.id, radioB.id],
+    weatherKey: weatherAttenuation.weatherKey,
+    weatherLabel: weatherAttenuation.weatherLabel,
+    weatherAttenuation,
     terrainImmune,
     los,
     jamming: jam,
@@ -450,7 +663,12 @@ export function evaluateCommsNetwork(units, env = {}, options = {}) {
   const relayExtra = (options.relays || []).map((h, i) => ({ ...h, id: h.id ?? ("relay_" + i), isRelay: true }));
   const all = [...(units || []), ...hqExtra, ...relayExtra].filter((u) => u && nodeAlive(u));
   const jammers = options.jammers ?? env?.jammers ?? [];
-  const result = { version: COMMS_EW_VERSION, turn, units: {}, sides: {}, logEntries };
+  const weather = weatherFromContext(env, options);
+  const weatherKey = normalizeCommsWeather(weather);
+  const result = {
+    version: COMMS_EW_VERSION, turn, units: {}, sides: {}, logEntries,
+    weatherKey, weatherLabel: COMMS_WEATHER_LABELS_RU[weatherKey],
+  };
   const sides = options.side ? [sideGroup(options.side)] : [...new Set(all.map((u) => sideGroup(u.side)).filter(Boolean))];
 
   for (const side of sides) {
@@ -462,7 +680,7 @@ export function evaluateCommsNetwork(units, env = {}, options = {}) {
     const linkOf = (i, j) => {
       const key = i < j ? i + "|" + j : j + "|" + i;
       if (!links.has(key)) {
-        links.set(key, evaluateDirectLink(nodes[i], nodes[j], env, { ...options, jammers, radioA: radios[i], radioB: radios[j] }));
+        links.set(key, evaluateDirectLink(nodes[i], nodes[j], env, { ...options, jammers, weather, radioA: radios[i], radioB: radios[j] }));
       }
       return links.get(key);
     };
@@ -518,6 +736,12 @@ export function evaluateCommsNetwork(units, env = {}, options = {}) {
         ? commands.map((c) => linkOf(c, i)).sort((x, y) => y.quality - x.quality)[0]
         : null;
       const jammed = hopLinks.some((l) => l.jamming.effectiveLevel >= 0.3) || Boolean(direct && direct.jamming.effectiveLevel >= 0.3 && status !== "ok");
+      // Погодное ослабление: худший участок маршрута (или лучшая прямая линия до КП, если маршрута нет).
+      const wxLinks = hopLinks.length ? hopLinks : (direct ? [direct] : []);
+      let wx = wxLinks.length ? wxLinks[0].weatherAttenuation : computeWeatherCommsAttenuation(radios[i], weather);
+      for (const l of wxLinks) if (l.weatherAttenuation.factor < wx.factor) wx = l.weatherAttenuation;
+      const weatherAffected = wx.qualityPenalty > 0 && !commands.includes(i) && commands.length > 0
+        && (status !== "ok" || wxLinks.some((l) => l.status !== "good"));
       const pos = toMetricPosition(n);
       const entry = {
         unitId: ids[i],
@@ -537,11 +761,16 @@ export function evaluateCommsNetwork(units, env = {}, options = {}) {
         jammed,
         directStatus: direct ? direct.status : null,
         directDistanceM: direct ? direct.distanceM : null,
-        hopLinks: hopLinks.map((l, k) => ({ from: route[k], to: route[k + 1], status: l.status, quality: l.quality, distanceM: l.distanceM, losBlocked: l.los.blocked, jamLevel: l.jamming.effectiveLevel })),
+        hopLinks: hopLinks.map((l, k) => ({ from: route[k], to: route[k + 1], status: l.status, quality: l.quality, distanceM: l.distanceM, losBlocked: l.los.blocked, jamLevel: l.jamming.effectiveLevel, weatherLabel: l.weatherLabel, weatherFactor: l.weatherAttenuation.factor })),
         reportDelayTurns: getReportDelayTurns(status),
         mgrs: mgrsOf(pos),
         reasons: status === "lost" ? (direct ? [...direct.reasons] : ["нет маршрута связи до КП"]) : [],
+        weatherKey: wx.weatherKey,
+        weatherLabel: wx.weatherLabel,
+        weatherAttenuation: wx,
+        weatherAffected,
       };
+      if (weatherAffected && !entry.reasons.some((x) => x === wx.summaryRu)) entry.reasons.push(wx.summaryRu);
       if (status === "lost" && entry.reasons.length === 0) entry.reasons.push("нет маршрута связи до КП");
       result.units[ids[i]] = entry;
     });
@@ -572,6 +801,10 @@ export function evaluateCommsNetwork(units, env = {}, options = {}) {
       if (e.jammed && (!p || !p.jammed)) {
         logEntries.push({ turn, unitId: e.unitId, side, category: "РЭБ", text: label + ": радиосвязь подавляется средствами РЭБ противника" + (e.status === "lost" ? " — связь сорвана." : " — связь неустойчива.") });
       }
+      if (e.weatherAffected && (!p || !p.weatherAffected || p.weatherKey !== e.weatherKey)) {
+        const effect = e.status === "lost" ? "связь с КП сорвана, новые приказы не доходят" : e.status === "degraded" ? "связь с КП неустойчива, донесения и приказы задерживаются" : "качество связи с КП снижено";
+        logEntries.push({ turn, unitId: e.unitId, side, category: "погода", text: label + ": погода «" + e.weatherLabel + "» ослабляет радиосвязь (" + e.weatherAttenuation.bandLabel + ") — " + effect + "." });
+      }
     }
   }
   return result;
@@ -584,6 +817,7 @@ export function evaluateStateComms(state, env = {}, options = {}) {
     mergedEnv.terrain = state.terrain;
   }
   if (!mergedEnv.jammers && Array.isArray(state?.ewJammers)) mergedEnv.jammers = state.ewJammers;
+  if (mergedEnv.weather === undefined && options.weather === undefined && state?.weather !== undefined && state?.weather !== null) mergedEnv.weather = state.weather;
   return evaluateCommsNetwork(state?.units || [], mergedEnv, {
     ...options,
     hq: options.hq ?? state?.hq ?? [],
@@ -672,15 +906,24 @@ export function issueOrderWithCommsCheck(state, unitId, order, commsState, apply
   const unit = (state?.units || []).find((u) => u.id === unitId) ?? { id: unitId };
   const check = canReceiveNewOrder(unit, commsState ?? state?.commsNetwork ?? null);
   const logEntries = [];
+  const cs = commsState ?? state?.commsNetwork ?? null;
+  const entry = commsEntryFor(unit, cs);
+  const wx = entry?.weatherAttenuation ?? null;
+  const weatherLabel = entry?.weatherLabel ?? cs?.weatherLabel ?? null;
+  const weatherNote = entry?.weatherAffected && weatherLabel ? " Причина: погода «" + weatherLabel + "» ослабляет радиосвязь" + (wx?.bandLabel ? " (" + wx.bandLabel + ")" : "") + "." : "";
+  const wxOut = { weatherLabel, weatherAttenuation: wx ? clone(wx) : null };
   if (!check.allowed) {
-    const rec = { turn: state?.turn ?? null, unitId, side: unit.side ?? null, category: "приказ", text: (unit.name ?? unitId) + ": новый приказ отклонён — нет связи с КП; выполняется прежний приказ / SOP.", details: { order: clone(order) ?? null } };
+    const rec = { turn: state?.turn ?? null, unitId, side: unit.side ?? null, category: "приказ", text: (unit.name ?? unitId) + ": новый приказ отклонён — нет связи с КП; выполняется прежний приказ / SOP." + weatherNote, details: { order: clone(order) ?? null } };
     logEntries.push(rec);
     if (state && Array.isArray(state.log)) state.log.push({ phase: "orders", ...rec });
-    return { ok: false, allowed: false, unitId, reason: check.reason, status: check.status, logEntries };
+    return { ok: false, allowed: false, unitId, reason: check.reason + weatherNote, status: check.status, ...wxOut, logEntries };
   }
   let applied = null;
   if (typeof applyFn === "function") applied = applyFn(state, unitId, order);
-  return { ok: true, allowed: true, unitId, reason: check.reason, status: check.status, delayed: check.status === "degraded", applied, logEntries };
+  if (entry?.weatherAffected && weatherLabel) {
+    logEntries.push({ turn: state?.turn ?? null, unitId, side: unit.side ?? null, category: "погода", text: (unit.name ?? unitId) + ": погода «" + weatherLabel + "» ослабляет радиосвязь" + (check.status === "degraded" ? " — приказ доводится с задержкой." : ".") });
+  }
+  return { ok: true, allowed: true, unitId, reason: check.reason, status: check.status, delayed: check.status === "degraded", applied, ...wxOut, logEntries };
 }
 
 // ------------------------------------------------------------------ донесения: Actual vs Known

@@ -393,6 +393,257 @@ test("связь + мораль: потеря связи учитывается 
   assert(["lost"].includes(z2.moraleFactors.comms) || z2.comms.status !== "lost", "фактор связи");
 });
 
+// ------------------------------------------------------------------ погодное ослабление связи
+suite("Погодное ослабление связи по диапазонам");
+
+const W = (radio, w) => C.computeWeatherCommsAttenuation(radio, w);
+
+test("погода не задана / неизвестна → clear без ослабления; русские и английские алиасы", () => {
+  for (const w of [undefined, null, "", "нечто", { condition: "???" }]) {
+    const a = W("motorola", w);
+    assertEqual(a.weatherKey, "clear");
+    assertEqual(a.rangeMultiplier, 1);
+    assertEqual(a.qualityPenalty, 0);
+    assertEqual(a.attenuationDb, 0);
+    assertEqual(a.factor, 1);
+  }
+  const alias = {
+    "ясно": "clear", clear: "clear", "пасмурно": "overcast", "облачно": "overcast", "туман": "fog", fog: "fog",
+    "густой туман": "dense_fog", "плотный туман": "dense_fog", "дождь": "rain", rain: "rain", "ливень": "heavy_rain",
+    "сильный дождь": "heavy_rain", "гроза": "thunderstorm", storm: "thunderstorm", thunderstorm: "thunderstorm",
+    "шторм": "thunderstorm", "буря": "thunderstorm", "снег": "snow", "снегопад": "snow", "сильный снегопад": "heavy_snow",
+    "мокрый снег": "heavy_snow", "мокрый снегопад": "heavy_snow", "метель": "heavy_snow",
+  };
+  for (const [k, v] of Object.entries(alias)) assertEqual(C.normalizeCommsWeather(k), v, "алиас " + k);
+  assertEqual(C.normalizeCommsWeather({ condition: "ливень" }), "heavy_rain");
+  assertEqual(C.normalizeCommsWeather({ weather: "густой туман" }), "dense_fog");
+  assertEqual(C.normalizeCommsWeather({ type: "storm" }), "thunderstorm");
+  assertEqual(C.normalizeCommsWeather({ precipitation: "мокрый снег" }), "heavy_snow");
+  assertEqual(C.normalizeCommsWeather({ condition: "rain", thunderstorm: true }), "thunderstorm");
+});
+
+test("диапазон станции определяется по профилю, id и описанию { band, freqMHz }", () => {
+  assertEqual(C.resolveRadioBand("starlink"), "satcom");
+  assertEqual(C.resolveRadioBand(C.getRadioSpec("starlink")), "satcom");
+  assertEqual(C.resolveRadioBand({ freqMHz: 14500 }), "satcom");
+  assertEqual(C.resolveRadioBand({ band: "Ku" }), "satcom");
+  assertEqual(C.resolveRadioBand({ band: "hf" }), "hf");
+  assertEqual(C.resolveRadioBand({ freqMHz: 7.1 }), "hf");
+  assertEqual(C.resolveRadioBand("КВ"), "hf");
+  assertEqual(C.resolveRadioBand("harris"), "vhf");
+  assertEqual(C.resolveRadioBand({ band: "UHF" }), "uhf");
+  assertEqual(C.resolveRadioBand("motorola"), "vhf_uhf");
+  assertEqual(C.resolveRadioBand("arahis_rf"), "vhf");
+  assertEqual(C.resolveRadioBand("tyt_dmr_rf"), "vhf_uhf");
+  assertEqual(C.resolveRadioBand("tyt"), "vhf_uhf");
+  assertEqual(C.resolveRadioBand("Арахис".toLowerCase()), "vhf");
+});
+
+test("сравнение VHF/UHF vs HF vs SATCOM: ясно, густой туман, ливень, снег, сильный снегопад, гроза", () => {
+  const vhf = "harris", uhf = { band: "uhf" }, vuhf = "motorola", hf = { band: "hf" }, sat = "starlink";
+  for (const r of [vhf, uhf, vuhf, hf, sat]) {
+    assertEqual(W(r, "ясно").factor, 1, "ясно без ослабления");
+    assertEqual(W(r, "clear").attenuationDb, 0);
+  }
+  // SATCOM: дождевое ослабление в ливень / сильный (мокрый) снегопад / грозу намного сильнее, чем у КВ и чем у SATCOM в ясную погоду/туман
+  for (const w of ["heavy_rain", "heavy_snow", "thunderstorm", "ливень", "гроза"]) {
+    const s = W(sat, w);
+    assert(s.attenuationDb > W(hf, w).attenuationDb + 5, "SATCOM rain fade " + w);
+    assert(s.factor < W(hf, w).factor, "SATCOM хуже КВ " + w);
+    assert(s.attenuationDb > W(sat, "fog").attenuationDb + 5 && s.attenuationDb > W(sat, "ясно").attenuationDb + 5, "SATCOM vs туман/ясно " + w);
+    assert(s.factor < W(vhf, w).factor, "SATCOM хуже УКВ " + w);
+  }
+  assert(W(sat, "rain").attenuationDb > W(sat, "dense_fog").attenuationDb, "SATCOM: дождь хуже тумана");
+  assert(W(sat, "dense_fog").factor > 0.85, "SATCOM почти не страдает в тумане");
+  // КВ: устойчив к ливню, густому туману, снегу; резкий всплеск помех в грозу
+  for (const w of ["heavy_rain", "dense_fog", "snow", "heavy_snow", "rain", "fog"]) {
+    assert(W(hf, w).factor > 0.9, "КВ устойчив: " + w);
+    assert(W(hf, w).factor > W(vuhf, w).factor, "КВ лучше УКВ/ДЦВ: " + w);
+  }
+  assert(W(hf, "thunderstorm").noiseFactor > W(hf, "heavy_rain").noiseFactor + 0.4, "КВ: разрядные помехи в грозу");
+  assert(W(hf, "thunderstorm").factor < 0.35, "КВ: резкая деградация в грозу");
+  assert(W(hf, "гроза").factor < W(vhf, "гроза").factor, "КВ в грозу хуже УКВ");
+  assert(/разрядн/.test(W(hf, "thunderstorm").summaryRu));
+  // УКВ/ДЦВ: умеренная деградация в дождь / густой туман / снег, заметное падение в грозу
+  for (const r of [vhf, uhf, vuhf]) {
+    for (const w of ["rain", "dense_fog", "snow", "heavy_snow"]) {
+      const a = W(r, w);
+      assert(a.factor < 0.9 && a.factor > 0.55, "УКВ/ДЦВ умеренно: " + w + " " + a.factor);
+    }
+    assert(W(r, "thunderstorm").factor < W(r, "rain").factor - 0.2, "гроза заметно хуже дождя");
+    assert(W(r, "thunderstorm").noiseFactor > W(r, "rain").noiseFactor, "атмосферные помехи в грозу");
+    assert(W(r, "heavy_rain").factor < W(r, "rain").factor, "ливень хуже дождя");
+  }
+  assert(W(uhf, "heavy_rain").factor < W(vhf, "heavy_rain").factor, "ДЦВ чувствительнее к ливню, чем УКВ");
+  assert(W(uhf, "dense_fog").factor < W(vhf, "dense_fog").factor, "ДЦВ чувствительнее к туману, чем УКВ");
+  for (const r of [vhf, hf, sat]) {
+    const a = W(r, "ливень");
+    assert(/[а-яіїє]/i.test(a.summaryRu) && /[а-яіїє]/i.test(a.weatherLabel), "русское описание");
+    assertEqual(JSON.stringify(JSON.parse(JSON.stringify(a))), JSON.stringify(a));
+  }
+});
+
+test("evaluateDirectLink: weatherAttenuation/weatherLabel, обратная совместимость без weather", () => {
+  const h = hq();
+  const u = { id: "u", side: "zsu", position: at(3000, 0) };
+  const base = C.evaluateDirectLink(h, u, {});
+  const clear = C.evaluateDirectLink(h, u, {}, { weather: "clear" });
+  const clearRu = C.evaluateDirectLink(h, u, { weather: "ясно" });
+  assertEqual(base.weatherLabel, "ясно");
+  assertEqual(base.weatherAttenuation.factor, 1);
+  const strip = (l) => JSON.stringify({ ...l, weatherKey: 0, weatherLabel: 0, weatherAttenuation: 0 });
+  assertEqual(strip(base), strip(clear));
+  assertEqual(base.quality, clearRu.quality);
+  assertEqual(base.status, "good");
+  const hr = C.evaluateDirectLink(h, u, {}, { weather: "ливень" });
+  assertEqual(hr.weatherLabel, "ливень");
+  assertEqual(hr.weatherKey, "heavy_rain");
+  assert(hr.weatherAttenuation.rangeMultiplier < 1);
+  assert(hr.effectiveRangeM < hr.rangeM, "эффективная дальность снижена");
+  assertEqual(hr.rangeM, base.rangeM, "номинальная дальность не меняется");
+  assert(hr.quality < base.quality, "ливень снижает качество");
+  assert(hr.reasons.some((x) => /ливень/.test(x)), "причина с погодой");
+});
+
+test("ливень/гроза рвут маргинальную линию: quality lost, задержка донесений, блокировка приказа, русский журнал", () => {
+  const h = hq();
+  const u = { id: "u", side: "zsu", name: "1-е отделение", position: at(7000, 0) };
+  const clear = C.evaluateCommsNetwork([h, u], {});
+  assertEqual(clear.units.u.status, "degraded");
+  assertEqual(clear.weatherLabel, "ясно");
+  assertEqual(clear.units.u.weatherLabel, "ясно");
+  assertEqual(clear.units.u.weatherAttenuation.factor, 1);
+  assertEqual(C.issueOrderWithCommsCheck({ turn: 1, units: [u] }, "u", { tacticalAction: "move" }, clear).allowed, true);
+  for (const w of ["heavy_rain", "thunderstorm", "ливень", "гроза"]) {
+    const direct = C.evaluateDirectLink(h, u, {}, { weather: w });
+    assertEqual(direct.status, "lost", "прямая линия " + w);
+    const net = C.evaluateCommsNetwork([h, u], {}, { weather: w });
+    assertEqual(net.units.u.status, "lost", "сеть " + w);
+    assert(typeof net.units.u.weatherLabel === "string" && net.units.u.weatherLabel !== "ясно");
+    assertEqual(net.weatherLabel, net.units.u.weatherLabel);
+    assert(net.units.u.weatherAttenuation.qualityPenalty > 0);
+    assertEqual(net.units.u.reportDelayTurns, null, "донесение ждёт восстановления связи");
+    assertEqual(C.canReceiveNewOrder(u, net).allowed, false);
+    const chk = C.canReceiveNewOrder(u, net);
+    void chk;
+    const state = { turn: 4, log: [], units: [{ ...u, order: { tacticalAction: "defend" } }] };
+    let applied = 0;
+    const res = C.issueOrderWithCommsCheck(state, "u", { tacticalAction: "assault" }, net, () => { applied++; });
+    assertEqual(res.allowed, false, "приказ заблокирован " + w);
+    assertEqual(applied, 0);
+    assertEqual(state.units[0].order.tacticalAction, "defend");
+    assertEqual(res.weatherLabel, net.units.u.weatherLabel);
+    assert(res.weatherAttenuation && res.weatherAttenuation.qualityPenalty > 0);
+    assert(/погода «/.test(res.reason), res.reason);
+    assert(net.logEntries.some((l) => l.category === "погода" && /погода «/.test(l.text) && /связ/.test(l.text)), "журнал погоды " + w);
+    assert(state.log.some((l) => /погода «/.test(l.text)), "журнал отказа приказа упоминает погоду");
+    for (const l of net.logEntries) assert(/[а-яіїє]/i.test(l.text));
+  }
+  // погода из env и из state (evaluateStateComms)
+  assertEqual(C.evaluateCommsNetwork([h, u], { weather: "гроза" }).units.u.status, "lost");
+  assertEqual(C.evaluateStateComms({ units: [u], hq: [h], weather: "ливень" }, {}).units.u.status, "lost");
+  assertEqual(C.evaluateStateComms({ units: [u], hq: [h] }, {}).units.u.status, "degraded");
+  // SATCOM: ливень рвёт спутниковую линию, КВ-подобная устойчивость не проверяется здесь
+  const sat = { id: "s", side: "zsu", name: "КСП", position: at(4000, 0), radioId: "starlink" };
+  const hs = { ...h, radioId: "starlink" };
+  assertEqual(C.evaluateCommsNetwork([hs, sat], {}).units.s.status, "ok");
+  const satRain = C.evaluateCommsNetwork([hs, sat], { weather: "heavy_rain" });
+  assertEqual(satRain.units.s.status, "lost");
+  assertEqual(satRain.units.s.weatherAttenuation.band, "satcom");
+});
+
+test("неустойчивая связь в непогоду: приказ проходит с задержкой, журнал отмечает погоду", () => {
+  const h = hq();
+  const u = { id: "u", side: "zsu", name: "2-е отделение", position: at(4000, 0) };
+  assertEqual(C.evaluateCommsNetwork([h, u], {}).units.u.status, "ok");
+  const net = C.evaluateCommsNetwork([h, u], { weather: "ливень" });
+  assertEqual(net.units.u.status, "degraded");
+  assertEqual(net.units.u.reportDelayTurns, 1);
+  assertEqual(net.units.u.weatherAffected, true);
+  const res = C.issueOrderWithCommsCheck({ turn: 2, log: [], units: [u] }, "u", { tacticalAction: "move" }, net);
+  assertEqual(res.allowed, true);
+  assertEqual(res.delayed, true);
+  assertEqual(res.weatherLabel, "ливень");
+  assert(res.logEntries.some((l) => /погода «ливень»/.test(l.text)));
+  const ok = C.issueOrderWithCommsCheck({ turn: 2, log: [], units: [u] }, "u", { tacticalAction: "move" }, C.evaluateCommsNetwork([h, u], {}));
+  assertEqual(ok.weatherLabel, "ясно");
+  assertEqual(ok.logEntries.length, 0);
+});
+
+// ------------------------------------------------------------------ радиостанции РФ
+suite("Штатные радиостанции РФ: «Арахис» и TYT DMR");
+
+test("справочник: arahis_rf и tyt_dmr_rf с параметрами стойкости", () => {
+  const cat = C.getCommsCatalog();
+  const ar = cat.radios.find((r) => r.id === "arahis_rf");
+  const ty = cat.radios.find((r) => r.id === "tyt_dmr_rf");
+  assert(ar && ty, "обе станции в справочнике");
+  assertEqual(ar.side, "rf");
+  assertEqual(ty.side, "rf");
+  assert(/Арахис/.test(ar.name) && /TYT/.test(ty.name));
+  assert(ar.rangeKm > ty.rangeKm && ar.maxRangeKm > ty.maxRangeKm, "Арахис дальнобойнее");
+  assert(ar.jamResistance > ty.jamResistance, "Арахис устойчивее к РЭБ");
+  assert(ar.cryptoResistance > ty.cryptoResistance, "Арахис криптостойчее");
+  assertEqual(ar.remoteKillSwitch, true);
+  assertEqual(ty.remoteKillSwitch, false);
+  assert(ty.sigintVulnerability > ar.sigintVulnerability, "TYT легче перехватывается РТР");
+});
+
+test("штатная станция РФ: линейное отделение → tyt_dmr_rf, КП/старший командир → arahis_rf, никогда motorola_dmr", () => {
+  const rf = [
+    { side: "rf" }, { side: "rf", echelon: "squad", name: "1-е отделение" }, { side: "russia", kind: "infantry" },
+    { side: "rf", kind: "btr", type: "armor" }, { side: "rf", echelon: "platoon", name: "1-й взвод" },
+  ];
+  for (const u of rf) assertEqual(C.resolveUnitRadio(u).id, "tyt_dmr_rf", JSON.stringify(u));
+  const senior = [
+    { side: "rf", isHq: true }, { side: "rf", name: "КП батальона" }, { side: "rf", kind: "hq" },
+    { side: "rf", role: "commander" }, { side: "rf", name: "командир роты" }, { side: "rf", echelon: "battalion" },
+  ];
+  for (const u of senior) assertEqual(C.resolveUnitRadio(u).id, "arahis_rf", JSON.stringify(u));
+  for (const u of [...rf, ...senior]) assert(C.resolveUnitRadio(u).id !== "motorola_dmr");
+  assertEqual(C.resolveUnitRadio({ side: "rf", radioId: "arahis" }).id, "arahis_rf");
+  assertEqual(C.resolveUnitRadio({ side: "rf", radioId: "tyt" }).id, "tyt_dmr_rf");
+  // ЗСУ без изменений
+  assertEqual(C.resolveUnitRadio({ side: "zsu" }).id, "motorola_dmr");
+  assertEqual(C.resolveUnitRadio({ side: "zsu", isHq: true }).id, "l3harris_falcon3");
+  const net = C.evaluateCommsNetwork([{ id: "rf_hq", side: "rf", isHq: true, position: at(0, 0) }, { id: "rf1", side: "rf", position: at(1500, 0) }], {});
+  assertEqual(net.units.rf_hq.radioId, "arahis_rf");
+  assertEqual(net.units.rf1.radioId, "tyt_dmr_rf");
+  assertEqual(net.units.rf1.status, "ok");
+});
+
+test("сравнение стойкости к РЭБ и погодного ослабления: arahis_rf vs tyt_dmr_rf vs motorola_dmr / l3harris_falcon3", () => {
+  const ids = ["arahis_rf", "tyt_dmr_rf", "motorola_dmr", "l3harris_falcon3"];
+  const spec = Object.fromEntries(ids.map((id) => [id, C.getRadioSpec(id)]));
+  assert(spec.arahis_rf.jamResistance > spec.motorola_dmr.jamResistance, "Арахис устойчивее Motorola к РЭБ");
+  assert(spec.arahis_rf.jamResistance < spec.l3harris_falcon3.jamResistance, "Harris с ППРЧ — верхняя планка");
+  assert(spec.tyt_dmr_rf.jamResistance < spec.motorola_dmr.jamResistance, "TYT слабее Motorola к РЭБ");
+  const h = hq();
+  // слабая переносная РЭБ, чтобы уровень подавления не упирался в потолок; обе стороны линии — одна и та же станция
+  const jam = { id: "ew1", side: "rf", typeId: "rp377_lesochek", position: at(1500, 150) };
+  const lvl = (id) => C.evaluateDirectLink({ ...h, radioId: id }, { id: "u", side: "zsu", position: at(1500, 0), radioId: id }, { jammers: [jam] });
+  const jamLvl = Object.fromEntries(ids.map((id) => [id, lvl(id)]));
+  assert(jamLvl.tyt_dmr_rf.jamming.effectiveLevel > jamLvl.motorola_dmr.jamming.effectiveLevel, "TYT подавляется сильнее Motorola");
+  assert(jamLvl.arahis_rf.jamming.effectiveLevel < jamLvl.motorola_dmr.jamming.effectiveLevel, "Арахис подавляется слабее Motorola");
+  assert(jamLvl.l3harris_falcon3.jamming.effectiveLevel < jamLvl.arahis_rf.jamming.effectiveLevel, "Harris подавляется слабее всех");
+  assert(jamLvl.arahis_rf.quality > jamLvl.tyt_dmr_rf.quality, "качество под РЭБ");
+  // дальность: TYT — самая короткая
+  assert(spec.tyt_dmr_rf.rangeM < spec.motorola_dmr.rangeM && spec.motorola_dmr.rangeM < spec.arahis_rf.rangeM);
+  const far = C.evaluateCommsNetwork([{ id: "rf_hq", side: "rf", isHq: true, position: at(0, 0) }, { id: "rf1", side: "rf", position: at(9000, 0) }], {});
+  assertEqual(far.units.rf1.status, "lost", "TYT отделения на 9 км не достаёт до КП");
+  // погода: обе станции РФ распознаются и относятся к УКВ/ДЦВ
+  for (const w of ["clear", "dense_fog", "heavy_rain", "snow", "heavy_snow", "thunderstorm", "гроза", "ливень"]) {
+    const a = W("arahis_rf", w), t = W("tyt_dmr_rf", w);
+    assert(["vhf", "uhf", "vhf_uhf"].includes(a.band) && ["vhf", "uhf", "vhf_uhf"].includes(t.band), "диапазон " + w);
+    assertEqual(a.weatherKey, t.weatherKey);
+    assert(a.factor <= 1 && t.factor <= 1);
+    assert(a.factor >= W("starlink", w).factor || w === "dense_fog" || w === "clear", "SATCOM в осадках хуже наземных УКВ " + w);
+  }
+  assertEqual(W("arahis_rf", "ясно").factor, 1);
+  assert(W("tyt_dmr_rf", "thunderstorm").factor < W("tyt_dmr_rf", "rain").factor);
+  assert(W("arahis_rf", "heavy_rain").factor > W({ band: "hf" }, "thunderstorm").factor);
+});
+
 // ------------------------------------------------------------------ статистика и инварианты
 suite("Статистика и инварианты");
 

@@ -179,6 +179,96 @@
       "bandwidthMbps": 100,
       "note": "Работает только на стационарных/развёрнутых позициях (арта, пункты БПЛА, КСП).",
       "factStatus": "подтверждено"
+    },
+    {
+      "id": "arahis_rf",
+      "name": "«Арахис» (военная шифрованная радиостанция старших эшелонов РФ)",
+      "category": "radio",
+      "side": "rf",
+      "echelons": [
+        "cp",
+        "senior_command"
+      ],
+      "echelonLabels": [
+        "КСП/КП",
+        "старшие командиры"
+      ],
+      "deployment": "mobile",
+      "standard": "Военная цифровая УКВ-радиостанция с шифрованием и ППРЧ",
+      "frequencyBandsMHz": [
+        [
+          30,
+          108
+        ],
+        [
+          146,
+          174
+        ]
+      ],
+      "txPowerW": {
+        "handheld": 4,
+        "vehicle": 40,
+        "nominal": 10
+      },
+      "rangeKm": 12,
+      "maxRangeKm": 30,
+      "passive": false,
+      "emissionPowerW": 10,
+      "fhss": true,
+      "hasAes256": true,
+      "encryption": "Военное шифрование (стойкое)",
+      "jamResistance": 0.75,
+      "cryptoResistance": 0.9,
+      "remoteKillSwitch": true,
+      "remoteRekeying": true,
+      "sigintVulnerability": 0.2,
+      "bandwidthMbps": 0.064,
+      "note": "Штатная радиостанция КП и старших командиров РФ; поддерживает дистанционную блокировку и смену ключей.",
+      "factStatus": "допущение"
+    },
+    {
+      "id": "tyt_dmr_rf",
+      "name": "TYT MD-380 / MD-UV390 (китайская коммерческая DMR)",
+      "category": "radio",
+      "side": "rf",
+      "echelons": [
+        "squad"
+      ],
+      "echelonLabels": [
+        "линейные отделения"
+      ],
+      "deployment": "mobile",
+      "standard": "DMR Tier II (коммерческая)",
+      "frequencyBandsMHz": [
+        [
+          136,
+          174
+        ],
+        [
+          400,
+          480
+        ]
+      ],
+      "txPowerW": {
+        "min": 1,
+        "max": 5,
+        "nominal": 4
+      },
+      "rangeKm": 3.5,
+      "maxRangeKm": 8,
+      "passive": false,
+      "emissionPowerW": 4,
+      "fhss": false,
+      "hasAes256": false,
+      "encryption": "Базовое скремблирование / слабое шифрование DMR (часто открытый канал)",
+      "jamResistance": 0.1,
+      "cryptoResistance": 0.15,
+      "remoteKillSwitch": false,
+      "remoteRekeying": false,
+      "sigintVulnerability": 0.85,
+      "bandwidthMbps": 0.0096,
+      "note": "Массовая коммерческая радиостанция линейных отделений РФ; легко перехватывается средствами РТР.",
+      "factStatus": "допущение"
     }
   ],
   "ew": [
