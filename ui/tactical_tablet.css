@@ -2667,3 +2667,16 @@ body.tactical-tablet-ui.in-battle #info { z-index: 34 !important; }
   .tt-unit-sheet.expanded .tt-sym { height: 28px; width: 38px; }
   .tt-unit-sheet.expanded .tt-head { align-self: start; }
 }
+
+/* ===== Universal iOS Safari modal/drawer touch-scroll & pointer-events ===== */
+.tt-aar-modal, .tt-drawer, .tp-modal, .qb-modal, .tp-fire-card, .tp-replay-bar, .tp-hint, .tt-unit-sheet {
+  pointer-events: auto;
+}
+.tp-body, .tt-aar-body, .tt-drawer-body, .qb-body, #ttLogDrawer .tt-drawer-body.tt-log, #ttLogDrawer[data-log-tab="history"] .tt-history-box {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
