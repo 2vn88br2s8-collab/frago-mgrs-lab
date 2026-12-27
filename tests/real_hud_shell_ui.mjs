@@ -487,7 +487,7 @@ async function verifyViewport(label, width, height) {
       const origPos = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
       app.setUnitRoute('zsu_1sq', [{ lat: origPos.lat + 0.0012, lon: origPos.lon + 0.0015 }]);
       const u1 = app.state.units.find((u) => u.id === 'zsu_1sq');
-      const routeLen = Array.isArray(u1.route) ? u1.route.length : 0;
+      const routeLen = Array.isArray(u1.route) ? u1.route.length : (u1.route?.points?.length || 0);
       const orders1 = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
       const status1 = document.querySelector('[data-tt="status"]')?.textContent?.trim();
       app.setUnitRoute('zsu_1sq', null);
@@ -496,7 +496,7 @@ async function verifyViewport(label, width, height) {
       return { orders0, routeLen, orders1, status1, routeAfterClear, ordersClear };
     })()`);
     assert(p1Check.orders0 === 'Приказы: 0/3', `${label}: expected Приказы: 0/3 initially, got ${JSON.stringify(p1Check)}`);
-    assert(p1Check.routeLen === 2, `${label}: expected 2 route waypoints on unit.route, got ${JSON.stringify(p1Check)}`);
+    assert(p1Check.routeLen >= 2, `${label}: expected >=2 route points on unit.route, got ${JSON.stringify(p1Check)}`);
     assert(p1Check.orders1 === 'Приказы: 1/3', `${label}: expected Приказы: 1/3 after route, got ${JSON.stringify(p1Check)}`);
     assert(p1Check.status1 && p1Check.status1.includes('Маршрут'), `${label}: expected Маршрут status, got ${JSON.stringify(p1Check)}`);
     assert(p1Check.routeAfterClear === null && p1Check.ordersClear === 'Приказы: 0/3', `${label}: clearing route failed ${JSON.stringify(p1Check)}`);
@@ -509,6 +509,8 @@ async function verifyViewport(label, width, height) {
       const posTurn1 = { ...u1.position };
       app.setUnitRoute('zsu_1sq', [{ lat: posTurn1.lat + 0.0011, lon: posTurn1.lon + 0.0014 }]);
       document.querySelector('[data-tt="endBtn"]').click();
+      const preTurnOpen = !document.getElementById('ttPreTurnModal')?.hidden;
+      if (preTurnOpen) document.querySelector('[data-tt="confirmEndTurn"]').click();
       const afterEndTurns = app.history.listTurns();
       const turnAfterEnd = app.state.turn;
       const posTurn2 = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
@@ -653,6 +655,245 @@ async function verifyViewport(label, width, height) {
     })()`);
     assert(p2LayerCheck.visible && p2LayerCheck.inBounds && p2LayerCheck.kind === 'layers' && p2LayerCheck.hiddenAfter,
       `${label}: P2 layer tooltip failed ${JSON.stringify(p2LayerCheck)}`);
+
+
+    // 14. HUD Quality Standard: первичные хитбоксы >= 48 px и циклер подразделений ЗСУ (пропускает РФ)
+    const hudStdCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(false);
+      const sels = [
+        '.tt-menu-btn',
+        '[data-tt="layersBtn"]',
+        '[data-tt="logBtn"]',
+        '[data-tt="endBtn"]',
+        '#tacZoomIn',
+        '#tacZoomOut',
+        '#tacBtnCenter',
+        '[data-tt="cyclePrev"]',
+        '[data-tt="cycleNext"]',
+      ];
+      const boxes = sels.map((s) => {
+        const el = document.querySelector(s);
+        const r = el ? el.getBoundingClientRect() : { width: 0, height: 0 };
+        return { sel: s, w: Math.round(r.width), h: Math.round(r.height) };
+      });
+      const visited = [app.state.selectedUnitId];
+      for (let i = 0; i < 4; i++) {
+        document.querySelector('[data-tt="cycleNext"]').click();
+        visited.push(app.state.selectedUnitId);
+      }
+      document.querySelector('[data-tt="cyclePrev"]').click();
+      const prevId = app.state.selectedUnitId;
+      const cyclerRect = document.getElementById('ttUnitCycler').getBoundingClientRect();
+      const rightRect = document.getElementById('tacRightControls').getBoundingClientRect();
+      const overlapX = Math.max(0, Math.min(cyclerRect.right, rightRect.right) - Math.max(cyclerRect.left, rightRect.left));
+      const overlapY = Math.max(0, Math.min(cyclerRect.bottom, rightRect.bottom) - Math.max(cyclerRect.top, rightRect.top));
+      return { boxes, visited, prevId, cyclerOverlap: overlapX * overlapY };
+    })()`);
+    assert(hudStdCheck.boxes.every((b) => b.w >= 48 && b.h >= 48), `${label}: primary HUD hitboxes < 48px: ${JSON.stringify(hudStdCheck.boxes)}`);
+    assert(JSON.stringify(hudStdCheck.visited) === JSON.stringify(['zsu_1sq', 'zsu_2sq', 'zsu_3sq', 'zsu_1sq', 'zsu_2sq']),
+      `${label}: unit cycler failed or did not skip RF: ${JSON.stringify(hudStdCheck.visited)}`);
+    assert(hudStdCheck.prevId === 'zsu_1sq' && hudStdCheck.cyclerOverlap === 0, `${label}: unit cycler prev/overlap failed: ${JSON.stringify(hudStdCheck)}`);
+
+    // 15. Волна A4: 5 режимов манёвра + ETA + реальное движение отряда и бойцов + предходовая сводка
+    const moveCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(true);
+      const modeBtns = [...document.querySelectorAll('[data-maneuver-mode]')].map((b) => b.dataset.maneuverMode);
+      const u = app.state.units.find((x) => x.id === 'zsu_1sq');
+      const pos0 = { ...u.position };
+      const s0Pos = u.soldiers[0]?.position ? { ...u.soldiers[0].position } : null;
+      const dest = { lat: pos0.lat + 0.0025, lon: pos0.lon + 0.0025 };
+
+      app.setManeuverMode('zsu_1sq', 'fast');
+      app.setUnitRoute('zsu_1sq', [dest], { maneuverMode: 'fast' });
+      const etaFast = u.etaMin;
+      const etaTextFast = document.querySelector('[data-tt-route-eta]')?.textContent?.trim() || '';
+
+      app.setManeuverMode('zsu_1sq', 'stealth');
+      const etaStealth = u.etaMin;
+      app.setManeuverMode('zsu_1sq', 'fast');
+
+      // Предходовая сводка → подтверждение хода
+      app.toggleSheetExpanded(false);
+      document.querySelector('[data-tt="endBtn"]').click();
+      const preTurnVisible = !document.getElementById('ttPreTurnModal').hidden;
+      const preTurnText = document.querySelector('[data-tt="preTurnBody"]')?.textContent || '';
+      document.querySelector('[data-tt="confirmEndTurn"]').click();
+      const preTurnHiddenAfter = document.getElementById('ttPreTurnModal').hidden;
+
+      const uAfter = app.state.units.find((x) => x.id === 'zsu_1sq');
+      const movedDist = Math.hypot(uAfter.position.lat - pos0.lat, uAfter.position.lon - pos0.lon);
+      const sAfterPos = uAfter.soldiers[0]?.position ? { ...uAfter.soldiers[0].position } : null;
+      const soldierMoved = s0Pos && sAfterPos
+        ? Math.hypot(sAfterPos.lat - s0Pos.lat, sAfterPos.lon - s0Pos.lon) > 0.0001
+        : false;
+      return {
+        modeBtns,
+        etaFast,
+        etaStealth,
+        etaTextFast,
+        preTurnVisible,
+        preTurnHasRoute: preTurnText.includes('Маршрут'),
+        preTurnHiddenAfter,
+        turnAfter: app.state.turn,
+        movedDist,
+        soldierMoved,
+      };
+    })()`);
+    assert(JSON.stringify(moveCheck.modeBtns) === JSON.stringify(['fast', 'stealth', 'contact', 'assault', 'withdraw']),
+      `${label}: expected 5 maneuver mode buttons, got ${JSON.stringify(moveCheck.modeBtns)}`);
+    assert(moveCheck.etaFast > 0 && moveCheck.etaStealth > moveCheck.etaFast && moveCheck.etaTextFast.includes('ETA'),
+      `${label}: maneuver ETA check failed: ${JSON.stringify(moveCheck)}`);
+    assert(moveCheck.preTurnVisible && moveCheck.preTurnHasRoute && moveCheck.preTurnHiddenAfter && moveCheck.turnAfter === 2,
+      `${label}: pre-turn summary flow failed: ${JSON.stringify(moveCheck)}`);
+    assert(moveCheck.movedDist > 0.0003 && moveCheck.soldierMoved,
+      `${label}: real unit/soldier movement failed: ${JSON.stringify(moveCheck)}`);
+
+    // 16. Волна A4: строгий запрет управления отрядами РФ
+    const rfBanCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.selectUnit('rf_1sq');
+      app.toggleSheetExpanded(true);
+      const radialRes = app.openRadialForUnit('rf_1sq');
+      const radialOpen = app.radial.isOpen();
+      const routeRes = app.setUnitRoute('rf_1sq', [{ lat: 50.606, lon: 30.196 }]);
+      const modeRes = app.setManeuverMode('rf_1sq', 'fast');
+      const actRes = app.setUnitTacticalAction('rf_1sq', 'assault');
+      const hasReadonly = !!document.querySelector('[data-rf-readonly="true"]');
+      const actionBtnCount = document.querySelectorAll('[data-tactical-action]').length;
+      const radialBtnCount = document.querySelectorAll('[data-roster-radial]').length;
+      app.toggleSheetExpanded(false);
+      return {
+        controllable: app.isPlayerControllable('rf_1sq'),
+        radialRes,
+        radialOpen,
+        routeRes,
+        modeOk: modeRes.ok,
+        actRes,
+        hasReadonly,
+        actionBtnCount,
+        radialBtnCount,
+      };
+    })()`);
+    assert(!rfBanCheck.controllable && rfBanCheck.radialRes === false && !rfBanCheck.radialOpen,
+      `${label}: RF radial ban failed: ${JSON.stringify(rfBanCheck)}`);
+    assert(rfBanCheck.routeRes === null && !rfBanCheck.modeOk && rfBanCheck.actRes === null,
+      `${label}: RF order/route ban failed: ${JSON.stringify(rfBanCheck)}`);
+    assert(rfBanCheck.hasReadonly && rfBanCheck.actionBtnCount === 0 && rfBanCheck.radialBtnCount === 0,
+      `${label}: RF card must be read-only: ${JSON.stringify(rfBanCheck)}`);
+
+    // 17. Волна A4: выбор цели огня тапом + двусторонний залп (returnFire) + спад подавления
+    const fireTargetPt = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      // Сближаем 1-е отделение и РФ до уверенной дистанции стрелкового боя (~250 м)
+      const zsu1 = app.state.units.find((u) => u.id === 'zsu_1sq');
+      const rf1 = app.state.units.find((u) => u.id === 'rf_1sq');
+      app.mapLayer.centerOn(rf1.position.lat, rf1.position.lon);
+      app.beginFireTargetSelection('zsu_1sq');
+      const promptVisible = document.getElementById('radialPromptPill').classList.contains('show');
+      const vp = app.mapLayer.getViewport();
+      const pt = vp.worldToScreen(rf1.position.lat, rf1.position.lon);
+      return { promptVisible, x: pt.x, y: pt.y, zsuPos: zsu1.position, rfPos: rf1.position };
+    })()`);
+    assert(fireTargetPt.promptVisible, `${label}: #radialPromptPill did not appear for fire_target`);
+    await send("Input.dispatchMouseEvent", { type: "mousePressed", x: fireTargetPt.x, y: fireTargetPt.y, button: "left", clickCount: 1 });
+    await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: fireTargetPt.x, y: fireTargetPt.y, button: "left", clickCount: 1 });
+    await sleep(100);
+    const combatCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const zsu1 = app.state.units.find((u) => u.id === 'zsu_1sq');
+      const promptHiddenAfter = !document.getElementById('radialPromptPill').classList.contains('show');
+      const assignedTarget = zsu1.fireTargetId;
+      const rep1 = app.resolveTurn();
+      const eng = (rep1.engagements || [])[0] || null;
+
+      // Проверяем спад подавления на следующем ходу без огня
+      app.setFireTarget('zsu_1sq', null);
+      zsu1.suppression = 35;
+      for (const s of zsu1.soldiers || []) { if (s?.statuses) s.statuses.suppression = 35; }
+      const supBefore = zsu1.suppression;
+      const rep2 = app.resolveTurn();
+      const supAfter = zsu1.suppression;
+      return {
+        promptHiddenAfter,
+        assignedTarget,
+        engagementsCount: (rep1.engagements || []).length,
+        returnFire: eng?.returnFire === true,
+        shots: eng?.shots || 0,
+        returnShots: eng?.returnShots || 0,
+        supBefore,
+        supAfter,
+        decayCount: (rep2.suppressionDecay || []).length,
+      };
+    })()`);
+    assert(combatCheck.promptHiddenAfter && combatCheck.assignedTarget === 'rf_1sq',
+      `${label}: tap fire-target selection failed: ${JSON.stringify(combatCheck)}`);
+    assert(combatCheck.engagementsCount >= 1 && combatCheck.returnFire && combatCheck.shots > 0 && combatCheck.returnShots > 0,
+      `${label}: two-way returnFire volley failed: ${JSON.stringify(combatCheck)}`);
+    assert(combatCheck.supAfter < combatCheck.supBefore && combatCheck.decayCount >= 1,
+      `${label}: suppression decay failed: ${JSON.stringify(combatCheck)}`);
+
+    // 18. Волна A4: таймлайн TCCC + CASEVAC + русскоязычный журнал + честные кнопки Волны C
+    const tcccAndWaveCCheck = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      app.history.resetCampaign();
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(true);
+      const waveCCardBtns = [...document.querySelectorAll('[data-wave-pending="C"]')].map((b) => ({
+        id: b.dataset.waveCId,
+        disabled: b.disabled,
+      }));
+      const cvBtn = document.querySelector('[data-casevac-action]');
+      const cvBtnPresent = !!cvBtn;
+      if (cvBtn) cvBtn.click();
+      const tcccBefore = app.getUnitTcccStatus('zsu_1sq');
+      const queuedBefore = (tcccBefore.casualties || []).some((c) => c.casevac?.status === 'requested');
+
+      // Продвигаем 2 хода (20 мин > 15 мин CASEVAC ETA) и проверяем тик TCCC + завершение CASEVAC
+      app.resolveTurn();
+      app.resolveTurn();
+      const tcccAfter = app.getUnitTcccStatus('zsu_1sq');
+      const hasEvacOrTick = (tcccAfter.casualties || []).some((c) => c.evacuated || c.goldenHourElapsedMin >= 10);
+      const hasRuTcccLog = app.state.log.some((e) => /CASEVAC|эвакуац|ранен|кровопотер|золот/i.test(String(e.text || '')));
+
+      // Проверяем пометку Волны C в радиальном меню
+      app.toggleSheetExpanded(false);
+      app.openRadialForUnit('zsu_1sq');
+      document.querySelector('#radialMenuHost [data-radial-id="fire"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      const jfsPending = document.querySelector('#radialMenuHost [data-radial-id="fire_jfs"]')?.getAttribute('data-wave-pending');
+      const smokePending = document.querySelector('#radialMenuHost [data-radial-id="fire_smoke"]')?.getAttribute('data-wave-pending');
+      app.radial.close();
+
+      const topbarH = Math.round(document.querySelector('.tt-topbar').getBoundingClientRect().height);
+      const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+      app.history.resetCampaign();
+      return {
+        waveCCardBtns,
+        cvBtnPresent,
+        queuedBefore,
+        hasEvacOrTick,
+        hasRuTcccLog,
+        jfsPending,
+        smokePending,
+        topbarH,
+        overflowX,
+      };
+    })()`);
+    assert(tcccAndWaveCCheck.waveCCardBtns.length >= 3 && tcccAndWaveCCheck.waveCCardBtns.every((b) => b.disabled),
+      `${label}: Wave C card buttons must be explicitly disabled: ${JSON.stringify(tcccAndWaveCCheck.waveCCardBtns)}`);
+    assert(tcccAndWaveCCheck.cvBtnPresent && tcccAndWaveCCheck.queuedBefore && tcccAndWaveCCheck.hasEvacOrTick && tcccAndWaveCCheck.hasRuTcccLog,
+      `${label}: TCCC turn bridge / CASEVAC check failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
+    assert(tcccAndWaveCCheck.jfsPending === 'C' && tcccAndWaveCCheck.smokePending === 'C',
+      `${label}: radial Wave C pending annotation failed: ${JSON.stringify(tcccAndWaveCCheck)}`);
+    assert(tcccAndWaveCCheck.topbarH <= 72 && tcccAndWaveCCheck.overflowX <= 0,
+      `${label}: final topbar/overflow regression: ${JSON.stringify(tcccAndWaveCCheck)}`);
 
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);

@@ -118,6 +118,31 @@
     <div class="tt-details" data-tt="details"></div>
   </section>
 
+  <div class="tt-unit-cycler" id="ttUnitCycler" data-tt="cycler" role="group" aria-label="Циклер подразделений ЗСУ">
+    <button type="button" class="tt-cycler-btn" data-tt="cyclePrev" aria-label="Предыдущий отряд ЗСУ" title="Предыдущий отряд">‹</button>
+    <span class="tt-cycler-label" data-tt="cycleLabel">1/3 · 1-е отд.</span>
+    <button type="button" class="tt-cycler-btn" data-tt="cycleNext" aria-label="Следующий отряд ЗСУ" title="Следующий отряд">›</button>
+  </div>
+
+  <div class="tt-victory-banner" id="ttVictoryBanner" data-tt="victoryBanner" role="status" aria-live="polite" hidden>
+    <span data-tt="victoryText"></span>
+    <button type="button" class="tt-victory-close" data-tt="victoryClose" aria-label="Скрыть баннер">✕</button>
+  </div>
+
+  <section class="tt-preturn-modal" id="ttPreTurnModal" data-tt="preTurnModal" role="dialog" aria-modal="true" aria-label="Сводка перед ходом" hidden>
+    <div class="tt-preturn-card">
+      <div class="tt-drawer-head">
+        <span data-tt="preTurnTitle">Сводка перед ходом</span>
+        <button class="tt-drawer-close" type="button" data-tt="cancelEndTurn" aria-label="Закрыть">✕</button>
+      </div>
+      <div class="tt-preturn-body" data-tt="preTurnBody"></div>
+      <div class="tt-preturn-actions">
+        <button type="button" class="tt-btn" data-tt="cancelEndTurnBtn">Отмена</button>
+        <button type="button" class="tt-btn primary" data-tt="confirmEndTurn">Выполнить ход</button>
+      </div>
+    </div>
+  </section>
+
   <div class="tt-empty-hint" data-tt="empty" hidden>Отряд не выбран · коснитесь знака на карте</div>
 </div>
 

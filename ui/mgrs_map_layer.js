@@ -24,7 +24,7 @@ const TAP_SLOP_MOUSE_PX = 6;
 const TAP_SLOP_TOUCH_PX = 10;
 const LONG_PRESS_MS = 450;
 const MOUSE_HIT_RADIUS_PX = 24;
-export const TOUCH_HIT_RADIUS_PX = 44;
+export const TOUCH_HIT_RADIUS_PX = 48;
 
 const DEFAULT_CENTER = { lat: 50.6035, lon: 30.1919 };
 
@@ -158,7 +158,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let routeResult = null; // результат src/mgrs_pathfinding.js
   let routeRequest = null; // исходный запрос (препятствия для отрисовки)
   let routeWaypoints = []; // промежуточные точки пользователя
-  let routeSideExplicit = null; // явно заданная сторона маршрута ("zsu" | "rf") или null
+  let routeSideExplicit = null;
+  let activeRouteMeta = null; // явно заданная сторона маршрута ("zsu" | "rf") или null
 
   // LOS: один луч или несколько.
   let losRay = null;
@@ -901,6 +902,25 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     // Стрелки направления поверх линии и маркеров.
     if (pts.length >= 2) drawRouteArrows(pts, sideColor);
+    if (pts.length >= 2 && activeRouteMeta && activeRouteMeta.etaLabel) {
+      const sg = pts[pts.length - 1];
+      const lbl = activeRouteMeta.modeLabel
+        ? activeRouteMeta.modeLabel + " · " + activeRouteMeta.etaLabel
+        : activeRouteMeta.etaLabel;
+      ctx.font = "700 11px system-ui, -apple-system, sans-serif";
+      const tw = ctx.measureText(lbl).width;
+      const bx = Math.max(8, Math.min(width - tw - 18, sg.x + 10));
+      const by = Math.max(76, Math.min(height - 30, sg.y - 22));
+      ctx.fillStyle = "rgba(11, 17, 26, 0.92)";
+      ctx.strokeStyle = sideColor;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.rect(bx, by, tw + 12, 20);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#e6edf3";
+      ctx.fillText(lbl, bx + 6, by + 14);
+    }
     ctx.restore();
 
     const anchorIdx = Math.floor(pts.length / 2);
@@ -995,6 +1015,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
       activeRoute = normalizeRoutePoints(points);
     }
     routeSideExplicit = sideFromSource(opts) ?? objSide;
+    activeRouteMeta = opts && (opts.etaLabel || opts.modeLabel) ? { etaLabel: opts.etaLabel || null, modeLabel: opts.modeLabel || null } : null;
     render(lastState);
   }
 

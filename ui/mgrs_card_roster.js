@@ -174,8 +174,10 @@ function filled(v) {
 
 function actionKeyOf(unit) {
   const o = unit?.order;
-  const raw = unit?.tacticalAction ?? unit?.action
-    ?? (typeof o === "string" ? o : (o && typeof o === "object" ? (o.tacticalAction ?? o.action ?? o.type ?? o.kind) : null));
+  const hasExplicitAction = unit && Object.prototype.hasOwnProperty.call(unit, "tacticalAction");
+  const raw = hasExplicitAction
+    ? unit.tacticalAction
+    : (unit?.action ?? (typeof o === "string" ? o : (o && typeof o === "object" ? (o.tacticalAction ?? o.action ?? o.type ?? o.kind) : null)));
   if (raw == null) return null;
   const k = String(raw).trim().toLowerCase();
   return k && k !== "none" && k !== "null" ? k : null;
@@ -467,6 +469,19 @@ const BTN_DISABLED = "opacity:.45;cursor:not-allowed";
  * @param {object} state
  * @param {object} [callbacks] { onMedicalAction(unitId, soldierId, actionId), onOpenRadial(unitId) }
  */
+const MANEUVER_MODE_BUTTONS = [
+  { id: "fast", label: "Быстро" },
+  { id: "stealth", label: "Скрытно" },
+  { id: "contact", label: "Контакт" },
+  { id: "assault", label: "Штурм" },
+  { id: "withdraw", label: "Отход" },
+];
+const WAVE_C_PENDING_BUTTONS = [
+  { id: "fire_jfs", label: "ОВгП (Волна C)" },
+  { id: "fire_smoke", label: "Дымы (Волна C)" },
+  { id: "def_mines", label: "Инженерка / Мины (Волна C)" },
+];
+
 export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
   if (!container || !unit) return;
   callbacks = callbacks || {};
@@ -503,6 +518,10 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
         : bleeding.some((w) => w.bleeding === "controlled") ? "controlled" : null;
     const tourniquet = wounds.some((w) => w.tourniquetApplied);
 
+    const casevacInfo = s?.tccc?.casevac || null;
+    const isEvacuated = Boolean(s?.evacuated || s?.tccc?.casualty?.evacuated);
+    const casevacQueued = Boolean(casevacInfo && casevacInfo.status === "requested");
+    const ghRem = num(s?.goldenHourRemainingMin);
     const openIfak = wounds.some((w) => !w.ifakApplied);
     const openCls = wounds.some((w) => !w.clsApplied);
     const ifakEnabled = !dead && wounds.length > 0 && openIfak && ifakHasSupplies(s);
@@ -527,12 +546,15 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
             ${aidText ? `<span class="mgrs-med-badge ${aidReceived ? "ok" : "warn"}" data-aid-badge="${aidReceived ? "yes" : "no"}">${esc(aidText)}</span>` : ""}
             ${worstBleed && !dead ? `<span class="mgrs-med-badge ${worstBleed === "massive" ? "crit" : "warn"}" data-bleeding="${esc(worstBleed)}">Кровотечение: ${esc(BLEED_RU[worstBleed] || worstBleed)}</span>` : ""}
             ${tourniquet ? '<span class="mgrs-med-badge ok" data-tourniquet="yes">Жгут</span>' : ""}
+            ${!dead && wounds.length > 0 && ghRem != null ? `<span class="mgrs-med-badge ${ghRem <= 15 ? "crit" : "warn"}" data-golden-hour="${Math.round(ghRem)}">ЗЧ: ${Math.round(ghRem)} мин</span>` : ""}
+            ${isEvacuated ? '<span class="mgrs-med-badge ok" data-casevac-status="completed">CASEVAC завершён</span>' : (casevacQueued ? `<span class="mgrs-med-badge warn" data-casevac-status="requested">CASEVAC: ${Math.round(casevacInfo.etaRemainingMin ?? casevacInfo.etaMinutes ?? 15)} мин</span>` : "")}
           </div>
           ${woundDetails.length > 1 ? `<small class="mgrs-wound-list">Ранения: ${esc(woundDetails.join("; "))}</small>` : ""}
         </div>
         <div class="mgrs-soldier-actions" style="display:flex;flex-wrap:wrap;gap:6px;flex:0 0 auto">
           <button type="button" class="mgrs-ifak-btn" data-med-action="ifak" data-unit-id="${esc(unit.id)}" data-soldier-id="${esc(s.id)}" title="${esc(ifakTitle)}" aria-label="IFAK: ${esc(s.fullName || s.id)}" style="${BTN_BASE};border:1px solid #38bdf8;background:rgba(56,189,248,0.18);color:#e0f2fe;${ifakEnabled ? "" : BTN_DISABLED}"${ifakEnabled ? "" : " disabled"}>IFAK</button>
           <button type="button" class="mgrs-cls-btn" data-med-action="cls" data-unit-id="${esc(unit.id)}" data-soldier-id="${esc(s.id)}" data-charges="${charges}/${maxCharges}" title="${esc(clsTitle)}" aria-label="CLS ${charges}/${maxCharges}: ${esc(s.fullName || s.id)}" style="${BTN_BASE};border:1px solid #34d399;background:rgba(52,211,153,0.16);color:#d1fae5;${clsEnabled ? "" : BTN_DISABLED}"${clsEnabled ? "" : " disabled"}>CLS <span class="mgrs-cls-charges">${charges}/${maxCharges}</span></button>
+          ${!dead && wounds.length > 0 && !isEvacuated && typeof callbacks.onRequestCasevac === "function" ? `<button type="button" class="mgrs-casevac-btn" data-casevac-action="${esc(s.id)}" data-unit-id="${esc(unit.id)}"${casevacQueued ? " disabled" : ""} title="${casevacQueued ? "CASEVAC уже запрошен" : "Запросить эвакуацию CASEVAC"}">${casevacQueued ? "CASEVAC…" : "CASEVAC"}</button>` : ""}
         </div>
       </div>
     `;
@@ -585,13 +607,47 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
         <div class="mgrs-meta-line">MGRS: <b>${esc(unit.mgrs || "—")}</b></div>
         <div class="mgrs-meta-line">Грунт: <b>${esc(unit.soilLabel || "суглинок")}</b> · Подавление: <b>${clampPct(unit.suppression)}%</b></div>
         <div class="mgrs-meta-line mgrs-cls-summary" data-cls-charges="${charges}/${maxCharges}">Санинструктор: <b>${esc(medicLabel || "нет")}</b> · CLS bag: <b>${medic ? `${charges}/${maxCharges}` : "—"}</b></div>
-        ${activeActionObj ? `<div class="mgrs-active-action" data-active-action="${esc(activeActionObj.key)}"><span class="mgrs-action-icon" aria-hidden="true">${actionSvg(activeActionObj.key, unit, 22)}</span><span>Текущая задача: <b>${esc(activeActionObj.label)}</b></span></div>` : ""}
-        <div class="mgrs-action-grid" role="group" aria-label="Тактические действия">${actionButtonsHtml}</div>
-        ${ambushSectorHtml}
-        ${obsSectorHtml}
-        <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="tt-btn primary" data-roster-radial="${esc(unit.id)}" style="min-height:44px;padding:0 12px">Радиальное меню приказов</button>
-        </div>
+        ${(() => {
+          const controllable = typeof callbacks.isControllable === "function"
+            ? callbacks.isControllable(unit)
+            : String(unit.side || "").toLowerCase() !== "rf";
+          if (!controllable) {
+            return `<div class="mgrs-enemy-readonly" data-rf-readonly="true">Разведданные противника (РФ) · управление запрещено</div>`
+              + (typeof callbacks.onAssignFireTarget === "function"
+                ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="tt-btn primary mgrs-primary-action-btn" data-assign-fire-target="${esc(unit.id)}" style="min-height:48px;padding:0 12px">Назначить целью огня</button></div>`
+                : "");
+          }
+          const curMode = unit.maneuverMode || "contact";
+          const modeBtns = MANEUVER_MODE_BUTTONS.map((m) =>
+            `<button type="button" class="mgrs-mode-btn${curMode === m.id ? " active" : ""}" data-maneuver-mode="${m.id}" data-unit-id="${esc(unit.id)}" aria-pressed="${curMode === m.id}">${esc(m.label)}</button>`
+          ).join("");
+          const routeObj = unit.route && !Array.isArray(unit.route) ? unit.route : null;
+          const routeDist = routeObj ? Math.round(routeObj.remainingM ?? routeObj.totalM ?? 0) : null;
+          const etaMin = num(unit.etaMin ?? routeObj?.etaMin);
+          const etaTurns = num(unit.etaTurns ?? routeObj?.etaTurns);
+          const routeLine = hasRouteOrder(unit)
+            ? `<div class="mgrs-route-eta" data-tt-route-eta="active"><span>Маршрут: <b>${routeDist != null ? routeDist + " м" : "задан"}</b>${etaMin != null ? ` · ETA ≈ <b>${Math.round(etaMin)} мин</b>${etaTurns != null ? ` (${etaTurns} ход.)` : ""}` : ""}</span></div>`
+            : `<div class="mgrs-route-eta" data-tt-route-eta="none"><span>Маршрут: <b>не задан</b></span></div>`;
+          const ftUnit = unit.fireTargetId ? unitsListOf(state).find((o) => o && o.id === unit.fireTargetId) : null;
+          const fireLine = `<div class="mgrs-fire-line" data-tt-fire-target="${esc(unit.fireTargetId || "")}"><span>Цель огня: <b>${esc(ftUnit ? (ftUnit.name || ftUnit.id) : (unit.fireTargetId || "не назначена"))}</b></span>${typeof callbacks.onStartFireTarget === "function" ? `<button type="button" class="tt-btn mgrs-primary-action-btn" data-start-fire-target="${esc(unit.id)}" style="min-height:48px;padding:0 10px">${unit.fireTargetId ? "Сменить цель" : "Выбрать цель огня"}</button>` : ""}</div>`;
+          const waveCHtml = `<div class="mgrs-wave-c-box"><div class="mgrs-mode-title">Скоро (Волна C — недоступно)</div><div class="mgrs-wave-c-grid">${WAVE_C_PENDING_BUTTONS.map((b) => `<button type="button" class="mgrs-wave-c-btn" disabled data-wave-pending="C" data-wave-c-id="${b.id}" title="Недоступно до Волны C">${esc(b.label)}</button>`).join("")}</div></div>`;
+          return `
+            <div class="mgrs-mode-box">
+              <div class="mgrs-mode-title">Режим манёвра</div>
+              <div class="mgrs-mode-grid" role="group" aria-label="Режим манёвра">${modeBtns}</div>
+            </div>
+            ${routeLine}
+            ${fireLine}
+            ${activeActionObj ? `<div class="mgrs-active-action" data-active-action="${esc(activeActionObj.key)}"><span class="mgrs-action-icon" aria-hidden="true">${actionSvg(activeActionObj.key, unit, 22)}</span><span>Текущая задача: <b>${esc(activeActionObj.label)}</b></span></div>` : ""}
+            <div class="mgrs-action-grid" role="group" aria-label="Тактические действия">${actionButtonsHtml}</div>
+            ${ambushSectorHtml}
+            ${obsSectorHtml}
+            <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="tt-btn primary mgrs-primary-action-btn" data-roster-radial="${esc(unit.id)}" style="min-height:48px;padding:0 12px">Радиальное меню приказов</button>
+            </div>
+            ${waveCHtml}
+          `;
+        })()}
       </div>
       <div class="tt-detail-block">
         <h4>Личный состав (${soldiers.length}) · IFAK / CLS</h4>
@@ -652,7 +708,34 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
       }
     });
   });
-  container.querySelectorAll("[data-obs-range]").forEach((btn) => {
+  container.querySelectorAll("[data-maneuver-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof callbacks.onSelectManeuverMode === "function") {
+        callbacks.onSelectManeuverMode(btn.dataset.unitId, btn.dataset.maneuverMode);
+      }
+    });
+  });
+  container.querySelector("[data-start-fire-target]")?.addEventListener("click", (ev) => {
+    if (typeof callbacks.onStartFireTarget === "function") {
+      callbacks.onStartFireTarget(ev.currentTarget.dataset.startFireTarget);
+    }
+  });
+  container.querySelector("[data-assign-fire-target]")?.addEventListener("click", (ev) => {
+    if (typeof callbacks.onAssignFireTarget === "function") {
+      callbacks.onAssignFireTarget(ev.currentTarget.dataset.assignFireTarget);
+    }
+  });
+  container.querySelectorAll("[data-casevac-action]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      if (btn.disabled) return;
+      if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+      if (typeof callbacks.onRequestCasevac === "function") {
+        callbacks.onRequestCasevac(btn.dataset.unitId, btn.dataset.casevacAction);
+      }
+    });
+  });
+
+    container.querySelectorAll("[data-obs-range]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (typeof callbacks.onSetObservationSector === "function") {
         callbacks.onSetObservationSector(btn.dataset.unitId, { rangeM: Number(btn.dataset.obsRange) });
