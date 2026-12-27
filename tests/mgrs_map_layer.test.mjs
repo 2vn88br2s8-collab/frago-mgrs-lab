@@ -517,6 +517,163 @@ test("Маршрут через промежуточные точки и мар�
   layer.destroy();
 });
 
+// ---------------------------------------------------------------- стрелки и цвет маршрута по стороне
+/** Закрашенные многоугольники: точки между beginPath и fill. */
+function filledPolys(ops) {
+  const out = [];
+  let cur = null;
+  for (const o of ops) {
+    if (o.op === "beginPath") cur = { pts: [], closed: false };
+    else if ((o.op === "moveTo" || o.op === "lineTo") && cur) cur.pts.push([o.x, o.y]);
+    else if (o.op === "arc" && cur) cur.arc = true;
+    else if (o.op === "closePath" && cur) cur.closed = true;
+    else if (o.op === "fill" && cur) { out.push({ ...cur, fillStyle: o.fillStyle }); cur = null; }
+  }
+  return out;
+}
+/** Стрелки маршрута: замкнутый 4-угольник (шеврон) цвета стороны. */
+function routeArrows(ops, color) {
+  return filledPolys(ops).filter((f) => f.closed && !f.arc && f.pts.length === 4 && f.fillStyle === color);
+}
+function arrowDirection(a) {
+  // Остриё — первая точка; направление от середины задних крыльев к острию.
+  const tip = a.pts[0];
+  const back = [(a.pts[1][0] + a.pts[3][0]) / 2, (a.pts[1][1] + a.pts[3][1]) / 2];
+  const dx = tip[0] - back[0]; const dy = tip[1] - back[1];
+  const l = Math.hypot(dx, dy) || 1;
+  return [dx / l, dy / l];
+}
+const ORANGE_RE = /#(?:f97316|fb923c|f59e0b|ea580c|fdba74|fb923c|f97316|ff8c00|ffa500|ff7f00|f60|f90)\b|orange|rgba?\(\s*(?:249\s*,\s*115|251\s*,\s*146|245\s*,\s*158|234\s*,\s*88)/i;
+
+test("Маршрут ЗСУ: светло-голубой (не оранжевый, не красный), стрелки направления на конце и вдоль длинного сегмента", () => {
+  const { layer, ops } = makeLayer({ zoom: 15 });
+  const BLUE = Layer.ROUTE_SIDE_COLORS.zsu;
+  assertEqual(BLUE, "#38bdf8", "цвет ЗСУ — светло-голубой");
+  const A = { lat: 50.6025, lon: 30.1895 };
+  const B = { lat: 50.6052, lon: 30.1948 };
+  for (const side of [undefined, "zsu", "friendly", "ua", "blue"]) {
+    if (side === undefined) layer.setActiveRoute([A, B]);
+    else layer.setActiveRoute([A, B], { side });
+    ops.length = 0;
+    layer.render();
+    const lines = strokedPaths(ops).filter((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8);
+    assert(lines.length >= 1, "линия маршрута ЗСУ светло-голубая, side=" + side);
+    assert(!strokedPaths(ops).some((p) => p.strokeStyle === "#ef4444" || p.strokeStyle === "#f87171"), "нет красной линии, side=" + side);
+    assert(!ops.some((o) => ORANGE_RE.test(String(o.strokeStyle)) || ORANGE_RE.test(String(o.fillStyle))), "нет оранжевого, side=" + side);
+    const arrows = routeArrows(ops, BLUE);
+    const pa = layer.worldToScreen(A.lat, A.lon);
+    const pb = layer.worldToScreen(B.lat, B.lon);
+    const segLen = Math.hypot(pb.x - pa.x, pb.y - pa.y);
+    assert(segLen >= 80, "сегмент длинный на экране: " + segLen.toFixed(1));
+    assert(arrows.length >= 2, "стрелка на конце + стрелка вдоль длинного сегмента, side=" + side + ": " + arrows.length);
+    const dir = [(pb.x - pa.x) / segLen, (pb.y - pa.y) / segLen];
+    for (const ar of arrows) {
+      const d = arrowDirection(ar);
+      assert(d[0] * dir[0] + d[1] * dir[1] > 0.99, "стрелка направлена по ходу маршрута");
+    }
+    const endArrow = arrows.find((ar) => Math.hypot(ar.pts[0][0] - pb.x, ar.pts[0][1] - pb.y) < 12);
+    assert(endArrow, "стрелка у конца маршрута");
+    const midArrow = arrows.find((ar) => {
+      const t = ((ar.pts[0][0] - pa.x) * dir[0] + (ar.pts[0][1] - pa.y) * dir[1]) / segLen;
+      return t > 0.2 && t < 0.8;
+    });
+    assert(midArrow, "стрелка вдоль длинного сегмента");
+    assert(ops.some((o) => o.op === "fill" && o.fillStyle === BLUE), "маркер цели в цвете стороны");
+  }
+  // Объект { points, side } и результат findPath со стороной
+  layer.setActiveRoute({ points: [A, B], side: "zsu" });
+  ops.length = 0; layer.render();
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8), "{ points, side: 'zsu' }");
+  const pr = layer.planRoute({ start: at(0, 0), goal: at(300, 0), side: "friendly" });
+  assert(pr.found, "planRoute friendly");
+  ops.length = 0; layer.render();
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8), "planRoute side friendly — голубой");
+  assert(routeArrows(ops, BLUE).length >= 1, "planRoute friendly — стрелки голубые");
+  // Короткий сегмент: только стрелка на конце, без стрелок вдоль сегмента
+  layer.setZoom(11);
+  layer.setActiveRoute([A, B], { side: "zsu" });
+  ops.length = 0; layer.render();
+  const qa = layer.worldToScreen(A.lat, A.lon);
+  const qb = layer.worldToScreen(B.lat, B.lon);
+  if (Math.hypot(qb.x - qa.x, qb.y - qa.y) < 80) assertEqual(routeArrows(ops, BLUE).length, 1, "короткий сегмент — одна стрелка на конце");
+  layer.destroy();
+});
+
+test("Маршрут РФ: красный, стрелки направления красные; сторона из unit.side и из подразделения в начале маршрута", () => {
+  const { layer, ops } = makeLayer({ zoom: 15 });
+  const RED = Layer.ROUTE_SIDE_COLORS.rf;
+  const BLUE = Layer.ROUTE_SIDE_COLORS.zsu;
+  assertEqual(RED, "#ef4444", "цвет РФ — красный");
+  const A = { lat: 50.6052, lon: 30.1948 };
+  const B = { lat: 50.6025, lon: 30.1895 };
+  const checkRed = (label) => {
+    ops.length = 0;
+    layer.render();
+    assert(strokedPaths(ops).some((p) => p.strokeStyle === RED && p.lineWidth === 2.8), label + ": линия красная");
+    assert(!strokedPaths(ops).some((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8), label + ": нет голубой линии");
+    const arrows = routeArrows(ops, RED);
+    assert(arrows.length >= 2, label + ": красные стрелки на конце и вдоль длинного сегмента: " + arrows.length);
+    assertEqual(routeArrows(ops, BLUE).length, 0, label + ": нет голубых стрелок");
+    const pa = layer.worldToScreen(A.lat, A.lon);
+    const pb = layer.worldToScreen(B.lat, B.lon);
+    assert(arrows.some((ar) => Math.hypot(ar.pts[0][0] - pb.x, ar.pts[0][1] - pb.y) < 12), label + ": стрелка у конца");
+    const len = Math.hypot(pb.x - pa.x, pb.y - pa.y);
+    const dir = [(pb.x - pa.x) / len, (pb.y - pa.y) / len];
+    for (const ar of arrows) { const d = arrowDirection(ar); assert(d[0] * dir[0] + d[1] * dir[1] > 0.99, label + ": направление стрелки"); }
+    assert(!ops.some((o) => ORANGE_RE.test(String(o.strokeStyle)) || ORANGE_RE.test(String(o.fillStyle))), label + ": нет оранжевого");
+  };
+  for (const side of ["rf", "hostile", "ru", "red", "enemy"]) {
+    layer.setActiveRoute([A, B], { side });
+    checkRed("setActiveRoute side=" + side);
+  }
+  layer.setActiveRoute([A, B], { unit: { side: "rf" } });
+  checkRed("opts.unit.side=rf");
+  layer.setActiveRoute({ points: [A, B], side: "rf" });
+  checkRed("{ points, side: 'rf' }");
+  const pr = layer.planRoute({ start: at(200, 0), goal: at(0, 0), side: "rf" });
+  assert(pr.found, "planRoute rf");
+  ops.length = 0; layer.render();
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === RED && p.lineWidth === 2.8), "planRoute side rf — красный");
+  assert(routeArrows(ops, RED).length >= 1, "planRoute rf — красные стрелки");
+  layer.planRoute({ start: at(200, 0), goal: at(0, 0), unit: { side: "hostile" } });
+  ops.length = 0; layer.render();
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === RED && p.lineWidth === 2.8), "planRoute unit.side hostile — красный");
+
+  // Контракт приложения: setActiveRoute([unit.position, цель]) без стороны — сторона берётся у подразделения в начале
+  const rfUnit = { id: "rf_1sq", side: "rf", position: { ...A } };
+  const zsuUnit = { id: "zsu_1sq", side: "zsu", position: { ...B } };
+  layer.setActiveRoute([A, B]);
+  layer.render({ units: [zsuUnit, rfUnit], selectedUnitId: "rf_1sq" });
+  ops.length = 0;
+  layer.render({ units: [zsuUnit, rfUnit], selectedUnitId: "rf_1sq" });
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === RED && p.lineWidth === 2.8), "маршрут от подразделения РФ — красный");
+  assert(routeArrows(ops, RED).length >= 1, "маршрут от подразделения РФ — красные стрелки");
+  layer.setActiveRoute([B, A]);
+  ops.length = 0;
+  layer.render({ units: [zsuUnit, rfUnit], selectedUnitId: "zsu_1sq" });
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8), "маршрут от подразделения ЗСУ — голубой");
+  assert(!strokedPaths(ops).some((p) => p.strokeStyle === RED && p.lineWidth === 2.8), "маршрут от ЗСУ — не красный");
+  // Обратная совместимость: после очистки и нового массива без стороны и без подразделений — голубой
+  layer.setActiveRoute(null);
+  layer.render({ units: [], selectedUnitId: null });
+  layer.setActiveRoute([A, B]);
+  ops.length = 0;
+  layer.render({ units: [], selectedUnitId: null });
+  assert(strokedPaths(ops).some((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8), "массив точек без стороны — голубой");
+  layer.destroy();
+});
+
+test("Статика: в ui/mgrs_map_layer.js нет оранжевого для маршрутов/подгрупп ЗСУ", () => {
+  const src = fs.readFileSync(path.join(ROOT, "ui/mgrs_map_layer.js"), "utf8");
+  const hits = src.split("\n").map((l, i) => [i + 1, l]).filter(([, l]) => ORANGE_RE.test(l));
+  assertEqual(hits.length, 0, "оранжевые цвета: " + JSON.stringify(hits));
+  assert(!src.includes("#431407"), "нет тёмно-оранжевой обводки маркера цели");
+  assert(/ROUTE_SIDE_COLORS = Object\.freeze\(\{ zsu: "#38bdf8", rf: "#ef4444" \}\)/.test(src), "палитра сторон: голубой ЗСУ, красный РФ");
+  assertEqual(Layer.normalizeRouteSide("RF"), "rf", "нормализация rf");
+  assertEqual(Layer.normalizeRouteSide("friendly"), "zsu", "нормализация friendly");
+  assertEqual(Layer.normalizeRouteSide(undefined), null, "сторона не задана");
+});
+
 // ---------------------------------------------------------------- LOS
 test("LOS: открытый луч — сплошная видимая линия; перекрытый — видимый и перекрытый участки + маркер преграды", () => {
   const { layer, ops } = makeLayer({ zoom: 15 });
@@ -529,7 +686,7 @@ test("LOS: открытый луч — сплошная видимая лини�
   layer.render();
   let paths = strokedPaths(ops);
   assert(paths.some((p) => p.strokeStyle === "#22d3ee" && p.dash.length === 0), "видимый участок сплошной");
-  assert(!paths.some((p) => p.strokeStyle === "#f97316"), "нет перекрытого участка");
+  assert(!paths.some((p) => p.strokeStyle === "#e11d48"), "нет перекрытого участка");
   assert(texts(ops).some((s) => /LOS: видно/.test(s)), "подпись открытого LOS");
 
   const wall = [{ type: "building", startM: 180, endM: 200, heightM: 8 }];
@@ -544,7 +701,7 @@ test("LOS: открытый луч — сплошная видимая лини�
   layer.render();
   paths = strokedPaths(ops);
   const vis = paths.find((p) => p.strokeStyle === "#22d3ee" && p.pts.length === 2);
-  const blk = paths.find((p) => p.strokeStyle === "#f97316" && p.pts.length === 2);
+  const blk = paths.find((p) => p.strokeStyle === "#e11d48" && p.pts.length === 2);
   assert(vis && vis.dash.length === 0, "видимый участок сплошной");
   assert(blk && blk.dash.length > 0, "перекрытый участок пунктирный");
   const a = layer.worldToScreen(obs.lat, obs.lon);
@@ -560,7 +717,7 @@ test("LOS: открытый луч — сплошная видимая лини�
   layer.setLayerFlags({ los: false });
   ops.length = 0;
   layer.render();
-  assert(!strokedPaths(ops).some((p) => p.strokeStyle === "#22d3ee" || p.strokeStyle === "#f97316"), "los=false — лучи скрыты");
+  assert(!strokedPaths(ops).some((p) => p.strokeStyle === "#22d3ee" || p.strokeStyle === "#e11d48"), "los=false — лучи скрыты");
   layer.setLayerFlags({ los: true });
   layer.setLosRay(null);
   ops.length = 0;

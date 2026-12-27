@@ -32,7 +32,7 @@ const ROUTE_COLORS = {
   line: "#38bdf8",
   cover: "#a3e635",
   start: "#22c55e",
-  goal: "#f97316",
+  goal: "#38bdf8",
   waypoint: "#e0f2fe",
   crossing: "#facc15",
   obstacle: "#fb7185",
@@ -40,9 +40,35 @@ const ROUTE_COLORS = {
 
 const LOS_COLORS = {
   visible: "#22d3ee",
-  blocked: "#f97316",
+  blocked: "#e11d48",
   marker: "#ef4444",
 };
+
+// Сторона маршрута: единый светло-голубой для ЗСУ (своих), красный для РФ (противника).
+export const ROUTE_SIDE_COLORS = Object.freeze({ zsu: "#38bdf8", rf: "#ef4444" });
+const HOSTILE_SIDE_TOKENS = new Set(["rf", "hostile", "ru", "red", "enemy", "opfor"]);
+const FRIENDLY_SIDE_TOKENS = new Set(["zsu", "friendly", "ua", "ukr", "blue", "friend", "allied"]);
+const ROUTE_ARROW_LEN_PX = 11;
+const ROUTE_ARROW_HALF_W_PX = 5;
+const ROUTE_ARROW_LONG_SEGMENT_PX = 80;
+const ROUTE_ARROW_SPACING_PX = 110;
+
+/** Нормализует обозначение стороны: "rf" | "zsu" | null (не задано / неизвестно). */
+export function normalizeRouteSide(side) {
+  if (side == null) return null;
+  const t = String(side).trim().toLowerCase();
+  if (HOSTILE_SIDE_TOKENS.has(t)) return "rf";
+  if (FRIENDLY_SIDE_TOKENS.has(t)) return "zsu";
+  return null;
+}
+
+/** Сторона из объекта маршрута / запроса / опций: side, unit.side, affiliation. */
+function sideFromSource(src) {
+  if (!src || typeof src !== "object" || Array.isArray(src)) return null;
+  return normalizeRouteSide(src.side)
+    ?? normalizeRouteSide(src.unit && typeof src.unit === "object" ? src.unit.side : null)
+    ?? normalizeRouteSide(src.affiliation);
+}
 
 function scaleLabelForZoom(z) {
   if (z >= 17) return "1:5 000";
@@ -132,6 +158,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let routeResult = null; // результат src/mgrs_pathfinding.js
   let routeRequest = null; // исходный запрос (препятствия для отрисовки)
   let routeWaypoints = []; // промежуточные точки пользователя
+  let routeSideExplicit = null; // явно заданная сторона маршрута ("zsu" | "rf") или null
 
   // LOS: один луч или несколько.
   let losRay = null;
@@ -720,6 +747,81 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.restore();
   }
 
+  /**
+   * Сторона активного маршрута: явная (route.side / req.side / opts.side / unit.side),
+   * иначе — сторона подразделения, стоящего в начале маршрута (контракт приложения
+   * setActiveRoute([unit.position, цель]) не передаёт сторону), иначе "zsu".
+   */
+  function activeRouteSide() {
+    if (routeSideExplicit) return routeSideExplicit;
+    if (Array.isArray(activeRoute) && activeRoute.length) {
+      const units = Array.isArray(lastState && lastState.units) ? lastState.units : [];
+      const start = activeRoute[0];
+      const atStart = units.filter((u) => {
+        const ll = u && toLatLon(u.position ?? u);
+        return ll && distanceMeters(start, ll) <= 1.5 && normalizeRouteSide(u.side);
+      });
+      if (atStart.length) {
+        const sel = atStart.find((u) => u.id != null && u.id === lastState.selectedUnitId);
+        return normalizeRouteSide((sel || atStart[0]).side);
+      }
+    }
+    return "zsu";
+  }
+
+  function routeSideColor() {
+    return ROUTE_SIDE_COLORS[activeRouteSide()] || ROUTE_SIDE_COLORS.zsu;
+  }
+
+  /** Небольшая аккуратная стрелка направления: остриё в (tipX, tipY), направление angle (рад). */
+  function drawRouteArrow(tipX, tipY, angle, color) {
+    const ux = Math.cos(angle);
+    const uy = Math.sin(angle);
+    const bx = tipX - ux * ROUTE_ARROW_LEN_PX;
+    const by = tipY - uy * ROUTE_ARROW_LEN_PX;
+    const nx = -uy * ROUTE_ARROW_HALF_W_PX;
+    const ny = ux * ROUTE_ARROW_HALF_W_PX;
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(bx + nx, by + ny);
+    ctx.lineTo(tipX - ux * ROUTE_ARROW_LEN_PX * 0.72, tipY - uy * ROUTE_ARROW_LEN_PX * 0.72);
+    ctx.lineTo(bx - nx, by - ny);
+    ctx.closePath();
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(11, 17, 26, 0.85)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  /** Стрелки направления: на конце маршрута и вдоль длинных сегментов (>= 80 px на экране). */
+  function drawRouteArrows(pts, color) {
+    const segs = [];
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      if (len > 0.5) segs.push({ a, b, len });
+    }
+    if (!segs.length) return;
+    for (const sg of segs) {
+      if (sg.len < ROUTE_ARROW_LONG_SEGMENT_PX) continue;
+      const angle = Math.atan2(sg.b.y - sg.a.y, sg.b.x - sg.a.x);
+      const n = Math.max(1, Math.round(sg.len / ROUTE_ARROW_SPACING_PX));
+      for (let k = 1; k <= n; k++) {
+        const t = k / (n + 1);
+        // Не ставим стрелку вплотную к концам сегмента.
+        if (t * sg.len < ROUTE_ARROW_LEN_PX || (1 - t) * sg.len < ROUTE_ARROW_LEN_PX * 1.5) continue;
+        drawRouteArrow(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, angle, color);
+      }
+    }
+    // Конец маршрута: по направлению последнего ненулевого сегмента; остриё у края маркера цели.
+    const last = segs[segs.length - 1];
+    const angle = Math.atan2(last.b.y - last.a.y, last.b.x - last.a.x);
+    const back = Math.min(7, last.len * 0.5);
+    drawRouteArrow(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
+  }
+
   function drawRoute() {
     if (!layerFlags.routes) return;
     if (routeRequest) drawSceneObstacles(routeRequest);
@@ -728,7 +830,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
       return;
     }
     const pts = activeRoute.map((p) => worldToScreen(p.lat, p.lon));
-    const color = routeResult && routeResult.preferCover ? ROUTE_COLORS.cover : ROUTE_COLORS.line;
+    const sideColor = routeSideColor();
+    const color = sideColor;
     ctx.save();
     if (pts.length >= 2) {
       ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
@@ -763,7 +866,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
       ctx.rect(s.x - 5, s.y - 5, 10, 10);
       ctx.stroke();
     }
-    // Старт и цель.
+    // Старт и цель (цель — в цвете стороны маршрута).
     const s0 = pts[0];
     ctx.fillStyle = ROUTE_COLORS.start;
     ctx.strokeStyle = "#052e16";
@@ -774,8 +877,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.stroke();
     if (pts.length >= 2) {
       const sg = pts[pts.length - 1];
-      ctx.fillStyle = ROUTE_COLORS.goal;
-      ctx.strokeStyle = "#431407";
+      ctx.fillStyle = sideColor;
+      ctx.strokeStyle = "#0b111a";
       ctx.beginPath();
       ctx.arc(sg.x, sg.y, 6, 0, Math.PI * 2);
       ctx.fill();
@@ -796,6 +899,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
       ctx.fill();
       ctx.stroke();
     }
+    // Стрелки направления поверх линии и маркеров.
+    if (pts.length >= 2) drawRouteArrows(pts, sideColor);
     ctx.restore();
 
     const anchorIdx = Math.floor(pts.length / 2);
@@ -858,23 +963,38 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     routeResult = result;
     activeRoute = result.found ? normalizeRoutePoints(result.waypoints) : null;
+    routeSideExplicit = sideFromSource(req) ?? sideFromSource(result);
     render(lastState);
     onRoutePlanned(result);
     return result;
   }
 
-  function setActiveRoute(points) {
+  /**
+   * Задаёт активный маршрут.
+   * points — массив точек; результат findPath ({ waypoints, ... }); либо { points, side }.
+   * opts — { side } / { unit: { side } }. Без явной стороны сторона определяется по
+   * подразделению в начале маршрута (иначе ЗСУ — светло-голубой).
+   */
+  function setActiveRoute(points, opts = {}) {
     routeWaypoints = [];
+    let objSide = null;
     if (points && !Array.isArray(points) && typeof points === "object" && Array.isArray(points.waypoints)) {
       // Результат findPath.
       routeResult = points;
       routeRequest = null;
       activeRoute = points.found === false ? null : normalizeRoutePoints(points.waypoints);
+      objSide = sideFromSource(points);
+    } else if (points && !Array.isArray(points) && typeof points === "object" && Array.isArray(points.points)) {
+      routeResult = points.result && typeof points.result === "object" ? points.result : null;
+      routeRequest = null;
+      activeRoute = normalizeRoutePoints(points.points);
+      objSide = sideFromSource(points);
     } else {
       routeResult = null;
       routeRequest = null;
       activeRoute = normalizeRoutePoints(points);
     }
+    routeSideExplicit = sideFromSource(opts) ?? objSide;
     render(lastState);
   }
 
