@@ -467,11 +467,12 @@ function glyphSvg(prims, { halo = true, strokeColor = INK, strokeWidth = ICON_W,
     const filled = p.fill === "ink" || (typeof p.fill === "string" && p.fill !== "none");
     const fill = p.fill === "ink" ? strokeColor : (p.fill ?? "none");
     const sw = p.strokeWidth ?? strokeWidth;
+    const dash = p.strokeDasharray ? ' stroke-dasharray="' + escapeXml(p.strokeDasharray) + '"' : "";
     if (halo) {
       under.push(shape + ' fill="none" stroke="' + HALO + '" stroke-width="' + fmt(haloWidth)
-        + '" stroke-opacity="' + HALO_OPACITY + '"' + LINE_STYLE + "/>");
+        + '" stroke-opacity="' + HALO_OPACITY + '"' + dash + LINE_STYLE + "/>");
     }
-    over.push(shape + ' fill="' + fill + '" stroke="' + strokeColor + '" stroke-width="' + fmt(sw) + '"' + LINE_STYLE + "/>");
+    over.push(shape + ' fill="' + fill + '" stroke="' + strokeColor + '" stroke-width="' + fmt(sw) + '"' + dash + LINE_STYLE + "/>");
   }
   return under.join("") + over.join("");
 }
