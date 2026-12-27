@@ -90,6 +90,7 @@ import {
   getEngineeringView,
 } from "../src/engineering.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
+import { createQuickBattleModal } from "./quick_battle_modal.js";
 import {
   createCausalityLog,
   recordCausalEvent,
@@ -1074,7 +1075,13 @@ export function initMgrsHud() {
     const body = q("layersBody");
     if (!body) return;
     const flags = mapLayer.getLayerFlags();
-    body.innerHTML = LAYER_META.map((item) => {
+    const qbEntryHtml = `
+      <button type="button" class="tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">
+        <span class="tt-layer-txt"><strong>Быстрый бой</strong><small>Доктринальный режим · генератор по линии границы / ЛБС</small></span>
+        <span aria-hidden="true">→</span>
+      </button>
+    `;
+    body.innerHTML = qbEntryHtml + LAYER_META.map((item) => {
       const on = item.key === "fow" ? !!state.fowEnabled : !!flags[item.key];
       return `
         <button type="button" class="tt-layer-row" data-layer-key="${item.key}" aria-pressed="${on}">
@@ -1097,6 +1104,10 @@ export function initMgrsHud() {
         mapLayer.setLayerFlags({ [key]: !cur[key] });
         renderLayersDrawer();
       });
+    });
+    body.querySelector("[data-qb-entry]")?.addEventListener("click", () => {
+      setDrawer(null);
+      quickBattleModal.open();
     });
   }
 
@@ -2318,6 +2329,144 @@ export function initMgrsHud() {
     return { ...report, victoryStatus: state.victoryStatus, aiPlan, aiApplied, fireSupportReport, engineeringReport };
   }
 
+  // -------------------------------------------------------------------------
+  // Быстрый бой (доктринальный режим): загрузка сгенерированного сценария в живую партию
+  // -------------------------------------------------------------------------
+  function buildQuickBattleLiveState(scenario) {
+    const playerSide = scenario.playerSide === "rf" ? "rf" : "zsu";
+    const units = (scenario.units || []).map((u) => {
+      const soil = u.position ? getSoilAtLatLon(u.position.lat, u.position.lon) : null;
+      return {
+        ...u,
+        soilLabel: soil?.soilClassRu || soil?.textureRu || scenario.sector?.soilClassRu || "суглинок",
+        ammoPct: Number.isFinite(u.ammoPct) ? u.ammoPct : 100,
+        color: u.side === "rf" ? HOSTILE_COLOR : FRIENDLY_COLOR,
+        sectorArcDeg: Number.isFinite(u.sectorArcDeg) ? u.sectorArcDeg : DEFAULT_SECTOR_ARC_DEG,
+        observationSector: u.observationSector ?? null,
+      };
+    });
+    const gs = createGameState({
+      ...scenario,
+      units,
+      turn: 1,
+      startClock: scenario.clock || scenario.environment?.startClock || "11:00",
+      playerSide,
+    });
+    const maxTurns = scenario.task?.maxTurns || scenario.doctrineConfig?.maxTurns || scenario.mdmpConfig?.maxTurns || 16;
+    gs.maxTurns = maxTurns;
+    gs.activeSide = playerSide;
+    gs.phaseLabel = playerSide === "rf" ? "Планирование: ВС РФ" : "Планирование: ЗСУ";
+    const friendly = gs.units.filter((u) => isPlayerControllable(u, playerSide));
+    const first = friendly[0] || gs.units[0] || null;
+    gs.activeMgrs = scenario.sector?.mgrs || first?.mgrs || null;
+    gs.activeSoilLabel = scenario.sector?.soilClassRu || first?.soilLabel || "суглинок";
+    gs.selectedUnitId = first ? first.id : null;
+    gs.lastFriendlyUnitId = first ? first.id : null;
+    gs.sheetExpanded = false;
+    gs.pendingAction = null;
+    gs.scenarioName = `Быстрый бой · ${scenario.sector?.nameRu || "ЛБС"}`;
+    gs.quickBattle = {
+      schema: scenario.schema,
+      seed: scenario.seed,
+      sector: scenario.sector,
+      flot: scenario.flot,
+      task: scenario.task,
+      environment: scenario.environment,
+      enemyAuto: scenario.enemyAuto,
+      enemySelection: scenario.enemySelection,
+      summaryRu: scenario.summaryRu,
+    };
+    gs.mdmpConfig = scenario.mdmpConfig;
+    gs.initialUnitsSnapshot = serializeGameState({ units: gs.units }).units;
+    gs.victoryStatus = null;
+
+    gs.fowEnabled = true;
+    gs.intel = createIntelState();
+    gs.sensorFusion = createSensorFusionState();
+    gs.sensorEvents = [];
+    gs.fusedContacts = [];
+    gs.intelView = null;
+    gs.intelVisibleEnemyIds = [];
+
+    const anchorOf = (side) => {
+      const list = gs.units.filter((u) => u.side === side && u.position);
+      if (!list.length) return scenario.sector ? { lat: scenario.sector.lat, lon: scenario.sector.lon } : { lat: 50.6, lon: 30.2 };
+      return {
+        lat: list.reduce((a, u) => a + u.position.lat, 0) / list.length,
+        lon: list.reduce((a, u) => a + u.position.lon, 0) / list.length,
+      };
+    };
+    const zsuA = anchorOf("zsu");
+    const rfA = anchorOf("rf");
+    gs.hq = [
+      { id: "hq_zsu", side: "zsu", position: { ...zsuA }, radioId: "harris_prc_152" },
+      { id: "hq_rf", side: "rf", position: { ...rfA }, radioId: "azart_r187p1" },
+    ];
+
+    gs.fireSupport = createFireSupportState({ turn: 1 });
+    addBattery(gs.fireSupport, {
+      id: "zsu_bty_1", side: "zsu", asset: "mortar_120", nameRu: "Миномётная батарея 120 мм (ЗСУ)",
+      position: { ...zsuA }, ammo: { he: 24, smoke: 12, illum: 4 },
+    });
+    addBattery(gs.fireSupport, {
+      id: "rf_bty_1", side: "rf", asset: "mortar_120", nameRu: "Миномётная батарея 120 мм (РФ)",
+      position: { ...rfA }, ammo: { he: 24, smoke: 8, illum: 4 },
+    });
+    gs.engineering = createEngineeringState({ turn: 1 });
+    gs.causalityLog = createCausalityLog({ battleId: `quick_battle_${scenario.seed}`, playerSide });
+
+    const initComms = evaluateStateComms(gs);
+    applyCommsToState(gs, initComms);
+    updateMorale(gs, { turn: 1, commsState: initComms });
+
+    gs.log = [
+      { time: gs.clock, kind: "сценарий", text: `Быстрый бой: ${scenario.sector?.nameRu || "участок ЛБС"}, MGRS ${scenario.sector?.mgrs || "—"}, задача «${scenario.task?.labelRu || "—"}».` },
+      { time: gs.clock, kind: "система", text: scenario.summaryRu || "Сценарий быстрого боя загружен." },
+    ];
+    return gs;
+  }
+
+  function loadQuickBattleScenario(scenario) {
+    if (!scenario || !Array.isArray(scenario.units)) return null;
+    const next = buildQuickBattleLiveState(scenario);
+    for (const k of Object.keys(state)) {
+      if (k === "rng") continue;
+      delete state[k];
+    }
+    Object.assign(state, next);
+    if (!state.rng || typeof state.rng.getState !== "function") state.rng = createRng(state.seed ?? 20220224);
+    state.pendingAction = null;
+    setPrompt(null);
+    closePreTurnSummary();
+    if (radial.isOpen()) radial.close();
+    hideStackPicker();
+    hideMapInfo();
+    setDrawer(null);
+
+    const snap0 = snapshotPayload();
+    historyStore = createHistoryStore(snap0, { seed: state.seed ?? 20220224, summary: "Старт быстрого боя" });
+    persistHistory();
+
+    refreshIntelAndSensors();
+    syncActiveRouteForUnit(selectedUnit());
+    mapLayer.setLosRay(null);
+    const center = scenario.sector && Number.isFinite(scenario.sector.lat)
+      ? scenario.sector
+      : scenario.flot?.center;
+    if (center && Number.isFinite(center.lat) && Number.isFinite(center.lon)) {
+      mapLayer.centerOn(center.lat, center.lon);
+    }
+    renderAll();
+    if (openDrawer === "log") renderLogDrawer();
+    showFlash(`Быстрый бой: ${scenario.sector?.mgrs || ""} · ${scenario.task?.labelRu || ""}`);
+    return state;
+  }
+
+  const quickBattleModal = createQuickBattleModal({
+    mount: document.body,
+    onLaunch: (scenario) => { loadQuickBattleScenario(scenario); },
+  });
+
   q("endBtn")?.addEventListener("click", () => openPreTurnSummary());
   q("aarBtn")?.addEventListener("click", () => { setDrawer(null); openAar(); });
   q("victoryAarBtn")?.addEventListener("click", () => openAar());
@@ -2340,7 +2489,8 @@ export function initMgrsHud() {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (q("aarModal") && !q("aarModal").hidden) closeAar();
+      if (quickBattleModal.isOpen()) quickBattleModal.close();
+      else if (q("aarModal") && !q("aarModal").hidden) closeAar();
       else if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
       else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
       else if (radial.isOpen()) radial.close();
@@ -2437,6 +2587,8 @@ export function initMgrsHud() {
     syncEngineeringViewAndCover,
     setPreviewPoint,
     setUnitCommsStatus,
+    quickBattle: quickBattleModal,
+    loadQuickBattleScenario,
   };
   window.__MGRS_APP__ = api;
   return api;

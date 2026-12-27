@@ -1164,6 +1164,145 @@ async function verifyViewport(label, width, height) {
       await evalJs("document.getElementById('radialPromptCancel')?.click(); window.__MGRS_APP__.toggleSheetExpanded(false);");
     }
 
+    // Quick Battle UI: открытие модалки «Быстрый бой» из меню HUD, клик по карте ЛБС, запуск сценария
+    const qbOpen = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      app.setDrawer(null);
+      document.querySelector('[data-tt="menu"]').click();
+      await new Promise((r) => setTimeout(r, 120));
+      const entry = document.querySelector('[data-tt="quickBattleBtn"]');
+      const entryVisible = !!entry && entry.getBoundingClientRect().width > 0 && /Быстрый бой/.test(entry.textContent);
+      entry?.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const modal = document.getElementById('ttQuickBattleModal');
+      const svg = modal?.querySelector('svg.qb-flot-svg');
+      const card = modal?.querySelector('.tt-qb-card')?.getBoundingClientRect();
+      const topbarH = Math.round(document.querySelector('.tt-topbar').getBoundingClientRect().height);
+      return {
+        entryVisible,
+        drawerClosed: document.getElementById('ttLayersDrawer').hidden,
+        modalVisible: !!modal && !modal.hidden,
+        hasSvg: !!svg,
+        flotLine: !!svg?.querySelector('[data-qb="flotLine"]'),
+        sectors: svg ? svg.querySelectorAll('[data-qb-sector]').length : 0,
+        tasks: modal ? modal.querySelectorAll('[data-qb-option="task"]').length : 0,
+        weather: modal ? modal.querySelectorAll('[data-qb-option="weather"]').length : 0,
+        tod: modal ? modal.querySelectorAll('[data-qb-option="tod"]').length : 0,
+        enemyAuto: app.quickBattle.getOptions().enemyAuto,
+        enemyText: modal?.querySelector('[data-qb="enemyPreview"]')?.textContent || '',
+        startVisible: !!modal?.querySelector('[data-qb="start"]'),
+        cardInView: !!card && card.left >= -1 && card.right <= window.innerWidth + 1 && card.top >= -1 && card.bottom <= window.innerHeight + 1,
+        topbarH,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        before: { mgrs: modal?.querySelector('[data-qb="sumMgrs"]')?.textContent, az: modal?.querySelector('[data-qb="sumAzimuth"]')?.textContent },
+      };
+    })()`);
+    assert(qbOpen.entryVisible && qbOpen.drawerClosed && qbOpen.modalVisible, `${label}: quick battle modal did not open from HUD menu ${JSON.stringify(qbOpen)}`);
+    assert(qbOpen.hasSvg && qbOpen.flotLine && qbOpen.sectors === 10 && qbOpen.startVisible, `${label}: FLOT map incomplete ${JSON.stringify(qbOpen)}`);
+    assert(qbOpen.tasks === 6 && qbOpen.weather === 7 && qbOpen.tod === 4, `${label}: task/weather/time selectors ${JSON.stringify(qbOpen)}`);
+    assert(qbOpen.enemyAuto === true && /автоподбор/.test(qbOpen.enemyText), `${label}: enemy auto preview ${JSON.stringify(qbOpen)}`);
+    assert(qbOpen.cardInView && qbOpen.overflowX <= 0 && qbOpen.topbarH <= 72, `${label}: quick battle modal geometry ${JSON.stringify(qbOpen)}`);
+
+    const qbShot = await send("Page.captureScreenshot", { format: "png" });
+    if (qbShot.result?.data) fs.writeFileSync(path.join(SHOTS_DIR, `quick-battle-${label}.png`), Buffer.from(qbShot.result.data, "base64"));
+
+    const qbClick = await evalJs(`(async () => {
+      const svg = document.querySelector('#ttQuickBattleModal svg.qb-flot-svg');
+      const line = svg.querySelector('[data-qb="flotLine"]');
+      const total = line.getTotalLength();
+      const pt = line.getPointAtLength(total * 0.62);
+      const sp = svg.createSVGPoint(); sp.x = pt.x; sp.y = pt.y;
+      const cl = sp.matrixTransform(svg.getScreenCTM());
+      svg.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: cl.x + 6, clientY: cl.y + 4 }));
+      await new Promise((r) => setTimeout(r, 120));
+      const modal = document.getElementById('ttQuickBattleModal');
+      const pin = modal.querySelector('[data-qb="pin"]');
+      const ui = window.__MGRS_APP__.quickBattle.getUiState();
+      return {
+        mode: ui.selectionMode,
+        source: ui.picked?.source,
+        region: modal.querySelector('[data-qb="sumRegion"]')?.textContent,
+        mgrs: modal.querySelector('[data-qb="sumMgrs"]')?.textContent,
+        soil: modal.querySelector('[data-qb="sumSoil"]')?.textContent,
+        az: modal.querySelector('[data-qb="sumAzimuth"]')?.textContent,
+        pinLat: Number(pin?.getAttribute('data-lat')),
+        pickedLat: ui.picked?.lat,
+        pickedMgrs: ui.picked?.mgrs,
+        selectVal: modal.querySelector('[data-qb="sectorSelect"]')?.value,
+      };
+    })()`);
+    assert(qbClick.mode === "click" && qbClick.source === "flot_click", `${label}: FLOT map click not registered ${JSON.stringify(qbClick)}`);
+    assert(qbClick.mgrs && qbClick.mgrs === qbClick.pickedMgrs && qbClick.mgrs !== qbOpen.before.mgrs, `${label}: MGRS summary not updated after map click ${JSON.stringify({ qbClick, before: qbOpen.before })}`);
+    assert(qbClick.region && qbClick.region !== "—" && qbClick.soil && qbClick.soil !== "—" && /^[0-9]+°$/.test(qbClick.az || ""), `${label}: region/soil/azimuth summary ${JSON.stringify(qbClick)}`);
+    assert(Math.abs(qbClick.pinLat - qbClick.pickedLat) < 1e-6 && qbClick.selectVal === "__click__", `${label}: highlight pin ${JSON.stringify(qbClick)}`);
+
+    const qbManual = await evalJs(`(async () => {
+      const modal = document.getElementById('ttQuickBattleModal');
+      modal.querySelector('[data-qb-option="task"][data-value="prepared_defense"]').click();
+      modal.querySelector('[data-qb-echelon="player"][data-value="company"]').click();
+      modal.querySelector('[data-qb-reinf="player"][data-value="uav"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const autoText = modal.querySelector('[data-qb="enemyPreview"]').textContent;
+      const cb = modal.querySelector('[data-qb="enemyManual"]');
+      cb.checked = true; cb.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+      const manualBoxVisible = !modal.querySelector('[data-qb="enemyManualBox"]').hidden;
+      modal.querySelector('[data-qb-echelon="enemy"][data-value="squad"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+      const opts = window.__MGRS_APP__.quickBattle.getOptions();
+      return { autoText, manualBoxVisible, opts, manualText: modal.querySelector('[data-qb="enemyPreview"]').textContent };
+    })()`);
+    assert(/автоподбор/.test(qbManual.autoText), `${label}: auto enemy preview ${JSON.stringify(qbManual)}`);
+    assert(qbManual.manualBoxVisible && qbManual.opts.enemyAuto === false && qbManual.opts.enemyOverride?.echelon === "squad" && /вручную/.test(qbManual.manualText),
+      `${label}: manual enemy override ${JSON.stringify(qbManual)}`);
+    assert(qbManual.opts.taskId === "prepared_defense" && qbManual.opts.playerEchelon === "company" && qbManual.opts.playerReinforcements.includes("uav"),
+      `${label}: friendly setup options ${JSON.stringify(qbManual.opts)}`);
+
+    const qbLaunch = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      document.querySelector('#ttQuickBattleModal [data-qb="start"]').click();
+      await new Promise((r) => setTimeout(r, 400));
+      const modal = document.getElementById('ttQuickBattleModal');
+      const st = app.state;
+      const vp = app.mapLayer.getViewport();
+      const sec = st.quickBattle?.sector;
+      const sides = new Set(st.units.map((u) => u.side));
+      return {
+        closed: !!modal && modal.hidden,
+        units: st.units.length,
+        sides: [...sides].sort(),
+        scenarioName: document.querySelector('[data-tt="scenario"]')?.textContent,
+        sectorMgrs: sec?.mgrs,
+        activeMgrs: st.activeMgrs,
+        task: st.quickBattle?.task?.id,
+        turn: st.turn,
+        selected: st.selectedUnitId,
+        centerDist: sec ? Math.hypot(vp.centerLat - sec.lat, vp.centerLon - sec.lon) : null,
+        logHasQb: (st.log || []).some((e) => /Быстрый бой/.test(String(e.text || '')) && String(e.text || '').includes(sec?.mgrs || '#')),
+        sheetVisible: !document.querySelector('[data-tt="sheet"]').hidden,
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        topbarH: Math.round(document.querySelector('.tt-topbar').getBoundingClientRect().height),
+      };
+    })()`);
+    assert(qbLaunch.closed, `${label}: quick battle modal did not close after launch ${JSON.stringify(qbLaunch)}`);
+    assert(qbLaunch.units > 0 && qbLaunch.sides.includes("zsu") && qbLaunch.sides.includes("rf"), `${label}: live scenario units ${JSON.stringify(qbLaunch)}`);
+    assert(/^Быстрый бой/.test(qbLaunch.scenarioName || "") && qbLaunch.sectorMgrs && qbLaunch.sectorMgrs === qbClick.pickedMgrs && qbLaunch.activeMgrs === qbLaunch.sectorMgrs,
+      `${label}: scenario/MGRS not updated ${JSON.stringify(qbLaunch)}`);
+    assert(qbLaunch.task === "prepared_defense" && qbLaunch.turn === 1 && qbLaunch.selected, `${label}: task/turn/selection ${JSON.stringify(qbLaunch)}`);
+    assert(qbLaunch.centerDist !== null && qbLaunch.centerDist < 0.01, `${label}: map not centered on sector ${JSON.stringify(qbLaunch)}`);
+    assert(qbLaunch.logHasQb && qbLaunch.sheetVisible, `${label}: battle log / unit card ${JSON.stringify(qbLaunch)}`);
+    assert(qbLaunch.overflowX <= 0 && qbLaunch.topbarH <= 72, `${label}: post-launch layout ${JSON.stringify(qbLaunch)}`);
+
+    const qbTurn = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      const before = app.state.turn;
+      const rep = app.advanceTurn();
+      await new Promise((r) => setTimeout(r, 200));
+      return { before, after: app.state.turn, ok: !!rep, units: app.state.units.length };
+    })()`);
+    assert(qbTurn.after === qbTurn.before + 1 && qbTurn.units > 0, `${label}: turn advance after quick battle ${JSON.stringify(qbTurn)}`);
+    console.log(`PASS  Chrome ${label}: quick battle modal open/map-click/manual-enemy/launch OK (${qbLaunch.sectorMgrs}, units=${qbLaunch.units})`);
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 

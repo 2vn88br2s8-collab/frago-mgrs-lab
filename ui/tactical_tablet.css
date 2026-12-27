@@ -1986,3 +1986,180 @@ body.tactical-tablet-ui #radialPromptCancel {
 .mgrs-captured-radio[data-captured-radio="active"] { color: #86efac; }
 .mgrs-captured-radio[data-captured-radio="disabled"] { color: #fbbf24; }
 .mgrs-doctrine-line { color: #cbd5e1; font-size: 11.5px; }
+
+/* Быстрый бой: генератор доктринальных боёв (ui/quick_battle_modal.js) */
+.tt-qb-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid #3b82f6;
+  background: rgba(37, 99, 235, 0.18);
+  color: #e0f2fe;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tt-qb-entry strong { font-size: 13px; font-weight: 800; }
+.tt-qb-entry small { font-size: 11px; color: #93c5fd; }
+
+.tt-qb-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 72;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(5, 9, 15, 0.78);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  pointer-events: auto;
+}
+.tt-qb-modal[hidden] { display: none !important; }
+.tt-qb-card {
+  width: min(980px, calc(100vw - 24px));
+  max-height: calc(100dvh - 24px);
+  display: flex;
+  flex-direction: column;
+  background: #10161f;
+  border: 1px solid #3b4758;
+  border-radius: 14px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+  color: #e6edf3;
+}
+.qb-head { flex: 0 0 auto; }
+.tt-qb-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 12px;
+  padding: 10px 12px;
+}
+.tt-qb-actions {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid #2a3340;
+  background: #0d131b;
+}
+.tt-qb-actions .tt-btn { min-height: 44px; min-width: 110px; }
+.qb-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.qb-section-title {
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7dd3fc;
+}
+.qb-label { font-size: 11.5px; color: #9aa7b5; }
+.qb-map-wrap {
+  width: 100%;
+  border: 1px solid #2a3340;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0a1018;
+}
+.qb-flot-svg { display: block; width: 100%; height: auto; cursor: crosshair; touch-action: manipulation; }
+.qb-map-bg { fill: #0a1018; }
+.qb-grid { stroke: rgba(148, 163, 184, 0.10); stroke-width: 1; }
+.qb-flot-glow { fill: none; stroke: rgba(248, 113, 113, 0.22); stroke-width: 9; stroke-linejoin: round; stroke-linecap: round; }
+.qb-flot-line { fill: none; stroke: #f87171; stroke-width: 2.6; stroke-linejoin: round; stroke-linecap: round; }
+.qb-sector-dot { fill: #fbbf24; stroke: #0a1018; stroke-width: 1.5; cursor: pointer; }
+.qb-sector.is-active .qb-sector-dot { fill: #fde68a; stroke: #f59e0b; stroke-width: 2.5; }
+.qb-sector-label { fill: #cbd5e1; font-size: 11px; paint-order: stroke; stroke: #0a1018; stroke-width: 3px; pointer-events: none; }
+.qb-pin { pointer-events: none; }
+.qb-pin-ring { fill: rgba(56, 189, 248, 0.14); stroke: #38bdf8; stroke-width: 2; }
+.qb-pin-cross { stroke: #38bdf8; stroke-width: 2; }
+.qb-pin-core { fill: #e0f2fe; }
+.qb-map-note { fill: #94a3b8; font-size: 11px; }
+.qb-sector-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.qb-select {
+  flex: 1 1 160px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: #0f1722;
+  color: #e6edf3;
+  font: inherit;
+  font-size: 12.5px;
+}
+.qb-random-btn { min-height: 40px; flex: 0 0 auto; }
+.qb-summary {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid #2a3340;
+  background: rgba(255, 255, 255, 0.03);
+}
+.qb-summary-title { font-size: 13px; font-weight: 700; color: #f1f5f9; margin-bottom: 4px; overflow-wrap: anywhere; }
+.qb-summary-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; margin: 0; font-size: 12px; }
+.qb-summary-grid dt { color: #9aa7b5; }
+.qb-summary-grid dd { margin: 0; color: #e6edf3; overflow-wrap: anywhere; }
+.qb-summary-grid dd[data-qb="sumMgrs"] { font-variant-numeric: tabular-nums; color: #7dd3fc; font-weight: 700; }
+.qb-summary-src { margin-top: 4px; font-size: 11px; color: #94a3b8; }
+.qb-seg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.qb-seg-btn, .qb-chip {
+  min-height: 38px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: rgba(255, 255, 255, 0.03);
+  color: #cbd5e1;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.qb-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.qb-chip { flex: 0 1 auto; }
+.qb-seg-btn.is-active, .qb-chip.is-active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+  font-weight: 700;
+}
+.qb-switch { display: flex; align-items: center; gap: 8px; min-height: 40px; font-size: 12.5px; cursor: pointer; }
+.qb-switch input { width: 18px; height: 18px; accent-color: #38bdf8; }
+.qb-enemy-manual { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-left: 2px solid #334155; }
+.qb-enemy-manual[hidden] { display: none; }
+.qb-enemy-preview {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  background: rgba(248, 113, 113, 0.06);
+  font-size: 12px;
+}
+.qb-enemy-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.qb-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid #475569; color: #cbd5e1; white-space: nowrap; }
+.qb-enemy-reinf { margin-top: 2px; color: #e6edf3; }
+.qb-enemy-why { margin-top: 2px; color: #9aa7b5; font-size: 11.5px; }
+
+@media (max-width: 699px) {
+  .tt-qb-modal { align-items: flex-end; padding: 0; }
+  .tt-qb-card {
+    width: 100vw;
+    max-height: calc(100dvh - 8px);
+    border-radius: 16px 16px 0 0;
+    border-bottom: 0;
+  }
+  .tt-qb-body { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 8px 10px; }
+  .qb-sector-label { font-size: 13px; }
+  .qb-seg-btn, .qb-chip { min-height: 42px; }
+  .tt-qb-actions .tt-btn { flex: 1 1 0; }
+}
+
+.tt-qb-modal .tt-drawer-close { color: #e6edf3; cursor: pointer; }
