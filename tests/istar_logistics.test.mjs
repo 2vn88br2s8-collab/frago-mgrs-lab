@@ -396,6 +396,150 @@ test("0 Math." + "random(, 0 запрещённой аббревиатуры, 0 
   }
 });
 
+
+// ------------------------------------------------------------------ Блок 3A: автономность БпЛА, макеты, NOGNSS
+
+suite("Блок 3A: автономность БпЛА при потере связи");
+
+function autonomyFlight(mode, typeId, stepsLost = 3) {
+  const st = I.createIstarTasksState({ seed: 3 });
+  I.registerIstarZone(st, nai());
+  I.addUav(st, { id: "u1", typeId, side: "zsu", base: BASE, autonomyMode: mode });
+  I.assignUavMission(st, { uavId: "u1", zoneId: "NAI-1", patrolDurationMin: 60 }, {});
+  const enemy = { units: [{ id: "e1", side: "rf", position: ZC, kind: "infantry" }] };
+  for (let t = 0; t < 12 && st.uavs[0].status !== "on_station"; t++) I.stepIstarTasks(st, 1, enemy);
+  const before = { mgrs: st.uavs[0].position.mgrs, flown: st.uavs[0].distanceFlownM, status: st.uavs[0].status };
+  const lostEvents = [];
+  for (let t = 0; t < stepsLost; t++) lostEvents.push(...I.stepIstarTasks(st, 1, { ...enemy, commsLost: true }).events);
+  const during = { mgrs: st.uavs[0].position.mgrs, flown: st.uavs[0].distanceFlownM, status: st.uavs[0].status, hovering: st.uavs[0].hovering, link: st.uavs[0].linkStatus };
+  return { st, before, during, enemy, lostEvents };
+}
+
+test("lost_hover: дешёвый коптер при потере связи зависает на месте и не возвращается", () => {
+  const { st, before, during } = autonomyFlight("lost_hover", "dji_mavic_3");
+  assertEqual(before.status, "on_station");
+  assertEqual(during.link, "lost");
+  assertEqual(during.hovering, true);
+  assertEqual(during.status, "on_station", "не уходит на возврат");
+  assert(distanceMeters(before.mgrs, during.mgrs) < 1, "завис на месте");
+  assert(!st.logEntries.some((e) => /возвращается на площадку/.test(e.text) && /потеря канала/.test(e.text)));
+  assert(st.logEntries.some((e) => /завис на месте/.test(e.text)));
+});
+
+test("rth: при потере канала управления БпЛА возвращается на площадку", () => {
+  const { st, before, during } = autonomyFlight("rth", "leleka_100");
+  assert(["returning", "recharging"].includes(during.status), "возврат на площадку: " + during.status);
+  assert(during.flown >= before.flown);
+  assert(distanceMeters(during.mgrs, BASE) < distanceMeters(before.mgrs, BASE), "движется к площадке");
+  assert(st.logEntries.some((e) => /возвращается на площадку/.test(e.text) && /потеря канала управления/.test(e.text)));
+});
+
+test("autonomous_route: крыло продолжает маршрут, копит контакты на борту и сливает их при восстановлении связи", () => {
+  const { st, before, during, enemy } = autonomyFlight("autonomous_route", "leleka_100", 3);
+  assertEqual(during.link, "lost");
+  assert(["transit", "on_station"].includes(during.status), "продолжает маршрут: " + during.status);
+  assert(during.flown > before.flown + 100, "продвинулся по маршруту автономно");
+  const buf = I.getUavIntelBuffer(st, "u1");
+  assert(buf.length >= 1, "контакты записаны на борт");
+  assert(!st.detections.some((d) => d.observerId === "u1"), "без связи контакты не доходят до командования");
+  const res = I.stepIstarTasks(st, 1, enemy);
+  assertEqual(I.getUavIntelBuffer(st, "u1").length, 0, "буфер слит");
+  assert(st.detections.some((d) => d.observerId === "u1" && d.targetId === "e1" && d.deliveredFromBuffer === true), "контакт слит в detections");
+  assert(res.events.some((e) => e.type === "uav_intel_flushed"));
+  assert(st.missions[0].contactsFound.includes("e1"));
+});
+
+test("без явного режима автономности прежнее поведение сохраняется (вынужденный возврат)", () => {
+  const st = I.createIstarTasksState({ seed: 3 });
+  I.registerIstarZone(st, nai());
+  const u = I.addUav(st, { id: "u1", typeId: "leleka_100", side: "zsu", base: BASE });
+  assertEqual(u.autonomyMode, null);
+  assertEqual(I.UAV_AUTONOMY_MODES.AUTONOMOUS_ROUTE, "autonomous_route");
+});
+
+suite("Блок 3A: макеты техники / ложные цели");
+
+test("макет с БпЛА и на средней дистанции выглядит как настоящая цель, isDecoy скрыт", () => {
+  const st = I.createIstarTasksState({ seed: 1 });
+  const tank = I.createDecoy(st, { id: "d_tank", decoyKind: "tank", side: "rf", position: ZC, thermalImitation: true });
+  I.createDecoy(st, { id: "d_art", type: "artillery", side: "rf", position: offsetMeters(ZC, 200, 0).mgrs });
+  I.createDecoy(st, { id: "d_radar", decoyKind: "radar", side: "rf", position: offsetMeters(ZC, 0, 200).mgrs, rfImitation: true });
+  assertEqual(tank.isDecoy, true);
+  assertEqual(st.decoys.length, 3);
+  const uavView = I.evaluateDecoyObservation(st.decoys[0], { position: offsetMeters(ZC, 0, 300).mgrs, isUav: true, kind: "uav" });
+  assertEqual(uavView.detected, true);
+  assertEqual(uavView.apparentClass, "tank");
+  assertEqual(uavView.isDecoy, false, "с БпЛА макет не разоблачён");
+  assertEqual(uavView.exposed, false);
+  const mid = I.evaluateDecoyObservation(st.decoys[1], { position: offsetMeters(ZC, 200, 900).mgrs, kind: "infantry" });
+  assertEqual(mid.apparentClass, "artillery");
+  assertEqual(mid.isDecoy, false, "на средней дистанции макет не разоблачён");
+  const views = I.observeDecoys(st, { id: "obs", side: "zsu", position: offsetMeters(ZC, 0, 1200).mgrs, isUav: true });
+  assertEqual(views.length, 3);
+  assert(views.every((v) => v.isDecoy === false && v.exposed === false));
+  assert(st.decoys.every((d) => d.exposed === false));
+});
+
+test("макет разоблачается только при ближнем наземном досмотре или явной верификации", () => {
+  const st = I.createIstarTasksState({ seed: 1 });
+  I.createDecoy(st, { id: "d_tank", decoyKind: "tank", side: "rf", position: ZC });
+  const close = I.observeDecoys(st, { id: "scout", side: "zsu", position: offsetMeters(ZC, 60, 0).mgrs, kind: "infantry" });
+  assertEqual(close[0].isDecoy, true);
+  assertEqual(close[0].exposed, true);
+  assertEqual(close[0].verification, "close_ground_inspection");
+  assertEqual(st.decoys[0].exposed, true);
+  const st2 = I.createIstarTasksState({ seed: 1 });
+  I.createDecoy(st2, { id: "d_radar", decoyKind: "radar", side: "rf", position: ZC });
+  const uavClose = I.evaluateDecoyObservation(st2.decoys[0], { position: offsetMeters(ZC, 30, 0).mgrs, isUav: true });
+  assertEqual(uavClose.isDecoy, false, "БпЛА даже вблизи не проводит наземный досмотр");
+  const ver = I.inspectDecoy(st2, "d_radar", { id: "hq", side: "zsu" });
+  assertEqual(ver.isDecoy, true);
+  assertEqual(ver.exposed, true);
+  assertEqual(ver.verification, "verification_check");
+});
+
+test("тепловая и радиотехническая имитация: сенсоры видят макет только при соответствующем флаге", () => {
+  const plain = I.createDecoy(null, { id: "p", decoyKind: "tank", side: "rf", position: ZC });
+  const thermal = I.createDecoy(null, { id: "t", decoyKind: "tank", side: "rf", position: ZC, thermalImitation: true });
+  const rf = I.createDecoy(null, { id: "r", decoyKind: "radar", side: "rf", position: ZC, rfImitation: true });
+  const obs = { position: offsetMeters(ZC, 0, 800).mgrs, isUav: true };
+  assertEqual(I.evaluateDecoyObservation(plain, obs, { sensor: "thermal" }).detected, false);
+  assertEqual(I.evaluateDecoyObservation(thermal, obs, { sensor: "thermal" }).detected, true);
+  assertEqual(I.evaluateDecoyObservation(thermal, obs, { sensor: "thermal" }).isDecoy, false);
+  assertEqual(I.evaluateDecoyObservation(plain, obs, { sensor: "rf" }).detected, false);
+  assertEqual(I.evaluateDecoyObservation(rf, obs, { sensor: "rf" }).detected, true);
+  assertEqual(I.evaluateDecoyObservation(rf, obs, { sensor: "rf" }).apparentClass, "radar");
+  assertEqual(I.evaluateDecoyObservation(plain, obs, { sensor: "optical" }).detected, true);
+});
+
+suite("Блок 3A: NOGNSS и навигация БпЛА");
+
+test("в зоне глушения GNSS БпЛА получает метку NOGNSS и рост ошибки позиционирования", () => {
+  const run = (jammers) => {
+    const st = I.createIstarTasksState({ seed: 5 });
+    I.registerIstarZone(st, nai());
+    I.addUav(st, { id: "u1", typeId: "leleka_100", side: "zsu", base: BASE });
+    I.assignUavMission(st, { uavId: "u1", zoneId: "NAI-1", patrolDurationMin: 30 }, {});
+    const env = { units: [{ id: "e1", side: "rf", position: ZC, kind: "infantry" }], gnssJammers: jammers };
+    for (let t = 0; t < 14; t++) I.stepIstarTasks(st, 1, env);
+    return st;
+  };
+  const clear = run([]);
+  const jammed = run([{ id: "gnss1", typeId: "r340rp_pole21", side: "rf", position: ZC }]);
+  assertEqual(clear.uavs[0].nognss, false);
+  assertEqual(jammed.uavs[0].nognss, true);
+  assertEqual(jammed.uavs[0].navStatus, "NOGNSS");
+  assert(jammed.uavs[0].tags.includes("NOGNSS"));
+  assert(jammed.uavs[0].navErrorM > clear.uavs[0].navErrorM, "ошибка навигации растёт");
+  const det = jammed.detections.find((d) => d.targetId === "e1");
+  assert(det, "контакт есть");
+  assertEqual(det.nognss, true);
+  assert(det.tags.includes("NOGNSS"));
+  assert(det.estimatedPosition, "оценка позиции контакта с ошибкой");
+  assert(!(clear.detections.find((d) => d.targetId === "e1")?.nognss));
+  assert(jammed.logEntries.some((e) => /NOGNSS/.test(e.text)));
+});
+
 const { results, passed, failed, total } = summarize();
 let cur = "";
 for (const r of results) {

@@ -20,6 +20,7 @@ import {
 } from "./mgrs.js";
 import { inflictWound } from "./soldier_model.js";
 import { getFortificationCoverAt } from "./engineering.js";
+import { evaluateGnssJamming } from "./comms_ew.js";
 
 export const FIRE_SUPPORT_CONTRACT_VERSION = "1.0.0";
 export const DEFAULT_TURN_MINUTES = 5;
@@ -468,6 +469,14 @@ export function requestFireMission(state, req = {}, units = null) {
     illumDurationTurns: isNum(req.illumDurationTurns) ? req.illumDurationTurns : def.illumTurns,
     impacts: [],
   };
+  if (req.precisionMunition !== undefined) mission.precisionMunition = clone(req.precisionMunition);
+  if (req.munition !== undefined && mission.precisionMunition === undefined) mission.precisionMunition = clone(req.munition);
+  if (req.gnssGuided === true || req.gpsGuided === true) mission.gnssGuided = true;
+  if (req.guidance !== undefined) mission.guidance = req.guidance;
+  if (req.ewJammers !== undefined) mission.ewJammers = clone(req.ewJammers);
+  if (req.gnssJammers !== undefined) mission.ewJammers = clone(req.gnssJammers);
+  if (req.nognss !== undefined) mission.nognss = req.nognss === true;
+  if (req.gnssJamming !== undefined) mission.gnssJamming = clone(req.gnssJamming);
   battery.ammo[ammoType] = have - mission.roundsReserved;
   state.missions.push(mission);
 
@@ -477,6 +486,11 @@ export function requestFireMission(state, req = {}, units = null) {
     + ", цель " + tdesc + ", режим «" + mode.nameRu + "», залпов " + salvos + " по " + roundsPerSalvo + " сн.; первый залп — ход " + mission.firstSalvoTurn + "."
     + (mission.dangerClose ? " Внимание: опасно близко к своим подразделениям." : ""),
     { missionId: mission.id, side, batteryId: battery.id });
+  const gnssMunReq = missionGnssMunition(mission);
+  if (gnssMunReq) {
+    const acc = evaluateMunitionGnssAccuracy(gnssMunReq, mission.target, missionGnssOptions(mission, req));
+    return { ok: true, mission: clone(mission), safety, gnssGuided: true, cepM: acc.cepM, baseCepM: acc.baseCepM, nognss: acc.nognss, tag: acc.tag, guidanceMode: acc.guidanceMode };
+  }
   return { ok: true, mission: clone(mission), safety };
 }
 
@@ -853,6 +867,14 @@ function fireSalvo(state, mission, units, rng, opts) {
   let cep = def.cepM / mode.accuracyMult;
   if (mission.rangeM) cep *= 1 + mission.rangeM / (def.maxRangeM * 2);
   if (mission.ammoType !== "he") cep *= 1.1;
+  let gnssEval = null;
+  const gnssMun = missionGnssMunition(mission);
+  if (gnssMun) {
+    const base = isNum(gnssMun.cepM) || typeof gnssMun === "string" || gnssMun.munition || gnssMun.munitionId ? gnssMun : { ...gnssMun, cepM: cep };
+    gnssEval = evaluateMunitionGnssAccuracy(base, mission.target, missionGnssOptions(mission, opts));
+    cep = gnssEval.cepM;
+    mission.nognssApplied = gnssEval.nognss;
+  }
   const sigma = cep / 1.1774;
   const impacts = [];
   for (let i = 0; i < rounds; i++) {
@@ -873,6 +895,7 @@ function fireSalvo(state, mission, units, rng, opts) {
     ammoType: mission.ammoType,
     rounds,
     cepM: r1(cep),
+    ...(gnssEval ? { gnssGuided: true, nognss: gnssEval.nognss, tag: gnssEval.tag, guidanceMode: gnssEval.guidanceMode, baseCepM: gnssEval.baseCepM } : {}),
     meanMissM: r1(meanMiss),
     impacts: impacts.map((x) => ({ ...describeGrid(state, x.g), missM: r1(x.missM) })),
     units: [],
@@ -1103,6 +1126,104 @@ export function getFireSupportView(state, side) {
     missions: clone((state.missions || []).filter((m) => !side || m.side === side)),
     smokeScreens: clone(state.smokeScreens || []),
     illuminationZones: clone(state.illuminationZones || []),
+  };
+}
+
+
+// ------------------------------------------------------------------ Блок 3A: GNSS-корректируемые боеприпасы в зоне NOGNSS
+
+
+/** Каталог высокоточных боеприпасов с GNSS-наведением (игровые допущения). */
+export const GNSS_GUIDED_MUNITIONS = Object.freeze({
+  excalibur: Object.freeze({ id: "excalibur", nameRu: "M982 Excalibur (GPS)", guidance: "gnss", cepM: 4, inertialFallback: true }),
+  gmlrs: Object.freeze({ id: "gmlrs", nameRu: "GMLRS (GPS/INS)", guidance: "gnss", cepM: 8, inertialFallback: true }),
+  krasnopol_gnss: Object.freeze({ id: "krasnopol_gnss", nameRu: "«Краснополь» с GNSS-коррекцией", guidance: "gnss", cepM: 7, inertialFallback: false }),
+});
+
+const GNSS_MUNITION_ALIASES = Object.freeze({
+  excalibur: "excalibur", m982: "excalibur", "экскалибур": "excalibur",
+  gmlrs: "gmlrs", m31: "gmlrs",
+  krasnopol_gnss: "krasnopol_gnss", krasnopol_gps: "krasnopol_gnss",
+});
+
+/** Наводится ли боеприпас по GNSS. */
+export function isGnssGuidedMunition(m) {
+  if (!m) return false;
+  if (typeof m === "string") {
+    const k = m.toLowerCase().trim();
+    return Boolean(GNSS_MUNITION_ALIASES[k]) || /gnss|gps/.test(k);
+  }
+  if (m.gnssGuided === true || m.gpsGuided === true) return true;
+  const g = String(m.guidance ?? m.guidanceType ?? "").toLowerCase();
+  if (g === "gps" || g === "gnss" || g === "gps_ins" || g === "gnss_ins") return true;
+  const id = String(m.munition ?? m.munitionId ?? m.precisionMunition ?? "").toLowerCase();
+  return Boolean(GNSS_MUNITION_ALIASES[id]);
+}
+
+function gnssMunitionBaseCep(m, fallback) {
+  if (m && typeof m === "object" && isNum(m.cepM)) return m.cepM;
+  const id = typeof m === "string" ? m.toLowerCase().trim() : String(m?.munition ?? m?.munitionId ?? m?.precisionMunition ?? "").toLowerCase();
+  const key = GNSS_MUNITION_ALIASES[id];
+  if (key) return GNSS_GUIDED_MUNITIONS[key].cepM;
+  return fallback;
+}
+
+/**
+ * КВО боеприпаса с учётом глушения GNSS.
+ * munition — строка (id) или объект { gnssGuided | guidance, cepM }.
+ * target — точка цели / падения.
+ * options: { nognss?, gnssJamming?, ewJammers?, gnssJammers?, jammers?, baseCepM? }
+ * GNSS-боеприпас в зоне NOGNSS получает заметно больший КВО и метку NOGNSS;
+ * неуправляемые снаряды не зависят от GNSS.
+ */
+export function evaluateMunitionGnssAccuracy(munition, target, options = {}) {
+  const guided = isGnssGuidedMunition(munition);
+  const baseCepM = gnssMunitionBaseCep(munition, isNum(options.baseCepM) ? options.baseCepM : (guided ? 6 : 35));
+  let g = null;
+  const jammers = options.gnssJammers ?? options.ewJammers ?? options.jammers ?? null;
+  if (options.gnssJamming && typeof options.gnssJamming === "object") g = options.gnssJamming;
+  else if (Array.isArray(jammers) && target !== null && target !== undefined) {
+    try {
+      const p = toMetricPoint(target);
+      const pos = p.kind === "utm" ? { zone: p.zone, hemisphere: p.hemisphere, eastingM: p.e, northingM: p.n } : { x: p.e, y: p.n };
+      g = evaluateGnssJamming(pos, jammers, options.gnssOptions ?? {});
+    } catch { g = null; }
+  }
+  const nognss = options.nognss === true || Boolean(g && g.nognss);
+  const degradation = g && isNum(g.degradation) ? g.degradation : (nognss ? 1 : 0);
+  let mult = 1;
+  if (guided && nognss) {
+    mult = g && isNum(g.cepMultiplier) && g.cepMultiplier > 1 ? g.cepMultiplier : 1 + 7 * Math.max(degradation, 0.5);
+  }
+  const cepM = baseCepM * mult;
+  return {
+    gnssGuided: guided,
+    baseCepM: r1(baseCepM),
+    cepM: r1(cepM),
+    cepMultiplier: r3(mult),
+    nognss: guided ? nognss : false,
+    tag: guided && nognss ? "NOGNSS" : null,
+    tags: guided && nognss ? ["NOGNSS"] : [],
+    gnssDegradation: guided ? r3(degradation) : 0,
+    guidanceMode: guided ? (nognss ? "inertial_fallback" : "gnss") : "unguided",
+    affectingJammerIds: g?.affectingJammerIds ?? [],
+  };
+}
+
+function missionGnssMunition(mission) {
+  if (!mission) return null;
+  if (mission.precisionMunition) return { ...(typeof mission.precisionMunition === "object" ? mission.precisionMunition : { munition: mission.precisionMunition }), gnssGuided: mission.gnssGuided ?? undefined };
+  if (mission.gnssGuided === true || mission.gpsGuided === true) return mission;
+  if (isGnssGuidedMunition({ guidance: mission.guidance })) return mission;
+  return null;
+}
+
+function missionGnssOptions(mission, opts = {}) {
+  opts = opts || {};
+  return {
+    nognss: opts.nognss ?? mission.nognss ?? undefined,
+    gnssJamming: opts.gnssJamming ?? mission.gnssJamming ?? undefined,
+    ewJammers: opts.gnssJammers ?? opts.ewJammers ?? opts.jammers ?? mission.ewJammers ?? undefined,
   };
 }
 

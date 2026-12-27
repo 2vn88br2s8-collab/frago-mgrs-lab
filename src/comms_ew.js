@@ -623,6 +623,12 @@ export function evaluateDirectLink(a, b, env = {}, options = {}) {
     los,
     jamming: jam,
     reasons,
+    nocomm: status === "lost" || isEmconNode(a) || isEmconNode(b),
+    nocommReason: (isEmconNode(a) || isEmconNode(b)) ? "emcon"
+      : status !== "lost" ? null
+      : jam.effectiveLevel >= 0.3 ? "ew"
+      : (los.blocked && D <= maxRangeM) ? "terrain"
+      : "range",
   };
 }
 
@@ -772,6 +778,19 @@ export function evaluateCommsNetwork(units, env = {}, options = {}) {
       };
       if (weatherAffected && !entry.reasons.some((x) => x === wx.summaryRu)) entry.reasons.push(wx.summaryRu);
       if (status === "lost" && entry.reasons.length === 0) entry.reasons.push("нет маршрута связи до КП");
+      if (isEmconNode(n) && !commands.includes(i) && entry.status !== "lost") {
+        // Режим радиомолчания (EMCON): подразделение не выходит в эфир — связи с КП нет.
+        entry.status = "lost";
+        entry.quality = 0;
+        entry.route = [];
+        entry.hops = null;
+        entry.relayed = false;
+        entry.relays = [];
+        entry.hqId = commands.length === 0 ? ids[i] : null;
+        entry.reportDelayTurns = getReportDelayTurns("lost");
+        entry.reasons = [...entry.reasons, "режим радиомолчания (EMCON)"];
+      }
+      Object.assign(entry, classifyNocomm(entry, n, nodes, commands, linkOf, i));
       result.units[ids[i]] = entry;
     });
 
@@ -1018,6 +1037,409 @@ export function buildKnownStateSnapshot(queue, actualState, turn = null) {
     });
   }
   return { turn: now, units };
+}
+
+
+// ------------------------------------------------------------------ Блок 3A: глушение GNSS, OECM по наземным РЛС, причины NOCOMM, буфер донесений
+
+export const NOGNSS_TAG = "NOGNSS";
+export const NOCOMM_REASONS = Object.freeze(["ew", "terrain", "range", "emcon"]);
+
+const GNSS_BANDS_MHZ = Object.freeze([[1164, 1300], [1559, 1610]]);
+const GNSS_BASE_NAV_ERROR_M = 5;
+const GNSS_MAX_NAV_ERROR_M = 150;
+const GNSS_CEP_MULTIPLIER_MAX = 8;
+
+function jammerTargets(raw, options) {
+  const cat = catalogOf(options);
+  const id = raw?.typeId ?? raw?.jammerId ?? raw?.systemId ?? raw?.specId;
+  const spec = id ? (cat.ew || []).find((e) => e.id === id) : null;
+  return raw?.targets ?? spec?.targets ?? [];
+}
+
+function isGnssJammer(raw, options) {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw.gnssJammer === true || raw.gnss === true || raw.kind === "gnss_jammer" || raw.role === "gnss") return true;
+  const targets = jammerTargets(raw, options).map((t) => String(t).toLowerCase());
+  if (targets.some((t) => t === "gnss" || t === "uav_nav" || t === "gps" || t === "glonass")) return true;
+  const bands = raw.frequencyBandsMHz ?? raw.bandsMHz;
+  if (Array.isArray(bands) && bands.length && targets.length === 0) {
+    return bands.every(([a, b]) => GNSS_BANDS_MHZ.some(([g0, g1]) => a >= g0 - 50 && b <= g1 + 50));
+  }
+  return false;
+}
+
+function jammerEmitting(raw) {
+  if (!raw) return false;
+  if (raw.active === false || raw.emitting === false || raw.destroyed === true || raw.alive === false) return false;
+  return true;
+}
+
+function positionOfAny(p) {
+  if (p && typeof p === "object" && p.position === undefined && p.pos === undefined && p.mgrs === undefined
+      && typeof p.x !== "number" && typeof p.eastingM !== "number" && typeof p.easting !== "number" && typeof p.lat !== "number" && p.utm) return p.utm;
+  return p;
+}
+
+/**
+ * Глушение GNSS (GPS/ГЛОНАСС) в точке или для подразделения/БпЛА.
+ * posOrUnit — позиция (MGRS, {x,y}, {lat,lon}...) либо объект с position.
+ * jammers — список средств РЭБ; учитываются активные глушилки GNSS (targets: gnss / uav_nav или gnssJammer: true).
+ * Возвращает { nognss, tag, jammingStrength, degradation, cepMultiplier, navErrorM, affectingJammerIds, emitters }.
+ * emitters — глушилки GNSS как излучающие источники для РТР (activeEmission: true у работающих).
+ */
+export function evaluateGnssJamming(posOrUnit, jammers = [], options = {}) {
+  const P = toMetricPosition(positionOfAny(posOrUnit));
+  const threshold = typeof options.threshold === "number" ? options.threshold : 0.3;
+  let strength = 0;
+  const affecting = [];
+  const emitters = [];
+  for (const raw of jammers || []) {
+    if (!isGnssJammer(raw, options)) continue;
+    const jam = jammerSpec(raw, options);
+    const emitting = jammerEmitting(raw);
+    emitters.push({
+      id: jam.id, name: jam.name, side: jam.side, position: clone(raw.position ?? raw.pos ?? raw.mgrs ?? null),
+      mgrs: mgrsOf(jam.position), kind: "ew", emitterType: "gnss_jammer", category: "gnss_jammer",
+      activeEmission: emitting, emitting, sigintDetectable: emitting,
+      powerW: jam.powerW, emissionPowerW: jam.powerW, rfSignature: r3(clamp(Math.sqrt(jam.powerW / 300), 0.2, 2)),
+      frequencyBandsMHz: clone(jam.bands), radiusM: jam.radiusM, targets: ["gnss"],
+    });
+    if (!emitting) continue;
+    const d = distanceMeters(P, jam.position);
+    const radiusM = typeof raw.gnssRadiusM === "number" ? raw.gnssRadiusM : jam.radiusM;
+    if (d > radiusM) continue;
+    const falloff = 1 - 0.5 * (d / Math.max(1, radiusM));
+    const powerFactor = clamp(Math.sqrt(jam.powerW / 300), 0.4, 1.5);
+    const lvl = clamp(falloff * powerFactor, 0, 1);
+    strength = 1 - (1 - strength) * (1 - lvl);
+    affecting.push({ id: jam.id, distanceM: r1(d), level: r3(lvl) });
+  }
+  const degradation = clamp(strength, 0, 1);
+  const nognss = degradation >= threshold && affecting.length > 0;
+  const cepMultiplier = nognss ? r3(1 + (GNSS_CEP_MULTIPLIER_MAX - 1) * degradation) : 1;
+  const navErrorM = nognss ? r1(GNSS_BASE_NAV_ERROR_M + (GNSS_MAX_NAV_ERROR_M - GNSS_BASE_NAV_ERROR_M) * degradation) : GNSS_BASE_NAV_ERROR_M;
+  return {
+    nognss,
+    tag: nognss ? NOGNSS_TAG : null,
+    navStatus: nognss ? NOGNSS_TAG : "gnss_ok",
+    jammingStrength: r3(degradation),
+    degradation: r3(degradation),
+    cepMultiplier,
+    navErrorM,
+    baseNavErrorM: GNSS_BASE_NAV_ERROR_M,
+    affectingJammerIds: affecting.map((a) => a.id),
+    affecting,
+    emitters,
+    mgrs: mgrsOf(P),
+  };
+}
+
+function isOecmJammer(raw) {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw.oecm === false || raw.radarJammer === false) return false;
+  if (raw.oecm === true || raw.radarJammer === true || raw.kind === "oecm" || raw.role === "oecm") return true;
+  const targets = (raw.targets ?? []).map((t) => String(t).toLowerCase());
+  if (targets.length && targets.every((t) => ["gnss", "uav_nav", "gps", "radio_fuzes"].includes(t))) return false;
+  return true;
+}
+
+/** Активные излучающие средства РЭБ (глушилки GNSS и постановщики помех РЛС) как цели для РТР. */
+export function listEwEmitters(jammers = [], options = {}) {
+  const out = [];
+  for (const raw of jammers || []) {
+    if (!raw || typeof raw !== "object") continue;
+    const jam = jammerSpec(raw, options);
+    const emitting = jammerEmitting(raw);
+    const gnss = isGnssJammer(raw, options);
+    const oecm = isOecmJammer(raw);
+    out.push({
+      id: jam.id, name: jam.name, side: jam.side, position: clone(raw.position ?? raw.pos ?? raw.mgrs ?? null),
+      mgrs: mgrsOf(jam.position), kind: "ew",
+      emitterType: gnss && !oecm ? "gnss_jammer" : oecm ? "radar_jammer" : "comms_jammer",
+      gnssJammer: gnss, oecmJammer: oecm,
+      activeEmission: emitting, emitting, sigintDetectable: emitting,
+      powerW: jam.powerW, emissionPowerW: jam.powerW, rfSignature: r3(clamp(Math.sqrt(jam.powerW / 300), 0.2, 2)),
+      frequencyBandsMHz: clone(jam.bands), radiusM: jam.radiusM,
+    });
+  }
+  return out;
+}
+
+/** Наземные РЛС разведки: номинальная дальность обнаружения и сектор. */
+export const GROUND_RADAR_PROFILES = Object.freeze({
+  fara_vr: Object.freeze({ id: "fara_vr", nameRu: "РЛС «Фара-ВР»", detectionRangeM: 4000, sectorDeg: 90, bandsMHz: [[16000, 17000]] }),
+  kredo_m1: Object.freeze({ id: "kredo_m1", nameRu: "РЛС «Кредо-М1»", detectionRangeM: 15000, sectorDeg: 180, bandsMHz: [[10000, 20000]] }),
+  go12_radar: Object.freeze({ id: "go12_radar", nameRu: "РЛС GO12", detectionRangeM: 10000, sectorDeg: 360, bandsMHz: [[9000, 10000]] }),
+  cbr: Object.freeze({ id: "cbr", nameRu: "контрбатарейная РЛС", detectionRangeM: 20000, sectorDeg: 90, bandsMHz: [[4000, 15000]] }),
+});
+
+const RADAR_ALIASES = Object.freeze({
+  fara: "fara_vr", fara_vr: "fara_vr", "фара": "fara_vr", "фара_вр": "fara_vr",
+  kredo: "kredo_m1", kredo_m1: "kredo_m1", "кредо": "kredo_m1", "кредо_м1": "kredo_m1",
+  go12: "go12_radar", go12_radar: "go12_radar",
+  cbr: "cbr", counter_battery: "cbr", counter_battery_radar: "cbr", zoopark: "cbr", "1l219m_zoopark1m": "cbr",
+  cobra: "cbr", aistenok: "cbr", "1l271_aistenok": "cbr", an_tpq_50: "cbr", an_tpq_36: "cbr", "кбр": "cbr",
+});
+
+export function resolveGroundRadarType(radar) {
+  const raw = typeof radar === "string" ? radar : (radar?.radarType ?? radar?.typeId ?? radar?.type ?? radar?.kind ?? radar?.id ?? "");
+  const key = String(raw).trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (RADAR_ALIASES[key]) return RADAR_ALIASES[key];
+  for (const [alias, id] of Object.entries(RADAR_ALIASES)) if (alias.length >= 4 && key.includes(alias)) return id;
+  if (typeof radar === "object" && radar && (radar.category === "cbr" || radar.counterBattery === true)) return "cbr";
+  return null;
+}
+
+function bearingDeg(from, to) {
+  const de = to.eastingM - from.eastingM;
+  const dn = to.northingM - from.northingM;
+  let b = (Math.atan2(de, dn) * 180) / Math.PI;
+  if (b < 0) b += 360;
+  return b;
+}
+
+function angleDiffDeg(a, b) {
+  let d = Math.abs(a - b) % 360;
+  if (d > 180) d = 360 - d;
+  return d;
+}
+
+/**
+ * Шумовые помехи (OECM) по наземной РЛС: снижение дальности обнаружения.
+ * radar — { radarType | typeId, position, facingDeg?, sectorDeg?, detectionRangeM? } либо строка типа.
+ * Возвращает { radarType, nominalRangeM, effectiveRangeM, rangeMultiplier, jammed, sectorMatched, affectingJammerIds, jammers }.
+ * Постановщики помех возвращаются с activeEmission: true (пеленгуются РТР).
+ */
+export function evaluateRadarOecm(radar, jammers = [], options = {}) {
+  const r = typeof radar === "string" ? { radarType: radar } : (radar || {});
+  const radarType = resolveGroundRadarType(r) ?? "cbr";
+  const prof = GROUND_RADAR_PROFILES[radarType];
+  const nominalRangeM = Number(r.detectionRangeM ?? r.rangeM ?? (typeof r.rangeKm === "number" ? r.rangeKm * 1000 : null) ?? prof.detectionRangeM);
+  const sectorDeg = Number(r.sectorDeg ?? r.azimuthDeg ?? prof.sectorDeg);
+  const facing = r.facingDeg ?? r.headingDeg ?? r.azimuthCenterDeg ?? null;
+  let RP = null;
+  try { RP = toMetricPosition(positionOfAny(r.position ?? r.pos ?? r.mgrs ?? r)); } catch { RP = null; }
+  const radarSide = sideGroup(r.side);
+  const radarOn = r.radarOn !== false && r.active !== false && r.destroyed !== true;
+  let jamPower = 0;
+  let sectorMatched = false;
+  const affecting = [];
+  const jammerOut = [];
+  for (const raw of jammers || []) {
+    if (!raw || typeof raw !== "object") continue;
+    const jam = jammerSpec(raw, options);
+    const emitting = jammerEmitting(raw);
+    jammerOut.push({
+      id: jam.id, name: jam.name, side: jam.side, mgrs: mgrsOf(jam.position), emitterType: "radar_jammer",
+      activeEmission: emitting, emitting, sigintDetectable: emitting,
+      powerW: jam.powerW, emissionPowerW: jam.powerW, rfSignature: r3(clamp(Math.sqrt(jam.powerW / 300), 0.2, 2)),
+    });
+    if (!emitting || !isOecmJammer(raw) || !radarOn || !RP) continue;
+    if (jam.side && radarSide && jam.side === radarSide && !options.friendlyJamming) continue;
+    const d = distanceMeters(RP, jam.position);
+    const reachM = typeof raw.oecmRangeM === "number" ? raw.oecmRangeM : Math.max(jam.radiusM, nominalRangeM) * 1.5;
+    if (d > reachM) continue;
+    let inSector = true;
+    if (sectorDeg < 360 && facing !== null && d > 1) {
+      inSector = angleDiffDeg(bearingDeg(RP, jam.position), Number(facing)) <= sectorDeg / 2 + (options.sectorMarginDeg ?? 0);
+    }
+    if (!inSector && !options.sidelobeJamming) continue;
+    if (inSector) sectorMatched = true;
+    const bands = r.frequencyBandsMHz ?? prof.bandsMHz;
+    const bandFactor = bandsOverlap(jam.bands, bands) || raw.broadband === true ? 1 : 0.35;
+    const proximity = clamp(1 - 0.5 * (d / Math.max(1, reachM)), 0.5, 1);
+    const powerFactor = clamp(Math.sqrt(jam.powerW / 300), 0.3, 2);
+    const lvl = clamp(0.6 * powerFactor * proximity * bandFactor * (inSector ? 1 : 0.3), 0, 1.5);
+    jamPower += lvl;
+    affecting.push({ id: jam.id, distanceM: r1(d), level: r3(lvl), inSector });
+  }
+  // Шумовая помеха уменьшает дальность обнаружения: отношение сигнал/помеха падает с ростом мощности помехи.
+  const minMult = options.minRangeMultiplier ?? 0.2;
+  const rangeMultiplier = jamPower > 0 ? clamp(1 / Math.sqrt(1 + jamPower * 2.2), minMult, 1) : 1;
+  const jammed = affecting.length > 0 && rangeMultiplier < 0.98;
+  return {
+    radarType,
+    radarNameRu: prof.nameRu,
+    nominalRangeM: r1(nominalRangeM),
+    effectiveRangeM: r1(nominalRangeM * rangeMultiplier),
+    rangeMultiplier: r3(rangeMultiplier),
+    rangeReductionFraction: r3(1 - rangeMultiplier),
+    jammingLevel: r3(clamp(jamPower, 0, 1.5)),
+    jammed,
+    sectorMatched,
+    sectorDeg,
+    facingDeg: facing,
+    affectingJammerIds: affecting.map((a) => a.id),
+    affecting,
+    jammers: jammerOut,
+    emitters: jammerOut.filter((j) => j.activeEmission),
+  };
+}
+
+// ------------------------------------------------------------------ причины NOCOMM
+
+function isEmconNode(n) {
+  return Boolean(n && (n.emcon === true || n.radioSilence === true || n.comms?.emcon === true || n.comms?.radioSilence === true
+    || n.emconMode === true || n.emissionControl === "silent"));
+}
+
+function classifyNocomm(entry, node, nodes, commands, linkOf, i) {
+  if (entry.status !== "lost") return { nocomm: false, nocommReason: null };
+  if (isEmconNode(node)) return { nocomm: true, nocommReason: "emcon" };
+  let anyEw = Boolean(entry.jammed);
+  let anyTerrain = false;
+  let anyRange = false;
+  const candidates = [];
+  for (const c of commands) if (c !== i) candidates.push(c);
+  for (let k = 0; k < nodes.length; k++) if (k !== i && !commands.includes(k)) candidates.push(k);
+  const reachable = [];
+  for (const k of candidates) {
+    const l = linkOf(i, k);
+    if (l.jamming && l.jamming.effectiveLevel >= 0.3) anyEw = true;
+    if (l.los && l.los.blocked) anyTerrain = true;
+    if (l.distanceM > l.effectiveMaxRangeM) anyRange = true;
+    if (l.status !== "lost") reachable.push(k);
+  }
+  // Связь с соседом есть, но дальше маршрут до КП обрывается — причина на следующем участке.
+  if (reachable.length && !anyEw && !anyTerrain) {
+    for (const k of reachable) {
+      for (const c of commands) {
+        if (c === k) continue;
+        const l2 = linkOf(k, c);
+        if (l2.status !== "lost") continue;
+        if (l2.jamming && l2.jamming.effectiveLevel >= 0.3) anyEw = true;
+        else if (l2.los && l2.los.blocked) anyTerrain = true;
+        else anyRange = true;
+      }
+    }
+  }
+  let reason = "range";
+  if (anyEw) reason = "ew";
+  else if (anyTerrain) reason = "terrain";
+  else if (anyRange) reason = "range";
+  return { nocomm: true, nocommReason: reason };
+}
+
+// ------------------------------------------------------------------ буфер донесений при потере связи
+
+function bufferHolder(unitOrState, options = {}) {
+  if (options.unitId && unitOrState && Array.isArray(unitOrState.units)) {
+    const u = unitOrState.units.find((x) => x && x.id === options.unitId);
+    if (u) return { holder: u, state: unitOrState };
+  }
+  return { holder: unitOrState, state: null };
+}
+
+function unitNocomm(holder, options = {}) {
+  if (typeof options.nocomm === "boolean") return options.nocomm;
+  if (options.commsState) {
+    const e = commsEntryFor(holder, options.commsState);
+    if (e) {
+      if (typeof e.nocomm === "boolean") return e.nocomm;
+      return normalizeStatus(e.status) === "lost";
+    }
+  }
+  if (typeof holder?.nocomm === "boolean") return holder.nocomm;
+  if (typeof holder?.comms?.nocomm === "boolean") return holder.comms.nocomm;
+  const s = normalizeStatus(holder?.comms?.status ?? holder?.commsStatus);
+  return s === "lost";
+}
+
+function intelKey(item) {
+  if (item.id !== undefined && item.id !== null) return "id:" + item.id;
+  return [item.kind ?? item.type ?? "contact", item.targetId ?? item.emitterId ?? "", item.observerId ?? "",
+    item.turn ?? item.timeMin ?? "", item.mgrs ?? item.position?.mgrs ?? ""].join("|");
+}
+
+/**
+ * Сохранить контакты / результаты оценки поражения (BDA) в буфере отрезанного подразделения.
+ * Если связь есть и options.force !== true — элементы не буферизуются и возвращаются как delivered.
+ */
+export function bufferOfflineIntel(unitOrState, intelItemOrList, options = {}) {
+  const { holder } = bufferHolder(unitOrState, options);
+  if (!holder || typeof holder !== "object") throw new TypeError("Подразделение не задано");
+  const items = (Array.isArray(intelItemOrList) ? intelItemOrList : [intelItemOrList]).filter((x) => x && typeof x === "object");
+  const offline = unitNocomm(holder, options);
+  if (!offline && options.force !== true) {
+    return { buffered: false, nocomm: false, delivered: items.map(clone), bufferSize: (holder.offlineIntelBuffer || []).length };
+  }
+  if (!Array.isArray(holder.offlineIntelBuffer)) holder.offlineIntelBuffer = [];
+  const buf = holder.offlineIntelBuffer;
+  const added = [];
+  let duplicates = 0;
+  for (const it of items) {
+    const key = intelKey(it);
+    if (buf.some((b) => b.bufferKey === key)) { duplicates += 1; continue; }
+    const rec = {
+      ...clone(it),
+      bufferKey: key,
+      kind: it.kind ?? it.type ?? "contact",
+      bufferedTurn: options.turn ?? it.turn ?? holder.turn ?? null,
+      bufferedTimeMin: options.timeMin ?? it.timeMin ?? null,
+      bufferedBy: holder.id ?? null,
+      bufferedSeq: buf.length,
+    };
+    buf.push(rec);
+    added.push(clone(rec));
+  }
+  return { buffered: true, nocomm: true, added, duplicates, delivered: [], bufferSize: buf.length };
+}
+
+/**
+ * При восстановлении связи выгрузить буфер подразделения в хранилище разведданных
+ * (массив или объект с knownIntel / intelReports / detections / contacts). Буфер очищается.
+ * Пока связи нет — буфер сохраняется (flushed: false), если не задан options.force.
+ */
+export function flushOfflineIntel(unitOrState, options = {}) {
+  const { holder, state } = bufferHolder(unitOrState, options);
+  if (!holder || typeof holder !== "object") throw new TypeError("Подразделение не задано");
+  const buf = Array.isArray(holder.offlineIntelBuffer) ? holder.offlineIntelBuffer : [];
+  const offline = unitNocomm(holder, options);
+  if (offline && options.force !== true) {
+    return { flushed: false, nocomm: true, items: [], merged: 0, duplicates: 0, bufferSize: buf.length, reason: "связь не восстановлена — донесения остаются в буфере" };
+  }
+  const items = buf.map((b) => ({ ...clone(b), flushedTurn: options.turn ?? null, delayedReport: true }));
+  let store = options.store ?? options.target ?? null;
+  if (!store && state) store = state;
+  let merged = 0;
+  let duplicates = 0;
+  if (store) {
+    let arr = null;
+    if (Array.isArray(store)) arr = store;
+    else {
+      const key = options.storeKey ?? ["knownIntel", "intelReports", "detections", "contacts"].find((k) => Array.isArray(store[k])) ?? "knownIntel";
+      if (!Array.isArray(store[key])) store[key] = [];
+      arr = store[key];
+    }
+    for (const it of items) {
+      if (arr.some((x) => x && (x.bufferKey ?? intelKey(x)) === it.bufferKey && (x.bufferedBy ?? null) === it.bufferedBy)) { duplicates += 1; continue; }
+      arr.push(clone(it));
+      merged += 1;
+    }
+  } else {
+    merged = items.length;
+  }
+  holder.offlineIntelBuffer = [];
+  return {
+    flushed: true, nocomm: false, items, merged, duplicates, bufferSize: 0,
+    contacts: items.filter((x) => x.kind !== "bda").length,
+    bda: items.filter((x) => x.kind === "bda").length,
+  };
+}
+
+/** Оценка связи одного подразделения с КП (обёртка над сетью связи) с полями nocomm / nocommReason. */
+export function evaluateUnitComms(unit, units, env = {}, options = {}) {
+  const id = typeof unit === "string" ? unit : unit?.id;
+  const list = Array.isArray(units) ? units : (units?.units ?? []);
+  const all = list.some((u) => u && u.id === id) || typeof unit === "string" ? list : [...list, unit];
+  const net = evaluateCommsNetwork(all, env, options);
+  return net.units[id] ?? null;
+}
+
+/** Прямая линия связи с полями nocomm / nocommReason (синоним evaluateDirectLink). */
+export function evaluateLink(a, b, env = {}, options = {}) {
+  return evaluateDirectLink(a, b, env, options);
 }
 
 export { offsetMeters };
