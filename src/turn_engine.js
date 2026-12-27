@@ -22,6 +22,7 @@ import { computeLineOfSight } from "./physical_los.js";
 import { generatePlatoon, refreshSoldierMedicalState } from "./soldier_model.js";
 import {
   resolveSquadVolley,
+  resolveSquadEngagement,
   canSquadEngage,
   checkShooterLos,
   vehicleProfileOf,
@@ -37,7 +38,13 @@ import {
   enqueueReport,
   deliverDueReports,
   buildKnownStateSnapshot,
+  evaluateGnssJamming,
+  bufferOfflineIntel,
+  flushOfflineIntel,
 } from "./comms_ew.js";
+import { stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
+import { resolveEffectiveDoctrine, canEngageByRoe, evaluateEmcon } from "./doctrine_roe_wra.js";
+import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
 import { planAiTurn, applyAiOrders } from "./ai_commander.js";
 import { createOrderQueue, popDueOrders } from "./order_queue.js";
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
@@ -885,6 +892,384 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
 
 // ------------------------------------------------------------------ фазы хода
 
+// ------------------------------------------------------------------ Интеграция CMO: доктрина / ROE / EMCON, NOCOMM, трофейные рации, пожар техники
+
+const NOCOMM_REASON_RU = Object.freeze({ ew: "подавление средствами РЭБ", terrain: "радиотень / рельеф", range: "выход за пределы дальности связи", emcon: "режим радиомолчания (EMCON)" });
+
+function doctrineLooksLikeNode(d) {
+  return Boolean(d && typeof d === "object" && !Array.isArray(d) && (d.roe !== undefined || d.emcon !== undefined || d.wra !== undefined
+    || d.opportunityTargets !== undefined || d.targetingPriority !== undefined || d.engage_ambiguous !== undefined || d.level !== undefined));
+}
+
+/** Иерархия доктрины для подразделения, либо null, если доктрина не задана (обратная совместимость). */
+function doctrineHierarchyFor(state, unit) {
+  const g = sideGroup(unit?.side);
+  const h = {};
+  let any = false;
+  const sd = state?.doctrine;
+  if (sd && typeof sd === "object") {
+    if (doctrineLooksLikeNode(sd)) { h.side = sd; any = true; }
+    else {
+      const s = sd[g] ?? sd[unit?.side];
+      if (s && typeof s === "object") { h.side = s; any = true; }
+    }
+  }
+  const ds = state?.doctrines;
+  if (ds && typeof ds === "object") {
+    const s = ds[g] ?? ds[unit?.side];
+    if (s && typeof s === "object") { h.side = s; any = true; }
+  }
+  if (unit?.echelonDoctrine && typeof unit.echelonDoctrine === "object") { h.echelon = unit.echelonDoctrine; any = true; }
+  if (unit?.doctrine && typeof unit.doctrine === "object") { h.unit = unit.doctrine; any = true; }
+  return any ? h : null;
+}
+
+function effectiveDoctrineFor(state, unit) {
+  const h = doctrineHierarchyFor(state, unit);
+  if (!h) return null;
+  try {
+    return resolveEffectiveDoctrine(h);
+  } catch {
+    return null;
+  }
+}
+
+function unitUnderFireFlag(unit) {
+  return unit?.underFire === true || unit?.underFireThisTurn === true;
+}
+
+/** Оценка EMCON подразделения по доктрине с авто-снятием под огнём. */
+function evaluateUnitEmcon(state, unit, underFire) {
+  const doc = effectiveDoctrineFor(state, unit);
+  if (!doc) return null;
+  try {
+    return evaluateEmcon(doc, { turn: state.turn, underFire: underFire === true });
+  } catch {
+    return null;
+  }
+}
+
+function unitAmmoTotal(unit) {
+  let n = 0;
+  for (const s of unit?.soldiers || []) {
+    const a = s?.combat?.ammo;
+    if (a && typeof a === "object") for (const k of Object.keys(a)) if (typeof a[k] === "number") n += a[k];
+    if (typeof s?.ammo === "number") n += s.ammo;
+    else if (s?.ammo && typeof s.ammo === "object") for (const k of Object.keys(s.ammo)) if (typeof s.ammo[k] === "number") n += s.ammo[k];
+  }
+  if (!n && typeof unit?.ammoRemaining === "number") n = unit.ammoRemaining;
+  return n;
+}
+
+function buildUnitReportSnapshot(unit, turn) {
+  const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : [];
+  const aliveCount = soldiers.filter((s) => s && !soldierDead(s)).length;
+  return {
+    position: unit.position ? { lat: unit.position.lat, lon: unit.position.lon } : null,
+    mgrs: unit.mgrs ?? unit.position?.mgrs ?? null,
+    strength: aliveCount,
+    aliveCount,
+    ammo: unitAmmoTotal(unit),
+    morale: typeof unit.morale === "number" ? unit.morale : null,
+    suppression: typeof unit.suppression === "number" ? unit.suppression : null,
+    lastReportTurn: turn,
+  };
+}
+
+function sideIntelStore(state, side) {
+  const g = sideGroup(side) ?? String(side ?? "unknown");
+  if (!state.sideIntel || typeof state.sideIntel !== "object" || Array.isArray(state.sideIntel)) state.sideIntel = {};
+  if (!Array.isArray(state.sideIntel[g])) state.sideIntel[g] = [];
+  return state.sideIntel[g];
+}
+
+function deliverSideIntel(state, side, item) {
+  sideIntelStore(state, side).push({ ...deepClone(item), deliveredTurn: state.turn, delayedReport: false });
+}
+
+/** Наблюдение подразделения: при NOCOMM — в офлайн-буфер, иначе — в общую разведку стороны. */
+function reportUnitIntel(state, unit, item) {
+  if (!unit) { deliverSideIntel(state, item.side, item); return "delivered"; }
+  if (unit.nocomm === true) {
+    try {
+      bufferOfflineIntel(unit, item, { nocomm: true, turn: state.turn });
+    } catch {
+      if (!Array.isArray(unit.offlineIntelBuffer)) unit.offlineIntelBuffer = [];
+      unit.offlineIntelBuffer.push({ ...deepClone(item), bufferedTurn: state.turn });
+    }
+    return "buffered";
+  }
+  deliverSideIntel(state, unit.side, item);
+  return "delivered";
+}
+
+function flushUnitOfflineIntel(state, unit, sink) {
+  if (!unit || unit.nocomm === true) return 0;
+  if (!Array.isArray(unit.offlineIntelBuffer) || unit.offlineIntelBuffer.length === 0) return 0;
+  const store = sideIntelStore(state, unit.side);
+  let res;
+  try {
+    res = flushOfflineIntel(unit, { nocomm: false, store, turn: state.turn });
+  } catch {
+    return 0;
+  }
+  if (!res?.flushed) return 0;
+  const n = res.items?.length ?? 0;
+  if (n > 0) {
+    addLog(state, "comms", {
+      unitId: unit.id, side: unit.side, category: "донесения",
+      text: (unit.name ?? unit.id) + ": связь восстановлена — из офлайн-буфера передано в общую разведку стороны " + sideRu(unit.side) + " донесений: " + n
+        + " (контактов: " + (res.contacts ?? 0) + ", оценок поражения: " + (res.bda ?? 0) + ").",
+      details: { flushed: n, contacts: res.contacts ?? 0, bda: res.bda ?? 0, merged: res.merged ?? 0 },
+    }, sink);
+  }
+  return n;
+}
+
+/** Список трофейных радиостанций: state.capturedRadios[] и unit.capturedRadio. */
+function capturedRadioRefs(state) {
+  const refs = [];
+  const seen = new Set();
+  if (Array.isArray(state.capturedRadios)) {
+    state.capturedRadios.forEach((cs, i) => {
+      if (cs && typeof cs === "object") { refs.push({ holder: state.capturedRadios, key: i, unit: null }); seen.add(cs); }
+    });
+  }
+  for (const u of state.units || []) {
+    if (!u) continue;
+    const arr = Array.isArray(u.capturedRadio);
+    const list = arr ? u.capturedRadio : u.capturedRadio && typeof u.capturedRadio === "object" ? [u.capturedRadio] : [];
+    list.forEach((cs, i) => {
+      if (!cs || typeof cs !== "object" || seen.has(cs)) return;
+      refs.push({ holder: arr ? u.capturedRadio : u, key: arr ? i : "capturedRadio", unit: u });
+      seen.add(cs);
+    });
+  }
+  return refs;
+}
+
+function stepCapturedRadios(state, sink) {
+  const out = [];
+  for (const ref of capturedRadioRefs(state)) {
+    let cs = ref.holder[ref.key];
+    const holderUnit = ref.unit ?? (cs.capturedByUnitId ? findUnit(state, cs.capturedByUnitId) : null);
+    const captorSide = sideGroup(cs.capturedBySide ?? holderUnit?.side ?? (cs.sourceSide ? (sideGroup(cs.sourceSide) === "zsu" ? "rf" : "zsu") : state.playerSide ?? "zsu"));
+    const logBefore = Array.isArray(cs.logEntries) ? cs.logEntries.length : 0;
+    try {
+      cs = stepCapturedRadioTurn(cs, state.turn, { seed: cs.seed ?? state.seed });
+    } catch {
+      // Безопасный пропуск.
+    }
+    ref.holder[ref.key] = cs;
+    for (const l of (cs.logEntries || []).slice(logBefore)) {
+      addLog(state, "comms", { unitId: holderUnit?.id ?? cs.capturedByUnitId ?? null, side: captorSide, category: "трофейная связь", text: typeof l === "string" ? l : l.text }, sink);
+    }
+    const enemySide = sideGroup(cs.sourceSide) ?? (captorSide === "zsu" ? "rf" : "zsu");
+    const enemies = (state.units || []).filter((u) => u && sideGroup(u.side) === enemySide);
+    let intel = null;
+    try {
+      intel = getCapturedRadioIntel(cs, enemies, state.contactTracker ?? null, {
+        turn: state.turn,
+        listenerPosition: holderUnit?.position ?? cs.listenerPosition ?? null,
+      });
+    } catch {
+      intel = null;
+    }
+    const observations = intel?.active ? (intel.observations || []) : [];
+    if (intel?.active) {
+      for (const l of intel.logEntries || []) {
+        addLog(state, "comms", { unitId: holderUnit?.id ?? cs.capturedByUnitId ?? null, side: captorSide, category: "трофейная связь", text: typeof l === "string" ? l : l.text }, sink);
+      }
+      if (intel.contactTracker && Array.isArray(intel.contactTracker.tracks)) state.contactTracker = deepClone(intel.contactTracker);
+      for (const obs of observations) {
+        const item = { ...deepClone(obs), kind: "contact", side: captorSide, capturedRadioId: cs.id ?? null };
+        if (holderUnit) reportUnitIntel(state, holderUnit, item);
+        else deliverSideIntel(state, captorSide, item);
+      }
+    }
+    out.push({
+      id: cs.id ?? null,
+      status: cs.status ?? null,
+      compromiseStage: cs.compromiseStage ?? null,
+      noResponseTurns: cs.noResponseTurns ?? 0,
+      killReason: cs.killReason ?? null,
+      killedAtTurn: cs.killedAtTurn ?? null,
+      side: captorSide,
+      active: cs.status === "active",
+      observations: observations.length,
+      orbatDisclosures: intel?.active ? deepClone(intel.orbatDisclosures || []) : [],
+    });
+  }
+  return out;
+}
+
+/** Фаза 1 (дополнение): EMCON, NOCOMM / NOGNSS, knownState «последний доклад», выгрузка офлайн-буфера, трофейные рации. */
+function integrateCommsCmo(state, sink) {
+  const summary = { units: [], capturedRadios: [] };
+  for (const u of state.units || []) {
+    if (!u || !unitAlive(u)) continue;
+    const prevNocomm = u.nocomm === true;
+    const hadNocomm = typeof u.nocomm === "boolean";
+    const entry = state.commsNetwork?.units?.[u.id] ?? null;
+    let nocomm = entry && typeof entry.nocomm === "boolean" ? entry.nocomm : (u.comms?.status === "lost" && u.comms?.implicit === false);
+    let reason = nocomm ? (entry?.nocommReason ?? (u.comms?.jammed ? "ew" : "range")) : null;
+    if (nocomm && (u.emcon === true || u.radioSilence === true)) reason = "emcon";
+
+    // Блок 4: EMCON по доктрине.
+    const em = evaluateUnitEmcon(state, u, unitUnderFireFlag(u));
+    if (em) {
+      const wasBroken = u.emconState?.emconBroken === true;
+      u.emconState = deepClone(em);
+      u.emconActive = em.radioActive === false;
+      if (em.radioActive === false) {
+        nocomm = true;
+        reason = "emcon";
+        if (!u.emconLoggedSilent) {
+          addLog(state, "comms", { unitId: u.id, side: u.side, category: "EMCON", text: (u.name ?? u.id) + ": " + em.reasonRu + " — радиосвязь не ведётся (NOCOMM, причина: EMCON)." }, sink);
+          u.emconLoggedSilent = true;
+        }
+      } else {
+        u.emconLoggedSilent = false;
+      }
+      if (em.emconBroken && !wasBroken) {
+        u.emconBrokenTurn = state.turn;
+        addLog(state, "comms", { unitId: u.id, side: u.side, category: "EMCON", text: (u.name ?? u.id) + ": под огнём — " + (em.emconBrokenReasonRu ?? "авто-снятие EMCON") + "." }, sink);
+      }
+    }
+
+    u.nocomm = Boolean(nocomm);
+    u.nocommReason = u.nocomm ? (reason ?? "range") : null;
+    if (u.comms && typeof u.comms === "object") { u.comms.nocomm = u.nocomm; u.comms.nocommReason = u.nocommReason; }
+
+    // NOGNSS.
+    try {
+      const g = evaluateGnssJamming(u, state.ewJammers || [], {});
+      const prevGnss = u.nognss === true;
+      u.nognss = Boolean(g.nognss);
+      u.gnssNavErrorM = g.navErrorM ?? null;
+      if (u.nognss && !prevGnss) {
+        addLog(state, "comms", { unitId: u.id, side: u.side, category: "РЭБ", text: (u.name ?? u.id) + ": NOGNSS — спутниковая навигация подавлена средствами РЭБ (ошибка навигации ≈ " + Math.round(g.navErrorM ?? 0) + " м)." }, sink);
+      }
+    } catch {
+      if (typeof u.nognss !== "boolean") u.nognss = false;
+    }
+
+    if (u.nocomm && (!hadNocomm || !prevNocomm)) {
+      addLog(state, "comms", { unitId: u.id, side: u.side, category: "NOCOMM", text: (u.name ?? u.id) + ": NOCOMM — связи с КП нет (" + (NOCOMM_REASON_RU[u.nocommReason] ?? u.nocommReason) + "); последний доклад заморожен, новые контакты и оценки поражения копятся в офлайн-буфере." }, sink);
+    } else if (!u.nocomm && hadNocomm && prevNocomm) {
+      addLog(state, "comms", { unitId: u.id, side: u.side, category: "NOCOMM", text: (u.name ?? u.id) + ": связь с КП восстановлена — доклад обновлён." }, sink);
+    }
+
+    // knownState подразделения — снимок последнего доклада.
+    if (!u.nocomm) {
+      u.knownState = buildUnitReportSnapshot(u, state.turn);
+    } else if (!u.knownState || typeof u.knownState !== "object") {
+      u.knownState = buildUnitReportSnapshot(u, Math.max(0, state.turn - 1));
+    }
+    u.knownState.frozen = Boolean(u.nocomm);
+    if (!Array.isArray(u.offlineIntelBuffer)) u.offlineIntelBuffer = [];
+
+    const flushed = flushUnitOfflineIntel(state, u, sink);
+    summary.units.push({ unitId: u.id, nocomm: u.nocomm, nocommReason: u.nocommReason, nognss: u.nognss, lastReportTurn: u.knownState?.lastReportTurn ?? null, flushed });
+  }
+  summary.capturedRadios = stepCapturedRadios(state, sink);
+  if (summary.capturedRadios.length) state.lastCapturedRadioIntel = deepClone(summary.capturedRadios);
+  return summary;
+}
+
+/** После боя: авто-снятие EMCON у подразделений, попавших под огонь на этом ходу. */
+function breakEmconAfterCombat(state, sink) {
+  for (const u of state.units || []) {
+    if (!u || !unitAlive(u) || !unitUnderFireFlag(u)) continue;
+    if (!u.emconState || u.emconState.radioActive !== false) continue;
+    const em = evaluateUnitEmcon(state, u, true);
+    if (!em || !em.emconBroken) continue;
+    u.emconState = deepClone(em);
+    u.emconActive = false;
+    u.emconBrokenTurn = state.turn;
+    u.emconLoggedSilent = false;
+    addLog(state, "combat", { unitId: u.id, side: u.side, category: "EMCON", text: (u.name ?? u.id) + ": под огнём — " + (em.emconBrokenReasonRu ?? "авто-снятие EMCON") + "." }, sink);
+  }
+}
+
+/** Блок 5: вторичный пожар техники — шаг каждый ход для горящих машин. */
+function stepVehicleFires(state, sink) {
+  const out = [];
+  for (const u of state.units || []) {
+    if (!u) continue;
+    const targets = [];
+    if (u.damageState?.fire?.active === true) targets.push({ holder: u, label: u.name ?? u.id });
+    if (u.vehicle && u.vehicle !== u && u.vehicle?.damageState?.fire?.active === true) targets.push({ holder: u.vehicle, label: u.vehicle.name ?? u.name ?? u.id });
+    for (const t of targets) {
+      const ds = t.holder.damageState;
+      let res;
+      try {
+        res = stepVehicleFireTurn(ds, {
+          dtMinutes: state.turnDurationMin,
+          seed: String(state.seed ?? 1) + "|vehicle-fire|" + (u.id ?? "") + "|" + state.turn,
+          crew: ds.crew ?? u.crew,
+          crewTrainingScore: ds.crewTrainingScore ?? u.crewTrainingScore,
+          firefighting: t.holder.firefighting ?? u.firefighting,
+        });
+      } catch {
+        continue;
+      }
+      const next = res.state;
+      t.holder.damageState = next;
+      for (const line of res.logEntries || []) {
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: typeof line === "string" ? line : line.text }, sink);
+      }
+      const destroyed = next.destroyed === true || next.hullHp <= 0;
+      let crewCasualties = 0;
+      if (destroyed) {
+        t.holder.destroyed = true;
+        if (t.holder !== u) u.destroyed = true;
+        for (const s of u.soldiers || []) {
+          if (!s || soldierDead(s)) continue;
+          if (!s.statuses || typeof s.statuses !== "object") s.statuses = {};
+          s.alive = false;
+          s.statuses.casualtyStatus = "dead";
+          crewCasualties += 1;
+        }
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + t.label + "»: машина уничтожена пожаром" + (crewCasualties ? ", экипаж выбыл из строя (" + crewCasualties + ")" : "") + "." }, sink);
+      } else if (next.fire?.active && (next.fire.intensity ?? 0) >= 70) {
+        const rng = createRng(String(state.seed ?? 1) + "|crew-fire|" + (u.id ?? "") + "|" + state.turn);
+        for (const s of u.soldiers || []) {
+          if (!s || soldierDead(s)) continue;
+          if (rng.next() < 0.15) {
+            if (!s.statuses || typeof s.statuses !== "object") s.statuses = {};
+            if (!Array.isArray(s.statuses.wounds)) s.statuses.wounds = [];
+            s.statuses.wounds.push({ severity: "moderate", cause: "vehicle_fire", turn: state.turn });
+            if (!s.statuses.woundLevel || s.statuses.woundLevel === "none" || s.statuses.woundLevel === "light") s.statuses.woundLevel = "moderate";
+            crewCasualties += 1;
+          }
+        }
+        if (crewCasualties) {
+          addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + t.label + "»: сильный пожар — ожоги у членов экипажа: " + crewCasualties + "." }, sink);
+        }
+      }
+      out.push({ unitId: u.id, stillBurning: Boolean(next.fire?.active), extinguished: Boolean(res.extinguished), localized: Boolean(res.localized), intensity: next.fire?.intensity ?? 0, hullHp: next.hullHp, destroyed, crewCasualties });
+    }
+  }
+  return out;
+}
+
+function oodaRequestedFor(state, options, a, b) {
+  return options?.useOodaInitiative === true || state?.useOodaInitiative === true || a?.useOodaInitiative === true || b?.useOodaInitiative === true;
+}
+
+/** Блок 4: проверка ROE перед огнём. Возвращает null, если доктрина не задана. */
+function roeCheckForFire(state, unit, target, commanded) {
+  const doc = effectiveDoctrineFor(state, unit);
+  if (!doc) return null;
+  const contact = { affiliation: "hostile", confirmedHostile: true, targetId: target?.id ?? null, trueSide: target?.side ?? null };
+  try {
+    return canEngageByRoe(doc, contact, { directOrder: commanded === true, shooterSide: unit.side });
+  } catch {
+    return null;
+  }
+}
+
 function hqListFor(state, side) {
   const g = sideGroup(side);
   const list = [];
@@ -995,6 +1380,13 @@ function phaseComms(state, sink, terrainEnv) {
     state.knownState = buildKnownStateSnapshot(state.commsReports, state, state.turn);
   } catch {
     // Безопасный пропуск при неполных тестовых объектах.
+  }
+
+  // Интеграция CMO: EMCON, NOCOMM / NOGNSS, «последний доклад», офлайн-буфер, трофейные рации.
+  try {
+    state.lastCommsCmo = integrateCommsCmo(state, sink);
+  } catch {
+    // Безопасный пропуск.
   }
 
   return out;
@@ -1749,6 +2141,18 @@ function phaseDetection(state, sink, terrainEnv) {
           turn: state.turn,
           vehicleType: vehicleProfileOf(tgt)?.type ?? null,
         });
+        reportUnitIntel(state, obs, {
+          kind: "contact",
+          id: "contact|" + obs.id + "|" + tgt.id + "|" + state.turn,
+          sourceType: "ground_observer",
+          observerId: obs.id,
+          targetId: tgt.id,
+          side: obs.side,
+          position: tgt.position ? { lat: tgt.position.lat, lon: tgt.position.lon } : null,
+          mgrs: tgt.mgrs ?? null,
+          distanceM: r1(d),
+          turn: state.turn,
+        });
         if (!prev.has(tgt.id)) {
           addLog(state, "detection", {
             unitId: obs.id, side: obs.side, category: "обнаружение",
@@ -1895,6 +2299,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   };
 
   const plans = [];
+  const roeHolds = [];
   for (const u of units) {
     let target = null;
     let explicit = false;
@@ -1911,6 +2316,13 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       if (near) target = near.e;
     }
     if (!target) continue;
+    const commanded = explicit && u.fireTargetSource === "player";
+    const roe = roeCheckForFire(state, u, target, commanded);
+    if (roe && roe.allowed === false) {
+      addLog(state, "combat", { unitId: u.id, side: u.side, category: "ROE", text: (u.name ?? u.id) + ": огонь по " + (target.name ?? target.id) + " не открыт — " + roe.reasonRu + " (ROE «" + (roe.roeLabelRu ?? roe.roeMode) + "»).", details: { targetId: target.id, roeMode: roe.roeMode, commanded } }, sink);
+      roeHolds.push({ unitId: u.id, targetId: target.id, roeMode: roe.roeMode, reasonRu: roe.reasonRu });
+      continue;
+    }
     const ctx = buildPairCtx(u, target);
     const chk = canSquadEngage(u, target, ctx);
     if (!chk.ok) {
@@ -1929,7 +2341,39 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     if (!unitAlive(p.u) || !unitAlive(p.target)) continue;
     engagedPairs.add(key);
     const fireIntensity = p.u.fireIntensity || p.u.order?.fireIntensity || "normal";
-    const res = resolveSquadVolley(p.u, p.target, { ...p.ctx, returnFire: true, firedSoldierIds, fireIntensity });
+    const useOoda = oodaRequestedFor(state, options, p.u, p.target);
+    let res;
+    let ooda = null;
+    // Блок 4: ответный огонь обороняющегося — тоже самостоятельный огонь; weapons_hold без приказа его запрещает.
+    const defenderCommanded = p.target.fireTargetSource === "player" && p.target.fireTargetId === p.u.id;
+    const defenderRoe = roeCheckForFire(state, p.target, p.u, defenderCommanded);
+    const defenderReturnAllowed = !(defenderRoe && defenderRoe.allowed === false);
+    if (!defenderReturnAllowed) {
+      addLog(state, "combat", { unitId: p.target.id, side: p.target.side, category: "ROE", text: (p.target.name ?? p.target.id) + ": ответный огонь по " + (p.u.name ?? p.u.id) + " не открыт — " + defenderRoe.reasonRu + " (ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»).", details: { attackerId: p.u.id, roeMode: defenderRoe.roeMode } }, sink);
+      roeHolds.push({ unitId: p.target.id, targetId: p.u.id, roeMode: defenderRoe.roeMode, reasonRu: defenderRoe.reasonRu, returnFire: true });
+    }
+    if (useOoda && defenderReturnAllowed) {
+      const eng = resolveSquadEngagement(p.u, p.target, {
+        ...p.ctx,
+        returnFire: true,
+        firedSoldierIds,
+        fireIntensity,
+        useOodaInitiative: true,
+        oodaCtxA: options?.oodaCtxA ?? p.u.oodaCtx ?? state.oodaCtx?.[p.u.id] ?? {},
+        oodaCtxB: options?.oodaCtxB ?? p.target.oodaCtx ?? state.oodaCtx?.[p.target.id] ?? {},
+      });
+      const av = eng.attackerVolley || {};
+      const dv = eng.returnFireVolley || eng.defenderVolley || {};
+      res = {
+        ...eng,
+        shots: av.shots ?? [],
+        hits: av.hits ?? 0,
+        returnFire: { shots: dv.shots ?? [], hits: dv.hits ?? 0 },
+      };
+      ooda = eng.ooda ?? null;
+    } else {
+      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
+    }
     underFire.add(p.target.id);
     const ret = res.returnFire;
     if (ret && (ret.shots?.length ?? 0) > 0) underFire.add(p.u.id);
@@ -1949,10 +2393,28 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
         effect: "Выстрелов " + (res.shots?.length ?? 0) + ", попаданий " + (res.hits ?? 0) + "; ответный огонь: " + (ret?.shots?.length ?? 0) + "/" + (ret?.hits ?? 0),
       });
     }
+    if ((res.shots?.length ?? 0) > 0 || (ret?.shots?.length ?? 0) > 0) {
+      for (const pair of [[p.u, p.target], [p.target, p.u]]) {
+        const obsU = pair[0];
+        const tgtU = pair[1];
+        const aliveAfter = (tgtU.soldiers || []).filter((x) => x && !soldierDead(x)).length;
+        reportUnitIntel(state, obsU, {
+          kind: "bda",
+          id: "bda|" + obsU.id + "|" + tgtU.id + "|" + state.turn,
+          observerId: obsU.id,
+          targetId: tgtU.id,
+          side: obsU.side,
+          turn: state.turn,
+          targetAliveCount: aliveAfter,
+          targetDestroyed: !unitAlive(tgtU),
+        });
+      }
+    }
     engagements.push({
       attackerId: p.u.id,
       targetId: p.target.id,
       explicit: p.explicit,
+      ...(ooda ? { ooda: deepClone(ooda), firstShooterId: ooda.firstShooterId ?? null } : {}),
       rangeM: res.rangeM ?? r1(p.d),
       returnFire: true,
       fireIntensity,
@@ -1995,7 +2457,9 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       addLog(state, "combat", { unitId: u.id, side: u.side, category: "подавление", text: (u.name ?? u.id) + ": подавление " + r1(before) + " → " + r1(after) + (fired ? " (под огнём, медленный спад)" : " (вне огня)") + "." }, sink);
     }
   }
-  return { engagements, fireSupport, suppressionDecay: decay };
+  breakEmconAfterCombat(state, sink);
+  const vehicleFires = stepVehicleFires(state, sink);
+  return { engagements, fireSupport, suppressionDecay: decay, roeHolds, vehicleFires };
 }
 
 function runNativeFireSupport(state, underFire, sink, terrainEnv) {
@@ -2428,6 +2892,9 @@ export function resolveTurn(state, options = {}) {
     sopDecisions: state.sopDecisions,
     engineering: state.lastEngineeringTurn ?? null,
     detectionMeta: state.lastDetectionMeta ?? null,
+    commsCmo: state.lastCommsCmo ?? null,
+    capturedRadioIntel: state.lastCapturedRadioIntel ?? null,
+    sideIntel: state.sideIntel ?? null,
     unitEntities: state.unitEntities,
     victory: state.victory,
     aarEventsCount: state.aar?.events?.length ?? 0,
