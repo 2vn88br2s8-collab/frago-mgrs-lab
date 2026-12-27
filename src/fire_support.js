@@ -1,0 +1,1109 @@
+// src/fire_support.js — Огневая поддержка (ОВгП): миномётные и артиллерийские батареи,
+// заявки на огонь, пристрелка, подлёт, рассеивание, боеприпасы ОФ / дым / осветительный,
+// дымовые завесы с дрейфом по ветру и ослаблением видимости, зоны освещения.
+//
+// Нативно под непрерывные метрические координаты MGRS (без гексов).
+// Перенос тактической глубины /workspace/wargamer-lab/engine/fire_support.js
+// (режимы огня, пристрелка, безопасные удаления, дым с учётом ветра, подавление,
+// риск контрбатарейного огня) с сохранением индивидуальной модели бойцов MGRS:
+// осколки и взрывная волна оцениваются для каждого бойца отдельно с учётом его
+// стойки/укрытия (dug_in / prone / kneeling / standing), перекрытия и брони;
+// ранения light / moderate / severe записываются через inflictWound из
+// ./soldier_model.js и подхватываются мостом TCCC (./tccc_turn_bridge.js).
+//
+// Чистый ES-модуль без DOM. Состояние — обычный JSON. Случайность — только
+// детерминированный ГПСЧ ./rng.js, состояние которого хранится в state.rng.
+
+import { createRng } from "./rng.js";
+import {
+  toUtm, describePosition, utmToLatLon, latLonToUtm, utmToMgrs, latitudeBand,
+} from "./mgrs.js";
+import { inflictWound } from "./soldier_model.js";
+import { getFortificationCoverAt } from "./engineering.js";
+
+export const FIRE_SUPPORT_CONTRACT_VERSION = "1.0.0";
+export const DEFAULT_TURN_MINUTES = 5;
+
+function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function r1(v) { return Math.round(v * 10) / 10; }
+function r2(v) { return Math.round(v * 100) / 100; }
+function r3(v) { return Math.round(v * 1000) / 1000; }
+function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
+
+// ---------------------------------------------------------------------------
+// Координаты: MGRS-строка, { mgrs }, { lat, lon }, UTM, { easting, northing }, { x, y }
+// ---------------------------------------------------------------------------
+
+function utmPoint(u) {
+  return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", e: u.eastingM, n: u.northingM };
+}
+
+/** Привести позицию к внутренней метрической точке (как в src/victory.js). */
+export function toMetricPoint(pos) {
+  if (typeof pos === "string") return utmPoint(toUtm(pos));
+  if (Array.isArray(pos) && pos.length >= 2 && isNum(pos[0]) && isNum(pos[1])) return { kind: "metric", e: pos[0], n: pos[1] };
+  if (!pos || typeof pos !== "object") throw new TypeError("Position required");
+  if (typeof pos.mgrs === "string") return utmPoint(toUtm(pos.mgrs));
+  if (pos.utm && typeof pos.utm === "object") return toMetricPoint(pos.utm);
+  if (pos.pose && typeof pos.pose === "object") return toMetricPoint(pos.pose);
+  if (isNum(pos.lat) && isNum(pos.lon)) return utmPoint(latLonToUtm(pos.lat, pos.lon));
+  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return utmPoint(pos);
+  if (isNum(pos.easting) && isNum(pos.northing)) return { kind: "metric", e: pos.easting, n: pos.northing };
+  if (isNum(pos.eastingM) && isNum(pos.northingM)) return { kind: "metric", e: pos.eastingM, n: pos.northingM };
+  if (isNum(pos.x) && isNum(pos.y)) return { kind: "metric", e: pos.x, n: pos.y };
+  for (const k of ["position", "pos", "location"]) {
+    if (pos[k] !== undefined && pos[k] !== null && pos[k] !== pos) return toMetricPoint(pos[k]);
+  }
+  throw new TypeError("Unrecognized position format");
+}
+
+function frameOf(state) {
+  return state && state.frame && state.frame.kind === "utm" ? state.frame : null;
+}
+
+function gridOf(p, frame) {
+  if (p.kind === "utm") {
+    if (!frame || (p.zone === frame.zone && p.hemisphere === frame.hemisphere)) return { e: p.e, n: p.n };
+    const ll = utmToLatLon(p.zone, p.hemisphere, p.e, p.n);
+    const re = latLonToUtm(ll.lat, ll.lon, { zone: frame.zone });
+    let n = re.northingM;
+    if (frame.hemisphere === "N" && re.hemisphere === "S") n -= 10000000;
+    if (frame.hemisphere === "S" && re.hemisphere === "N") n += 10000000;
+    return { e: re.eastingM, n };
+  }
+  return { e: p.e, n: p.n };
+}
+
+/** Точка в общей сетке состояния: { e, n } — метры (восток, север). */
+export function toGrid(state, pos) {
+  return gridOf(toMetricPoint(pos), frameOf(state));
+}
+
+/** Описание точки сетки: easting/northing и MGRS, если сетка геопривязана. */
+export function describeGrid(state, g) {
+  const f = frameOf(state);
+  const out = { easting: r2(g.e), northing: r2(g.n), mgrs: null, lat: null, lon: null };
+  if (f) {
+    const u = { zone: f.zone, hemisphere: f.hemisphere, eastingM: g.e, northingM: g.n };
+    const ll = utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM);
+    out.mgrs = utmToMgrs({ ...u, band: latitudeBand(ll.lat) }, 1);
+    out.lat = ll.lat;
+    out.lon = ll.lon;
+  }
+  return out;
+}
+
+function adoptFrame(state, pos) {
+  if (state.frame) return;
+  try {
+    const p = toMetricPoint(pos);
+    if (p.kind === "utm") state.frame = { kind: "utm", zone: p.zone, hemisphere: p.hemisphere };
+  } catch { /* позиция не геопривязана */ }
+}
+
+function dist(a, b) { return Math.hypot(a.e - b.e, a.n - b.n); }
+
+/** Позиция подразделения. */
+export function unitPosition(u) {
+  if (!u) return null;
+  for (const k of ["position", "pos"]) if (u[k] !== undefined && u[k] !== null) return u[k];
+  if (typeof u.mgrs === "string") return u.mgrs;
+  if (u.pose) return u.pose;
+  if (isNum(u.lat) && isNum(u.lon)) return { lat: u.lat, lon: u.lon };
+  if (isNum(u.easting) && isNum(u.northing)) return u;
+  if (isNum(u.x) && isNum(u.y)) return { x: u.x, y: u.y };
+  return null;
+}
+
+function explicitSoldierPosition(s) {
+  if (!s) return null;
+  for (const k of ["combatPosition", "position", "pos"]) {
+    const p = s[k];
+    if (p && typeof p === "object" && ((isNum(p.lat) && isNum(p.lon)) || typeof p.mgrs === "string" || p.utm)) return p;
+    if (typeof p === "string") return p;
+  }
+  if (typeof s.mgrs === "string") return s.mgrs;
+  if (isNum(s.lat) && isNum(s.lon)) return { lat: s.lat, lon: s.lon };
+  if (s.physics && s.physics.position) return s.physics.position;
+  return null;
+}
+
+export function listUnitSoldiers(unit) {
+  if (!unit || typeof unit !== "object") return [];
+  for (const key of ["soldiers", "roster", "personnel"]) {
+    const arr = unit[key];
+    if (Array.isArray(arr)) return arr.filter((s) => s && typeof s === "object");
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Каталоги
+// ---------------------------------------------------------------------------
+
+// Дальности, КВО и радиусы — в метрах. turnDelay — задержка заявки (передача команды),
+// flightTurns — подлёт снарядов (для ствольной артиллерии/миномётов в пределах хода).
+export const FIRE_SUPPORT_ASSETS = Object.freeze({
+  mortar_82: Object.freeze({
+    id: "mortar_82", nameRu: "Миномёт 82 мм", kind: "mortar", caliberMm: 82,
+    minRangeM: 100, maxRangeM: 3100, cepM: 22, lethalRadiusM: 6, fragRadiusM: 25,
+    roundsPerSalvo: 6, ammo: Object.freeze({ he: 60, smoke: 12, illum: 8 }),
+    ammoTypes: Object.freeze(["he", "smoke", "illum"]), cooldownTurns: 0, flightTurns: 0,
+    lethality: 0.8, suppressionPower: 0.8, smokeRadiusM: 60, smokeTurns: 3, illumRadiusM: 300, illumTurns: 2,
+  }),
+  mortar_120: Object.freeze({
+    id: "mortar_120", nameRu: "Миномёт 120 мм", kind: "mortar", caliberMm: 120,
+    minRangeM: 450, maxRangeM: 7100, cepM: 30, lethalRadiusM: 10, fragRadiusM: 40,
+    roundsPerSalvo: 4, ammo: Object.freeze({ he: 48, smoke: 10, illum: 6 }),
+    ammoTypes: Object.freeze(["he", "smoke", "illum"]), cooldownTurns: 0, flightTurns: 0,
+    lethality: 1.0, suppressionPower: 1.0, smokeRadiusM: 80, smokeTurns: 3, illumRadiusM: 400, illumTurns: 2,
+  }),
+  howitzer_122: Object.freeze({
+    id: "howitzer_122", nameRu: "Гаубица 122 мм Д-30", kind: "artillery", caliberMm: 122,
+    minRangeM: 1000, maxRangeM: 15300, cepM: 35, lethalRadiusM: 12, fragRadiusM: 45,
+    roundsPerSalvo: 6, ammo: Object.freeze({ he: 40, smoke: 8, illum: 6 }),
+    ammoTypes: Object.freeze(["he", "smoke", "illum"]), cooldownTurns: 0, flightTurns: 0,
+    lethality: 1.05, suppressionPower: 1.05, smokeRadiusM: 90, smokeTurns: 3, illumRadiusM: 500, illumTurns: 2,
+  }),
+  howitzer_152: Object.freeze({
+    id: "howitzer_152", nameRu: "Гаубица 152 мм", kind: "artillery", caliberMm: 152,
+    minRangeM: 1000, maxRangeM: 17400, cepM: 40, lethalRadiusM: 16, fragRadiusM: 60,
+    roundsPerSalvo: 4, ammo: Object.freeze({ he: 30, smoke: 6, illum: 4 }),
+    ammoTypes: Object.freeze(["he", "smoke", "illum"]), cooldownTurns: 0, flightTurns: 0,
+    lethality: 1.25, suppressionPower: 1.2, smokeRadiusM: 100, smokeTurns: 3, illumRadiusM: 500, illumTurns: 2,
+  }),
+});
+
+const ASSET_ALIASES = {
+  "82": "mortar_82", "82mm": "mortar_82", mortar82: "mortar_82", mortar_82mm: "mortar_82",
+  "120": "mortar_120", "120mm": "mortar_120", mortar120: "mortar_120",
+  "122": "howitzer_122", d30: "howitzer_122", d_30: "howitzer_122", "d-30": "howitzer_122", howitzer122: "howitzer_122",
+  "152": "howitzer_152", howitzer152: "howitzer_152", "2a65": "howitzer_152", "2s3": "howitzer_152",
+};
+
+export function resolveAssetId(asset) {
+  if (!asset) return null;
+  const k = String(asset).toLowerCase().trim();
+  if (FIRE_SUPPORT_ASSETS[k]) return k;
+  return ASSET_ALIASES[k] || null;
+}
+
+// Режимы огня из wargamer-lab: плановый, неплановый без пристрелки, с пристрелкой.
+export const FIRE_MODES = Object.freeze({
+  planned: Object.freeze({ id: "planned", nameRu: "Плановый огонь", adjustmentTurns: 0, accuracyMult: 1.0, suppressionMult: 1.0 }),
+  unplanned: Object.freeze({ id: "unplanned", nameRu: "Неплановый без пристрелки", adjustmentTurns: 0, accuracyMult: 0.72, suppressionMult: 0.85 }),
+  adjusted: Object.freeze({ id: "adjusted", nameRu: "С пристрелкой и корректировкой", adjustmentTurns: 1, accuracyMult: 1.35, suppressionMult: 1.35 }),
+});
+
+// Задачи огня (effects wargamer-lab) задают длительность налёта в ходах.
+export const FIRE_TASKS = Object.freeze({
+  suppress: Object.freeze({ id: "suppress", nameRu: "Подавить", salvos: 1 }),
+  neutralize: Object.freeze({ id: "neutralize", nameRu: "Разрушить", salvos: 2 }),
+  destroy: Object.freeze({ id: "destroy", nameRu: "Уничтожить", salvos: 3, lethalityMult: 1.2 }),
+  interdict: Object.freeze({ id: "interdict", nameRu: "Задержать", salvos: 2, lethalityMult: 0.8 }),
+});
+
+export const AMMO_TYPES = Object.freeze({
+  he: Object.freeze({ id: "he", nameRu: "осколочно-фугасный" }),
+  smoke: Object.freeze({ id: "smoke", nameRu: "дымовой" }),
+  illum: Object.freeze({ id: "illum", nameRu: "осветительный" }),
+});
+
+const AMMO_ALIASES = {
+  he: "he", frag: "he", "оф": "he", "осколочно-фугасный": "he",
+  smoke: "smoke", "дым": "smoke", "дымовой": "smoke",
+  illum: "illum", illuminate: "illum", illumination: "illum", "освет": "illum", "осветительный": "illum",
+};
+
+// Безопасные удаления от своих (метры; в wargamer-lab — в гексах ~100 м).
+export const SAFETY_DISTANCES_M = Object.freeze({
+  standard: Object.freeze({ protectedM: 300, openM: 500 }),
+  longRange: Object.freeze({ protectedM: 500, openM: 700 }),
+  longRangeThresholdM: 10000,
+});
+
+export const COUNTER_BATTERY = Object.freeze({ safeTurnsOnPosition: 2, warningTurn: 3, criticalTurn: 4 });
+
+// Экспозиция бойца по стойке (доля силуэта под осколками сверху/сбоку).
+export const STANCE_FRAGMENT_EXPOSURE = Object.freeze({
+  standing: 1.0, mounted: 0.9, kneeling: 0.68, prone: 0.42, dug_in: 0.2,
+});
+const STANCE_SUPPRESSION = Object.freeze({ standing: 1.0, mounted: 0.8, kneeling: 0.8, prone: 0.62, dug_in: 0.42 });
+
+const VEHICLE_ARMOR_MM = { t72b: 500, bmp2: 33, btr80: 12, ural_4320: 0 };
+
+// ---------------------------------------------------------------------------
+// ГПСЧ
+// ---------------------------------------------------------------------------
+
+function rngFor(state, rng) {
+  if (rng && typeof rng.next === "function") return { rng, external: true };
+  const snap = state.rng || { seed: 1 };
+  return { rng: createRng(snap.seed ?? 1, snap.state, snap.calls ?? 0), external: false };
+}
+
+function saveRng(state, holder) {
+  if (!holder.external) state.rng = holder.rng.getState();
+}
+
+/** Нормальное распределение (Бокс — Мюллер) через детерминированный ГПСЧ. */
+function gaussian(rng) {
+  let u = rng.next();
+  if (u <= 1e-12) u = 1e-12;
+  const v = rng.next();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+function log(state, turn, type, text, extra = {}) {
+  const entry = { turn, type, text, ...extra };
+  state.logEntries.push(entry);
+  return entry;
+}
+
+function sideRu(side) {
+  return side === "zsu" ? "ЗСУ" : side === "rf" ? "противник" : String(side ?? "");
+}
+
+function fmtPoint(p) {
+  if (!p) return "—";
+  return p.mgrs ? p.mgrs : "E" + Math.round(p.easting) + " N" + Math.round(p.northing);
+}
+
+// ---------------------------------------------------------------------------
+// Состояние
+// ---------------------------------------------------------------------------
+
+function normalizeWind(w) {
+  const wind = w || {};
+  const dir = isNum(wind.directionDeg) ? wind.directionDeg : isNum(wind.dirDeg) ? wind.dirDeg : isNum(wind.windDirDeg) ? wind.windDirDeg : 90;
+  const spd = isNum(wind.speedMs) ? wind.speedMs : isNum(wind.windSpeedMs) ? wind.windSpeedMs : 3;
+  return { directionDeg: ((dir % 360) + 360) % 360, speedMs: Math.max(0, spd) };
+}
+
+/**
+ * createFireSupportState({ seed, turn, batteries, wind, turnMinutes, frame })
+ * batteries: [{ id, side, asset | assetId, position, ammo?, nameRu? }]
+ */
+export function createFireSupportState(opts = {}) {
+  const seed = opts.seed ?? 1;
+  const rng = createRng(seed);
+  const state = {
+    contractVersion: FIRE_SUPPORT_CONTRACT_VERSION,
+    kind: "mgrs_fire_support",
+    turn: isNum(opts.turn) ? opts.turn : 0,
+    turnMinutes: isNum(opts.turnMinutes) ? opts.turnMinutes : DEFAULT_TURN_MINUTES,
+    seed,
+    rng: rng.getState(),
+    frame: null,
+    wind: normalizeWind(opts.wind),
+    batteries: [],
+    missions: [],
+    smokeScreens: [],
+    illuminationZones: [],
+    batteryStreaks: {},
+    nextId: 1,
+    logEntries: [],
+  };
+  if (opts.frame) adoptFrame(state, opts.frame);
+  for (const b of opts.batteries || []) addBattery(state, b);
+  return state;
+}
+
+/** Добавить батарею/миномётный взвод. */
+export function addBattery(state, spec = {}) {
+  const assetId = resolveAssetId(spec.asset ?? spec.assetId ?? spec.type ?? spec.caliberMm);
+  if (!assetId) throw new RangeError("Unknown fire support asset: " + (spec.asset ?? spec.assetId ?? spec.type));
+  const def = FIRE_SUPPORT_ASSETS[assetId];
+  const pos = spec.position ?? spec.pos ?? spec.mgrs ?? null;
+  if (pos !== null) adoptFrame(state, pos);
+  const g = pos !== null ? toGrid(state, pos) : null;
+  const ammo = { ...def.ammo, ...(spec.ammo || {}) };
+  const battery = {
+    id: spec.id ?? "bty_" + state.nextId++,
+    side: spec.side ?? "zsu",
+    assetId,
+    nameRu: spec.nameRu ?? def.nameRu,
+    position: g ? describeGrid(state, g) : null,
+    ammo: { he: ammo.he ?? 0, smoke: ammo.smoke ?? 0, illum: ammo.illum ?? 0 },
+    cooldownRemaining: 0,
+    missionsFired: 0,
+  };
+  state.batteries.push(battery);
+  return clone(battery);
+}
+
+export function getBattery(state, batteryId) {
+  return (state.batteries || []).find((b) => b.id === batteryId) || null;
+}
+
+function batteryGrid(state, b) {
+  if (!b || !b.position) return null;
+  return { e: b.position.easting, n: b.position.northing };
+}
+
+/** Смена огневой позиции батареи (сброс риска контрбатарейного огня). */
+export function displaceBattery(state, batteryId, newPosition = null) {
+  const b = getBattery(state, batteryId);
+  if (!b) return { ok: false, reason: "Батарея не найдена: " + batteryId };
+  if (newPosition !== null) {
+    adoptFrame(state, newPosition);
+    b.position = describeGrid(state, toGrid(state, newPosition));
+  }
+  state.batteryStreaks[batteryId] = { side: b.side, consecutiveTurns: 0, lastFireTurn: null, risk: "low", displacedTurn: state.turn };
+  log(state, state.turn, "battery_displaced", "ОВгП: " + b.nameRu + " (" + b.id + ") сменила огневую позицию.", { batteryId });
+  return { ok: true, battery: clone(b) };
+}
+
+// ---------------------------------------------------------------------------
+// Заявка
+// ---------------------------------------------------------------------------
+
+function unitIsProtected(u) {
+  if (!u) return false;
+  if (u.dugIn || u.posture === "dug_in") return true;
+  if (u.vehicle || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId) return true;
+  return listUnitSoldiers(u).some((s) => (s.posture ?? s.stance ?? s.physics?.posture) === "dug_in");
+}
+
+/** Безопасные удаления: свои подразделения ближе допустимого — «опасно близко». */
+export function checkFriendlySafety(state, side, targetGrid, units, rangeM = 8000) {
+  const lr = rangeM > SAFETY_DISTANCES_M.longRangeThresholdM;
+  const cfg = lr ? SAFETY_DISTANCES_M.longRange : SAFETY_DISTANCES_M.standard;
+  const near = [];
+  for (const u of units || []) {
+    if (!u || u.side !== side || u.alive === false) continue;
+    const p = unitPosition(u);
+    if (!p) continue;
+    let g;
+    try { g = toGrid(state, p); } catch { continue; }
+    const d = dist(g, targetGrid);
+    const prot = unitIsProtected(u);
+    const req = prot ? cfg.protectedM : cfg.openM;
+    if (d < req) near.push({ id: u.id ?? null, distanceM: r1(d), protected: prot, requiredM: req });
+  }
+  return { dangerClose: near.length > 0, safeDistProtectedM: cfg.protectedM, safeDistOpenM: cfg.openM, units: near };
+}
+
+/**
+ * requestFireMission(state, req, units?)
+ * req: { side, batteryId, target, ammoType = "he", fireMode = "planned", task = "suppress",
+ *        salvos?, roundsPerSalvo?, delayTurns?, observer = true, smokeDurationTurns?, illumDurationTurns? }
+ */
+export function requestFireMission(state, req = {}, units = null) {
+  const fail = (reason, extra = {}) => {
+    log(state, state.turn, "fire_request_rejected", "ОВгП: заявка отклонена — " + reason, { side: req.side ?? null });
+    return { ok: false, reason, ...extra };
+  };
+  const battery = req.batteryId ? getBattery(state, req.batteryId)
+    : (state.batteries || []).find((b) => b.side === (req.side ?? "zsu"));
+  if (!battery) return fail("батарея не найдена");
+  const side = req.side ?? battery.side;
+  if (battery.side !== side) return fail("батарея " + battery.id + " принадлежит другой стороне");
+  const def = FIRE_SUPPORT_ASSETS[battery.assetId];
+  const ammoType = AMMO_ALIASES[String(req.ammoType ?? req.ammo ?? "he").toLowerCase()];
+  if (!ammoType) return fail("неизвестный тип боеприпаса: " + (req.ammoType ?? req.ammo));
+  if (!def.ammoTypes.includes(ammoType)) return fail(def.nameRu + " не применяет боеприпас «" + AMMO_TYPES[ammoType].nameRu + "»");
+  const fireMode = FIRE_MODES[req.fireMode] ? req.fireMode : "planned";
+  const mode = FIRE_MODES[fireMode];
+  const task = FIRE_TASKS[req.task ?? req.effectId] ? (req.task ?? req.effectId) : "suppress";
+
+  const targetRaw = req.target ?? req.targetPosition ?? req.position ?? (isNum(req.easting) ? req : null);
+  if (targetRaw === null || targetRaw === undefined) return fail("не указана цель");
+  adoptFrame(state, targetRaw);
+  let target;
+  try { target = toGrid(state, targetRaw); } catch { return fail("не удалось разобрать координаты цели"); }
+
+  let rangeM = null;
+  const bg = batteryGrid(state, battery);
+  if (bg) {
+    rangeM = dist(bg, target);
+    if (rangeM > def.maxRangeM) return fail("цель вне досягаемости: " + Math.round(rangeM) + " м при максимальной дальности " + def.maxRangeM + " м", { outOfRange: true, rangeM });
+    if (rangeM < def.minRangeM) return fail("цель ближе минимальной дальности " + def.minRangeM + " м", { outOfRange: true, rangeM });
+  }
+
+  let salvos = isNum(req.salvos) ? Math.max(1, Math.round(req.salvos)) : (ammoType === "he" ? FIRE_TASKS[task].salvos : 1);
+  const roundsPerSalvo = isNum(req.roundsPerSalvo) ? Math.max(1, Math.round(req.roundsPerSalvo)) : def.roundsPerSalvo;
+  const need = salvos * roundsPerSalvo;
+  const have = battery.ammo[ammoType] ?? 0;
+  if (have < roundsPerSalvo) return fail("недостаточно боеприпасов («" + AMMO_TYPES[ammoType].nameRu + "»): требуется " + roundsPerSalvo + ", есть " + have, { noAmmo: true });
+  if (have < need) salvos = Math.floor(have / roundsPerSalvo);
+
+  const adjustmentTurns = isNum(req.adjustmentTurns) ? Math.max(0, Math.round(req.adjustmentTurns)) : mode.adjustmentTurns;
+  const delayTurns = isNum(req.delayTurns) ? Math.max(0, Math.round(req.delayTurns)) : 0;
+  const flightTurns = isNum(req.flightTurns) ? Math.max(0, Math.round(req.flightTurns)) : def.flightTurns;
+  const observer = req.observer !== false && req.spotter !== false;
+
+  const safety = units ? checkFriendlySafety(state, side, target, units, rangeM ?? 8000) : { dangerClose: false, units: [] };
+
+  const mission = {
+    id: "fm_" + state.nextId++,
+    side,
+    batteryId: battery.id,
+    assetId: battery.assetId,
+    ammoType,
+    fireMode,
+    task,
+    target: describeGrid(state, target),
+    aimpoint: describeGrid(state, target),
+    rangeM: rangeM === null ? null : r1(rangeM),
+    salvos,
+    salvosFired: 0,
+    roundsPerSalvo,
+    roundsReserved: salvos * roundsPerSalvo,
+    roundsFired: 0,
+    requestedTurn: state.turn,
+    adjustmentTurns,
+    adjustmentDone: adjustmentTurns === 0,
+    adjustmentTurn: adjustmentTurns > 0 ? state.turn + delayTurns + 1 : null,
+    firstSalvoTurn: state.turn + delayTurns + adjustmentTurns + flightTurns + 1,
+    delayTurns,
+    flightTurns,
+    observer,
+    adjustmentErrorM: null,
+    status: "pending",
+    dangerClose: safety.dangerClose,
+    friendlyNear: safety.units,
+    smokeDurationTurns: isNum(req.smokeDurationTurns) ? req.smokeDurationTurns : def.smokeTurns,
+    illumDurationTurns: isNum(req.illumDurationTurns) ? req.illumDurationTurns : def.illumTurns,
+    impacts: [],
+  };
+  battery.ammo[ammoType] = have - mission.roundsReserved;
+  state.missions.push(mission);
+
+  const tdesc = fmtPoint(mission.target);
+  log(state, state.turn, "fire_requested",
+    "ОВгП: " + sideRu(side) + " — заявка " + mission.id + " на " + def.nameRu + ", боеприпас " + AMMO_TYPES[ammoType].nameRu
+    + ", цель " + tdesc + ", режим «" + mode.nameRu + "», залпов " + salvos + " по " + roundsPerSalvo + " сн.; первый залп — ход " + mission.firstSalvoTurn + "."
+    + (mission.dangerClose ? " Внимание: опасно близко к своим подразделениям." : ""),
+    { missionId: mission.id, side, batteryId: battery.id });
+  return { ok: true, mission: clone(mission), safety };
+}
+
+/** Отмена заявки: неизрасходованный резерв возвращается батарее. */
+export function cancelFireMission(state, missionId) {
+  const m = (state.missions || []).find((x) => x.id === missionId);
+  if (!m) return { ok: false, reason: "Заявка не найдена: " + missionId };
+  if (m.status === "completed" || m.status === "cancelled") return { ok: false, reason: "Заявка уже закрыта: " + m.status };
+  const refund = Math.max(0, m.roundsReserved - m.roundsFired);
+  const b = getBattery(state, m.batteryId);
+  if (b) b.ammo[m.ammoType] = (b.ammo[m.ammoType] ?? 0) + refund;
+  m.status = "cancelled";
+  m.cancelledTurn = state.turn;
+  log(state, state.turn, "fire_cancelled", "ОВгП: заявка " + m.id + " отменена, возвращено снарядов: " + refund + ".", { missionId: m.id });
+  return { ok: true, mission: clone(m), refunded: refund };
+}
+
+// ---------------------------------------------------------------------------
+// Индивидуальная оценка поражения бойца
+// ---------------------------------------------------------------------------
+
+function soldierDead(s) {
+  if (!s) return true;
+  if (s.alive === false) return true;
+  const st = s.statuses;
+  if (st && (st.casualtyStatus === "dead" || st.consciousness === "dead")) return true;
+  if (s.tccc && s.tccc.casualty && s.tccc.casualty.alive === false) return true;
+  return false;
+}
+
+function soldierOut(s) {
+  return soldierDead(s) || s.evacuated === true;
+}
+
+export function soldierStance(s, unit) {
+  const raw = s?.posture ?? s?.stance ?? s?.physics?.posture ?? unit?.posture ?? "standing";
+  const k = String(raw).toLowerCase();
+  if (k === "lying" || k === "prone") return "prone";
+  if (k === "kneel" || k === "kneeling" || k === "crouched") return "kneeling";
+  if (k === "dug_in" || k === "dugin" || k === "trench") return "dug_in";
+  if (k === "mounted") return "mounted";
+  return STANCE_FRAGMENT_EXPOSURE[k] !== undefined ? k : "standing";
+}
+
+function unitVehicleArmorMm(unit) {
+  if (!unit) return null;
+  if (isNum(unit.armorMm)) return unit.armorMm;
+  if (unit.vehicle && isNum(unit.vehicle.armorMm)) return unit.vehicle.armorMm;
+  const raw = unit.vehicleProfileId ?? unit.vehicleType ?? unit.vehicle?.profileId ?? null;
+  if (raw) {
+    const k = String(raw).toLowerCase();
+    for (const [id, mm] of Object.entries(VEHICLE_ARMOR_MM)) if (k.includes(id.replace("_", "")) || k === id) return mm;
+    if (k.includes("t72") || k.includes("tank")) return 500;
+    if (k.includes("bmp")) return 33;
+    if (k.includes("btr")) return 12;
+  }
+  if (unit.kind === "vehicle" || unit.isVehicle || unit.vehicle) return 12;
+  return null;
+}
+
+function soldierMounted(s, unit) {
+  if (s?.mounted === true || s?.inVehicle === true) return true;
+  if (soldierStance(s, unit) === "mounted") return true;
+  return false;
+}
+
+/**
+ * Профиль защиты бойца от осколков: стойка, личное укрытие, фортификация, перекрытие, броня.
+ */
+export function soldierFragmentProtection(soldier, unit, fort = null) {
+  let stance = soldierStance(soldier, unit);
+  let overhead = Boolean(soldier?.overheadCover || soldier?.cover === "dugout" || soldier?.cover === "overhead_cover");
+  let fortStage = null;
+  if (fort && fort.stage && fort.stage !== "none") {
+    fortStage = fort.stage;
+    if (fort.stage === "standing_trench" || fort.stage === "overhead_cover") stance = "dug_in";
+    else if (fort.stage === "hasty" && (stance === "standing" || stance === "kneeling")) stance = "prone";
+    if (fort.overheadCover) overhead = true;
+  }
+  if (stance === "dug_in" && (soldier?.cover === "dugout" || soldier?.overheadCover)) overhead = true;
+  let exposure = STANCE_FRAGMENT_EXPOSURE[stance] ?? 1;
+  const coverStr = typeof soldier?.cover === "string" ? soldier.cover.toLowerCase() : null;
+  if (coverStr === "building" && !overhead) exposure *= 0.6;
+  if (coverStr === "forest") exposure *= 0.85;
+  if (overhead) exposure *= 0.35;
+  let armorMm = null;
+  if (soldierMounted(soldier, unit)) {
+    armorMm = isNum(soldier?.vehicleArmorMm) ? soldier.vehicleArmorMm : unitVehicleArmorMm(unit);
+    if (armorMm !== null) {
+      const open = armorMm <= 0;
+      exposure *= open ? 0.7 : clamp(0.45 - armorMm / 200, 0.04, 0.45);
+      if (!open) overhead = true;
+    }
+  }
+  const bodyArmor = soldier?.equipment?.armor;
+  if (bodyArmor && bodyArmor.worn !== false && (bodyArmor.vest || bodyArmor.helmet || bodyArmor.level)) exposure *= 0.9;
+  const suppressionFactor = (STANCE_SUPPRESSION[stance] ?? 1) * (overhead ? 0.6 : 1);
+  return { stance, overheadCover: overhead, fortStage, armorMm, exposure: clamp(exposure, 0.02, 1.2), suppressionFactor };
+}
+
+function ensureStatuses(s) {
+  if (!s.statuses || typeof s.statuses !== "object") {
+    s.statuses = { wounds: [], woundLevel: "none", casualtyStatus: "healthy", combatEffectiveness: 1, suppression: 0, morale: 100 };
+  }
+  if (!Array.isArray(s.statuses.wounds)) s.statuses.wounds = [];
+  return s.statuses;
+}
+
+const LOC_BY_SEVERITY = { light: ["arm", "leg", "shoulder"], moderate: ["leg", "arm", "torso"], severe: ["torso", "leg", "head", "abdomen"] };
+
+/** Записать ранение совместимо с soldier_model / TCCC. */
+export function applyFragmentWound(soldier, severity, rng, source = "artillery_fragment") {
+  const st = ensureStatuses(soldier);
+  const locs = LOC_BY_SEVERITY[severity] || LOC_BY_SEVERITY.light;
+  const location = locs[Math.floor(rng.next() * locs.length)];
+  let wound;
+  try {
+    wound = inflictWound(soldier, { severity, location, woundType: "fragmentation" });
+  } catch {
+    wound = { id: soldier.id + "_w" + (st.wounds.length + 1), severity, woundLevel: severity, location, woundType: "fragmentation" };
+    st.wounds.push(wound);
+    st.woundLevel = severity;
+  }
+  wound.source = source;
+  soldier.combatCapable = false;
+  return wound;
+}
+
+export function markSoldierKia(soldier, cause = "artillery") {
+  const st = ensureStatuses(soldier);
+  st.casualtyStatus = "dead";
+  st.consciousness = "dead";
+  st.combatEffectiveness = 0;
+  st.canAssistSquad = false;
+  st.evacRequired = false;
+  soldier.alive = false;
+  soldier.combatCapable = false;
+  soldier.deathCause = cause;
+  if (soldier.tccc && soldier.tccc.casualty) soldier.tccc.casualty.alive = false;
+}
+
+function severityRank(level) {
+  return { none: 0, light: 1, moderate: 2, severe: 3 }[level] ?? 0;
+}
+
+// ---------------------------------------------------------------------------
+// Разрешение залпа
+// ---------------------------------------------------------------------------
+
+function unitGrid(state, u) {
+  const p = unitPosition(u);
+  if (p === null) return null;
+  try { return toGrid(state, p); } catch { return null; }
+}
+
+function soldierGrid(state, s, fallback) {
+  const p = explicitSoldierPosition(s);
+  if (p !== null) {
+    try { return toGrid(state, p); } catch { /* fallback */ }
+  }
+  return fallback;
+}
+
+function fortAt(engineering, state, unit, g) {
+  if (!engineering) return null;
+  try {
+    const f = getFortificationCoverAt(engineering, unit && unit.id ? { unitId: unit.id, position: describeGrid(state, g) } : describeGrid(state, g));
+    return f && f.found ? f : null;
+  } catch { return null; }
+}
+
+function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  const taskMult = FIRE_TASKS[mission.task]?.lethalityMult ?? 1;
+  const engineering = opts.engineering || null;
+  const report = [];
+  for (const u of units || []) {
+    if (!u || u.alive === false) continue;
+    const ug = unitGrid(state, u);
+    if (!ug) continue;
+    const soldiers = listUnitSoldiers(u);
+    const fort = fortAt(engineering, state, u, ug);
+    const res = {
+      unitId: u.id ?? null, side: u.side ?? null, friendly: u.side === mission.side,
+      wounded: { light: 0, moderate: 0, severe: 0 }, kia: 0, hits: 0,
+      suppressionAdded: 0, moraleDrop: 0, soldiers: [], minDistanceM: Infinity,
+    };
+    let supAccum = 0;
+    let supWeight = 0;
+    const evalPoint = (g, soldier) => {
+      let best = null;
+      for (const ip of impacts) {
+        const d = dist(g, ip.g);
+        if (!best || d < best.d) best = { d, ip };
+      }
+      return best;
+    };
+    if (soldiers.length) {
+      for (const s of soldiers) {
+        if (soldierOut(s)) continue;
+        const sg = soldierGrid(state, s, ug) || ug;
+        const near = evalPoint(sg, s);
+        if (!near) continue;
+        res.minDistanceM = Math.min(res.minDistanceM, near.d);
+        const prot = soldierFragmentProtection(s, u, fort);
+        // плотность осколков от всех разрывов залпа
+        let frag = 0;
+        let blast = 0;
+        for (const ip of impacts) {
+          const d = dist(sg, ip.g);
+          if (d <= def.fragRadiusM) frag += Math.exp(-2.2 * d / def.fragRadiusM);
+          if (d <= def.lethalRadiusM * 1.5) blast += Math.max(0, 1 - d / (def.lethalRadiusM * 1.5));
+        }
+        const pHit = clamp(0.62 * def.lethality * taskMult * frag * prot.exposure, 0, 0.95);
+        const supP = clamp(0.9 * def.suppressionPower * Math.min(1.5, frag + 0.35 * blast) , 0, 1) * prot.suppressionFactor;
+        supAccum += supP;
+        supWeight += 1;
+        if (frag <= 0 && blast <= 0) continue;
+        if (!rng.chance(pHit)) continue;
+        res.hits += 1;
+        const d = near.d;
+        // прямое попадание / предельная взрывная волна — гибель
+        const pKill = d <= def.lethalRadiusM ? clamp(0.55 * (1 - d / def.lethalRadiusM) * prot.exposure * def.lethality, 0, 0.8) : 0;
+        if (pKill > 0 && rng.chance(pKill)) {
+          markSoldierKia(s, "artillery");
+          res.kia += 1;
+          res.soldiers.push({ soldierId: s.id ?? null, outcome: "kia", distanceM: r1(d), stance: prot.stance, overheadCover: prot.overheadCover });
+          continue;
+        }
+        const closeness = clamp(1 - d / def.fragRadiusM, 0, 1);
+        const sevScore = rng.next() * 0.6 + closeness * 0.5 + Math.min(0.3, blast * 0.3);
+        const protScore = 1 - prot.exposure; // 0 открыто стоя, ~0.8 окоп
+        let severity = "light";
+        if (sevScore - protScore * 0.55 > 0.72) severity = "severe";
+        else if (sevScore - protScore * 0.45 > 0.42) severity = "moderate";
+        const before = s.statuses?.woundLevel ?? "none";
+        const wound = applyFragmentWound(s, severity, rng, "artillery_fragment");
+        res.wounded[severity] += 1;
+        res.soldiers.push({
+          soldierId: s.id ?? null, outcome: "wounded", severity, woundId: wound.id, previousWoundLevel: before,
+          woundLevel: s.statuses?.woundLevel ?? severity, distanceM: r1(d), stance: prot.stance, overheadCover: prot.overheadCover,
+        });
+      }
+    } else {
+      // Подразделение без списка бойцов: только подавление по центру.
+      const near = evalPoint(ug, null);
+      if (near) res.minDistanceM = near.d;
+      let frag = 0;
+      for (const ip of impacts) {
+        const d = dist(ug, ip.g);
+        if (d <= def.fragRadiusM * 1.5) frag += Math.exp(-2.2 * d / (def.fragRadiusM * 1.5));
+      }
+      supAccum = clamp(frag, 0, 1) * (unitIsProtected(u) ? 0.5 : 1);
+      supWeight = 1;
+    }
+    if (supWeight > 0 && supAccum > 0) {
+      const modeMult = FIRE_MODES[mission.fireMode].suppressionMult;
+      const mean = supAccum / supWeight;
+      const add = Math.round(clamp(60 * mean * modeMult * def.suppressionPower, 0, 90));
+      if (add > 0) {
+        const prev = isNum(u.suppression) ? u.suppression : 0;
+        u.suppression = clamp(prev + add, 0, 100);
+        res.suppressionAdded = u.suppression - prev;
+        const mDrop = Math.round(add * 0.3);
+        u.morale = clamp((isNum(u.morale) ? u.morale : 100) - mDrop, 0, 100);
+        res.moraleDrop = mDrop;
+        u.underFireThisTurn = true;
+        if (u.suppression >= 40 && u.moraleState === "steady") u.moraleState = "suppressed";
+        for (const s of soldiers) {
+          if (soldierOut(s) || !s.statuses) continue;
+          s.statuses.suppression = clamp((isNum(s.statuses.suppression) ? s.statuses.suppression : 0) + add, 0, 100);
+        }
+      }
+    }
+    if (res.hits > 0 || res.suppressionAdded > 0) {
+      if (!Number.isFinite(res.minDistanceM)) res.minDistanceM = null; else res.minDistanceM = r1(res.minDistanceM);
+      report.push(res);
+      const w = res.wounded;
+      const total = w.light + w.moderate + w.severe;
+      log(state, state.turn, "fire_effect",
+        "ОВгП: налёт " + mission.id + " по подразделению " + (u.id ?? "—") + " (" + sideRu(u.side) + "): ранено " + total
+        + " (лёгких " + w.light + ", средних " + w.moderate + ", тяжёлых " + w.severe + "), погибло " + res.kia
+        + ", подавление +" + res.suppressionAdded + "." + (res.friendly ? " Поражение своих подразделений." : ""),
+        { missionId: mission.id, unitId: res.unitId });
+    }
+  }
+  void turnLogs;
+  return report;
+}
+
+function windVector(wind, turnMinutes) {
+  // Дрейф за ход: скорость ветра × доля длительности хода (завеса смещается медленнее свободного потока).
+  const drift = wind.speedMs * turnMinutes * 60 * 0.12;
+  const rad = wind.directionDeg * Math.PI / 180;
+  return { de: Math.sin(rad) * drift, dn: Math.cos(rad) * drift };
+}
+
+function spawnSmoke(state, mission, impacts, rng) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  const created = [];
+  for (const ip of impacts) {
+    const cloud = {
+      id: "smoke_" + state.nextId++,
+      missionId: mission.id,
+      side: mission.side,
+      center: describeGrid(state, ip.g),
+      radiusM: def.smokeRadiusM * (0.9 + 0.2 * rng.next()),
+      density: 0.85,
+      initialDensity: 0.85,
+      remainingTurns: mission.smokeDurationTurns,
+      createdTurn: state.turn,
+      wind: { ...state.wind },
+    };
+    cloud.radiusM = r1(cloud.radiusM);
+    state.smokeScreens.push(cloud);
+    created.push(cloud);
+  }
+  log(state, state.turn, "smoke_deployed",
+    "ОВгП: поставлена дымовая завеса (" + created.length + " очаг.), центр " + fmtPoint(created[0]?.center) + ", длительность " + mission.smokeDurationTurns + " ход.",
+    { missionId: mission.id });
+  return created.map(clone);
+}
+
+function spawnIllum(state, mission, impacts) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  const ip = impacts[0];
+  const zone = {
+    id: "illum_" + state.nextId++,
+    missionId: mission.id,
+    side: mission.side,
+    center: describeGrid(state, ip.g),
+    radiusM: def.illumRadiusM,
+    remainingTurns: mission.illumDurationTurns,
+    createdTurn: state.turn,
+    visibilityBonusMult: 1.35,
+  };
+  state.illuminationZones.push(zone);
+  log(state, state.turn, "illum_deployed",
+    "ОВгП: освещение местности, центр " + fmtPoint(zone.center) + ", радиус " + zone.radiusM + " м, " + zone.remainingTurns + " ход.",
+    { missionId: mission.id });
+  return clone(zone);
+}
+
+function trackCounterBattery(state, mission) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  if (def.kind !== "artillery" && def.kind !== "mortar") return { risk: "none" };
+  const key = mission.batteryId;
+  const prev = state.batteryStreaks[key];
+  let consecutive = 1;
+  if (prev) {
+    if (prev.lastFireTurn === state.turn) consecutive = prev.consecutiveTurns;
+    else if (prev.lastFireTurn === state.turn - 1 || prev.lastFireTurn === state.turn - 2) consecutive = (prev.consecutiveTurns || 0) + 1;
+  }
+  let risk = "low";
+  if (consecutive >= COUNTER_BATTERY.criticalTurn) risk = "critical";
+  else if (consecutive >= COUNTER_BATTERY.warningTurn) risk = "elevated";
+  state.batteryStreaks[key] = { side: mission.side, consecutiveTurns: consecutive, lastFireTurn: state.turn, risk };
+  if (consecutive > COUNTER_BATTERY.safeTurnsOnPosition) {
+    log(state, state.turn, "counter_battery_warning",
+      "ОВгП: риск контрбатарейного огня (" + (risk === "critical" ? "высокий" : "повышенный") + ") — батарея " + key + " ведёт огонь с одной позиции " + consecutive + " ход(а); рекомендуется смена позиции.",
+      { batteryId: key });
+  }
+  return { risk, consecutiveTurns: consecutive };
+}
+
+function fireSalvo(state, mission, units, rng, opts) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  const mode = FIRE_MODES[mission.fireMode];
+  const target = { e: mission.target.easting, n: mission.target.northing };
+  // Точка прицеливания: цель + ошибка подготовки; после пристрелки ошибка уменьшается.
+  let aim = { e: mission.aimpoint.easting, n: mission.aimpoint.northing };
+  const rounds = Math.min(mission.roundsPerSalvo, Math.max(0, mission.roundsReserved - mission.roundsFired)) || mission.roundsPerSalvo;
+  // КВО: CEP = 1.1774 σ для кругового нормального рассеивания.
+  let cep = def.cepM / mode.accuracyMult;
+  if (mission.rangeM) cep *= 1 + mission.rangeM / (def.maxRangeM * 2);
+  if (mission.ammoType !== "he") cep *= 1.1;
+  const sigma = cep / 1.1774;
+  const impacts = [];
+  for (let i = 0; i < rounds; i++) {
+    const g = { e: aim.e + gaussian(rng) * sigma, n: aim.n + gaussian(rng) * sigma };
+    impacts.push({ g, missM: dist(g, target) });
+  }
+  mission.roundsFired += rounds;
+  mission.salvosFired += 1;
+  const b = getBattery(state, mission.batteryId);
+  if (b) {
+    b.missionsFired += 0;
+  }
+  const meanMiss = impacts.reduce((s, x) => s + x.missM, 0) / Math.max(1, impacts.length);
+  const salvo = {
+    missionId: mission.id,
+    turn: state.turn,
+    salvoIndex: mission.salvosFired,
+    ammoType: mission.ammoType,
+    rounds,
+    cepM: r1(cep),
+    meanMissM: r1(meanMiss),
+    impacts: impacts.map((x) => ({ ...describeGrid(state, x.g), missM: r1(x.missM) })),
+    units: [],
+    smoke: [],
+    illumination: null,
+  };
+  log(state, state.turn, "fire_impact",
+    "ОВгП: залп " + mission.salvosFired + "/" + mission.salvos + " по заявке " + mission.id + " (" + def.nameRu + ", " + AMMO_TYPES[mission.ammoType].nameRu
+    + "): " + rounds + " сн., среднее отклонение разрывов " + Math.round(meanMiss) + " м.",
+    { missionId: mission.id });
+  if (mission.ammoType === "he") {
+    salvo.units = resolveHeSalvo(state, mission, impacts, units, rng, opts);
+  } else if (mission.ammoType === "smoke") {
+    salvo.smoke = spawnSmoke(state, mission, impacts, rng);
+  } else if (mission.ammoType === "illum") {
+    salvo.illumination = spawnIllum(state, mission, impacts);
+  }
+  salvo.counterBattery = trackCounterBattery(state, mission);
+  mission.impacts.push(salvo);
+  // Корректировка наблюдателем между залпами: пристрелочная поправка.
+  if (mission.observer && mission.salvosFired < mission.salvos) {
+    const a = { e: mission.aimpoint.easting, n: mission.aimpoint.northing };
+    mission.aimpoint = describeGrid(state, { e: a.e + (target.e - a.e) * 0.5, n: a.n + (target.n - a.n) * 0.5 });
+  }
+  return salvo;
+}
+
+function doAdjustment(state, mission, rng) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  const target = { e: mission.target.easting, n: mission.target.northing };
+  // Пристрелочный выстрел: отклонение, затем поправка наблюдателя.
+  const sigma = def.cepM / 1.1774 * 1.3;
+  const shot = { e: target.e + gaussian(rng) * sigma, n: target.n + gaussian(rng) * sigma };
+  const err = dist(shot, target);
+  let residual;
+  if (mission.observer) {
+    // наблюдатель оценивает отклонение с ошибкой ~15 % и вводит поправку
+    const obsErr = 0.15;
+    residual = {
+      e: (shot.e - target.e) * obsErr * (0.5 + rng.next()),
+      n: (shot.n - target.n) * obsErr * (0.5 + rng.next()),
+    };
+  } else {
+    residual = { e: (shot.e - target.e) * 0.6, n: (shot.n - target.n) * 0.6 };
+  }
+  mission.aimpoint = describeGrid(state, { e: target.e + residual.e, n: target.n + residual.n });
+  mission.adjustmentDone = true;
+  mission.adjustmentErrorM = r1(Math.hypot(residual.e, residual.n));
+  mission.status = "adjusted";
+  const b = getBattery(state, mission.batteryId);
+  if (b && (b.ammo.he ?? 0) > 0 && mission.ammoType === "he") b.ammo.he -= 1;
+  log(state, state.turn, "fire_adjustment",
+    "ОВгП: пристрелка по заявке " + mission.id + " — пристрелочный разрыв в " + Math.round(err) + " м от цели"
+    + (mission.observer ? ", наблюдатель ввёл поправку" : ", без наблюдателя поправка грубая")
+    + "; остаточная ошибка прицеливания " + Math.round(mission.adjustmentErrorM) + " м.",
+    { missionId: mission.id });
+  return { missionId: mission.id, rangingMissM: r1(err), residualM: mission.adjustmentErrorM };
+}
+
+/**
+ * advanceFireSupportTurn(state, units = [], opts = {})
+ * opts: { rng, turn, engineering, wind }
+ * Продвигает ход на 1 (или до opts.turn), выполняет пристрелку и залпы, смещает и рассеивает дым,
+ * снимает истёкшее освещение. Возвращает { turn, events, logEntries }.
+ */
+export function advanceFireSupportTurn(state, units = [], opts = {}) {
+  const holder = rngFor(state, opts.rng);
+  const rng = holder.rng;
+  const logStart = state.logEntries.length;
+  const nextTurn = isNum(opts.turn) ? opts.turn : state.turn + 1;
+  state.turn = nextTurn;
+  if (opts.wind) state.wind = normalizeWind(opts.wind);
+  const events = [];
+
+  // 1. Дрейф и рассеивание дыма, истечение освещения.
+  const wind = state.wind;
+  const wv = windVector(wind, state.turnMinutes);
+  for (const c of state.smokeScreens) {
+    c.remainingTurns -= 1;
+    c.center = describeGrid(state, { e: c.center.easting + wv.de, n: c.center.northing + wv.dn });
+    c.radiusM = r1(c.radiusM + 4 + wind.speedMs * 1.5);
+    c.density = r3(c.density * (0.72 - Math.min(0.2, wind.speedMs * 0.02)));
+    c.wind = { ...wind };
+  }
+  const expiredSmoke = state.smokeScreens.filter((c) => c.remainingTurns <= 0 || c.density < 0.05);
+  state.smokeScreens = state.smokeScreens.filter((c) => c.remainingTurns > 0 && c.density >= 0.05);
+  for (const c of expiredSmoke) {
+    log(state, state.turn, "smoke_dissipated", "ОВгП: дымовая завеса " + c.id + " рассеялась.", { smokeId: c.id });
+    events.push({ type: "smoke_dissipated", smokeId: c.id });
+  }
+  for (const z of state.illuminationZones) z.remainingTurns -= 1;
+  const expiredIllum = state.illuminationZones.filter((z) => z.remainingTurns <= 0);
+  state.illuminationZones = state.illuminationZones.filter((z) => z.remainingTurns > 0);
+  for (const z of expiredIllum) {
+    log(state, state.turn, "illum_expired", "ОВгП: осветительный снаряд " + z.id + " погас.", { illuminationId: z.id });
+    events.push({ type: "illum_expired", illuminationId: z.id });
+  }
+
+  // 2. Заявки.
+  for (const m of state.missions) {
+    if (m.status === "completed" || m.status === "cancelled") continue;
+    if (!m.adjustmentDone && m.adjustmentTurn !== null && state.turn >= m.adjustmentTurn && state.turn < m.firstSalvoTurn) {
+      events.push({ type: "adjustment", ...doAdjustment(state, m, rng) });
+    } else if (!m.adjustmentDone && state.turn >= m.firstSalvoTurn) {
+      doAdjustment(state, m, rng);
+    }
+    while (m.salvosFired < m.salvos && state.turn >= m.firstSalvoTurn + m.salvosFired) {
+      const salvo = fireSalvo(state, m, units, rng, opts);
+      m.status = "firing";
+      events.push({ type: "salvo", ...salvo });
+    }
+    if (m.salvosFired >= m.salvos) {
+      m.status = "completed";
+      m.completedTurn = state.turn;
+      const b = getBattery(state, m.batteryId);
+      if (b) b.missionsFired += 1;
+    }
+  }
+
+  saveRng(state, holder);
+  return { turn: state.turn, events, logEntries: clone(state.logEntries.slice(logStart)) };
+}
+
+// ---------------------------------------------------------------------------
+// Запросы по дыму и освещению
+// ---------------------------------------------------------------------------
+
+function cloudGrid(c) { return { e: c.center.easting, n: c.center.northing }; }
+
+/** Плотность дыма в точке (0..1) и список завес. */
+export function getSmokeAtPoint(state, p) {
+  let g;
+  try { g = toGrid(state, p); } catch { return { density: 0, screens: [] }; }
+  let transmittance = 1;
+  const screens = [];
+  for (const c of state.smokeScreens || []) {
+    const d = dist(g, cloudGrid(c));
+    if (d <= c.radiusM) {
+      const local = c.density * (1 - 0.5 * (d / c.radiusM) ** 2);
+      transmittance *= 1 - clamp(local, 0, 1);
+      screens.push({ id: c.id, density: r3(local) });
+    }
+  }
+  const density = 1 - transmittance;
+  return { density: r3(density), transmittance: r3(transmittance), screens, inSmoke: screens.length > 0 };
+}
+
+/** Длина отрезка внутри круга. */
+export function segmentCircleLength(a, b, c, r) {
+  const dx = b.e - a.e;
+  const dy = b.n - a.n;
+  const L = Math.hypot(dx, dy);
+  const fx = a.e - c.e;
+  const fy = a.n - c.n;
+  if (L < 1e-9) return Math.hypot(fx, fy) <= r ? 0 : 0;
+  const A = dx * dx + dy * dy;
+  const B = 2 * (fx * dx + fy * dy);
+  const C = fx * fx + fy * fy - r * r;
+  const disc = B * B - 4 * A * C;
+  const insideA = fx * fx + fy * fy <= r * r;
+  const ex = b.e - c.e;
+  const ey = b.n - c.n;
+  const insideB = ex * ex + ey * ey <= r * r;
+  if (disc < 0) return insideA && insideB ? L : 0;
+  const sq = Math.sqrt(disc);
+  let t1 = (-B - sq) / (2 * A);
+  let t2 = (-B + sq) / (2 * A);
+  t1 = clamp(t1, 0, 1);
+  t2 = clamp(t2, 0, 1);
+  return Math.max(0, t2 - t1) * L;
+}
+
+/**
+ * Ослабление видимости вдоль отрезка p1 → p2 всеми активными дымовыми завесами.
+ * Возвращает { transmittance 0..1, visibilityMultiplier, losBlocked, smokePathM, screens }.
+ */
+export function computeSmokeAttenuationOnSegment(state, p1, p2, opts = {}) {
+  const a = toGrid(state, p1);
+  const b = toGrid(state, p2);
+  const blockThreshold = isNum(opts.blockThreshold) ? opts.blockThreshold : 0.35;
+  let optical = 0;
+  let smokePath = 0;
+  const screens = [];
+  for (const c of state.smokeScreens || []) {
+    const len = segmentCircleLength(a, b, cloudGrid(c), c.radiusM);
+    if (len <= 0) continue;
+    // оптическая толща: плотность × путь в долях диаметра × коэффициент
+    const tau = c.density * (len / Math.max(1, c.radiusM)) * 1.6;
+    optical += tau;
+    smokePath += len;
+    screens.push({ id: c.id, pathM: r1(len), density: c.density });
+  }
+  const transmittance = Math.exp(-optical);
+  return {
+    transmittance: r3(transmittance),
+    visibilityMultiplier: r3(transmittance),
+    losBlocked: transmittance < blockThreshold,
+    smokePathM: r1(smokePath),
+    screens,
+  };
+}
+
+/** Освещение в точке: { illuminated, intensity 0..1, visibilityBonusMult, zones }. */
+export function getIlluminationAtPoint(state, p) {
+  let g;
+  try { g = toGrid(state, p); } catch { return { illuminated: false, intensity: 0, visibilityBonusMult: 1, zones: [] }; }
+  let intensity = 0;
+  let bonus = 1;
+  const zones = [];
+  for (const z of state.illuminationZones || []) {
+    const d = dist(g, { e: z.center.easting, n: z.center.northing });
+    if (d <= z.radiusM) {
+      const i = clamp(1 - 0.6 * (d / z.radiusM) ** 2, 0, 1);
+      intensity = Math.max(intensity, i);
+      bonus = Math.max(bonus, 1 + (z.visibilityBonusMult - 1) * i);
+      zones.push({ id: z.id, distanceM: r1(d), intensity: r3(i) });
+    }
+  }
+  return { illuminated: zones.length > 0, intensity: r3(intensity), visibilityBonusMult: r3(bonus), zones };
+}
+
+/** Сводка для стороны. */
+export function getFireSupportView(state, side) {
+  return {
+    turn: state.turn,
+    wind: { ...state.wind },
+    batteries: clone((state.batteries || []).filter((b) => !side || b.side === side)),
+    missions: clone((state.missions || []).filter((m) => !side || m.side === side)),
+    smokeScreens: clone(state.smokeScreens || []),
+    illuminationZones: clone(state.illuminationZones || []),
+  };
+}
+
+export { describePosition };
