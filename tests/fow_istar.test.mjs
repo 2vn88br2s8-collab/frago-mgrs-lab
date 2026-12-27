@@ -237,7 +237,7 @@ test("suspected скрывает тип и реальную позицию; dete
   assertEqual(c.contactLevel, "detected");
   assertEqual(c.reportedClass, "infantry");
   js = JSON.stringify(c);
-  assert(!js.includes("Секретная") && !js.includes("rf-secret-77") && c.soldiers === undefined && c.type === undefined, "точный тип скрыт при detected");
+  assert(!js.includes("Секретная") && !js.includes("rf-secret-77") && c.soldiers === undefined && c.type === c.reportedClass && c.id === c.contactId, "точный тип скрыт при detected");
   assertEqual(c.soldiers, undefined);
 
   units[1].position = at(250);

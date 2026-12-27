@@ -837,7 +837,11 @@ function contactProjection(c) {
   base.reportedClassRu = c.reportedClassRu;
   base.class = c.reportedClass;
   base.lastSeenBy = Array.isArray(c.lastSeenBy) ? c.lastSeenBy.slice() : [];
-  if (c.level === "detected") return base;
+  if (c.level === "detected") {
+    base.id = c.contactId; // обезличенный идентификатор контакта, не id подразделения
+    base.type = c.reportedClass; // только широкий класс (infantry / vehicle / armored / static)
+    return base;
+  }
   base.id = c.targetId;
   base.unitId = c.targetId;
   base.type = c.reportedType;
@@ -876,6 +880,8 @@ export function buildIntelViewForSide(state, side, env = {}) {
     enemyContacts: contacts,
     enemies: contacts,
     contacts,
+    // Для src/ai_commander.js (options.view): только подтверждённые контакты detected/identified с position.
+    detectedEnemies: contacts.filter((c) => c.contactLevel === "detected" || c.contactLevel === "identified"),
     istarZones: zones,
     logEntries: log,
     summary: {
