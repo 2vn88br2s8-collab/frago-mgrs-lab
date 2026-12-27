@@ -1,0 +1,168 @@
+{
+  "schema": "frago-mgrs-physical-profiles-v1",
+  "note": "Физические профили объектов поля боя. Массы и габариты — справочные открытые данные, округлены; игровые коэффициенты — допущение.",
+  "units": {
+    "length": "м",
+    "mass": "кг",
+    "speed": "м/с",
+    "angle": "градусы"
+  },
+  "postures": {
+    "prone": {
+      "labelRu": "лёжа",
+      "exposedHeightM": 0.35,
+      "speedFactor": 0.18,
+      "silhouetteWidthFactor": 1
+    },
+    "kneeling": {
+      "labelRu": "с колена",
+      "exposedHeightM": 0.95,
+      "speedFactor": 0.45,
+      "silhouetteWidthFactor": 0.9
+    },
+    "standing": {
+      "labelRu": "стоя",
+      "exposedHeightM": 1.75,
+      "speedFactor": 1,
+      "silhouetteWidthFactor": 0.85
+    },
+    "mounted": {
+      "labelRu": "на технике",
+      "exposedHeightM": 2.4,
+      "speedFactor": 1,
+      "silhouetteWidthFactor": 1
+    },
+    "dug_in": {
+      "labelRu": "в окопе",
+      "exposedHeightM": 0.3,
+      "speedFactor": 0,
+      "silhouetteWidthFactor": 0.8
+    }
+  },
+  "terrainSurfaces": {
+    "asphalt": {
+      "labelRu": "асфальт",
+      "footFactor": 1,
+      "vehicleFactor": 1
+    },
+    "dirt": {
+      "labelRu": "грунт",
+      "footFactor": 0.9,
+      "vehicleFactor": 0.75
+    },
+    "forest": {
+      "labelRu": "лес",
+      "footFactor": 0.65,
+      "vehicleFactor": 0.35
+    },
+    "mud": {
+      "labelRu": "грязь",
+      "footFactor": 0.6,
+      "vehicleFactor": 0.4
+    },
+    "urban": {
+      "labelRu": "застройка",
+      "footFactor": 0.8,
+      "vehicleFactor": 0.6
+    }
+  },
+  "infantry": {
+    "baseWalkMps": 1.4,
+    "baseRunMps": 3.2,
+    "bodyMassKgDefault": 80,
+    "referenceLoadKg": 25,
+    "loadPenaltyPerRatio": 0.35,
+    "minLoadFactor": 0.45,
+    "slopePenaltyPerDegUp": 0.035,
+    "slopeBonusPerDegDown": 0.01,
+    "maxDownhillBonus": 1.1,
+    "condition": {
+      "warnAt": 50,
+      "warnSpeedMult": 0.9,
+      "severeAt": 80,
+      "severeSpeedMult": 0.75,
+      "minTotalMult": 0.4
+    },
+    "injurySpeedMult": {
+      "none": 1,
+      "light": 0.85,
+      "moderate": 0.5,
+      "severe": 0
+    }
+  },
+  "profiles": {
+    "soldier": {
+      "kind": "soldier",
+      "labelRu": "Пехотинец",
+      "lengthM": 0.5,
+      "widthM": 0.6,
+      "heightM": 1.78,
+      "bodyMassKg": 80,
+      "symbolKey": "rifle"
+    },
+    "soldier_prone_box": {
+      "kind": "soldier",
+      "labelRu": "Пехотинец (габарит тела)",
+      "lengthM": 1.8,
+      "widthM": 0.6,
+      "heightM": 0.35
+    },
+    "bmp2": {
+      "kind": "vehicle",
+      "vehicleClass": "ifv",
+      "labelRu": "БМП-2",
+      "lengthM": 6.74,
+      "widthM": 3.15,
+      "heightM": 2.45,
+      "massKg": 14300,
+      "maxRoadSpeedMps": 18.1,
+      "maxOffroadSpeedMps": 11.1,
+      "symbolKey": "ifv"
+    },
+    "btr80": {
+      "kind": "vehicle",
+      "vehicleClass": "apc",
+      "labelRu": "БТР-80",
+      "lengthM": 7.7,
+      "widthM": 2.9,
+      "heightM": 2.41,
+      "massKg": 13600,
+      "maxRoadSpeedMps": 22.2,
+      "maxOffroadSpeedMps": 11.1,
+      "symbolKey": "apc"
+    },
+    "t72b": {
+      "kind": "vehicle",
+      "vehicleClass": "mbt",
+      "labelRu": "Т-72Б",
+      "lengthM": 9.53,
+      "widthM": 3.59,
+      "heightM": 2.23,
+      "massKg": 44500,
+      "maxRoadSpeedMps": 16.7,
+      "maxOffroadSpeedMps": 9.7,
+      "symbolKey": "mbt"
+    },
+    "d30": {
+      "kind": "emplacement",
+      "vehicleClass": "howitzer",
+      "labelRu": "122-мм гаубица Д-30",
+      "lengthM": 5.4,
+      "widthM": 1.95,
+      "heightM": 1.66,
+      "massKg": 3200,
+      "maxRoadSpeedMps": 0,
+      "maxOffroadSpeedMps": 0,
+      "symbolKey": "howitzer"
+    },
+    "trench": {
+      "kind": "structure",
+      "labelRu": "Окоп на отделение",
+      "lengthM": 12,
+      "widthM": 1.2,
+      "heightM": 0,
+      "massKg": 0,
+      "symbolKey": "trench"
+    }
+  }
+}

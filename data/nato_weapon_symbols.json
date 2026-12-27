@@ -1,0 +1,337 @@
+{
+  "schema": "frago-mgrs-nato-weapon-symbols-v1",
+  "standard": "NATO_APP6_T40",
+  "note": "Тактические знаки по NATO APP-6 / знаковой системе ВСУ (в /workspace/wargamer-lab основой служит приказ № 140 от 11.09.2020, построенный на APP-6). Поле standard сохраняет запрошенное обозначение NATO_APP6_T40. sidcEquipment — условный 20-значный код APP-6D (набор символов 15, сущность вооружения/техники); точные коды сущностей требуют сверки с APP-6D и помечены как assumption. geometrySpec описывает глиф для отрисовки.",
+  "weaponClasses": {
+    "rifle": {
+      "weaponClass": "rifle",
+      "symbolKey": "rifle",
+      "labelRu": "Автомат / штурмовая винтовка",
+      "symbolId": "wp_rifle",
+      "sidcEquipment": "10061500001101000000",
+      "geometrySpec": {
+        "glyph": "вертикальная черта со штрихом",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "rifle"
+    },
+    "lmg": {
+      "weaponClass": "lmg",
+      "symbolKey": "mg",
+      "labelRu": "Ручной пулемёт",
+      "symbolId": "wp_lmg",
+      "sidcEquipment": "10061500001102010000",
+      "geometrySpec": {
+        "glyph": "стрелка с одной поперечиной",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "mg"
+    },
+    "mmg": {
+      "weaponClass": "mmg",
+      "symbolKey": "mg",
+      "labelRu": "Пулемёт (единый / станковый)",
+      "symbolId": "wp_mmg",
+      "sidcEquipment": "10061500001102020000",
+      "geometrySpec": {
+        "glyph": "стрелка с двумя поперечинами",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "mg"
+    },
+    "hmg": {
+      "weaponClass": "hmg",
+      "symbolKey": "mg",
+      "labelRu": "Крупнокалиберный пулемёт",
+      "symbolId": "wp_hmg",
+      "sidcEquipment": "10061500001102030000",
+      "geometrySpec": {
+        "glyph": "стрелка с тремя поперечинами",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "mg"
+    },
+    "at_rocket_launcher": {
+      "weaponClass": "at_rocket_launcher",
+      "symbolKey": "rpg",
+      "labelRu": "Ручной противотанковый гранатомёт / РПГ",
+      "symbolId": "wp_at_launcher",
+      "sidcEquipment": "10061500001103000000",
+      "geometrySpec": {
+        "glyph": "стрелка с треугольным наконечником",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "rpg"
+    },
+    "grenade_launcher": {
+      "weaponClass": "grenade_launcher",
+      "symbolKey": "gl",
+      "labelRu": "Гранатомёт (подствольный / автоматический)",
+      "symbolId": "wp_grenade_launcher",
+      "sidcEquipment": "10061500001104000000",
+      "geometrySpec": {
+        "glyph": "стрелка с кружком",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "gl"
+    },
+    "sniper_rifle": {
+      "weaponClass": "sniper_rifle",
+      "symbolKey": "sniper",
+      "labelRu": "Снайперская винтовка",
+      "symbolId": "wp_sniper",
+      "sidcEquipment": "10061500001105000000",
+      "geometrySpec": {
+        "glyph": "винтовка с перекрестием",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "sniper"
+    },
+    "atgm": {
+      "weaponClass": "atgm",
+      "symbolKey": "atgm",
+      "labelRu": "ПТРК",
+      "symbolId": "wp_atgm",
+      "sidcEquipment": "10061500001106000000",
+      "geometrySpec": {
+        "glyph": "стрелка с треугольником и поперечиной",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "atgm"
+    },
+    "manpads": {
+      "weaponClass": "manpads",
+      "symbolKey": "manpads",
+      "labelRu": "ПЗРК",
+      "symbolId": "wp_manpads",
+      "sidcEquipment": "10061500001107000000",
+      "geometrySpec": {
+        "glyph": "стрелка вверх с дугой",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "manpads"
+    },
+    "mortar": {
+      "weaponClass": "mortar",
+      "symbolKey": "mortar",
+      "labelRu": "Миномёт",
+      "symbolId": "wp_mortar",
+      "sidcEquipment": "10061500001108000000",
+      "geometrySpec": {
+        "glyph": "ствол с опорной плитой и кружком",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "mortar"
+    },
+    "pistol": {
+      "weaponClass": "pistol",
+      "symbolKey": "pistol",
+      "labelRu": "Пистолет",
+      "symbolId": "wp_pistol",
+      "sidcEquipment": "10061500001109000000",
+      "geometrySpec": {
+        "glyph": "короткая черта",
+        "frame": "none"
+      },
+      "legacyWeaponIcon": "rifle"
+    }
+  },
+  "weapons": {
+    "ak74": {
+      "weaponClass": "rifle",
+      "massKg": 3.6,
+      "ammoMassKg": 3.2,
+      "labelRu": "АК-74"
+    },
+    "ak74m": {
+      "weaponClass": "rifle",
+      "massKg": 3.6,
+      "ammoMassKg": 3.2,
+      "labelRu": "АК-74М"
+    },
+    "aks74u": {
+      "weaponClass": "rifle",
+      "massKg": 3,
+      "ammoMassKg": 3,
+      "labelRu": "АКС-74У"
+    },
+    "rpk74": {
+      "weaponClass": "lmg",
+      "massKg": 5,
+      "ammoMassKg": 6,
+      "labelRu": "РПК-74"
+    },
+    "pkm": {
+      "weaponClass": "mmg",
+      "massKg": 7.5,
+      "ammoMassKg": 8.4,
+      "labelRu": "ПКМ"
+    },
+    "nsv": {
+      "weaponClass": "hmg",
+      "massKg": 25,
+      "ammoMassKg": 11,
+      "labelRu": "НСВ-12,7"
+    },
+    "svd": {
+      "weaponClass": "sniper_rifle",
+      "massKg": 4.3,
+      "ammoMassKg": 1.5,
+      "labelRu": "СВД"
+    },
+    "rpg7": {
+      "weaponClass": "at_rocket_launcher",
+      "massKg": 6.3,
+      "ammoMassKg": 6.6,
+      "labelRu": "РПГ-7В"
+    },
+    "rpg7_pg7vl": {
+      "weaponClass": "at_rocket_launcher",
+      "massKg": 6.3,
+      "ammoMassKg": 6.6,
+      "labelRu": "РПГ-7В"
+    },
+    "rpg26": {
+      "weaponClass": "at_rocket_launcher",
+      "massKg": 2.9,
+      "ammoMassKg": 0,
+      "labelRu": "РПГ-26"
+    },
+    "gp25": {
+      "weaponClass": "grenade_launcher",
+      "massKg": 1.5,
+      "ammoMassKg": 2.5,
+      "labelRu": "ГП-25"
+    },
+    "ags17": {
+      "weaponClass": "grenade_launcher",
+      "massKg": 31,
+      "ammoMassKg": 14.5,
+      "labelRu": "АГС-17"
+    },
+    "fagot": {
+      "weaponClass": "atgm",
+      "massKg": 22.5,
+      "ammoMassKg": 13,
+      "labelRu": "ПТРК «Фагот»"
+    },
+    "stugna": {
+      "weaponClass": "atgm",
+      "massKg": 32,
+      "ammoMassKg": 29.5,
+      "labelRu": "ПТРК «Стугна-П»"
+    },
+    "javelin": {
+      "weaponClass": "atgm",
+      "massKg": 6.4,
+      "ammoMassKg": 15.9,
+      "labelRu": "FGM-148 Javelin"
+    },
+    "igla": {
+      "weaponClass": "manpads",
+      "massKg": 17.9,
+      "ammoMassKg": 0,
+      "labelRu": "ПЗРК «Игла»"
+    },
+    "stinger": {
+      "weaponClass": "manpads",
+      "massKg": 15.2,
+      "ammoMassKg": 0,
+      "labelRu": "FIM-92 Stinger"
+    },
+    "mortar82": {
+      "weaponClass": "mortar",
+      "massKg": 42,
+      "ammoMassKg": 12.4,
+      "labelRu": "82-мм миномёт 2Б14"
+    },
+    "pm_pistol": {
+      "weaponClass": "pistol",
+      "massKg": 0.81,
+      "ammoMassKg": 0.2,
+      "labelRu": "ПМ"
+    }
+  },
+  "equipmentClasses": {
+    "ifv": {
+      "symbolKey": "ifv",
+      "labelRu": "БМП",
+      "symbolId": "eq_ifv",
+      "sidcEquipment": "10061500001202020000",
+      "geometrySpec": {
+        "glyph": "корпус на гусенице со стволом",
+        "frame": "equipment"
+      }
+    },
+    "apc": {
+      "symbolKey": "apc",
+      "labelRu": "БТР",
+      "symbolId": "eq_apc",
+      "sidcEquipment": "10061500001202010000",
+      "geometrySpec": {
+        "glyph": "корпус на колёсах",
+        "frame": "equipment"
+      }
+    },
+    "mbt": {
+      "symbolKey": "mbt",
+      "labelRu": "Танк",
+      "symbolId": "eq_mbt",
+      "sidcEquipment": "10061500001201000000",
+      "geometrySpec": {
+        "glyph": "овал со стволом",
+        "frame": "equipment"
+      }
+    },
+    "howitzer": {
+      "symbolKey": "howitzer",
+      "labelRu": "Гаубица (буксируемая)",
+      "symbolId": "eq_howitzer",
+      "sidcEquipment": "10061500001109010000",
+      "geometrySpec": {
+        "glyph": "горизонтальная риска на колёсах",
+        "frame": "equipment"
+      }
+    },
+    "gun": {
+      "symbolKey": "gun",
+      "labelRu": "Пушка",
+      "symbolId": "eq_gun",
+      "sidcEquipment": "10061500001109020000",
+      "geometrySpec": {
+        "glyph": "горизонтальная риска на колёсах со стволом",
+        "frame": "equipment"
+      }
+    },
+    "sp_howitzer": {
+      "symbolKey": "sp_howitzer",
+      "labelRu": "Самоходная гаубица",
+      "symbolId": "eq_sp_howitzer",
+      "sidcEquipment": "10061500001109030000",
+      "geometrySpec": {
+        "glyph": "риска на гусенице",
+        "frame": "equipment"
+      }
+    },
+    "mortar": {
+      "symbolKey": "mortar",
+      "labelRu": "Миномёт",
+      "symbolId": "eq_mortar",
+      "sidcEquipment": "10061500001108000000",
+      "geometrySpec": {
+        "glyph": "стрелка с кружком",
+        "frame": "equipment"
+      }
+    },
+    "trench": {
+      "symbolKey": "trench",
+      "labelRu": "Окоп",
+      "symbolId": "fs_trench",
+      "sidcEquipment": "10062500002801000000",
+      "geometrySpec": {
+        "glyph": "зубчатая линия",
+        "frame": "none"
+      }
+    }
+  }
+}

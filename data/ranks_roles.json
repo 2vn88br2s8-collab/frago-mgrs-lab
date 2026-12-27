@@ -1,0 +1,648 @@
+{
+  "schema": "frago-mgrs-ranks-roles-v1",
+  "note": "Звания ЗСУ — после реформы 2019–2020 (сержантский корпус). Названия даны по-русски для единообразия с интерфейсом лаборатории. Возрастные диапазоны — допущение для генерации.",
+  "sides": {
+    "zsu": {
+      "labelRu": "ЗСУ",
+      "ranks": [
+        {
+          "rankId": "soldier",
+          "rankTitleRu": "солдат",
+          "rankCode": "OR-1",
+          "category": "enlisted",
+          "order": 1
+        },
+        {
+          "rankId": "senior_soldier",
+          "rankTitleRu": "старший солдат",
+          "rankCode": "OR-2",
+          "category": "enlisted",
+          "order": 2
+        },
+        {
+          "rankId": "junior_sergeant",
+          "rankTitleRu": "младший сержант",
+          "rankCode": "OR-3",
+          "category": "nco",
+          "order": 3
+        },
+        {
+          "rankId": "sergeant",
+          "rankTitleRu": "сержант",
+          "rankCode": "OR-4",
+          "category": "nco",
+          "order": 4
+        },
+        {
+          "rankId": "senior_sergeant",
+          "rankTitleRu": "старший сержант",
+          "rankCode": "OR-5",
+          "category": "nco",
+          "order": 5
+        },
+        {
+          "rankId": "chief_sergeant",
+          "rankTitleRu": "главный сержант",
+          "rankCode": "OR-6",
+          "category": "nco",
+          "order": 6
+        },
+        {
+          "rankId": "staff_sergeant",
+          "rankTitleRu": "штаб-сержант",
+          "rankCode": "OR-7",
+          "category": "nco",
+          "order": 7
+        },
+        {
+          "rankId": "lieutenant",
+          "rankTitleRu": "лейтенант",
+          "rankCode": "OF-1",
+          "category": "officer",
+          "order": 8
+        },
+        {
+          "rankId": "senior_lieutenant",
+          "rankTitleRu": "старший лейтенант",
+          "rankCode": "OF-1",
+          "category": "officer",
+          "order": 9
+        },
+        {
+          "rankId": "captain",
+          "rankTitleRu": "капитан",
+          "rankCode": "OF-2",
+          "category": "officer",
+          "order": 10
+        }
+      ]
+    },
+    "rf": {
+      "labelRu": "ВС РФ",
+      "ranks": [
+        {
+          "rankId": "private",
+          "rankTitleRu": "рядовой",
+          "rankCode": "OR-1",
+          "category": "enlisted",
+          "order": 1
+        },
+        {
+          "rankId": "yefreytor",
+          "rankTitleRu": "ефрейтор",
+          "rankCode": "OR-2",
+          "category": "enlisted",
+          "order": 2
+        },
+        {
+          "rankId": "junior_sergeant",
+          "rankTitleRu": "младший сержант",
+          "rankCode": "OR-4",
+          "category": "nco",
+          "order": 3
+        },
+        {
+          "rankId": "sergeant",
+          "rankTitleRu": "сержант",
+          "rankCode": "OR-5",
+          "category": "nco",
+          "order": 4
+        },
+        {
+          "rankId": "senior_sergeant",
+          "rankTitleRu": "старший сержант",
+          "rankCode": "OR-6",
+          "category": "nco",
+          "order": 5
+        },
+        {
+          "rankId": "starshina",
+          "rankTitleRu": "старшина",
+          "rankCode": "OR-7",
+          "category": "nco",
+          "order": 6
+        },
+        {
+          "rankId": "praporshchik",
+          "rankTitleRu": "прапорщик",
+          "rankCode": "OR-8",
+          "category": "warrant",
+          "order": 7
+        },
+        {
+          "rankId": "lieutenant",
+          "rankTitleRu": "лейтенант",
+          "rankCode": "OF-1",
+          "category": "officer",
+          "order": 8
+        },
+        {
+          "rankId": "senior_lieutenant",
+          "rankTitleRu": "старший лейтенант",
+          "rankCode": "OF-1",
+          "category": "officer",
+          "order": 9
+        },
+        {
+          "rankId": "captain",
+          "rankTitleRu": "капитан",
+          "rankCode": "OF-2",
+          "category": "officer",
+          "order": 10
+        }
+      ]
+    }
+  },
+  "billets": {
+    "platoon_leader": {
+      "billetTitleRu": "Командир взвода",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        23,
+        36
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "lieutenant",
+            "senior_lieutenant"
+          ],
+          "default": "lieutenant"
+        },
+        "rf": {
+          "allowed": [
+            "lieutenant",
+            "senior_lieutenant"
+          ],
+          "default": "lieutenant"
+        }
+      }
+    },
+    "platoon_sergeant": {
+      "billetTitleRu": "Заместитель командира взвода / главный сержант взвода",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        26,
+        45
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "chief_sergeant",
+            "senior_sergeant"
+          ],
+          "default": "chief_sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "starshina",
+            "senior_sergeant"
+          ],
+          "default": "starshina"
+        }
+      }
+    },
+    "squad_leader": {
+      "billetTitleRu": "Командир отделения",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        23,
+        42
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        }
+      }
+    },
+    "platoon_medic": {
+      "billetTitleRu": "Боевой медик взвода / санинструктор",
+      "isPlatoonMedic": true,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        21,
+        42
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "senior_rifleman": {
+      "billetTitleRu": "Старший стрелок",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        20,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "rifleman": {
+      "billetTitleRu": "Стрелок",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "machine_gunner": {
+      "billetTitleRu": "Пулемётчик",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "pkm",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "grenadier": {
+      "billetTitleRu": "Гранатомётчик",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "rpg7",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "assistant_grenadier": {
+      "billetTitleRu": "Помощник гранатомётчика",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "sniper": {
+      "billetTitleRu": "Снайпер",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "svd",
+      "ageRange": [
+        20,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "driver_mechanic": {
+      "billetTitleRu": "Водитель-механик",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "aks74u",
+      "ageRange": [
+        19,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "gunner_operator": {
+      "billetTitleRu": "Наводчик-оператор",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "aks74u",
+      "ageRange": [
+        19,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "atgm_crew": {
+      "billetTitleRu": "Оператор расчёта ПТРК",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "stugna",
+      "ageRange": [
+        20,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "junior_sergeant"
+        }
+      }
+    },
+    "manpads_crew": {
+      "billetTitleRu": "Стрелок-зенитчик ПЗРК",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "igla",
+      "ageRange": [
+        20,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "junior_sergeant"
+        }
+      }
+    },
+    "mortar_crew": {
+      "billetTitleRu": "Номер расчёта миномёта",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "mortar82",
+      "ageRange": [
+        19,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "private"
+        }
+      }
+    }
+  },
+  "templates": {
+    "mechanized_platoon": {
+      "titleRu": "Механизированный взвод",
+      "note": "Управление взвода (3) + 3 отделения по 9 = 30 чел. Состав отделений — по data/org_doctrine.json лаборатории (мотострелковое отделение: командир, наводчик-оператор, механик-водитель, старший стрелок, стрелок, пулемётчик, гранатомётчик, помощник гранатомётчика; на БТР — плюс снайпер).",
+      "hq": [
+        "platoon_leader",
+        "platoon_sergeant",
+        "platoon_medic"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е отделение",
+          "billets": [
+            "squad_leader",
+            "gunner_operator",
+            "driver_mechanic",
+            "senior_rifleman",
+            "rifleman",
+            "machine_gunner",
+            "grenadier",
+            "assistant_grenadier",
+            "sniper"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е отделение",
+          "billets": [
+            "squad_leader",
+            "gunner_operator",
+            "driver_mechanic",
+            "senior_rifleman",
+            "rifleman",
+            "machine_gunner",
+            "grenadier",
+            "assistant_grenadier",
+            "rifleman"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е отделение",
+          "billets": [
+            "squad_leader",
+            "gunner_operator",
+            "driver_mechanic",
+            "senior_rifleman",
+            "rifleman",
+            "machine_gunner",
+            "grenadier",
+            "assistant_grenadier",
+            "rifleman"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "rifle_squad": {
+      "titleRu": "Стрелковое отделение",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "Стрелковое отделение",
+          "billets": [
+            "squad_leader",
+            "senior_rifleman",
+            "rifleman",
+            "rifleman",
+            "machine_gunner",
+            "grenadier",
+            "assistant_grenadier",
+            "sniper"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 6,
+        "hqBehindM": 0
+      }
+    }
+  }
+}

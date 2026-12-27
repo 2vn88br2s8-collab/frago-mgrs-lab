@@ -1,0 +1,607 @@
+// Модель отдельного бойца: личность (текстом, без портретов), звание по должности,
+// статусы по словарю лаборатории, снаряжение с IFAK / CLS bag, TCCC-помощь,
+// физическая сущность и тактический знак по оружию в руках.
+import { readFileSync } from "node:fs";
+import { createRng } from "./rng.js";
+import { describePosition, offsetMeters, latLonToMgrs } from "./mgrs.js";
+import { createPhysicalEntity, computeMass, weaponMapSymbol } from "./physics_model.js";
+
+const RANKS = JSON.parse(readFileSync(new URL("../data/ranks_roles.json", import.meta.url), "utf8"));
+const NAMES = JSON.parse(readFileSync(new URL("../data/names_ua_rf.json", import.meta.url), "utf8"));
+const MED = JSON.parse(readFileSync(new URL("../data/medical_gear.json", import.meta.url), "utf8"));
+const SYMBOLS = JSON.parse(readFileSync(new URL("../data/nato_weapon_symbols.json", import.meta.url), "utf8"));
+
+export const WOUND_LEVELS = Object.freeze(["none", "light", "moderate", "severe"]);
+const LEVEL_ORDER = { none: 0, light: 1, moderate: 2, severe: 3 };
+
+// Словарь состояний, согласованный с /workspace/wargamer-lab:
+// condition.js CONDITION_SCALES = fatigue, sleepDeprivation, cold, dehydration, hunger (0–100);
+// unit_entity.js human.stress / human.morale (0–100); morale.js moraleState; sustainment.suppression (0–100).
+export const STATUS_SCALES = Object.freeze(["fatigue", "sleepDeprivation", "cold", "dehydration", "hunger"]);
+export const MORALE_STATES = Object.freeze(["steady", "suppressed", "withdrawing", "incapable"]);
+export const CONSCIOUSNESS_STATES = Object.freeze(["conscious", "confused", "unconscious"]);
+
+function clone(v) { return JSON.parse(JSON.stringify(v)); }
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function r2(v) { return Math.round(v * 100) / 100; }
+function r3(v) { return Math.round(v * 1000) / 1000; }
+
+function sideOf(side) {
+  if (side === "zsu" || side === "rf") return side;
+  throw new RangeError(`Unknown side: ${side} (expected "zsu" or "rf")`);
+}
+
+export function normalizeWoundLevel(level) {
+  const l = MED.woundLevelAliases[level] ?? level;
+  if (!WOUND_LEVELS.includes(l)) throw new RangeError(`Unknown wound level: ${level}`);
+  return l;
+}
+
+export function rankInfo(side, rankId) {
+  return RANKS.sides[sideOf(side)].ranks.find((r) => r.rankId === rankId) || null;
+}
+
+/** Проверка «должность -> допустимые звания». */
+export function validateBilletRank(side, billetId, rankId) {
+  const s = sideOf(side);
+  const b = RANKS.billets[billetId];
+  if (!b) return { ok: false, reason: "unknown_billet" };
+  const rule = b.ranks[s];
+  if (!rankInfo(s, rankId)) return { ok: false, reason: "unknown_rank", allowed: rule.allowed };
+  if (!rule.allowed.includes(rankId)) return { ok: false, reason: "rank_not_allowed_for_billet", allowed: rule.allowed };
+  return { ok: true, allowed: rule.allowed };
+}
+
+// ---------- снаряжение ----------
+
+function kitMassKg(kit) {
+  const items = kit.items.reduce((s, i) => s + i.remaining * i.massG, 0);
+  return (items + (kit.pouchMassG || 0) + (kit.bagMassG || 0)) / 1000;
+}
+
+export function createIfak() {
+  const src = MED.kits.ifak;
+  const kit = {
+    kitId: "ifak",
+    labelRu: src.labelRu,
+    scope: "personal",
+    consumable: true,
+    items: src.items.map((i) => ({ ...i, remaining: i.count })),
+    pouchMassG: src.pouchMassG,
+    capabilities: [...src.capabilities],
+    applications: 0,
+  };
+  kit.massKg = r3(kitMassKg(kit));
+  return kit;
+}
+
+export function createClsBag() {
+  const src = MED.kits.cls_bag;
+  const kit = {
+    kitId: "cls_bag",
+    labelRu: src.labelRu,
+    scope: "group",
+    consumable: true,
+    items: src.items.map((i) => ({ ...i, remaining: i.count })),
+    bagMassG: src.bagMassG,
+    capabilities: [...src.capabilities],
+    maxCharges: src.maxCharges,
+    chargesRemaining: src.chargesRemaining,
+    applications: 0,
+  };
+  kit.massKg = r3(kitMassKg(kit));
+  return kit;
+}
+
+function itemRemaining(kit, itemId) {
+  const it = kit?.items.find((i) => i.itemId === itemId);
+  return it ? it.remaining : 0;
+}
+function consumeItem(kit, itemId, n = 1) {
+  const it = kit.items.find((i) => i.itemId === itemId);
+  if (!it || it.remaining < n) return false;
+  it.remaining -= n;
+  kit.massKg = r3(kitMassKg(kit));
+  return true;
+}
+
+const ARMOR = { itemId: "body_armor_helmet", labelRu: "Бронежилет и шлем", massKg: 11.5 };
+const RADIO = { itemId: "radio_portable", labelRu: "Переносная радиостанция", massKg: 1.2 };
+
+function weaponEntry(weaponId) {
+  const w = SYMBOLS.weapons[weaponId];
+  if (!w) throw new RangeError(`Unknown weaponId: ${weaponId}`);
+  return { weaponId, labelRu: w.labelRu, weaponClass: w.weaponClass, massKg: w.massKg, ammoMassKg: w.ammoMassKg };
+}
+
+// ---------- масса и физика ----------
+
+export function recomputeSoldierMass(soldier) {
+  const eq = soldier.equipment;
+  const weaponAmmo = (eq.primaryWeapon ? eq.primaryWeapon.massKg + eq.primaryWeapon.ammoMassKg : 0)
+    + (eq.secondaryWeapon ? eq.secondaryWeapon.massKg + eq.secondaryWeapon.ammoMassKg : 0)
+    + (eq.extraAmmoKg || 0);
+  const medical = (eq.ifak ? kitMassKg(eq.ifak) : 0) + (eq.clsBag ? kitMassKg(eq.clsBag) : 0);
+  const gear = (eq.armor?.massKg || 0) + (eq.radio?.massKg || 0) + (eq.otherGearKg || 0);
+  const waterFood = (eq.water?.liters || 0) * 1.0 + (eq.rations?.kg || 0);
+  const mass = computeMass({
+    bodyMassKg: soldier.physics.mass.bodyMassKg,
+    gearMassKg: gear,
+    weaponAmmoMassKg: weaponAmmo,
+    medicalMassKg: medical,
+    waterFoodMassKg: waterFood,
+  });
+  soldier.physics.mass = mass;
+  return mass;
+}
+
+/** Смена оружия в руках: пересчитывает тактический знак и массу. */
+export function setPrimaryWeapon(soldier, weaponId) {
+  const entry = weaponId === null ? null : weaponEntry(weaponId);
+  soldier.equipment.primaryWeapon = entry;
+  soldier.mapSymbol = entry ? weaponMapSymbol(weaponId) : null;
+  soldier.physics.mapSymbol = soldier.mapSymbol ? clone(soldier.mapSymbol) : null;
+  recomputeSoldierMass(soldier);
+  return soldier.mapSymbol;
+}
+
+// ---------- личность ----------
+
+function pickUniqueName(side, rng, usedNames, usedCallsigns) {
+  const pool = NAMES[side];
+  for (let attempt = 0; attempt < 5000; attempt++) {
+    const surname = rng.pick(pool.surnames);
+    const firstName = rng.pick(pool.firstNames);
+    const patronymic = rng.pick(pool.patronymics);
+    const fullName = `${surname} ${firstName} ${patronymic}`;
+    if (usedNames && usedNames.has(fullName)) continue;
+    let callsign = null;
+    for (let c = 0; c < 200; c++) {
+      const cs = rng.pick(pool.callsigns);
+      if (!usedCallsigns || !usedCallsigns.has(cs)) { callsign = cs; break; }
+    }
+    if (callsign === null) {
+      const base = rng.pick(pool.callsigns);
+      let k = 2;
+      while (usedCallsigns.has(`${base}-${k}`)) k++;
+      callsign = `${base}-${k}`;
+    }
+    if (usedNames) usedNames.add(fullName);
+    if (usedCallsigns) usedCallsigns.add(callsign);
+    return { surname, firstName, patronymic, fullName, callsign };
+  }
+  throw new Error("Unable to generate a unique soldier name");
+}
+
+// ---------- создание бойца ----------
+
+let idCounter = 0;
+
+/**
+ * createSoldier({ side, billetId, rng, usedNames, usedCallsigns, position, rankId, id, squadId, elevationM })
+ */
+export function createSoldier(opts = {}) {
+  const side = sideOf(opts.side ?? "zsu");
+  const billetId = opts.billetId ?? "rifleman";
+  const billet = RANKS.billets[billetId];
+  if (!billet) throw new RangeError(`Unknown billetId: ${billetId}`);
+  const rng = opts.rng ?? createRng(opts.seed ?? 1);
+  const rule = billet.ranks[side];
+  let rankId = rule.default;
+  if (opts.rankId !== undefined) {
+    const v = validateBilletRank(side, billetId, opts.rankId);
+    if (!v.ok) throw new RangeError(`Rank "${opts.rankId}" is not allowed for billet "${billetId}" (${side}): ${v.reason}`);
+    rankId = opts.rankId;
+  } else if (rng.next() < 0.3) {
+    rankId = rng.pick(rule.allowed);
+  }
+  const rank = rankInfo(side, rankId);
+  const name = pickUniqueName(side, rng, opts.usedNames, opts.usedCallsigns);
+  const age = rng.nextInt(billet.ageRange[0], billet.ageRange[1]);
+  const isMedic = Boolean(billet.isPlatoonMedic);
+
+  const attr = () => rng.nextInt(35, 75);
+  const attributes = {
+    physicalStamina: attr(),
+    marksmanship: billetId === "sniper" ? rng.nextInt(60, 90) : attr(),
+    composure: attr(),
+    fieldcraft: attr(),
+    medicalSkill: isMedic ? rng.nextInt(65, 95) : rng.nextInt(15, 45),
+  };
+
+  const pos = describePosition(opts.position ?? "36UUB0129709498", opts.elevationM ?? 0);
+  idCounter += 1;
+  const id = opts.id ?? `${side}_${billetId}_${String(idCounter).padStart(3, "0")}`;
+
+  const soldier = {
+    id,
+    side,
+    surname: name.surname,
+    firstName: name.firstName,
+    patronymic: name.patronymic,
+    fullName: name.fullName,
+    shortName: `${name.surname} ${name.firstName[0]}. ${name.patronymic[0]}.`,
+    callsign: name.callsign,
+    age,
+    billetId,
+    billetTitleRu: billet.billetTitleRu,
+    rankId,
+    rankTitleRu: rank.rankTitleRu,
+    rankCode: rank.rankCode,
+    squadId: opts.squadId ?? null,
+    isPlatoonMedic: isMedic,
+    attributes,
+    statuses: {
+      fatigue: 0,
+      sleepDeprivation: 0,
+      cold: 0,
+      dehydration: 0,
+      hunger: 0,
+      stress: 0,
+      morale: 100,
+      suppression: 0,
+      moraleState: "steady",
+      consciousness: "conscious",
+      wounds: [],
+      woundLevel: "none",
+      aidReceived: false,
+      aidSources: "none",
+      combatEffectiveness: 1,
+      canAssistSquad: true,
+      evacRequired: false,
+      casualtyStatus: "healthy",
+      survivalProbability: 1,
+      deteriorationRatePerHour: 0,
+      assistDurationMin: 0,
+      evacuationWindowMin: null,
+    },
+    equipment: {
+      primaryWeapon: null,
+      secondaryWeapon: billet.primaryWeapon === "pm_pistol" ? null : (rank.category === "officer" ? weaponEntry("pm_pistol") : null),
+      armor: { ...ARMOR },
+      radio: billet.carriesRadio ? { ...RADIO } : null,
+      extraAmmoKg: billetId === "assistant_grenadier" ? 6.6 : billetId === "machine_gunner" ? 4.2 : 0,
+      water: { liters: 1.5 },
+      rations: { kg: 1.0 },
+      otherGearKg: 3.0,
+      ifak: createIfak(),
+      clsBag: isMedic ? createClsBag() : null,
+    },
+    mapSymbol: null,
+    physics: createPhysicalEntity({
+      id: `phys_${id}`,
+      profileId: "soldier",
+      position: pos,
+      elevationM: pos.elevationM,
+      posture: "standing",
+      weaponId: billet.primaryWeapon,
+      mass: { bodyMassKg: rng.nextInt(68, 95) },
+    }),
+  };
+  setPrimaryWeapon(soldier, billet.primaryWeapon);
+  return soldier;
+}
+
+// ---------- взвод ----------
+
+/**
+ * generatePlatoon({ side, templateId, anchorMgrs, seed }) — детерминированно.
+ */
+export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon", anchorMgrs = "36UUB0129709498", seed = 1 } = {}) {
+  const s = sideOf(side);
+  const tpl = RANKS.templates[templateId];
+  if (!tpl) throw new RangeError(`Unknown templateId: ${templateId}`);
+  const rng = createRng(seed);
+  const usedNames = new Set();
+  const usedCallsigns = new Set();
+  const anchor = describePosition(anchorMgrs);
+  const sp = tpl.spacing;
+  const soldiers = [];
+  const squads = [];
+  let n = 0;
+  const mkId = (suffix) => `${s}_${templateId}_${suffix}`;
+
+  tpl.hq.forEach((billetId, i) => {
+    n++;
+    const p = offsetMeters(anchor, (i - (tpl.hq.length - 1) / 2) * sp.soldierSpacingM, -sp.hqBehindM);
+    soldiers.push(createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position: p, id: mkId(`hq_${i + 1}`), squadId: "hq" }));
+  });
+  if (tpl.hq.length) squads.push({ squadId: "hq", titleRu: "Управление взвода", soldierIds: soldiers.map((x) => x.id) });
+
+  const sqCount = tpl.squads.length;
+  tpl.squads.forEach((sq, si) => {
+    const ids = [];
+    sq.billets.forEach((billetId, bi) => {
+      n++;
+      const dx = (si - (sqCount - 1) / 2) * sp.squadSeparationM + (bi - (sq.billets.length - 1) / 2) * sp.soldierSpacingM;
+      const p = offsetMeters(anchor, dx, 0);
+      const sol = createSoldier({ side: s, billetId, rng, usedNames, usedCallsigns, position: p, id: mkId(`${sq.squadId}_${bi + 1}`), squadId: sq.squadId });
+      soldiers.push(sol);
+      ids.push(sol.id);
+    });
+    squads.push({ squadId: sq.squadId, titleRu: sq.titleRu, soldierIds: ids });
+  });
+
+  return {
+    id: `${s}_${templateId}_seed${seed}`,
+    side: s,
+    templateId,
+    titleRu: tpl.titleRu,
+    seed,
+    anchor: { mgrs: anchor.mgrs, lat: anchor.lat, lon: anchor.lon },
+    personnel: { authorized: n, current: soldiers.length },
+    squads,
+    soldiers,
+    rngState: rng.getState(),
+  };
+}
+
+// ---------- ранения и помощь ----------
+
+/** Добавляет ранение бойцу. severity: light | moderate | severe (critical -> severe). */
+export function inflictWound(soldier, { severity = "light", location = "leg", bleeding = null, woundType = "gunshot", tensionPneumothorax = false, id = null } = {}) {
+  const level = normalizeWoundLevel(severity);
+  if (level === "none") throw new RangeError("A wound cannot have severity none");
+  const wound = {
+    id: id ?? `${soldier.id}_w${soldier.statuses.wounds.length + 1}`,
+    severity: level,
+    woundLevel: level,
+    location,
+    woundType,
+    bleeding: bleeding ?? (level === "light" ? "minor" : "massive"),
+    tourniquetApplied: false,
+    stabilized: false,
+    tensionPneumothorax: Boolean(tensionPneumothorax),
+    ifakApplied: false,
+    clsApplied: false,
+    outcome: null,
+  };
+  soldier.statuses.wounds.push(wound);
+  refreshSoldierMedicalState(soldier);
+  return wound;
+}
+
+function worstLevel(wounds) {
+  let worst = "none";
+  for (const w of wounds) if (LEVEL_ORDER[w.severity] > LEVEL_ORDER[worst]) worst = w.severity;
+  return worst;
+}
+
+function aidKey(sources) {
+  if (sources === "none" || !sources || sources.length === 0) return "none";
+  const hasI = sources.includes("ifak");
+  const hasC = sources.includes("cls_bag");
+  if (hasI && hasC) return "ifak_cls_bag";
+  return hasI ? "ifak" : "cls_bag";
+}
+
+/** Пересчитывает сводные поля карточки: woundLevel, aidReceived, aidSources, боеспособность. */
+export function refreshSoldierMedicalState(soldier) {
+  const st = soldier.statuses;
+  const wounds = st.wounds;
+  const sources = [];
+  if (wounds.some((w) => w.ifakApplied)) sources.push("ifak");
+  if (wounds.some((w) => w.clsApplied)) sources.push("cls_bag");
+  st.aidReceived = sources.length > 0;
+  st.aidSources = sources.length ? sources : "none";
+  const key = aidKey(st.aidSources);
+
+  if (st.casualtyStatus === "dead" || st.consciousness === "dead") {
+    st.casualtyStatus = "dead";
+    st.combatEffectiveness = 0;
+    st.canAssistSquad = false;
+    st.evacRequired = false;
+    st.woundLevel = worstLevel(wounds);
+    return st;
+  }
+
+  const level = worstLevel(wounds);
+  st.woundLevel = level;
+  const O = MED.outcomes;
+  if (level === "none") {
+    st.casualtyStatus = "healthy";
+    st.combatEffectiveness = 1;
+    st.canAssistSquad = true;
+    st.evacRequired = false;
+    st.survivalProbability = 1;
+    st.deteriorationRatePerHour = 0;
+    st.assistDurationMin = 0;
+    st.evacuationWindowMin = null;
+    return st;
+  }
+
+  st.evacRequired = true;
+  st.survivalProbability = O.survivalProbability[key][level];
+  st.deteriorationRatePerHour = O.deteriorationRatePerHour[key][level];
+  st.evacuationWindowMin = O.evacuationWindowMin[key][level];
+
+  if (level === "severe") {
+    st.casualtyStatus = "wounded_incapacitated";
+    st.combatEffectiveness = 0;
+    st.canAssistSquad = false;
+    st.assistDurationMin = 0;
+  } else if (level === "moderate") {
+    st.casualtyStatus = "wounded_moderate";
+    st.combatEffectiveness = Math.min(O.moderateEffectivenessCap[key], 0.4);
+    st.canAssistSquad = false;
+    st.assistDurationMin = 0;
+  } else {
+    // light: помощь может дать временную ограниченную способность помогать группе
+    const assisting = wounds.some((w) => w.severity === "light" && w.outcome === "assist");
+    if (assisting) {
+      st.casualtyStatus = "wounded_assisting";
+      const eff = Math.max(...wounds.filter((w) => w.outcome === "assist").map((w) => w.assistEffectiveness ?? 0.35));
+      st.combatEffectiveness = clamp(eff, O.lightAssistEffectivenessRange[0], O.lightAssistEffectivenessRange[1]);
+      st.canAssistSquad = true;
+      st.assistDurationMin = Math.max(...wounds.filter((w) => w.outcome === "assist").map((w) => w.assistDurationMin ?? 0));
+    } else {
+      st.casualtyStatus = "wounded_light";
+      st.combatEffectiveness = 0.2;
+      st.canAssistSquad = false;
+      st.assistDurationMin = 0;
+    }
+  }
+  return st;
+}
+
+function refuse(reason, extra = {}) {
+  return { ok: false, reason, consumed: false, ...extra };
+}
+
+/**
+ * Оказание помощи по TCCC.
+ * actionId: "ifak" (или возможности IFAK) | "cls_bag" (или расширенные возможности CLS).
+ * Нужен rng (детерминированный) для вероятностного исхода.
+ */
+export function applyTcccTreatment({ medicOrSelf, patient, actionId, woundId = null, rng }) {
+  if (!patient || !patient.statuses) throw new TypeError("patient soldier required");
+  if (!medicOrSelf || !medicOrSelf.equipment) throw new TypeError("medicOrSelf soldier required");
+  const ifakActions = ["ifak", "apply_ifak", ...MED.kits.ifak.capabilities];
+  const clsActions = ["cls_bag", "cls", "apply_cls_bag", "needle_decompression", "hypothermia_prevention", "trauma_stabilization", "evac_prep"];
+  let kitKind = null;
+  if (ifakActions.includes(actionId)) kitKind = "ifak";
+  else if (clsActions.includes(actionId)) kitKind = "cls_bag";
+  else return refuse("unknown_action");
+
+  if (!rng || typeof rng.chance !== "function") throw new TypeError("applyTcccTreatment requires a deterministic rng");
+  const st = patient.statuses;
+  if (st.casualtyStatus === "dead") return refuse("patient_dead");
+
+  const wounds = st.wounds;
+  let wound = null;
+  if (woundId !== null) wound = wounds.find((w) => w.id === woundId) || null;
+  else {
+    const flag = kitKind === "ifak" ? "ifakApplied" : "clsApplied";
+    wound = wounds.find((w) => !w[flag]) || wounds[0] || null;
+  }
+  if (!wound) return refuse("wound_not_found");
+
+  if (kitKind === "ifak") {
+    if (wound.ifakApplied) return refuse("already_treated_with_ifak", { woundId: wound.id });
+    const kit = medicOrSelf.equipment.ifak;
+    if (!kit) return refuse("no_ifak");
+    // расход: гемостатик или бандаж + перчатки; при массивном кровотечении конечности — жгут
+    const limb = ["leg", "arm", "thigh", "forearm"].includes(wound.location);
+    const needTourniquet = wound.bleeding === "massive" && limb;
+    if (needTourniquet && itemRemaining(kit, "cat_gen7_tourniquet") < 1) return refuse("ifak_depleted");
+    const dressing = itemRemaining(kit, "hemostatic_gauze") >= 1 ? "hemostatic_gauze"
+      : itemRemaining(kit, "compression_bandage") >= 1 ? "compression_bandage" : null;
+    if (!dressing) return refuse("ifak_depleted");
+    const consumedItems = [];
+    if (needTourniquet) { consumeItem(kit, "cat_gen7_tourniquet", 1); consumedItems.push("cat_gen7_tourniquet"); wound.tourniquetApplied = true; }
+    consumeItem(kit, dressing, 1); consumedItems.push(dressing);
+    if (itemRemaining(kit, "nitrile_gloves") >= 1) { consumeItem(kit, "nitrile_gloves", 1); consumedItems.push("nitrile_gloves"); }
+    if ((wound.location === "chest" || wound.tensionPneumothorax) && itemRemaining(kit, "vented_chest_seal") >= 1) {
+      consumeItem(kit, "vented_chest_seal", 1); consumedItems.push("vented_chest_seal");
+    }
+    kit.applications += 1;
+    wound.ifakApplied = true;
+    if (wound.bleeding === "massive") wound.bleeding = wound.severity === "light" ? "minor" : "controlled";
+    recomputeSoldierMass(medicOrSelf);
+    const res = resolveOutcome(patient, wound, rng, "ifak");
+    refreshSoldierMedicalState(patient);
+    return { ok: true, kit: "ifak", woundId: wound.id, consumed: true, consumedItems, providerId: medicOrSelf.id, patientId: patient.id, ...res, patientState: snapshotMedical(patient) };
+  }
+
+  // CLS bag
+  if (!medicOrSelf.isPlatoonMedic || !medicOrSelf.equipment.clsBag) return refuse("provider_has_no_cls_bag");
+  if (wound.clsApplied) return refuse("already_treated_with_cls", { woundId: wound.id });
+  const bag = medicOrSelf.equipment.clsBag;
+  if (bag.chargesRemaining <= 0) return refuse("cls_bag_depleted", { chargesRemaining: 0 });
+  const consumedItems = [];
+  for (const [itemId, n] of Object.entries(MED.kits.cls_bag.chargeConsumption)) {
+    if (itemRemaining(bag, itemId) >= n) { consumeItem(bag, itemId, n); consumedItems.push(itemId); }
+  }
+  if (wound.severity === "severe" || wound.tensionPneumothorax) {
+    for (const [itemId, n] of Object.entries(MED.kits.cls_bag.severeExtraConsumption)) {
+      if (itemRemaining(bag, itemId) >= n) {
+        consumeItem(bag, itemId, n); consumedItems.push(itemId);
+        if (itemId === "needle_14g") wound.tensionPneumothorax = false;
+      }
+    }
+  }
+  if (wound.bleeding === "massive" && ["leg", "arm", "thigh", "forearm"].includes(wound.location)) wound.tourniquetApplied = true;
+  bag.chargesRemaining -= 1;
+  bag.applications += 1;
+  wound.clsApplied = true;
+  wound.stabilized = true;
+  if (wound.bleeding !== "none") wound.bleeding = "controlled";
+  recomputeSoldierMass(medicOrSelf);
+  const res = resolveOutcome(patient, wound, rng, "cls_bag");
+  refreshSoldierMedicalState(patient);
+  return {
+    ok: true, kit: "cls_bag", woundId: wound.id, consumed: true, consumedItems,
+    chargesRemaining: bag.chargesRemaining, depleted: bag.chargesRemaining === 0,
+    providerId: medicOrSelf.id, patientId: patient.id, ...res, patientState: snapshotMedical(patient),
+  };
+}
+
+function resolveOutcome(patient, wound, rng, kitKind) {
+  refreshSoldierMedicalState(patient);
+  const key = aidKey(patient.statuses.aidSources);
+  const O = MED.outcomes;
+  const level = wound.severity;
+  const pSurv = O.survivalProbability[key][level];
+  const roll = rng.next();
+  // Условная вероятность: если предыдущая помощь уже спасла это ранение с вероятностью pPrev,
+  // повторный бросок проходит с pSurv / pPrev, поэтому дополнительная помощь никогда не снижает выживание.
+  const pPrev = wound.survivalResolved ? (wound.survivalProbAtResolution ?? pSurv) : null;
+  const pCond = pPrev === null ? pSurv : Math.min(1, pSurv / Math.max(pPrev, 1e-9));
+  const survived = roll < pCond;
+  wound.survivalResolved = survived;
+  wound.survivalProbAtResolution = Math.max(pPrev ?? 0, pSurv);
+  const result = { survivalProbability: pSurv, conditionalProbability: r3(pCond), survivalRoll: r3(roll), survived };
+  if (!survived) {
+    patient.statuses.casualtyStatus = "dead";
+    patient.statuses.consciousness = "dead";
+    wound.outcome = "died";
+    return { ...result, outcome: "died" };
+  }
+  if (level === "light") {
+    const pAssist = O.lightAssistProbability[key];
+    const aRoll = rng.next();
+    const assist = aRoll < pAssist;
+    result.assistProbability = pAssist;
+    result.assistRoll = r3(aRoll);
+    if (assist) {
+      const [lo, hi] = O.lightAssistEffectivenessRange;
+      wound.outcome = "assist";
+      wound.assistEffectiveness = r2(rng.nextFloat(lo, hi));
+      const dKey = key === "none" ? kitKind : key;
+      const [dlo, dhi] = O.assistDurationMin[dKey] ?? O.assistDurationMin.ifak;
+      wound.assistDurationMin = rng.nextInt(dlo, dhi);
+      return { ...result, outcome: "assist", assistEffectiveness: wound.assistEffectiveness, assistDurationMin: wound.assistDurationMin };
+    }
+    wound.outcome = "no_assist";
+    return { ...result, outcome: "no_assist" };
+  }
+  wound.outcome = "stabilized_incapacitated";
+  return { ...result, outcome: "stabilized_incapacitated" };
+}
+
+export function snapshotMedical(soldier) {
+  const st = soldier.statuses;
+  return {
+    woundLevel: st.woundLevel,
+    casualtyStatus: st.casualtyStatus,
+    combatEffectiveness: st.combatEffectiveness,
+    canAssistSquad: st.canAssistSquad,
+    evacRequired: st.evacRequired,
+    aidReceived: st.aidReceived,
+    aidSources: Array.isArray(st.aidSources) ? [...st.aidSources] : st.aidSources,
+    survivalProbability: st.survivalProbability,
+    deteriorationRatePerHour: st.deteriorationRatePerHour,
+    assistDurationMin: st.assistDurationMin,
+    evacuationWindowMin: st.evacuationWindowMin,
+  };
+}
+
+/** Пополнение CLS bag медика (логистика). */
+export function resupplyClsBag(medic) {
+  if (!medic.equipment.clsBag) return { ok: false, reason: "provider_has_no_cls_bag" };
+  medic.equipment.clsBag = createClsBag();
+  recomputeSoldierMass(medic);
+  return { ok: true, chargesRemaining: medic.equipment.clsBag.chargesRemaining };
+}
+
+export { latLonToMgrs };

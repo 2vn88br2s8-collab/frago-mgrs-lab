@@ -1,0 +1,10 @@
+{
+  "name": "frago-mgrs-lab",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Изолированный эксперимент: физическая модель объектов, MGRS и модель отдельного бойца",
+  "scripts": {
+    "test": "node tests/run_all.mjs"
+  }
+}

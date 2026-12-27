@@ -1,0 +1,278 @@
+{
+  "schema": "frago-mgrs-medical-gear-v1",
+  "note": "Состав и массы — типовые комплекты TCCC, округлено (допущение). Все эффекты вероятностные, разыгрываются только детерминированным ГПСЧ. Ни IFAK, ни CLS bag никогда не возвращают бойца в здоровое состояние.",
+  "woundLevels": [
+    "none",
+    "light",
+    "moderate",
+    "severe"
+  ],
+  "woundLevelAliases": {
+    "critical": "severe"
+  },
+  "woundLevelRu": {
+    "none": "здоров",
+    "light": "лёгкое",
+    "moderate": "среднее",
+    "severe": "тяжёлое"
+  },
+  "kits": {
+    "ifak": {
+      "kitId": "ifak",
+      "labelRu": "IFAK — индивидуальная аптечка",
+      "scope": "personal",
+      "issuedTo": "every_soldier",
+      "items": [
+        {
+          "itemId": "cat_gen7_tourniquet",
+          "labelRu": "Жгут CAT Gen 7",
+          "count": 2,
+          "massG": 75
+        },
+        {
+          "itemId": "hemostatic_gauze",
+          "labelRu": "Гемостатический бинт (QuikClot / Celox)",
+          "count": 1,
+          "massG": 90
+        },
+        {
+          "itemId": "compression_bandage",
+          "labelRu": "Израильский / компрессионный бандаж",
+          "count": 1,
+          "massG": 110
+        },
+        {
+          "itemId": "vented_chest_seal",
+          "labelRu": "Окклюзионная наклейка с клапаном",
+          "count": 2,
+          "massG": 30
+        },
+        {
+          "itemId": "npa",
+          "labelRu": "Назофарингеальный воздуховод (NPA)",
+          "count": 1,
+          "massG": 30
+        },
+        {
+          "itemId": "nitrile_gloves",
+          "labelRu": "Нитриловые перчатки (пара)",
+          "count": 1,
+          "massG": 15
+        },
+        {
+          "itemId": "trauma_shears",
+          "labelRu": "Атравматические ножницы",
+          "count": 1,
+          "massG": 60
+        },
+        {
+          "itemId": "permanent_marker",
+          "labelRu": "Перманентный маркер",
+          "count": 1,
+          "massG": 15
+        }
+      ],
+      "pouchMassG": 150,
+      "capabilities": [
+        "stop_massive_hemorrhage",
+        "seal_chest_wound",
+        "airway_basic",
+        "dress_wound"
+      ],
+      "totalMassG": 680
+    },
+    "cls_bag": {
+      "kitId": "cls_bag",
+      "labelRu": "CLS bag — сумка боевого медика взвода (групповой ресурс)",
+      "scope": "group",
+      "issuedTo": "platoon_medic_only",
+      "maxCharges": 2,
+      "chargesRemaining": 2,
+      "chargeNote": "Сумка рассчитана на 2 полноценных комплекта растворов/стабилизации; после 2 применений по бойцам группы полностью истощается (cls_bag_depleted) до пополнения.",
+      "items": [
+        {
+          "itemId": "cat_gen7_tourniquet",
+          "labelRu": "Жгут CAT Gen 7",
+          "count": 4,
+          "massG": 75
+        },
+        {
+          "itemId": "hemostatic_dressing",
+          "labelRu": "Гемостатическая повязка",
+          "count": 4,
+          "massG": 90
+        },
+        {
+          "itemId": "pressure_bandage",
+          "labelRu": "Давящая повязка",
+          "count": 4,
+          "massG": 110
+        },
+        {
+          "itemId": "vented_chest_seal",
+          "labelRu": "Окклюзионная наклейка с клапаном",
+          "count": 4,
+          "massG": 30
+        },
+        {
+          "itemId": "needle_14g",
+          "labelRu": "Игла декомпрессии 14G",
+          "count": 2,
+          "massG": 10
+        },
+        {
+          "itemId": "airway_kit",
+          "labelRu": "Набор для восстановления дыхательных путей (NPA + принадлежности)",
+          "count": 1,
+          "massG": 150
+        },
+        {
+          "itemId": "hypothermia_blanket",
+          "labelRu": "Гипотермическое покрывало",
+          "count": 2,
+          "massG": 250
+        },
+        {
+          "itemId": "sam_splint",
+          "labelRu": "Шина SAM",
+          "count": 1,
+          "massG": 110
+        },
+        {
+          "itemId": "iv_txa_kit",
+          "labelRu": "Набор инфузии / транексамовой кислоты (противошоковый)",
+          "count": 2,
+          "massG": 450
+        },
+        {
+          "itemId": "evac_litter",
+          "labelRu": "Мягкие эвакуационные носилки / стропа",
+          "count": 1,
+          "massG": 750
+        }
+      ],
+      "bagMassG": 800,
+      "chargeConsumption": {
+        "cat_gen7_tourniquet": 1,
+        "hemostatic_dressing": 1,
+        "pressure_bandage": 1,
+        "vented_chest_seal": 1,
+        "hypothermia_blanket": 1,
+        "iv_txa_kit": 1
+      },
+      "severeExtraConsumption": {
+        "needle_14g": 1
+      },
+      "capabilities": [
+        "stop_massive_hemorrhage",
+        "seal_chest_wound",
+        "airway_basic",
+        "dress_wound",
+        "needle_decompression",
+        "hypothermia_prevention",
+        "trauma_stabilization",
+        "evac_prep"
+      ],
+      "totalMassG": 4450
+    }
+  },
+  "outcomes": {
+    "note": "Вероятности — игровые допущения, отражающие относительную пользу: без помощи < IFAK < IFAK + CLS bag. Бросок один на применение.",
+    "survivalProbability": {
+      "none": {
+        "light": 0.995,
+        "moderate": 0.9,
+        "severe": 0.45
+      },
+      "ifak": {
+        "light": 0.997,
+        "moderate": 0.95,
+        "severe": 0.68
+      },
+      "cls_bag": {
+        "light": 0.999,
+        "moderate": 0.98,
+        "severe": 0.84
+      },
+      "ifak_cls_bag": {
+        "light": 0.999,
+        "moderate": 0.99,
+        "severe": 0.92
+      }
+    },
+    "lightAssistProbability": {
+      "none": 0,
+      "ifak": 0.6,
+      "cls_bag": 0.75,
+      "ifak_cls_bag": 0.85
+    },
+    "lightAssistEffectivenessRange": [
+      0.35,
+      0.6
+    ],
+    "assistDurationMin": {
+      "ifak": [
+        20,
+        45
+      ],
+      "cls_bag": [
+        45,
+        90
+      ],
+      "ifak_cls_bag": [
+        60,
+        120
+      ]
+    },
+    "deteriorationRatePerHour": {
+      "none": {
+        "light": 0.05,
+        "moderate": 0.2,
+        "severe": 0.6
+      },
+      "ifak": {
+        "light": 0.03,
+        "moderate": 0.12,
+        "severe": 0.35
+      },
+      "cls_bag": {
+        "light": 0.02,
+        "moderate": 0.06,
+        "severe": 0.15
+      },
+      "ifak_cls_bag": {
+        "light": 0.015,
+        "moderate": 0.05,
+        "severe": 0.1
+      }
+    },
+    "moderateEffectivenessCap": {
+      "none": 0.2,
+      "ifak": 0.3,
+      "cls_bag": 0.35,
+      "ifak_cls_bag": 0.4
+    },
+    "evacuationWindowMin": {
+      "none": {
+        "light": 240,
+        "moderate": 90,
+        "severe": 30
+      },
+      "ifak": {
+        "light": 300,
+        "moderate": 150,
+        "severe": 60
+      },
+      "cls_bag": {
+        "light": 360,
+        "moderate": 240,
+        "severe": 120
+      },
+      "ifak_cls_bag": {
+        "light": 420,
+        "moderate": 300,
+        "severe": 180
+      }
+    }
+  }
+}
