@@ -11,7 +11,10 @@
 
 import { createRng } from "./rng.js";
 import { distanceMeters, toUtm } from "./mgrs.js";
-import { inflictWound, refreshSoldierMedicalState } from "./soldier_model.js";
+import {
+  inflictWound, refreshSoldierMedicalState,
+  computeSoldierTraining, computeUnitOodaSeconds, canOperateWeaponWithoutPenalty, ownWeaponIds,
+} from "./soldier_model.js";
 import { computeLineOfSight } from "./physical_los.js";
 
 export const SQUAD_COMBAT_CONTRACT_VERSION = "1.0.0";
@@ -697,6 +700,56 @@ function weightedPick(cands, rng) {
 }
 
 
+// ------------------------------------------------------------------ выучка бойца и нештатное оружие
+
+export const NON_ORGANIC_ACCURACY_MULT = 0.65;
+export const NON_ORGANIC_ROF_MULT = 0.7;
+
+/** Множители выучки бойца (accuracyMult, suppressionResistMult) из модели бойца. */
+export function soldierTrainingModifiers(soldier) {
+  if (!soldier || typeof soldier !== "object") return { accuracyMult: 1, suppressionResistMult: 1, trainingScore: null, trainingTier: null };
+  let t = null;
+  try { t = computeSoldierTraining(soldier); } catch { t = null; }
+  const m = t?.modifiers ?? soldier.trainingModifiers ?? {};
+  const acc = typeof m.accuracyMult === "number" && m.accuracyMult > 0 ? m.accuracyMult : 1;
+  const res = typeof m.suppressionResistMult === "number" && m.suppressionResistMult > 0 ? m.suppressionResistMult : 1;
+  return { accuracyMult: acc, suppressionResistMult: res, trainingScore: t?.trainingScore ?? null, trainingTier: t?.trainingTier ?? null };
+}
+
+/**
+ * Проверка нештатного оружия. Проверка выполняется, если боец/контекст помечен nonOrganicWeapon
+ * или задан перечень оружия подразделения (unitWeapons) и оружие не входит в закреплённое за бойцом.
+ * Офицер (и боец со своим оружием) — без штрафа; остальные — штраф точности и скорострельности.
+ */
+export function nonOrganicWeaponCheck(soldier, weaponId, unit, context = {}) {
+  const none = { checked: false, nonOrganic: false, withoutPenalty: true, accuracyMult: 1, rofMult: 1 };
+  if (!soldier || !weaponId) return none;
+  const unitWeapons = context.unitWeapons ?? unit?.unitWeapons ?? soldier.unitWeapons;
+  const flagged = soldier.nonOrganicWeapon === true || context.nonOrganicWeapon === true;
+  let foreign = false;
+  if (unitWeapons !== undefined && unitWeapons !== null) {
+    let own;
+    try { own = ownWeaponIds(soldier); } catch { own = new Set(); }
+    foreign = !own.has(weaponId);
+  }
+  if (!flagged && !foreign) return none;
+  let ok;
+  try { ok = canOperateWeaponWithoutPenalty(soldier, weaponId, unitWeapons); } catch { ok = false; }
+  if (flagged && ok) {
+    // Явная пометка «нештатное оружие»: текущий weaponId уже может быть подменён на чужое оружие,
+    // поэтому допуск определяется квалификацией бойца (офицер / proficientWithAllSubordinateWeapons).
+    let t = null;
+    try { t = computeSoldierTraining(soldier); } catch { t = null; }
+    ok = t?.rankGroup === "officer" || t?.proficientWithAllSubordinateWeapons === true || soldier.proficientWithAllSubordinateWeapons === true;
+    if (ok && unitWeapons !== undefined && unitWeapons !== null) {
+      const list = unitWeapons instanceof Set ? [...unitWeapons] : Array.isArray(unitWeapons) ? unitWeapons : [unitWeapons];
+      ok = list.map((w) => (typeof w === "string" ? w : w?.weaponId ?? w?.id)).includes(weaponId);
+    }
+  }
+  if (ok) return { checked: true, nonOrganic: flagged || foreign, withoutPenalty: true, accuracyMult: 1, rofMult: 1 };
+  return { checked: true, nonOrganic: true, withoutPenalty: false, accuracyMult: NON_ORGANIC_ACCURACY_MULT, rofMult: NON_ORGANIC_ROF_MULT };
+}
+
 function hitProbability(sh, w, rangeM, targetUnit, victimStance, context, los, coverProfile = null) {
   const eff = w.effectiveRangeM;
   let rangeFactor;
@@ -956,12 +1009,15 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
         fireIntensity: intensity.id, turnDurationMin: context.turnDurationMin, contactDutyFactor: context.contactDutyFactor, remainingAmmo: remaining,
       }).rounds);
     }
+    const handling = sh.vehicle ? { checked: false, nonOrganic: false, withoutPenalty: true, accuracyMult: 1, rofMult: 1 } : nonOrganicWeaponCheck(sh.soldier, sh.weaponId, sh.unit, context);
+    if (handling.rofMult !== 1) wantRounds = Math.max(1, Math.round(wantRounds * handling.rofMult));
     const rounds = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, wantRounds) : spendAmmo(sh.soldier, sh.weaponId, wantRounds);
     ammoSpent += rounds;
     if (firedSet && sid != null && !firedSet.has(sid)) { firedSet.add(sid); firedNow.push(sh.soldier.id); }
 
     const victimStance = victim ? stanceOf(victim, targetUnit) : "mounted";
-    const pHit = hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile);
+    const shooterTraining = soldierTrainingModifiers(sh.soldier);
+    const pHit = clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult, 0.01, 0.95);
     const hit = rng.next() < pHit;
     const preparedMul = preparedDefenseSuppressionFactor(victim, targetUnit, armor ? null : coverProfile, w);
     const coverMul = (coverProfile ? coverProfile.suppression : 1) * preparedMul * intensity.suppressionFactor;
@@ -987,7 +1043,16 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       severity: null,
       result: hit ? "hit" : "miss",
       returnFire: isReturn,
+      trainingAccuracyMult: r3(shooterTraining.accuracyMult),
+      trainingTier: shooterTraining.trainingTier,
     };
+    if (handling.checked) {
+      shot.nonOrganicWeapon = handling.nonOrganic;
+      shot.weaponHandlingPenalty = !handling.withoutPenalty;
+      shot.weaponHandlingAccuracyMult = handling.accuracyMult;
+      shot.weaponHandlingRofMult = handling.rofMult;
+    }
+    const resistOf = (v) => 1 / soldierTrainingModifiers(v).suppressionResistMult;
     if (selection) {
       shot.targetScore = r3(selection.chosen.score);
       shot.visibleCandidates = selection.candidates;
@@ -998,8 +1063,9 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
 
     if (!hit) {
       const sup = (w.suppression * 0.6 + (w.blast ? 3 : 0)) * coverMul;
-      suppressionAccum += sup;
-      if (victim) { addSuppression(victim, sup * 0.5); addMoraleLoss(victim, 1 * coverMul); }
+      const vr = victim ? resistOf(victim) : 1;
+      suppressionAccum += sup * vr;
+      if (victim) { addSuppression(victim, sup * 0.5 * vr); addMoraleLoss(victim, 1 * coverMul); }
       moraleLossAccum += 1 * coverMul;
       logEntries.push({ kind: "combat", text: `${prefix}: ${w.blast ? "разрыв рядом с целью" : "промах"}, цель подавлена` });
       shots.push(shot);
@@ -1017,8 +1083,9 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       if (!penetrates) {
         shot.result = "deflected";
         const sup = w.suppression + 4;
-        suppressionAccum += sup;
-        for (const c of pool) addSuppression(c, sup * 0.4);
+        const avgR = pool.length ? pool.reduce((a, c) => a + resistOf(c), 0) / pool.length : 1;
+        suppressionAccum += sup * avgR;
+        for (const c of pool) addSuppression(c, sup * 0.4 * resistOf(c));
         moraleLossAccum += 2;
         logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${armor.labelRu} — броня не пробита (пробитие ${pen} мм против ${armor.armorMm} мм), экипаж подавлен` });
         shots.push(shot);
@@ -1037,7 +1104,7 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
         const severity = left <= 0 ? "severe" : rollSeverity(rng, w, false);
         const location = LOCATIONS[Math.floor(rng.next() * LOCATIONS.length) % LOCATIONS.length];
         applyWound(victim, severity, location, "shrapnel");
-        addSuppression(victim, 20);
+        addSuppression(victim, 20 * resistOf(victim));
         addMoraleLoss(victim, 8);
         shot.victimId = victim.id;
         shot.severity = severity;
@@ -1055,9 +1122,9 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     const severity = rollSeverity(rng, w, stopped, sevMul);
     const location = LOCATIONS[Math.floor(rng.next() * LOCATIONS.length) % LOCATIONS.length];
     applyWound(victim, severity, location, w.blast ? "shrapnel" : "gunshot");
-    addSuppression(victim, (15 + w.suppression) * coverMul);
+    addSuppression(victim, (15 + w.suppression) * coverMul * resistOf(victim));
     addMoraleLoss(victim, (severity === "severe" ? 12 : severity === "moderate" ? 8 : 5) * coverMul);
-    suppressionAccum += (w.suppression + 6) * coverMul;
+    suppressionAccum += (w.suppression + 6) * coverMul * resistOf(victim);
     moraleLossAccum += 3 * coverMul;
     shot.victimId = victim.id;
     shot.severity = severity;
@@ -1084,6 +1151,10 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     return failedVolley(attackerUnit, check);
   }
 
+  const penalized = shots.filter((x) => x.weaponHandlingPenalty);
+  if (penalized.length) {
+    logEntries.push({ kind: "combat", text: `${tag}Нештатное оружие без допуска: ${penalized.map((x) => `${x.shooterName} (${x.weaponLabelRu})`).join(", ")} — штраф точности ×${NON_ORGANIC_ACCURACY_MULT} и скорострельности ×${NON_ORGANIC_ROF_MULT}` });
+  }
   for (const sk of skipped) {
     logEntries.push({ kind: "combat", text: `${tag}${sk.shooterName} (${weaponProfile(sk.weaponId).labelRu}${sk.rangeM != null ? `, ${sk.rangeM} м` : ""}): огонь не вёлся — ${SKIP_REASON_RU[sk.reason] || sk.reason}` });
   }
@@ -1274,18 +1345,60 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
   const bCtx = { ...context, returnFire: false, rng, fireIntensity: context.defenderFireIntensity ?? context.fireIntensity };
   if (context.defenderAllowedShooterIds) delete aCtx.allowedShooterIds;
   if (context.defenderAllowedShooterIds) bCtx.allowedShooterIds = context.defenderAllowedShooterIds;
-  const attackerVolley = resolveOneWayVolley(unitA, unitB, aCtx);
-  const returnFireVolley = resolveOneWayVolley(unitB, unitA, bCtx, { returnFire: true });
+  // Инициатива первого залпа по циклу OODA — только по явному запросу useOodaInitiative: true.
+  let ooda = null;
+  let defenderFirst = false;
+  if (context.useOodaInitiative === true) {
+    const oodaA = oodaSecondsOf(computeUnitOodaSeconds(unitA, context.oodaCtxA ?? {}));
+    const oodaB = oodaSecondsOf(computeUnitOodaSeconds(unitB, context.oodaCtxB ?? {}));
+    defenderFirst = oodaB < oodaA;
+    const first = defenderFirst ? unitB : unitA;
+    ooda = {
+      oodaA,
+      oodaB,
+      firstShooterId: first?.id ?? null,
+      firstShooter: defenderFirst ? "defender" : "attacker",
+      attackerId: unitA?.id ?? null,
+      defenderId: unitB?.id ?? null,
+      advantageSec: Math.round(Math.abs(oodaA - oodaB) * 100) / 100,
+    };
+  }
+  let attackerVolley;
+  let returnFireVolley;
+  if (defenderFirst) {
+    returnFireVolley = resolveOneWayVolley(unitB, unitA, bCtx);
+    attackerVolley = resolveOneWayVolley(unitA, unitB, aCtx, { returnFire: true });
+  } else {
+    attackerVolley = resolveOneWayVolley(unitA, unitB, aCtx);
+    returnFireVolley = resolveOneWayVolley(unitB, unitA, bCtx, { returnFire: true });
+  }
   const ammoA = attackerVolley.ammoSpent;
   const ammoB = returnFireVolley.ammoSpent;
-  const logEntries = [...attackerVolley.logEntries, ...returnFireVolley.logEntries];
-  const shots = [...attackerVolley.shots, ...returnFireVolley.shots];
+  const logEntries = defenderFirst
+    ? [...returnFireVolley.logEntries, ...attackerVolley.logEntries]
+    : [...attackerVolley.logEntries, ...returnFireVolley.logEntries];
+  const shots = defenderFirst
+    ? [...returnFireVolley.shots, ...attackerVolley.shots]
+    : [...attackerVolley.shots, ...returnFireVolley.shots];
   const casualties = [
     ...attackerVolley.casualties.map((c) => ({ ...c, side: unitB?.side ?? null, unitId: unitB?.id ?? null })),
     ...returnFireVolley.casualties.map((c) => ({ ...c, side: unitA?.side ?? null, unitId: unitA?.id ?? null, returnFire: true })),
   ];
-  const summary = `${unitA?.name || "A"} ↔ ${unitB?.name || "B"}: залп A — ${attackerVolley.shots.length} стрелков, ${attackerVolley.hits} попаданий; ответный огонь B — ${returnFireVolley.shots.length} стрелков, ${returnFireVolley.hits} попаданий`;
-  return {
+  let summary = `${unitA?.name || "A"} ↔ ${unitB?.name || "B"}: залп A — ${attackerVolley.shots.length} стрелков, ${attackerVolley.hits} попаданий; ответный огонь B — ${returnFireVolley.shots.length} стрелков, ${returnFireVolley.hits} попаданий`;
+  if (ooda) {
+    const nameA = unitA?.name || "A";
+    const nameB = unitB?.name || "B";
+    const firstName = defenderFirst ? nameB : nameA;
+    const secondName = defenderFirst ? nameA : nameB;
+    const firstSec = defenderFirst ? ooda.oodaB : ooda.oodaA;
+    const secondSec = defenderFirst ? ooda.oodaA : ooda.oodaB;
+    const text = ooda.advantageSec > 0
+      ? "Инициатива по циклу OODA: " + firstName + " реагирует быстрее (" + firstSec + " с против " + secondSec + " с у " + secondName + ", преимущество " + ooda.advantageSec + " с) и открывает огонь первым; " + secondName + " отвечает уже под огнём, после потерь и подавления."
+      : "Инициатива по циклу OODA: время реакции сторон равно (" + firstSec + " с); первым открывает огонь " + firstName + " (атакующая сторона).";
+    logEntries.unshift({ kind: "combat", text });
+    summary += "; первым открыл огонь " + firstName;
+  }
+  const out = {
     ok: attackerVolley.ok || returnFireVolley.ok,
     contractVersion: SQUAD_COMBAT_CONTRACT_VERSION,
     rangeM: attackerVolley.rangeM ?? returnFireVolley.rangeM,
@@ -1302,6 +1415,26 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
     logEntries,
     summary: { text: summary, attackerShots: attackerVolley.shots.length, returnFireShots: returnFireVolley.shots.length, attackerHits: attackerVolley.hits, returnFireHits: returnFireVolley.hits },
   };
+  if (ooda) {
+    out.ooda = ooda;
+    out.firstShooterId = ooda.firstShooterId;
+    out.fireOrder = defenderFirst ? [unitB?.id ?? null, unitA?.id ?? null] : [unitA?.id ?? null, unitB?.id ?? null];
+  }
+  return out;
+}
+
+function oodaSecondsOf(v) {
+  const n = typeof v === "number" ? v : (v && typeof v === "object" ? (v.seconds ?? v.oodaSec ?? v.oodaSeconds) : NaN);
+  return typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : 14;
+}
+
+/**
+ * Встречный бой с инициативой первого залпа по циклу OODA: сторона с меньшим временем OODA
+ * (computeUnitOodaSeconds) открывает огонь первой. unitA — атакующая сторона, unitB — обороняющаяся;
+ * соответствие сохраняется в полях attackerVolley / returnFireVolley и в ooda.attackerId / ooda.defenderId.
+ */
+export function resolveMeetingEngagementWithOoda(unitA, unitB, opts = {}) {
+  return resolveSquadEngagement(unitA, unitB, { ...opts, useOodaInitiative: true, returnFire: true });
 }
 
 function shooterIdsOf(unit) {

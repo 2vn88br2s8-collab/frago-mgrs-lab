@@ -1,13 +1,13 @@
 import fs from "node:fs";
 // tests/squad_combat.test.mjs — проверка поиндивидуальной боевой логики src/squad_combat.js.
-import { generatePlatoon, createSoldier, inflictWound, refreshSoldierMedicalState } from "../src/soldier_model.js";
+import { generatePlatoon, createSoldier, inflictWound, refreshSoldierMedicalState, computeSoldierTraining, computeUnitOodaSeconds } from "../src/soldier_model.js";
 import { createRng } from "../src/rng.js";
 import { offsetMeters } from "../src/mgrs.js";
 import { computeLineOfSight } from "../src/physical_los.js";
 import {
   SQUAD_COMBAT_CONTRACT_VERSION, canSquadEngage, resolveSquadVolley, soldierAmmoFor,
   resolveSquadEngagement, resolveSoldierCover,
-  resolveMultiSquadEngagement, WEAPON_COMBAT_ROF, FIRE_INTENSITY_MODES, computeTurnAmmoExpenditure, combatRofFor, fireIntensityOf,
+  resolveMultiSquadEngagement, resolveMeetingEngagementWithOoda, WEAPON_COMBAT_ROF, FIRE_INTENSITY_MODES, computeTurnAmmoExpenditure, combatRofFor, fireIntensityOf,
 } from "../src/squad_combat.js";
 
 let passed = 0; let failed = 0;
@@ -735,6 +735,139 @@ test("эталон обороны 3:1: окопанное отделение п�
   assert(aCas >= 1.5, `наступающие несут заметные потери: ${aCas.toFixed(2)}`);
   assert(rows.filter((r) => r.aW > 0).length >= rows.length * 0.8, "потери наступающих почти на всех сидах");
   console.log(`      Эталон 3:1: сидов ${rows.length}, удержание обороны ${holds}/${rows.length} = ${(rate * 100).toFixed(1)}%; подавление обороны на 1-м ходу ${t1Sup.toFixed(1)}%, ответных стволов ${t1Shots.toFixed(1)}; раненые: наступающие ${aCas.toFixed(2)}, оборона ${avg((r) => r.dW).toFixed(2)}; выбывшие: наступающие ${avg((r) => r.aLost).toFixed(2)}, оборона ${avg((r) => r.dLost).toFixed(2)}`);
+});
+
+
+// ------------------------------------------------------------------ Блок 1: OODA-инициатива и выучка бойцов
+
+
+const NINE_B = ["squad_leader", "rifleman", "rifleman", "machine_gunner", "grenadier", "assistant_grenadier", "rifleman", "rifleman", "rifleman"];
+function svcSquad(id, side, east, north, serviceType, extra = {}) {
+  const soldiers = NINE_B.map((b, i) => soldier(b, side, { serviceType, position: pos(east + (i - 4) * 4, north) }));
+  return { id, name: id, side, position: pos(east, north), suppression: 0, soldiers, ...extra };
+}
+
+test("OODA-инициатива: более обученное / развёрнутое подразделение с СУО бьёт первым и подавляет противника до ответа", () => {
+  const mkA = () => svcSquad("Медленные", "rf", 0, 200, "conscript");
+  const mkB = () => svcSquad("Быстрые", "zsu", 0, 0, "contract");
+  const ctxB = { fireControl: "radar_fcs", deployment: "deployed", position: "ambush" };
+  const ctxA = { deployment: "marching" };
+  const A0 = mkA(); const B0 = mkB();
+  const oA = computeUnitOodaSeconds(A0, ctxA); const oB = computeUnitOodaSeconds(B0, ctxB);
+  assert(oB < oA, "B быстрее по OODA: " + oB + " vs " + oA);
+  let bFirstSup = 0; let aFirstSup = 0; let bFirstAShots = 0; let aFirstAShots = 0;
+  for (let seed = 1; seed <= 12; seed++) {
+    const r = resolveMeetingEngagementWithOoda(mkA(), mkB(), { seed, oodaCtxA: ctxA, oodaCtxB: ctxB });
+    assert(r.ooda, "есть блок ooda");
+    eq(r.ooda.firstShooterId, "Быстрые");
+    eq(r.firstShooterId, "Быстрые");
+    eq(r.ooda.firstShooter, "defender");
+    eq(r.ooda.attackerId, "Медленные");
+    eq(r.ooda.defenderId, "Быстрые");
+    assert(r.ooda.oodaB < r.ooda.oodaA, "oodaB < oodaA");
+    assert(r.ooda.advantageSec > 0, "advantageSec > 0");
+    eq(r.fireOrder[0], "Быстрые");
+    const oodaLog = r.logEntries.find((e) => e.text.includes("Инициатива по циклу OODA"));
+    assert(oodaLog && /открывает огонь первым/.test(oodaLog.text) && oodaLog.text.includes("Быстрые"), "русский журнал инициативы");
+    eq(r.logEntries[0], oodaLog, "запись об инициативе первая в журнале");
+    const idxB = r.logEntries.findIndex((e) => e.text.startsWith("Быстрые → Медленные"));
+    const idxA = r.logEntries.findIndex((e) => e.text.startsWith("Ответный огонь: Медленные → Быстрые"));
+    assert(idxB > 0 && idxA > idxB, "залп B раньше ответа A");
+    assert(r.returnFireVolley.shots.every((s) => !s.returnFire), "залп B — первый, не ответный");
+    bFirstSup += r.attackerVolley.shots.length ? 1 : 0;
+    bFirstAShots += r.attackerVolley.shots.length;
+
+    // Та же пара, но B медленнее A: A стреляет первым, B отвечает.
+    const r2 = resolveMeetingEngagementWithOoda(mkA(), mkB(), { seed, oodaCtxA: { position: "ambush", fireControl: "radar_fcs" }, oodaCtxB: { deployment: "marching", commanderAlive: false, fatigue: 1 } });
+    eq(r2.ooda.firstShooterId, "Медленные");
+    assert(r2.ooda.oodaA < r2.ooda.oodaB);
+    aFirstAShots += r2.attackerVolley.shots.length;
+  }
+  assert(bFirstAShots < aFirstAShots, "под огнём первым медленная сторона A отвечает меньшим числом стволов: " + bFirstAShots + " vs " + aFirstAShots);
+  void bFirstSup; void aFirstSup;
+  // useOodaInitiative: true напрямую в resolveSquadEngagement
+  const r3 = resolveSquadEngagement(mkA(), mkB(), { seed: 4, useOodaInitiative: true, returnFire: true, oodaCtxA: ctxA, oodaCtxB: ctxB });
+  eq(r3.ooda.firstShooterId, "Быстрые");
+  // детерминизм и JSON round-trip
+  const dA = mkA(); const dB = mkB();
+  const j1 = JSON.stringify(resolveMeetingEngagementWithOoda(clone(dA), clone(dB), { seed: 9, oodaCtxA: ctxA, oodaCtxB: ctxB }));
+  const j2 = JSON.stringify(resolveMeetingEngagementWithOoda(clone(dA), clone(dB), { seed: 9, oodaCtxA: ctxA, oodaCtxB: ctxB }));
+  eq(j1, j2);
+  eq(JSON.stringify(JSON.parse(j1).ooda.firstShooterId), JSON.stringify("Быстрые"));
+});
+
+test("обратная совместимость: без useOodaInitiative атакующий стреляет первым, даже если его OODA хуже", () => {
+  const A = svcSquad("Медленные", "rf", 0, 200, "conscript");
+  const B = svcSquad("Быстрые", "zsu", 0, 0, "contract");
+  const r = resolveSquadEngagement(A, B, { seed: 3, oodaCtxA: { deployment: "marching" }, oodaCtxB: { fireControl: "radar_fcs", position: "ambush" } });
+  assert(!("ooda" in r), "без запроса нет блока ooda");
+  assert(!r.logEntries.some((e) => e.text.includes("OODA")), "без запроса нет записи OODA");
+  assert(r.attackerVolley.shots.every((s) => !s.returnFire), "A стреляет первым");
+  assert(r.returnFireVolley.shots.every((s) => s.returnFire), "B отвечает");
+  const idxA = r.logEntries.findIndex((e) => e.text.startsWith("Медленные → Быстрые"));
+  const idxB = r.logEntries.findIndex((e) => e.text.startsWith("Ответный огонь: Быстрые → Медленные"));
+  assert(idxA >= 0 && idxB > idxA, "порядок журнала прежний");
+});
+
+test("выучка: accuracyMult повышает вероятность попадания, suppressionResistMult снижает входящее подавление", () => {
+  const run = (svcShooter, svcTarget) => {
+    let pSum = 0; let n = 0; let hits = 0; let sup = 0;
+    for (let seed = 1; seed <= 30; seed++) {
+      const S = svcSquad("S", "zsu", 0, 0, svcShooter);
+      const T = svcSquad("T", "rf", 0, 200, svcTarget);
+      const r = resolveSquadVolley(S, T, { seed });
+      for (const sh of r.shots) { pSum += sh.pHit; n++; }
+      hits += r.hits;
+      sup += T.soldiers.reduce((a, s) => a + (s.statuses?.suppression || 0), 0) + T.suppression;
+    }
+    return { p: pSum / n, hits, sup };
+  };
+  const vet = run("contract", "contract");
+  const con = run("conscript", "contract");
+  assert(vet.p > con.p, "обученные стрелки точнее: " + vet.p.toFixed(3) + " vs " + con.p.toFixed(3));
+  assert(vet.hits > con.hits, "обученные стрелки дают больше попаданий: " + vet.hits + " vs " + con.hits);
+  const vsVet = run("contract", "contract");
+  const vsCon = run("contract", "conscript");
+  assert(vsVet.sup < vsCon.sup, "обученные цели получают меньше подавления: " + vsVet.sup.toFixed(1) + " vs " + vsCon.sup.toFixed(1));
+  const m = computeSoldierTraining({ serviceType: "contract" }).modifiers;
+  assert(m.accuracyMult > computeSoldierTraining({ serviceType: "conscript" }).modifiers.accuracyMult);
+});
+
+test("нештатное оружие: офицер без штрафа, срочник со штрафом точности и скорострельности", () => {
+  const mk = (billet, svc) => {
+    const s = soldier(billet, "zsu", { serviceType: svc, position: pos(0, 0) });
+    s.weaponId = "pkm";
+    s.nonOrganicWeapon = true;
+    s.combat = s.combat || {};
+    return s;
+  };
+  const fire = (shooter) => {
+    const U = unit("U", "zsu", [shooter], 0, 0);
+    const T = svcSquad("T", "rf", 0, 200, "contract");
+    return resolveSquadVolley(U, T, { seed: 2 });
+  };
+  const off = fire(mk("platoon_leader", "contract"));
+  const con = fire(mk("rifleman", "conscript"));
+  eq(off.shots.length, 1); eq(con.shots.length, 1);
+  eq(off.shots[0].weaponId, "pkm"); eq(con.shots[0].weaponId, "pkm");
+  eq(off.shots[0].weaponHandlingPenalty, false, "офицер без штрафа");
+  eq(off.shots[0].weaponHandlingAccuracyMult, 1);
+  eq(con.shots[0].weaponHandlingPenalty, true, "срочник со штрафом");
+  eq(con.shots[0].weaponHandlingAccuracyMult, 0.65);
+  eq(con.shots[0].weaponHandlingRofMult, 0.7);
+  assert(con.shots[0].rounds < off.shots[0].rounds, "штраф скорострельности снижает расход: " + con.shots[0].rounds + " vs " + off.shots[0].rounds);
+  assert(con.logEntries.some((e) => e.text.includes("Нештатное оружие без допуска")), "журнал о штрафе");
+  assert(!off.logEntries.some((e) => e.text.includes("Нештатное оружие без допуска")), "у офицера нет штрафа в журнале");
+  // через перечень оружия подразделения: чужое оружие
+  const rs = soldier("rifleman", "zsu", { serviceType: "conscript", position: pos(0, 0) });
+  rs.weaponId = "pkm";
+  const U2 = unit("U2", "zsu", [rs], 0, 0, { unitWeapons: ["ak74", "pkm", "rpk74"] });
+  // weaponId подменён на pkm, поэтому own включает pkm — проверяем через явную пометку контекста
+  const r2 = resolveSquadVolley(U2, svcSquad("T2", "rf", 0, 200, "contract"), { seed: 2, nonOrganicWeapon: true });
+  eq(r2.shots[0].weaponHandlingPenalty, true);
+  // штатное оружие без пометок — без проверки
+  const plain = resolveSquadVolley(unit("U3", "zsu", [soldier("rifleman", "zsu", { position: pos(0, 0) })], 0, 0), svcSquad("T3", "rf", 0, 200, "contract"), { seed: 2 });
+  assert(!("weaponHandlingPenalty" in plain.shots[0]), "штатное оружие не помечается");
 });
 
 test("нет Math.random и запрещённой аббревиатуры в исходниках", () => {
