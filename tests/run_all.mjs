@@ -1,7 +1,12 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
 import * as mgrs from "./mgrs.test.mjs";
 import * as physics from "./physics.test.mjs";
 import * as soldier from "./soldier.test.mjs";
 import { summarize } from "./harness.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
 
 mgrs.run();
 physics.run();
@@ -14,5 +19,60 @@ for (const r of results) {
   console.log(`  ${r.ok ? "PASS" : "FAIL"}  ${r.name}`);
   if (!r.ok) console.log(r.error.split("\n").slice(0, 4).map((l) => "        " + l).join("\n"));
 }
-console.log(`\nИтого: ${passed}/${total} пройдено, ${failed} провалено`);
-process.exit(failed ? 1 : 0);
+console.log(`\n[core] Итого: ${passed}/${total} пройдено, ${failed} провалено`);
+
+const specialists = [
+  { name: "mapsigns", file: "./mapsigns.test.mjs" },
+  { name: "personnel_toe", file: "./personnel_toe.test.mjs" },
+  { name: "medmodel_tccc", file: "./medmodel_tccc.test.mjs" },
+  { name: "mgrsphys_los", file: "./mgrsphys_los.test.mjs" },
+  { name: "theater_soil_map", file: "./theater_soil_map.test.mjs" },
+];
+
+function parseCounts(text) {
+  const summary = [...text.matchAll(/(\d+)\/(\d+)\s+(?:passed|пройдено),\s+(\d+)\s+(?:failed|провалено)/g)];
+  if (summary.length) {
+    const m = summary[summary.length - 1];
+    return { passed: Number(m[1]), total: Number(m[2]), failed: Number(m[3]) };
+  }
+  const passLines = (text.match(/^\s*PASS\b/gm) || []).length;
+  const failLines = (text.match(/^\s*FAIL\b/gm) || []).length;
+  return { passed: passLines, total: passLines + failLines, failed: failLines };
+}
+
+const suiteRows = [{ name: "core", passed, failed, total, ok: failed === 0 }];
+
+for (const spec of specialists) {
+  const file = path.join(here, spec.file);
+  const child = spawnSync(process.execPath, [file], {
+    cwd: path.resolve(here, ".."),
+    encoding: "utf8",
+    env: process.env,
+  });
+  const out = `${child.stdout || ""}${child.stderr || ""}`;
+  console.log(`\n[${spec.name}] ./tests/${path.basename(spec.file)}`);
+  process.stdout.write(out.endsWith("\n") || out.length === 0 ? out : out + "\n");
+  const counts = parseCounts(out);
+  const exitCode = child.status;
+  const crashed = child.error || exitCode === null;
+  const ok = !crashed && exitCode === 0 && counts.failed === 0 && counts.total > 0;
+  if (crashed) console.log(`  ERROR  ${spec.name}: ${child.error ? child.error.message : "процесс завершился без кода"}`);
+  else if (exitCode !== 0 && counts.failed === 0) console.log(`  ERROR  ${spec.name}: код выхода ${exitCode}`);
+  console.log(`[${spec.name}] Итого: ${counts.passed}/${counts.total} пройдено, ${counts.failed} провалено${ok ? "" : "  FAIL"}`);
+  suiteRows.push({ name: spec.name, ...counts, ok });
+}
+
+console.log("\n=== Сводка по наборам ===");
+let allPassed = 0;
+let allFailed = 0;
+let allTotal = 0;
+let anyFail = false;
+for (const row of suiteRows) {
+  allPassed += row.passed;
+  allFailed += row.failed;
+  allTotal += row.total;
+  if (!row.ok) anyFail = true;
+  console.log(`  ${row.ok ? "PASS" : "FAIL"}  ${row.name}: ${row.passed}/${row.total} пройдено, ${row.failed} провалено`);
+}
+console.log(`\nИтого: ${allPassed}/${allTotal} пройдено, ${allFailed} провалено`);
+process.exit(anyFail || allFailed ? 1 : 0);
