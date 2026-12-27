@@ -879,4 +879,395 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
   };
 }
 
+
+// ------------------------------------------------------------------ Блок 7: высота препятствий, линия горизонта, уклон и маршрутизация по стоимости
+// Обратно-совместимое расширение: существующие экспорты и их поведение не меняются.
+
+const OBSTACLE_DEFAULT_HEIGHT_M = Object.freeze({
+  building: 8, urban: 8, forest: 15, treeline: 12, brush: 2.5, berm: 2.5,
+});
+
+function zonePolyEN(z) {
+  if (z._poly) return z._poly;
+  if (!z.polygon) return null;
+  return z.polygon.map((q) => ({ e: q.eastingM ?? q.easting ?? q.e ?? q.x, n: q.northingM ?? q.northing ?? q.n ?? q.y }));
+}
+
+/**
+ * Высота препятствия (лес, лесополоса, здание, кустарник, вал) над рельефом в точке, м.
+ * envOrZones: окружение createHostomelTerrainEnv, массив зон/препятствий или null (AO Гостомеля по умолчанию).
+ */
+export function obstacleHeightAt(a, b = undefined, envOrZones = null) {
+  let env = envOrZones;
+  let g;
+  if (typeof a === "number" && typeof b === "number") g = { e: a, n: b };
+  else { g = toAoGrid(a); if (b && !envOrZones && (Array.isArray(b) || typeof b === "object")) env = b; }
+  let zones;
+  if (Array.isArray(env)) zones = env;
+  else if (env && Array.isArray(env._zones)) zones = env._zones;
+  else if (env && Array.isArray(env.zones)) zones = env.zones;
+  else if (env && Array.isArray(env.obstacles)) zones = env.obstacles;
+  else zones = defaultEnv()._zones;
+  let best = 0;
+  let bestZone = null;
+  for (const z of zones) {
+    const kind = z.kind ?? z.type;
+    if (!(kind in OBSTACLE_DEFAULT_HEIGHT_M) && typeof z.heightM !== "number" && typeof z.obstacleHeightM !== "number") continue;
+    const poly = zonePolyEN(z);
+    if (!poly || poly.length < 3) continue;
+    if (!pointInPoly(g, poly)) continue;
+    const h = z.obstacleHeightM ?? z.heightM ?? OBSTACLE_DEFAULT_HEIGHT_M[kind] ?? 0;
+    if (h > best) { best = h; bestZone = z; }
+  }
+  obstacleHeightAt.lastZoneId = bestZone?.id ?? null;
+  return best;
+}
+
+/**
+ * Линия горизонта в точке: высота рельефа + высота препятствия, м.
+ */
+export function skylineElevationAt(a, b = undefined, envOrZones = null) {
+  const env = Array.isArray(envOrZones) ? null : envOrZones;
+  const elev = env && typeof env.elevationAt === "function" ? env.elevationAt(a, b) : elevationAt(a, b);
+  return elev + obstacleHeightAt(a, b, envOrZones);
+}
+
+/** Предельные преодолеваемые уклоны и характерные уклоны начала заметного снижения скорости, градусы. */
+export const SLOPE_MOBILITY_LIMITS = Object.freeze({
+  tracked: Object.freeze({ maxSlopeDeg: 32, halfPenaltyDeg: 14, labelRu: "гусеничная техника" }),
+  wheeled: Object.freeze({ maxSlopeDeg: 22, halfPenaltyDeg: 8, labelRu: "колёсная техника" }),
+  foot: Object.freeze({ maxSlopeDeg: 45, halfPenaltyDeg: 20, labelRu: "пехота пешком" }),
+});
+
+const MOBILITY_ALIASES = Object.freeze({
+  tracked: "tracked", track: "tracked", tracks: "tracked", caterpillar: "tracked",
+  wheeled: "wheeled", wheel: "wheeled", wheels: "wheeled",
+  foot: "foot", infantry: "foot", dismounted: "foot", pedestrian: "foot",
+});
+
+export function normalizeMobilityType(t) {
+  const k = String(t ?? "tracked").toLowerCase().trim();
+  return MOBILITY_ALIASES[k] ?? "tracked";
+}
+
+// Множители скорости по поверхности (согласованы с LAND_COVER_MATRIX в src/environment_weather.js).
+const SURFACE_SPEED_MULT = Object.freeze({
+  open_field: { tracked: 0.85, wheeled: 0.75, foot: 0.95 },
+  forest: { tracked: 0.35, wheeled: 0.18, foot: 0.62 },
+  urban_light: { tracked: 0.55, wheeled: 0.6, foot: 0.7 },
+  urban_dense: { tracked: 0.4, wheeled: 0.45, foot: 0.62 },
+  marsh_wetland: { tracked: 0.28, wheeled: 0.08, foot: 0.4 },
+  road_paved: { tracked: 1.0, wheeled: 1.15, foot: 1.05 },
+  dirt_road: { tracked: 0.9, wheeled: 0.85, foot: 1.0 },
+  water: { tracked: 0, wheeled: 0, foot: 0.15 },
+  ravine: { tracked: 0.45, wheeled: 0.25, foot: 0.55 },
+  industrial: { tracked: 0.5, wheeled: 0.55, foot: 0.68 },
+  trench_field: { tracked: 0.5, wheeled: 0.32, foot: 0.72 },
+});
+const SURFACE_ALIASES = Object.freeze({
+  asphalt: "road_paved", paved: "road_paved", road: "road_paved", highway: "road_paved", paved_road: "road_paved",
+  dirt: "dirt_road", track_road: "dirt_road", unpaved: "dirt_road", gravel: "dirt_road",
+  field: "open_field", open: "open_field", meadow: "open_field", grass: "open_field",
+  woods: "forest", wood: "forest", treeline: "forest",
+  building: "urban_light", buildings: "urban_light", urban: "urban_light", village: "urban_light",
+  city: "urban_dense", dense_urban: "urban_dense",
+  marsh: "marsh_wetland", swamp: "marsh_wetland", wetland: "marsh_wetland", bog: "marsh_wetland",
+  river: "water", lake: "water",
+  gully: "ravine",
+  factory: "industrial",
+  trench: "trench_field", trenches: "trench_field",
+});
+
+export function normalizeSurfaceType(s) {
+  const k = String(s ?? "open_field").toLowerCase().trim().replace(/[\s-]+/g, "_");
+  if (k in SURFACE_SPEED_MULT) return k;
+  return SURFACE_ALIASES[k] ?? "open_field";
+}
+
+export const MOBILITY_BASE_SPEED_MPS = Object.freeze({ tracked: 8, wheeled: 12, foot: 1.4 });
+
+/**
+ * Проходимость и множитель скорости по уклону, типу ходовой и поверхности.
+ */
+export function computeSlopeMobility(slopeDeg, mobilityType = "tracked", surfaceType = "open_field") {
+  const mt = normalizeMobilityType(mobilityType);
+  const st = normalizeSurfaceType(surfaceType);
+  const lim = SLOPE_MOBILITY_LIMITS[mt];
+  const slope = Math.abs(Number(slopeDeg) || 0);
+  const surfaceMult = SURFACE_SPEED_MULT[st][mt];
+  const logEntries = [];
+  let slopeMult;
+  let passable = true;
+  if (slope >= lim.maxSlopeDeg) {
+    slopeMult = 0;
+    passable = false;
+    logEntries.push(`${lim.labelRu}: уклон ${r2(slope)}° не меньше предельного ${lim.maxSlopeDeg}° — участок непроходим`);
+  } else {
+    // плавное снижение: на характерном уклоне halfPenaltyDeg скорость около половины
+    const x = slope / lim.halfPenaltyDeg;
+    slopeMult = 1 / (1 + x * x);
+    // у самого предела дополнительное падение до нуля
+    const edge = slope / lim.maxSlopeDeg;
+    slopeMult *= Math.max(0, 1 - Math.pow(edge, 6));
+  }
+  if (surfaceMult <= 0) {
+    passable = false;
+    logEntries.push(`${lim.labelRu}: поверхность «${st}» непроходима без переправы или плавсредств`);
+  }
+  const speedMult = passable ? slopeMult * surfaceMult : 0;
+  if (passable && slope > 0) {
+    logEntries.push(`${lim.labelRu}: уклон ${r2(slope)}°, множитель уклона ${r3(slopeMult)}, поверхность «${st}» ×${surfaceMult}`);
+  }
+  return {
+    mobilityType: mt,
+    surfaceType: st,
+    slopeDeg: r3(slope),
+    maxSlopeDeg: lim.maxSlopeDeg,
+    passable,
+    slopeMult: r3(slopeMult),
+    surfaceMult,
+    speedMult: r3(speedMult),
+    effectiveSpeedMps: r3(speedMult * MOBILITY_BASE_SPEED_MPS[mt]),
+    labelRu: lim.labelRu,
+    logEntries,
+  };
+}
+
+function routeXY(p) {
+  if (Array.isArray(p)) return { x: p[0], y: p[1] };
+  if (p && typeof p.x === "number" && typeof p.y === "number") return { x: p.x, y: p.y };
+  const g = toAoGrid(p);
+  return { x: g.e, y: g.n };
+}
+
+class MinHeap {
+  constructor() { this.a = []; }
+  push(item) {
+    const a = this.a; a.push(item);
+    let i = a.length - 1;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (a[p].f < a[i].f || (a[p].f === a[i].f && a[p].i <= a[i].i)) break;
+      [a[p], a[i]] = [a[i], a[p]]; i = p;
+    }
+  }
+  pop() {
+    const a = this.a; const top = a[0]; const last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      let i = 0;
+      for (;;) {
+        const l = 2 * i + 1; const rr = l + 1; let m = i;
+        const less = (u, v) => a[u].f < a[v].f || (a[u].f === a[v].f && a[u].i < a[v].i);
+        if (l < a.length && less(l, m)) m = l;
+        if (rr < a.length && less(rr, m)) m = rr;
+        if (m === i) break;
+        [a[m], a[i]] = [a[i], a[m]]; i = m;
+      }
+    }
+    return top;
+  }
+  get size() { return this.a.length; }
+}
+
+/**
+ * Маршрут минимального времени по стоимости ребра distance / effectiveSpeed(slope, surface, mobilityType).
+ * options: {
+ *   mobilityType, cellSizeM = 25, marginM = 300, bounds: { minX, minY, maxX, maxY },
+ *   elevationAt(x, y) | slopeAt(x, y) -> градусы | { slopeDeg },
+ *   surfaceAt(x, y) -> тип поверхности, terrainEnv, baseSpeedMps,
+ *   speedAt(x, y, slopeDeg, surface) — необязательная полная замена модели скорости
+ * }
+ * Возвращает { found, path: [{x, y}], costSec, lengthM, straightCostSec, straightLengthM, detoured, logEntries }.
+ */
+export function findCostOptimalRoute(start, goal, options = {}) {
+  const mt = normalizeMobilityType(options.mobilityType);
+  const s = routeXY(start);
+  const g = routeXY(goal);
+  const cell = Math.max(2, options.cellSizeM ?? 25);
+  const margin = options.marginM ?? Math.max(200, 0.5 * Math.hypot(g.x - s.x, g.y - s.y));
+  const bnd = options.bounds ?? {
+    minX: Math.min(s.x, g.x) - margin, maxX: Math.max(s.x, g.x) + margin,
+    minY: Math.min(s.y, g.y) - margin, maxY: Math.max(s.y, g.y) + margin,
+  };
+  const terr = options.terrainEnv ?? null;
+  const elevFn = typeof options.elevationAt === "function" ? options.elevationAt
+    : terr && typeof terr.elevationAt === "function" ? (x, y) => terr.elevationAt(x, y) : null;
+  const slopeFn = typeof options.slopeAt === "function" ? options.slopeAt
+    : terr && typeof terr.slopeAt === "function" ? (x, y) => terr.slopeAt(x, y) : null;
+  const surfaceFn = typeof options.surfaceAt === "function" ? options.surfaceAt : () => options.surfaceType ?? "open_field";
+  const baseSpeed = options.baseSpeedMps ?? MOBILITY_BASE_SPEED_MPS[mt];
+
+  const cols = Math.floor((bnd.maxX - bnd.minX) / cell) + 1;
+  const rows = Math.floor((bnd.maxY - bnd.minY) / cell) + 1;
+  const nodeX = (c) => bnd.minX + c * cell;
+  const nodeY = (r) => bnd.minY + r * cell;
+
+  const surfCache = new Map();
+  const surfaceOf = (x, y) => {
+    const key = x.toFixed(2) + "," + y.toFixed(2);
+    if (!surfCache.has(key)) surfCache.set(key, normalizeSurfaceType(surfaceFn(x, y)));
+    return surfCache.get(key);
+  };
+  const elevCache = new Map();
+  const elevOf = (x, y) => {
+    const key = x.toFixed(2) + "," + y.toFixed(2);
+    if (!elevCache.has(key)) elevCache.set(key, elevFn ? elevFn(x, y) : 0);
+    return elevCache.get(key);
+  };
+
+  // скорость в точке
+  const speedAtPoint = (x, y, slopeDeg) => {
+    const surf = surfaceOf(x, y);
+    if (typeof options.speedAt === "function") {
+      const v = options.speedAt(x, y, slopeDeg, surf);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    }
+    const m = computeSlopeMobility(slopeDeg, mt, surf);
+    return m.passable ? m.speedMult * baseSpeed : 0;
+  };
+
+  const edgeCost = (ax, ay, bx, by) => {
+    const d = Math.hypot(bx - ax, by - ay);
+    if (d <= 0) return { cost: 0, d: 0 };
+    let slope;
+    if (elevFn) {
+      // наибольший продольный уклон по промежуточным отсчётам ребра: подъём с последующим спуском
+      // не должен выглядеть ровным участком по разнице высот только на концах
+      const nSub = Math.max(1, Math.ceil(d / Math.max(2, cell / 4)));
+      let prevZ = elevOf(ax, ay);
+      slope = 0;
+      for (let k = 1; k <= nSub; k++) {
+        const f = k / nSub;
+        const z = k === nSub ? elevOf(bx, by) : elevOf(ax + (bx - ax) * f, ay + (by - ay) * f);
+        const g = Math.atan(Math.abs(z - prevZ) / (d / nSub)) / DEG;
+        if (g > slope) slope = g;
+        prevZ = z;
+      }
+    }
+    else if (slopeFn) {
+      const mx = (ax + bx) / 2; const my = (ay + by) / 2;
+      const sv = slopeFn(mx, my);
+      slope = typeof sv === "number" ? sv : (sv?.slopeDeg ?? 0);
+    } else slope = 0;
+    // скорость ребра — худшая из концов и середины (чтобы не «проскакивать» узкую преграду)
+    const v1 = speedAtPoint(ax, ay, slope);
+    const v2 = speedAtPoint(bx, by, slope);
+    const vm = speedAtPoint((ax + bx) / 2, (ay + by) / 2, slope);
+    const v = Math.min(v1, v2, vm);
+    if (!(v > 0)) return { cost: Infinity, d };
+    return { cost: d / v, d };
+  };
+
+  // узлы: регулярная решётка + точные старт и цель
+  const N = cols * rows;
+  const xs = new Float64Array(N + 2);
+  const ys = new Float64Array(N + 2);
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) { const i = r * cols + c; xs[i] = nodeX(c); ys[i] = nodeY(r); }
+  const iS = N; const iG = N + 1;
+  xs[iS] = s.x; ys[iS] = s.y; xs[iG] = g.x; ys[iG] = g.y;
+
+  const neighbors = (i) => {
+    const out = [];
+    if (i < N) {
+      const r = Math.floor(i / cols); const c = i % cols;
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+        if (!dr && !dc) continue;
+        const rr = r + dr; const cc = c + dc;
+        if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
+        out.push(rr * cols + cc);
+      }
+    }
+    return out;
+  };
+  const nearestLattice = (p) => {
+    const c0 = Math.round((p.x - bnd.minX) / cell); const r0 = Math.round((p.y - bnd.minY) / cell);
+    const out = [];
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      const rr = r0 + dr; const cc = c0 + dc;
+      if (rr < 0 || cc < 0 || rr >= rows || cc >= cols) continue;
+      out.push(rr * cols + cc);
+    }
+    return out;
+  };
+  const startLinks = nearestLattice(s);
+  const goalLinks = new Set(nearestLattice(g));
+
+  const bestSpeed = baseSpeed * 1.2;
+  const hCost = (i) => Math.hypot(xs[iG] - xs[i], ys[iG] - ys[i]) / bestSpeed;
+  const dist = new Float64Array(N + 2).fill(Infinity);
+  const prev = new Int32Array(N + 2).fill(-1);
+  const closed = new Uint8Array(N + 2);
+  const heap = new MinHeap();
+  dist[iS] = 0;
+  heap.push({ i: iS, f: hCost(iS) });
+  let found = false;
+  while (heap.size) {
+    const { i } = heap.pop();
+    if (closed[i]) continue;
+    closed[i] = 1;
+    if (i === iG) { found = true; break; }
+    const cand = neighbors(i);
+    if (i === iS) cand.push(...startLinks, iG);
+    if (goalLinks.has(i)) cand.push(iG);
+    for (const j of cand) {
+      if (closed[j] || j === i) continue;
+      const e = edgeCost(xs[i], ys[i], xs[j], ys[j]);
+      if (!Number.isFinite(e.cost)) continue;
+      const nd = dist[i] + e.cost;
+      if (nd < dist[j] - 1e-9) {
+        dist[j] = nd; prev[j] = i;
+        heap.push({ i: j, f: nd + hCost(j) });
+      }
+    }
+  }
+
+  const straight = (() => {
+    const D = Math.hypot(g.x - s.x, g.y - s.y);
+    const steps = Math.max(1, Math.ceil(D / (cell / 2)));
+    let cost = 0; let blocked = false;
+    for (let k = 0; k < steps; k++) {
+      const t0 = k / steps; const t1 = (k + 1) / steps;
+      const e = edgeCost(s.x + (g.x - s.x) * t0, s.y + (g.y - s.y) * t0, s.x + (g.x - s.x) * t1, s.y + (g.y - s.y) * t1);
+      if (!Number.isFinite(e.cost)) blocked = true;
+      cost += e.cost;
+    }
+    return { lengthM: D, costSec: blocked ? Infinity : cost, blocked };
+  })();
+
+  const logEntries = [];
+  if (!found) {
+    logEntries.push(`Маршрут не найден: цель недостижима для типа «${SLOPE_MOBILITY_LIMITS[mt].labelRu}»`);
+    return {
+      found: false, mobilityType: mt, path: [], costSec: null, lengthM: null,
+      straightCostSec: Number.isFinite(straight.costSec) ? r2(straight.costSec) : null,
+      straightLengthM: r2(straight.lengthM), straightBlocked: straight.blocked, detoured: false, logEntries,
+    };
+  }
+  const idx = [];
+  for (let i = iG; i !== -1; i = prev[i]) idx.push(i);
+  idx.reverse();
+  const path = idx.map((i) => ({ x: r2(xs[i]), y: r2(ys[i]) }));
+  let lengthM = 0;
+  for (let k = 0; k + 1 < path.length; k++) lengthM += Math.hypot(path[k + 1].x - path[k].x, path[k + 1].y - path[k].y);
+  const costSec = dist[iG];
+  const detoured = lengthM > straight.lengthM * 1.02 + cell * 0.5;
+  logEntries.push(`Маршрут по стоимости (${SLOPE_MOBILITY_LIMITS[mt].labelRu}): ${r2(lengthM)} м, ${r2(costSec)} с`
+    + (Number.isFinite(straight.costSec) ? `; прямая ${r2(straight.lengthM)} м, ${r2(straight.costSec)} с` : `; прямая непроходима`)
+    + (detoured ? "; выбран объезд крутого склона или труднопроходимой местности" : "; путь близок к прямой"));
+  return {
+    found: true,
+    mobilityType: mt,
+    path,
+    costSec: r2(costSec),
+    lengthM: r2(lengthM),
+    straightCostSec: Number.isFinite(straight.costSec) ? r2(straight.costSec) : null,
+    straightLengthM: r2(straight.lengthM),
+    straightBlocked: straight.blocked,
+    detoured,
+    cellSizeM: cell,
+    logEntries,
+  };
+}
+
 export { HOSTOMEL_AO_REFERENCE_POINTS, distanceMeters };
