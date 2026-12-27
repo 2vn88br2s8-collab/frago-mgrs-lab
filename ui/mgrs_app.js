@@ -8,7 +8,8 @@ import { createMgrsMapLayer } from "./mgrs_map_layer.js";
 import * as symbolsLayer from "./mgrs_symbols_layer.js";
 import { resolveSquadVolley, weaponProfile } from "../src/squad_combat.js";
 import { createRng } from "../src/rng.js";
-import { latLonToMgrs, distanceMeters, azimuthDeg } from "../src/mgrs.js";
+import { latLonToMgrs, mgrsToLatLon, distanceMeters, azimuthDeg } from "../src/mgrs.js";
+import { mountCoaIstarUI } from "./mgrs_coa_istar_ui.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
 import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
 import { renderActionSvg } from "../src/nato_symbol_renderer.js";
@@ -576,6 +577,7 @@ export function initMgrsHud() {
   let tacticalPanels = null;
   let legendTooltip = null;
   let flashTimer = null;
+  let coaIstarUi = null;
 
   const q = (name) => root.querySelector(`[data-tt="${name}"]`);
   const sheetEl = q("sheet");
@@ -1223,6 +1225,13 @@ export function initMgrsHud() {
       lbl.textContent = "0/0";
       return;
     }
+    // QA-001: пока ни один отряд не выбран, циклер показывает нейтральный бейдж «Отряды (N)».
+    if (!state.selectedUnitId) {
+      lbl.textContent = `Отряды (${list.length})`;
+      lbl.dataset.neutral = "true";
+      return;
+    }
+    delete lbl.dataset.neutral;
     let idx = list.findIndex((u) => u.id === state.selectedUnitId);
     if (idx < 0) idx = list.findIndex((u) => u.id === state.lastFriendlyUnitId);
     if (idx < 0) idx = 0;
@@ -1366,7 +1375,13 @@ export function initMgrsHud() {
         <span aria-hidden="true">→</span>
       </button>
     `;
-    body.innerHTML = qbEntryHtml + LAYER_META.map((item) => {
+    const coaEntryHtml = `
+      <button type="button" class="mci-launch" data-tt="coaIstarBtn" data-mci-launch="1">
+        <span class="mci-launch-txt"><strong>COA / ISTAR</strong><small>Замысел, меры координации огня · зоны NAI / TAI / EA</small></span>
+        <span aria-hidden="true">→</span>
+      </button>
+    `;
+    body.innerHTML = qbEntryHtml + coaEntryHtml + LAYER_META.map((item) => {
       const on = item.key === "fow" ? !!state.fowEnabled : !!flags[item.key];
       return `
         <button type="button" class="tt-layer-row" data-layer-key="${item.key}" aria-pressed="${on}">
@@ -1393,6 +1408,10 @@ export function initMgrsHud() {
     body.querySelector("[data-qb-entry]")?.addEventListener("click", () => {
       setDrawer(null);
       quickBattleModal.open();
+    });
+    body.querySelector("[data-mci-launch]")?.addEventListener("click", () => {
+      setDrawer(null);
+      coaIstarUi?.open("coa");
     });
     tacticalPanels?.decorateLayersDrawer();
   }
@@ -2276,6 +2295,16 @@ export function initMgrsHud() {
       lastCursorWorld = worldPos;
       hideStackPicker();
       if (legendTooltip) legendTooltip.hide();
+      // COA / ISTAR: выбор точки на карте для элемента замысла или центра зоны.
+      if (coaIstarUi && coaIstarUi.isPicking()) {
+        const res = coaIstarUi.deliverMapPick(worldPos);
+        if (res && res.done) setPrompt(null);
+        else if (coaIstarUi.isPicking()) {
+          const pp = coaIstarUi.getPendingPick();
+          if (pp) setPrompt(`COA / FSCM: точка ${pp.points.length + 1} из ${pp.needed} — коснитесь карты`);
+        }
+        return;
+      }
       if (!state.pendingAction && tacticalPanels && tacticalPanels.handleMapTap({ worldPos, hitUnits })) return;
 
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
@@ -3146,6 +3175,7 @@ export function initMgrsHud() {
     else mapLayer.resetView();
   });
   promptCancel?.addEventListener("click", () => {
+    if (coaIstarUi && coaIstarUi.isPicking()) coaIstarUi.cancelPick();
     state.pendingAction = null;
     setPreviewPoint(null);
     setPrompt(null);
@@ -3158,6 +3188,8 @@ export function initMgrsHud() {
       else if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
       else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
       else if (radial.isOpen()) radial.close();
+      else if (coaIstarUi && coaIstarUi.isPicking()) { coaIstarUi.cancelPick(); setPrompt(null); }
+      else if (coaIstarUi && coaIstarUi.isOpen()) coaIstarUi.close();
       else if (openDrawer) setDrawer(null);
       else if (state.pendingAction) { state.pendingAction = null; setPreviewPoint(null); setPrompt(null); }
       else hideMapInfo();
@@ -3192,9 +3224,67 @@ export function initMgrsHud() {
     },
   };
 
+  // COA / ISTAR: состояние замысла и зон разведки хранится в state, панель — отдельный контроллер.
+  if (!state.coaPlan) state.coaPlan = { graphics: [], fscmZones: [], nextSeq: 1 };
+  if (!state.istarUi) state.istarUi = { zones: [] };
+  function flyToMgrs(mgrs) {
+    if (!mgrs) return;
+    try {
+      const ll = mgrsToLatLon(mgrs);
+      if (ll && Number.isFinite(ll.lat) && Number.isFinite(ll.lon)) mapLayer.centerOn(ll.lat, ll.lon);
+    } catch { /* некорректная координата */ }
+  }
+  coaIstarUi = mountCoaIstarUI({
+    rootEl: document.body,
+    getCoaState: () => state.coaPlan,
+    getIstarState: () => {
+      const side = state.playerSide || "zsu";
+      return {
+        zones: state.istarUi.zones,
+        side,
+        units: (state.units || []).filter((u) => isPlayerControllable(u, side)).map((u) => ({ id: u.id, name: u.shortName || u.name })),
+        uavs: Array.isArray(state.uavs) ? state.uavs.filter((u) => !u.side || u.side === side) : [],
+      };
+    },
+    onCoaChange: (coaState, detail) => {
+      state.coaPlan = coaState;
+      if (detail?.action === "create") addLog("замысел", `COA / FSCM: добавлен элемент «${detail.item?.labelRu || detail.toolId}».`);
+      if (detail?.action === "delete") addLog("замысел", `COA / FSCM: удалён элемент «${detail.item?.labelRu || detail.item?.kind}».`);
+      if (detail?.action === "focus") flyToMgrs(detail.target?.mgrs);
+    },
+    onIstarChange: (istarState, detail) => {
+      if (istarState && Array.isArray(istarState.zones)) state.istarUi.zones = istarState.zones;
+      if (detail?.action === "create") addLog("разведка", `ISTAR: создана зона ${detail.zone?.name} (${detail.zone?.centerMgrs}, R ${detail.zone?.radiusM} м).`);
+      if (detail?.action === "delete") addLog("разведка", `ISTAR: удалена зона ${detail.zone?.name || detail.zone?.id}.`);
+      if (detail?.action === "fly") flyToMgrs(detail.target?.mgrs);
+    },
+    onRequestMapPick: (req) => {
+      const label = req.source === "istar"
+        ? `ISTAR: укажите центр зоны ${req.kind} на карте`
+        : `COA / FSCM: укажите точки элемента ${req.kind} на карте`;
+      setPrompt(label);
+    },
+    onOverlayToggle: (isOpen) => {
+      document.body.classList.toggle("mci-open", !!isOpen);
+      if (isOpen) {
+        if (openDrawer) setDrawer(null);
+        if (layersDrawer) layersDrawer.hidden = true;
+        if (logDrawer) logDrawer.hidden = true;
+        if (scrimEl) scrimEl.hidden = true;
+        if (radial.isOpen()) radial.close();
+        hideMapInfo();
+      } else {
+        setPrompt(null);
+      }
+      syncOverlayOpenClass();
+    },
+    onFlyTo: (target) => flyToMgrs(target?.mgrs),
+  });
+
   const api = {
     state,
     mapLayer,
+    coaIstarUi,
     radial,
     legendTooltip,
     history: historyApi,
@@ -3298,7 +3388,7 @@ export function initMgrsHud() {
     return !cs || (cs.display !== "none" && cs.visibility !== "hidden");
   }
   function anyOverlayOpen() {
-    const sels = ["#ttLogDrawer", "#ttLayersDrawer", ".tp-modal", "#ttAarModal", ".tt-qb-modal", "#ttPreTurnModal"];
+    const sels = ["#ttLogDrawer", "#ttLayersDrawer", ".tp-modal", "#ttAarModal", ".tt-qb-modal", "#ttPreTurnModal", ".mci-panel"];
     return sels.some((sel) => Array.from(document.querySelectorAll(sel)).some(isOverlayShown));
   }
   function syncOverlayOpenClass() {
