@@ -1303,6 +1303,176 @@ async function verifyViewport(label, width, height) {
     assert(qbTurn.after === qbTurn.before + 1 && qbTurn.units > 0, `${label}: turn advance after quick battle ${JSON.stringify(qbTurn)}`);
     console.log(`PASS  Chrome ${label}: quick battle modal open/map-click/manual-enemy/launch OK (${qbLaunch.sectorMgrs}, units=${qbLaunch.units})`);
 
+
+    // Блоки 9/10: «Инструменты» в меню «Слои» — тактические слои (все выкл.), OOB, ОВТ, сохранение/повтор, резерв и штаб
+    const tpOpen = await evalJs(`(() => {
+      document.querySelector('[data-tt="layersBtn"]').click();
+      const drawer = document.getElementById('ttLayersDrawer');
+      const rows = [...drawer.querySelectorAll('[data-tp-layer]')];
+      const allOff = rows.length === 8 && rows.every((b) => b.getAttribute('aria-pressed') === 'false');
+      const flags = window.__MGRS_APP__.mapLayer.getTacticalLayers();
+      const flagsOff = Object.values(flags).every((v) => v === false);
+      const presets = [...drawer.querySelectorAll('[data-tp-los-preset]')].map((b) => b.textContent.trim()).join('/');
+      const tools = [...drawer.querySelectorAll('[data-tp-open]')].map((b) => b.dataset.tpOpen).join(',');
+      const ovtLabel = drawer.querySelector('[data-tp-open="ovt"]')?.textContent.trim();
+      rows.find((b) => b.dataset.tpLayer === 'rangeRings').click();
+      const toggled = drawer.querySelector('[data-tp-layer="rangeRings"]').getAttribute('aria-pressed');
+      const flagsAfter = window.__MGRS_APP__.mapLayer.getTacticalLayers();
+      drawer.querySelector('[data-tp-layer="rangeRings"]').click();
+      const losRow = drawer.querySelector('[data-tp-layer="losField"]');
+      losRow.click();
+      drawer.querySelector('[data-tp-los-preset="uav"]').click();
+      const losData = window.__MGRS_APP__.mapLayer.getTacticalOverlayData().losField;
+      drawer.querySelector('[data-tp-layer="elevation"]').click();
+      const elev = window.__MGRS_APP__.mapLayer.getTacticalOverlayData().elevationGrid;
+      drawer.querySelector('[data-tp-layer="losField"]').click();
+      drawer.querySelector('[data-tp-layer="elevation"]').click();
+      const topbarH = Math.round(document.querySelector('.tt-topbar').getBoundingClientRect().height);
+      const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+      return { drawerOpen: !drawer.hidden, rows: rows.length, allOff, flagsOff, presets, tools, ovtLabel, toggled, ringOn: flagsAfter.rangeRings, losCells: losData?.totalCells ?? 0, losPreset: losData?.targetHeightPreset, elevCells: elev?.totalCells ?? 0, topbarH, overflowX };
+    })()`);
+    assert(tpOpen.drawerOpen && tpOpen.rows === 8 && tpOpen.allOff && tpOpen.flagsOff, `${label}: tactical layers default OFF ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.presets === "Пехота/Техника/БпЛА", `${label}: LOS height presets ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.tools === "oob,reserves,save,replay,ovt" && tpOpen.ovtLabel === "ОВТ", `${label}: tools entries ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.toggled === "true" && tpOpen.ringOn === true, `${label}: layer toggle ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.losCells > 0 && tpOpen.losPreset === "uav" && tpOpen.elevCells > 0, `${label}: LOS/elevation data ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.topbarH <= 72 && tpOpen.overflowX <= 0, `${label}: header/overflow with tools ${JSON.stringify(tpOpen)}`);
+
+    const tpOob = await evalJs(`(async () => {
+      document.querySelector('[data-tp-open="oob"]').click();
+      const modal = document.querySelector('[data-tp="modal"]');
+      const txt = modal.textContent;
+      const rows = modal.querySelectorAll('[data-tp-cam-lat]').length;
+      const wasOpen = !modal.hidden;
+      const row = [...modal.querySelectorAll('.tp-oob-row[data-tp-cam-lat]')].find((b) => b.dataset.tpCamLat);
+      row?.click();
+      await new Promise((r) => setTimeout(r, 400));
+      const vp = window.__MGRS_APP__.mapLayer.getViewport();
+      const dist = row ? Math.hypot(vp.centerLat - Number(row.dataset.tpCamLat), vp.centerLon - Number(row.dataset.tpCamLon)) : null;
+      return { open: wasOpen, title: modal.querySelector('[data-tp="modalTitle"]').textContent, hot: /Горячие точки/.test(txt), idle: /Свои вне контакта/.test(txt), uneng: /Контакты противника без наших/.test(txt), rows, closedAfter: modal.hidden, dist };
+    })()`);
+    assert(tpOob.open && tpOob.title === "Состав сил (OOB)" && tpOob.hot && tpOob.idle && tpOob.uneng && tpOob.rows >= 1, `${label}: OOB modal ${JSON.stringify(tpOob)}`);
+    assert(tpOob.closedAfter && tpOob.dist !== null && tpOob.dist < 0.002, `${label}: OOB camera jump ${JSON.stringify(tpOob)}`);
+
+    const tpOvt = await evalJs(`(() => {
+      document.querySelector('[data-tt="layersBtn"]').click();
+      document.querySelector('[data-tp-open="ovt"]').click();
+      const modal = document.querySelector('[data-tp="modal"]');
+      const total = modal.querySelectorAll('.tp-ovt-row').length;
+      modal.querySelector('[data-tp-ovt-side="rf"]').click();
+      const rf = modal.querySelectorAll('.tp-ovt-row').length;
+      const rfOk = [...modal.querySelectorAll('.tp-ovt-row')].every((r) => r.dataset.ovtSide === 'rf' || r.dataset.ovtSide === 'both');
+      modal.querySelector('[data-tp-ovt-side="all"]').click();
+      const sel = modal.querySelector('[data-tp="ovtCategory"]');
+      sel.value = 'armor_vehicles'; sel.dispatchEvent(new Event('change'));
+      const armor = modal.querySelectorAll('.tp-ovt-row').length;
+      sel.value = 'all'; sel.dispatchEvent(new Event('change'));
+      const search = modal.querySelector('[data-tp="ovtSearch"]');
+      search.value = 'АГС-17'; search.dispatchEvent(new Event('input'));
+      const found = [...modal.querySelectorAll('.tp-ovt-row')].some((r) => r.dataset.ovtId === 'weapon_ags17');
+      search.value = ''; search.dispatchEvent(new Event('input'));
+      const title = modal.querySelector('[data-tp="modalTitle"]').textContent;
+      const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+      modal.querySelector('[data-tp="modalClose"]').click();
+      return { title, total, rf, rfOk, armor, found, closed: modal.hidden, overflowX };
+    })()`);
+    assert(tpOvt.title === "ОВТ" && tpOvt.total === 92, `${label}: OVT catalog ${JSON.stringify(tpOvt)}`);
+    assert(tpOvt.rf > 0 && tpOvt.rf < 92 && tpOvt.rfOk && tpOvt.armor > 0 && tpOvt.armor < 92 && tpOvt.found, `${label}: OVT filters ${JSON.stringify(tpOvt)}`);
+    assert(tpOvt.closed && tpOvt.overflowX <= 0, `${label}: OVT close ${JSON.stringify(tpOvt)}`);
+
+    const tpSave = await evalJs(`(() => {
+      document.querySelector('[data-tt="layersBtn"]').click();
+      document.querySelector('[data-tp-open="save"]').click();
+      const rec = window.__MGRS_APP__.tacticalPanels.getSavedRecording();
+      const flash = document.getElementById('flash')?.textContent || '';
+      return { saved: !!rec, mode: rec?.saveMode, snaps: rec?.snapshots?.length ?? 0, flash };
+    })()`);
+    assert(tpSave.saved && tpSave.mode === "manual" && tpSave.snaps >= 1 && /Бой сохранён вручную/.test(tpSave.flash), `${label}: manual save ${JSON.stringify(tpSave)}`);
+
+    const tpReplay = await evalJs(`(async () => {
+      document.querySelector('[data-tt="layersBtn"]').click();
+      document.querySelector('[data-tp-open="replay"]').click();
+      const bar = document.querySelector('[data-tp="replayBar"]');
+      const shown = !bar.hidden;
+      const slider = bar.querySelector('[data-tp="replaySlider"]');
+      const controls = ['replayBack', 'replayPlay', 'replayFwd', 'replayExit'].every((k) => !!bar.querySelector('[data-tp="' + k + '"]')) && bar.querySelectorAll('[data-tp-speed]').length === 3;
+      const lifted = window.__MGRS_APP__.tacticalPanels.getReplayState()?.fogOfWarLifted;
+      bar.querySelector('[data-tp-speed="4"]').click();
+      const speed = window.__MGRS_APP__.tacticalPanels.getReplayState()?.playbackSpeed;
+      bar.querySelector('[data-tp="replayFwd"]').click();
+      const idx = window.__MGRS_APP__.tacticalPanels.getReplayState()?.currentIndex;
+      const lbl = bar.querySelector('[data-tp="replayLabel"]').textContent;
+      const overflowX = document.documentElement.scrollWidth - window.innerWidth;
+      const br = bar.getBoundingClientRect();
+      bar.querySelector('[data-tp="replayExit"]').click();
+      await new Promise((r) => setTimeout(r, 100));
+      return { shown, slider: !!slider, controls, lifted, speed, idx, lbl, overflowX, inView: br.left >= 0 && br.right <= window.innerWidth + 1, closed: bar.hidden, replaying: window.__MGRS_APP__.tacticalPanels.isReplaying() };
+    })()`);
+    assert(tpReplay.shown && tpReplay.slider && tpReplay.controls && tpReplay.lifted === true, `${label}: replay bar ${JSON.stringify(tpReplay)}`);
+    assert(tpReplay.speed === 4 && /\d+\/\d+/.test(tpReplay.lbl), `${label}: replay speed/slider ${JSON.stringify(tpReplay)}`);
+    assert(tpReplay.closed && !tpReplay.replaying && tpReplay.overflowX <= 0 && tpReplay.inView, `${label}: replay exit/layout ${JSON.stringify(tpReplay)}`);
+
+    const tpRes = await evalJs(`(() => {
+      document.querySelector('[data-tt="layersBtn"]').click();
+      document.querySelector('[data-tp-open="reserves"]').click();
+      const modal = document.querySelector('[data-tp="modal"]');
+      const title = modal.querySelector('[data-tp="modalTitle"]').textContent;
+      const before = modal.querySelectorAll('[data-reserve-id]').length;
+      modal.querySelector('[data-tp-commit]')?.click();
+      const st1 = modal.querySelector('[data-reserve-id]')?.dataset.reserveStatus;
+      modal.querySelector('[data-tp="reqSalvo"]').click();
+      modal.querySelector('[data-tp="reqRecon"]').click();
+      const reqs = [...modal.querySelectorAll('[data-hq-request]')].length;
+      const logOk = window.__MGRS_APP__.state.log.some((e) => /старш|Резерв/i.test(String(e.text || '')));
+      modal.querySelector('[data-tp="modalClose"]').click();
+      document.querySelector('[data-tt="closeLayers"]').click();
+      return { title, before, st1, reqs, logOk, closed: modal.hidden, drawerClosed: document.getElementById('ttLayersDrawer').hidden };
+    })()`);
+    assert(tpRes.title === "Резерв и штаб" && tpRes.before >= 1 && tpRes.st1 === "deploying" && tpRes.reqs === 2 && tpRes.logOk, `${label}: reserves panel ${JSON.stringify(tpRes)}`);
+    assert(tpRes.closed && tpRes.drawerClosed, `${label}: reserves close ${JSON.stringify(tpRes)}`);
+
+    const tpPoint = await evalJs(`(() => {
+      const wp = window.__MGRS_APP__.mapLayer.screenToWorld(120, 220);
+      window.__MGRS_APP__.showMapInfo(wp);
+      const info = document.getElementById('info');
+      const txt = info.textContent;
+      const ok = ['MGRS', 'Высота земли', 'Skyline', 'Местность / грунт', 'Уклон', 'Локальная погода'].every((s) => txt.includes(s)) && !txt.includes('NaN');
+      info.querySelector('#infoClose').click();
+      return { ok, hidden: getComputedStyle(info).display === 'none' };
+    })()`);
+    assert(tpPoint.ok && tpPoint.hidden, `${label}: map point card ${JSON.stringify(tpPoint)}`);
+
+    const tpFire = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const shooter = app.state.units.find((u) => u.side === 'zsu');
+      const target = app.state.units.find((u) => u.side === 'rf');
+      if (!shooter || !target) return { skip: true };
+      const prevRoe = shooter.roe;
+      shooter.roe = 'weapons_hold';
+      const res = app.setFireTarget(shooter.id, target.id);
+      const card = document.querySelector('[data-tp="fireRefusal"]');
+      const softShown = !card.hidden && !!card.querySelector('[data-tp="softBlocks"]') && /ROE/.test(card.textContent);
+      const overrideBtn = card.querySelector('[data-tp="fireOverride"]');
+      const overrideLabel = overrideBtn?.textContent.trim();
+      overrideBtn?.click();
+      const assigned = shooter.fireTargetId === target.id;
+      app.setFireTarget(shooter.id, null);
+      shooter.roe = prevRoe;
+      const prevAmmo = shooter.ammo;
+      shooter.ammo = 0;
+      shooter.roe = 'weapons_hold';
+      app.setFireTarget(shooter.id, target.id);
+      const hardShown = !card.hidden && !!card.querySelector('[data-tp="hardBlocks"]');
+      const noOverride = !card.querySelector('[data-tp="fireOverride"]');
+      card.querySelector('[data-tp="fireCancel"]')?.click();
+      shooter.ammo = prevAmmo;
+      shooter.roe = prevRoe;
+      return { refused: res.refused === true, softShown, overrideLabel, assigned, hardShown, noOverride, hidden: card.hidden };
+    })()`);
+    assert(!tpFire.skip && (tpFire.refused && tpFire.softShown && tpFire.overrideLabel === "Всё равно выстрелить" && tpFire.assigned && tpFire.hardShown && tpFire.noOverride && tpFire.hidden),
+      `${label}: fire refusal breakdown ${JSON.stringify(tpFire)}`);
+    console.log(`PASS  Chrome ${label}: blocks 9/10 tools — layers default OFF/toggle, OOB+camera, ОВТ 92+filters, manual save, replay bar, reserves/HQ, point card, fire refusal OK`);
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 

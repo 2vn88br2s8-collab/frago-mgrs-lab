@@ -1452,6 +1452,279 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   // ------------------------------------------------------------------ рендер
 
+
+  // ------------------------------------------------------------------ Блок 9: тактические слои (все выключены по умолчанию)
+  const tacticalFlags = {
+    losField: false,
+    elevation: false,
+    rangeRings: false,
+    fireSectors: false,
+    fireVectors: false,
+    commsNet: false,
+    cbr: false,
+    ruler: false,
+    ...(opts.tacticalLayers || {}),
+  };
+  let tacticalData = {};
+
+  function utmToScreen(x, y) {
+    try {
+      const ll = utmToLatLon(36, "N", x, y);
+      return worldToScreen(ll.lat, ll.lon);
+    } catch {
+      return { x: NaN, y: NaN };
+    }
+  }
+
+  function pxPerMeter() {
+    const mpp = metersPerPixelAt(centerLat, zoom);
+    return mpp > 0 ? 1 / mpp : 0;
+  }
+
+  function llScreen(p) {
+    if (!p) return null;
+    const s = worldToScreen(p);
+    return s && Number.isFinite(s.x) && Number.isFinite(s.y) ? s : null;
+  }
+
+  function drawElevationLayer() {
+    const g = tacticalData.elevationGrid;
+    if (!tacticalFlags.elevation || !g || !Array.isArray(g.cells)) return;
+    const size = Math.max(1, g.stepM * pxPerMeter()) + 0.6;
+    ctx.save();
+    ctx.globalAlpha = 0.38;
+    for (const c of g.cells) {
+      const s = utmToScreen(c.x, c.y);
+      if (!Number.isFinite(s.x)) continue;
+      if (s.x < -size || s.y < -size || s.x > width + size || s.y > height + size) continue;
+      ctx.fillStyle = c.tint || "#66a83e";
+      ctx.fillRect(s.x - size / 2, s.y - size / 2, size, size);
+    }
+    ctx.restore();
+  }
+
+  function drawLosFieldLayer() {
+    const f = tacticalData.losField;
+    if (!tacticalFlags.losField || !f || !Array.isArray(f.cells)) return;
+    const size = Math.max(1, f.stepM * pxPerMeter()) + 0.6;
+    ctx.save();
+    for (const c of f.cells) {
+      const s = utmToScreen(c.x, c.y);
+      if (!Number.isFinite(s.x)) continue;
+      if (s.x < -size || s.y < -size || s.x > width + size || s.y > height + size) continue;
+      ctx.fillStyle = c.visible ? "rgba(74, 222, 128, 0.26)" : "rgba(239, 68, 68, 0.16)";
+      ctx.fillRect(s.x - size / 2, s.y - size / 2, size, size);
+    }
+    if (f.observer) {
+      const o = utmToScreen(f.observer.x, f.observer.y);
+      if (Number.isFinite(o.x)) {
+        ctx.strokeStyle = "#fde047";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(o.x, o.y, 9, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawTacticalLabel(text, x, y, color) {
+    if (typeof ctx.fillText !== "function") return;
+    ctx.save();
+    ctx.font = "600 11px system-ui, sans-serif";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(2, 6, 23, 0.85)";
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
+
+  function drawRangeRingsLayer() {
+    if (!tacticalFlags.rangeRings || !Array.isArray(tacticalData.rangeRings)) return;
+    const k = pxPerMeter();
+    ctx.save();
+    ctx.lineWidth = 1.3;
+    for (const ring of tacticalData.rangeRings) {
+      const s = llScreen(ring);
+      if (!s) continue;
+      const r = ring.radiusM * k;
+      if (!(r > 1)) continue;
+      const enemy = ring.side === "rf";
+      ctx.setLineDash(enemy ? [6, 5] : []);
+      ctx.strokeStyle = enemy
+        ? (ring.kind === "weapon" ? "rgba(248, 113, 113, 0.85)" : "rgba(250, 204, 21, 0.7)")
+        : (ring.kind === "weapon" ? "rgba(147, 197, 253, 0.9)" : "rgba(56, 189, 248, 0.6)");
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawFireSectorsLayer() {
+    if (!tacticalFlags.fireSectors || !Array.isArray(tacticalData.fireSectors)) return;
+    const k = pxPerMeter();
+    ctx.save();
+    for (const sec of tacticalData.fireSectors) {
+      const s = llScreen(sec);
+      if (!s) continue;
+      const r = sec.rangeM * k;
+      if (!(r > 1)) continue;
+      const half = ((sec.arcDeg || 60) / 2) * Math.PI / 180;
+      const mid = (sec.bearingDeg - 90) * Math.PI / 180;
+      const enemy = sec.side === "rf";
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y);
+      ctx.arc(s.x, s.y, r, mid - half, mid + half);
+      ctx.closePath();
+      ctx.fillStyle = enemy ? "rgba(248, 113, 113, 0.14)" : (sec.kind === "observation" ? "rgba(250, 204, 21, 0.12)" : "rgba(96, 165, 250, 0.16)");
+      ctx.fill();
+      ctx.strokeStyle = enemy ? "rgba(248, 113, 113, 0.8)" : (sec.kind === "observation" ? "rgba(250, 204, 21, 0.8)" : "rgba(96, 165, 250, 0.85)");
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash(sec.kind === "observation" ? [4, 4] : []);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawArrowHead(from, to, color) {
+    const ang = Math.atan2(to.y - from.y, to.x - from.x);
+    const len = 10;
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(to.x, to.y);
+    ctx.lineTo(to.x - len * Math.cos(ang - 0.4), to.y - len * Math.sin(ang - 0.4));
+    ctx.lineTo(to.x - len * Math.cos(ang + 0.4), to.y - len * Math.sin(ang + 0.4));
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawFireVectorsLayer() {
+    if (!tacticalFlags.fireVectors || !Array.isArray(tacticalData.fireVectors)) return;
+    ctx.save();
+    ctx.lineWidth = 2;
+    for (const v of tacticalData.fireVectors) {
+      const a = llScreen(v.from);
+      const b = llScreen(v.to);
+      if (!a || !b) continue;
+      const color = v.side === "rf" ? "rgba(248, 113, 113, 0.9)" : "rgba(251, 191, 36, 0.95)";
+      ctx.strokeStyle = color;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      drawArrowHead(a, b, color);
+    }
+    ctx.restore();
+  }
+
+  function drawCommsNetLayer() {
+    if (!tacticalFlags.commsNet || !Array.isArray(tacticalData.commsLines)) return;
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    for (const l of tacticalData.commsLines) {
+      const a = llScreen(l.from);
+      const b = llScreen(l.to);
+      if (!a || !b) continue;
+      ctx.strokeStyle = l.lost ? "rgba(248, 113, 113, 0.85)" : (l.side === "rf" ? "rgba(252, 165, 165, 0.6)" : "rgba(167, 139, 250, 0.85)");
+      ctx.setLineDash(l.lost ? [2, 5] : [8, 4]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+    const drawn = new Set();
+    for (const l of tacticalData.commsLines) {
+      const key = l.from.lat + "," + l.from.lon;
+      if (drawn.has(key)) continue;
+      drawn.add(key);
+      const a = llScreen(l.from);
+      if (!a) continue;
+      ctx.setLineDash([]);
+      ctx.fillStyle = l.side === "rf" ? "#fca5a5" : "#c4b5fd";
+      ctx.fillRect(a.x - 5, a.y - 5, 10, 10);
+      drawTacticalLabel("КП", a.x + 7, a.y - 6, "#ede9fe");
+    }
+    ctx.restore();
+  }
+
+  function drawCbrLayer() {
+    if (!tacticalFlags.cbr || !Array.isArray(tacticalData.cbr)) return;
+    const k = pxPerMeter();
+    ctx.save();
+    for (const c of tacticalData.cbr) {
+      const s = llScreen(c);
+      if (!s) continue;
+      if (c.kind === "radar") {
+        ctx.strokeStyle = "rgba(45, 212, 191, 0.75)";
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([10, 6]);
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, Math.min(c.radiusM * k, 4000), 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#2dd4bf";
+        ctx.fillRect(s.x - 4, s.y - 4, 8, 8);
+        drawTacticalLabel(c.labelRu || "КБР", s.x + 7, s.y + 14, "#99f6e4");
+      } else {
+        const r = Math.max(6, c.radiusM * k);
+        ctx.strokeStyle = "rgba(251, 113, 133, 0.95)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(s.x - r - 4, s.y); ctx.lineTo(s.x + r + 4, s.y);
+        ctx.moveTo(s.x, s.y - r - 4); ctx.lineTo(s.x, s.y + r + 4);
+        ctx.stroke();
+        drawTacticalLabel(c.labelRu || "Засечка КБР", s.x + r + 6, s.y - 4, "#fecdd3");
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawRulerLayer() {
+    const rl = tacticalData.ruler;
+    if (!tacticalFlags.ruler || !rl || !rl.a) return;
+    const a = llScreen(rl.a);
+    if (!a) return;
+    ctx.save();
+    ctx.fillStyle = "#fef08a";
+    ctx.beginPath(); ctx.arc(a.x, a.y, 4, 0, Math.PI * 2); ctx.fill();
+    drawTacticalLabel("А", a.x + 6, a.y - 6, "#fef08a");
+    if (rl.b) {
+      const b = llScreen(rl.b);
+      if (b) {
+        ctx.strokeStyle = "#fef08a";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([]);
+        ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        ctx.fillStyle = "#fef08a";
+        ctx.beginPath(); ctx.arc(b.x, b.y, 4, 0, Math.PI * 2); ctx.fill();
+        drawTacticalLabel("Б", b.x + 6, b.y - 6, "#fef08a");
+        const label = (rl.distanceM ?? "") + " м · " + String(rl.azimuthDeg ?? "").padStart(3, "0") + "°";
+        drawTacticalLabel(label, (a.x + b.x) / 2 + 8, (a.y + b.y) / 2 - 8, "#fef9c3");
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawTacticalUnderUnits() {
+    drawElevationLayer();
+    drawLosFieldLayer();
+    drawRangeRingsLayer();
+    drawFireSectorsLayer();
+    drawCommsNetLayer();
+    drawCbrLayer();
+    drawFireVectorsLayer();
+  }
+
   function render(state = lastState) {
     lastState = state || lastState;
     if (width === 0 || height === 0) resize();
@@ -1473,6 +1746,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawRoute();
     drawLosRays();
     drawFusedContacts(lastState);
+    drawTacticalUnderUnits();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
       symbolsLayer.renderSymbols(ctx, visibleUnitsOf(lastState), getViewport(), {
@@ -1483,6 +1757,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     drawEngineeringCoverLayer(lastState);
     if (layerFlags.units) drawUnitLinkBadges(lastState);
+    drawRulerLayer();
     ctx.restore();
   }
 
@@ -1799,6 +2074,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setSize,
     setLayerFlags(patch) { Object.assign(layerFlags, patch || {}); render(lastState); },
     getLayerFlags() { return { ...layerFlags }; },
+    setTacticalLayers(patch) { Object.assign(tacticalFlags, patch || {}); render(lastState); },
+    getTacticalLayers() { return { ...tacticalFlags }; },
+    setTacticalOverlayData(patch) { tacticalData = { ...tacticalData, ...(patch || {}) }; render(lastState); },
+    getTacticalOverlayData() { return { ...tacticalData }; },
     setTopoProvider(id) {
       if (!TOPO_PROVIDERS[id]) throw new RangeError("Unknown topo provider: " + id);
       topoProvider = id;
