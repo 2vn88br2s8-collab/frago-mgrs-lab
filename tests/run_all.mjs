@@ -49,6 +49,7 @@ const specialists = [
   { name: "sensor_fusion", file: "./sensor_fusion.test.mjs" },
   { name: "captured_radio", file: "./captured_radio.test.mjs" },
   { name: "engineering_viz", file: "./engineering_viz.test.mjs" },
+  { name: "soldier_model", file: "./soldier_model.test.mjs" },
 ];
 
 function parseCounts(text) {
