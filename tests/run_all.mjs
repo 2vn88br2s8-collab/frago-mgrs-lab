@@ -57,7 +57,7 @@ const specialists = [
 ];
 
 function parseCounts(text) {
-  const summary = [...text.matchAll(/(\d+)\/(\d+)\s+(?:passed|пройдено),\s+(\d+)\s+(?:failed|провалено)/g)];
+  const summary = [...text.matchAll(/(\d+)\/(\d+)\s+(?:passed|пройдено|PASS),\s+(\d+)\s+(?:failed|провалено|FAIL)/gi)];
   if (summary.length) {
     const m = summary[summary.length - 1];
     return { passed: Number(m[1]), total: Number(m[2]), failed: Number(m[3]) };
