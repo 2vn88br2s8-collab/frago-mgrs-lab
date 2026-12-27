@@ -1,13 +1,9 @@
 // Векторный рендерер тактических знаков NATO APP-6D / MIL-STD-2525D
 // (знаковая система ЗСУ, наказ № 140 від 11.09.2020; в задании встречается обозначение «Наказ №40»).
-// Боец обозначается знаком оружия в руках (без портретов и без имён), техника — знаком класса
-// с рамкой принадлежности и амплификатором подвижности, подразделение — рамкой, значком рода войск,
-// знаком эшелона и (для штаба) древком. Чистые детерминированные функции.
-//
-// Визуальный стиль: заливка рамки по принадлежности (наказ № 140, табл. 6), чёрное обрамление и
-// чёрные значки, белая контрастная подложка-ореол вокруг рамки, значка и амплификаторов — чтобы знак
-// читался на топооснове OpenTopoMap/OSM и при малых размерах (24–48 px). Цвет обводки принадлежности
-// сохранён в атрибуте data-affiliation-color (совместимость с прежними потребителями).
+// Боец и отдельная техника/вооружение отображаются в прозрачном круге цвета принадлежности
+// (ЗСУ — синий, РФ — красный, без заливки фона, с тонким белым ореолом только под штрихами).
+// Подразделения — в канонических рамках APP-6D (прямоугольник 1,5:1 / ромб / квадрат / четырёхлистник)
+// с эшелонами и древком штаба. Тактические задачи/действия и маршрут — векторные знаки APP-6D.
 import { readFileSync } from "node:fs";
 
 const SYMBOLS = JSON.parse(readFileSync(new URL("../data/nato_weapon_symbols.json", import.meta.url), "utf8"));
@@ -17,13 +13,13 @@ const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json
 export const STANDARD = "NATO_APP6_T40";
 
 const AFFILIATION_TABLE = Object.freeze({
-  pending: { identity: "0", frame: "unknown", dashed: true, fill: "#FFFF80", stroke: "#8A8A00" },
-  unknown: { identity: "1", frame: "unknown", dashed: false, fill: "#FFFF80", stroke: "#8A8A00" },
-  assumed_friendly: { identity: "2", frame: "friendly", dashed: true, fill: "#80E0FF", stroke: "#005599" },
-  friendly: { identity: "3", frame: "friendly", dashed: false, fill: "#80E0FF", stroke: "#005599" },
-  neutral: { identity: "4", frame: "neutral", dashed: false, fill: "#AAFFAA", stroke: "#007A00" },
-  suspect: { identity: "5", frame: "hostile", dashed: true, fill: "#FF8080", stroke: "#990000" },
-  hostile: { identity: "6", frame: "hostile", dashed: false, fill: "#FF8080", stroke: "#990000" },
+  pending: { identity: "0", frame: "unknown", dashed: true, fill: "#FFFF80", stroke: "#8A8A00", ink: "#B45309" },
+  unknown: { identity: "1", frame: "unknown", dashed: false, fill: "#FFFF80", stroke: "#8A8A00", ink: "#B45309" },
+  assumed_friendly: { identity: "2", frame: "friendly", dashed: true, fill: "#80E0FF", stroke: "#005599", ink: "#0055CC" },
+  friendly: { identity: "3", frame: "friendly", dashed: false, fill: "#80E0FF", stroke: "#005599", ink: "#0055CC" },
+  neutral: { identity: "4", frame: "neutral", dashed: false, fill: "#AAFFAA", stroke: "#007A00", ink: "#15803D" },
+  suspect: { identity: "5", frame: "hostile", dashed: true, fill: "#FF8080", stroke: "#990000", ink: "#CC1111" },
+  hostile: { identity: "6", frame: "hostile", dashed: false, fill: "#FF8080", stroke: "#990000", ink: "#CC1111" },
 });
 
 export const AFFILIATIONS = Object.freeze(Object.keys(AFFILIATION_TABLE));
@@ -49,13 +45,23 @@ export const UNIT_CLASSES = Object.freeze(Object.fromEntries(
   Object.entries(SYMBOLS.unitClasses ?? {}).map(([k, v]) => [k, Object.freeze({ ...v })]),
 ));
 
+/** Тактические задачи / действия и маршруты (APP-6D Control Measures / Tactical Mission Tasks). */
+export const ACTION_CLASSES = Object.freeze(Object.fromEntries(
+  Object.entries(SYMBOLS.actionClasses ?? {}).map(([k, v]) => [k, Object.freeze({ ...v })]),
+));
+
 const INK = "#000000";
 const HALO = "#FFFFFF";
-const HALO_OPACITY = "0.92";
+const HALO_OPACITY = "0.9";
 const FRAME_W = 2.2;
-const FRAME_HALO_W = 5.4;
+const FRAME_HALO_W = 5.0;
+const CIRCLE_W = 2.3;
+const CIRCLE_HALO_W = 4.8;
 const ICON_W = 2.6;
-const ICON_HALO_W = 5.2;
+const ICON_HALO_W = 5.0;
+const UNIT_ICON_W = 2.3;
+const ACTION_W = 3.0;
+const ACTION_HALO_W = 5.6;
 
 function assertString(v, name) {
   if (typeof v !== "string" || v.length === 0) throw new TypeError(name + " must be a non-empty string");
@@ -380,6 +386,48 @@ export function resolveUnitSymbol(ref, opts = {}) {
 
 // ---------- SVG ----------
 
+// ---------- Тактические действия / задачи (APP-6D) ----------
+
+function actionKeyOf(ref) {
+  let raw = ref;
+  if (ref && typeof ref === "object") raw = ref.actionKey ?? ref.action ?? ref.task ?? ref.symbolKey ?? ref.id;
+  assertString(raw, "action reference");
+  const k = raw.trim().toLowerCase();
+  const alias = (SYMBOLS.actionAliases && SYMBOLS.actionAliases[k]) ?? k;
+  if (SYMBOLS.actionClasses && SYMBOLS.actionClasses[alias]) return alias;
+  throw new RangeError("Unknown tactical action reference: " + raw);
+}
+
+export function resolveActionSymbol(ref, opts = {}) {
+  opts = opts ?? {};
+  const key = actionKeyOf(ref);
+  const a = SYMBOLS.actionClasses[key];
+  const side = opts.affiliation ?? opts.side ?? (ref && typeof ref === "object" ? (ref.affiliation ?? ref.side) : undefined);
+  const aff = normalizeAffiliation(side);
+  const status = opts.status ?? "present";
+  const sidc = buildSidc({
+    affiliation: aff,
+    symbolSet: a.symbolSet ?? "25",
+    status,
+    entityCode: a.entityCode,
+  });
+  return {
+    standard: STANDARD,
+    actionKey: key,
+    symbolKey: a.symbolKey,
+    symbolId: a.symbolId,
+    labelRu: a.labelRu,
+    entityName: a.entityName,
+    symbolSet: a.symbolSet ?? "25",
+    entityCode: a.entityCode,
+    affiliation: aff,
+    sidc,
+    geometry: clone(a.geometry),
+  };
+}
+
+// ---------- SVG ----------
+
 function fmt(n) {
   const r = Math.round(n * 100) / 100;
   return String(Object.is(r, -0) ? 0 : r);
@@ -407,41 +455,87 @@ function primitiveShape(p) {
 
 const LINE_STYLE = ' stroke-linecap="round" stroke-linejoin="round"';
 
-/** Значок: белая подложка-ореол под каждым примитивом, затем чёрный штрих. halo=false — без подложки. */
-function glyphSvg(prims, halo = true) {
+/**
+ * Значок: опциональная белая подложка-ореол только под штрихами (фон остаётся прозрачным),
+ * затем основной штрих заданного цвета.
+ */
+function glyphSvg(prims, { halo = true, strokeColor = INK, strokeWidth = ICON_W, haloWidth = ICON_HALO_W } = {}) {
   const under = [];
   const over = [];
   for (const p of prims) {
     const shape = primitiveShape(p);
     const filled = p.fill === "ink" || (typeof p.fill === "string" && p.fill !== "none");
-    const fill = p.fill === "ink" ? INK : (p.fill ?? "none");
+    const fill = p.fill === "ink" ? strokeColor : (p.fill ?? "none");
+    const sw = p.strokeWidth ?? strokeWidth;
+    const dash = p.strokeDasharray ? ' stroke-dasharray="' + escapeXml(p.strokeDasharray) + '"' : "";
     if (halo) {
-      under.push(shape + ' fill="' + (filled ? HALO : "none") + '" stroke="' + HALO + '" stroke-width="' + fmt(ICON_HALO_W)
-        + '" stroke-opacity="' + HALO_OPACITY + '"' + LINE_STYLE + "/>");
+      under.push(shape + ' fill="none" stroke="' + HALO + '" stroke-width="' + fmt(haloWidth)
+        + '" stroke-opacity="' + HALO_OPACITY + '"' + dash + LINE_STYLE + "/>");
     }
-    over.push(shape + ' fill="' + fill + '" stroke="' + INK + '" stroke-width="' + fmt(p.strokeWidth ?? ICON_W) + '"' + LINE_STYLE + "/>");
+    over.push(shape + ' fill="' + fill + '" stroke="' + strokeColor + '" stroke-width="' + fmt(sw) + '"' + dash + LINE_STYLE + "/>");
   }
   return under.join("") + over.join("");
 }
 
-// Рамки в координатах 0..64. Пропорции по наказу № 140 (табл. 7): прямоугольник 1,5:1, ромб 1,44:1,44,
-// квадрат 1,1:1,1, четырёхлистник 1,44:1,44. Вариант "low" сдвинут вверх — место под амплификатор подвижности.
-const FRAMES = {
+// Прозрачная круглая рамка для отдельного оружия бойцов и отдельной техники/вооружения.
+const CIRCLE_FRAMES = {
+  normal: { cx: 32, cy: 32, r: 24.5, glyphScale: 0.84 },
+  low: { cx: 32, cy: 26, r: 21.5, glyphScale: 0.74 },
+};
+
+function equipmentCircleSvg(style, variant) {
+  const c = CIRCLE_FRAMES[variant] ?? CIRCLE_FRAMES.normal;
+  const dash = style.dashed ? ' stroke-dasharray="4 3"' : "";
+  const shape = '<circle cx="' + fmt(c.cx) + '" cy="' + fmt(c.cy) + '" r="' + fmt(c.r) + '"';
+  return shape + ' class="frame-halo" fill="none" stroke="' + HALO + '" stroke-width="' + fmt(CIRCLE_HALO_W)
+    + '" stroke-opacity="' + HALO_OPACITY + '"/>'
+    + shape + ' class="frame frame-' + style.frame + ' frame-circle" data-affiliation-fill="' + style.fill
+    + '" data-affiliation-color="' + style.stroke + '" fill="none" stroke="' + style.ink
+    + '" stroke-width="' + fmt(CIRCLE_W) + '"' + dash + "/>";
+}
+
+// Канонические рамки подразделений в координатах 0..64 (APP-6D / Наказ №140).
+// Варианты: normal, echelon (место сверху под эшелон без наезда на ромб), hq (место снизу под древко), hq_echelon (оба).
+const UNIT_FRAMES = {
   friendly: {
-    normal: { tag: "rect", a: { x: 6, y: 16, width: 52, height: 34.67 }, box: [6, 16, 58, 50.67] },
-    low: { tag: "rect", a: { x: 7, y: 10, width: 50, height: 33.33 }, box: [7, 10, 57, 43.33] },
+    normal: { tag: "rect", a: { x: 6, y: 15, width: 52, height: 34.67 }, top: 15, bottom: 49.67, cx: 32, cy: 32.33, w: 52, h: 34.67 },
+    echelon: { tag: "rect", a: { x: 7, y: 19, width: 50, height: 33.33 }, top: 19, bottom: 52.33, cx: 32, cy: 35.67, w: 50, h: 33.33 },
+    hq: { tag: "rect", a: { x: 9, y: 11, width: 46, height: 30.67 }, top: 11, bottom: 41.67, cx: 32, cy: 26.33, w: 46, h: 30.67 },
+    hq_echelon: { tag: "rect", a: { x: 10, y: 14.5, width: 44, height: 29.33 }, top: 14.5, bottom: 43.83, cx: 32, cy: 29.17, w: 44, h: 29.33 },
   },
   hostile: {
-    normal: { tag: "polygon", points: [[32, 5], [57, 32], [32, 59], [7, 32]], box: [19.5, 18.5, 44.5, 45.5] },
-    low: { tag: "polygon", points: [[32, 3.5], [53.5, 25], [32, 46.5], [10.5, 25]], box: [21.75, 14.25, 42.25, 35.75] },
+    normal: { tag: "polygon", points: [[32, 6], [58, 32], [32, 58], [6, 32]], top: 6, bottom: 58, cx: 32, cy: 32, dx: 26, dy: 26 },
+    echelon: { tag: "polygon", points: [[32, 13.5], [55, 36.5], [32, 59.5], [9, 36.5]], top: 13.5, bottom: 59.5, cx: 32, cy: 36.5, dx: 23, dy: 23 },
+    hq: { tag: "polygon", points: [[32, 6], [53, 27], [32, 48], [11, 27]], top: 6, bottom: 48, cx: 32, cy: 27, dx: 21, dy: 21 },
+    hq_echelon: { tag: "polygon", points: [[32, 13], [50, 31], [32, 49], [14, 31]], top: 13, bottom: 49, cx: 32, cy: 31, dx: 18, dy: 18 },
   },
   neutral: {
-    normal: { tag: "rect", a: { x: 12.5, y: 12.5, width: 39, height: 39 }, box: [12.5, 12.5, 51.5, 51.5] },
-    low: { tag: "rect", a: { x: 14.5, y: 7.5, width: 35, height: 35 }, box: [14.5, 7.5, 49.5, 42.5] },
+    normal: { tag: "rect", a: { x: 12.5, y: 12.5, width: 39, height: 39 }, top: 12.5, bottom: 51.5, cx: 32, cy: 32, w: 39, h: 39 },
+    echelon: { tag: "rect", a: { x: 14, y: 17, width: 36, height: 36 }, top: 17, bottom: 53, cx: 32, cy: 35, w: 36, h: 36 },
+    hq: { tag: "rect", a: { x: 14.5, y: 10, width: 35, height: 35 }, top: 10, bottom: 45, cx: 32, cy: 27.5, w: 35, h: 35 },
+    hq_echelon: { tag: "rect", a: { x: 16, y: 14.5, width: 32, height: 32 }, top: 14.5, bottom: 46.5, cx: 32, cy: 30.5, w: 32, h: 32 },
   },
   unknown: {
-    normal: { tag: "path", d: "M21.5 15.5 C8.5 15.5 8.5 32 21.5 32 C8.5 32 8.5 48.5 21.5 48.5 C21.5 61.5 42.5 61.5 42.5 48.5 C55.5 48.5 55.5 32 42.5 32 C55.5 32 55.5 15.5 42.5 15.5 C42.5 2.5 21.5 2.5 21.5 15.5 Z", box: [17, 15, 47, 49] },
-    low: { tag: "path", d: "M23 12.5 C12.5 12.5 12.5 25.5 23 25.5 C12.5 25.5 12.5 38.5 23 38.5 C23 49 41 49 41 38.5 C51.5 38.5 51.5 25.5 41 25.5 C51.5 25.5 51.5 12.5 41 12.5 C41 2 23 2 23 12.5 Z", box: [19.5, 11, 44.5, 39.5] },
+    normal: {
+      tag: "path",
+      d: "M21.5 15.5 C8.5 15.5 8.5 32 21.5 32 C8.5 32 8.5 48.5 21.5 48.5 C21.5 61.5 42.5 61.5 42.5 48.5 C55.5 48.5 55.5 32 42.5 32 C55.5 32 55.5 15.5 42.5 15.5 C42.5 2.5 21.5 2.5 21.5 15.5 Z",
+      top: 5.8, bottom: 58.2, cx: 32, cy: 32, w: 32, h: 32,
+    },
+    echelon: {
+      tag: "path",
+      d: "M23 22 C12 22 12 36 23 36 C12 36 12 50 23 50 C23 61 41 61 41 50 C52 50 52 36 41 36 C52 36 52 22 41 22 C41 11 23 11 23 22 Z",
+      top: 13.8, bottom: 58.2, cx: 32, cy: 36, w: 28, h: 28,
+    },
+    hq: {
+      tag: "path",
+      d: "M23.5 14.5 C13 14.5 13 27.5 23.5 27.5 C13 27.5 13 40.5 23.5 40.5 C23.5 51 40.5 51 40.5 40.5 C51 40.5 51 27.5 40.5 27.5 C51 27.5 51 14.5 40.5 14.5 C40.5 4 23.5 4 23.5 14.5 Z",
+      top: 6.5, bottom: 48.5, cx: 32, cy: 27.5, w: 26, h: 26,
+    },
+    hq_echelon: {
+      tag: "path",
+      d: "M24.5 20.5 C15 20.5 15 31.5 24.5 31.5 C15 31.5 15 42.5 24.5 42.5 C24.5 52 39.5 52 39.5 42.5 C49 42.5 49 31.5 39.5 31.5 C49 31.5 49 20.5 39.5 20.5 C39.5 11 24.5 11 24.5 20.5 Z",
+      top: 13.5, bottom: 49.5, cx: 32, cy: 31.5, w: 24, h: 24,
+    },
   },
 };
 
@@ -454,8 +548,8 @@ function frameShape(def) {
   return '<path d="' + def.d + '"';
 }
 
-function frameSvg(frame, style, variant) {
-  const def = FRAMES[frame][variant];
+function unitFrameSvg(frame, style, variant) {
+  const def = UNIT_FRAMES[frame][variant];
   const shape = frameShape(def);
   const dash = style.dashed ? ' stroke-dasharray="4 3"' : "";
   return shape + ' class="frame-halo" fill="none" stroke="' + HALO + '" stroke-width="' + fmt(FRAME_HALO_W)
@@ -464,127 +558,108 @@ function frameSvg(frame, style, variant) {
     + '" stroke="' + INK + '" stroke-width="' + fmt(FRAME_W) + '"' + dash + ' stroke-linejoin="round"/>';
 }
 
-/** Нижняя кромка рамки в точке x (для присоединения амплификатора подвижности). */
-function frameBottomAt(frame, variant, x) {
-  const def = FRAMES[frame][variant];
-  if (def.tag === "rect") return def.a.y + def.a.height;
-  if (frame === "hostile") {
-    const p = def.points; // [top, right, bottom, left]
-    const cx = p[0][0];
-    const halfW = p[1][0] - cx;
-    const t = Math.min(1, Math.abs(x - cx) / halfW);
-    return p[2][1] - t * (p[2][1] - p[1][1]);
-  }
-  // четырёхлистник: нижняя доля — круг радиуса ~ (низ - центр доли)
-  return variant === "low" ? 49 : 61.5;
-}
-
-function mobilitySvg(code, frame, variant) {
-  const stroke = 'fill="none" stroke="' + INK + '" stroke-width="2"' + LINE_STYLE;
-  const haloStroke = 'fill="none" stroke="' + HALO + '" stroke-width="4.6" stroke-opacity="' + HALO_OPACITY + '"' + LINE_STYLE;
-  const haloFill = 'fill="' + HALO + '" fill-opacity="' + HALO_OPACITY + '" stroke="' + HALO + '" stroke-width="4.6" stroke-opacity="' + HALO_OPACITY + '"' + LINE_STYLE;
-  const wheelFill = 'fill="' + HALO + '" stroke="' + INK + '" stroke-width="2"';
+/** Амплификатор подвижности под прозрачным кругом техники, в цвете принадлежности с белым ореолом. */
+function mobilitySvg(code, style) {
+  const inkStroke = 'fill="none" stroke="' + style.ink + '" stroke-width="2.1"' + LINE_STYLE;
+  const haloStroke = 'fill="none" stroke="' + HALO + '" stroke-width="4.5" stroke-opacity="' + HALO_OPACITY + '"' + LINE_STYLE;
   const cls = {
-    "33": "mobility mobility-tracked",
-    "31": "mobility mobility-wheeled mobility-wheeled-limited",
-    "32": "mobility mobility-wheeled mobility-wheeled-cross-country",
-    "34": "mobility mobility-wheeled-tracked",
-    "35": "mobility mobility-towed",
+    "31": "mobility-wheeled",
+    "32": "mobility-wheeled-xc",
+    "33": "mobility-tracked",
+    "34": "mobility-halftrack",
+    "35": "mobility-towed",
+    "36": "mobility-rail",
+    "37": "mobility-pack",
   }[code];
   if (!cls) return "";
-  // Верх амплификатора — сразу под самой нижней точкой рамки (с учётом ореола), но не ниже 54.5.
-  const lowest = frame === "hostile" ? FRAMES.hostile[variant].points[2][1]
-    : frame === "unknown" ? (variant === "low" ? 49 : 61.5)
-      : frameBottomAt(frame, variant, 32);
-  const top = Math.min(54.5, lowest + 4.2);
-  let body = "";
-  let under = "";
-  let attachX = [32];
+  const yBar = 50.5;
+  const yWheel = 55;
+  const under = [];
+  const over = [];
+  const add = (shape) => {
+    under.push(shape + " " + haloStroke + "/>");
+    over.push(shape + " " + inkStroke + "/>");
+  };
+
   if (code === "33") {
-    const d = '<rect x="19" y="' + fmt(top) + '" width="26" height="8" rx="4"';
-    under = d + " " + haloFill + "/>";
-    body = d + ' fill="none" stroke="' + INK + '" stroke-width="2"/>';
-  } else if (code === "31" || code === "35") {
-    const r = 3.6;
-    const cy = top + r;
-    const wheels = [25.5, 38.5];
-    attachX = wheels;
-    const line = code === "31"
-      ? '<path d="M' + fmt(wheels[0]) + " " + fmt(top) + " H" + fmt(wheels[1]) + '"'
-      : '<path d="M' + fmt(wheels[0] + r) + " " + fmt(cy) + " H" + fmt(wheels[1] - r) + '"';
-    under = line + " " + haloStroke + "/>" + wheels.map((x) => '<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" ' + haloFill + "/>").join("");
-    body = line + " " + stroke + "/>" + wheels.map((x) => '<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" ' + wheelFill + "/>").join("");
+    add('<rect x="15" y="50.5" width="34" height="7.5" rx="3.75"');
+  } else if (code === "31") {
+    add('<line x1="17" y1="' + fmt(yBar) + '" x2="47" y2="' + fmt(yBar) + '"');
+    for (const cx of [21.5, 42.5]) add('<circle cx="' + fmt(cx) + '" cy="' + fmt(yWheel) + '" r="3.2"');
   } else if (code === "32") {
-    const r = 3.4;
-    const cy = top + r;
-    const wheels = [22.5, 32, 41.5];
-    under = wheels.map((x) => '<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" ' + haloFill + "/>").join("");
-    body = wheels.map((x) => '<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" ' + wheelFill + "/>").join("");
+    add('<line x1="15" y1="' + fmt(yBar) + '" x2="49" y2="' + fmt(yBar) + '"');
+    for (const cx of [19.5, 32, 44.5]) add('<circle cx="' + fmt(cx) + '" cy="' + fmt(yWheel) + '" r="3.2"');
   } else if (code === "34") {
-    const d = '<rect x="25" y="' + fmt(top) + '" width="22" height="8" rx="4"';
-    under = d + " " + haloFill + '/><circle cx="20" cy="' + fmt(top + 4) + '" r="3.4" ' + haloFill + "/>";
-    body = d + ' fill="none" stroke="' + INK + '" stroke-width="2"/><circle cx="20" cy="' + fmt(top + 4) + '" r="3.4" ' + wheelFill + "/>";
+    add('<circle cx="17.5" cy="54.2" r="3.2"');
+    add('<rect x="23" y="50.8" width="26" height="6.8" rx="3.4"');
+  } else if (code === "35") {
+    add('<line x1="20.5" y1="54" x2="43.5" y2="54"');
+    for (const cx of [17, 47]) add('<circle cx="' + fmt(cx) + '" cy="54" r="3.3"');
+  } else if (code === "36") {
+    add('<line x1="14" y1="' + fmt(yBar) + '" x2="50" y2="' + fmt(yBar) + '"');
+    for (const cx of [18, 24.5, 39.5, 46]) add('<circle cx="' + fmt(cx) + '" cy="' + fmt(yWheel) + '" r="2.7"');
+  } else if (code === "37") {
+    add('<polyline points="20,57 26,50.5 32,57 38,50.5 44,57"');
   }
-  // стойки, присоединяющие амплификатор к нижней кромке рамки
-  let stems = "";
-  let stemsUnder = "";
-  for (const x of attachX) {
-    const yb = frameBottomAt(frame, variant, x);
-    if (top - yb > 0.3) {
-      const l = '<line x1="' + fmt(x) + '" y1="' + fmt(yb - 0.6) + '" x2="' + fmt(x) + '" y2="' + fmt(top + 0.4) + '"';
-      stemsUnder += l + " " + haloStroke + "/>";
-      stems += l + ' stroke="' + INK + '" stroke-width="2" stroke-linecap="butt"/>';
-    }
-  }
-  return '<g class="' + cls + '">' + stemsUnder + under + stems + body + "</g>";
+  return '<g class="mobility ' + cls + '" data-mobility="' + code + '">' + under.join("") + over.join("") + "</g>";
 }
 
 function statusOverlaySvg(status) {
-  if (status === "3") return '<g class="status status-damaged"><line x1="14" y1="50" x2="50" y2="14" stroke="' + HALO + '" stroke-width="5.5" stroke-opacity="' + HALO_OPACITY + '"/><line x1="14" y1="50" x2="50" y2="14" stroke="#B36B00" stroke-width="2.8" stroke-linecap="round"/></g>';
-  if (status === "4") return '<g class="status status-destroyed"><g stroke="' + HALO + '" stroke-width="6.5" stroke-opacity="' + HALO_OPACITY + '" stroke-linecap="round"><line x1="12" y1="12" x2="52" y2="52"/><line x1="52" y1="12" x2="12" y2="52"/></g><g stroke="#990000" stroke-width="3.2" stroke-linecap="round"><line x1="12" y1="12" x2="52" y2="52"/><line x1="52" y1="12" x2="12" y2="52"/></g></g>';
-  if (status === "1") return '<rect class="status status-planned" x="8" y="16" width="48" height="32" fill="none" stroke="' + INK + '" stroke-width="1.5" stroke-dasharray="3 3"/>';
+  if (status === "4") {
+    return '<g class="status-destroyed" stroke="#CC1111" stroke-width="3" stroke-linecap="round">'
+      + '<line x1="10" y1="10" x2="54" y2="54" stroke="' + HALO + '" stroke-width="5.6" stroke-opacity="' + HALO_OPACITY + '"/>'
+      + '<line x1="54" y1="10" x2="10" y2="54" stroke="' + HALO + '" stroke-width="5.6" stroke-opacity="' + HALO_OPACITY + '"/>'
+      + '<line x1="10" y1="10" x2="54" y2="54"/><line x1="54" y1="10" x2="10" y2="54"/></g>';
+  }
   return "";
 }
 
-/** Маркер ранения / TCCC: wounded (жёлтая полоса), critical (красный крест), kia (чёрный X). Верхний правый угол. */
 function woundMarkerSvg(level) {
-  if (!level) return "";
+  if (!level || level === "none") return "";
   if (level === "kia") {
-    return '<g class="marker marker-kia" data-marker="kia" stroke-linecap="round"><g stroke="' + HALO + '" stroke-width="6"><line x1="50.5" y1="2.5" x2="61.5" y2="13.5"/><line x1="61.5" y1="2.5" x2="50.5" y2="13.5"/></g><g stroke="' + INK + '" stroke-width="3"><line x1="50.5" y1="2.5" x2="61.5" y2="13.5"/><line x1="61.5" y1="2.5" x2="50.5" y2="13.5"/></g></g>';
+    return '<g class="marker marker-kia" data-marker="kia" stroke-linecap="round">'
+      + '<line x1="48" y1="5" x2="59" y2="16" stroke="' + HALO + '" stroke-width="5"/>'
+      + '<line x1="59" y1="5" x2="48" y2="16" stroke="' + HALO + '" stroke-width="5"/>'
+      + '<line x1="48" y1="5" x2="59" y2="16" stroke="' + INK + '" stroke-width="2.6"/>'
+      + '<line x1="59" y1="5" x2="48" y2="16" stroke="' + INK + '" stroke-width="2.6"/></g>';
   }
   if (level === "critical") {
-    return '<g class="marker marker-critical" data-marker="critical"><rect x="49" y="1" width="14" height="14" rx="1.5" fill="#FFFFFF" stroke="' + HALO + '" stroke-width="3.5" stroke-opacity="' + HALO_OPACITY + '"/><rect x="49" y="1" width="14" height="14" rx="1.5" fill="#FFFFFF" stroke="#990000" stroke-width="1.6"/><path d="M56 3.5 v9 M51.5 8 h9" stroke="#D00000" stroke-width="3" stroke-linecap="butt"/></g>';
+    return '<g class="marker marker-critical" data-marker="critical">'
+      + '<rect x="46" y="4" width="14" height="14" rx="2.5" fill="' + HALO + '" stroke="#CC1111" stroke-width="1.8"/>'
+      + '<path d="M53 7 V15 M49 11 H57" stroke="#CC1111" stroke-width="2.4" stroke-linecap="round"/></g>';
   }
-  return '<g class="marker marker-wounded" data-marker="wounded"><rect x="48.5" y="3" width="14.5" height="8" rx="1.5" fill="#FFD24D" stroke="' + HALO + '" stroke-width="3.5" stroke-opacity="' + HALO_OPACITY + '"/><rect x="48.5" y="3" width="14.5" height="8" rx="1.5" fill="#FFD24D" stroke="#6B5400" stroke-width="1.4"/></g>';
+  return '<g class="marker marker-wounded" data-marker="wounded">'
+    + '<rect x="45" y="6" width="15" height="7" rx="2" fill="#F59E0B" stroke="' + INK + '" stroke-width="1.3"/></g>';
 }
 
-/** Маркер медика: красный крест на белом квадрате. Верхний левый угол. */
 function medicMarkerSvg() {
-  return '<g class="marker marker-medic" data-marker="medic"><rect x="1" y="1" width="14" height="14" rx="1.5" fill="#FFFFFF" stroke="' + HALO + '" stroke-width="3.5" stroke-opacity="' + HALO_OPACITY + '"/><rect x="1" y="1" width="14" height="14" rx="1.5" fill="#FFFFFF" stroke="#990000" stroke-width="1.6"/><path d="M8 3.5 v9 M3.5 8 h9" stroke="#D00000" stroke-width="2.8" stroke-linecap="butt"/></g>';
+  return '<g class="marker marker-medic" data-marker="medic">'
+    + '<rect x="4" y="4" width="14" height="14" rx="2.5" fill="' + HALO + '" stroke="#CC1111" stroke-width="1.8"/>'
+    + '<path d="M11 7 V15 M7 11 H15" stroke="#CC1111" stroke-width="2.4" stroke-linecap="round"/></g>';
 }
 
 function woundLevelOf(soldier, opts) {
-  if (opts.woundMarker === false) return null;
-  if (typeof opts.woundMarker === "string") return opts.woundMarker === "none" ? null : opts.woundMarker;
-  const st = soldier && soldier.statuses ? soldier.statuses : {};
-  const cs = soldier?.casualtyStatus ?? st.casualtyStatus;
-  if (cs === "dead" || cs === "kia" || soldier?.kia === true) return "kia";
-  const wl = soldier?.woundLevel ?? st.woundLevel ?? "none";
-  if (wl === "severe" || wl === "critical" || cs === "wounded_incapacitated") return "critical";
-  if (wl === "light" || wl === "moderate" || (typeof cs === "string" && cs.startsWith("wounded"))) return "wounded";
-  return null;
+  if (opts.woundMarker !== undefined) return opts.woundMarker === false ? "none" : String(opts.woundMarker);
+  if (!soldier || typeof soldier !== "object") return "none";
+  const st = soldier.statuses;
+  if (!st || typeof st !== "object") return "none";
+  if (st.casualtyStatus === "dead" || st.casualtyStatus === "kia" || st.alive === false) return "kia";
+  const wl = st.woundLevel;
+  if (wl === "severe" || wl === "critical" || st.tccc === "urgent") return "critical";
+  if (wl === "light" || wl === "moderate" || wl === "wounded") return "wounded";
+  return "none";
 }
 
 function isMedicOf(soldier, opts) {
-  if (typeof opts.medic === "boolean") return opts.medic;
+  if (opts.medic !== undefined) return Boolean(opts.medic);
   if (!soldier || typeof soldier !== "object") return false;
-  return soldier.isMedic === true || soldier.isPlatoonMedic === true || soldier.billetId === "platoon_medic"
-    || soldier.role === "medic";
+  if (soldier.isMedic === true) return true;
+  return typeof soldier.billetId === "string" && /medic/i.test(soldier.billetId);
 }
 
 function svgOpen(size, attrs) {
-  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + fmt(size) + '" height="' + fmt(size)
-    + '" viewBox="0 0 64 64"' + attrs + ' role="img" shape-rendering="geometricPrecision">';
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="' + fmt(size) + '" height="' + fmt(size)
+    + '" role="img"' + attrs + ">";
 }
 
 function checkSize(opts) {
@@ -594,67 +669,43 @@ function checkSize(opts) {
 }
 
 function checkHeading(heading) {
-  if (typeof heading !== "number" || !Number.isFinite(heading)) throw new TypeError("headingDeg must be a finite number");
-  return ((heading % 360) + 360) % 360;
+  const h = heading ?? 0;
+  if (typeof h !== "number" || !Number.isFinite(h)) throw new RangeError("headingDeg must be a finite number");
+  return h;
 }
 
-/** Масштаб значка, чтобы он вписался в безопасную область рамки (с полями). */
-function fitScale(prims, box, pad) {
-  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  const add = (x, y) => { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); };
-  for (const p of prims) {
-    if (p.type === "line") { add(p.x1, p.y1); add(p.x2, p.y2); }
-    else if (p.type === "circle") { add(p.cx - p.r, p.cy - p.r); add(p.cx + p.r, p.cy + p.r); }
-    else if (p.type === "rect") { add(p.x, p.y); add(p.x + p.width, p.y + p.height); }
-    else if (p.type === "polygon" || p.type === "polyline") for (const q of p.points) add(q[0], q[1]);
-    else if (p.type === "path") {
-      const nums = (p.d.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
-      for (let i = 0; i + 1 < nums.length; i += 2) add(nums[i], nums[i + 1]);
-    }
-  }
-  if (!Number.isFinite(minX)) return { scale: 1, cx: 32, cy: 32 };
-  const w = Math.max(1, maxX - minX) + ICON_W;
-  const h = Math.max(1, maxY - minY) + ICON_W;
-  const bw = box[2] - box[0] - pad * 2;
-  const bh = box[3] - box[1] - pad * 2;
-  return { scale: Math.min(bw / w, bh / h, 1.05), cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 };
-}
-
-function renderSymbol(symbol, opts, markers) {
+function renderEquipmentOrWeapon(symbol, opts, markers) {
   const size = checkSize(opts);
-  const h = checkHeading(opts.headingDeg ?? 0);
-  const aff = normalizeAffiliation(opts.affiliation ?? symbol.affiliation);
+  const h = checkHeading(opts.headingDeg);
+  const aff = symbol.affiliation;
   const style = AFFILIATION_TABLE[aff];
-  const frameDefault = symbol.kind === "control_measure" ? false : true;
-  const frameOn = opts.showFrame ?? frameDefault;
-  const showMobility = opts.showMobility ?? (symbol.mobilityCode !== "00");
-  const mobilityOn = showMobility && symbol.mobilityCode !== "00" && Boolean(MOBILITY_CODES[symbol.mobilityCode]) && symbol.mobilityCode !== "00";
+  const specFrame = symbol.geometrySpec && symbol.geometrySpec.frame;
+  const frameOn = opts.showFrame ?? (specFrame !== "none");
+  const mobilityOn = (opts.showMobility ?? (symbol.mobilityCode && symbol.mobilityCode !== "00")) && symbol.mobilityCode !== "00";
   const status = statusDigit(opts.status ?? "present");
   const sidc = buildSidc({
     affiliation: aff, symbolSet: symbol.symbolSet, entityCode: symbol.entityCode,
     mobilityCode: symbol.mobilityCode, status: opts.status ?? "present",
   });
   const variant = mobilityOn && frameOn ? "low" : "normal";
+  const haloOn = opts.halo ?? true;
   const parts = [];
   parts.push(svgOpen(size, ' data-symbol-id="' + escapeXml(symbol.symbolId) + '" data-sidc="' + sidc
     + '" data-affiliation="' + aff + '"'));
   parts.push("<title>" + escapeXml(opts.label ?? symbol.labelRu ?? symbol.symbolId) + "</title>");
-  if (frameOn) parts.push(frameSvg(style.frame, style, variant));
+  if (frameOn) parts.push(equipmentCircleSvg(style, variant));
   const prims = (symbol.geometry && symbol.geometry.primitives) || [];
-  const glyph = glyphSvg(prims, !frameOn);
-  let transform;
+  const glyph = glyphSvg(prims, { halo: haloOn, strokeColor: style.ink, strokeWidth: ICON_W, haloWidth: ICON_HALO_W });
   const rot = h === 0 ? "" : " rotate(" + fmt(h) + ")";
+  let transform;
   if (frameOn) {
-    const box = FRAMES[style.frame][variant].box;
-    const fit = fitScale(prims, box, style.frame === "friendly" ? 1.4 : 1.0);
-    const tx = (box[0] + box[2]) / 2;
-    const ty = (box[1] + box[3]) / 2;
-    transform = "translate(" + fmt(tx) + " " + fmt(ty) + ")" + rot + " scale(" + fmt(fit.scale) + ") translate(" + fmt(-fit.cx) + " " + fmt(-fit.cy) + ")";
+    const c = CIRCLE_FRAMES[variant];
+    transform = "translate(" + fmt(c.cx) + " " + fmt(c.cy) + ")" + rot + " scale(" + fmt(c.glyphScale) + ") translate(-32 -32)";
   } else {
     transform = "translate(32 32)" + rot + " scale(0.92) translate(-32 -32)";
   }
   parts.push('<g class="glyph" transform="' + transform + '">' + glyph + "</g>");
-  if (mobilityOn) parts.push(mobilitySvg(symbol.mobilityCode, frameOn ? style.frame : "friendly", variant));
+  if (mobilityOn) parts.push(mobilitySvg(symbol.mobilityCode, style));
   parts.push(statusOverlaySvg(status));
   for (const m of markers) parts.push(m);
   parts.push("</svg>");
@@ -662,132 +713,193 @@ function renderSymbol(symbol, opts, markers) {
 }
 
 /**
- * SVG знака бойца. soldier — объект бойца из soldier_model.js (или weaponId строкой).
+ * SVG знака бойца в прозрачном круге цвета принадлежности.
  * Знак берётся из оружия в руках: currentWeapon / weaponId / equipment.primaryWeapon / mapSymbol.weaponId.
- * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame = true, woundMarker, medic, status }
+ * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame = true, woundMarker, medic, status, halo = true }
  * В SVG не попадают имя, фамилия, позывной и портрет.
  */
 export function renderSoldierSvg(soldier, opts = {}) {
   opts = opts ?? {};
-  let ref = soldier;
-  if (soldier && typeof soldier === "object" && !weaponIdFromObject(soldier)) {
-    const cls = soldier.weaponClass ?? soldier.mapSymbol?.weaponClass;
-    if (cls) ref = { weaponClass: cls };
-    else ref = "rifle";
-  }
   const side = opts.affiliation ?? opts.side ?? (soldier && typeof soldier === "object" ? soldier.side : undefined);
-  const symbol = resolveWeaponSymbol(ref, { affiliation: side, status: opts.status });
+  const symbol = resolveWeaponSymbol(soldier, { affiliation: side });
   const markers = [];
-  const wl = soldier && typeof soldier === "object" ? woundLevelOf(soldier, opts) : (opts.woundMarker && opts.woundMarker !== "none" ? opts.woundMarker : null);
-  if (wl) markers.push(woundMarkerSvg(wl));
-  if (soldier && typeof soldier === "object" ? isMedicOf(soldier, opts) : opts.medic === true) markers.push(medicMarkerSvg());
-  const heading = opts.headingDeg ?? soldier?.physics?.pose?.headingDeg ?? 0;
-  return renderSymbol(symbol, { ...opts, affiliation: symbol.affiliation, headingDeg: heading }, markers);
+  const wl = woundLevelOf(soldier, opts);
+  if (wl !== "none") markers.push(woundMarkerSvg(wl));
+  if (isMedicOf(soldier, opts)) markers.push(medicMarkerSvg());
+  const label = opts.label ?? symbol.labelRu;
+  return renderEquipmentOrWeapon(symbol, { ...opts, label, showMobility: false }, markers);
 }
 
 /**
- * SVG знака техники / тяжёлого вооружения.
- * vehicle: объект физмодели (profileId, mapSymbol) или строка класса / профиля.
- * opts: { affiliation | side, size = 64, headingDeg, label, showFrame, showMobility, status }
+ * SVG знака техники или тяжёлого вооружения в прозрачном круге цвета принадлежности
+ * с амплификатором подвижности снизу.
+ * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame, showMobility, status, halo = true }
  */
 export function renderVehicleSvg(vehicle, opts = {}) {
   opts = opts ?? {};
   const side = opts.affiliation ?? opts.side ?? (vehicle && typeof vehicle === "object" ? vehicle.side : undefined);
-  const symbol = resolveEquipmentSymbol(vehicle, { affiliation: side, status: opts.status, mobilityCode: opts.mobilityCode });
-  const heading = opts.headingDeg ?? vehicle?.pose?.headingDeg ?? 0;
-  return renderSymbol(symbol, { ...opts, affiliation: symbol.affiliation, headingDeg: heading }, []);
+  const symbol = resolveEquipmentSymbol(vehicle, { affiliation: side, status: opts.status });
+  const label = opts.label ?? symbol.labelRu;
+  return renderEquipmentOrWeapon(symbol, { ...opts, label }, []);
 }
 
-// ---------- Значки подразделений (координаты 0..64) ----------
+// ---------- Значки подразделений (канонические рамки APP-6D, координаты 0..64) ----------
 
-function unitIconPrims(unitClass, box) {
-  const [x0, y0, x1, y1] = box;
-  const cx = (x0 + x1) / 2;
-  const cy = (y0 + y1) / 2;
-  const w = x1 - x0;
-  const h = y1 - y0;
-  const oval = (rx, ry) => ({ type: "path", d: "M" + fmt(cx - rx) + " " + fmt(cy) + " A" + fmt(rx) + " " + fmt(ry) + " 0 1 1 " + fmt(cx + rx) + " " + fmt(cy)
-    + " A" + fmt(rx) + " " + fmt(ry) + " 0 1 1 " + fmt(cx - rx) + " " + fmt(cy) + " Z" });
+/** Горизонтальный вытянутый овал-стадион бронетехники (ширина ~2.4x высоты — никогда не круг!). */
+function armorStadium(cx, cy, halfW, halfH) {
+  const r = halfH;
+  const straight = Math.max(1, halfW - r);
+  const xL = cx - straight;
+  const xR = cx + straight;
+  const yT = cy - r;
+  const yB = cy + r;
+  return {
+    type: "path",
+    d: "M" + fmt(xL) + " " + fmt(yT) + " L" + fmt(xR) + " " + fmt(yT)
+      + " A" + fmt(r) + " " + fmt(r) + " 0 0 1 " + fmt(xR) + " " + fmt(yB)
+      + " L" + fmt(xL) + " " + fmt(yB)
+      + " A" + fmt(r) + " " + fmt(r) + " 0 0 1 " + fmt(xL) + " " + fmt(yT) + " Z",
+    fill: "none",
+  };
+}
+
+function unitIconPrims(unitClass, frame, def) {
+  const cx = def.cx;
+  const cy = def.cy;
+  const isDiamond = frame === "hostile";
+  // Опорный прямоугольник для диагоналей (в ромбе — середины сторон; в прямоугольнике — углы рамки).
+  let x0, y0, x1, y1, w, h;
+  if (isDiamond) {
+    x0 = cx - def.dx * 0.5;
+    x1 = cx + def.dx * 0.5;
+    y0 = cy - def.dy * 0.5;
+    y1 = cy + def.dy * 0.5;
+    w = def.dx;
+    h = def.dy;
+  } else {
+    w = def.w;
+    h = def.h;
+    x0 = cx - w / 2;
+    x1 = cx + w / 2;
+    y0 = cy - h / 2;
+    y1 = cy + h / 2;
+  }
+
+  // Вытянутый овал бронетехники: отношение ширины к высоте ~2.45:1 во всех рамках, включая ромб РФ.
+  const armorHW = isDiamond ? def.dx * 0.55 : (frame === "friendly" ? w * 0.34 : w * 0.36);
+  const armorHH = isDiamond ? def.dy * 0.22 : (frame === "friendly" ? h * 0.21 : h * 0.155);
+
   switch (unitClass) {
-    case "infantry": return [{ type: "line", x1: x0, y1: y0, x2: x1, y2: y1 }, { type: "line", x1: x0, y1: y1, x2: x1, y2: y0 }];
-    case "mechanized": return [oval(w / 2, h * 0.36), { type: "line", x1: x0, y1: y0, x2: x1, y2: y1 }, { type: "line", x1: x0, y1: y1, x2: x1, y2: y0 }];
-    case "armor": return [oval(w / 2, h * 0.34)];
-    case "artillery": return [{ type: "circle", cx, cy, r: Math.min(w, h) * 0.2, fill: "ink" }];
-    case "self_propelled_artillery": return [oval(w / 2, h * 0.34), { type: "circle", cx, cy, r: Math.min(w, h) * 0.17, fill: "ink" }];
-    case "mortar": {
-      const r = h * 0.13;
-      const ccy = y1 - r - 0.5;
+    case "infantry":
       return [
-        { type: "line", x1: cx, y1: y0 + h * 0.2, x2: cx, y2: ccy - r },
-        { type: "polygon", points: [[cx, y0], [cx - w * 0.13, y0 + h * 0.22], [cx + w * 0.13, y0 + h * 0.22]], fill: "ink" },
-        { type: "circle", cx, cy: ccy, r },
+        { type: "line", x1: x0, y1: y0, x2: x1, y2: y1 },
+        { type: "line", x1: x0, y1: y1, x2: x1, y2: y0 },
+      ];
+    case "mechanized":
+      return [
+        armorStadium(cx, cy, armorHW, armorHH),
+        { type: "line", x1: x0, y1: y0, x2: x1, y2: y1 },
+        { type: "line", x1: x0, y1: y1, x2: x1, y2: y0 },
+      ];
+    case "armor":
+      return [armorStadium(cx, cy, armorHW, armorHH)];
+    case "artillery":
+      return [{ type: "circle", cx, cy, r: Math.min(w, h) * (isDiamond ? 0.2 : 0.19), fill: "ink" }];
+    case "self_propelled_artillery":
+      return [
+        armorStadium(cx, cy, armorHW, armorHH),
+        { type: "circle", cx, cy, r: armorHH * 0.62, fill: "ink" },
+      ];
+    case "mortar": {
+      const span = isDiamond ? def.dy * 0.92 : h * 0.72;
+      const topY = cy - span * 0.48;
+      const r = span * 0.15;
+      const ccy = cy + span * 0.48 - r;
+      const aw = span * 0.2;
+      return [
+        { type: "line", x1: cx, y1: topY, x2: cx, y2: ccy - r },
+        { type: "polyline", points: [[cx - aw, topY + aw], [cx, topY], [cx + aw, topY + aw]] },
+        { type: "circle", cx, cy: ccy, r, fill: "none" },
       ];
     }
-    case "reconnaissance": return [{ type: "line", x1: x0, y1: y1, x2: x1, y2: y0 }];
-    case "atgm": return [{ type: "polyline", points: [[x0 + w * 0.06, y1], [cx, y0 + h * 0.04], [x1 - w * 0.06, y1]] }];
+    case "reconnaissance":
+      return [{ type: "line", x1: x0, y1: y1, x2: x1, y2: y0 }];
+    case "atgm": {
+      if (isDiamond) {
+        return [{ type: "polyline", points: [[cx - def.dx * 0.5, cy + def.dy * 0.5], [cx, def.top + 1], [cx + def.dx * 0.5, cy + def.dy * 0.5]] }];
+      }
+      return [{ type: "polyline", points: [[x0 + 1, y1], [cx, y0 + 1], [x1 - 1, y1]] }];
+    }
     case "air_defense": {
-      const b = y1 - h * 0.04;
-      const l = x0 + w * 0.1;
-      const r = x1 - w * 0.1;
-      const t = y0 + h * 0.06;
+      if (isDiamond) {
+        const yBase = cy + def.dy * 0.5;
+        const xL = cx - def.dx * 0.5;
+        const xR = cx + def.dx * 0.5;
+        return [
+          { type: "path", d: "M" + fmt(xL) + " " + fmt(yBase) + " C" + fmt(xL) + " " + fmt(cy - def.dy * 0.08) + " " + fmt(xR) + " " + fmt(cy - def.dy * 0.08) + " " + fmt(xR) + " " + fmt(yBase), fill: "none" },
+        ];
+      }
       return [
-        { type: "line", x1: x0, y1: b, x2: x1, y2: b },
-        { type: "path", d: "M" + fmt(l) + " " + fmt(b) + " L" + fmt(l) + " " + fmt(cy + h * 0.05)
-          + " C" + fmt(l) + " " + fmt(t) + " " + fmt(r) + " " + fmt(t) + " " + fmt(r) + " " + fmt(cy + h * 0.05)
-          + " L" + fmt(r) + " " + fmt(b) },
+        { type: "path", d: "M" + fmt(x0) + " " + fmt(y1) + " C" + fmt(x0) + " " + fmt(cy - h * 0.1) + " " + fmt(x1) + " " + fmt(cy - h * 0.1) + " " + fmt(x1) + " " + fmt(y1), fill: "none" },
       ];
     }
     case "logistics": {
-      const l = x0 + w * 0.22;
-      const r = x1 - w * 0.22;
-      const t = y0 + h * 0.08;
-      const b = y1 - h * 0.06;
+      // Канонический знак Transportation APP-6D: колесо со спицами.
+      const r = Math.min(w, h) * (isDiamond ? 0.34 : 0.3);
+      const dx60 = r * 0.866;
+      const dy60 = r * 0.5;
       return [
-        { type: "line", x1: l, y1: t, x2: l, y2: b },
-        { type: "line", x1: r, y1: t, x2: r, y2: b },
-        { type: "line", x1: l, y1: b, x2: r, y2: b },
-        { type: "path", d: "M" + fmt(l) + " " + fmt(t + h * 0.12) + " Q" + fmt(cx) + " " + fmt(t + h * 0.62) + " " + fmt(r) + " " + fmt(t + h * 0.12) },
+        { type: "circle", cx, cy, r, fill: "none" },
+        { type: "line", x1: cx, y1: cy - r, x2: cx, y2: cy + r },
+        { type: "line", x1: cx - dx60, y1: cy - dy60, x2: cx + dx60, y2: cy + dy60 },
+        { type: "line", x1: cx - dx60, y1: cy + dy60, x2: cx + dx60, y2: cy - dy60 },
       ];
     }
-    default: return [{ type: "line", x1: x0, y1: y0, x2: x1, y2: y1 }, { type: "line", x1: x0, y1: y1, x2: x1, y2: y0 }];
+    default:
+      return [
+        { type: "line", x1: x0, y1: y0, x2: x1, y2: y1 },
+        { type: "line", x1: x0, y1: y1, x2: x1, y2: y0 },
+      ];
   }
 }
 
 function echelonSvg(ech, frame, variant) {
   if (!ech) return "";
   const e = SYMBOLS.echelons[ech];
-  const def = FRAMES[frame][variant];
-  const top = def.box[1];
+  const def = UNIT_FRAMES[frame][variant];
+  const top = def.top;
   const cx = 32;
   const haloS = ' stroke="' + HALO + '" stroke-width="4.4" stroke-opacity="' + HALO_OPACITY + '" stroke-linecap="round"';
-  const inkS = ' stroke="' + INK + '" stroke-width="2.2" stroke-linecap="round"';
+  const inkS = ' stroke="' + INK + '" stroke-width="2.3" stroke-linecap="round"';
   const out = ['<g class="echelon echelon-' + ech + '" data-echelon="' + ech + '">'];
   if (e.kind === "dots") {
-    const r = 2.3;
-    const step = 6;
-    const cy = Math.max(r + 1.6, top - r - 2.2);
+    const r = 2.4;
+    const step = 6.4;
+    const cy = Math.max(r + 1.4, top - r - 2.6);
     for (let i = 0; i < e.n; i++) {
       const x = cx + (i - (e.n - 1) / 2) * step;
       out.push('<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r + 1.3) + '" fill="' + HALO + '" fill-opacity="' + HALO_OPACITY + '"/>');
       out.push('<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="' + INK + '"/>');
     }
   } else if (e.kind === "team") {
-    const r = 2.8;
-    const cy = Math.max(r + 1.6, top - r - 2);
-    out.push('<circle cx="' + cx + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="' + HALO + '"' + haloS + "/>");
+    const r = 3.1;
+    const cy = Math.max(r + 1.6, top - r - 2.8);
+    out.push('<circle cx="' + cx + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="none"' + haloS + "/>");
+    out.push('<line x1="' + fmt(cx - 4) + '" y1="' + fmt(cy + 4) + '" x2="' + fmt(cx + 4) + '" y2="' + fmt(cy - 4) + '"' + haloS + "/>");
     out.push('<circle cx="' + cx + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="none"' + inkS + "/>");
-    out.push('<line x1="' + fmt(cx - 3.6) + '" y1="' + fmt(cy + 3.6) + '" x2="' + fmt(cx + 3.6) + '" y2="' + fmt(cy - 3.6) + '"' + haloS + "/>");
-    out.push('<line x1="' + fmt(cx - 3.6) + '" y1="' + fmt(cy + 3.6) + '" x2="' + fmt(cx + 3.6) + '" y2="' + fmt(cy - 3.6) + '"' + inkS + "/>");
+    out.push('<line x1="' + fmt(cx - 4) + '" y1="' + fmt(cy + 4) + '" x2="' + fmt(cx + 4) + '" y2="' + fmt(cy - 4) + '"' + inkS + "/>");
   } else if (e.kind === "x") {
-    const yb = top - 1.4;
-    const yt = Math.max(1.2, yb - 6.5);
-    const d = '<path d="M' + fmt(cx - 3) + " " + fmt(yt) + " L" + fmt(cx + 3) + " " + fmt(yb) + " M" + fmt(cx + 3) + " " + fmt(yt) + " L" + fmt(cx - 3) + " " + fmt(yb) + '"';
+    const yb = top - 2.2;
+    const yt = Math.max(1.5, yb - 7.6);
+    const hw = 3.8;
+    const d = '<path d="M' + fmt(cx - hw) + " " + fmt(yt) + " L" + fmt(cx + hw) + " " + fmt(yb)
+      + " M" + fmt(cx + hw) + " " + fmt(yt) + " L" + fmt(cx - hw) + " " + fmt(yb) + '"';
     out.push(d + ' fill="none"' + haloS + "/>");
-    out.push(d + ' fill="none"' + inkS + "/>");
+    out.push(d + ' fill="none" stroke="' + INK + '" stroke-width="2.5" stroke-linecap="round"/>');
   } else {
-    const step = 3.6;
-    const yb = top - 1.2;
-    const yt = Math.max(1, yb - 7);
+    const step = 4.2;
+    const yb = top - 2.2;
+    const yt = Math.max(1.5, yb - 7.6);
     for (let i = 0; i < e.n; i++) {
       const x = cx + (i - (e.n - 1) / 2) * step;
       out.push('<line x1="' + fmt(x) + '" y1="' + fmt(yt) + '" x2="' + fmt(x) + '" y2="' + fmt(yb) + '"' + haloS + "/>");
@@ -801,22 +913,22 @@ function echelonSvg(ech, frame, variant) {
   return out.join("");
 }
 
-/** Древко штаба: вертикальная линия вниз от левого нижнего угла рамки. */
+/** Древко штаба: вертикальная линия вниз от левого угла рамки. */
 function hqStaffSvg(frame, variant) {
-  const def = FRAMES[frame][variant];
+  const def = UNIT_FRAMES[frame][variant];
   let x;
   let y;
   if (def.tag === "rect") { x = def.a.x; y = def.a.y + def.a.height; }
   else if (frame === "hostile") { x = def.points[3][0]; y = def.points[3][1]; }
-  else { x = 21.5; y = variant === "low" ? 38.5 : 48.5; }
-  const y2 = Math.min(63, y + 15);
+  else { x = def.cx - def.w * 0.45; y = def.cy + def.h * 0.35; }
+  const y2 = 62;
   const l = '<line x1="' + fmt(x) + '" y1="' + fmt(y - 0.5) + '" x2="' + fmt(x) + '" y2="' + fmt(y2) + '"';
-  return '<g class="hq-staff" data-hq="true">' + l + ' stroke="' + HALO + '" stroke-width="5" stroke-opacity="' + HALO_OPACITY + '"/>'
+  return '<g class="hq-staff" data-hq="true">' + l + ' stroke="' + HALO + '" stroke-width="4.8" stroke-opacity="' + HALO_OPACITY + '"/>'
     + l + ' stroke="' + INK + '" stroke-width="2.2" stroke-linecap="butt"/></g>';
 }
 
 /**
- * SVG знака подразделения.
+ * SVG знака подразделения (каноническая рамка APP-6D, эшелон, древко штаба).
  * unit: класс строкой или объект { unitClass, echelon, isHq | hq, side }.
  * opts: { affiliation | side, echelon, isHq | hq, size = 64, label, showFrame = true, status }
  */
@@ -829,16 +941,19 @@ export function renderUnitSvg(unit, opts = {}) {
   const style = AFFILIATION_TABLE[aff];
   const frameOn = opts.showFrame ?? true;
   const status = statusDigit(opts.status ?? "present");
-  // Для штаба и эшелона оставляем поля сверху/снизу: рамка в варианте "low" (сдвинута вверх).
-  const variant = symbol.isHq ? "low" : "normal";
+  const variant = symbol.isHq && symbol.echelon ? "hq_echelon"
+    : symbol.isHq ? "hq"
+      : symbol.echelon ? "echelon"
+        : "normal";
+  const def = UNIT_FRAMES[style.frame][variant];
   const parts = [];
   parts.push(svgOpen(size, ' data-symbol-id="' + escapeXml(symbol.symbolId) + '" data-sidc="' + symbol.sidc
     + '" data-affiliation="' + aff + '" data-unit-class="' + symbol.unitClass + '"'));
   parts.push("<title>" + escapeXml(opts.label ?? symbol.labelRu) + "</title>");
   if (symbol.isHq) parts.push(hqStaffSvg(style.frame, variant));
-  if (frameOn) parts.push(frameSvg(style.frame, style, variant));
-  const box = frameOn ? FRAMES[style.frame][variant].box : [10, 12, 54, 52];
-  parts.push('<g class="glyph glyph-unit">' + glyphSvg(unitIconPrims(symbol.unitClass, box), false) + "</g>");
+  if (frameOn) parts.push(unitFrameSvg(style.frame, style, variant));
+  const prims = unitIconPrims(symbol.unitClass, style.frame, def);
+  parts.push('<g class="glyph glyph-unit">' + glyphSvg(prims, { halo: false, strokeColor: INK, strokeWidth: UNIT_ICON_W }) + "</g>");
   parts.push(echelonSvg(symbol.echelon, style.frame, variant));
   parts.push(statusOverlaySvg(status));
   parts.push("</svg>");
@@ -846,19 +961,54 @@ export function renderUnitSvg(unit, opts = {}) {
 }
 
 /**
- * Универсальный вход: строка (weaponId, класс оружия, класс техники, profileId) или объект бойца / техники / подразделения.
- * opts.kind = "soldier" | "vehicle" | "unit" принудительно выбирает режим.
+ * SVG тактического действия / задачи или маршрута (APP-6D Tactical Mission Task / Route Arrow).
+ * action: ключ действия строкой или объект { actionKey | action | task, side }.
+ * opts: { affiliation | side, size = 64, headingDeg = 0, label, halo = true }
+ */
+export function renderActionSvg(action, opts = {}) {
+  opts = opts ?? {};
+  const size = checkSize(opts);
+  const h = checkHeading(opts.headingDeg);
+  const side = opts.affiliation ?? opts.side ?? (action && typeof action === "object" ? (action.affiliation ?? action.side) : undefined);
+  const symbol = resolveActionSymbol(action, { affiliation: side });
+  const aff = symbol.affiliation;
+  const style = AFFILIATION_TABLE[aff];
+  const haloOn = opts.halo ?? true;
+  const rot = h === 0 ? "" : " rotate(" + fmt(h) + ")";
+  const transform = "translate(32 32)" + rot + " translate(-32 -32)";
+  const glyph = glyphSvg(symbol.geometry.primitives, {
+    halo: haloOn,
+    strokeColor: style.ink,
+    strokeWidth: ACTION_W,
+    haloWidth: ACTION_HALO_W,
+  });
+  return svgOpen(size, ' data-symbol-id="' + escapeXml(symbol.symbolId) + '" data-sidc="' + symbol.sidc
+    + '" data-affiliation="' + aff + '" data-action="' + escapeXml(symbol.actionKey)
+    + '" data-affiliation-fill="' + style.fill + '" data-affiliation-color="' + style.stroke + '"')
+    + "<title>" + escapeXml(opts.label ?? symbol.labelRu) + "</title>"
+    + '<g class="glyph glyph-action" transform="' + transform + '">' + glyph + "</g></svg>";
+}
+
+/**
+ * Универсальный вход: строка (weaponId, класс оружия, класс техники, profileId, действие) или объект.
+ * opts.kind = "soldier" | "vehicle" | "unit" | "action" принудительно выбирает режим.
  */
 export function renderTacticalSymbolSvg(target, opts = {}) {
   opts = opts ?? {};
   if (opts.kind === "soldier") return renderSoldierSvg(target, opts);
   if (opts.kind === "vehicle" || opts.kind === "equipment") return renderVehicleSvg(target, opts);
   if (opts.kind === "unit") return renderUnitSvg(target, opts);
+  if (opts.kind === "action") return renderActionSvg(target, opts);
   if (typeof target === "string") {
     if (SYMBOLS.weapons[target] || SYMBOLS.weaponClasses[target]) return renderSoldierSvg(target, opts);
+    const low = target.trim().toLowerCase();
+    if (SYMBOLS.actionClasses && (SYMBOLS.actionClasses[low] || (SYMBOLS.actionAliases && SYMBOLS.actionAliases[low]))) {
+      return renderActionSvg(target, opts);
+    }
     return renderVehicleSvg(target, opts);
   }
   if (target && typeof target === "object") {
+    if (target.kind === "action" || target.actionKey || target.action) return renderActionSvg(target, opts);
     if (target.kind === "unit" || target.unitClass || target.unitType) return renderUnitSvg(target, opts);
     if (target.kind === "soldier" || target.equipment || target.billetId || target.statuses) return renderSoldierSvg(target, opts);
     return renderVehicleSvg(target, opts);
