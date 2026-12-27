@@ -8,132 +8,946 @@
       "symbolKey": "rifle",
       "labelRu": "Автомат / штурмовая винтовка",
       "symbolId": "wp_rifle",
-      "sidcEquipment": "10061500001101000000",
+      "sidcEquipment": "10031500001101000000",
       "geometrySpec": {
         "glyph": "вертикальная черта со штрихом",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 12,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 44,
+            "y2": 22
+          }
+        ]
       },
-      "legacyWeaponIcon": "rifle"
+      "legacyWeaponIcon": "rifle",
+      "legacySidcEquipment": "10061500001101000000",
+      "symbolSet": "15",
+      "entityCode": "110100",
+      "entityName": "Rifle",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 12,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 44,
+            "y2": 22
+          }
+        ]
+      }
     },
     "lmg": {
       "weaponClass": "lmg",
       "symbolKey": "mg",
       "labelRu": "Ручной пулемёт",
       "symbolId": "wp_lmg",
-      "sidcEquipment": "10061500001102010000",
+      "sidcEquipment": "10031500001102010000",
       "geometrySpec": {
         "glyph": "стрелка с одной поперечиной",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 50
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                27,
+                19
+              ],
+              [
+                37,
+                19
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 34,
+            "x2": 40,
+            "y2": 34
+          }
+        ]
       },
-      "legacyWeaponIcon": "mg"
+      "legacyWeaponIcon": "mg",
+      "legacySidcEquipment": "10061500001102010000",
+      "symbolSet": "15",
+      "entityCode": "110201",
+      "entityName": "Machine Gun, Light",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": "light",
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 50
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                27,
+                19
+              ],
+              [
+                37,
+                19
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 34,
+            "x2": 40,
+            "y2": 34
+          }
+        ]
+      }
     },
     "mmg": {
       "weaponClass": "mmg",
       "symbolKey": "mg",
       "labelRu": "Пулемёт (единый / станковый)",
       "symbolId": "wp_mmg",
-      "sidcEquipment": "10061500001102020000",
+      "sidcEquipment": "10031500001102020000",
       "geometrySpec": {
         "glyph": "стрелка с двумя поперечинами",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 50
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                27,
+                19
+              ],
+              [
+                37,
+                19
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 31,
+            "x2": 40,
+            "y2": 31
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 38,
+            "x2": 40,
+            "y2": 38
+          }
+        ]
       },
-      "legacyWeaponIcon": "mg"
+      "legacyWeaponIcon": "mg",
+      "legacySidcEquipment": "10061500001102020000",
+      "symbolSet": "15",
+      "entityCode": "110202",
+      "entityName": "Machine Gun, Medium",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": "medium",
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 50
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                27,
+                19
+              ],
+              [
+                37,
+                19
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 31,
+            "x2": 40,
+            "y2": 31
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 38,
+            "x2": 40,
+            "y2": 38
+          }
+        ]
+      }
     },
     "hmg": {
       "weaponClass": "hmg",
       "symbolKey": "mg",
       "labelRu": "Крупнокалиберный пулемёт",
       "symbolId": "wp_hmg",
-      "sidcEquipment": "10061500001102030000",
+      "sidcEquipment": "10031500001102030000",
       "geometrySpec": {
         "glyph": "стрелка с тремя поперечинами",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 50
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                27,
+                19
+              ],
+              [
+                37,
+                19
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 28,
+            "x2": 40,
+            "y2": 28
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 34,
+            "x2": 40,
+            "y2": 34
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 40,
+            "x2": 40,
+            "y2": 40
+          }
+        ]
       },
-      "legacyWeaponIcon": "mg"
+      "legacyWeaponIcon": "mg",
+      "legacySidcEquipment": "10061500001102030000",
+      "symbolSet": "15",
+      "entityCode": "110203",
+      "entityName": "Machine Gun, Heavy",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": "heavy",
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 50
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                27,
+                19
+              ],
+              [
+                37,
+                19
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 28,
+            "x2": 40,
+            "y2": 28
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 34,
+            "x2": 40,
+            "y2": 34
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 40,
+            "x2": 40,
+            "y2": 40
+          }
+        ]
+      }
     },
     "at_rocket_launcher": {
       "weaponClass": "at_rocket_launcher",
       "symbolKey": "rpg",
       "labelRu": "Ручной противотанковый гранатомёт / РПГ",
       "symbolId": "wp_at_launcher",
-      "sidcEquipment": "10061500001103000000",
+      "sidcEquipment": "10031500001117000000",
       "geometrySpec": {
         "glyph": "стрелка с треугольным наконечником",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                24,
+                24
+              ],
+              [
+                40,
+                24
+              ]
+            ],
+            "fill": "none"
+          }
+        ]
       },
-      "legacyWeaponIcon": "rpg"
+      "legacyWeaponIcon": "rpg",
+      "legacySidcEquipment": "10061500001103000000",
+      "symbolSet": "15",
+      "entityCode": "111700",
+      "entityName": "Antitank Rocket Launcher",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                24,
+                24
+              ],
+              [
+                40,
+                24
+              ]
+            ],
+            "fill": "none"
+          }
+        ]
+      }
     },
     "grenade_launcher": {
       "weaponClass": "grenade_launcher",
       "symbolKey": "gl",
       "labelRu": "Гранатомёт (подствольный / автоматический)",
       "symbolId": "wp_grenade_launcher",
-      "sidcEquipment": "10061500001104000000",
+      "sidcEquipment": "10031500001103000000",
       "geometrySpec": {
         "glyph": "стрелка с кружком",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 17,
+            "r": 7,
+            "fill": "none"
+          }
+        ]
       },
-      "legacyWeaponIcon": "gl"
+      "legacyWeaponIcon": "gl",
+      "legacySidcEquipment": "10061500001104000000",
+      "symbolSet": "15",
+      "entityCode": "110300",
+      "entityName": "Grenade Launcher",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 17,
+            "r": 7,
+            "fill": "none"
+          }
+        ]
+      }
     },
     "sniper_rifle": {
       "weaponClass": "sniper_rifle",
       "symbolKey": "sniper",
       "labelRu": "Снайперская винтовка",
       "symbolId": "wp_sniper",
-      "sidcEquipment": "10061500001105000000",
+      "sidcEquipment": "10031500001101000000",
       "geometrySpec": {
         "glyph": "винтовка с перекрестием",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 12,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 44,
+            "y2": 22
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 34,
+            "r": 8,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 20,
+            "y1": 34,
+            "x2": 44,
+            "y2": 34
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 32,
+            "y2": 46
+          }
+        ]
       },
-      "legacyWeaponIcon": "sniper"
+      "legacyWeaponIcon": "sniper",
+      "legacySidcEquipment": "10061500001105000000",
+      "symbolSet": "15",
+      "entityCode": "110100",
+      "entityName": "Rifle (approximation: 2525D has no dedicated sniper rifle entity)",
+      "sidcStatus": "assumption",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 12,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 44,
+            "y2": 22
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 34,
+            "r": 8,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 20,
+            "y1": 34,
+            "x2": 44,
+            "y2": 34
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 32,
+            "y2": 46
+          }
+        ]
+      }
     },
     "atgm": {
       "weaponClass": "atgm",
       "symbolKey": "atgm",
       "labelRu": "ПТРК",
       "symbolId": "wp_atgm",
-      "sidcEquipment": "10061500001106000000",
+      "sidcEquipment": "10031500001112000000",
       "geometrySpec": {
         "glyph": "стрелка с треугольником и поперечиной",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                24,
+                24
+              ],
+              [
+                40,
+                24
+              ]
+            ],
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 36,
+            "x2": 40,
+            "y2": 36
+          }
+        ]
       },
-      "legacyWeaponIcon": "atgm"
+      "legacyWeaponIcon": "atgm",
+      "legacySidcEquipment": "10061500001106000000",
+      "symbolSet": "15",
+      "entityCode": "111200",
+      "entityName": "Antitank Missile Launcher",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                24,
+                24
+              ],
+              [
+                40,
+                24
+              ]
+            ],
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 24,
+            "y1": 36,
+            "x2": 40,
+            "y2": 36
+          }
+        ]
+      }
     },
     "manpads": {
       "weaponClass": "manpads",
       "symbolKey": "manpads",
       "labelRu": "ПЗРК",
       "symbolId": "wp_manpads",
-      "sidcEquipment": "10061500001107000000",
+      "sidcEquipment": "10031500001111000000",
       "geometrySpec": {
         "glyph": "стрелка вверх с дугой",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                26,
+                22
+              ],
+              [
+                38,
+                22
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "path",
+            "d": "M18 40 A14 14 0 0 1 46 40",
+            "fill": "none"
+          }
+        ]
       },
-      "legacyWeaponIcon": "manpads"
+      "legacyWeaponIcon": "manpads",
+      "legacySidcEquipment": "10061500001107000000",
+      "symbolSet": "15",
+      "entityCode": "111100",
+      "entityName": "Air Defense Missile Launcher",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 22,
+            "x2": 32,
+            "y2": 52
+          },
+          {
+            "type": "polygon",
+            "points": [
+              [
+                32,
+                10
+              ],
+              [
+                26,
+                22
+              ],
+              [
+                38,
+                22
+              ]
+            ],
+            "fill": "ink"
+          },
+          {
+            "type": "path",
+            "d": "M18 40 A14 14 0 0 1 46 40",
+            "fill": "none"
+          }
+        ]
+      }
     },
     "mortar": {
       "weaponClass": "mortar",
       "symbolKey": "mortar",
       "labelRu": "Миномёт",
       "symbolId": "wp_mortar",
-      "sidcEquipment": "10061500001108000000",
+      "sidcEquipment": "10031500001114000000",
       "geometrySpec": {
         "glyph": "ствол с опорной плитой и кружком",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 42
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 14,
+            "r": 3,
+            "fill": "none"
+          },
+          {
+            "type": "polyline",
+            "points": [
+              [
+                20,
+                48
+              ],
+              [
+                32,
+                42
+              ],
+              [
+                44,
+                48
+              ]
+            ]
+          },
+          {
+            "type": "line",
+            "x1": 18,
+            "y1": 50,
+            "x2": 46,
+            "y2": 50
+          }
+        ]
       },
-      "legacyWeaponIcon": "mortar"
+      "legacyWeaponIcon": "mortar",
+      "legacySidcEquipment": "10061500001108000000",
+      "symbolSet": "15",
+      "entityCode": "111400",
+      "entityName": "Mortar",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 42
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 14,
+            "r": 3,
+            "fill": "none"
+          },
+          {
+            "type": "polyline",
+            "points": [
+              [
+                20,
+                48
+              ],
+              [
+                32,
+                42
+              ],
+              [
+                44,
+                48
+              ]
+            ]
+          },
+          {
+            "type": "line",
+            "x1": 18,
+            "y1": 50,
+            "x2": 46,
+            "y2": 50
+          }
+        ]
+      }
     },
     "pistol": {
       "weaponClass": "pistol",
       "symbolKey": "pistol",
       "labelRu": "Пистолет",
       "symbolId": "wp_pistol",
-      "sidcEquipment": "10061500001109000000",
+      "sidcEquipment": "10031500001100000000",
       "geometrySpec": {
         "glyph": "короткая черта",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 40
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 28,
+            "x2": 40,
+            "y2": 28
+          }
+        ]
       },
-      "legacyWeaponIcon": "rifle"
+      "legacyWeaponIcon": "rifle",
+      "legacySidcEquipment": "10061500001109000000",
+      "symbolSet": "15",
+      "entityCode": "110000",
+      "entityName": "Weapon/Weapon System (approximation: 2525D has no dedicated pistol entity)",
+      "sidcStatus": "assumption",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 24,
+            "x2": 32,
+            "y2": 40
+          },
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 28,
+            "x2": 40,
+            "y2": 28
+          }
+        ]
+      }
     }
   },
   "weapons": {
@@ -141,115 +955,154 @@
       "weaponClass": "rifle",
       "massKg": 3.6,
       "ammoMassKg": 3.2,
-      "labelRu": "АК-74"
+      "labelRu": "АК-74",
+      "caliberMm": 5.45,
+      "sizeClass": null
     },
     "ak74m": {
       "weaponClass": "rifle",
       "massKg": 3.6,
       "ammoMassKg": 3.2,
-      "labelRu": "АК-74М"
+      "labelRu": "АК-74М",
+      "caliberMm": 5.45,
+      "sizeClass": null
     },
     "aks74u": {
       "weaponClass": "rifle",
       "massKg": 3,
       "ammoMassKg": 3,
-      "labelRu": "АКС-74У"
+      "labelRu": "АКС-74У",
+      "caliberMm": 5.45,
+      "sizeClass": null
     },
     "rpk74": {
       "weaponClass": "lmg",
       "massKg": 5,
       "ammoMassKg": 6,
-      "labelRu": "РПК-74"
+      "labelRu": "РПК-74",
+      "caliberMm": 5.45,
+      "sizeClass": "light"
     },
     "pkm": {
       "weaponClass": "mmg",
       "massKg": 7.5,
       "ammoMassKg": 8.4,
-      "labelRu": "ПКМ"
+      "labelRu": "ПКМ",
+      "caliberMm": 7.62,
+      "sizeClass": "medium"
     },
     "nsv": {
       "weaponClass": "hmg",
       "massKg": 25,
       "ammoMassKg": 11,
-      "labelRu": "НСВ-12,7"
+      "labelRu": "НСВ-12,7",
+      "caliberMm": 12.7,
+      "sizeClass": "heavy"
     },
     "svd": {
       "weaponClass": "sniper_rifle",
       "massKg": 4.3,
       "ammoMassKg": 1.5,
-      "labelRu": "СВД"
+      "labelRu": "СВД",
+      "caliberMm": 7.62,
+      "sizeClass": null
     },
     "rpg7": {
       "weaponClass": "at_rocket_launcher",
       "massKg": 6.3,
       "ammoMassKg": 6.6,
-      "labelRu": "РПГ-7В"
+      "labelRu": "РПГ-7В",
+      "caliberMm": 40,
+      "sizeClass": null
     },
     "rpg7_pg7vl": {
       "weaponClass": "at_rocket_launcher",
       "massKg": 6.3,
       "ammoMassKg": 6.6,
-      "labelRu": "РПГ-7В"
+      "labelRu": "РПГ-7В",
+      "caliberMm": 40,
+      "sizeClass": null,
+      "displayLabelRu": "РПГ-7В (ПГ-7ВЛ)"
     },
     "rpg26": {
       "weaponClass": "at_rocket_launcher",
       "massKg": 2.9,
       "ammoMassKg": 0,
-      "labelRu": "РПГ-26"
+      "labelRu": "РПГ-26",
+      "caliberMm": 72.5,
+      "sizeClass": "light"
     },
     "gp25": {
       "weaponClass": "grenade_launcher",
       "massKg": 1.5,
       "ammoMassKg": 2.5,
-      "labelRu": "ГП-25"
+      "labelRu": "ГП-25",
+      "caliberMm": 40,
+      "sizeClass": "light"
     },
     "ags17": {
       "weaponClass": "grenade_launcher",
       "massKg": 31,
       "ammoMassKg": 14.5,
-      "labelRu": "АГС-17"
+      "labelRu": "АГС-17",
+      "caliberMm": 30,
+      "sizeClass": "heavy"
     },
     "fagot": {
       "weaponClass": "atgm",
       "massKg": 22.5,
       "ammoMassKg": 13,
-      "labelRu": "ПТРК «Фагот»"
+      "labelRu": "ПТРК «Фагот»",
+      "caliberMm": 120,
+      "sizeClass": null
     },
     "stugna": {
       "weaponClass": "atgm",
       "massKg": 32,
       "ammoMassKg": 29.5,
-      "labelRu": "ПТРК «Стугна-П»"
+      "labelRu": "ПТРК «Стугна-П»",
+      "caliberMm": 130,
+      "sizeClass": null
     },
     "javelin": {
       "weaponClass": "atgm",
       "massKg": 6.4,
       "ammoMassKg": 15.9,
-      "labelRu": "FGM-148 Javelin"
+      "labelRu": "FGM-148 Javelin",
+      "caliberMm": 127,
+      "sizeClass": null
     },
     "igla": {
       "weaponClass": "manpads",
       "massKg": 17.9,
       "ammoMassKg": 0,
-      "labelRu": "ПЗРК «Игла»"
+      "labelRu": "ПЗРК «Игла»",
+      "caliberMm": 72,
+      "sizeClass": null
     },
     "stinger": {
       "weaponClass": "manpads",
       "massKg": 15.2,
       "ammoMassKg": 0,
-      "labelRu": "FIM-92 Stinger"
+      "labelRu": "FIM-92 Stinger",
+      "caliberMm": 70,
+      "sizeClass": null
     },
     "mortar82": {
       "weaponClass": "mortar",
       "massKg": 42,
       "ammoMassKg": 12.4,
-      "labelRu": "82-мм миномёт 2Б14"
+      "labelRu": "82-мм миномёт 2Б14",
+      "caliberMm": 82,
+      "sizeClass": "medium"
     },
     "pm_pistol": {
       "weaponClass": "pistol",
       "massKg": 0.81,
       "ammoMassKg": 0.2,
-      "labelRu": "ПМ"
+      "labelRu": "ПМ",
+      "caliberMm": 9,
+      "sizeClass": null
     }
   },
   "equipmentClasses": {
@@ -257,81 +1110,775 @@
       "symbolKey": "ifv",
       "labelRu": "БМП",
       "symbolId": "eq_ifv",
-      "sidcEquipment": "10061500001202020000",
+      "sidcEquipment": "10031500331201010000",
       "geometrySpec": {
         "glyph": "корпус на гусенице со стволом",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 14,
+            "y": 40,
+            "width": 36,
+            "height": 12,
+            "rx": 6,
+            "fill": "none"
+          },
+          {
+            "type": "rect",
+            "x": 18,
+            "y": 28,
+            "width": 28,
+            "height": 12,
+            "rx": 2,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 40,
+            "y1": 28,
+            "x2": 54,
+            "y2": 20
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001202020000",
+      "symbolSet": "15",
+      "entityCode": "120101",
+      "entityName": "Armored Fighting Vehicle",
+      "sidcStatus": "verified",
+      "mobilityCode": "33",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 14,
+            "y": 40,
+            "width": 36,
+            "height": 12,
+            "rx": 6,
+            "fill": "none"
+          },
+          {
+            "type": "rect",
+            "x": 18,
+            "y": 28,
+            "width": 28,
+            "height": 12,
+            "rx": 2,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 40,
+            "y1": 28,
+            "x2": 54,
+            "y2": 20
+          }
+        ]
       }
     },
     "apc": {
       "symbolKey": "apc",
       "labelRu": "БТР",
       "symbolId": "eq_apc",
-      "sidcEquipment": "10061500001202010000",
+      "sidcEquipment": "10031500311201030000",
       "geometrySpec": {
         "glyph": "корпус на колёсах",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 14,
+            "y": 26,
+            "width": 36,
+            "height": 14,
+            "rx": 2,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 21,
+            "cy": 45,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 45,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 43,
+            "cy": 45,
+            "r": 4,
+            "fill": "none"
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001202010000",
+      "symbolSet": "15",
+      "entityCode": "120103",
+      "entityName": "Armored Personnel Carrier",
+      "sidcStatus": "verified",
+      "mobilityCode": "31",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 14,
+            "y": 26,
+            "width": 36,
+            "height": 14,
+            "rx": 2,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 21,
+            "cy": 45,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 45,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 43,
+            "cy": 45,
+            "r": 4,
+            "fill": "none"
+          }
+        ]
       }
     },
     "mbt": {
       "symbolKey": "mbt",
       "labelRu": "Танк",
       "symbolId": "eq_mbt",
-      "sidcEquipment": "10061500001201000000",
+      "sidcEquipment": "10031500331202000000",
       "geometrySpec": {
         "glyph": "овал со стволом",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "path",
+            "d": "M14 32 A18 10 0 1 1 50 32 A18 10 0 1 1 14 32 Z",
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 46,
+            "y1": 28,
+            "x2": 58,
+            "y2": 20
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001201000000",
+      "symbolSet": "15",
+      "entityCode": "120200",
+      "entityName": "Tank",
+      "sidcStatus": "verified",
+      "mobilityCode": "33",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "path",
+            "d": "M14 32 A18 10 0 1 1 50 32 A18 10 0 1 1 14 32 Z",
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 46,
+            "y1": 28,
+            "x2": 58,
+            "y2": 20
+          }
+        ]
       }
     },
     "howitzer": {
       "symbolKey": "howitzer",
       "labelRu": "Гаубица (буксируемая)",
       "symbolId": "eq_howitzer",
-      "sidcEquipment": "10061500001109010000",
+      "sidcEquipment": "10031500351109000000",
       "geometrySpec": {
         "glyph": "горизонтальная риска на колёсах",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 16,
+            "y1": 36,
+            "x2": 48,
+            "y2": 36
+          },
+          {
+            "type": "circle",
+            "cx": 22,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 42,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 48,
+            "y1": 36,
+            "x2": 54,
+            "y2": 30
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001109010000",
+      "symbolSet": "15",
+      "entityCode": "110900",
+      "entityName": "Howitzer",
+      "sidcStatus": "verified",
+      "mobilityCode": "35",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 16,
+            "y1": 36,
+            "x2": 48,
+            "y2": 36
+          },
+          {
+            "type": "circle",
+            "cx": 22,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 42,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 48,
+            "y1": 36,
+            "x2": 54,
+            "y2": 30
+          }
+        ]
       }
     },
     "gun": {
       "symbolKey": "gun",
       "labelRu": "Пушка",
       "symbolId": "eq_gun",
-      "sidcEquipment": "10061500001109020000",
+      "sidcEquipment": "10031500351107000000",
       "geometrySpec": {
         "glyph": "горизонтальная риска на колёсах со стволом",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 14,
+            "y1": 36,
+            "x2": 46,
+            "y2": 36
+          },
+          {
+            "type": "circle",
+            "cx": 22,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 42,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 46,
+            "y1": 36,
+            "x2": 58,
+            "y2": 30
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001109020000",
+      "symbolSet": "15",
+      "entityCode": "110700",
+      "entityName": "Direct Fire Gun (approximation for generic gun)",
+      "sidcStatus": "assumption",
+      "mobilityCode": "35",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 14,
+            "y1": 36,
+            "x2": 46,
+            "y2": 36
+          },
+          {
+            "type": "circle",
+            "cx": 22,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "circle",
+            "cx": 42,
+            "cy": 46,
+            "r": 4,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 46,
+            "y1": 36,
+            "x2": 58,
+            "y2": 30
+          }
+        ]
       }
     },
     "sp_howitzer": {
       "symbolKey": "sp_howitzer",
       "labelRu": "Самоходная гаубица",
       "symbolId": "eq_sp_howitzer",
-      "sidcEquipment": "10061500001109030000",
+      "sidcEquipment": "10031500331109000000",
       "geometrySpec": {
         "glyph": "риска на гусенице",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 14,
+            "y": 40,
+            "width": 36,
+            "height": 12,
+            "rx": 6,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 18,
+            "y1": 32,
+            "x2": 44,
+            "y2": 32
+          },
+          {
+            "type": "line",
+            "x1": 44,
+            "y1": 32,
+            "x2": 56,
+            "y2": 24
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001109030000",
+      "symbolSet": "15",
+      "entityCode": "110900",
+      "entityName": "Howitzer with tracked mobility amplifier",
+      "sidcStatus": "verified",
+      "mobilityCode": "33",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "rect",
+            "x": 14,
+            "y": 40,
+            "width": 36,
+            "height": 12,
+            "rx": 6,
+            "fill": "none"
+          },
+          {
+            "type": "line",
+            "x1": 18,
+            "y1": 32,
+            "x2": 44,
+            "y2": 32
+          },
+          {
+            "type": "line",
+            "x1": 44,
+            "y1": 32,
+            "x2": 56,
+            "y2": 24
+          }
+        ]
       }
     },
     "mortar": {
       "symbolKey": "mortar",
       "labelRu": "Миномёт",
       "symbolId": "eq_mortar",
-      "sidcEquipment": "10061500001108000000",
+      "sidcEquipment": "10031500001114000000",
       "geometrySpec": {
         "glyph": "стрелка с кружком",
-        "frame": "equipment"
+        "frame": "equipment",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 42
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 14,
+            "r": 3,
+            "fill": "none"
+          },
+          {
+            "type": "polyline",
+            "points": [
+              [
+                20,
+                48
+              ],
+              [
+                32,
+                42
+              ],
+              [
+                44,
+                48
+              ]
+            ]
+          },
+          {
+            "type": "line",
+            "x1": 18,
+            "y1": 50,
+            "x2": 46,
+            "y2": 50
+          }
+        ]
+      },
+      "legacySidcEquipment": "10061500001108000000",
+      "symbolSet": "15",
+      "entityCode": "111400",
+      "entityName": "Mortar",
+      "sidcStatus": "verified",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "line",
+            "x1": 32,
+            "y1": 16,
+            "x2": 32,
+            "y2": 42
+          },
+          {
+            "type": "circle",
+            "cx": 32,
+            "cy": 14,
+            "r": 3,
+            "fill": "none"
+          },
+          {
+            "type": "polyline",
+            "points": [
+              [
+                20,
+                48
+              ],
+              [
+                32,
+                42
+              ],
+              [
+                44,
+                48
+              ]
+            ]
+          },
+          {
+            "type": "line",
+            "x1": 18,
+            "y1": 50,
+            "x2": 46,
+            "y2": 50
+          }
+        ]
       }
     },
     "trench": {
       "symbolKey": "trench",
       "labelRu": "Окоп",
       "symbolId": "fs_trench",
-      "sidcEquipment": "10062500002801000000",
+      "sidcEquipment": "10032500002910000000",
       "geometrySpec": {
         "glyph": "зубчатая линия",
-        "frame": "none"
+        "frame": "none",
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "polyline",
+            "points": [
+              [
+                6,
+                40
+              ],
+              [
+                6,
+                30
+              ],
+              [
+                16,
+                30
+              ],
+              [
+                16,
+                40
+              ],
+              [
+                26,
+                40
+              ],
+              [
+                26,
+                30
+              ],
+              [
+                36,
+                30
+              ],
+              [
+                36,
+                40
+              ],
+              [
+                46,
+                40
+              ],
+              [
+                46,
+                30
+              ],
+              [
+                56,
+                30
+              ],
+              [
+                56,
+                40
+              ]
+            ]
+          }
+        ]
+      },
+      "legacySidcEquipment": "10062500002801000000",
+      "symbolSet": "25",
+      "entityCode": "291000",
+      "entityName": "Fighting Position (approximation: no dedicated trench entity; legacy 280100 is Abatis)",
+      "sidcStatus": "assumption",
+      "mobilityCode": "00",
+      "sizeClass": null,
+      "caliberMm": null,
+      "geometry": {
+        "viewBox": "0 0 64 64",
+        "primitives": [
+          {
+            "type": "polyline",
+            "points": [
+              [
+                6,
+                40
+              ],
+              [
+                6,
+                30
+              ],
+              [
+                16,
+                30
+              ],
+              [
+                16,
+                40
+              ],
+              [
+                26,
+                40
+              ],
+              [
+                26,
+                30
+              ],
+              [
+                36,
+                30
+              ],
+              [
+                36,
+                40
+              ],
+              [
+                46,
+                40
+              ],
+              [
+                46,
+                30
+              ],
+              [
+                56,
+                30
+              ],
+              [
+                56,
+                40
+              ]
+            ]
+          }
+        ]
       }
     }
+  },
+  "profileAliases": {
+    "soldier": {
+      "target": "weaponClass",
+      "key": "rifle"
+    },
+    "soldier_prone_box": {
+      "target": "weaponClass",
+      "key": "rifle"
+    },
+    "bmp2": {
+      "target": "equipmentClass",
+      "key": "ifv",
+      "caliberMm": 30
+    },
+    "btr80": {
+      "target": "equipmentClass",
+      "key": "apc",
+      "caliberMm": 14.5
+    },
+    "t72b": {
+      "target": "equipmentClass",
+      "key": "mbt",
+      "caliberMm": 125,
+      "sizeClass": "medium"
+    },
+    "d30": {
+      "target": "equipmentClass",
+      "key": "howitzer",
+      "caliberMm": 122,
+      "sizeClass": "medium"
+    },
+    "trench": {
+      "target": "equipmentClass",
+      "key": "trench"
+    }
+  },
+  "sidcNote": "sidcEquipment — проверенный 20-значный SIDC APP-6D (реальность, принадлежность «свой» 03; рендерер подставляет принадлежность по стороне). legacySidcEquipment — прежний условный код. Коды сущностей сверены с таблицами MIL-STD-2525D (land equipment, control measures); sidcStatus=assumption — приближение, если отдельной сущности нет. Украинская система знаков — наказ № 140 від 11.09.2020 (в задании также упоминается «Наказ №40»).",
+  "affiliations": {
+    "pending": {
+      "identity": "0",
+      "frame": "unknown",
+      "dashed": true,
+      "fill": "#FFFF80",
+      "stroke": "#8A8A00"
+    },
+    "unknown": {
+      "identity": "1",
+      "frame": "unknown",
+      "dashed": false,
+      "fill": "#FFFF80",
+      "stroke": "#8A8A00"
+    },
+    "assumed_friendly": {
+      "identity": "2",
+      "frame": "friendly",
+      "dashed": true,
+      "fill": "#80E0FF",
+      "stroke": "#005599"
+    },
+    "friendly": {
+      "identity": "3",
+      "frame": "friendly",
+      "dashed": false,
+      "fill": "#80E0FF",
+      "stroke": "#005599"
+    },
+    "neutral": {
+      "identity": "4",
+      "frame": "neutral",
+      "dashed": false,
+      "fill": "#AAFFAA",
+      "stroke": "#007A00"
+    },
+    "suspect": {
+      "identity": "5",
+      "frame": "hostile",
+      "dashed": true,
+      "fill": "#FF8080",
+      "stroke": "#990000"
+    },
+    "hostile": {
+      "identity": "6",
+      "frame": "hostile",
+      "dashed": false,
+      "fill": "#FF8080",
+      "stroke": "#990000"
+    }
+  },
+  "sideAffiliations": {
+    "zsu": "friendly",
+    "rf": "hostile"
   }
 }
