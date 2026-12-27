@@ -308,6 +308,45 @@ function barHtml(kind, label, pct, valueText, level) {
  * @param {object} unit
  * @param {object} state
  */
+
+const FORT_COVER_LABEL_RU = Object.freeze({
+  hasty: "Ячейка",
+  standing_trench: "Окоп",
+  overhead_cover: "Блиндаж",
+  trench_line: "Траншея",
+});
+
+const FORT_COVER_PROTECTION_PCT = Object.freeze({
+  hasty: 30,
+  standing_trench: 58,
+  overhead_cover: 70,
+  trench_line: 58,
+});
+
+/** Нормализует активный бонус укрытия фортификации юнита (или null, если юнит > 10 м от линии окопа). */
+export function normalizeFortificationCover(unit) {
+  const fc = unit?.fortificationCover;
+  if (!fc) return null;
+  if (typeof fc === "string") {
+    if (fc === "none") return null;
+    const stage = fc;
+    const label = FORT_COVER_LABEL_RU[stage] || "Окоп";
+    const protectionPct = FORT_COVER_PROTECTION_PCT[stage] ?? 0;
+    return { stage, label, protectionPct, distanceM: 0, distanceText: "0 м" };
+  }
+  if (typeof fc !== "object" || fc.active === false || fc.found === false) return null;
+  const stage = String(fc.stage ?? fc.type ?? fc.fortification?.stage ?? "standing_trench");
+  if (stage === "none") return null;
+  const label = fc.label || fc.labelRu || fc.stageRu || FORT_COVER_LABEL_RU[stage] || "Окоп";
+  const rawPct = num(fc.protectionPct);
+  const protectionPct = Math.round(rawPct != null ? rawPct : (FORT_COVER_PROTECTION_PCT[stage] ?? 0));
+  const rawDist = num(fc.distanceM);
+  const distanceM = rawDist != null ? Math.max(0, Math.round(rawDist * 100) / 100) : 0;
+  const distRounded = Math.round(distanceM * 10) / 10;
+  const distanceText = distRounded < 0.05 ? "0 м" : (Number.isInteger(distRounded) ? `${distRounded} м` : `${distRounded} м`);
+  return { stage, label, protectionPct, distanceM, distanceText };
+}
+
 export function renderUnitCardSummary(unit, state) {
   unit = unit || {};
   const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : [];
@@ -384,6 +423,8 @@ export function renderUnitCardSummary(unit, state) {
     hasFuel ? barHtml("fuel", "Топливо", fuelPct, `${fuelPct}%`) : barHtml("fuel", "Топливо", 0, "н/д", "na"),
   ].join("");
 
+  const fortificationCover = normalizeFortificationCover(unit);
+
   return {
     name: unit.name || "Подразделение",
     sideLabel,
@@ -391,6 +432,7 @@ export function renderUnitCardSummary(unit, state) {
     statusLabel,
     symbolHtml,
     barsHtml,
+    fortificationCover,
     metrics: { readinessPct: readyPct, ammoPct, moralePct, fuelPct: hasFuel ? fuelPct : null, alive, total, wounded: wia },
   };
 }
@@ -661,6 +703,10 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
   const engStatusHtml = engStatusParts.length
     ? `<div class="mgrs-meta-line mgrs-eng-status" data-eng-status="active">Инженерка: <b>${esc(engStatusParts.join(" · "))}</b></div>`
     : "";
+  const fortCover = normalizeFortificationCover(unit);
+  const fortCoverHtml = fortCover
+    ? `<div class="mgrs-fort-cover-row" data-fort-cover="active" data-fort-stage="${esc(fortCover.stage)}" data-fort-protection="${fortCover.protectionPct}" data-fort-distance="${fortCover.distanceM}"><span class="mgrs-fort-cover-badge">Укрытие</span><span class="mgrs-fort-cover-text"><b>${esc(fortCover.label)}</b> · <b>+${fortCover.protectionPct}% защиты</b> · <b>${esc(fortCover.distanceText)}</b> до линии окопа</span></div>`
+    : "";
 
   container.innerHTML = `
     <div class="tt-detail-grid" data-card-state="expanded">
@@ -673,6 +719,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
           <span class="mgrs-pill-badge mgrs-comms-badge" data-comms-status="${esc(commsStatus)}">Связь: <b>${esc(commsLabel)}</b></span>
           <span class="mgrs-pill-badge mgrs-morale-badge" data-morale-state="${esc(moraleState)}">Мораль: <b>${moraleVal}% (${esc(moraleLabel)})</b></span>
         </div>
+        ${fortCoverHtml}
         ${engStatusHtml}
         <div class="mgrs-ue-box" data-unit-entity="true">
           <div class="mgrs-mode-title">Состояние подразделения (5 шкал · нажмите для причин)</div>

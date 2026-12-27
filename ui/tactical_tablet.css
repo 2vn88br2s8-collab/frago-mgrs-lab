@@ -1831,6 +1831,54 @@ body.tactical-tablet-ui #radialPromptCancel {
   color: #86efac;
 }
 
+.mgrs-fort-cover-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(30, 142, 62, 0.18);
+  border: 1px solid rgba(134, 239, 172, 0.55);
+  color: #ecfdf5;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.mgrs-fort-cover-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(253, 224, 71, 0.22);
+  border: 1px solid rgba(253, 224, 71, 0.7);
+  color: #fef08a;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.mgrs-fort-cover-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.tt-fort-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 4px;
+  border-radius: 4px;
+  background: rgba(30, 142, 62, 0.28);
+  border: 1px solid rgba(134, 239, 172, 0.65);
+  color: #bbf7d0;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 /* AAR Modal */
 .tt-aar-modal {
   position: fixed;
