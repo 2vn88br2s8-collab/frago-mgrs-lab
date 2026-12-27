@@ -555,6 +555,566 @@
           "default": "private"
         }
       }
+    },
+    "atgm_squad_leader": {
+      "billetTitleRu": "Командир отделения ПТРК",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        23,
+        42
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        }
+      }
+    },
+    "atgm_crew_leader": {
+      "billetTitleRu": "Командир расчёта ПТРК",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        21,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "atgm_assistant": {
+      "billetTitleRu": "Помощник оператора / номер расчёта ПТРК",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "manpads_squad_leader": {
+      "billetTitleRu": "Командир зенитного ракетного отделения (ПЗРК)",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        23,
+        42
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        }
+      }
+    },
+    "manpads_assistant": {
+      "billetTitleRu": "Помощник стрелка-зенитчика ПЗРК",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "mortar_crew_leader": {
+      "billetTitleRu": "Командир миномёта / командир расчёта",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        22,
+        42
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "junior_sergeant",
+            "sergeant"
+          ],
+          "default": "sergeant"
+        }
+      }
+    },
+    "mortar_gunner": {
+      "billetTitleRu": "Наводчик миномёта",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "mortar_loader": {
+      "billetTitleRu": "Заряжающий миномёта",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "mortar82",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "mortar_ammo_bearer": {
+      "billetTitleRu": "Подносчик мин",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "recon_squad_leader": {
+      "billetTitleRu": "Командир разведывательного отделения",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        23,
+        42
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "sergeant",
+            "senior_sergeant"
+          ],
+          "default": "sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "sergeant",
+            "senior_sergeant"
+          ],
+          "default": "sergeant"
+        }
+      }
+    },
+    "senior_scout": {
+      "billetTitleRu": "Старший разведчик",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        21,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "scout": {
+      "billetTitleRu": "Разведчик",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "scout_sniper": {
+      "billetTitleRu": "Разведчик-снайпер",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "svd",
+      "ageRange": [
+        20,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "scout_machine_gunner": {
+      "billetTitleRu": "Разведчик-пулемётчик",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "pkm",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "scout_radiotelephonist": {
+      "billetTitleRu": "Разведчик-радиотелефонист",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        19,
+        38
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier"
+          ],
+          "default": "soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor"
+          ],
+          "default": "private"
+        }
+      }
+    },
+    "vehicle_commander_bmp": {
+      "billetTitleRu": "Командир боевой машины (БМП)",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "aks74u",
+      "ageRange": [
+        21,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "vehicle_commander_btr": {
+      "billetTitleRu": "Командир боевой машины (БТР)",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "aks74u",
+      "ageRange": [
+        21,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "btr_driver": {
+      "billetTitleRu": "Водитель БТР",
+      "isPlatoonMedic": false,
+      "carriesRadio": false,
+      "primaryWeapon": "aks74u",
+      "ageRange": [
+        19,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "soldier",
+            "senior_soldier",
+            "junior_sergeant"
+          ],
+          "default": "senior_soldier"
+        },
+        "rf": {
+          "allowed": [
+            "private",
+            "yefreytor",
+            "junior_sergeant"
+          ],
+          "default": "yefreytor"
+        }
+      }
+    },
+    "company_leader": {
+      "billetTitleRu": "Командир роты",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        25,
+        40
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "senior_lieutenant",
+            "captain"
+          ],
+          "default": "captain"
+        },
+        "rf": {
+          "allowed": [
+            "senior_lieutenant",
+            "captain"
+          ],
+          "default": "captain"
+        }
+      }
+    },
+    "company_sergeant": {
+      "billetTitleRu": "Главный сержант / старшина роты",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        26,
+        45
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "senior_sergeant",
+            "chief_sergeant"
+          ],
+          "default": "chief_sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "senior_sergeant",
+            "starshina"
+          ],
+          "default": "starshina"
+        }
+      }
+    },
+    "battalion_sergeant_major": {
+      "billetTitleRu": "Главный сержант / старшина батальона",
+      "isPlatoonMedic": false,
+      "carriesRadio": true,
+      "primaryWeapon": "ak74",
+      "ageRange": [
+        28,
+        50
+      ],
+      "ranks": {
+        "zsu": {
+          "allowed": [
+            "chief_sergeant",
+            "staff_sergeant"
+          ],
+          "default": "staff_sergeant"
+        },
+        "rf": {
+          "allowed": [
+            "starshina",
+            "praporshchik"
+          ],
+          "default": "starshina"
+        }
+      }
     }
   },
   "templates": {
@@ -643,6 +1203,909 @@
         "soldierSpacingM": 6,
         "hqBehindM": 0
       }
+    },
+    "atgm_crew_zsu": {
+      "titleRu": "Расчёт ПТРК (ЗСУ)",
+      "side": "zsu",
+      "note": "Переносной ПТРК («Стугна-П»): командир расчёта, оператор, номер расчёта — 3 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Расчёт ПТРК",
+          "billets": [
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "atgm_crew_rf": {
+      "titleRu": "Расчёт ПТРК (ВС РФ)",
+      "side": "rf",
+      "note": "Переносной ПТРК («Фагот»/«Корнет»): командир расчёта (старший оператор), оператор, номер расчёта — 3 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Расчёт ПТРК",
+          "billets": [
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "manpads_crew_zsu": {
+      "titleRu": "Расчёт ПЗРК (ЗСУ)",
+      "side": "zsu",
+      "note": "Расчёт ПЗРК: стрелок-зенитчик и помощник стрелка-зенитчика — 2 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Расчёт ПЗРК",
+          "billets": [
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "manpads_crew_rf": {
+      "titleRu": "Расчёт ПЗРК (ВС РФ)",
+      "side": "rf",
+      "note": "Расчёт ПЗРК («Игла»): стрелок-зенитчик и помощник стрелка-зенитчика — 2 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Расчёт ПЗРК",
+          "billets": [
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "mortar_crew_zsu": {
+      "titleRu": "Миномётный расчёт 82-мм (ЗСУ)",
+      "side": "zsu",
+      "note": "Расчёт 82-мм миномёта: командир, наводчик, заряжающий, два подносчика — 5 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Миномётный расчёт",
+          "billets": [
+            "mortar_crew_leader",
+            "mortar_gunner",
+            "mortar_loader",
+            "mortar_ammo_bearer",
+            "mortar_ammo_bearer"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "mortar_crew_rf": {
+      "titleRu": "Миномётный расчёт 82-мм (ВС РФ)",
+      "side": "rf",
+      "note": "Расчёт 82-мм миномёта 2Б14: командир миномёта, наводчик, заряжающий, два подносчика — 5 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Миномётный расчёт",
+          "billets": [
+            "mortar_crew_leader",
+            "mortar_gunner",
+            "mortar_loader",
+            "mortar_ammo_bearer",
+            "mortar_ammo_bearer"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "recon_squad_zsu": {
+      "titleRu": "Разведывательное отделение (ЗСУ)",
+      "side": "zsu",
+      "note": "Разведотделение: командир, старший разведчик, два разведчика, разведчик-снайпер, разведчик-пулемётчик, разведчик-радиотелефонист — 7 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "Разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "scout_radiotelephonist"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 6,
+        "hqBehindM": 0
+      }
+    },
+    "recon_squad_rf": {
+      "titleRu": "Разведывательное отделение на БМП (ВС РФ)",
+      "side": "rf",
+      "note": "Разведотделение на БМП: командир отделения, старший разведчик, разведчик, разведчик-снайпер, разведчик-пулемётчик, наводчик-оператор, механик-водитель — 7 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "Разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 6,
+        "hqBehindM": 0
+      }
+    },
+    "bmp_crew_zsu": {
+      "titleRu": "Экипаж БМП (ЗСУ)",
+      "side": "zsu",
+      "note": "Экипаж БМП: командир боевой машины, наводчик-оператор, механик-водитель — 3 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Экипаж БМП",
+          "billets": [
+            "vehicle_commander_bmp",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "bmp_crew_rf": {
+      "titleRu": "Экипаж БМП (ВС РФ)",
+      "side": "rf",
+      "note": "Экипаж БМП-2: командир БМП, наводчик-оператор, механик-водитель — 3 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Экипаж БМП",
+          "billets": [
+            "vehicle_commander_bmp",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "btr_crew_zsu": {
+      "titleRu": "Экипаж БТР (ЗСУ)",
+      "side": "zsu",
+      "note": "Экипаж БТР: командир боевой машины, наводчик, водитель — 3 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Экипаж БТР",
+          "billets": [
+            "vehicle_commander_btr",
+            "gunner_operator",
+            "btr_driver"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "btr_crew_rf": {
+      "titleRu": "Экипаж БТР (ВС РФ)",
+      "side": "rf",
+      "note": "Экипаж БТР-80/82А: командир БТР, наводчик, механик-водитель — 3 чел.",
+      "hq": [],
+      "squads": [
+        {
+          "squadId": "crew",
+          "titleRu": "Экипаж БТР",
+          "billets": [
+            "vehicle_commander_btr",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "company_hq": {
+      "titleRu": "Управление механизированной роты",
+      "note": "Командир роты, главный сержант / старшина роты, боевой медик — 3 чел.",
+      "hq": [
+        "company_leader",
+        "company_sergeant",
+        "platoon_medic"
+      ],
+      "squads": [],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "battalion_hq": {
+      "titleRu": "Управление батальона (штабная группа)",
+      "note": "Начальник штаба, заместители и офицеры штаба (звания уровня командира взвода/роты из справочника), главный сержант батальона, медик — 8 чел.",
+      "hq": [
+        "company_leader",
+        "company_leader",
+        "platoon_leader",
+        "platoon_leader",
+        "platoon_leader",
+        "platoon_leader",
+        "battalion_sergeant_major",
+        "platoon_medic"
+      ],
+      "squads": [],
+      "spacing": {
+        "squadSeparationM": 0,
+        "soldierSpacingM": 4,
+        "hqBehindM": 0
+      }
+    },
+    "atgm_platoon_zsu": {
+      "titleRu": "Противотанковый взвод ПТРК (ЗСУ)",
+      "side": "zsu",
+      "note": "Командир взвода + 3 отделения ПТРК, в каждом командир отделения и 2 расчёта по 3 чел. = 22 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е отделение ПТРК",
+          "billets": [
+            "atgm_squad_leader",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е отделение ПТРК",
+          "billets": [
+            "atgm_squad_leader",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е отделение ПТРК",
+          "billets": [
+            "atgm_squad_leader",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "manpads_platoon_zsu": {
+      "titleRu": "Зенитный ракетный взвод ПЗРК (ЗСУ)",
+      "side": "zsu",
+      "note": "Командир взвода + 3 отделения по 3 расчёта ПЗРК (командир отделения + 3 × 2) = 22 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е зенитное ракетное отделение",
+          "billets": [
+            "manpads_squad_leader",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е зенитное ракетное отделение",
+          "billets": [
+            "manpads_squad_leader",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е зенитное ракетное отделение",
+          "billets": [
+            "manpads_squad_leader",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "mortar_platoon_zsu": {
+      "titleRu": "Миномётный взвод 82-мм (ЗСУ)",
+      "side": "zsu",
+      "note": "Командир взвода + 2 расчёта по 5 чел. = 11 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "crew1",
+          "titleRu": "1-й миномётный расчёт",
+          "billets": [
+            "mortar_crew_leader",
+            "mortar_gunner",
+            "mortar_loader",
+            "mortar_ammo_bearer",
+            "mortar_ammo_bearer"
+          ]
+        },
+        {
+          "squadId": "crew2",
+          "titleRu": "2-й миномётный расчёт",
+          "billets": [
+            "mortar_crew_leader",
+            "mortar_gunner",
+            "mortar_loader",
+            "mortar_ammo_bearer",
+            "mortar_ammo_bearer"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "recon_platoon_zsu": {
+      "titleRu": "Разведывательный взвод (ЗСУ)",
+      "side": "zsu",
+      "note": "Командир взвода + 3 разведотделения по 7 чел. = 22 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "scout_radiotelephonist"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "scout_radiotelephonist"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "scout_radiotelephonist"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "atgm_platoon_rf": {
+      "titleRu": "Противотанковый взвод ПТРК (ВС РФ)",
+      "side": "rf",
+      "note": "Командир взвода + 3 отделения ПТРК, в каждом командир отделения и 2 расчёта по 3 чел. = 22 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е отделение ПТРК",
+          "billets": [
+            "atgm_squad_leader",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е отделение ПТРК",
+          "billets": [
+            "atgm_squad_leader",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е отделение ПТРК",
+          "billets": [
+            "atgm_squad_leader",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant",
+            "atgm_crew_leader",
+            "atgm_crew",
+            "atgm_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "manpads_platoon_rf": {
+      "titleRu": "Зенитный ракетный взвод ПЗРК (ВС РФ)",
+      "side": "rf",
+      "note": "Командир взвода + 3 отделения по 3 расчёта ПЗРК (командир отделения + 3 × 2) = 22 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е зенитное ракетное отделение",
+          "billets": [
+            "manpads_squad_leader",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е зенитное ракетное отделение",
+          "billets": [
+            "manpads_squad_leader",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е зенитное ракетное отделение",
+          "billets": [
+            "manpads_squad_leader",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant",
+            "manpads_crew",
+            "manpads_assistant"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "mortar_platoon_rf": {
+      "titleRu": "Миномётный взвод 82-мм (ВС РФ)",
+      "side": "rf",
+      "note": "Командир взвода + 2 расчёта по 5 чел. = 11 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "crew1",
+          "titleRu": "1-й миномётный расчёт",
+          "billets": [
+            "mortar_crew_leader",
+            "mortar_gunner",
+            "mortar_loader",
+            "mortar_ammo_bearer",
+            "mortar_ammo_bearer"
+          ]
+        },
+        {
+          "squadId": "crew2",
+          "titleRu": "2-й миномётный расчёт",
+          "billets": [
+            "mortar_crew_leader",
+            "mortar_gunner",
+            "mortar_loader",
+            "mortar_ammo_bearer",
+            "mortar_ammo_bearer"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    },
+    "recon_platoon_rf": {
+      "titleRu": "Разведывательный взвод (ВС РФ)",
+      "side": "rf",
+      "note": "Командир взвода + 3 разведотделения по 7 чел. = 22 чел.",
+      "hq": [
+        "platoon_leader"
+      ],
+      "squads": [
+        {
+          "squadId": "sq1",
+          "titleRu": "1-е разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        },
+        {
+          "squadId": "sq2",
+          "titleRu": "2-е разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        },
+        {
+          "squadId": "sq3",
+          "titleRu": "3-е разведывательное отделение",
+          "billets": [
+            "recon_squad_leader",
+            "senior_scout",
+            "scout",
+            "scout_sniper",
+            "scout_machine_gunner",
+            "gunner_operator",
+            "driver_mechanic"
+          ]
+        }
+      ],
+      "spacing": {
+        "squadSeparationM": 40,
+        "soldierSpacingM": 6,
+        "hqBehindM": 25
+      }
+    }
+  },
+  "battalions": {
+    "zsu": {
+      "titleRu": "Механизированный батальон (ЗСУ)",
+      "note": "Управление батальона (8) + 3 роты × (управление 3 + 3 взвода × 30) + 2 миномётных взвода × 11 + взвод ПТРК (22) + взвод ПЗРК (22) + разведвзвод (22). Условный состав для лаборатории.",
+      "units": [
+        {
+          "unitId": "bn_hq",
+          "templateId": "battalion_hq",
+          "titleRu": "Управление батальона"
+        },
+        {
+          "unitId": "coy1_hq",
+          "templateId": "company_hq",
+          "titleRu": "Управление 1-й роты"
+        },
+        {
+          "unitId": "coy1_plt1",
+          "templateId": "mechanized_platoon",
+          "titleRu": "1-я рота, 1-й взвод"
+        },
+        {
+          "unitId": "coy1_plt2",
+          "templateId": "mechanized_platoon",
+          "titleRu": "1-я рота, 2-й взвод"
+        },
+        {
+          "unitId": "coy1_plt3",
+          "templateId": "mechanized_platoon",
+          "titleRu": "1-я рота, 3-й взвод"
+        },
+        {
+          "unitId": "coy2_hq",
+          "templateId": "company_hq",
+          "titleRu": "Управление 2-й роты"
+        },
+        {
+          "unitId": "coy2_plt1",
+          "templateId": "mechanized_platoon",
+          "titleRu": "2-я рота, 1-й взвод"
+        },
+        {
+          "unitId": "coy2_plt2",
+          "templateId": "mechanized_platoon",
+          "titleRu": "2-я рота, 2-й взвод"
+        },
+        {
+          "unitId": "coy2_plt3",
+          "templateId": "mechanized_platoon",
+          "titleRu": "2-я рота, 3-й взвод"
+        },
+        {
+          "unitId": "coy3_hq",
+          "templateId": "company_hq",
+          "titleRu": "Управление 3-й роты"
+        },
+        {
+          "unitId": "coy3_plt1",
+          "templateId": "mechanized_platoon",
+          "titleRu": "3-я рота, 1-й взвод"
+        },
+        {
+          "unitId": "coy3_plt2",
+          "templateId": "mechanized_platoon",
+          "titleRu": "3-я рота, 2-й взвод"
+        },
+        {
+          "unitId": "coy3_plt3",
+          "templateId": "mechanized_platoon",
+          "titleRu": "3-я рота, 3-й взвод"
+        },
+        {
+          "unitId": "mortar_plt1",
+          "templateId": "mortar_platoon_zsu",
+          "titleRu": "1-й миномётный взвод"
+        },
+        {
+          "unitId": "mortar_plt2",
+          "templateId": "mortar_platoon_zsu",
+          "titleRu": "2-й миномётный взвод"
+        },
+        {
+          "unitId": "atgm_plt",
+          "templateId": "atgm_platoon_zsu",
+          "titleRu": "Противотанковый взвод"
+        },
+        {
+          "unitId": "manpads_plt",
+          "templateId": "manpads_platoon_zsu",
+          "titleRu": "Зенитный ракетный взвод"
+        },
+        {
+          "unitId": "recon_plt",
+          "templateId": "recon_platoon_zsu",
+          "titleRu": "Разведывательный взвод"
+        }
+      ],
+      "unitSpacingM": 150
+    },
+    "rf": {
+      "titleRu": "Механизированный батальон (ВС РФ)",
+      "note": "Управление батальона (8) + 3 роты × (управление 3 + 3 взвода × 30) + 2 миномётных взвода × 11 + взвод ПТРК (22) + взвод ПЗРК (22) + разведвзвод (22). Условный состав для лаборатории.",
+      "units": [
+        {
+          "unitId": "bn_hq",
+          "templateId": "battalion_hq",
+          "titleRu": "Управление батальона"
+        },
+        {
+          "unitId": "coy1_hq",
+          "templateId": "company_hq",
+          "titleRu": "Управление 1-й роты"
+        },
+        {
+          "unitId": "coy1_plt1",
+          "templateId": "mechanized_platoon",
+          "titleRu": "1-я рота, 1-й взвод"
+        },
+        {
+          "unitId": "coy1_plt2",
+          "templateId": "mechanized_platoon",
+          "titleRu": "1-я рота, 2-й взвод"
+        },
+        {
+          "unitId": "coy1_plt3",
+          "templateId": "mechanized_platoon",
+          "titleRu": "1-я рота, 3-й взвод"
+        },
+        {
+          "unitId": "coy2_hq",
+          "templateId": "company_hq",
+          "titleRu": "Управление 2-й роты"
+        },
+        {
+          "unitId": "coy2_plt1",
+          "templateId": "mechanized_platoon",
+          "titleRu": "2-я рота, 1-й взвод"
+        },
+        {
+          "unitId": "coy2_plt2",
+          "templateId": "mechanized_platoon",
+          "titleRu": "2-я рота, 2-й взвод"
+        },
+        {
+          "unitId": "coy2_plt3",
+          "templateId": "mechanized_platoon",
+          "titleRu": "2-я рота, 3-й взвод"
+        },
+        {
+          "unitId": "coy3_hq",
+          "templateId": "company_hq",
+          "titleRu": "Управление 3-й роты"
+        },
+        {
+          "unitId": "coy3_plt1",
+          "templateId": "mechanized_platoon",
+          "titleRu": "3-я рота, 1-й взвод"
+        },
+        {
+          "unitId": "coy3_plt2",
+          "templateId": "mechanized_platoon",
+          "titleRu": "3-я рота, 2-й взвод"
+        },
+        {
+          "unitId": "coy3_plt3",
+          "templateId": "mechanized_platoon",
+          "titleRu": "3-я рота, 3-й взвод"
+        },
+        {
+          "unitId": "mortar_plt1",
+          "templateId": "mortar_platoon_rf",
+          "titleRu": "1-й миномётный взвод"
+        },
+        {
+          "unitId": "mortar_plt2",
+          "templateId": "mortar_platoon_rf",
+          "titleRu": "2-й миномётный взвод"
+        },
+        {
+          "unitId": "atgm_plt",
+          "templateId": "atgm_platoon_rf",
+          "titleRu": "Противотанковый взвод"
+        },
+        {
+          "unitId": "manpads_plt",
+          "templateId": "manpads_platoon_rf",
+          "titleRu": "Зенитный ракетный взвод"
+        },
+        {
+          "unitId": "recon_plt",
+          "templateId": "recon_platoon_rf",
+          "titleRu": "Разведывательный взвод"
+        }
+      ],
+      "unitSpacingM": 150
     }
   }
 }
