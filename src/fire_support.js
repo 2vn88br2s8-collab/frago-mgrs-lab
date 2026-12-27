@@ -469,6 +469,8 @@ export function requestFireMission(state, req = {}, units = null) {
     illumDurationTurns: isNum(req.illumDurationTurns) ? req.illumDurationTurns : def.illumTurns,
     impacts: [],
   };
+  if (req.walkingTheGuns === true) mission.walkingTheGuns = true;
+  if (req.targetId !== undefined) mission.targetId = req.targetId;
   if (req.precisionMunition !== undefined) mission.precisionMunition = clone(req.precisionMunition);
   if (req.munition !== undefined && mission.precisionMunition === undefined) mission.precisionMunition = clone(req.munition);
   if (req.gnssGuided === true || req.gpsGuided === true) mission.gnssGuided = true;
@@ -875,6 +877,15 @@ function fireSalvo(state, mission, units, rng, opts) {
     cep = gnssEval.cepM;
     mission.nognssApplied = gnssEval.nognss;
   }
+  if (mission.walkingTheGuns === true) {
+    if (!mission.fireAdjustment) mission.fireAdjustment = createFireAdjustmentState({ assetId: mission.assetId, baselineCepM: cep, targetId: mission.targetId ?? null, aimPoint: mission.target });
+    const obsActive = mission.observerActive ?? mission.hasObserver ?? mission.observer;
+    mission.fireAdjustment = stepFireAdjustment(mission.fireAdjustment, {
+      observerActive: obsActive === true, targetId: mission.targetId ?? null, aimPoint: mission.target, turn: state.turn,
+    });
+    cep = mission.fireAdjustment.effectiveCepM;
+    for (const e of mission.fireAdjustment.logEntries.slice(-1)) log(state, state.turn, "fire_walking_guns", "ОВгП: " + e, { missionId: mission.id });
+  }
   const sigma = cep / 1.1774;
   const impacts = [];
   for (let i = 0; i < rounds; i++) {
@@ -914,6 +925,11 @@ function fireSalvo(state, mission, units, rng, opts) {
     salvo.illumination = spawnIllum(state, mission, impacts);
   }
   salvo.counterBattery = trackCounterBattery(state, mission);
+  if (mission.walkingTheGuns === true && mission.fireAdjustment) {
+    salvo.observedAdjustmentStreak = mission.fireAdjustment.observedAdjustmentStreak;
+    salvo.walkingGuns = true;
+    salvo.minCepM = mission.fireAdjustment.minCepM;
+  }
   mission.impacts.push(salvo);
   // Корректировка наблюдателем между залпами: пристрелочная поправка.
   if (mission.observer && mission.salvosFired < mission.salvos) {
@@ -1225,6 +1241,102 @@ function missionGnssOptions(mission, opts = {}) {
     gnssJamming: opts.gnssJamming ?? mission.gnssJamming ?? undefined,
     ewJammers: opts.gnssJammers ?? opts.ewJammers ?? opts.jammers ?? mission.ewJammers ?? undefined,
   };
+}
+
+
+// ------------------------------------------------------------------ Блок 8.6: пристрелка по наблюдаемым разрывам («Walking the Guns»)
+
+export const WALKING_GUNS = Object.freeze({ shrinkPerSalvo: 0.72, floorFraction: 0.35, minFloorM: 4, shiftThresholdM: 150 });
+
+/** Физический минимум рассеивания орудия (м): доля табличного КВО, не ниже minFloorM. */
+export function weaponCepFloorM(asset, baselineCepM = null) {
+  const id = resolveAssetId(asset);
+  const def = id ? FIRE_SUPPORT_ASSETS[id] : null;
+  const base = isNum(baselineCepM) ? baselineCepM : def ? def.cepM : 30;
+  return r1(Math.max(WALKING_GUNS.minFloorM, base * WALKING_GUNS.floorFraction));
+}
+
+function adjustmentPoint(p) {
+  if (!p) return null;
+  try {
+    const g = toMetricPoint(p);
+    return g ? { e: g.e ?? g.easting ?? g.eastingM, n: g.n ?? g.northing ?? g.northingM } : null;
+  } catch { return null; }
+}
+
+/** Состояние серии пристрелки по наблюдаемым разрывам. */
+export function createFireAdjustmentState(opts = {}) {
+  const assetId = resolveAssetId(opts.asset ?? opts.assetId ?? opts.caliber) ?? (opts.assetId ?? "howitzer_122");
+  const def = FIRE_SUPPORT_ASSETS[assetId];
+  const baseline = isNum(opts.baselineCepM) ? opts.baselineCepM : def ? def.cepM : 35;
+  const minCep = isNum(opts.minCepM) ? opts.minCepM : weaponCepFloorM(assetId, baseline);
+  return {
+    kind: "fire_adjustment",
+    assetId,
+    baselineCepM: r1(baseline),
+    minCepM: r1(Math.min(minCep, baseline)),
+    observedAdjustmentStreak: isNum(opts.observedAdjustmentStreak) ? opts.observedAdjustmentStreak : 0,
+    effectiveCepM: r1(baseline),
+    targetId: opts.targetId ?? null,
+    aimPoint: opts.aimPoint ? clone(opts.aimPoint) : null,
+    shiftThresholdM: isNum(opts.shiftThresholdM) ? opts.shiftThresholdM : WALKING_GUNS.shiftThresholdM,
+    lastTurn: null,
+    logEntries: [],
+  };
+}
+
+export function adjustedCepForStreak(baselineCepM, streak, minCepM) {
+  const s = Math.max(0, streak | 0);
+  const raw = baselineCepM * Math.pow(WALKING_GUNS.shrinkPerSalvo, s);
+  return r1(Math.max(minCepM, raw));
+}
+
+/**
+ * Шаг серии пристрелки после очередного залпа.
+ * salvo: { observerActive | hasObserver | observer, targetId?, aimPoint?, turn? }
+ * Непрерывный корректируемый огонь по той же цели при активном наблюдателе наращивает серию и сужает КВО до физического минимума.
+ * Потеря наблюдателя или перенос огня сбрасывают серию.
+ */
+export function stepFireAdjustment(state, salvo = {}) {
+  const st = clone(state);
+  if (!Array.isArray(st.logEntries)) st.logEntries = [];
+  const observer = salvo.observerActive ?? salvo.hasObserver ?? salvo.observer ?? false;
+  const turn = salvo.turn ?? null;
+  const targetId = salvo.targetId !== undefined ? salvo.targetId : st.targetId;
+  let shifted = false;
+  if (st.targetId !== null && st.targetId !== undefined && salvo.targetId !== undefined && salvo.targetId !== null && salvo.targetId !== st.targetId) shifted = true;
+  const aim = adjustmentPoint(salvo.aimPoint);
+  const prevAim = adjustmentPoint(st.aimPoint);
+  let shiftM = 0;
+  if (aim && prevAim) {
+    shiftM = Math.hypot(aim.e - prevAim.e, aim.n - prevAim.n);
+    if (shiftM > st.shiftThresholdM) shifted = true;
+  }
+  const prevStreak = st.observedAdjustmentStreak ?? 0;
+  if (!observer) {
+    st.observedAdjustmentStreak = 0;
+    st.effectiveCepM = st.baselineCepM;
+    st.logEntries.push("Пристрелка по наблюдаемым разрывам: наблюдатель потерян" + (turn !== null ? " (ход " + turn + ")" : "")
+      + " — серия корректировок сброшена с " + prevStreak + " до 0, КВО возвращено к исходному " + st.baselineCepM + " м.");
+  } else if (shifted) {
+    st.observedAdjustmentStreak = 0;
+    st.effectiveCepM = st.baselineCepM;
+    st.logEntries.push("Пристрелка по наблюдаемым разрывам: огонь перенесён на новую цель"
+      + (salvo.targetId !== undefined && salvo.targetId !== null ? " " + salvo.targetId : "")
+      + (shiftM ? " (смещение " + Math.round(shiftM) + " м)" : "")
+      + " — серия корректировок сброшена с " + prevStreak + " до 0, КВО возвращено к исходному " + st.baselineCepM + " м.");
+  } else {
+    st.observedAdjustmentStreak = prevStreak + 1;
+    st.effectiveCepM = adjustedCepForStreak(st.baselineCepM, st.observedAdjustmentStreak, st.minCepM);
+    const floored = st.effectiveCepM <= st.minCepM + 1e-9;
+    st.logEntries.push("Пристрелка по наблюдаемым разрывам: корректируемый залп № " + st.observedAdjustmentStreak
+      + " по той же цели при активном наблюдателе — КВО сужено до " + st.effectiveCepM + " м"
+      + (floored ? " (достигнут физический минимум орудия " + st.minCepM + " м)" : "") + ".");
+  }
+  if (salvo.targetId !== undefined) st.targetId = salvo.targetId;
+  if (salvo.aimPoint) st.aimPoint = clone(salvo.aimPoint);
+  st.lastTurn = turn;
+  return st;
 }
 
 export { describePosition };
