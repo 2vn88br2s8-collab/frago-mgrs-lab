@@ -1,9 +1,18 @@
-// ui/mgrs_map_layer.js — Точка подключения Волны 2 (@MGRSPHYS):
-// 2D-карта OpenTopoMap/OSM без 3D, непрерывные координаты MGRS без гексов, маршруты, LOS и грунты.
+// ui/mgrs_map_layer.js — 2D-карта MGRS (Волна 2, @MGRSPHYS):
+// чистый 2D-рендер OpenTopoMap / OSM (Canvas 2D, без 3D), непрерывные координаты MGRS без гексов,
+// плавный pan/zoom (мышь, колесо, тач + pinch), переключаемые слои сетки MGRS и грунтов/проходимости,
+// непрерывные маршруты MGRS (src/mgrs_pathfinding.js) с телеметрией топлива/усталости,
+// лучи метрической видимости LOS (src/physical_los.js) с видимым и перекрытым участками,
+// точные screenToWorld / worldToScreen и тач-дружелюбный хит-тест знаков (>= 44 px на таче).
 
-import { latLonToMgrs, latLonToUtm, distanceMeters } from "../src/mgrs.js";
-import { HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
-import { getSoilAtLatLon, getTopoTileUrl, latLonToTileFraction, tileToLatLon } from "../src/theater_soil_map.js";
+import {
+  latLonToMgrs, latLonToUtm, utmToLatLon, utmToMgrs, distanceMeters, toUtm, describePosition,
+} from "../src/mgrs.js";
+import { HOSTOMEL_AO_REFERENCE_POINTS, computeLineOfSight } from "../src/physical_los.js";
+import {
+  getSoilAtLatLon, getTopoTileUrl, latLonToTileFraction, tileToLatLon, SOIL_DATA, TOPO_PROVIDERS,
+} from "../src/theater_soil_map.js";
+import { findPath } from "../src/mgrs_pathfinding.js";
 import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
@@ -11,8 +20,29 @@ export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
 const TILE_SIZE = 256;
 const MIN_ZOOM = 11;
 const MAX_ZOOM = 18;
+const TAP_SLOP_MOUSE_PX = 6;
+const TAP_SLOP_TOUCH_PX = 10;
+const LONG_PRESS_MS = 450;
+const MOUSE_HIT_RADIUS_PX = 24;
+export const TOUCH_HIT_RADIUS_PX = 44;
 
 const DEFAULT_CENTER = { lat: 50.6035, lon: 30.1919 };
+
+const ROUTE_COLORS = {
+  line: "#38bdf8",
+  cover: "#a3e635",
+  start: "#22c55e",
+  goal: "#f97316",
+  waypoint: "#e0f2fe",
+  crossing: "#facc15",
+  obstacle: "#fb7185",
+};
+
+const LOS_COLORS = {
+  visible: "#22d3ee",
+  blocked: "#f97316",
+  marker: "#ef4444",
+};
 
 function scaleLabelForZoom(z) {
   if (z >= 17) return "1:5 000";
@@ -22,6 +52,50 @@ function scaleLabelForZoom(z) {
   return "1:100 000";
 }
 
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+function isFiniteNum(v) { return typeof v === "number" && Number.isFinite(v); }
+
+/** Приводит точку (lat/lon, MGRS-строка, UTM, {mgrs}) к { lat, lon }. */
+function toLatLon(p) {
+  if (!p) return null;
+  if (typeof p === "string") {
+    const d = describePosition(p);
+    return { lat: d.lat, lon: d.lon };
+  }
+  if (typeof p === "object") {
+    if (isFiniteNum(p.lat) && isFiniteNum(p.lon)) return { lat: p.lat, lon: p.lon };
+    if (p.position) return toLatLon(p.position);
+    try {
+      const d = describePosition(p);
+      return { lat: d.lat, lon: d.lon };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function colorStringToRgba(color, alpha) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(color || ""));
+  if (!m) return "rgba(160, 140, 90, " + alpha + ")";
+  const n = parseInt(m[1], 16);
+  return "rgba(" + ((n >> 16) & 255) + ", " + ((n >> 8) & 255) + ", " + (n & 255) + ", " + alpha + ")";
+}
+
+function fmtDist(m) {
+  if (!isFiniteNum(m)) return "—";
+  return m >= 1000 ? (m / 1000).toFixed(2) + " км" : Math.round(m) + " м";
+}
+
+function fmtTime(s) {
+  if (!isFiniteNum(s)) return "—";
+  if (s < 60) return Math.round(s) + " с";
+  const mm = Math.floor(s / 60);
+  const ss = Math.round(s % 60);
+  return mm + " мин " + String(ss).padStart(2, "0") + " с";
+}
+
 /**
  * Создаёт контроллер 2D-карты MGRS.
  * @param {HTMLCanvasElement} canvas
@@ -29,20 +103,39 @@ function scaleLabelForZoom(z) {
  */
 export function createMgrsMapLayer(canvas, options = {}) {
   const ctx = canvas.getContext("2d");
-  const symbolsLayer = options.symbolsLayer || defaultSymbolsLayer;
-  const onMapTap = typeof options.onMapTap === "function" ? options.onMapTap : () => {};
-  const onLongPress = typeof options.onLongPress === "function" ? options.onLongPress : () => {};
-  const onViewportChange = typeof options.onViewportChange === "function" ? options.onViewportChange : () => {};
+  let opts = options;
+  const symbolsLayer = opts.symbolsLayer || defaultSymbolsLayer;
+  const onMapTap = typeof opts.onMapTap === "function" ? opts.onMapTap : () => {};
+  const onLongPress = typeof opts.onLongPress === "function" ? opts.onLongPress : () => {};
+  const onViewportChange = typeof opts.onViewportChange === "function" ? opts.onViewportChange : () => {};
+  const onRoutePlanned = typeof opts.onRoutePlanned === "function" ? opts.onRoutePlanned : () => {};
+  const win = typeof window !== "undefined" ? window : null;
+  const requestFrame = (win && typeof win.requestAnimationFrame === "function")
+    ? (cb) => win.requestAnimationFrame(cb)
+    : (cb) => setTimeout(cb, 16);
+  const cancelFrame = (win && typeof win.cancelAnimationFrame === "function")
+    ? (id) => win.cancelAnimationFrame(id)
+    : (id) => clearTimeout(id);
 
-  let centerLat = options.centerLat ?? DEFAULT_CENTER.lat;
-  let centerLon = options.centerLon ?? DEFAULT_CENTER.lon;
-  let zoom = options.zoom ?? 14;
+  let centerLat = opts.centerLat ?? DEFAULT_CENTER.lat;
+  let centerLon = opts.centerLon ?? DEFAULT_CENTER.lon;
+  let zoom = clamp(opts.zoom ?? 14, MIN_ZOOM, MAX_ZOOM);
   let width = 0;
   let height = 0;
   let dpr = 1;
   let lastState = { units: [], selectedUnitId: null };
-  let activeRoute = null;
+  let topoProvider = TOPO_PROVIDERS[opts.topoProvider] ? opts.topoProvider : "opentopomap";
+  let destroyed = false;
+
+  // Маршрут: массив точек (контракт setActiveRoute) + необязательный результат findPath.
+  let activeRoute = null; // массив {lat, lon, ...} для отрисовки
+  let routeResult = null; // результат src/mgrs_pathfinding.js
+  let routeRequest = null; // исходный запрос (препятствия для отрисовки)
+  let routeWaypoints = []; // промежуточные точки пользователя
+
+  // LOS: один луч или несколько.
   let losRay = null;
+  let losRays = [];
 
   const layerFlags = {
     topo: true,
@@ -51,20 +144,43 @@ export function createMgrsMapLayer(canvas, options = {}) {
     units: true,
     routes: true,
     los: true,
-    ...(options.layerFlags || {}),
+    ...(opts.layerFlags || {}),
   };
 
   const tileCache = new Map();
+  const TILE_CACHE_LIMIT = 512;
+
+  // ------------------------------------------------------------------ размеры
 
   function resize() {
-    dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-    width = Math.max(1, canvas.clientWidth || window.innerWidth);
-    height = Math.max(1, canvas.clientHeight || window.innerHeight);
+    const winDpr = win ? (win.devicePixelRatio || 1) : 1;
+    dpr = Math.max(1, Math.min(3, opts.devicePixelRatio ?? winDpr));
+    const fallbackW = win ? win.innerWidth : 800;
+    const fallbackH = win ? win.innerHeight : 600;
+    width = Math.max(1, opts.width ?? (canvas.clientWidth || fallbackW));
+    height = Math.max(1, opts.height ?? (canvas.clientHeight || fallbackH));
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
   }
 
+  function setSize(w, h, pixelRatio) {
+    if (isFiniteNum(w) && w > 0) opts = { ...opts, width: w };
+    if (isFiniteNum(h) && h > 0) opts = { ...opts, height: h };
+    if (isFiniteNum(pixelRatio) && pixelRatio > 0) opts = { ...opts, devicePixelRatio: pixelRatio };
+    resize();
+    render(lastState);
+    onViewportChange(getViewport());
+  }
+
+  // ------------------------------------------------------------------ преобразования координат
+
   function worldToScreen(lat, lon) {
+    if (lat && typeof lat === "object" && lon === undefined) {
+      const ll = toLatLon(lat);
+      if (!ll) return { x: NaN, y: NaN };
+      lat = ll.lat;
+      lon = ll.lon;
+    }
     const c = latLonToTileFraction(centerLat, centerLon, zoom);
     const p = latLonToTileFraction(lat, lon, zoom);
     return {
@@ -73,11 +189,15 @@ export function createMgrsMapLayer(canvas, options = {}) {
     };
   }
 
-  function screenToWorld(sx, sy) {
+  function screenToLatLon(sx, sy) {
     const c = latLonToTileFraction(centerLat, centerLon, zoom);
     const tx = c.x + (sx - width / 2) / TILE_SIZE;
     const ty = c.y + (sy - height / 2) / TILE_SIZE;
-    const ll = tileToLatLon(tx, ty, zoom);
+    return tileToLatLon(tx, ty, zoom);
+  }
+
+  function screenToWorld(sx, sy) {
+    const ll = screenToLatLon(sx, sy);
     const lat = ll.lat;
     const lon = ll.lon;
     const utm = latLonToUtm(lat, lon);
@@ -86,58 +206,169 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return { lat, lon, utm, mgrs, soil };
   }
 
+  function metersPerPixelAt(lat, z) {
+    return (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, z);
+  }
+
   function getViewport() {
-    const metersPerPixel = (156543.03392 * Math.cos((centerLat * Math.PI) / 180)) / Math.pow(2, zoom);
     return {
       centerLat,
       centerLon,
       zoom,
       width,
       height,
-      metersPerPixel,
+      dpr,
+      metersPerPixel: metersPerPixelAt(centerLat, zoom),
       scaleLabel: scaleLabelForZoom(zoom),
       worldToScreen,
       screenToWorld,
     };
   }
 
-  function requestTile(z, tx, ty) {
-    const key = `${z}/${tx}/${ty}`;
-    let entry = tileCache.get(key);
-    if (entry) return entry;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    entry = { img, loaded: false, failed: false };
-    tileCache.set(key, entry);
-    img.onload = () => { entry.loaded = true; render(lastState); };
-    img.onerror = () => { entry.failed = true; };
-    img.src = getTopoTileUrl(z, tx, ty, "opentopomap");
-    return entry;
+  // ------------------------------------------------------------------ вид: pan / zoom
+
+  function notifyViewport() {
+    onViewportChange(getViewport());
   }
 
-  function drawTiles() {
-    const zInt = Math.max(MIN_ZOOM, Math.min(17, Math.round(zoom)));
+  function setCenterLatLon(lat, lon) {
+    centerLat = clamp(lat, -80, 80);
+    centerLon = clamp(lon, -179.999, 179.999);
+  }
+
+  /** Ставит мировую точку world ровно под экранную точку (sx, sy). */
+  function anchorWorldAtScreen(world, sx, sy) {
+    const p = latLonToTileFraction(world.lat, world.lon, zoom);
+    const cx = p.x - (sx - width / 2) / TILE_SIZE;
+    const cy = p.y - (sy - height / 2) / TILE_SIZE;
+    const ll = tileToLatLon(cx, cy, zoom);
+    setCenterLatLon(ll.lat, ll.lon);
+  }
+
+  function panBy(dxPx, dyPx) {
+    const c = latLonToTileFraction(centerLat, centerLon, zoom);
+    const ll = tileToLatLon(c.x - dxPx / TILE_SIZE, c.y - dyPx / TILE_SIZE, zoom);
+    setCenterLatLon(ll.lat, ll.lon);
+    render(lastState);
+    notifyViewport();
+  }
+
+  /** Масштабирование вокруг экранной точки: мировая точка под (sx, sy) остаётся на месте. */
+  function zoomAt(nextZ, sx = width / 2, sy = height / 2) {
+    const clamped = clamp(nextZ, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(clamped - zoom) < 1e-12) return;
+    const anchor = screenToLatLon(sx, sy);
+    zoom = clamped;
+    anchorWorldAtScreen(anchor, sx, sy);
+    render(lastState);
+    notifyViewport();
+  }
+
+  function setZoom(nextZ) {
+    const clamped = clamp(Math.round(nextZ), MIN_ZOOM, MAX_ZOOM);
+    if (clamped === zoom) return;
+    zoom = clamped;
+    render(lastState);
+    notifyViewport();
+  }
+
+  function zoomIn() { setZoom(Math.floor(zoom + 1e-9) + 1); }
+  function zoomOut() { setZoom(Math.ceil(zoom - 1e-9) - 1); }
+
+  function centerOn(lat, lon) {
+    const ll = (lat && typeof lat === "object") ? toLatLon(lat) : { lat, lon };
+    if (ll) setCenterLatLon(ll.lat, ll.lon);
+    render(lastState);
+    notifyViewport();
+  }
+
+  function resetView() {
+    centerLat = DEFAULT_CENTER.lat;
+    centerLon = DEFAULT_CENTER.lon;
+    zoom = 14;
+    render(lastState);
+    notifyViewport();
+  }
+
+  // ------------------------------------------------------------------ тайлы
+
+  function tileZoomLevel() {
+    return Math.max(MIN_ZOOM, Math.min(17, Math.round(zoom)));
+  }
+
+  /** Список тайлов, покрывающих текущий вид (детерминированный порядок). */
+  function getVisibleTiles() {
+    const zInt = tileZoomLevel();
     const c = latLonToTileFraction(centerLat, centerLon, zInt);
     const scale = Math.pow(2, zoom - zInt);
     const ts = TILE_SIZE * scale;
-    const minTx = Math.floor(c.x - width / (2 * ts)) - 1;
-    const maxTx = Math.ceil(c.x + width / (2 * ts)) + 1;
-    const minTy = Math.floor(c.y - height / (2 * ts)) - 1;
-    const maxTy = Math.ceil(c.y + height / (2 * ts)) + 1;
+    const minTx = Math.floor(c.x - width / (2 * ts));
+    const maxTx = Math.floor(c.x + width / (2 * ts));
+    const minTy = Math.floor(c.y - height / (2 * ts));
+    const maxTy = Math.floor(c.y + height / (2 * ts));
     const maxIdx = Math.pow(2, zInt);
-
-    let drewAny = false;
+    const tiles = [];
     for (let tx = minTx; tx <= maxTx; tx++) {
       if (tx < 0 || tx >= maxIdx) continue;
       for (let ty = minTy; ty <= maxTy; ty++) {
         if (ty < 0 || ty >= maxIdx) continue;
-        const entry = requestTile(zInt, tx, ty);
-        if (entry.loaded && !entry.failed) {
-          const sx = width / 2 + (tx - c.x) * ts;
-          const sy = height / 2 + (ty - c.y) * ts;
-          ctx.drawImage(entry.img, sx, sy, ts + 0.5, ts + 0.5);
-          drewAny = true;
+        tiles.push({
+          z: zInt,
+          x: tx,
+          y: ty,
+          sx: width / 2 + (tx - c.x) * ts,
+          sy: height / 2 + (ty - c.y) * ts,
+          size: ts,
+          url: getTopoTileUrl(zInt, tx, ty, topoProvider),
+        });
+      }
+    }
+    return tiles;
+  }
+
+  function requestTile(z, tx, ty) {
+    const key = topoProvider + "/" + z + "/" + tx + "/" + ty;
+    let entry = tileCache.get(key);
+    if (entry) return entry;
+    entry = { img: null, loaded: false, failed: false };
+    tileCache.set(key, entry);
+    if (tileCache.size > TILE_CACHE_LIMIT) {
+      const first = tileCache.keys().next().value;
+      if (first !== key) tileCache.delete(first);
+    }
+    if (typeof Image !== "function" || opts.disableTiles === true) {
+      entry.failed = true; // headless/Node: без сети — остаётся офлайн-подложка
+      return entry;
+    }
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    entry.img = img;
+    img.onload = () => { entry.loaded = true; if (!destroyed) render(lastState); };
+    img.onerror = () => { entry.failed = true; };
+    img.src = getTopoTileUrl(z, tx, ty, topoProvider);
+    return entry;
+  }
+
+  function drawTiles() {
+    const tiles = getVisibleTiles();
+    let drewAny = 0;
+    for (const t of tiles) {
+      const entry = requestTile(t.z, t.x, t.y);
+      if (entry.loaded && !entry.failed && entry.img) {
+        ctx.drawImage(entry.img, t.sx, t.sy, t.size + 0.5, t.size + 0.5);
+        drewAny++;
+      } else {
+        // Заглушка незагруженного/недоступного тайла: рамка и индекс тайла.
+        ctx.save();
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(t.sx + 0.5, t.sy + 0.5, t.size, t.size);
+        if (t.size >= 96) {
+          ctx.fillStyle = "rgba(148, 163, 184, 0.28)";
+          ctx.font = "500 10px system-ui, sans-serif";
+          ctx.fillText(t.z + "/" + t.x + "/" + t.y, t.sx + 6, t.sy + 14);
         }
+        ctx.restore();
       }
     }
     return drewAny;
@@ -150,7 +381,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
 
-    // Опорные ориентиры Района операции (Гостомель)
+    // Опорные ориентиры района операции AO (Гостомель)
     ctx.save();
     for (const ref of HOSTOMEL_AO_REFERENCE_POINTS) {
       const pt = worldToScreen(ref.lat, ref.lon);
@@ -166,69 +397,668 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.restore();
   }
 
+  // ------------------------------------------------------------------ сетка MGRS
+
+  /** Шаг сетки MGRS в метрах: 100 м / 1 км / 10 км в зависимости от масштаба. */
+  function mgrsGridStepM() {
+    const mpp = metersPerPixelAt(centerLat, zoom);
+    for (const step of [100, 1000, 10000]) {
+      if (step / mpp >= 44) return step;
+    }
+    return 100000;
+  }
+
+  function gridLabel(zone, hemisphere, e, n, stepM) {
+    const precision = stepM >= 100000 ? 100000 : stepM >= 10000 ? 10000 : stepM >= 1000 ? 1000 : stepM >= 100 ? 100 : 10;
+    try {
+      return utmToMgrs({ zone, hemisphere, eastingM: e + stepM * 0.001, northingM: n + stepM * 0.001 }, precision);
+    } catch {
+      return "";
+    }
+  }
+
   function drawMgrsGrid() {
-    const vp = getViewport();
-    const stepM = zoom >= 16 ? 100 : (zoom >= 14 ? 500 : 1000);
-    const pxStep = stepM / vp.metersPerPixel;
-    if (pxStep < 26) return;
+    const stepM = mgrsGridStepM();
+    const cu = latLonToUtm(centerLat, centerLon);
+    const zone = cu.zone;
+    const hemi = cu.hemisphere;
+    // Охват вида в UTM по углам и серединам сторон (с запасом).
+    const probes = [[0, 0], [width, 0], [0, height], [width, height], [width / 2, 0], [width / 2, height], [0, height / 2], [width, height / 2]];
+    let minE = Infinity; let maxE = -Infinity; let minN = Infinity; let maxN = -Infinity;
+    for (const [sx, sy] of probes) {
+      const ll = screenToLatLon(sx, sy);
+      const u = latLonToUtm(clamp(ll.lat, -79.9, 83.9), ll.lon, { zone });
+      minE = Math.min(minE, u.eastingM); maxE = Math.max(maxE, u.eastingM);
+      minN = Math.min(minN, u.northingM); maxN = Math.max(maxN, u.northingM);
+    }
+    const pad = stepM;
+    minE -= pad; maxE += pad; minN -= pad; maxN += pad;
+    const e0 = Math.ceil(minE / stepM) * stepM;
+    const n0 = Math.ceil(minN / stepM) * stepM;
+    const samples = 12;
+    const majorEvery = stepM * 10;
+
+    const toScreenUtm = (e, n) => {
+      const ll = utmToLatLon(zone, hemi, e, n);
+      return worldToScreen(ll.lat, ll.lon);
+    };
 
     ctx.save();
-    ctx.strokeStyle = "rgba(56, 189, 248, 0.16)";
     ctx.lineWidth = 1;
-    const ox = (width / 2) % pxStep;
-    const oy = (height / 2) % pxStep;
-    for (let x = ox; x < width; x += pxStep) {
+    const eastingLines = [];
+    const northingLines = [];
+    for (let e = e0; e <= maxE; e += stepM) {
+      const major = Math.abs(e / majorEvery - Math.round(e / majorEvery)) < 1e-6;
+      ctx.strokeStyle = major ? "rgba(56, 189, 248, 0.42)" : "rgba(56, 189, 248, 0.2)";
+      ctx.lineWidth = major ? 1.4 : 1;
       ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, height);
+      for (let i = 0; i <= samples; i++) {
+        const n = minN + ((maxN - minN) * i) / samples;
+        const s = toScreenUtm(e, n);
+        if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+      }
+      ctx.stroke();
+      eastingLines.push(e);
+    }
+    for (let n = n0; n <= maxN; n += stepM) {
+      const major = Math.abs(n / majorEvery - Math.round(n / majorEvery)) < 1e-6;
+      ctx.strokeStyle = major ? "rgba(56, 189, 248, 0.42)" : "rgba(56, 189, 248, 0.2)";
+      ctx.lineWidth = major ? 1.4 : 1;
+      ctx.beginPath();
+      for (let i = 0; i <= samples; i++) {
+        const e = minE + ((maxE - minE) * i) / samples;
+        const s = toScreenUtm(e, n);
+        if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+      }
+      ctx.stroke();
+      northingLines.push(n);
+    }
+
+    // Подписи: восточные (easting) — вдоль верхнего края, северные (northing) — вдоль левого края.
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "top";
+    const topLL = screenToLatLon(0, 14);
+    const topU = latLonToUtm(clamp(topLL.lat, -79.9, 83.9), topLL.lon, { zone });
+    for (const e of eastingLines) {
+      const s = toScreenUtm(e, topU.northingM);
+      if (s.x < 2 || s.x > width - 30) continue;
+      const full = gridLabel(zone, hemi, e, topU.northingM, stepM);
+      const digits = stepM >= 1000 ? 2 : 3;
+      const label = full.length >= 5 + digits ? full.slice(5, 5 + digits) : full;
+      ctx.fillStyle = "rgba(11, 17, 26, 0.7)";
+      const tw = ctx.measureText(label).width;
+      ctx.fillRect(s.x + 2, 3, tw + 4, 13);
+      ctx.fillStyle = "rgba(186, 230, 253, 0.92)";
+      ctx.fillText(label, s.x + 4, 4);
+    }
+    ctx.textBaseline = "middle";
+    const leftLL = screenToLatLon(4, height / 2);
+    const leftU = latLonToUtm(clamp(leftLL.lat, -79.9, 83.9), leftLL.lon, { zone });
+    for (const n of northingLines) {
+      const s = toScreenUtm(leftU.eastingM, n);
+      if (s.y < 18 || s.y > height - 6) continue;
+      const full = gridLabel(zone, hemi, leftU.eastingM, n, stepM);
+      const digits = stepM >= 1000 ? 2 : 3;
+      const label = full.length >= 5 + 2 * digits ? full.slice(5 + digits, 5 + 2 * digits) : full;
+      ctx.fillStyle = "rgba(11, 17, 26, 0.7)";
+      const tw = ctx.measureText(label).width;
+      ctx.fillRect(2, s.y - 12, tw + 4, 12);
+      ctx.fillStyle = "rgba(186, 230, 253, 0.92)";
+      ctx.fillText(label, 4, s.y - 6);
+    }
+
+    // Обозначение квадрата MGRS (зона + 100-км квадрат) в левом верхнем углу.
+    const sq = latLonToMgrs(centerLat, centerLon, 100000);
+    ctx.font = "700 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textBaseline = "bottom";
+    const tag = sq + " · шаг " + (stepM >= 1000 ? stepM / 1000 + " км" : stepM + " м");
+    const tw = ctx.measureText(tag).width;
+    ctx.fillStyle = "rgba(11, 17, 26, 0.72)";
+    ctx.fillRect(2, height - 18, tw + 8, 16);
+    ctx.fillStyle = "rgba(186, 230, 253, 0.95)";
+    ctx.fillText(tag, 6, height - 4);
+    ctx.restore();
+    return { stepM, eastingLines, northingLines };
+  }
+
+  // ------------------------------------------------------------------ грунты / проходимость
+
+  function traceLonLatPolygon(poly) {
+    ctx.beginPath();
+    poly.forEach(([lon, lat], i) => {
+      const s = worldToScreen(lat, lon);
+      if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+    });
+    ctx.closePath();
+  }
+
+  function traceLonLatLine(line) {
+    ctx.beginPath();
+    line.forEach(([lon, lat], i) => {
+      const s = worldToScreen(lat, lon);
+      if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y);
+    });
+  }
+
+  function passabilityTint(cls, season) {
+    const t = cls?.trafficability?.[season];
+    if (!t) return null;
+    const v = Math.min(t.wheeled ?? 1, t.tracked ?? 1);
+    if (v >= 0.8) return "rgba(34, 197, 94, 0.16)";
+    if (v >= 0.5) return "rgba(234, 179, 8, 0.18)";
+    return "rgba(239, 68, 68, 0.2)";
+  }
+
+  function drawSoilLayer() {
+    const season = opts.soilSeason || "dry";
+    const classes = SOIL_DATA.soilClasses || {};
+    ctx.save();
+    for (const r of SOIL_DATA.regions || []) {
+      if (!Array.isArray(r.polygon) || r.polygon.length < 3) continue;
+      const cls = classes[r.soilClass];
+      traceLonLatPolygon(r.polygon);
+      ctx.fillStyle = colorStringToRgba(cls?.color, 0.26);
+      ctx.fill();
+      ctx.strokeStyle = colorStringToRgba(cls?.color, 0.7);
+      ctx.lineWidth = 1;
       ctx.stroke();
     }
-    for (let y = oy; y < height; y += pxStep) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.lineTo(width, y);
+    for (const o of SOIL_DATA.overlays || []) {
+      if (!Array.isArray(o.polygon) || o.polygon.length < 3) continue;
+      const cls = classes[o.soilClass];
+      traceLonLatPolygon(o.polygon);
+      ctx.fillStyle = colorStringToRgba(cls?.color, 0.34);
+      ctx.fill();
+      ctx.strokeStyle = colorStringToRgba(cls?.color, 0.8);
       ctx.stroke();
     }
+    // Проходимость техники: полупрозрачная заливка по классу (зелёный/жёлтый/красный).
+    for (const r of [...(SOIL_DATA.regions || []), ...(SOIL_DATA.overlays || [])]) {
+      if (!Array.isArray(r.polygon) || r.polygon.length < 3) continue;
+      const tint = passabilityTint(classes[r.soilClass], season);
+      if (!tint) continue;
+      traceLonLatPolygon(r.polygon);
+      ctx.fillStyle = tint;
+      ctx.fill();
+    }
+    // Поймы рек — пониженная проходимость.
+    const riverCls = classes.river_floodplain_alluvial;
+    for (const river of SOIL_DATA.rivers || []) {
+      if (!Array.isArray(river.line) || river.line.length < 2) continue;
+      const mid = river.line[Math.floor(river.line.length / 2)];
+      const mpp = metersPerPixelAt(mid[1], zoom);
+      traceLonLatLine(river.line);
+      ctx.strokeStyle = colorStringToRgba(riverCls?.color, 0.55);
+      ctx.lineWidth = Math.max(2, ((river.bufferKm ?? 1) * 2000) / mpp);
+      ctx.lineCap = "round";
+      ctx.stroke();
+      traceLonLatLine(river.line);
+      ctx.strokeStyle = "rgba(59, 130, 246, 0.75)";
+      ctx.lineWidth = Math.max(1.2, 60 / mpp);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------------ маршруты
+
+  function normalizeRoutePoints(points) {
+    if (!Array.isArray(points)) return null;
+    const out = [];
+    for (const p of points) {
+      const ll = toLatLon(p);
+      if (ll) out.push({ ...ll, mgrs: typeof p === "object" && p && typeof p.mgrs === "string" ? p.mgrs : undefined });
+    }
+    return out;
+  }
+
+  function polylineLengthM(pts) {
+    let d = 0;
+    for (let i = 0; i + 1 < pts.length; i++) d += distanceMeters(pts[i], pts[i + 1]);
+    return d;
+  }
+
+  function drawSceneObstacles(req) {
+    if (!req) return;
+    ctx.save();
+    const polyOf = (o) => (Array.isArray(o) ? o : (o.polygon ?? o.points ?? o.line ?? []));
+    const toLL = (p) => toLatLon(p);
+    const drawPoly = (pts, fill, stroke) => {
+      const ll = pts.map(toLL).filter(Boolean);
+      if (ll.length < 3) return;
+      ctx.beginPath();
+      ll.forEach((p, i) => { const s = worldToScreen(p.lat, p.lon); if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+      ctx.closePath();
+      ctx.fillStyle = fill; ctx.fill();
+      ctx.strokeStyle = stroke; ctx.lineWidth = 1.2; ctx.stroke();
+    };
+    const drawLine = (pts, stroke, dash, lw) => {
+      const ll = pts.map(toLL).filter(Boolean);
+      if (ll.length < 2) return;
+      ctx.beginPath();
+      ll.forEach((p, i) => { const s = worldToScreen(p.lat, p.lon); if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke();
+      ctx.setLineDash([]);
+    };
+    for (const c of req.coverAreas ?? []) drawPoly(polyOf(c), "rgba(163, 230, 53, 0.12)", "rgba(163, 230, 53, 0.5)");
+    for (const b of req.buildings ?? []) drawPoly(polyOf(b), "rgba(148, 163, 184, 0.35)", "rgba(226, 232, 240, 0.8)");
+    for (const r of req.rivers ?? []) drawPoly(polyOf(r), "rgba(37, 99, 235, 0.35)", "rgba(96, 165, 250, 0.9)");
+    for (const f of req.fences ?? []) drawLine(polyOf(f), "#d6b36a", [3, 3], 2);
+    for (const r of req.railways ?? []) drawLine(polyOf(r), "#e2e8f0", [10, 4], 2.4);
+    for (const c of req.crossings ?? []) drawLine(polyOf(c), ROUTE_COLORS.crossing, [], 4);
+    for (const c of req.levelCrossings ?? []) drawLine(polyOf(c), ROUTE_COLORS.crossing, [], 4);
+    ctx.restore();
+  }
+
+  function crossingMarkerPositions() {
+    // Точки пересечения маршрута с использованными переправами/переездами — середины участков,
+    // где маршрут проходит рядом с соответствующей переправой (по данным запроса).
+    const out = [];
+    if (!routeResult || !routeRequest || !Array.isArray(activeRoute)) return out;
+    const used = routeResult.usedCrossings || [];
+    const all = [...(routeRequest.crossings ?? []), ...(routeRequest.levelCrossings ?? [])];
+    for (const u of used) {
+      const def = all.find((c) => c.id === u.id);
+      if (!def) continue;
+      const pts = (def.polygon ?? def.points ?? def.line ?? []).map(toLatLon).filter(Boolean);
+      if (!pts.length) continue;
+      const lat = pts.reduce((s, p) => s + p.lat, 0) / pts.length;
+      const lon = pts.reduce((s, p) => s + p.lon, 0) / pts.length;
+      out.push({ lat, lon, id: u.id, type: u.type });
+    }
+    return out;
+  }
+
+  function routeBadgeLines() {
+    const lines = [];
+    if (routeResult && routeResult.found === false) {
+      lines.push("Маршрут не найден: " + (routeResult.reason || "нет проходимого пути"));
+      return lines;
+    }
+    const dist = routeResult ? routeResult.totalDistanceM : (activeRoute ? polylineLengthM(activeRoute) : 0);
+    lines.push("Маршрут: " + fmtDist(dist) + (routeResult ? " · ETA " + fmtTime(routeResult.etaSec) : ""));
+    if (routeResult) {
+      const isVehicle = isFiniteNum(routeResult.totalMassKg) || (routeResult.profileId && routeResult.profileId !== "soldier" && routeResult.fatigueDelta === 0 && routeResult.fuelLiters > 0);
+      if (isVehicle) {
+        let s = "Топливо: " + routeResult.fuelLiters.toFixed(2) + " л";
+        if (isFiniteNum(routeResult.loadRatio)) s += " · загрузка " + Math.round(routeResult.loadRatio * 100) + "%";
+        lines.push(s);
+      } else {
+        lines.push("Усталость: +" + routeResult.fatigueDelta.toFixed(2) + (routeResult.profileId ? " · " + routeResult.profileId : ""));
+      }
+      const extra = [];
+      if (isFiniteNum(routeResult.elevationGainM)) extra.push("набор " + routeResult.elevationGainM.toFixed(1) + " м");
+      if (routeResult.preferCover) extra.push("укрытие " + Math.round((routeResult.coverFraction || 0) * 100) + "%");
+      const used = (routeResult.usedCrossings || []).map((c) => c.id);
+      if (used.length) extra.push("переправы: " + used.join(", "));
+      if (extra.length) lines.push(extra.join(" · "));
+    }
+    return lines;
+  }
+
+  function drawBadge(lines, x, y, accent) {
+    if (!lines.length) return;
+    ctx.save();
+    ctx.font = "600 11px system-ui, -apple-system, sans-serif";
+    let tw = 0;
+    for (const l of lines) tw = Math.max(tw, ctx.measureText(l).width);
+    const w = tw + 14;
+    const h = lines.length * 15 + 8;
+    const bx = clamp(x, 4, Math.max(4, width - w - 4));
+    const by = clamp(y, 4, Math.max(4, height - h - 4));
+    ctx.fillStyle = "rgba(11, 17, 26, 0.88)";
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.rect(bx, by, w, h);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#e6edf3";
+    ctx.textBaseline = "top";
+    lines.forEach((l, i) => ctx.fillText(l, bx + 7, by + 5 + i * 15));
     ctx.restore();
   }
 
   function drawRoute() {
-    if (!layerFlags.routes || !Array.isArray(activeRoute) || activeRoute.length < 2) return;
+    if (!layerFlags.routes) return;
+    if (routeRequest) drawSceneObstacles(routeRequest);
+    if (!Array.isArray(activeRoute) || activeRoute.length === 0) {
+      if (routeResult && routeResult.found === false) drawBadge(routeBadgeLines(), 10, 22, ROUTE_COLORS.obstacle);
+      return;
+    }
+    const pts = activeRoute.map((p) => worldToScreen(p.lat, p.lon));
+    const color = routeResult && routeResult.preferCover ? ROUTE_COLORS.cover : ROUTE_COLORS.line;
     ctx.save();
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 2.6;
-    ctx.setLineDash([8, 5]);
+    if (pts.length >= 2) {
+      ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
+      ctx.lineWidth = 5.5;
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+      ctx.stroke();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+      ctx.stroke();
+    }
+    // Промежуточные точки маршрута.
+    for (let i = 1; i + 1 < pts.length; i++) {
+      ctx.fillStyle = ROUTE_COLORS.waypoint;
+      ctx.strokeStyle = "#0b111a";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(pts[i].x, pts[i].y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    // Пользовательские промежуточные точки.
+    for (const wp of routeWaypoints) {
+      const s = worldToScreen(wp.lat, wp.lon);
+      ctx.strokeStyle = "#fde68a";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.rect(s.x - 5, s.y - 5, 10, 10);
+      ctx.stroke();
+    }
+    // Старт и цель.
+    const s0 = pts[0];
+    ctx.fillStyle = ROUTE_COLORS.start;
+    ctx.strokeStyle = "#052e16";
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
-    activeRoute.forEach((pt, idx) => {
-      const s = worldToScreen(pt.lat, pt.lon);
-      if (idx === 0) ctx.moveTo(s.x, s.y);
-      else ctx.lineTo(s.x, s.y);
-    });
-    ctx.stroke();
-    ctx.setLineDash([]);
-    const last = activeRoute[activeRoute.length - 1];
-    const sLast = worldToScreen(last.lat, last.lon);
-    ctx.fillStyle = "#38bdf8";
-    ctx.beginPath();
-    ctx.arc(sLast.x, sLast.y, 5, 0, Math.PI * 2);
+    ctx.arc(s0.x, s0.y, 6, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
+    if (pts.length >= 2) {
+      const sg = pts[pts.length - 1];
+      ctx.fillStyle = ROUTE_COLORS.goal;
+      ctx.strokeStyle = "#431407";
+      ctx.beginPath();
+      ctx.arc(sg.x, sg.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    // Переправы / переезды / преодолённые препятствия.
+    for (const c of crossingMarkerPositions()) {
+      const s = worldToScreen(c.lat, c.lon);
+      ctx.fillStyle = ROUTE_COLORS.crossing;
+      ctx.strokeStyle = "#422006";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - 7);
+      ctx.lineTo(s.x + 7, s.y);
+      ctx.lineTo(s.x, s.y + 7);
+      ctx.lineTo(s.x - 7, s.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
+
+    const anchorIdx = Math.floor(pts.length / 2);
+    const a = pts[anchorIdx];
+    drawBadge(routeBadgeLines(), a.x + 12, a.y - 40, color);
   }
 
-  function drawLosRay() {
-    if (!layerFlags.los || !losRay || !losRay.from || !losRay.to) return;
-    const a = worldToScreen(losRay.from.lat, losRay.from.lon);
-    const b = worldToScreen(losRay.to.lat, losRay.to.lon);
+  /**
+   * Планирует непрерывный маршрут MGRS через src/mgrs_pathfinding.js и отображает его.
+   * req — запрос findPath (start, goal, profileId, buildings, fences, rivers, crossings, railways,
+   * levelCrossings, coverAreas, elevationAt, preferCover, payloadKg, loadRatio, ...).
+   * req.waypoints — необязательные промежуточные точки (маршрут строится по участкам).
+   */
+  function planRoute(req = {}) {
+    routeRequest = req;
+    const via = Array.isArray(req.waypoints) ? req.waypoints : [];
+    routeWaypoints = via.map(toLatLon).filter(Boolean);
+    let result;
+    if (via.length === 0) {
+      result = findPath(req);
+    } else {
+      const chain = [req.start, ...via, req.goal];
+      const legs = [];
+      result = null;
+      for (let i = 0; i + 1 < chain.length; i++) {
+        const leg = findPath({ ...req, start: chain[i], goal: chain[i + 1], waypoints: undefined });
+        if (!leg.found) { result = leg; break; }
+        legs.push(leg);
+      }
+      if (!result) {
+        const waypoints = [];
+        legs.forEach((leg, i) => {
+          for (const w of leg.waypoints) {
+            const prev = waypoints[waypoints.length - 1];
+            if (i > 0 && prev && Math.abs(prev.eastingM - w.eastingM) < 1e-6 && Math.abs(prev.northingM - w.northingM) < 1e-6) continue;
+            waypoints.push(w);
+          }
+        });
+        const sum = (k) => legs.reduce((s, l) => s + (l[k] || 0), 0);
+        const totalDistanceM = sum("totalDistanceM");
+        result = {
+          ...legs[0],
+          found: true,
+          waypoints,
+          legs: legs.length,
+          totalDistanceM,
+          totalTimeS: sum("totalTimeS"),
+          etaSec: sum("etaSec"),
+          fuelLiters: sum("fuelLiters"),
+          fatigueDelta: sum("fatigueDelta"),
+          elevationGainM: sum("elevationGainM"),
+          exposedDistanceM: sum("exposedDistanceM"),
+          coveredDistanceM: sum("coveredDistanceM"),
+          coverFraction: totalDistanceM > 0 ? sum("coveredDistanceM") / totalDistanceM : 0,
+          usedCrossings: legs.flatMap((l) => l.usedCrossings || []),
+          crossedObstacles: legs.flatMap((l) => l.crossedObstacles || []),
+          bypassedObstacles: legs.flatMap((l) => l.bypassedObstacles || []),
+        };
+      }
+    }
+    routeResult = result;
+    activeRoute = result.found ? normalizeRoutePoints(result.waypoints) : null;
+    render(lastState);
+    onRoutePlanned(result);
+    return result;
+  }
+
+  function setActiveRoute(points) {
+    routeWaypoints = [];
+    if (points && !Array.isArray(points) && typeof points === "object" && Array.isArray(points.waypoints)) {
+      // Результат findPath.
+      routeResult = points;
+      routeRequest = null;
+      activeRoute = points.found === false ? null : normalizeRoutePoints(points.waypoints);
+    } else {
+      routeResult = null;
+      routeRequest = null;
+      activeRoute = normalizeRoutePoints(points);
+    }
+    render(lastState);
+  }
+
+  // ------------------------------------------------------------------ LOS
+
+  function lerpLL(a, b, t) {
+    // Интерполяция в UTM-метрах (метрически корректно).
+    const ua = toUtm(a);
+    const ub = toUtm(b);
+    let eb = ub.eastingM; let nb = ub.northingM;
+    if (ub.zone !== ua.zone) {
+      const ll = utmToLatLon(ub.zone, ub.hemisphere ?? "N", ub.eastingM, ub.northingM);
+      const re = latLonToUtm(ll.lat, ll.lon, { zone: ua.zone });
+      eb = re.eastingM; nb = re.northingM;
+    }
+    const d = describePosition({ zone: ua.zone, hemisphere: ua.hemisphere ?? "N", eastingM: ua.eastingM + (eb - ua.eastingM) * t, northingM: ua.northingM + (nb - ua.northingM) * t });
+    return { lat: d.lat, lon: d.lon };
+  }
+
+  /** Вычисляет геометрию луча LOS: видимый участок, перекрытый участок, точка перекрытия. */
+  function analyzeLosRay(ray) {
+    if (!ray || !ray.from || !ray.to) return null;
+    const from = toLatLon(ray.from);
+    const to = toLatLon(ray.to);
+    if (!from || !to) return null;
+    let result = ray.result && typeof ray.result === "object" ? ray.result : null;
+    const dist = distanceMeters(from, to);
+    if (!result && dist > 0.01) {
+      try {
+        result = computeLineOfSight({
+          observer: ray.from,
+          target: ray.to,
+          observerStance: ray.observerStance,
+          targetStance: ray.targetStance,
+          observerProfileId: ray.observerProfileId,
+          targetProfileId: ray.targetProfileId,
+          observerEyeHeightM: ray.observerEyeHeightM,
+          targetSilhouetteHeightM: ray.targetSilhouetteHeightM,
+          terrain: ray.terrain,
+          obstacles: ray.obstacles,
+        });
+      } catch {
+        result = null;
+      }
+    }
+    let clear;
+    if (result && typeof result.hasLOS === "boolean") clear = result.hasLOS;
+    else if (typeof ray.clear === "boolean") clear = ray.clear;
+    else clear = true;
+    let block = null;
+    let blockDistanceM = null;
+    if (!clear) {
+      const bp = ray.blockingPoint ?? result?.blockingPoint ?? null;
+      if (bp) {
+        const ll = toLatLon(bp);
+        if (ll) {
+          block = ll;
+          blockDistanceM = isFiniteNum(bp.distanceM) ? bp.distanceM : distanceMeters(from, ll);
+        }
+      }
+      if (!block && isFiniteNum(ray.blockedFromM) && dist > 0) {
+        blockDistanceM = clamp(ray.blockedFromM, 0, dist);
+        block = lerpLL(from, to, blockDistanceM / dist);
+      }
+      if (!block && result && Array.isArray(result.samples)) {
+        const s = result.samples.find((q) => q.distanceM > 0 && q.distanceM < dist && q.clearanceToTopM < 0);
+        if (s) {
+          blockDistanceM = s.distanceM;
+          block = lerpLL(from, to, s.distanceM / dist);
+        }
+      }
+      if (!block) {
+        // Перекрытие без локализованной точки (например, лес): считаем перекрытой дальнюю половину.
+        blockDistanceM = dist * 0.5;
+        block = lerpLL(from, to, 0.5);
+      }
+    }
+    return {
+      from,
+      to,
+      clear,
+      block,
+      distanceM: dist,
+      blockDistanceM,
+      visibleFraction: result ? result.visibleFraction : (clear ? 1 : 0),
+      blockingType: (ray.blockingPoint ?? result?.blockingPoint)?.obstacleType ?? null,
+      forestBlocked: !!(result && result.forestBlocked),
+      result,
+    };
+  }
+
+  function drawOneLosRay(info) {
+    const a = worldToScreen(info.from.lat, info.from.lon);
+    const b = worldToScreen(info.to.lat, info.to.lon);
     ctx.save();
-    ctx.strokeStyle = losRay.clear ? "#3ecf8e" : "#f0524f";
-    ctx.lineWidth = 2.2;
-    ctx.setLineDash([6, 4]);
+    ctx.lineCap = "round";
+    if (info.clear || !info.block) {
+      ctx.strokeStyle = LOS_COLORS.visible;
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    } else {
+      const m = worldToScreen(info.block.lat, info.block.lon);
+      // Видимый участок: наблюдатель → точка перекрытия.
+      ctx.strokeStyle = LOS_COLORS.visible;
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(m.x, m.y);
+      ctx.stroke();
+      // Перекрытый участок: точка перекрытия → цель.
+      ctx.strokeStyle = LOS_COLORS.blocked;
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.moveTo(m.x, m.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // Маркер препятствия.
+      ctx.strokeStyle = LOS_COLORS.marker;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(m.x - 6, m.y - 6); ctx.lineTo(m.x + 6, m.y + 6);
+      ctx.moveTo(m.x + 6, m.y - 6); ctx.lineTo(m.x - 6, m.y + 6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, 9, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    // Наблюдатель и цель.
+    ctx.fillStyle = "#e0f2fe";
     ctx.beginPath();
-    ctx.moveTo(a.x, a.y);
-    ctx.lineTo(b.x, b.y);
+    ctx.arc(a.x, a.y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = info.clear ? LOS_COLORS.visible : LOS_COLORS.blocked;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, 5, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
+
+    const lines = [];
+    if (info.clear) {
+      lines.push("LOS: видно · " + fmtDist(info.distanceM));
+    } else {
+      lines.push("LOS: перекрыто на " + fmtDist(info.blockDistanceM) + " из " + fmtDist(info.distanceM));
+      const why = info.forestBlocked ? "лес" : info.blockingType;
+      lines.push("видно " + Math.round((info.visibleFraction || 0) * 100) + "% силуэта" + (why ? " · преграда: " + why : ""));
+    }
+    const mid = info.clear || !info.block ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : worldToScreen(info.block.lat, info.block.lon);
+    drawBadge(lines, mid.x + 12, mid.y + 10, info.clear ? LOS_COLORS.visible : LOS_COLORS.blocked);
   }
+
+  function drawLosRays() {
+    if (!layerFlags.los) return [];
+    const rays = [];
+    if (losRay) rays.push(losRay);
+    for (const r of losRays) rays.push(r);
+    const infos = [];
+    for (const r of rays) {
+      const info = analyzeLosRay(r);
+      if (!info) continue;
+      infos.push(info);
+      drawOneLosRay(info);
+    }
+    return infos;
+  }
+
+  function setLosRay(ray) {
+    losRay = ray || null;
+    render(lastState);
+  }
+
+  function setLosRays(rays) {
+    losRays = Array.isArray(rays) ? rays.filter(Boolean) : [];
+    render(lastState);
+  }
+
+  // ------------------------------------------------------------------ рендер
 
   function render(state = lastState) {
     lastState = state || lastState;
@@ -241,14 +1071,13 @@ export function createMgrsMapLayer(canvas, options = {}) {
       drawTiles();
     }
     if (layerFlags.soil) {
-      ctx.fillStyle = "rgba(245, 185, 66, 0.08)";
-      ctx.fillRect(0, 0, width, height);
+      drawSoilLayer();
     }
     if (layerFlags.mgrsGrid) {
       drawMgrsGrid();
     }
     drawRoute();
-    drawLosRay();
+    drawLosRays();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
       symbolsLayer.renderSymbols(ctx, lastState.units || [], getViewport(), {
@@ -260,108 +1089,225 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.restore();
   }
 
-  // Pointer pan / tap / long-press
-  let dragging = false;
-  let moved = false;
-  let startX = 0;
-  let startY = 0;
-  let startCenter = null;
+  // ------------------------------------------------------------------ указатель: pan / tap / long-press / pinch
+
+  const pointers = new Map(); // pointerId -> { x, y, type }
+  let gesture = null; // { kind: "pan"|"pinch", moved, ... }
   let longPressTimer = null;
+  let suppressTap = false;
+  let inertiaId = null;
 
   function clearLongPress() {
     if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null; }
   }
 
-  function onPointerDown(ev) {
-    if (ev.button !== undefined && ev.button !== 0) return;
-    dragging = true;
-    moved = false;
-    startX = ev.clientX;
-    startY = ev.clientY;
-    startCenter = latLonToTileFraction(centerLat, centerLon, zoom);
-    canvas.classList.add("drag");
+  function stopInertia() {
+    if (inertiaId !== null) { cancelFrame(inertiaId); inertiaId = null; }
+  }
 
+  function localXY(ev) {
+    const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: ev.clientX - (rect.left || 0), y: ev.clientY - (rect.top || 0) };
+  }
+
+  function isTouchLike(type) { return type === "touch" || type === "pen"; }
+
+  function hitRadiusFor(type) {
+    return isTouchLike(type) ? Math.max(TOUCH_HIT_RADIUS_PX, MOUSE_HIT_RADIUS_PX) : MOUSE_HIT_RADIUS_PX;
+  }
+
+  function hitTest(sx, sy, type) {
+    if (!symbolsLayer || typeof symbolsLayer.hitTestSymbols !== "function") return [];
+    const hits = symbolsLayer.hitTestSymbols(sx, sy, lastState.units || [], getViewport(), hitRadiusFor(type));
+    return Array.isArray(hits) ? hits : [];
+  }
+
+  function setDragClass(on) {
+    if (!canvas.classList) return;
+    if (on) canvas.classList.add("drag"); else canvas.classList.remove("drag");
+  }
+
+  function startPan(p, id) {
+    gesture = {
+      kind: "pan",
+      pointerId: id,
+      type: p.type,
+      startX: p.x,
+      startY: p.y,
+      lastX: p.x,
+      lastY: p.y,
+      startCenter: latLonToTileFraction(centerLat, centerLon, zoom),
+      moved: false,
+      samples: [{ x: p.x, y: p.y }],
+    };
+  }
+
+  function startPinch() {
+    const pts = [...pointers.values()];
+    if (pts.length < 2) return;
+    const [a, b] = pts;
+    gesture = {
+      kind: "pinch",
+      moved: true,
+      startDist: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+      startZoom: zoom,
+      anchor: screenToLatLon((a.x + b.x) / 2, (a.y + b.y) / 2),
+    };
+    suppressTap = true;
     clearLongPress();
-    longPressTimer = setTimeout(() => {
-      if (!dragging || moved) return;
-      const rect = canvas.getBoundingClientRect();
-      const sx = startX - rect.left;
-      const sy = startY - rect.top;
-      const vp = getViewport();
-      const hitUnits = symbolsLayer.hitTestSymbols(sx, sy, lastState.units || [], vp, 24);
-      onLongPress({ worldPos: screenToWorld(sx, sy), screenPos: { x: startX, y: startY }, hitUnits });
-      dragging = false;
-      canvas.classList.remove("drag");
-    }, 450);
+  }
+
+  function onPointerDown(ev) {
+    if (ev.button !== undefined && ev.button !== 0 && ev.pointerType !== "touch") return;
+    stopInertia();
+    const id = ev.pointerId ?? 1;
+    const p = { ...localXY(ev), type: ev.pointerType || "mouse" };
+    pointers.set(id, p);
+    if (typeof canvas.setPointerCapture === "function" && ev.pointerId !== undefined) {
+      try { canvas.setPointerCapture(ev.pointerId); } catch {}
+    }
+    if (pointers.size === 1) {
+      suppressTap = false;
+      startPan(p, id);
+      setDragClass(true);
+      clearLongPress();
+      const sx = p.x; const sy = p.y; const type = p.type;
+      const clientX = ev.clientX; const clientY = ev.clientY;
+      longPressTimer = setTimeout(() => {
+        longPressTimer = null;
+        if (!gesture || gesture.kind !== "pan" || gesture.moved || pointers.size !== 1) return;
+        const hitUnits = hitTest(sx, sy, type);
+        suppressTap = true;
+        onLongPress({ worldPos: screenToWorld(sx, sy), screenPos: { x: clientX, y: clientY }, hitUnits, pointerType: type });
+      }, opts.longPressMs ?? LONG_PRESS_MS);
+    } else if (pointers.size === 2) {
+      startPinch();
+    }
   }
 
   function onPointerMove(ev) {
-    if (!dragging || !startCenter) return;
-    const dx = ev.clientX - startX;
-    const dy = ev.clientY - startY;
-    if (Math.hypot(dx, dy) > 6) {
-      moved = true;
+    const id = ev.pointerId ?? 1;
+    if (!pointers.has(id) || !gesture) return;
+    const p = pointers.get(id);
+    const lp = localXY(ev);
+    p.x = lp.x; p.y = lp.y;
+
+    if (gesture.kind === "pinch") {
+      const pts = [...pointers.values()];
+      if (pts.length < 2) return;
+      const [a, b] = pts;
+      const d = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      zoom = clamp(gesture.startZoom + Math.log2(d / gesture.startDist), MIN_ZOOM, MAX_ZOOM);
+      anchorWorldAtScreen(gesture.anchor, mid.x, mid.y);
+      render(lastState);
+      notifyViewport();
+      return;
+    }
+
+    if (gesture.pointerId !== id) return;
+    const dx = p.x - gesture.startX;
+    const dy = p.y - gesture.startY;
+    const slop = isTouchLike(gesture.type) ? TAP_SLOP_TOUCH_PX : TAP_SLOP_MOUSE_PX;
+    if (!gesture.moved && Math.hypot(dx, dy) > slop) {
+      gesture.moved = true;
       clearLongPress();
     }
-    if (!moved) return;
-    const ll = tileToLatLon(startCenter.x - dx / TILE_SIZE, startCenter.y - dy / TILE_SIZE, zoom);
-    centerLat = Math.max(-80, Math.min(80, ll.lat));
-    centerLon = Math.max(-179, Math.min(179, ll.lon));
+    if (!gesture.moved) return;
+    const ll = tileToLatLon(gesture.startCenter.x - dx / TILE_SIZE, gesture.startCenter.y - dy / TILE_SIZE, zoom);
+    setCenterLatLon(ll.lat, ll.lon);
+    gesture.samples.push({ x: p.x, y: p.y });
+    if (gesture.samples.length > 5) gesture.samples.shift();
+    gesture.lastX = p.x; gesture.lastY = p.y;
     render(lastState);
-    onViewportChange(getViewport());
+    notifyViewport();
   }
 
-  function onPointerUp(ev) {
-    clearLongPress();
-    if (!dragging) return;
-    dragging = false;
-    canvas.classList.remove("drag");
-    if (!moved) {
-      const rect = canvas.getBoundingClientRect();
-      const sx = ev.clientX - rect.left;
-      const sy = ev.clientY - rect.top;
-      const vp = getViewport();
-      const hitUnits = symbolsLayer.hitTestSymbols(sx, sy, lastState.units || [], vp, 24);
-      onMapTap({ worldPos: screenToWorld(sx, sy), screenPos: { x: ev.clientX, y: ev.clientY }, hitUnits });
-    }
+  function startInertia(vx, vy) {
+    if (opts.inertia === false) return;
+    let speed = Math.hypot(vx, vy);
+    if (speed < 0.5) return;
+    const step = () => {
+      inertiaId = null;
+      if (destroyed) return;
+      vx *= 0.9; vy *= 0.9;
+      speed = Math.hypot(vx, vy);
+      const c = latLonToTileFraction(centerLat, centerLon, zoom);
+      const ll = tileToLatLon(c.x - vx / TILE_SIZE, c.y - vy / TILE_SIZE, zoom);
+      setCenterLatLon(ll.lat, ll.lon);
+      render(lastState);
+      notifyViewport();
+      if (speed >= 0.3) inertiaId = requestFrame(step);
+    };
+    inertiaId = requestFrame(step);
   }
+
+  function finishPointer(ev, cancelled) {
+    const id = ev.pointerId ?? 1;
+    if (!pointers.has(id)) return;
+    const wasPinch = gesture && gesture.kind === "pinch";
+    pointers.delete(id);
+    clearLongPress();
+
+    if (wasPinch) {
+      if (pointers.size === 1) {
+        const [rid, rp] = [...pointers.entries()][0];
+        startPan(rp, rid);
+        gesture.moved = true; // после pinch тап не генерируется
+      } else if (pointers.size === 0) {
+        gesture = null;
+        setDragClass(false);
+      }
+      return;
+    }
+
+    if (!gesture || gesture.kind !== "pan" || gesture.pointerId !== id) {
+      if (pointers.size === 0) { gesture = null; setDragClass(false); }
+      return;
+    }
+    const g = gesture;
+    gesture = null;
+    setDragClass(false);
+    if (cancelled) return;
+    if (g.moved) {
+      if (g.samples.length >= 2) {
+        const a = g.samples[0];
+        const b = g.samples[g.samples.length - 1];
+        const n = g.samples.length - 1;
+        startInertia((b.x - a.x) / n, (b.y - a.y) / n);
+      }
+      return;
+    }
+    if (suppressTap) { suppressTap = false; return; }
+    const lp = localXY(ev);
+    const hitUnits = hitTest(lp.x, lp.y, g.type);
+    onMapTap({ worldPos: screenToWorld(lp.x, lp.y), screenPos: { x: ev.clientX, y: ev.clientY }, hitUnits, pointerType: g.type });
+  }
+
+  function onPointerUp(ev) { finishPointer(ev, false); }
+  function onPointerCancel(ev) { finishPointer(ev, true); }
 
   function onWheel(ev) {
-    ev.preventDefault();
-    const delta = ev.deltaY < 0 ? 1 : -1;
-    setZoom(zoom + delta);
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    stopInertia();
+    const lp = localXY(ev);
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? height : 1;
+    const dy = (ev.deltaY || 0) * unit;
+    const dz = clamp(-dy * 0.0025, -1, 1);
+    zoomAt(zoom + dz, lp.x, lp.y);
   }
 
-  function setZoom(nextZ) {
-    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(nextZ)));
-    if (clamped === zoom) return;
-    zoom = clamped;
-    render(lastState);
-    onViewportChange(getViewport());
+  const onResize = () => { resize(); render(lastState); notifyViewport(); };
+  const moveTarget = win || canvas;
+  const upTarget = win || canvas;
+  if (typeof canvas.addEventListener === "function") {
+    canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("pointercancel", onPointerCancel);
   }
-
-  function zoomIn() { setZoom(zoom + 1); }
-  function zoomOut() { setZoom(zoom - 1); }
-  function centerOn(lat, lon) {
-    centerLat = lat;
-    centerLon = lon;
-    render(lastState);
-    onViewportChange(getViewport());
-  }
-  function resetView() {
-    centerLat = DEFAULT_CENTER.lat;
-    centerLon = DEFAULT_CENTER.lon;
-    zoom = 14;
-    render(lastState);
-    onViewportChange(getViewport());
-  }
-
-  const onResize = () => { resize(); render(lastState); onViewportChange(getViewport()); };
-  canvas.addEventListener("pointerdown", onPointerDown);
-  window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp);
-  canvas.addEventListener("wheel", onWheel, { passive: false });
-  window.addEventListener("resize", onResize);
+  if (typeof moveTarget.addEventListener === "function") moveTarget.addEventListener("pointermove", onPointerMove);
+  if (typeof upTarget.addEventListener === "function") upTarget.addEventListener("pointerup", onPointerUp);
+  if (win) win.addEventListener("resize", onResize);
 
   resize();
 
@@ -372,21 +1318,44 @@ export function createMgrsMapLayer(canvas, options = {}) {
     zoomIn,
     zoomOut,
     setZoom,
+    zoomAt,
+    panBy,
     centerOn,
     resetView,
+    resize: () => { resize(); render(lastState); },
+    setSize,
     setLayerFlags(patch) { Object.assign(layerFlags, patch || {}); render(lastState); },
     getLayerFlags() { return { ...layerFlags }; },
-    setActiveRoute(points) { activeRoute = points; render(lastState); },
-    setLosRay(ray) { losRay = ray; render(lastState); },
+    setTopoProvider(id) {
+      if (!TOPO_PROVIDERS[id]) throw new RangeError("Unknown topo provider: " + id);
+      topoProvider = id;
+      render(lastState);
+    },
+    getTopoProvider() { return topoProvider; },
+    getVisibleTiles,
+    getMgrsGridStepM: mgrsGridStepM,
+    setActiveRoute,
+    getActiveRoute() { return activeRoute ? activeRoute.map((p) => ({ ...p })) : null; },
+    planRoute,
+    getRouteResult() { return routeResult; },
+    setLosRay,
+    setLosRays,
+    getLosRay() { return losRay; },
+    analyzeLosRay,
     getViewport,
     distanceBetween(a, b) { return distanceMeters(a, b); },
     destroy() {
+      destroyed = true;
       clearLongPress();
-      canvas.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
-      canvas.removeEventListener("wheel", onWheel);
-      window.removeEventListener("resize", onResize);
+      stopInertia();
+      if (typeof canvas.removeEventListener === "function") {
+        canvas.removeEventListener("pointerdown", onPointerDown);
+        canvas.removeEventListener("wheel", onWheel);
+        canvas.removeEventListener("pointercancel", onPointerCancel);
+      }
+      if (typeof moveTarget.removeEventListener === "function") moveTarget.removeEventListener("pointermove", onPointerMove);
+      if (typeof upTarget.removeEventListener === "function") upTarget.removeEventListener("pointerup", onPointerUp);
+      if (win) win.removeEventListener("resize", onResize);
     },
   };
 }
