@@ -521,6 +521,82 @@ test("журнал на русском", () => {
   for (const l of es.logEntries) assert(/[а-яё]/i.test(l.text), "русская запись: " + l.text);
 });
 
+
+test("отрывка под огнём и подавлением: норма > под огнём/умеренное подавление > 0 при >= 70 без сброса digging", () => {
+  const mk = (id) => {
+    const es = eng.createEngineeringState({ seed: 71 });
+    const u = squad(id, "zsu", ANCHOR, 9, "prone");
+    eng.startDigging(es, { soilClass: "loam", season: "dry" }, u);
+    return { es, u };
+  };
+  const norm = mk("u_norm");
+  eng.advanceDigging(norm.es, [norm.u], { underFire: false, suppression: 0 });
+  const pNorm = norm.es.fortifications[0].progress;
+
+  const fire = mk("u_fire");
+  eng.advanceDigging(fire.es, [fire.u], { underFire: true, suppression: 30 });
+  const pFire = fire.es.fortifications[0].progress;
+
+  const pinned = mk("u_pin");
+  pinned.u.suppression = 75;
+  const evPin = eng.advanceDigging(pinned.es, [pinned.u]);
+  const pPin = pinned.es.fortifications[0].progress;
+
+  assert(pNorm > pFire, "нормальный темп (" + pNorm + ") должен быть выше, чем под огнём (" + pFire + ")");
+  assert(pFire > 0, "под умеренным огнём отрывка замедляется, но продолжается: " + pFire);
+  assertEqual(pPin, 0, "при подавлении >= 70 прирост отрывки равен 0");
+  assertEqual(evPin[0].paused, true);
+  assertEqual(pinned.es.fortifications[0].active, true, "статус digging (active) НЕ сбрасывается при паузе");
+
+  // Снятие тяжёлого подавления возобновляет отрывку
+  pinned.u.suppression = 20;
+  eng.advanceDigging(pinned.es, [pinned.u]);
+  assert(pinned.es.fortifications[0].progress > 0, "после спада подавления ниже 70 отрывка возобновляется");
+});
+
+test("окоп как полилиния (line, facingDeg, lengthM, coverDistanceM=10): укрытие по всей длине <= 10 м, уход > 10 м и занятие другим подразделением", () => {
+  const es = eng.createEngineeringState({ seed: 72 });
+  const u1 = squad("z_dig", "zsu", ANCHOR, 9, "prone");
+  const res = eng.startDigging(es, { soilClass: "sand", season: "dry", facingDeg: 0 }, u1);
+  assert(res.ok);
+  const f = es.fortifications[0];
+  assert(Array.isArray(f.line) && f.line.length >= 2, "фортификация должна хранить полилинию line");
+  assertEqual(f.facingDeg, 0);
+  assert(f.lengthM >= 85 && f.lengthM <= 105, "фронт отделения ~90–100 м, получено " + f.lengthM);
+  assertEqual(f.coverDistanceM, 10);
+
+  // Доводим окоп до standing_trench
+  for (let i = 0; i < 4; i++) eng.advanceDigging(es, [u1]);
+  assertEqual(f.stage, "standing_trench");
+
+  // Вдоль всей длины окопа (x = -40 м и +40 м от центра, y = +8 м перпендикулярно <= 10 м) — укрытие есть
+  const alongLeft = eng.getFortificationCoverAt(es, at(-40, 8));
+  const alongRight = eng.getFortificationCoverAt(es, at(40, -9));
+  assert(alongLeft.found && alongLeft.dugIn, "вдоль линии окопа (-40, +8) должно быть укрытие");
+  assert(alongRight.found && alongRight.dugIn, "вдоль линии окопа (+40, -9) должно быть укрытие");
+  assert(eng.pointToPolylineDistanceM({ x: f.line[0].x, y: f.line[0].y + 8 }, f.line) <= 10);
+
+  // 15 м перпендикулярно от линии окопа — укрытия НЕТ
+  const outside15 = eng.getFortificationCoverAt(es, at(0, 15));
+  assertEqual(outside15.found, false, "в 15 м от линии окопа укрытие не должно выдаваться");
+
+  // Уход подразделения > 10 м от окопа: сразу теряет бонус и прекращает отрывку, окоп остаётся на карте
+  const u1Far = { ...u1, position: at(0, 500) };
+  assertEqual(eng.getFortificationCoverAt(es, u1Far).found, false, "ушедший на 500 м отряд не должен получать бонус старого окопа");
+  const evLeave = eng.advanceDigging(es, [u1Far]);
+  assertEqual(evLeave[0].abandoned, true, "при уходе > 10 м отрывка останавливается");
+  assertEqual(f.active, false);
+  assertEqual(es.fortifications.length, 1, "окоп остаётся на карте навсегда");
+
+  // Другое союзное и вражеское подразделение, вошедшее в <= 10 м вдоль линии окопа, получает его бонус
+  const friendlyOther = squad("z_other", "zsu", at(35, 5), 6, "prone");
+  const enemyOther = squad("rf_cap", "rf", at(-35, -6), 6, "prone");
+  const covFriendly = eng.getFortificationCoverAt(es, friendlyOther);
+  const covEnemy = eng.getFortificationCoverAt(es, enemyOther);
+  assert(covFriendly.found && covFriendly.dugIn, "другое союзное подразделение в <= 10 м получает бонус окопа");
+  assert(covEnemy.found && covEnemy.dugIn, "подразделение противника в <= 10 м также получает бонус окопа");
+});
+
 const { results, passed, failed, total } = summarize();
 let cur = "";
 for (const r of results) {

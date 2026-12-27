@@ -1,14 +1,14 @@
-// src/turn_engine.js — Волна A1: детерминированное ядро разрешения хода для MGRS-игры.
+// src/turn_engine.js — Волны A+B+C: детерминированное ядро разрешения хода для MGRS-игры.
 //
 // Чистый ES-модуль без DOM. Все случайные исходы идут через детерминированный ГПСЧ state.rng.
 //
 // Порядок фаз хода (фиксированный, см. TURN_PHASES):
-//   1. comms      — связь
-//   2. orders     — приказы и SOP
-//   3. movement   — движение (маршруты, режимы манёвра, сезонная проходимость грунтов)
-//   4. detection  — обнаружение (LOS, дистанция, скрытность режима манёвра)
-//   5. combat     — огонь (человек-в-человека, ответный огонь) и спад подавления
-//   6. tccc       — медицина TCCC, мораль, снабжение
+//   1. comms      — связь, РЭБ, блокировка приказов при потере связи, задержка донесений (Actual vs Known)
+//   2. orders     — очередь приказов, честный ИИ-командир (viewFor из fow_istar), SOP
+//   3. movement   — движение (maneuver_modes, DEM, грунты), инженерка (окапывание, мины, разминирование)
+//   4. detection  — обнаружение, ISTAR-патрули БпЛА/РТР, FOW + NAI/TAI, слияние сенсоров и ghost-треки
+//   5. combat     — огонь (DEM-укрытия, человек-в-человека, ответный огонь), ОВгП + КБР, спад подавления
+//   6. tccc       — медицина TCCC (1× за ход), мораль, снабжение, 5 шкал Unit Entity, Победа, AAR
 
 import { createRng } from "./rng.js";
 import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
@@ -30,6 +30,65 @@ import {
 } from "./squad_combat.js";
 import { GOLDEN_HOUR_MIN } from "./tccc_timeline.js";
 import { advanceUnitTcccForTurn, applySoldierTcccCare } from "./tccc_turn_bridge.js";
+import {
+  evaluateStateComms,
+  issueOrderWithCommsCheck,
+  createReportQueue,
+  enqueueReport,
+  deliverDueReports,
+  buildKnownStateSnapshot,
+} from "./comms_ew.js";
+import { planAiTurn, applyAiOrders } from "./ai_commander.js";
+import { createOrderQueue, popDueOrders } from "./order_queue.js";
+import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
+import {
+  createEngineeringState,
+  startDigging,
+  stepEngineeringTurn,
+  getFortificationCoverAt,
+} from "./engineering.js";
+import {
+  createHostomelTerrainEnv,
+  buildCombatEnvironmentForSquads,
+  coverAt,
+} from "./terrain_dem.js";
+import {
+  createIntelState,
+  updateFogOfWar,
+  buildIntelViewForSide,
+  evaluateIstarZones,
+} from "./fow_istar.js";
+import {
+  createIstarTasksState,
+  getUavObservers,
+  stepIstarTasks,
+  evaluateSigintTasks,
+} from "./istar_tasks.js";
+import {
+  createSensorFusionState,
+  addSensorContact,
+  trackArtilleryShot,
+  fuseSensorContacts,
+  createContactTracker,
+  trackContacts,
+} from "./sensor_fusion.js";
+import {
+  createFireSupportState,
+  getBattery,
+  advanceFireSupportTurn,
+} from "./fire_support.js";
+import { updateMorale } from "./morale.js";
+import { createLogisticsState, stepSupplyRuns } from "./logistics_economy.js";
+import { computeUnitEntities } from "./unit_entity.js";
+import {
+  createDoctrineState,
+  updateDoctrineState,
+  evaluateDoctrinalVictory,
+} from "./victory.js";
+import {
+  createCausalityLog,
+  recordCausalEvent,
+} from "./aar_causality.js";
 
 export const TURN_ENGINE_VERSION = "1.0.0";
 
@@ -52,30 +111,53 @@ export const TURN_PHASES = Object.freeze([
  * autoFire — ведёт ли подразделение огонь по обнаруженным целям без явного fireTargetId;
  * haltOnContact — останавливается ли при обнаруженном контакте.
  */
+function buildSyncedManeuverMode(id, extras) {
+  const m = MANEUVER_MODE_MODEL[id];
+  return Object.freeze({
+    id: m.id,
+    labelRu: extras.labelRu,
+    modelLabelRu: m.labelRu,
+    speedMul: m.speedFactor,
+    speedFactor: m.speedFactor,
+    fatigueMul: Math.round(m.fatigueFactor * m.speedFactor * 100) / 100,
+    fatigueFactor: m.fatigueFactor,
+    fuelMul: m.fuelFactor,
+    fuelFactor: m.fuelFactor,
+    detectabilityFactor: m.detectabilityFactor,
+    preferCover: m.preferCover,
+    defaultFormation: m.defaultFormation,
+    stealth: extras.stealth,
+    exposure: extras.exposure,
+    coverBonus: extras.coverBonus,
+    autoFire: extras.autoFire,
+    haltOnContact: extras.haltOnContact,
+  });
+}
+
 export const MANEUVER_MODES = Object.freeze({
-  fast: Object.freeze({
-    id: "fast", labelRu: "Марш на скорости",
-    speedMul: 1.6, fatigueMul: 1.7, fuelMul: 1.5, stealth: 0.55, exposure: 1.8, coverBonus: 0,
+  fast: buildSyncedManeuverMode("fast", {
+    labelRu: "Марш на скорости",
+    stealth: 0.55, exposure: 1.8, coverBonus: 0,
     autoFire: true, haltOnContact: false,
   }),
-  stealth: Object.freeze({
-    id: "stealth", labelRu: "Скрытное движение",
-    speedMul: 0.5, fatigueMul: 0.7, fuelMul: 0.7, stealth: 1.8, exposure: 0.55, coverBonus: 0.3,
+  stealth: buildSyncedManeuverMode("stealth", {
+    labelRu: "Скрытное движение",
+    stealth: 1.8, exposure: 0.55, coverBonus: 0.3,
     autoFire: false, haltOnContact: false,
   }),
-  contact: Object.freeze({
-    id: "contact", labelRu: "Движение в предвидении встречного боя",
-    speedMul: 1.0, fatigueMul: 1.0, fuelMul: 1.0, stealth: 1.0, exposure: 1.0, coverBonus: 0.1,
+  contact: buildSyncedManeuverMode("contact", {
+    labelRu: "Движение в предвидении встречного боя",
+    stealth: 1.0, exposure: 1.0, coverBonus: 0.1,
     autoFire: true, haltOnContact: true,
   }),
-  assault: Object.freeze({
-    id: "assault", labelRu: "Штурм",
-    speedMul: 1.3, fatigueMul: 1.9, fuelMul: 1.4, stealth: 0.6, exposure: 1.65, coverBonus: 0,
+  assault: buildSyncedManeuverMode("assault", {
+    labelRu: "Штурм",
+    stealth: 0.6, exposure: 1.65, coverBonus: 0,
     autoFire: true, haltOnContact: false,
   }),
-  withdraw: Object.freeze({
-    id: "withdraw", labelRu: "Отход",
-    speedMul: 1.2, fatigueMul: 1.4, fuelMul: 1.25, stealth: 0.85, exposure: 1.2, coverBonus: 0.05,
+  withdraw: buildSyncedManeuverMode("withdraw", {
+    labelRu: "Отход",
+    stealth: 0.85, exposure: 1.2, coverBonus: 0.05,
     autoFire: false, haltOnContact: false,
   }),
 });
@@ -408,14 +490,81 @@ function initUnit(raw, state) {
  * Создаёт сериализуемое состояние партии.
  * options: { seed, turn, turnDurationMin, season, startClock, playerSide, units, scene, terrain, hq, scenarioName }
  */
+let _cachedHostomelDem = null;
+function getTerrainEnv(state, options = {}) {
+  if (options?.terrainEnv && typeof options.terrainEnv.elevationAt === "function") return options.terrainEnv;
+  if (state?.useTerrainDem === false) return null;
+  if (!_cachedHostomelDem) _cachedHostomelDem = createHostomelTerrainEnv();
+  return _cachedHostomelDem;
+}
+
+function ensureWaveBCState(state) {
+  const seed = Number.isFinite(state.seed) ? state.seed : 1;
+  const turn = Number.isFinite(state.turn) ? state.turn : 1;
+  const turnDurationMin = Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : DEFAULT_TURN_MIN;
+  if (state.aiEnabled === undefined) state.aiEnabled = true;
+  if (!Array.isArray(state.ewJammers)) state.ewJammers = [];
+  if (!state.commsReports || typeof state.commsReports !== "object") state.commsReports = createReportQueue();
+  if (!state.orderQueue || typeof state.orderQueue !== "object") state.orderQueue = createOrderQueue({ meta: { seed } });
+  if (!Array.isArray(state.sopDecisions)) state.sopDecisions = [];
+  if (!state.engineering || typeof state.engineering !== "object") {
+    state.engineering = createEngineeringState({ seed, turn, season: soilSeasonFor(state.season ?? "summer") });
+  }
+  if (!state.intel || typeof state.intel !== "object" || !state.intel.contacts) {
+    state.intel = createIntelState({ seed, turn });
+  }
+  if (!state.istarTasks || typeof state.istarTasks !== "object") {
+    state.istarTasks = createIstarTasksState({ seed, turn });
+  }
+  if (!state.sensorFusion || typeof state.sensorFusion !== "object") {
+    state.sensorFusion = createSensorFusionState({ seed, turn });
+  }
+  if (!state.contactTracker || typeof state.contactTracker !== "object") {
+    state.contactTracker = createContactTracker({ turn });
+  }
+  if (!Array.isArray(state.cbrRadars)) state.cbrRadars = [];
+  if (!state.fireSupport || typeof state.fireSupport !== "object") {
+    state.fireSupport = createFireSupportState({ seed, turn: Math.max(0, turn - 1), turnMinutes: turnDurationMin });
+  }
+  if (!state.logistics || typeof state.logistics !== "object") {
+    state.logistics = createLogisticsState({ seed });
+  }
+  if (state.doctrineConfig && !state.doctrineState) {
+    state.doctrineState = createDoctrineState(state.doctrineConfig);
+  }
+  if (!Array.isArray(state.initialUnits) || !state.initialUnits.length) {
+    state.initialUnits = deepClone(state.units || []);
+  }
+  if (!state.unitEntities || typeof state.unitEntities !== "object") state.unitEntities = {};
+  if (!state.aar || typeof state.aar !== "object" || !Array.isArray(state.aar.events)) {
+    state.aar = createCausalityLog({ battleId: "battle_" + seed, playerSide: sideGroup(state.playerSide ?? "zsu") ?? "zsu" });
+  }
+  if (!Array.isArray(state.log)) state.log = [];
+}
+
+function recordAar(state, event) {
+  if (!state?.aar) return null;
+  try {
+    const r = recordCausalEvent(state.aar, {
+      turn: state.turn,
+      minute: state.simTimeMin ?? 0,
+      ...event,
+    });
+    return r?.ok ? r.event : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createGameState(options = {}) {
-  const seed = Number.isFinite(options.seed) ? (options.seed >>> 0) : 20220224;
+  const seed = Number.isFinite(options.seed) ? Math.floor(options.seed) : 20220224;
+  const turn = Number.isFinite(options.turn) ? Math.floor(options.turn) : 1;
   const turnDurationMin = Number.isFinite(options.turnDurationMin) && options.turnDurationMin > 0 ? options.turnDurationMin : DEFAULT_TURN_MIN;
-  const startClockMin = parseClock(options.startClock ?? options.clock) ?? DEFAULT_START_CLOCK_MIN;
-  const turn = Number.isInteger(options.turn) && options.turn >= 0 ? options.turn : 1;
+  const startClockMin = Number.isFinite(options.startClockMin) ? options.startClockMin : (parseClock(options.clock) ?? DEFAULT_START_CLOCK_MIN);
+  const season = options.season ?? "summer";
+  const playerSide = sideGroup(options.playerSide ?? "zsu") ?? "zsu";
   const state = {
-    engineVersion: TURN_ENGINE_VERSION,
-    scenarioName: options.scenarioName ?? "Гостомель · AO (MGRS)",
+    version: TURN_ENGINE_VERSION,
     seed,
     rng: createRng(seed),
     turn,
@@ -424,28 +573,48 @@ export function createGameState(options = {}) {
     simTimeMin: 0,
     clockMin: startClockMin,
     clock: clockString(startClockMin),
-    season: options.season ?? "summer",
-    playerSide: sideGroup(options.playerSide ?? "zsu") ?? "zsu",
+    season,
+    weather: options.weather ?? null,
+    light: options.light ?? "day",
+    playerSide,
+    aiEnabled: options.aiEnabled !== false,
+    useTerrainDem: options.useTerrainDem !== false,
     units: [],
     hq: Array.isArray(options.hq) ? deepClone(options.hq) : [],
+    ewJammers: Array.isArray(options.ewJammers) ? deepClone(options.ewJammers) : [],
+    commsNetwork: options.commsNetwork ? deepClone(options.commsNetwork) : null,
+    commsReports: options.commsReports ? deepClone(options.commsReports) : createReportQueue(),
+    knownState: null,
+    orderQueue: options.orderQueue ? deepClone(options.orderQueue) : createOrderQueue({ meta: { seed } }),
+    sopDecisions: [],
+    engineering: options.engineering ? deepClone(options.engineering) : createEngineeringState({ seed, turn, season: soilSeasonFor(season) }),
+    intel: options.intel ? deepClone(options.intel) : createIntelState({ seed, turn }),
+    intelViews: { zsu: null, rf: null },
+    istarTasks: options.istarTasks ? deepClone(options.istarTasks) : createIstarTasksState({ seed, turn }),
+    sensorFusion: options.sensorFusion ? deepClone(options.sensorFusion) : createSensorFusionState({ seed, turn }),
+    contactTracker: options.contactTracker ? deepClone(options.contactTracker) : createContactTracker({ turn }),
+    cbrRadars: Array.isArray(options.cbrRadars) ? deepClone(options.cbrRadars) : [],
+    fireSupport: options.fireSupport ? deepClone(options.fireSupport) : createFireSupportState({ seed, turn: Math.max(0, turn - 1), turnMinutes: turnDurationMin }),
+    logistics: options.logistics ? deepClone(options.logistics) : createLogisticsState({ seed }),
+    doctrineConfig: options.doctrineConfig ? deepClone(options.doctrineConfig) : null,
+    doctrineState: options.doctrineState ? deepClone(options.doctrineState) : (options.doctrineConfig ? createDoctrineState(options.doctrineConfig) : null),
+    initialUnits: [],
+    victory: null,
+    unitEntities: {},
+    aar: options.aar ? deepClone(options.aar) : createCausalityLog({ battleId: options.battleId ?? ("battle_" + seed), playerSide }),
     scene: deepClone(options.scene ?? {}),
     terrain: deepClone(options.terrain ?? null),
     log: [],
     lastTurnReport: null,
-    // --- Точки расширения для следующих волн (сериализуемые данные, без функций) ---
-    // Персональное укрытие бойцов: soldierId -> "open"|"shell_hole"|"forest"|"building"|"trench"|"armor" и т.п.
-    // Передаётся в src/squad_combat.js как context.coverBySoldierId (приоритет выше soldier.cover).
     coverBySoldierId: deepClone(options.coverBySoldierId ?? {}),
-    // Очередь заявок на огневую поддержку / огонь с закрытых позиций (ОВгП):
-    // [{ id, side, targetUnitId, kind, requestedTurn, ... }]. Обрабатывается хуком options.fireSupportHook в фазе огня.
     fireSupportQueue: Array.isArray(options.fireSupportQueue) ? deepClone(options.fireSupportQueue) : [],
-    // Сводка морали по сторонам (обновляется в фазе 6).
     morale: { zsu: 100, rf: 100 },
-    // Журнал вызовов хуков расширения за последний ход (для отладки/HUD).
+    moraleStates: {},
     extensionLog: [],
   };
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
   state.units = rawUnits.map((u) => initUnit(u, state));
+  state.initialUnits = deepClone(state.units);
   addLog(state, "init", {
     category: "система",
     text: "Партия создана: ход " + state.turn + ", " + state.clock + ", сезон «" + state.season + "» (грунт: " + soilSeasonFor(state.season) + "), подразделений: " + state.units.length + ".",
@@ -492,9 +661,21 @@ function normalizeOrder(order) {
  * order: режим манёвра ("fast" | "stealth" | "contact" | "assault" | "withdraw"),
  *        тактическое действие HUD, "hold", либо объект { maneuverMode, tacticalAction, fireTargetId, halt, holdFire }.
  */
+function checkOrderComms(state, unit, order, options = {}) {
+  if (options?.bypassComms === true) return null;
+  if (!state?.commsNetwork && !(unit?.comms && unit.comms.status === "lost" && unit.comms.implicit === false)) return null;
+  const chk = issueOrderWithCommsCheck(state, unit.id, order, state.commsNetwork ?? unit.comms);
+  if (!chk.allowed) {
+    return { ok: false, blockedByComms: true, code: "comms_lost", error: chk.reason, reason: chk.reason, status: chk.status, unitId: unit.id, logEntries: chk.logEntries };
+  }
+  return null;
+}
+
 export function setUnitOrder(state, unitId, order, options = {}) {
   const g = guardPlayer(state, unitId);
   if (!g.ok) return { ok: false, unitId, error: g.error };
+  const commsBlock = checkOrderComms(state, g.unit, order, options);
+  if (commsBlock) return commsBlock;
   const o = normalizeOrder(order);
   if (!o) return { ok: false, unitId, error: "Неизвестный приказ: " + JSON.stringify(order) };
   if (o.maneuverMode !== undefined && o.maneuverMode !== null && !MANEUVER_MODES[o.maneuverMode]) {
@@ -512,6 +693,8 @@ export function setUnitOrder(state, unitId, order, options = {}) {
   if (o.tacticalAction !== undefined) u.tacticalAction = o.tacticalAction;
   if (o.fireTargetId === null) u.fireTargetId = null;
   if (typeof o.holdFire === "boolean") u.holdFire = o.holdFire;
+  if (typeof o.fireIntensity === "string" && o.fireIntensity) u.fireIntensity = o.fireIntensity;
+  else if (o.fireIntensity === null) u.fireIntensity = null;
   if (o.halt === true) {
     u.route = null;
     u.etaMin = null;
@@ -539,9 +722,10 @@ export function setUnitOrder(state, unitId, order, options = {}) {
 
 /** Назначить цель огня. Запрещено для подразделений противника и по своим. */
 export function setUnitFireTarget(state, unitId, targetUnitId, options = {}) {
-  void options;
   const g = guardPlayer(state, unitId);
   if (!g.ok) return { ok: false, unitId, error: g.error };
+  const commsBlock = checkOrderComms(state, g.unit, { fireTargetId: targetUnitId }, options);
+  if (commsBlock) return commsBlock;
   const u = g.unit;
   if (targetUnitId === null || targetUnitId === undefined) {
     u.fireTargetId = null;
@@ -655,6 +839,8 @@ function recomputeEta(state, unit) {
 export function setUnitRoute(state, unitId, waypoints, options = {}) {
   const g = guardPlayer(state, unitId);
   if (!g.ok) return { ok: false, unitId, error: g.error };
+  const commsBlock = checkOrderComms(state, g.unit, { waypoints, maneuverMode: options?.maneuverMode }, options);
+  if (commsBlock) return commsBlock;
   const u = g.unit;
   const list = (Array.isArray(waypoints) ? waypoints : [waypoints]).filter(Boolean);
   if (!list.length) return { ok: false, unitId, error: "Маршрут пуст." };
@@ -705,36 +891,110 @@ function hqListFor(state, side) {
   return list;
 }
 
-function phaseComms(state, sink) {
+// ------------------------------------------------------------------ Фаза 1: Связь и РЭБ
+
+function phaseComms(state, sink, terrainEnv) {
   const out = [];
+  const prevByUnit = new Map();
+  for (const u of state.units) {
+    if (u) prevByUnit.set(u.id, u.comms?.status ?? "linked");
+  }
+
+  let commsState = null;
+  try {
+    commsState = evaluateStateComms(
+      state,
+      { elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined, terrain: state.terrain ?? undefined, jammers: state.ewJammers || [] },
+      { turn: state.turn, previous: state.commsNetwork ?? null },
+    );
+  } catch {
+    commsState = null;
+  }
+
+  if (commsState) {
+    state.commsNetwork = deepClone({ ...commsState, logEntries: [] });
+  }
+
   for (const u of state.units) {
     if (!unitAlive(u)) continue;
-    const prev = u.comms?.status ?? "linked";
-    const hqs = hqListFor(state, u.side).filter((h) => h.id !== u.id);
+    const prev = prevByUnit.get(u.id) ?? "linked";
+    const e = commsState?.units?.[u.id] ?? null;
     let next;
-    if (!hqs.length) {
-      next = { status: "linked", linked: true, hqId: null, distanceM: null, implicit: true };
+    if (e) {
+      const compatStatus = e.status === "ok" ? "linked" : e.status;
+      next = {
+        status: compatStatus,
+        linkStatus: e.status,
+        linked: e.status !== "lost",
+        hqId: e.hqId ?? null,
+        distanceM: e.directDistanceM != null ? r1(e.directDistanceM) : null,
+        implicit: Boolean(e.implicit),
+        quality: e.quality ?? (e.status === "lost" ? 0 : 1),
+        route: Array.isArray(e.route) ? [...e.route] : [],
+        hops: e.hops ?? 0,
+        relayed: Boolean(e.relayed),
+        jammed: Boolean(e.jammed),
+        radioId: e.radioId ?? null,
+        reportDelayTurns: e.reportDelayTurns ?? 0,
+      };
     } else {
-      let best = null;
-      for (const h of hqs) {
-        const d = distanceMeters(u.position, h.position);
-        if (!best || d < best.d) best = { h, d };
+      const hqs = hqListFor(state, u.side).filter((h) => h.id !== u.id);
+      if (!hqs.length) {
+        next = { status: "linked", linkStatus: "ok", linked: true, hqId: null, distanceM: null, implicit: true, quality: 1, route: [], hops: 0, relayed: false, jammed: false, reportDelayTurns: 0 };
+      } else {
+        let best = null;
+        for (const h of hqs) {
+          const d = distanceMeters(u.position, h.position);
+          if (!best || d < best.d) best = { h, d };
+        }
+        const range = hqs.find((h) => h === best.h)?.radioRangeM ?? COMMS_RANGE_M.radio;
+        const st = best.d <= range ? "linked" : best.d <= range * (COMMS_RANGE_M.degraded / COMMS_RANGE_M.radio) ? "degraded" : "lost";
+        next = { status: st, linkStatus: st === "linked" ? "ok" : st, linked: st !== "lost", hqId: best.h.id ?? null, distanceM: r1(best.d), implicit: false, quality: st === "lost" ? 0 : 1, route: [], hops: 1, relayed: false, jammed: false, reportDelayTurns: st === "degraded" ? 1 : st === "lost" ? null : 0 };
       }
-      const range = hqs.find((h) => h === best.h)?.radioRangeM ?? COMMS_RANGE_M.radio;
-      const status = best.d <= range ? "linked" : best.d <= range * (COMMS_RANGE_M.degraded / COMMS_RANGE_M.radio) ? "degraded" : "lost";
-      next = { status, linked: status !== "lost", hqId: best.h.id ?? null, distanceM: r1(best.d), implicit: false };
     }
     u.comms = next;
-    out.push({ unitId: u.id, status: next.status, distanceM: next.distanceM });
+    out.push({ unitId: u.id, status: next.status, linkStatus: next.linkStatus, distanceM: next.distanceM, jammed: next.jammed, relayed: next.relayed, reportDelayTurns: next.reportDelayTurns });
     if (prev !== next.status) {
       const ru = { linked: "устойчивая", degraded: "неустойчивая", lost: "потеряна" };
+      const jamSuffix = next.jammed ? " [РЭБ]" : "";
       addLog(state, "comms", {
         unitId: u.id, side: u.side, category: "связь",
-        text: (u.name ?? u.id) + ": связь с КП — " + ru[next.status] + (next.distanceM != null ? " (" + Math.round(next.distanceM) + " м до КП)" : "") + ".",
-        details: { from: prev, to: next.status },
-      });
+        text: (u.name ?? u.id) + ": связь с КП — " + ru[next.status] + jamSuffix + (next.distanceM != null ? " (" + Math.round(next.distanceM) + " м до КП)" : "") + ".",
+        details: { from: prev, to: next.status, jammed: next.jammed, relayed: next.relayed },
+      }, sink);
+      if (next.status === "lost") {
+        recordAar(state, {
+          type: "comms_lost",
+          side: u.side,
+          unitId: u.id,
+          position: u.position,
+          cause: next.jammed ? "Подавление канала средствами РЭБ" : "Выход за пределы дальности / радиотень",
+          effect: "Подразделение " + (u.name ?? u.id) + " потеряло связь с КП",
+        });
+      } else if (prev === "lost") {
+        recordAar(state, {
+          type: "comms_restored",
+          side: u.side,
+          unitId: u.id,
+          position: u.position,
+          effect: "Связь подразделения " + (u.name ?? u.id) + " с КП восстановлена",
+        });
+      }
     }
   }
+
+  // Задержка донесений (Actual vs Known).
+  try {
+    for (const u of state.units) {
+      if (!unitAlive(u)) continue;
+      enqueueReport(state.commsReports, u, state.commsNetwork ?? u.comms, state.turn);
+    }
+    deliverDueReports(state.commsReports, state.turn, state.commsNetwork);
+    state.knownState = buildKnownStateSnapshot(state.commsReports, state, state.turn);
+  } catch {
+    // Безопасный пропуск при неполных тестовых объектах.
+  }
+
   return out;
 }
 
@@ -761,23 +1021,156 @@ function nearestDetectedEnemy(state, unit) {
   return best;
 }
 
-function phaseOrders(state, sink) {
+// ------------------------------------------------------------------ Фаза 2: Приказы, ИИ, Очередь, SOP
+
+function applyQueuedPayload(state, entry, sink) {
+  const unit = findUnit(state, entry.unitId);
+  if (!unit || !unitAlive(unit)) return { ok: false, reason: "Подразделение отсутствует или небоеспособно." };
+  const payload = entry.order ?? entry.payload ?? {};
+  const isPlanned = entry.planned === true;
+  if (!isPlanned && state.commsNetwork) {
+    const chk = issueOrderWithCommsCheck(state, unit.id, payload, state.commsNetwork);
+    if (!chk.allowed) {
+      for (const l of chk.logEntries || []) addLog(state, "orders", { category: "приказ", unitId: unit.id, side: unit.side, text: l.text }, sink);
+      return { ok: false, blockedByComms: true, reason: chk.reason };
+    }
+  }
+  if (payload.maneuverMode && MANEUVER_MODES[payload.maneuverMode]) {
+    unit.maneuverMode = payload.maneuverMode;
+    if (unit.route) replanRemaining(state, unit);
+  }
+  if (payload.tacticalAction !== undefined) unit.tacticalAction = payload.tacticalAction;
+  if (payload.fireTargetId !== undefined) unit.fireTargetId = payload.fireTargetId;
+  if (payload.holdFire !== undefined) unit.holdFire = Boolean(payload.holdFire);
+  if (typeof payload.fireIntensity === "string" && payload.fireIntensity) unit.fireIntensity = payload.fireIntensity;
+  if (Array.isArray(payload.waypoints) && payload.waypoints.length) {
+    const built = buildManeuverRoute(state, unit, payload.waypoints, unit.maneuverMode ?? "contact");
+    if (built.found) {
+      unit.route = { waypoints: built.waypoints, maneuverRoute: built.route, maneuverMode: unit.maneuverMode, waypointsReached: 0, totalM: built.totalM, remainingM: built.totalM };
+      recomputeEta(state, unit);
+    }
+  }
+  if (payload.digIn === true || payload.action === "dig_in") {
+    try { startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit); } catch { /* ignore */ }
+  }
+  recordAar(state, {
+    type: "order_issued",
+    side: unit.side,
+    unitId: unit.id,
+    position: unit.position,
+    effect: "Выполнен отложенный приказ из очереди: " + (entry.labelRu ?? entry.id),
+  });
+  return { ok: true, unitId: unit.id, orderId: entry.id };
+}
+
+function phaseOrders(state, sink, options = {}) {
   const out = [];
+  const pSide = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
+  const aiSide = pSide === "zsu" ? "rf" : "zsu";
+
+  // 2a. Очередь приказов (src/order_queue.js)
+  const executedQueued = [];
+  if (state.orderQueue && Array.isArray(state.orderQueue.orders) && state.orderQueue.orders.length > 0) {
+    try {
+      const pop = popDueOrders(state.orderQueue, state.turn, {
+        state,
+        units: state.units,
+        commsState: state.commsNetwork,
+        turn: state.turn,
+      });
+      for (const l of pop.logEntries || []) {
+        addLog(state, "orders", { unitId: l.unitId ?? null, side: l.side ?? null, category: "очередь приказов", text: l.text }, sink);
+      }
+      for (const due of pop.due || []) {
+        const res = applyQueuedPayload(state, due, sink);
+        executedQueued.push({ orderId: due.id, unitId: due.unitId, ok: res.ok });
+      }
+    } catch {
+      // Безопасный пропуск.
+    }
+  }
+
+  // 2b. Честный ИИ противника (src/ai_commander.js + viewFor из src/fow_istar.js)
+  let aiResult = null;
+  if (state.aiEnabled !== false && options?.runAi !== false) {
+    const aiUnits = state.units.filter((u) => unitAlive(u) && sideGroup(u.side) === aiSide);
+    if (aiUnits.length > 0) {
+      try {
+        const intelView = buildIntelViewForSide(state, aiSide, { turn: state.turn });
+        const hasIntelContacts = Array.isArray(intelView?.enemyContacts) && intelView.enemyContacts.length > 0;
+        const hasConfiguredObjectives = Boolean(state.doctrineConfig || (Array.isArray(state.objectives) && state.objectives.length > 0));
+        const planOpts = {
+          rng: state.rng,
+          view: hasIntelContacts ? intelView : undefined,
+        };
+        if (!hasConfiguredObjectives) {
+          planOpts.useDefaultObjectives = false;
+          planOpts.objectives = [];
+          planOpts.ao = null;
+        }
+        const plan = planAiTurn(state, aiSide, planOpts);
+        aiResult = applyAiOrders(state, plan);
+        for (const o of plan?.orders || []) {
+          if (o?.reason) {
+            addLog(state, "orders", { unitId: o.unitId ?? null, side: aiSide, category: "ИИ", text: o.reason }, sink);
+          }
+        }
+      } catch {
+        // Безопасный пропуск.
+      }
+    }
+  }
+
+  // 2c. Оценка SOP (src/sop_engine.js)
+  let sopTurn = null;
+  try {
+    sopTurn = evaluateSopTurn(state, {
+      turn: state.turn,
+      commsState: state.commsNetwork,
+      intel: state.intel,
+    });
+    state.sopDecisions = deepClone(sopTurn?.decisions || []);
+  } catch {
+    sopTurn = null;
+    state.sopDecisions = [];
+  }
+  const sopByUnit = new Map((sopTurn?.decisions || []).map((d) => [d.unitId, d]));
+
   for (const u of state.units) {
     if (!unitAlive(u)) continue;
     u.haltedBySop = null;
-    const ai = sideGroup(u.side) !== sideGroup(state.playerSide ?? "zsu");
-    // SOP противника: выбрать ближайшую обнаруженную цель, если своей нет.
+    const ai = sideGroup(u.side) !== pSide;
+    // Fallback SOP противника: выбрать ближайшую обнаруженную цель, если своей нет.
     if (ai && !u.fireTargetId) {
       const near = nearestDetectedEnemy(state, u);
       if (near) {
         u.fireTargetId = near.e.id;
-        addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + " (SOP): выбрана цель — " + (near.e.name ?? near.e.id) + " (" + Math.round(near.d) + " м).", details: { fireTargetId: near.e.id } });
+        addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + " (SOP): выбрана цель — " + (near.e.name ?? near.e.id) + " (" + Math.round(near.d) + " м).", details: { fireTargetId: near.e.id } }, sink);
+      }
+    }
+    const sopDec = sopByUnit.get(u.id) ?? null;
+    if (sopDec?.triggered) {
+      addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: sopDec.reason, details: { ruleId: sopDec.ruleId, action: sopDec.action } }, sink);
+      recordAar(state, {
+        type: "sop_decision",
+        side: u.side,
+        unitId: u.id,
+        position: u.position,
+        effect: sopDec.reason,
+      });
+      if (sopDec.action === "dig_in") {
+        try { startDigging(state.engineering, { unitId: u.id, position: u.position, season: soilSeasonFor(state.season) }, u); } catch { /* ignore */ }
+      } else if (sopDec.action === "hold_fire") {
+        u.holdFire = true;
+      } else if (sopDec.action === "withdraw") {
+        u.maneuverMode = "withdraw";
+      } else if (sopDec.action === "take_cover" || sopDec.action === "halt") {
+        u.haltedBySop = sopDec.reason;
       }
     }
     if (u.comms?.status === "lost" && u.comms?.implicit === false) {
       u.haltedBySop = "нет связи с КП — выполняется последний приказ";
-      addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": нет связи с КП — продолжает выполнять последний полученный приказ." });
+      addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": связь с КП потеряна — новые команды недоступны, выполняется прежний приказ." }, sink);
     }
     const sup = unitSuppression(u);
     const mor = unitMorale(u);
@@ -791,9 +1184,19 @@ function phaseOrders(state, sink) {
       u.haltedBySop = "контакт с противником — остановка и изготовка к бою";
     }
     if (u.haltedBySop && u.route) {
-      addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": " + u.haltedBySop + "." });
+      addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": " + u.haltedBySop + "." }, sink);
     }
-    out.push({ unitId: u.id, maneuverMode: u.maneuverMode, tacticalAction: u.tacticalAction ?? null, haltedBySop: u.haltedBySop, ai });
+    out.push({
+      unitId: u.id,
+      maneuverMode: u.maneuverMode,
+      tacticalAction: u.tacticalAction ?? null,
+      haltedBySop: u.haltedBySop,
+      ai,
+      sopAction: sopDec?.action ?? null,
+      sopTriggered: Boolean(sopDec?.triggered),
+      queuedExecuted: executedQueued.filter((q) => q.unitId === u.id).length,
+      aiApplied: Boolean(aiResult?.applied?.some?.((a) => a.unitId === u.id)),
+    });
   }
   return out;
 }
@@ -810,12 +1213,163 @@ function syncSoldierPose(s) {
   }
 }
 
-function phaseMovement(state, sink) {
+// ------------------------------------------------------------------ Фаза 3: Движение, инженерка, мины, DEM
+
+function setUnitSoldiersProne(unit) {
+  unit.stance = "prone";
+  for (const s of unit.soldiers || []) {
+    if (!s || soldierDead(s)) continue;
+    s.stance = "prone";
+    if (s.statuses && typeof s.statuses === "object") s.statuses.stance = "prone";
+    if (s.physics?.pose && typeof s.physics.pose === "object") s.physics.pose.stance = "prone";
+  }
+}
+
+function shouldHaltOnFreshContact(unit, distanceM) {
+  if (unit.haltOnContact === false) return false;
+  if (unit.haltOnContact === true) return true;
+  if (modeOf(unit).haltOnContact) return true;
+  if (unit.maneuverMode === "withdraw") return false;
+  // Встречный бой в тумане войны: при непосредственном обнаружении противника в ходе движения
+  // подразделение останавливается в точке контакта (не пролетает сквозь противника).
+  return distanceM <= 900;
+}
+
+function applyContactPointSopReaction(state, unit, enemy, distanceM, atMinute, terrainEnv, sink) {
+  let sopDec = null;
+  try {
+    sopDec = evaluateUnitSop(unit, {
+      state,
+      units: state.units,
+      turn: state.turn,
+      commsState: state.commsNetwork,
+      intel: state.intel,
+    });
+  } catch {
+    sopDec = null;
+  }
+
+  let naturalCover = "open";
+  if (terrainEnv) {
+    try {
+      const c = coverAt(unit.position, terrainEnv, state.engineering);
+      naturalCover = (typeof c === "string" ? c : c?.combatCover ?? c?.coverType) ?? "open";
+    } catch {
+      naturalCover = "open";
+    }
+  }
+
+  const roe = String(unit.roe ?? "").toLowerCase();
+  const sopAction = unit.onContact ?? (sopDec?.triggered ? sopDec.action : null);
+  const isHoldRoe = roe === "hold" || roe === "hold_fire" || roe === "weapons_hold" || unit.holdFire === true;
+  const isDigIn = sopAction === "dig_in" || roe === "dig_in";
+  const isTakeCoverHold =
+    sopAction === "hold_fire_ambush" ||
+    sopAction === "switch_to_stealth" ||
+    sopAction === "cease_harassing_fire" ||
+    sopAction === "withdraw_to_cover" ||
+    sopAction === "break_contact" ||
+    sopAction === "take_cover" ||
+    isHoldRoe ||
+    (unit.maneuverMode === "stealth" && sopAction !== "open_fire_in_sector" && roe !== "free" && roe !== "weapons_free");
+
+  let diggingStarted = false;
+  let effectiveAction = "open_fire_in_sector";
+  let reactionRu = "";
+
+  if (isDigIn) {
+    effectiveAction = "dig_in";
+    // Запрет мгновенного dug_in за 1 ход: бойцы ТОЛЬКО залегают (prone), используют естественное укрытие,
+    // и запускают постепенную отрывку через src/engineering.js (none -> hasty -> standing_trench -> overhead_cover).
+    setUnitSoldiersProne(unit);
+    if (!unit.fortificationStage || unit.fortificationStage === "none") {
+      unit.fortificationStage = "none";
+      unit.dugIn = false;
+    }
+    try {
+      const dig = startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit);
+      diggingStarted = Boolean(dig?.ok);
+    } catch {
+      diggingStarted = false;
+    }
+    if (isHoldRoe || sopDec?.params?.holdFire === true) {
+      unit.holdFire = true;
+      unit.fireTargetId = null;
+      reactionRu = "залегло (prone), использует естественное укрытие («" + naturalCover + "»), начало отрывку окопа и удерживает огонь";
+    } else {
+      unit.holdFire = false;
+      if (!unit.fireTargetId) unit.fireTargetId = enemy.id;
+      reactionRu = "залегло (prone), использует естественное укрытие («" + naturalCover + "»), начало отрывку окопа и готово к бою";
+    }
+  } else if (isTakeCoverHold) {
+    effectiveAction = sopAction || "hold_fire_ambush";
+    setUnitSoldiersProne(unit);
+    unit.holdFire = true;
+    unit.fireTargetId = null;
+    if (!unit.fortificationStage || unit.fortificationStage === "none") unit.dugIn = false;
+    reactionRu = "залегло (prone), использует естественное укрытие («" + naturalCover + "») и удерживает огонь по SOP/ROE (" + effectiveAction + ")";
+  } else {
+    effectiveAction = sopAction || "open_fire_in_sector";
+    unit.holdFire = false;
+    unit.fireTargetId = enemy.id;
+    if (sopDec?.params?.intensity) unit.fireIntensity = sopDec.params.intensity;
+    reactionRu = "немедленно изготавливается к открытию огня по " + (enemy.name ?? enemy.id) + " из точки контакта";
+  }
+
+  unit.contactReaction = {
+    atMinute: r1(atMinute),
+    enemyId: enemy.id,
+    enemyName: enemy.name ?? enemy.id,
+    distanceM: r1(distanceM),
+    mgrs: unit.mgrs,
+    sopAction: effectiveAction,
+    stance: unit.stance ?? "standing",
+    holdFire: Boolean(unit.holdFire),
+    diggingStarted,
+    dugIn: Boolean(unit.dugIn),
+    naturalCover,
+  };
+
+  addLog(state, "movement", {
+    unitId: unit.id,
+    side: unit.side,
+    category: "встречный бой",
+    text: (unit.name ?? unit.id) + ": встречный контакт с " + (enemy.name ?? enemy.id) + " на мин. " + r1(atMinute) + " (" + Math.round(distanceM) + " м, " + unit.mgrs + ") — остановка; реакция SOP: " + reactionRu + ".",
+    details: unit.contactReaction,
+  }, sink);
+
+  recordAar(state, {
+    type: "sop_decision",
+    side: unit.side,
+    unitId: unit.id,
+    position: unit.position,
+    cause: "Встречный контакт с " + (enemy.name ?? enemy.id) + " на мин. " + r1(atMinute) + " (" + Math.round(distanceM) + " м)",
+    effect: "Реакция SOP: " + reactionRu,
+  });
+}
+
+function pairDetectRangeM(obs, tgt, tgtMoving) {
+  const base = BASE_DETECT_RANGE_M[moverClass(tgt) === "infantry" ? "infantry" : "vehicle"];
+  const tMode = modeOf(tgt);
+  const moving = tgtMoving ? 1.15 : 0.85;
+  const obsMul = OBSERVER_RANGE_MUL[obs.tacticalAction] ?? 1;
+  return base * tMode.stealth ** -1 * moving * obsMul * (moverClass(obs) === "infantry" ? 1 : 1.2);
+}
+
+function phaseMovement(state, sink, terrainEnv, options = {}) {
   const out = [];
+  const movements = [];
+  const totalDt = state.turnDurationMin;
+  const subStepMin = Number.isFinite(options?.subStepMin) && options.subStepMin > 0
+    ? options.subStepMin
+    : (Number.isFinite(state.subStepMin) && state.subStepMin > 0 ? state.subStepMin : 1);
+
+  const trackers = new Map();
   for (const u of state.units) {
     u.movedThisTurn = false;
+    u.contactHalt = null;
+    u.contactReaction = null;
     if (!unitAlive(u) || !u.route) continue;
-    // Совместимость со старыми сохранениями: маршрут без объекта модели перепланируется.
     if (!u.route.maneuverRoute) {
       const rest = Array.isArray(u.route.waypoints) && u.route.waypoints.length ? u.route.waypoints : null;
       if (!rest) continue;
@@ -830,28 +1384,138 @@ function phaseMovement(state, sink) {
       out.push({ unitId: u.id, movedM: 0, halted: u.haltedBySop });
       continue;
     }
-    const mr = u.route.maneuverRoute;
-    const mode = modeOf(u);
-    const before = posOf(u.position);
-    const step = stepUnitAlongRoute(u, mr, state.turnDurationMin, maneuverEnv(state));
-    const after = posOf(u.position);
-    if (after) {
-      u.mgrs = after.mgrs;
-      u.utm = { eastingM: after.eastingM, northingM: after.northingM };
-    }
-    const movedM = before && after ? distanceMeters(before, after) : (step.movedDistanceM ?? 0);
-    if (movedM > 0.01) u.movedThisTurn = true;
-    for (const s of u.soldiers || []) syncSoldierPose(s);
+    trackers.set(u.id, {
+      u,
+      initialMr: u.route.maneuverRoute,
+      startPos: posOf(u.position),
+      totalMovedM: 0,
+      totalFatigueAdd: 0,
+      totalFuelL: 0,
+      arrived: false,
+      haltedByContact: null,
+      prevDetected: new Set(u.detectedEnemyIds || []),
+    });
+  }
 
-    // Усталость бойцов: прирост из модели манёвра (режим, грунт, погода уже учтены).
-    const fatigueAdd = Number(step.fatigueAdded) || 0;
+  // Одновременные подшаги WEGO (по умолчанию 1 мин): движение всех подразделений + проверка LOS/обнаружения на каждом подшаге.
+  const aliveUnits = state.units.filter(unitAlive);
+  let elapsed = 0;
+  let guard = 0;
+  while (elapsed < totalDt - 1e-9 && guard++ < 200) {
+    const active = [];
+    for (const tr of trackers.values()) {
+      if (!tr.arrived && !tr.haltedByContact && tr.u.route?.maneuverRoute) active.push(tr);
+    }
+    if (!active.length) break;
+
+    const dt = Math.min(subStepMin, totalDt - elapsed);
+    const activeIds = new Set(active.map((tr) => tr.u.id));
+
+    // Шаг A: одновременное продвижение на dt
+    for (const tr of active) {
+      const u = tr.u;
+      const mr = u.route.maneuverRoute;
+      const before = posOf(u.position);
+      const step = stepUnitAlongRoute(u, mr, dt, maneuverEnv(state));
+      const after = posOf(u.position);
+      if (after) {
+        u.mgrs = after.mgrs;
+        u.utm = { eastingM: after.eastingM, northingM: after.northingM };
+        if (terrainEnv) {
+          try {
+            const elev = terrainEnv.elevationAt(after);
+            if (Number.isFinite(elev)) u.elevationM = r1(elev);
+          } catch { /* ignore */ }
+        }
+      }
+      const segMoved = before && after ? distanceMeters(before, after) : (step.movedDistanceM ?? 0);
+      tr.totalMovedM += segMoved;
+      tr.totalFatigueAdd += Number(step.fatigueAdded) || 0;
+      tr.totalFuelL += Number(step.fuelUsedLiters) || 0;
+      if (segMoved > 0.01) u.movedThisTurn = true;
+      for (const s of u.soldiers || []) syncSoldierPose(s);
+
+      if (step.arrived) {
+        tr.arrived = true;
+        u.route = null;
+        u.etaMin = 0;
+        u.etaTurns = 0;
+      } else {
+        u.route.maneuverRoute = step.remainingRoute ?? mr;
+      }
+    }
+
+    elapsed += dt;
+
+    // Шаг B: проверка обнаружения / LOS между противоборствующими сторонами на этом подшаге
+    const newlyContacted = [];
+    for (const obs of aliveUnits) {
+      for (const tgt of aliveUnits) {
+        if (sideGroup(tgt.side) === sideGroup(obs.side)) continue;
+        if (!activeIds.has(obs.id) && !activeIds.has(tgt.id)) continue;
+        const d = distanceMeters(obs.position, tgt.position);
+        const range = pairDetectRangeM(obs, tgt, activeIds.has(tgt.id) || tgt.movedThisTurn);
+        if (d > range) continue;
+        if (!losBetween(state, obs, tgt)) continue;
+
+        if (!Array.isArray(obs.detectedEnemyIds)) obs.detectedEnemyIds = [];
+        if (!obs.detectedEnemyIds.includes(tgt.id)) obs.detectedEnemyIds.push(tgt.id);
+        if (!Array.isArray(tgt.detectedBy)) tgt.detectedBy = [];
+        if (!tgt.detectedBy.includes(obs.id)) tgt.detectedBy.push(obs.id);
+
+        const tr = trackers.get(obs.id);
+        if (tr && !tr.haltedByContact && !tr.prevDetected.has(tgt.id) && shouldHaltOnFreshContact(obs, d)) {
+          newlyContacted.push({ tr, enemy: tgt, d });
+        }
+      }
+    }
+
+    // Применяем остановку в точке контакта и индивидуальную реакцию SOP/ROE одновременно для всех, кто встретил противника на этом подшаге.
+    for (const hit of newlyContacted) {
+      const { tr, enemy, d } = hit;
+      if (tr.haltedByContact) continue;
+      const u = tr.u;
+      tr.haltedByContact = {
+        atMinute: r1(elapsed),
+        enemyId: enemy.id,
+        enemyName: enemy.name ?? enemy.id,
+        distanceM: r1(d),
+        mgrs: u.mgrs,
+      };
+      u.contactHalt = tr.haltedByContact;
+      u.haltedBySop = "встречный контакт с " + (enemy.name ?? enemy.id) + " (" + Math.round(d) + " м, мин. " + r1(elapsed) + ") — остановка в точке контакта";
+      // Закрепляемся в точке контакта (не продолжаем движение к старой конечной точке на следующем ходе).
+      u.route = null;
+      u.etaMin = 0;
+      u.etaTurns = 0;
+      applyContactPointSopReaction(state, u, enemy, d, elapsed, terrainEnv, sink);
+    }
+  }
+
+  // Финализация перемещений, усталости, топлива, логов и сегментов для минных полей
+  for (const tr of trackers.values()) {
+    const u = tr.u;
+    const mr = tr.initialMr;
+    const mode = modeOf(u);
+    const movedM = tr.totalMovedM;
+    const after = posOf(u.position);
+    if (movedM > 0.01 && tr.startPos && after) {
+      movements.push({
+        unitId: u.id,
+        unit: u,
+        from: tr.startPos,
+        to: after,
+        cautious: u.maneuverMode === "stealth" || u.maneuverMode === "contact",
+      });
+    }
+    const fatigueAdd = tr.totalFatigueAdd;
     if (fatigueAdd > 0) {
       for (const s of u.soldiers || []) {
         if (!s || soldierDead(s) || !s.statuses) continue;
         s.statuses.fatigue = r2(clamp((s.statuses.fatigue ?? 0) + fatigueAdd, 0, 100));
       }
     }
-    const fuelL = Number(step.fuelUsedLiters) || 0;
+    const fuelL = tr.totalFuelL;
     if (fuelL > 0) u.fuelUsedL = r2((u.fuelUsedL ?? 0) + fuelL);
     const speedMps = Number(mr.effectiveSpeedMps) || (mr.etaSec > 0 ? mr.distanceM / mr.etaSec : 0);
     u.lastMove = {
@@ -864,19 +1528,32 @@ function phaseMovement(state, sink) {
       maneuverMode: u.maneuverMode,
       fatigueAdded: r2(fatigueAdd),
       fuelL: r2(fuelL),
+      haltedByContact: tr.haltedByContact,
       model: "maneuver_modes",
     };
-    if (step.arrived) {
-      u.route = null;
-      u.etaMin = 0;
-      u.etaTurns = 0;
+
+    if (tr.haltedByContact) {
+      out.push({
+        unitId: u.id,
+        movedM: r1(movedM),
+        arrived: false,
+        haltedByContact: tr.haltedByContact,
+        contactReaction: u.contactReaction,
+        position: { lat: u.position.lat, lon: u.position.lon },
+        mgrs: u.mgrs,
+        etaMin: 0,
+        etaTurns: 0,
+        maneuverMode: u.maneuverMode,
+        soilFactor: mr.soilFactor ?? null,
+      });
+    } else if (tr.arrived) {
       addLog(state, "movement", {
         unitId: u.id, side: u.side, category: "движение",
         text: (u.name ?? u.id) + ": пройдено " + Math.round(movedM) + " м в режиме «" + mode.labelRu + "», прибыло в " + u.mgrs + ".",
         details: { ...u.lastMove, mgrs: u.mgrs },
       }, sink);
+      out.push({ unitId: u.id, movedM: r1(movedM), arrived: true, position: { lat: u.position.lat, lon: u.position.lon }, mgrs: u.mgrs, etaMin: 0, etaTurns: 0, maneuverMode: u.maneuverMode, soilFactor: mr.soilFactor ?? null });
     } else {
-      u.route.maneuverRoute = step.remainingRoute ?? mr;
       recomputeEta(state, u);
       const sf = typeof mr.soilFactor === "number" ? mr.soilFactor : 1;
       const slow = sf < 0.8 ? " Грунт/погода (" + (mr.soilClass ?? "грунт") + ", " + (mr.groundState ?? mr.season ?? "") + ") снижает скорость: коэффициент " + r2(sf) + "." : "";
@@ -885,9 +1562,88 @@ function phaseMovement(state, sink) {
         text: (u.name ?? u.id) + ": пройдено " + Math.round(movedM) + " м в режиме «" + mode.labelRu + "» (" + r2(speedMps) + " м/с), позиция " + u.mgrs + ", осталось " + Math.round(u.route.remainingM) + " м, ETA ≈ " + u.etaMin + " мин (" + u.etaTurns + " ход.)." + slow,
         details: { ...u.lastMove, remainingM: u.route.remainingM, etaMin: u.etaMin, etaTurns: u.etaTurns },
       }, sink);
+      out.push({ unitId: u.id, movedM: r1(movedM), arrived: false, position: { lat: u.position.lat, lon: u.position.lon }, mgrs: u.mgrs, etaMin: u.etaMin, etaTurns: u.etaTurns, maneuverMode: u.maneuverMode, soilFactor: mr.soilFactor ?? null });
     }
-    out.push({ unitId: u.id, movedM: r1(movedM), arrived: Boolean(step.arrived), position: { lat: u.position.lat, lon: u.position.lon }, mgrs: u.mgrs, etaMin: u.etaMin, etaTurns: u.etaTurns, maneuverMode: u.maneuverMode, soilFactor: mr.soilFactor ?? null });
   }
+
+  // Инженерное обеспечение: окапывание, минные поля, разминирование (src/engineering.js).
+  const hasEngWork = Boolean(
+    state.engineering && (
+      (state.engineering.fortifications?.length ?? 0) > 0 ||
+      (state.engineering.minefields?.length ?? 0) > 0 ||
+      (state.engineering.breaches?.length ?? 0) > 0
+    )
+  );
+  if (hasEngWork) {
+    try {
+      const underFireByUnit = {};
+      const suppressionByUnit = {};
+      for (const u of state.units) {
+        if (!u) continue;
+        underFireByUnit[u.id] = Boolean(u.underFireThisTurn || u.underFire);
+        suppressionByUnit[u.id] = unitSuppression(u);
+      }
+      const engRes = stepEngineeringTurn(state.engineering, {
+        turn: state.turn,
+        season: soilSeasonFor(state.season),
+        units: state.units,
+        movements,
+        underFireByUnit,
+        suppressionByUnit,
+        rng: state.rng,
+      });
+      for (const l of engRes.logEntries || []) {
+        addLog(state, "movement", {
+          unitId: l.details?.unitId ?? null,
+          category: "инженерное обеспечение",
+          text: typeof l === "string" ? l : l.text,
+          details: l.details ?? undefined,
+        }, sink);
+      }
+      for (const tr of engRes.transits || []) {
+        if (tr.haltMovement && tr.unitId) {
+          const u = findUnit(state, tr.unitId);
+          if (u) {
+            u.route = null;
+            u.etaMin = 0;
+            u.etaTurns = 0;
+            u.haltedBySop = "остановка на минном поле";
+          }
+        }
+        if ((tr.detonations?.length ?? 0) > 0) {
+          const u = findUnit(state, tr.unitId);
+          recordAar(state, {
+            type: "casualty",
+            side: u?.side ?? tr.side ?? null,
+            unitId: tr.unitId,
+            position: u?.position ?? null,
+            cause: "Подрыв на минном поле (" + tr.detonations.length + " сраб.)",
+            effect: "Подразделение " + (u?.name ?? tr.unitId) + " понесло потери и остановлено",
+          });
+        }
+      }
+      for (const u of state.units) {
+        if (!unitAlive(u)) continue;
+        const fc = getFortificationCoverAt(state.engineering, u);
+        if (fc && fc.found && fc.stage && fc.stage !== "none") {
+          u.fortificationStage = fc.stage;
+          u.dugIn = Boolean(fc.dugIn);
+        } else {
+          if (u.fortificationStage && u.fortificationStage !== "none") u.fortificationStage = "none";
+          if (u.dugIn) u.dugIn = false;
+        }
+      }
+      state.lastEngineeringTurn = {
+        digging: engRes.digging?.length ?? 0,
+        breaching: engRes.breaching?.length ?? 0,
+        transits: engRes.transits?.length ?? 0,
+        detonations: (engRes.transits || []).reduce((a, t) => a + (t.detonations?.length ?? 0), 0),
+      };
+    } catch {
+      // Безопасный пропуск.
+    }
+  }
+
   return out;
 }
 
@@ -905,9 +1661,66 @@ function losBetween(state, a, b) {
   }
 }
 
-function phaseDetection(state, sink) {
+// ------------------------------------------------------------------ Фаза 4: Обнаружение, FOW, ISTAR, слияние сенсоров
+
+function phaseDetection(state, sink, terrainEnv) {
   const out = [];
   const units = state.units.filter(unitAlive);
+  const sensorObservations = [];
+
+  // 4a. Патрули БпЛА и задачи РЭР/РТР (src/istar_tasks.js)
+  let istarSummary = { uavsStepped: 0, sigintDetections: 0 };
+  if (state.istarTasks) {
+    try {
+      const hasUavWork = (state.istarTasks.uavs?.length ?? 0) > 0 || (state.istarTasks.uavTasks?.length ?? 0) > 0;
+      if (hasUavWork) {
+        const logBefore = state.istarTasks.logEntries?.length ?? 0;
+        stepIstarTasks(state.istarTasks, state.turnDurationMin, {
+          turn: state.turn,
+          weather: state.weather ?? "clear",
+          elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined,
+          rng: state.rng,
+        });
+        istarSummary.uavsStepped = state.istarTasks.uavs?.length ?? 0;
+        for (const l of (state.istarTasks.logEntries || []).slice(logBefore)) {
+          addLog(state, "detection", { side: l.side ?? null, category: l.category ?? "ISTAR", text: l.text }, sink);
+        }
+      }
+      if ((state.istarTasks.sigintTasks?.length ?? 0) > 0) {
+        const emitters = units.map((u) => ({
+          id: u.id,
+          side: u.side,
+          position: u.position,
+          radioId: u.comms?.radioId ?? u.radioId ?? undefined,
+          emitting: u.radioSilence !== true,
+        }));
+        for (const b of state.fireSupport?.batteries || []) {
+          if (b?.position) emitters.push({ id: b.id, side: b.side, position: b.position, emitting: true });
+        }
+        const sigRes = evaluateSigintTasks(state.istarTasks, { emitters, turn: state.turn, elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined }, state.rng);
+        istarSummary.sigintDetections = Array.isArray(sigRes) ? sigRes.length : 0;
+        for (const d of Array.isArray(sigRes) ? sigRes : []) {
+          if (d?.estimatedPosition) {
+            const obs = {
+              sourceType: "sigint",
+              side: d.side ?? null,
+              position: d.estimatedPosition,
+              uncertaintyRadiusM: d.errorRadiusM ?? d.uncertaintyRadiusM ?? 150,
+              confidence: d.confidence ?? 0.65,
+              turn: state.turn,
+              emitterId: d.emitterId ?? null,
+            };
+            sensorObservations.push(obs);
+            try { addSensorContact(state.sensorFusion, obs); } catch { /* ignore */ }
+          }
+        }
+      }
+    } catch {
+      // Безопасный пропуск.
+    }
+  }
+
+  // 4b. Попарное обнаружение (сохраняет контракт Волны A для phases[3].results)
   for (const obs of units) {
     const prev = new Set(obs.detectedEnemyIds || []);
     const now = [];
@@ -923,25 +1736,100 @@ function phaseDetection(state, sink) {
       const detected = d <= range && los;
       if (detected) {
         now.push(tgt.id);
+        sensorObservations.push({
+          sourceType: "ground_observer",
+          observerId: obs.id,
+          targetId: tgt.id,
+          side: obs.side,
+          position: tgt.position,
+          confidence: 0.9,
+          turn: state.turn,
+          vehicleType: vehicleProfileOf(tgt)?.type ?? null,
+        });
         if (!prev.has(tgt.id)) {
           addLog(state, "detection", {
             unitId: obs.id, side: obs.side, category: "обнаружение",
             text: (obs.name ?? obs.id) + " обнаружило " + (tgt.name ?? tgt.id) + " на дистанции " + Math.round(d) + " м (" + tgt.mgrs + ", режим цели «" + tMode.labelRu + "»).",
             details: { targetId: tgt.id, distanceM: r1(d), detectRangeM: r1(range), targetManeuverMode: tMode.id },
-          });
+          }, sink);
         }
       } else if (prev.has(tgt.id)) {
         addLog(state, "detection", {
           unitId: obs.id, side: obs.side, category: "обнаружение",
           text: (obs.name ?? obs.id) + " потеряло контакт с " + (tgt.name ?? tgt.id) + (los || d > range ? " (вне дальности обнаружения)" : " (LOS перекрыта)") + ".",
           details: { targetId: tgt.id, distanceM: r1(d) },
-        });
+        }, sink);
       }
       out.push({ observerId: obs.id, targetId: tgt.id, distanceM: r1(d), detectRangeM: r1(range), los, detected });
     }
     obs.detectedEnemyIds = now;
   }
   for (const t of units) t.detectedBy = units.filter((o) => (o.detectedEnemyIds || []).includes(t.id)).map((o) => o.id);
+
+  // 4c. FOW + ISTAR зоны NAI/TAI (src/fow_istar.js)
+  let istarTriggers = [];
+  try {
+    const uavObservers = state.istarTasks ? getUavObservers(state.istarTasks) : [];
+    const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
+      center: s.center,
+      radiusM: s.radiusM,
+      density: s.density,
+    }));
+    const fowUnits = uavObservers.length ? [...state.units, ...uavObservers] : state.units;
+    updateFogOfWar(state, state.turn, {
+      units: fowUnits,
+      elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined,
+      smokeClouds,
+      scene: state.scene,
+      light: state.light ?? "day",
+      weather: state.weather ?? "clear",
+      rng: state.rng,
+    });
+    if ((state.intel?.zones?.length ?? 0) > 0) {
+      for (const s of ["zsu", "rf"]) {
+        const zRes = evaluateIstarZones(state, s, { turn: state.turn, units: fowUnits });
+        for (const tr of zRes?.triggered || []) {
+          istarTriggers.push(tr);
+          addLog(state, "detection", {
+            side: s,
+            category: "ISTAR",
+            text: "Триггер зоны " + (tr.zoneKind ?? "NAI/TAI") + " «" + (tr.zoneName ?? tr.zoneId) + "»: обнаружена активность противника.",
+            details: tr,
+          }, sink);
+        }
+      }
+    }
+    state.intelViews = {
+      zsu: buildIntelViewForSide(state, "zsu", { turn: state.turn }),
+      rf: buildIntelViewForSide(state, "rf", { turn: state.turn }),
+    };
+  } catch {
+    // Безопасный пропуск.
+  }
+
+  // 4d. Слияние сенсоров и ghost-треки при потере визуального контакта (src/sensor_fusion.js)
+  let fusionSummary = { activeTracks: 0, ghostTracks: 0, fusedContacts: 0 };
+  try {
+    const tracked = trackContacts(state.contactTracker, sensorObservations, state.turn);
+    if (tracked && Array.isArray(tracked.tracks)) state.contactTracker = deepClone({ ...tracked, logEntries: [] });
+    const allTracks = state.contactTracker?.tracks || [];
+    fusionSummary.activeTracks = allTracks.filter((t) => t.status === "active").length;
+    fusionSummary.ghostTracks = allTracks.filter((t) => t.status === "ghost").length;
+    for (const l of tracked?.logEntries || []) {
+      addLog(state, "detection", { category: "сенсоры", text: typeof l === "string" ? l : l.text }, sink);
+    }
+    const pendingCbr = (state.sensorFusion?.contacts || []).filter((c) => c && c.turn === state.turn);
+    const toFuse = [...sensorObservations, ...pendingCbr];
+    if (toFuse.length > 0) {
+      const fused = fuseSensorContacts(toFuse, { turn: state.turn });
+      fusionSummary.fusedContacts = fused?.contacts?.length ?? 0;
+      state.lastSensorFusion = deepClone({ turn: state.turn, contacts: fused?.contacts ?? [] });
+    }
+  } catch {
+    // Безопасный пропуск.
+  }
+
+  state.lastDetectionMeta = { istar: istarSummary, istarTriggers, sensorFusion: fusionSummary };
   return out;
 }
 
@@ -955,21 +1843,53 @@ function canAutoFire(unit) {
 
 function pairKey(a, b) { return [a, b].sort().join("|"); }
 
-function phaseCombat(state, sink, options = {}) {
+// ------------------------------------------------------------------ Фаза 5: Огонь, ОВгП, КБР, укрытия DEM
+
+function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const engagements = [];
   const engagedPairs = new Set();
   const underFire = new Set();
+  const firedSoldierIds = new Set();
   const units = state.units.filter(unitAlive);
-  const ctxBase = () => ({
-    rng: state.rng,
-    turn: state.turn,
-    obstacles: state.scene?.obstacles,
-    losObstacles: state.scene?.losObstacles,
-    scene: state.scene,
-    terrain: state.terrain ?? undefined,
-    coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? state.coverBySoldierId : undefined,
-    losByPair: state.losByPair && typeof state.losByPair === "object" ? state.losByPair : undefined,
-  });
+  const hasCustomObstacles = Boolean(
+    (Array.isArray(state.scene?.obstacles) && state.scene.obstacles.length > 0) ||
+    (Array.isArray(state.scene?.losObstacles) && state.scene.losObstacles.length > 0)
+  );
+  const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
+    center: s.center,
+    radiusM: s.radiusM,
+    density: s.density,
+  }));
+
+  const buildPairCtx = (u, target) => {
+    const base = {
+      rng: state.rng,
+      turn: state.turn,
+      obstacles: state.scene?.obstacles,
+      losObstacles: state.scene?.losObstacles,
+      scene: state.scene,
+      terrain: state.terrain ?? undefined,
+      coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
+      losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
+    };
+    if (terrainEnv) {
+      try {
+        const demEnv = buildCombatEnvironmentForSquads(u, target, terrainEnv, state.engineering, {
+          smokeClouds,
+          includeReturnFire: true,
+        });
+        // Явные state.coverBySoldierId имеют приоритет над DEM-укрытием.
+        const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
+        if (Object.keys(mergedCover).length > 0) base.coverBySoldierId = mergedCover;
+        if (!hasCustomObstacles && demEnv.losByPair) {
+          base.losByPair = { ...demEnv.losByPair, ...(state.losByPair || {}) };
+        }
+      } catch {
+        // Безопасный fallback без DEM при нестандартных тестовых координатах.
+      }
+    }
+    return base;
+  };
 
   const plans = [];
   for (const u of units) {
@@ -979,7 +1899,7 @@ function phaseCombat(state, sink, options = {}) {
       const t = findUnit(state, u.fireTargetId);
       if (t && unitAlive(t) && sideGroup(t.side) !== sideGroup(u.side)) { target = t; explicit = true; }
       else if (!t || !unitAlive(t)) {
-        addLog(state, "combat", { unitId: u.id, side: u.side, category: "огонь", text: (u.name ?? u.id) + ": назначенная цель выведена из строя или отсутствует — цель огня снята." });
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "огонь", text: (u.name ?? u.id) + ": назначенная цель выведена из строя или отсутствует — цель огня снята." }, sink);
         u.fireTargetId = null;
       }
     }
@@ -988,16 +1908,16 @@ function phaseCombat(state, sink, options = {}) {
       if (near) target = near.e;
     }
     if (!target) continue;
-    const chk = canSquadEngage(u, target, ctxBase());
+    const ctx = buildPairCtx(u, target);
+    const chk = canSquadEngage(u, target, ctx);
     if (!chk.ok) {
       if (explicit) {
-        addLog(state, "combat", { unitId: u.id, side: u.side, category: "огонь", text: (u.name ?? u.id) + " не может вести огонь по " + (target.name ?? target.id) + ": " + chk.reason + ".", details: { targetId: target.id, rangeM: chk.rangeM } });
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "огонь", text: (u.name ?? u.id) + " не может вести огонь по " + (target.name ?? target.id) + ": " + chk.reason + ".", details: { targetId: target.id, rangeM: chk.rangeM } }, sink);
       }
       continue;
     }
-    plans.push({ u, target, explicit, d: distanceMeters(u.position, target.position) });
+    plans.push({ u, target, explicit, d: distanceMeters(u.position, target.position), ctx });
   }
-  // Сначала явные цели, затем по дистанции, затем по id — детерминированный порядок.
   plans.sort((a, b) => (Number(b.explicit) - Number(a.explicit)) || (a.d - b.d) || String(a.u.id).localeCompare(String(b.u.id)));
 
   for (const p of plans) {
@@ -1005,20 +1925,34 @@ function phaseCombat(state, sink, options = {}) {
     if (engagedPairs.has(key)) continue;
     if (!unitAlive(p.u) || !unitAlive(p.target)) continue;
     engagedPairs.add(key);
-    const res = resolveSquadVolley(p.u, p.target, { ...ctxBase(), returnFire: true });
+    const fireIntensity = p.u.fireIntensity || p.u.order?.fireIntensity || "normal";
+    const res = resolveSquadVolley(p.u, p.target, { ...p.ctx, returnFire: true, firedSoldierIds, fireIntensity });
     underFire.add(p.target.id);
     const ret = res.returnFire;
     if (ret && (ret.shots?.length ?? 0) > 0) underFire.add(p.u.id);
     for (const le of res.logEntries || []) {
-      addLog(state, "combat", { unitId: String(le.text || "").startsWith("Ответный огонь") ? p.target.id : p.u.id, side: String(le.text || "").startsWith("Ответный огонь") ? p.target.side : p.u.side, category: "огонь", text: le.text, details: { attackerId: p.u.id, targetId: p.target.id, returnFire: String(le.text || "").startsWith("Ответный огонь") } });
+      const isRet = String(le.text || "").startsWith("Ответный огонь");
+      addLog(state, "combat", { unitId: isRet ? p.target.id : p.u.id, side: isRet ? p.target.side : p.u.side, category: "огонь", text: le.text, details: { attackerId: p.u.id, targetId: p.target.id, returnFire: isRet } }, sink);
     }
     const wounds = (res.casualties || []).map((c) => ({ soldierId: c.victimId ?? c.soldierId ?? c.id ?? null, severity: c.severity ?? c.woundLevel ?? null, unitId: c.unitId ?? null }));
+    if ((res.shots?.length ?? 0) > 0 || (ret?.shots?.length ?? 0) > 0) {
+      const alreadyHadContact = (state.aar?.events || []).some((e) => e.type === "first_contact" || e.type === "contact");
+      recordAar(state, {
+        type: alreadyHadContact ? "contact" : "first_contact",
+        side: p.u.side,
+        unitId: p.u.id,
+        position: p.u.position,
+        cause: "Огневое соприкосновение на дистанции " + Math.round(res.rangeM ?? p.d) + " м",
+        effect: "Выстрелов " + (res.shots?.length ?? 0) + ", попаданий " + (res.hits ?? 0) + "; ответный огонь: " + (ret?.shots?.length ?? 0) + "/" + (ret?.hits ?? 0),
+      });
+    }
     engagements.push({
       attackerId: p.u.id,
       targetId: p.target.id,
       explicit: p.explicit,
       rangeM: res.rangeM ?? r1(p.d),
       returnFire: true,
+      fireIntensity,
       shots: res.shots?.length ?? 0,
       hits: res.hits ?? 0,
       returnShots: ret?.shots?.length ?? 0,
@@ -1029,8 +1963,16 @@ function phaseCombat(state, sink, options = {}) {
     });
   }
 
-  // Огневая поддержка / ОВгП (точка расширения для следующих волн).
-  const fireSupport = runFireSupport(state, options, sink);
+  // Огневая поддержка / ОВгП (src/fire_support.js + передача залпов в КБР src/sensor_fusion.js + хук Волны A).
+  const artilleryResult = runNativeFireSupport(state, underFire, sink, terrainEnv);
+  const hookResult = runFireSupport(state, options, sink);
+  const fireSupport = {
+    ...hookResult,
+    artilleryEvents: artilleryResult.events,
+    cbrTracks: artilleryResult.cbrTracks,
+    smokeScreens: state.fireSupport?.smokeScreens?.length ?? 0,
+    illuminationZones: state.fireSupport?.illuminationZones?.length ?? 0,
+  };
 
   // Спад подавления.
   const decay = [];
@@ -1047,18 +1989,99 @@ function phaseCombat(state, sink, options = {}) {
     const after = unitSuppression(u);
     if (before > 0) {
       decay.push({ unitId: u.id, before: r2(before), after: r2(after), underFire: fired });
-      addLog(state, "combat", { unitId: u.id, side: u.side, category: "подавление", text: (u.name ?? u.id) + ": подавление " + r1(before) + " → " + r1(after) + (fired ? " (под огнём, медленный спад)" : " (вне огня)") + "." });
+      addLog(state, "combat", { unitId: u.id, side: u.side, category: "подавление", text: (u.name ?? u.id) + ": подавление " + r1(before) + " → " + r1(after) + (fired ? " (под огнём, медленный спад)" : " (вне огня)") + "." }, sink);
     }
   }
   return { engagements, fireSupport, suppressionDecay: decay };
 }
 
-/**
- * Точка расширения фазы огня: огневая поддержка / огонь с закрытых позиций.
- * options.fireSupportHook(state, { turn, queue, rng, log }) может разрешить заявки из state.fireSupportQueue
- * (индивидуально по бойцам, через src/squad_combat.js) и вернуть { resolvedIds?: string[], logEntries?: [{ text, unitId?, side? }], events?: [] }.
- * Без хука заявки остаются в очереди. Функции в состояние не записываются.
- */
+function runNativeFireSupport(state, underFire, sink, terrainEnv) {
+  const fs = state.fireSupport;
+  const activeWork = Boolean(
+    fs && (
+      (fs.missions || []).some((m) => m && m.status !== "completed" && m.status !== "cancelled") ||
+      (fs.smokeScreens?.length ?? 0) > 0 ||
+      (fs.illuminationZones?.length ?? 0) > 0
+    )
+  );
+  if (!activeWork) return { events: [], cbrTracks: [] };
+
+  const cbrTracks = [];
+  try {
+    const res = advanceFireSupportTurn(fs, state.units, {
+      rng: state.rng,
+      turn: state.turn,
+      engineering: state.engineering,
+    });
+    for (const l of res.logEntries || []) {
+      addLog(state, "combat", {
+        category: "огневая поддержка",
+        text: typeof l === "string" ? l : l.text,
+        details: l.details ?? undefined,
+      }, sink);
+    }
+    for (const ev of res.events || []) {
+      if (ev.type !== "salvo") continue;
+      for (const hitU of ev.units || []) {
+        if (hitU?.unitId) underFire.add(hitU.unitId);
+      }
+      const mission = (fs.missions || []).find((m) => m.id === ev.missionId) ?? null;
+      const battery = mission ? getBattery(fs, mission.batteryId) : null;
+      recordAar(state, {
+        type: "artillery_strike",
+        side: battery?.side ?? mission?.side ?? null,
+        unitId: battery?.id ?? null,
+        position: mission?.target ?? null,
+        cause: "Залп ОВгП (" + (battery?.nameRu ?? ev.missionId) + ", " + ev.rounds + " сн.)",
+        effect: "Поражено подразделений: " + (ev.units?.length ?? 0) + ", дымовых завес: " + (ev.smoke?.length ?? 0),
+      });
+      // Передача выстрела в КБР противника (src/sensor_fusion.js).
+      if (battery?.position && mission?.target && (state.cbrRadars?.length ?? 0) > 0) {
+        const bSide = sideGroup(battery.side);
+        for (const radar of state.cbrRadars) {
+          if (!radar || radar.active === false) continue;
+          if (radar.side && bSide && sideGroup(radar.side) === bSide) continue;
+          try {
+            const cbr = trackArtilleryShot(
+              radar,
+              {
+                launchPos: battery.position,
+                impactPos: mission.target,
+                weaponType: battery.assetId ?? "howitzer",
+                turn: state.turn,
+              },
+              { rng: state.rng, env: terrainEnv ? { elevationAt: (a, b) => terrainEnv.elevationAt(a, b) } : undefined, turn: state.turn },
+            );
+            for (const line of cbr.logEntries || []) {
+              addLog(state, "combat", { side: radar.side ?? null, category: "КБР", text: line }, sink);
+            }
+            if (cbr.detected) {
+              const contact = cbr.contact ?? {
+                sourceType: "cbr",
+                side: radar.side ?? null,
+                radarId: cbr.radarId ?? radar.id,
+                position: cbr.estimatedLaunchPos ?? cbr.launchEstimate ?? battery.position,
+                uncertaintyRadiusM: cbr.cepM ?? cbr.errorRadiusM ?? 80,
+                confidence: cbr.confidence ?? 0.85,
+                turn: state.turn,
+                batteryId: battery.id,
+              };
+              cbrTracks.push(contact);
+              try { addSensorContact(state.sensorFusion, contact); } catch { /* ignore */ }
+            }
+          } catch {
+            // Безопасный пропуск.
+          }
+        }
+      }
+    }
+    return { events: res.events || [], cbrTracks };
+  } catch (e) {
+    addLog(state, "combat", { category: "огневая поддержка", text: "Ошибка ОВгП: " + (e?.message ?? e) }, sink);
+    return { events: [], cbrTracks: [] };
+  }
+}
+
 function runFireSupport(state, options, sink) {
   if (!Array.isArray(state.fireSupportQueue)) state.fireSupportQueue = [];
   const queue = state.fireSupportQueue;
@@ -1092,12 +2115,8 @@ function runFireSupport(state, options, sink) {
   return { queued: state.fireSupportQueue.length, resolved, handled: true, events: Array.isArray(res?.events) ? res.events : [] };
 }
 
-// ------------------------------------------------------------------ TCCC
+// ------------------------------------------------------------------ Фаза 6: TCCC (строго 1×), мораль, снабжение, Unit Entity, Победа, AAR
 
-/**
- * Совместимость: старый формат soldier.tccc движка (плоский объект таймлайна с minute/wounds)
- * переносится в формат моста src/tccc_turn_bridge.js (soldier.tccc.casualty).
- */
 function migrateLegacyTccc(s) {
   const t = s.tccc;
   if (!t || typeof t !== "object" || t.casualty || !Array.isArray(t.wounds)) return;
@@ -1116,7 +2135,6 @@ function migrateLegacyTccc(s) {
   if (typeof s.goldenHourElapsedMin !== "number" && typeof flat.minute === "number") s.goldenHourElapsedMin = flat.minute;
 }
 
-/** Зеркалит поля таймлайна моста на верхний уровень soldier.tccc (совместимость прежних читателей). */
 function mirrorTcccFields(s, needs) {
   const c = s.tccc?.casualty;
   if (!c) return;
@@ -1153,6 +2171,14 @@ function phaseTccc(state, sink, options = {}) {
         s.requestedCare = null;
         const ev = { type: "care", soldierId: s.id, unitId: u.id, mode, minute: s.goldenHourElapsedMin ?? 0, goldenHourElapsedMin: s.goldenHourElapsedMin ?? 0 };
         events.push(ev);
+        recordAar(state, {
+          type: "tccc_aid",
+          side: u.side,
+          unitId: u.id,
+          soldierId: s.id,
+          position: u.position,
+          effect: "Оказана помощь TCCC (" + mode + ") бойцу " + (s.shortName ?? s.id),
+        });
       }
       for (const line of r.logEntries || []) {
         addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: line, details: { soldierId: s.id, minute: s.goldenHourElapsedMin ?? 0 } }, sink);
@@ -1162,12 +2188,22 @@ function phaseTccc(state, sink, options = {}) {
     const before = new Map();
     for (const s of u.soldiers || []) if (s) before.set(s.id, Boolean(s.needsCasevac));
 
-    // Единая шкала времени TCCC: мост src/tccc_turn_bridge.js.
+    // Единая шкала времени TCCC: строго 1× за ход через src/tccc_turn_bridge.js!
     const tr = advanceUnitTcccForTurn(u, { turnMinutes: dt, rng: state.rng, turnNumber: state.turn });
     const needSet = new Set(tr.needsCasevac || []);
     for (const ev of tr.events || []) {
       const s = (u.soldiers || []).find((x) => x && x.id === ev.soldierId);
       events.push({ ...ev, unitId: u.id, goldenHourElapsedMin: s?.goldenHourElapsedMin ?? ev.minute ?? null });
+      if (ev.type === "golden_hour_expired" || ev.type === "kia") {
+        recordAar(state, {
+          type: ev.type === "golden_hour_expired" ? "golden_hour_missed" : "casualty",
+          side: u.side,
+          unitId: u.id,
+          soldierId: ev.soldierId ?? null,
+          position: u.position,
+          effect: ev.type === "golden_hour_expired" ? "Истёк золотой час TCCC" : "Гибель раненого бойца от кровопотери/шока",
+        });
+      }
     }
     for (const line of tr.logEntries || []) {
       addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: line }, sink);
@@ -1187,43 +2223,60 @@ function phaseTccc(state, sink, options = {}) {
         const ev = { type: "casevac", soldierId: s.id, unitId: u.id, priority: s.casevacPriority, minute: c.minute, goldenHourElapsedMin: s.goldenHourElapsedMin ?? c.minute, goldenHourRemainingMin: s.goldenHourRemainingMin };
         events.push(ev);
         addLog(state, "tccc", { unitId: u.id, side: u.side, category: "эвакуация", text: (s.shortName ?? s.id) + ": требуется эвакуация CASEVAC (приоритет " + s.casevacPriority + "), с момента ранения " + (s.goldenHourElapsedMin ?? c.minute) + " мин, до конца «золотого часа» " + s.goldenHourRemainingMin + " мин.", details: ev }, sink);
+        recordAar(state, {
+          type: "casevac_requested",
+          side: u.side,
+          unitId: u.id,
+          soldierId: s.id,
+          position: u.position,
+          effect: "Требуется эвакуация CASEVAC (" + s.casevacPriority + ") для " + (s.shortName ?? s.id),
+        });
       }
       mirrorTcccFields(s, needs);
     }
 
-    // Мораль, усталость, снабжение.
+    // Восстановление усталости на месте и подсчёт личного БК.
     if (!unitAlive(u)) continue;
     const live = (u.soldiers || []).filter((s) => s && !soldierDead(s));
-    const casualties = (u.soldiers || []).filter((s) => s && (soldierDead(s) || ["moderate", "severe"].includes(s.statuses?.woundLevel))).length;
-    let moraleDelta = 0;
-    if (u.underFireThisTurn) moraleDelta -= 2;
-    moraleDelta -= Math.max(0, casualties - (u.lastCasualtyCount ?? 0)) * 4;
-    if (!u.underFireThisTurn && !u.movedThisTurn) moraleDelta += 1;
-    u.lastCasualtyCount = casualties;
-    u.morale = r2(clamp((u.morale ?? 100) + moraleDelta, 0, 100));
     for (const s of live) {
-      s.statuses.morale = r2(clamp((s.statuses.morale ?? 100) + moraleDelta, 0, 100));
-      if (!u.movedThisTurn) s.statuses.fatigue = r2(Math.max(0, (s.statuses.fatigue ?? 0) - FATIGUE_RECOVERY_STATIONARY));
+      if (!u.movedThisTurn && s.statuses) s.statuses.fatigue = r2(Math.max(0, (s.statuses.fatigue ?? 0) - FATIGUE_RECOVERY_STATIONARY));
     }
     u.fatigue = r2(unitFatigue(u));
-    if (moraleDelta !== 0) {
-      addLog(state, "tccc", { unitId: u.id, side: u.side, category: "мораль", text: (u.name ?? u.id) + ": мораль " + (moraleDelta > 0 ? "+" : "") + moraleDelta + " → " + u.morale + ".", details: { moraleDelta } });
-    }
-    let ammoLeft = 0; let ammoMax = 0;
+    let ammoLeft = 0;
     for (const s of u.soldiers || []) {
       const store = s?.combat?.ammo;
       if (store && typeof store === "object") for (const k of Object.keys(store)) ammoLeft += store[k];
     }
-    void ammoMax;
     if (ammoLeft || u.ammoRemaining !== undefined) u.ammoRemaining = ammoLeft;
   }
-  // Сводка морали по сторонам + точка расширения морали.
-  const moraleSummary = {};
-  for (const side of ["zsu", "rf"]) {
-    const us = state.units.filter((u) => sideGroup(u.side) === side && unitAlive(u));
-    moraleSummary[side] = us.length ? r2(us.reduce((a, u) => a + (u.morale ?? 100), 0) / us.length) : 0;
+
+  // 6b. Мораль (src/morale.js) + точка расширения options.moraleHook.
+  try {
+    const morRes = updateMorale(state, { turn: state.turn, rng: state.rng, engineering: state.engineering, rules: { suppression: { decayPerTurn: 0 } } });
+    for (const l of morRes?.logEntries || []) {
+      if (Array.isArray(sink)) sink.push({ turn: state.turn, time: state.clock, phase: "tccc", ...l });
+    }
+    for (const r of morRes?.results || []) {
+      if ((r.stateAfter === "pinned" || r.stateAfter === "routed") && r.stateBefore !== r.stateAfter) {
+        const u = findUnit(state, r.unitId);
+        recordAar(state, {
+          type: "morale_break",
+          side: u?.side ?? null,
+          unitId: r.unitId,
+          position: u?.position ?? null,
+          cause: "Падение морали (" + r.moraleBefore + " → " + r.moraleAfter + ")",
+          effect: "Подразделение " + (u?.name ?? r.unitId) + " перешло в состояние «" + r.stateAfter + "»",
+        });
+      }
+    }
+  } catch {
+    const moraleSummary = {};
+    for (const side of ["zsu", "rf"]) {
+      const us = state.units.filter((u) => sideGroup(u.side) === side && unitAlive(u));
+      moraleSummary[side] = us.length ? r2(us.reduce((a, u) => a + (u.morale ?? 100), 0) / us.length) : 0;
+    }
+    state.morale = moraleSummary;
   }
-  state.morale = moraleSummary;
   if (typeof options?.moraleHook === "function") {
     try {
       options.moraleHook(state, { turn: state.turn, rng: state.rng });
@@ -1231,6 +2284,72 @@ function phaseTccc(state, sink, options = {}) {
       addLog(state, "tccc", { category: "мораль", text: "Ошибка обработчика морали: " + (e?.message ?? e) }, sink);
     }
   }
+
+  // 6c. Снабжение и рейсы логистики (src/logistics_economy.js)
+  if (state.logistics && Array.isArray(state.logistics.runs) && state.logistics.runs.length > 0) {
+    try {
+      const logBefore = state.logistics.logEntries?.length ?? 0;
+      stepSupplyRuns(state.logistics, dt, {
+        units: state.units,
+        turn: state.turn,
+        season: soilSeasonFor(state.season),
+      });
+      for (const l of (state.logistics.logEntries || []).slice(logBefore)) {
+        addLog(state, "tccc", { side: l.side ?? null, category: "снабжение", text: l.text, details: l.details }, sink);
+      }
+    } catch {
+      // Безопасный пропуск.
+    }
+  }
+
+  // 6d. 5 шкал Unit Entity (src/unit_entity.js)
+  try {
+    const entities = computeUnitEntities(state.units, {
+      state,
+      turn: state.turn,
+      commsState: state.commsNetwork,
+      engineering: state.engineering,
+      intel: state.intel,
+    });
+    const map = {};
+    for (const e of entities || []) {
+      if (!e?.unitId) continue;
+      map[e.unitId] = deepClone(e);
+      const u = findUnit(state, e.unitId);
+      if (u) u.entityScales = deepClone(e.scales);
+    }
+    state.unitEntities = map;
+  } catch {
+    // Безопасный пропуск.
+  }
+
+  // 6e. Доктринальная победа (src/victory.js)
+  if (state.doctrineConfig) {
+    try {
+      const prevZones = deepClone(state.doctrineState?.zoneHold ?? {});
+      updateDoctrineState(state, state.doctrineConfig);
+      state.victory = evaluateDoctrinalVictory(state, state.doctrineConfig, state.initialUnits);
+      const curZones = state.doctrineState?.zoneHold ?? {};
+      for (const [zid, zh] of Object.entries(curZones)) {
+        if (zh?.capturedBy && prevZones[zid]?.capturedBy !== zh.capturedBy) {
+          addLog(state, "tccc", {
+            side: zh.capturedBy,
+            category: "победа",
+            text: "Ключевая зона «" + zid + "» захвачена стороной " + sideRu(zh.capturedBy) + ".",
+            details: { zoneId: zid, capturedBy: zh.capturedBy },
+          }, sink);
+          recordAar(state, {
+            type: "zone_captured",
+            side: zh.capturedBy,
+            effect: "Захвачена ключевая зона «" + zid + "»",
+          });
+        }
+      }
+    } catch {
+      // Безопасный пропуск.
+    }
+  }
+
   return events;
 }
 
@@ -1246,12 +2365,13 @@ function sevRu(s) { return s === "severe" ? "тяжёлое" : s === "moderate" 
 // ------------------------------------------------------------------ ход
 
 /**
- * Разрешает один ход в фиксированном порядке фаз. Состояние изменяется на месте и остаётся сериализуемым.
- */
-/**
- * Разрешает один ход. options (не сохраняются в состоянии):
- *   fireSupportHook(state, { turn, queue, rng, log }) — огневая поддержка / ОВгП в фазе огня;
- *   moraleHook(state, { turn, rng }) — дополнительный расчёт морали в фазе 6.
+ * Разрешает один ход в фиксированном порядке 6 фаз (Волны A+B+C).
+ * Состояние изменяется на месте и остаётся 100% JSON-сериализуемым.
+ * options (не сохраняются в состоянии):
+ *   fireSupportHook(state, { turn, queue, rng, log }) — дополнительный обработчик очереди ОВгП;
+ *   moraleHook(state, { turn, rng }) — дополнительный расчёт морали в фазе 6;
+ *   terrainEnv — пользовательский DEM-рельеф (по умолчанию Hostomel DEM);
+ *   runAi — принудительно включить/отключить ИИ на этот ход (по умолчанию state.aiEnabled !== false).
  */
 export function resolveTurn(state, options = {}) {
   if (!state || !Array.isArray(state.units)) throw new TypeError("resolveTurn: некорректное состояние");
@@ -1262,20 +2382,22 @@ export function resolveTurn(state, options = {}) {
   if (!Number.isFinite(state.turnDurationMin) || state.turnDurationMin <= 0) state.turnDurationMin = DEFAULT_TURN_MIN;
   if (!Number.isFinite(state.startClockMin)) state.startClockMin = parseClock(state.clock) ?? DEFAULT_START_CLOCK_MIN;
   if (!Number.isFinite(state.simTimeMin)) state.simTimeMin = 0;
+  ensureWaveBCState(state);
   for (const u of state.units) ensureFormation(u);
 
+  const terrainEnv = getTerrainEnv(state, options);
   const resolvingTurn = state.turn;
   const logEntries = [];
   const phases = [];
-  const comms = phaseComms(state, logEntries);
+  const comms = phaseComms(state, logEntries, terrainEnv);
   phases.push({ id: "comms", order: 1, labelRu: "Связь", results: comms });
-  const orders = phaseOrders(state, logEntries);
+  const orders = phaseOrders(state, logEntries, options);
   phases.push({ id: "orders", order: 2, labelRu: "Приказы и SOP", results: orders });
-  const moved = phaseMovement(state, logEntries);
+  const moved = phaseMovement(state, logEntries, terrainEnv, options);
   phases.push({ id: "movement", order: 3, labelRu: "Движение", results: moved });
-  const detection = phaseDetection(state, logEntries);
+  const detection = phaseDetection(state, logEntries, terrainEnv);
   phases.push({ id: "detection", order: 4, labelRu: "Обнаружение", results: detection });
-  const combat = phaseCombat(state, logEntries, options);
+  const combat = phaseCombat(state, logEntries, options, terrainEnv);
   phases.push({ id: "combat", order: 5, labelRu: "Огонь", results: combat });
   const tccc = phaseTccc(state, logEntries, options);
   phases.push({ id: "tccc", order: 6, labelRu: "Медицина TCCC, мораль и снабжение", results: tccc });
@@ -1284,6 +2406,7 @@ export function resolveTurn(state, options = {}) {
   state.simTimeMin += state.turnDurationMin;
   state.clockMin = state.startClockMin + state.simTimeMin;
   state.clock = clockString(state.clockMin);
+
 
   const summary = "Ход " + resolvingTurn + " разрешён: перемещений " + moved.filter((m) => m.movedM > 0).length + ", огневых контактов " + combat.engagements.length + ", событий TCCC " + tccc.length + ".";
   addLog(state, "turn", { category: "ход", text: summary });
@@ -1298,11 +2421,17 @@ export function resolveTurn(state, options = {}) {
     fireSupport: combat.fireSupport,
     suppressionDecay: combat.suppressionDecay,
     tcccEvents: tccc,
+    commsNetwork: state.commsNetwork ? { turn: resolvingTurn, units: Object.keys(state.commsNetwork.units || {}).length } : null,
+    sopDecisions: state.sopDecisions,
+    engineering: state.lastEngineeringTurn ?? null,
+    detectionMeta: state.lastDetectionMeta ?? null,
+    unitEntities: state.unitEntities,
+    victory: state.victory,
+    aarEventsCount: state.aar?.events?.length ?? 0,
     logEntries,
     summary,
   };
   state.lastTurnReport = deepClone(report);
-  void options;
   return report;
 }
 
