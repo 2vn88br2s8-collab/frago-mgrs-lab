@@ -809,6 +809,222 @@ test("Статическая проверка: без DOM, без Math.random, �
   assert.ok(!/from\s+["']node:/.test(src), "модуль не должен зависеть от node:* напрямую");
 });
 
+// ------------------------------------------------------------------ Интеграция CMO (Блоки 1, 3, 4, 5)
+
+import { captureEnemyRadio } from "../src/captured_radio.js";
+import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
+
+const HQ_FAR = offsetMeters(ANCHOR, 0, -12000);
+const HQ_NEAR = offsetMeters(ANCHOR, 0, -300);
+
+function aliveNow(unit) {
+  return unit.soldiers.filter((s) => s.alive !== false && s.statuses?.casualtyStatus !== "dead").length;
+}
+
+test("CMO Блок 3: NOCOMM замораживает unit.knownState, контакты/BDA копятся в офлайн-буфере и выгружаются при восстановлении связи", () => {
+  const st = TE.createGameState({
+    seed: 5,
+    units: contactUnits(),
+    aiEnabled: false,
+    hq: [{ id: "hq_z", side: "zsu", position: { lat: HQ_FAR.lat, lon: HQ_FAR.lon } }],
+  });
+  TE.resolveTurn(st);
+  const z = st.units[0];
+  assert.equal(z.nocomm, true);
+  assert.equal(z.nocommReason, "range");
+  assert.equal(st.units[1].nocomm, false, "у РФ без КП связь неявная — NOCOMM нет");
+  assert.ok(z.knownState && z.knownState.frozen === true);
+  const frozenTurn = z.knownState.lastReportTurn;
+  const frozenAlive = z.knownState.aliveCount;
+  assert.ok(z.offlineIntelBuffer.some((x) => x.kind === "contact" && x.targetId === "r1"), "контакт буферизуется");
+  assert.ok(z.offlineIntelBuffer.some((x) => x.kind === "bda"), "BDA буферизуется");
+  assert.equal((st.sideIntel?.zsu || []).length, 0, "при NOCOMM донесения не попадают в общую разведку стороны");
+  assert.ok((st.sideIntel?.rf || []).length > 0, "сторона со связью получает донесения сразу");
+
+  TE.resolveTurn(st);
+  // Потери, понесённые без связи, не попадают в последний доклад.
+  z.soldiers[0].alive = false;
+  z.soldiers[0].statuses.casualtyStatus = "dead";
+  z.morale = 40;
+  TE.resolveTurn(st);
+  assert.equal(z.knownState.lastReportTurn, frozenTurn, "последний доклад не обновляется при NOCOMM");
+  assert.equal(z.knownState.aliveCount, frozenAlive);
+  assert.equal(z.knownState.morale, 100);
+  assert.ok(aliveNow(z) < frozenAlive, "фактические потери есть, но в докладе не отражены");
+  const buffered = z.offlineIntelBuffer.length;
+  assert.ok(buffered >= 6);
+
+  st.hq[0].position = { lat: HQ_NEAR.lat, lon: HQ_NEAR.lon };
+  const rep = TE.resolveTurn(st);
+  assert.equal(z.nocomm, false);
+  assert.equal(z.nocommReason, null);
+  assert.equal(z.offlineIntelBuffer.length, 0, "буфер выгружен");
+  const delivered = (st.sideIntel?.zsu || []).filter((x) => x.delayedReport === true);
+  assert.equal(delivered.length, buffered, "все отложенные донесения дошли до разведки стороны");
+  assert.equal(z.knownState.frozen, false);
+  assert.equal(z.knownState.lastReportTurn, rep.turn);
+  assert.equal(z.knownState.aliveCount, aliveNow(z), "после восстановления связи доклад отражает фактическую численность");
+  assert.ok(rep.logEntries.some((l) => /офлайн-буфера передано в общую разведку/.test(l.text)), "русская запись о выгрузке буфера");
+  assert.ok(rep.commsCmo && rep.commsCmo.units.some((x) => x.unitId === "z1" && x.flushed === buffered));
+});
+
+test("CMO Блок 3: NOGNSS при глушении GNSS средствами РЭБ", () => {
+  const st = TE.createGameState({ seed: 5, units: isolatedUnits(), aiEnabled: false, ewJammers: [{ id: "j1", typeId: "r340rp_pole21", side: "rf", position: { ...ANCHOR } }] });
+  TE.resolveTurn(st);
+  assert.equal(st.units[0].nognss, true);
+  assert.ok(st.log.some((l) => /NOGNSS/.test(l.text)));
+  const clean = TE.createGameState({ seed: 5, units: isolatedUnits(), aiEnabled: false });
+  TE.resolveTurn(clean);
+  assert.equal(clean.units[0].nognss, false);
+  assert.equal(clean.units[0].nocomm, false);
+});
+
+test("CMO Блок 3: трофейная рация — прослушка пока активна, проверки командира и kill-switch, прекращение после блокировки", () => {
+  const run = (model) => {
+    const st = TE.createGameState({ seed: 5, units: contactUnits(), aiEnabled: false });
+    st.units[0].holdFire = true;
+    st.units[1].holdFire = true;
+    const enemy = { id: "r9", name: "группа противника", side: "rf", position: { ...ANCHOR }, destroyed: true, radioId: model, networkId: "net_rf" };
+    const cs = captureEnemyRadio({ id: "z1", position: { ...ANCHOR } }, enemy, { turn: 0, seed: 3 });
+    assert.equal(cs.status, "active");
+    if (model === "arahis_rf") st.capturedRadios = [cs];
+    else st.units[0].capturedRadio = cs;
+    const timeline = [];
+    for (let i = 0; i < 12; i++) {
+      const rep = TE.resolveTurn(st);
+      const cur = model === "arahis_rf" ? st.capturedRadios[0] : st.units[0].capturedRadio;
+      timeline.push({ turn: rep.turn, status: cur.status, noResponse: cur.noResponseTurns, killReason: cur.killReason, obs: rep.capturedRadioIntel?.[0]?.observations ?? 0 });
+    }
+    return { st, timeline };
+  };
+  const a = run("arahis_rf");
+  const t = run("tyt_dmr_rf");
+  for (const { st, timeline } of [a, t]) {
+    assert.ok(timeline[0].obs > 0, "активная трофейная станция даёт перехват");
+    assert.ok(timeline.some((x) => x.noResponse > 0), "командир противника проверяет связь");
+    const killed = timeline.find((x) => x.status === "killed");
+    assert.ok(killed, "kill-switch / смена ключей срабатывает");
+    for (const x of timeline.filter((y) => y.turn >= killed.turn)) assert.equal(x.obs, 0, "после блокировки прослушка прекращается");
+    const intel = (st.sideIntel?.zsu || []).filter((x) => x.capturedRadioId);
+    assert.equal(intel.length, timeline.filter((x) => x.obs > 0).length);
+    assert.ok(intel.every((x) => x.orbatKnown === true));
+    assert.ok(st.log.some((l) => l.category === "трофейная связь" && /заблокировал|сменил ключи/.test(l.text)), "русское уведомление о блокировке");
+  }
+  const killA = a.timeline.find((x) => x.status === "killed");
+  const killT = t.timeline.find((x) => x.status === "killed");
+  assert.equal(killA.killReason, "remote_kill_switch");
+  assert.equal(killT.killReason, "crypto_rekey");
+  assert.ok(killA.turn < killT.turn, "«Арахис» блокируется быстрее коммерческой TYT");
+});
+
+test("CMO Блок 1: OODA-инициатива — быстрее реагирующее подразделение открывает огонь первым", () => {
+  const st = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
+  st.useOodaInitiative = true;
+  st.units[1].oodaCtx = { baseOodaSec: 4 };
+  TE.setUnitFireTarget(st, "z1", "r1");
+  const rep = TE.resolveTurn(st);
+  const e = rep.engagements.find((x) => x.ooda);
+  assert.ok(e, "результат столкновения содержит ooda");
+  assert.equal(e.ooda.firstShooterId, "r1");
+  assert.ok(e.ooda.advantageSec > 0);
+  assert.equal(e.firstShooterId, "r1");
+  assert.ok(rep.logEntries.some((l) => /Инициатива по циклу OODA: 1-я группа \(РФ\) реагирует быстрее/.test(l.text) && /открывает огонь первым/.test(l.text)));
+
+  const base = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
+  TE.setUnitFireTarget(base, "z1", "r1");
+  const rb = TE.resolveTurn(base);
+  assert.ok(rb.engagements.length >= 1);
+  assert.ok(rb.engagements.every((x) => x.ooda === undefined), "без запроса OODA поведение прежнее");
+});
+
+test("CMO Блок 4: weapons_hold блокирует самостоятельный огонь без прямого приказа", () => {
+  const st = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
+  st.units[0].doctrine = { roe: "weapons_hold" };
+  st.units[1].doctrine = { roe: "weapons_hold" };
+  const rep = TE.resolveTurn(st);
+  assert.equal(rep.engagements.length, 0, "ЗСУ с weapons_hold не открывает огонь самостоятельно");
+  assert.ok(rep.phases[4].results.roeHolds.some((x) => x.unitId === "z1" && x.roeMode === "weapons_hold"));
+  assert.ok(rep.logEntries.some((l) => l.category === "ROE" && /weapons_hold|прямой приказ/.test(l.text)));
+  assert.equal(TE.setUnitFireTarget(st, "z1", "r1").ok, true);
+  let fired = false;
+  for (let i = 0; i < 3 && !fired; i++) {
+    const r = TE.resolveTurn(st);
+    fired = r.engagements.some((x) => x.attackerId === "z1" && x.shots > 0);
+  }
+  assert.ok(fired, "по прямому приказу огонь разрешён");
+});
+
+test("CMO Блок 4: EMCON даёт NOCOMM с причиной emcon и автоматически снимается под огнём", () => {
+  const st = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
+  st.doctrines = { zsu: { emcon: { radio: false } } };
+  const rep = TE.resolveTurn(st);
+  const z = st.units[0];
+  const cmo = rep.commsCmo.units.find((x) => x.unitId === "z1");
+  assert.equal(cmo.nocomm, true);
+  assert.equal(cmo.nocommReason, "emcon");
+  assert.equal(st.units[1].nocomm, false, "у РФ EMCON не задан");
+  assert.ok(rep.engagements.length >= 1, "огневой контакт состоялся");
+  assert.equal(z.underFireThisTurn, true);
+  assert.equal(z.emconState.emconBroken, true, "EMCON снят под огнём");
+  assert.equal(z.emconState.radioActive, true);
+  assert.ok(st.log.some((l) => l.category === "EMCON" && /Авто-снятие EMCON под огнём/.test(l.text)));
+  const rep2 = TE.resolveTurn(st);
+  const cmo2 = rep2.commsCmo.units.find((x) => x.unitId === "z1");
+  assert.equal(cmo2.nocomm, false, "после снятия EMCON связь снова есть");
+
+  // Без огневого контакта радиомолчание сохраняется.
+  const quiet = TE.createGameState({ seed: 17, units: isolatedUnits(), aiEnabled: false });
+  quiet.doctrines = { zsu: { emcon: { radio: false } } };
+  TE.resolveTurn(quiet);
+  TE.resolveTurn(quiet);
+  assert.equal(quiet.units[0].nocomm, true);
+  assert.equal(quiet.units[0].nocommReason, "emcon");
+});
+
+test("CMO Блок 5: вторичный пожар техники шагает каждый ход детерминированно с русским журналом", () => {
+  const mk = () => {
+    const st = TE.createGameState({ seed: 17, units: isolatedUnits(), aiEnabled: false });
+    st.units[0].damageState = createVehicleDamageState({ id: "bmp1", name: "БМП-1", hullHp: 60, fire: { active: true, intensity: 60 } });
+    st.units[1].vehicle = { name: "БТР", firefighting: false, damageState: createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 80, fire: { active: true, intensity: 50 } }) };
+    return st;
+  };
+  const a = mk();
+  const b = mk();
+  const hull0 = a.units[0].damageState.hullHp;
+  for (let i = 0; i < 3; i++) {
+    const ra = TE.resolveTurn(a);
+    TE.resolveTurn(b);
+    const vf = ra.phases[4].results.vehicleFires;
+    assert.equal(vf.length, 2, "обе горящие машины (unit.damageState и unit.vehicle.damageState) шагают");
+    assert.equal(a.units[0].damageState.fire.turnsBurning, i + 1);
+  }
+  assert.ok(a.units[0].damageState.hullHp < hull0, "пожар наносит урон корпусу");
+  assert.equal(JSON.stringify(TE.serializeGameState(a)), JSON.stringify(TE.serializeGameState(b)), "детерминизм пожара");
+  assert.ok(a.log.some((l) => l.category === "пожар техники" && /горит/.test(l.text)));
+  JSON.parse(JSON.stringify(TE.serializeGameState(a)));
+
+  // Уничтожение пожаром.
+  const d = TE.createGameState({ seed: 3, units: isolatedUnits(), aiEnabled: false });
+  d.units[0].damageState = createVehicleDamageState({ id: "bmp2", name: "БМП-2", hullHp: 4, fire: { active: true, intensity: 95 } });
+  d.units[0].firefighting = false;
+  for (let i = 0; i < 3 && !d.units[0].destroyed; i++) TE.resolveTurn(d);
+  assert.equal(d.units[0].damageState.destroyed, true);
+  assert.equal(d.units[0].destroyed, true);
+  assert.ok(d.log.some((l) => /уничтожена пожаром/.test(l.text)));
+});
+
+test("CMO: JSON round-trip состояния с интеграционными полями", () => {
+  const st = TE.createGameState({ seed: 9, units: contactUnits(), aiEnabled: false, hq: [{ id: "hq_z", side: "zsu", position: { lat: HQ_FAR.lat, lon: HQ_FAR.lon } }] });
+  st.doctrines = { rf: { roe: "weapons_tight" } };
+  TE.resolveTurn(st);
+  const json = JSON.stringify(TE.serializeGameState(st));
+  const back = JSON.parse(json);
+  assert.equal(JSON.stringify(back.units[0].knownState), JSON.stringify(st.units[0].knownState));
+  assert.equal(JSON.stringify(back.units[0].offlineIntelBuffer), JSON.stringify(st.units[0].offlineIntelBuffer));
+  const rep = TE.resolveTurn(back);
+  assert.ok(rep.turn >= 2);
+});
+
 console.log("\n" + passed + " passed, " + failed + " failed");
 if (failures.length) {
   console.log(failures.join("\n"));
