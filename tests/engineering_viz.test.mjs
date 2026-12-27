@@ -205,7 +205,7 @@ test("Legacy-фортификация без линии: короткий отр
   const s2 = V.buildEngineeringOverlaySpec(view, opts);
   assert.equal(s2.items.length, 1);
   assert.equal(s2.items[0].type, "standing_trench");
-  assert.equal(s2.items[0].synthesizedLine, true);
+  assert.equal(s2.items[0].synthesizedLine, false, "src/engineering.js теперь сам генерирует полилинию fort.line");
   assert.ok(s2.items[0].lengthPx > 0);
   const { ctx, ops } = createMockCanvas();
   V.drawEngineeringOnCanvas(ctx, s2, opts);
