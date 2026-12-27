@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import * as TE from "../src/turn_engine.js";
 import * as SH from "../src/save_history.js";
+import { planManeuverRoute } from "../src/maneuver_modes.js";
 import { offsetMeters, distanceMeters } from "../src/mgrs.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment } from "../src/soldier_model.js";
 import { describePosition } from "../src/mgrs.js";
@@ -151,7 +152,11 @@ test("Движение: маршрут через findPath, позиция, MGRS
   assert.ok(res.moved > 100, "подразделение должно пройти заметное расстояние, пройдено " + res.moved);
   assert.ok(res.eta0 > 0 && res.turns0 >= 1);
   assert.notEqual(res.u.mgrs, undefined);
-  for (const d of res.soldierMoved) assert.ok(Math.abs(d - res.moved) < 2, "боец должен сместиться вместе с отделением: " + d + " vs " + res.moved);
+  // Мировые позиции бойцов задаёт единая модель (updateSoldiersWorldPositions): строй перестраивается
+// по боевому порядку режима, поэтому смещение отдельного бойца может отличаться от смещения отряда,
+// но все живые бойцы остаются в строю вокруг новой позиции отделения.
+assert.ok(res.soldierMoved.some((d) => d > 100), "бойцы должны переместиться вместе с отделением");
+  for (const s of res.u.soldiers) assert.ok(distanceMeters(s.position, res.u.position) < 80, "боец " + s.id + " вне строя отделения после движения");
   for (const s of res.u.soldiers) assert.equal(typeof s.position.mgrs, "string");
   assert.ok(res.u.route.remainingM < 4000);
   assert.ok(res.u.etaMin < res.eta0, "ETA должен уменьшаться");
@@ -170,7 +175,8 @@ test("Режимы манёвра: разные дистанция, устало
   assert.ok(out.withdraw.moved > out.contact.moved, "withdraw быстрее contact");
   assert.ok(out.contact.moved > out.stealth.moved, "contact быстрее stealth");
   assert.ok(out.fast.fatigue > out.contact.fatigue, "fast утомляет сильнее contact");
-  assert.ok(out.assault.fatigue > out.fast.fatigue * 0.9, "assault утомляет сильно");
+  // В единой модели штурм медленнее быстрого марша, поэтому сравниваем усталость на километр пути.
+  assert.ok(out.assault.fatigue / out.assault.moved > out.fast.fatigue / out.fast.moved, "штурм утомляет сильнее на километр пути");
   assert.ok(out.stealth.fatigue < out.contact.fatigue, "stealth утомляет меньше");
   assert.ok(out.fast.eta < out.stealth.eta, "ETA fast меньше ETA stealth");
   assert.ok(TE.MANEUVER_MODES.stealth.coverBonus > TE.MANEUVER_MODES.fast.coverBonus);
@@ -424,6 +430,69 @@ test("Точки расширения: персональное укрытие c
   assert.equal(typeof st.morale.zsu, "number");
   const store = SH.createHistoryStore(st, { seed: 5 });
   assert.ok(SH.exportSaveJson(store).includes("fireSupportQueue"));
+});
+
+
+test("Единая модель движения: ETA setUnitRoute и дистанция resolveTurn совпадают с planManeuverRoute (в т.ч. весенняя распутица + contact)", () => {
+  const rows = [];
+  for (const season of ["summer", "spring", "winter"]) {
+    for (const mode of TE.MANEUVER_MODE_IDS) {
+      const st = TE.createGameState({ seed: 9, units: isolatedUnits(), season });
+      const u = st.units[0];
+      const goal = offsetMeters(u.position, 0, 4000);
+      const plan = planManeuverRoute(u, goal, mode, { season: TE.soilSeasonFor(season) });
+      assert.ok(plan.found);
+      const r = TE.setUnitRoute(st, "z1", goal, { maneuverMode: mode });
+      assert.ok(r.ok, r.error);
+      assert.ok(Math.abs(r.etaMin - plan.etaMinutes) <= 0.1, season + "/" + mode + ": ETA движка " + r.etaMin + " vs план " + plan.etaMinutes);
+      const before = { ...u.position };
+      TE.resolveTurn(st);
+      const moved = distanceMeters(before, u.position);
+      const predicted = Math.min(plan.distanceM, plan.effectiveSpeedMps * st.turnDurationMin * 60);
+      rows.push(season + "/" + mode + ": план " + predicted.toFixed(1) + " м, ход " + moved.toFixed(1) + " м, ETA " + r.etaMin + "/" + plan.etaMinutes.toFixed(1));
+      assert.ok(Math.abs(moved - predicted) < 0.5, season + "/" + mode + ": пройдено " + moved + " м, план предсказывал " + predicted + " м");
+      assert.equal(u.lastMove.model, "maneuver_modes");
+      assert.ok(Math.abs(u.etaMin - (plan.etaMinutes - st.turnDurationMin)) <= 0.15, "остаток ETA");
+    }
+  }
+  console.log("        " + rows.join("\n        "));
+  assert.ok(rows.some((x) => x.startsWith("spring/contact")));
+});
+
+test("Единая шкала времени TCCC: минуты в журнале и tcccEvents совпадают с soldier.goldenHourElapsedMin", () => {
+  const st = TE.createGameState({ seed: 8, units: isolatedUnits() });
+  const s = st.units[0].soldiers.find((x) => !x.isPlatoonMedic && x.billetId === "rifleman") ?? st.units[0].soldiers[1];
+  inflictWound(s, { severity: "moderate", location: "leg" });
+  let checkedLogs = 0;
+  let checkedEvents = 0;
+  const trace = [];
+  for (let i = 0; i < 8; i++) {
+    const rep = TE.resolveTurn(st);
+    const golden = s.goldenHourElapsedMin;
+    trace.push(golden);
+    assert.equal(s.tccc.minute, golden, "зеркало soldier.tccc.minute");
+    assert.ok(s.tccc.casualty && s.tccc.casualty.minute === golden, "таймлайн хранится в формате моста");
+    for (const e of rep.tcccEvents) {
+      if (e.soldierId !== s.id || typeof e.minute !== "number") continue;
+      if (e.type === "kia") { assert.ok(e.minute <= golden); continue; }
+      assert.equal(e.minute, golden, "tcccEvents." + e.type);
+      assert.equal(e.goldenHourElapsedMin, golden);
+      checkedEvents += 1;
+    }
+    for (const l of rep.logEntries) {
+      if (l.phase !== "tccc" || !l.text.includes(s.shortName)) continue;
+      const m = /с момента ранения (\d+) мин|(\d+) мин с момента ранения/.exec(l.text);
+      if (!m) continue;
+      const logged = Number(m[1] ?? m[2]);
+      if (/^Гибель/.test(l.text)) { assert.ok(logged <= golden); continue; }
+      assert.equal(logged, golden, "журнал: " + l.text);
+      checkedLogs += 1;
+    }
+  }
+  console.log("        goldenHourElapsedMin по ходам: " + trace.join(", ") + "; сверено записей журнала " + checkedLogs + ", событий " + checkedEvents);
+  assert.deepEqual(trace.slice(0, 5), [10, 20, 30, 40, 50]);
+  assert.ok(checkedLogs >= 2, "в журнале должны быть записи с минутами");
+  assert.ok(checkedEvents >= 5);
 });
 
 test("Статическая проверка: без DOM, без Math.random, без запрещённой аббревиатуры", () => {

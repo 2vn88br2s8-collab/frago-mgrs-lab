@@ -12,8 +12,12 @@
 
 import { createRng } from "./rng.js";
 import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
-import { findPath } from "./mgrs_pathfinding.js";
-import { getSoilAtLatLon } from "./theater_soil_map.js";
+import {
+  MANEUVER_MODES as MANEUVER_MODE_MODEL,
+  planManeuverRoute,
+  stepUnitAlongRoute,
+  updateSoldiersWorldPositions,
+} from "./maneuver_modes.js";
 import { computeLineOfSight } from "./physical_los.js";
 import { generatePlatoon, refreshSoldierMedicalState } from "./soldier_model.js";
 import {
@@ -24,13 +28,8 @@ import {
   SUPPRESSION_FIRE_THRESHOLD,
   MORALE_BREAK_THRESHOLD,
 } from "./squad_combat.js";
-import {
-  createCasualty,
-  advanceTo,
-  applyCare,
-  createTimelineClsBag,
-  GOLDEN_HOUR_MIN,
-} from "./tccc_timeline.js";
+import { GOLDEN_HOUR_MIN } from "./tccc_timeline.js";
+import { advanceUnitTcccForTurn, applySoldierTcccCare } from "./tccc_turn_bridge.js";
 
 export const TURN_ENGINE_VERSION = "1.0.0";
 
@@ -310,36 +309,27 @@ function moverClass(unit) {
   return "tracked";
 }
 
-function soilFactorAt(state, pos, unit) {
-  const season = soilSeasonFor(state.season);
-  const cls = moverClass(unit);
-  try {
-    const soil = getSoilAtLatLon(pos.lat, pos.lon);
-    const f = soil?.trafficability?.[season]?.[cls];
-    return { factor: typeof f === "number" && f > 0 ? f : 1, soilClass: soil?.soilClass ?? null, soilClassRu: soil?.soilClassRu ?? null, season, mover: cls };
-  } catch {
-    return { factor: 1, soilClass: null, soilClassRu: null, season, mover: cls };
+/**
+ * Окружение для единой модели манёвра (src/maneuver_modes.js): сцена/препятствия,
+ * сезон грунта, погода/состояние грунта и параметры маршрутизации из state.
+ * Сезон приводится через soilSeasonFor, чтобы «spring»/«autumn» означали распутицу.
+ */
+function maneuverEnv(state, extra = {}) {
+  const env = { ...sceneForPath(state) };
+  const sc = state.scene && typeof state.scene === "object" ? state.scene : {};
+  for (const k of ["bridges", "fords", "levelCrossings", "bounds", "cellM", "gait", "roadClass", "onRoad"]) {
+    if (sc[k] !== undefined) env[k] = sc[k];
   }
+  env.season = soilSeasonFor(state.season);
+  if (state.weather !== undefined && state.weather !== null) env.weather = state.weather;
+  if (state.ground !== undefined && state.ground !== null) env.ground = state.ground;
+  if (state.groundState !== undefined && state.groundState !== null) env.groundState = state.groundState;
+  if (state.maneuverEnv && typeof state.maneuverEnv === "object") Object.assign(env, state.maneuverEnv);
+  return { ...env, ...extra };
 }
 
 function modeOf(unit) {
   return MANEUVER_MODES[unit?.maneuverMode] ?? MANEUVER_MODES.contact;
-}
-
-function baseSpeedMps(unit) {
-  const cls = moverClass(unit);
-  if (cls === "infantry") return 1.26;
-  if (cls === "wheeled") return 8.3;
-  return 7.3;
-}
-
-function effectiveSpeedMps(state, unit, pos) {
-  const mode = modeOf(unit);
-  const soil = soilFactorAt(state, pos ?? unit.position, unit);
-  const fatigue = unitFatigue(unit);
-  const fatigueFactor = clamp(1 - fatigue / 250, 0.6, 1);
-  const speed = baseSpeedMps(unit) * mode.speedMul * soil.factor * fatigueFactor;
-  return { speedMps: Math.max(0.05, speed), soil, mode };
 }
 
 function unitFatigue(unit) {
@@ -536,7 +526,7 @@ export function setUnitOrder(state, unitId, order, options = {}) {
     source: "player",
   };
   if (u.route && o.maneuverMode) {
-    u.route.maneuverMode = o.maneuverMode;
+    // recomputeEta сам перепланирует остаток, если route.maneuverMode отличается от нового режима.
     recomputeEta(state, u);
   }
   addLog(state, "command", {
@@ -581,54 +571,78 @@ function sceneForPath(state) {
   return out;
 }
 
-function profileForUnit(unit) {
-  return vehicleProfileOf(unit) ?? "soldier";
-}
-
-/** Строит маршрут по точкам через findPath (с учётом препятствий сцены). */
-function buildRoutePath(state, unit, waypointPositions) {
-  const pts = [];
-  let cur = unit.position;
+/**
+ * Строит маршрут через единую модель src/maneuver_modes.js (planManeuverRoute) по цепочке точек.
+ * Возвращает объект маршрута модели (points, distanceM, etaSec, fuelLiters, fatigueDelta, soilFactor...).
+ */
+function buildManeuverRoute(state, unit, waypointPositions, mode) {
+  const env = maneuverEnv(state);
   const legs = [];
+  let cur = unit.position;
   for (const wp of waypointPositions) {
-    const res = findPath({ start: cur, goal: wp, profileId: profileForUnit(unit), ...sceneForPath(state) });
-    if (!res.found || !res.waypoints?.length) {
-      return { found: false, reason: res.reason ?? "маршрут не найден" };
-    }
-    const leg = res.waypoints.map((w) => ({ lat: w.lat, lon: w.lon, mgrs: w.mgrs, eastingM: w.eastingM, northingM: w.northingM }));
-    if (pts.length) leg.shift();
-    pts.push(...leg);
-    legs.push({ distanceM: res.totalDistanceM, timeS: res.totalTimeS });
+    const plan = planManeuverRoute({ ...unit, position: cur }, wp, mode, env);
+    if (!plan.found || !plan.points?.length) return { found: false, reason: plan.reason ?? "маршрут не найден" };
+    legs.push(plan);
     cur = wp;
   }
-  return { found: true, points: pts, legs };
+  const first = legs[0];
+  if (legs.length === 1) return { found: true, route: first };
+  const points = [];
+  for (const leg of legs) {
+    const pts = leg.points;
+    points.push(...(points.length ? pts.slice(1) : pts));
+  }
+  const sum = (k) => legs.reduce((acc, l) => acc + (Number(l[k]) || 0), 0);
+  const distanceM = sum("distanceM");
+  const etaSec = sum("etaSec");
+  const route = {
+    ...first,
+    points,
+    distanceM,
+    etaSec,
+    etaMinutes: etaSec / 60,
+    fuelLiters: sum("fuelLiters"),
+    fatigueDelta: sum("fatigueDelta"),
+    effectiveSpeedMps: etaSec > 0 ? distanceM / etaSec : 0,
+    legs: legs.map((l) => ({ distanceM: l.distanceM, etaSec: l.etaSec })),
+  };
+  return { found: true, route };
 }
 
-function pathLengthM(points, fromIdx = 0, fromPos = null) {
-  let total = 0;
-  let prev = fromPos ? utmOf(fromPos) : null;
-  for (let i = fromIdx; i < points.length; i++) {
-    const p = utmOf(points[i]);
-    if (prev) total += Math.hypot(p.e - prev.e, p.n - prev.n);
-    prev = p;
-  }
-  return total;
+function remainingWaypoints(route) {
+  const wps = Array.isArray(route.waypoints) ? route.waypoints : [];
+  const done = route.waypointsReached ?? 0;
+  return wps.slice(done);
+}
+
+/** Перепланирует остаток маршрута (например, после смены режима манёвра). */
+function replanRemaining(state, unit) {
+  const route = unit.route;
+  if (!route) return;
+  const rest = remainingWaypoints(route);
+  if (!rest.length) return;
+  const built = buildManeuverRoute(state, unit, rest, unit.maneuverMode);
+  if (!built.found) return;
+  route.maneuverRoute = built.route;
+  route.points = built.route.points;
+  route.maneuverMode = unit.maneuverMode;
 }
 
 function recomputeEta(state, unit) {
   const route = unit.route;
-  if (!route || !Array.isArray(route.points) || route.nextIndex >= route.points.length) {
+  if (!route || !route.maneuverRoute) {
     unit.etaMin = 0;
     unit.etaTurns = 0;
     if (route) { route.remainingM = 0; route.etaMin = 0; route.etaTurns = 0; }
     return;
   }
-  const remaining = pathLengthM(route.points, route.nextIndex, unit.position);
-  const { speedMps } = effectiveSpeedMps(state, unit, unit.position);
-  const etaMin = remaining / speedMps / 60;
-  route.remainingM = r1(remaining);
+  if (route.maneuverMode !== unit.maneuverMode) replanRemaining(state, unit);
+  const mr = route.maneuverRoute;
+  const etaMin = Number.isFinite(mr.etaMinutes) ? mr.etaMinutes : (mr.etaSec ?? 0) / 60;
+  route.remainingM = r1(mr.distanceM ?? 0);
   route.etaMin = r1(etaMin);
   route.etaTurns = Math.ceil(etaMin / state.turnDurationMin - 1e-9);
+  route.points = mr.points;
   unit.etaMin = route.etaMin;
   unit.etaTurns = route.etaTurns;
 }
@@ -652,25 +666,26 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
   }
   const mode = options.maneuverMode ?? options.mode ?? null;
   if (mode !== null && !MANEUVER_MODES[mode]) return { ok: false, unitId, error: "Неизвестный режим манёвра: " + mode };
-  const built = buildRoutePath(state, u, wps);
+  const planMode = mode ?? u.maneuverMode ?? "contact";
+  const built = buildManeuverRoute(state, u, wps, planMode);
   if (!built.found) return { ok: false, unitId, error: "Маршрут невозможен: " + built.reason };
   if (mode) u.maneuverMode = mode;
+  const mr = built.route;
   u.route = {
     waypoints: wps.map((p) => ({ lat: p.lat, lon: p.lon, mgrs: p.mgrs })),
-    points: built.points,
-    nextIndex: built.points.length > 1 ? 1 : built.points.length,
+    waypointsReached: 0,
+    points: mr.points,
+    nextIndex: 0,
     maneuverMode: u.maneuverMode,
-    totalM: r1(pathLengthM(built.points)),
+    maneuverRoute: mr,
+    totalM: r1(mr.distanceM),
     remainingM: 0,
     etaMin: 0,
     etaTurns: 0,
+    plannedSpeedMps: mr.effectiveSpeedMps ?? null,
+    soilFactor: mr.soilFactor ?? null,
     assignedTurn: state.turn,
   };
-  // если первая точка пути совпадает с позицией — nextIndex 1, иначе 0
-  if (built.points.length) {
-    const first = utmOf(built.points[0]); const here = utmOf(u.position);
-    u.route.nextIndex = Math.hypot(first.e - here.e, first.n - here.n) < 0.5 ? 1 : 0;
-  }
   recomputeEta(state, u);
   addLog(state, "command", {
     unitId: u.id, side: u.side, category: "маршрут",
@@ -783,76 +798,95 @@ function phaseOrders(state, sink) {
   return out;
 }
 
-function advanceAlongRoute(unit, budgetM) {
-  const route = unit.route;
-  let pos = utmOf(unit.position);
-  let moved = 0;
-  while (budgetM - moved > 1e-6 && route.nextIndex < route.points.length) {
-    const tgt = utmOf(route.points[route.nextIndex]);
-    const d = Math.hypot(tgt.e - pos.e, tgt.n - pos.n);
-    if (d <= ARRIVAL_EPS_M) { route.nextIndex += 1; continue; }
-    const step = Math.min(d, budgetM - moved);
-    const f = step / d;
-    pos = { e: pos.e + (tgt.e - pos.e) * f, n: pos.n + (tgt.n - pos.n) * f, zone: tgt.zone ?? pos.zone, hemisphere: tgt.hemisphere ?? pos.hemisphere };
-    moved += step;
-    if (d - step <= ARRIVAL_EPS_M) { pos = tgt; route.nextIndex += 1; }
+function syncSoldierPose(s) {
+  const p = s?.position;
+  if (!p || !s.physics?.pose) return;
+  s.physics.pose.lat = p.lat;
+  s.physics.pose.lon = p.lon;
+  s.physics.pose.mgrs = p.mgrs;
+  if (s.physics.pose.utm && p.utm) {
+    s.physics.pose.utm.eastingM = p.utm.eastingM;
+    s.physics.pose.utm.northingM = p.utm.northingM;
   }
-  return { pos: fromUtm(pos.e, pos.n, pos.zone, pos.hemisphere), movedM: moved, arrived: route.nextIndex >= route.points.length };
 }
 
 function phaseMovement(state, sink) {
   const out = [];
-  const dtSec = state.turnDurationMin * 60;
   for (const u of state.units) {
     u.movedThisTurn = false;
-    if (!unitAlive(u) || !u.route || !Array.isArray(u.route.points)) continue;
+    if (!unitAlive(u) || !u.route) continue;
+    // Совместимость со старыми сохранениями: маршрут без объекта модели перепланируется.
+    if (!u.route.maneuverRoute) {
+      const rest = Array.isArray(u.route.waypoints) && u.route.waypoints.length ? u.route.waypoints : null;
+      if (!rest) continue;
+      const built = buildManeuverRoute(state, u, rest, u.maneuverMode ?? "contact");
+      if (!built.found) continue;
+      u.route.maneuverRoute = built.route;
+      u.route.waypointsReached = 0;
+    }
+    if (u.route.maneuverMode !== u.maneuverMode) replanRemaining(state, u);
     if (u.haltedBySop) {
       recomputeEta(state, u);
       out.push({ unitId: u.id, movedM: 0, halted: u.haltedBySop });
       continue;
     }
-    const startPos = posOf(u.position);
-    const { speedMps, soil, mode } = effectiveSpeedMps(state, u, startPos);
-    const budget = speedMps * dtSec;
-    const res = advanceAlongRoute(u, budget);
-    if (res.movedM > 0.01) {
-      setUnitPosition(u, res.pos);
-      placeSoldiersInFormation(u);
-      u.movedThisTurn = true;
+    const mr = u.route.maneuverRoute;
+    const mode = modeOf(u);
+    const before = posOf(u.position);
+    const step = stepUnitAlongRoute(u, mr, state.turnDurationMin, maneuverEnv(state));
+    const after = posOf(u.position);
+    if (after) {
+      u.mgrs = after.mgrs;
+      u.utm = { eastingM: after.eastingM, northingM: after.northingM };
     }
-    const km = res.movedM / 1000;
-    const fatigueAdd = moverClass(u) === "infantry" ? INFANTRY_FATIGUE_PER_KM * km * mode.fatigueMul * (2 - soil.factor) : 0.5 * km * mode.fatigueMul;
-    let fuelL = 0;
-    const cls = moverClass(u);
-    if (cls !== "infantry") {
-      fuelL = VEHICLE_FUEL_L_PER_KM[cls] * km * mode.fuelMul * (2 - soil.factor);
-      u.fuelUsedL = r2((u.fuelUsedL ?? 0) + fuelL);
+    const movedM = before && after ? distanceMeters(before, after) : (step.movedDistanceM ?? 0);
+    if (movedM > 0.01) u.movedThisTurn = true;
+    for (const s of u.soldiers || []) syncSoldierPose(s);
+
+    // Усталость бойцов: прирост из модели манёвра (режим, грунт, погода уже учтены).
+    const fatigueAdd = Number(step.fatigueAdded) || 0;
+    if (fatigueAdd > 0) {
+      for (const s of u.soldiers || []) {
+        if (!s || soldierDead(s) || !s.statuses) continue;
+        s.statuses.fatigue = r2(clamp((s.statuses.fatigue ?? 0) + fatigueAdd, 0, 100));
+      }
     }
-    for (const s of u.soldiers || []) {
-      if (!s || soldierDead(s)) continue;
-      s.statuses.fatigue = r2(clamp((s.statuses.fatigue ?? 0) + fatigueAdd, 0, 100));
-    }
-    u.fatigue = r2(unitFatigue(u));
-    u.lastMove = { movedM: r1(res.movedM), speedMps: r2(speedMps), soilFactor: r2(soil.factor), soilSeason: soil.season, soilClass: soil.soilClass, maneuverMode: mode.id, fatigueAdded: r2(fatigueAdd), fuelL: r2(fuelL) };
-    if (res.arrived) {
+    const fuelL = Number(step.fuelUsedLiters) || 0;
+    if (fuelL > 0) u.fuelUsedL = r2((u.fuelUsedL ?? 0) + fuelL);
+    const speedMps = Number(mr.effectiveSpeedMps) || (mr.etaSec > 0 ? mr.distanceM / mr.etaSec : 0);
+    u.lastMove = {
+      movedM: r1(movedM),
+      speedMps: r2(speedMps),
+      soilFactor: mr.soilFactor ?? null,
+      soilSeason: mr.season ?? soilSeasonFor(state.season),
+      soilClass: mr.soilClass ?? null,
+      groundState: mr.groundState ?? null,
+      maneuverMode: u.maneuverMode,
+      fatigueAdded: r2(fatigueAdd),
+      fuelL: r2(fuelL),
+      model: "maneuver_modes",
+    };
+    if (step.arrived) {
       u.route = null;
       u.etaMin = 0;
       u.etaTurns = 0;
       addLog(state, "movement", {
         unitId: u.id, side: u.side, category: "движение",
-        text: (u.name ?? u.id) + ": пройдено " + Math.round(res.movedM) + " м в режиме «" + mode.labelRu + "», прибыло в " + u.mgrs + ".",
+        text: (u.name ?? u.id) + ": пройдено " + Math.round(movedM) + " м в режиме «" + mode.labelRu + "», прибыло в " + u.mgrs + ".",
         details: { ...u.lastMove, mgrs: u.mgrs },
-      });
+      }, sink);
     } else {
+      u.route.maneuverRoute = step.remainingRoute ?? mr;
       recomputeEta(state, u);
-      const slow = soil.factor < 0.8 ? " Грунт («" + (soil.soilClassRu ?? soil.soilClass) + "», " + soil.season + ") снижает скорость: коэффициент " + r2(soil.factor) + "." : "";
+      const sf = typeof mr.soilFactor === "number" ? mr.soilFactor : 1;
+      const slow = sf < 0.8 ? " Грунт/погода (" + (mr.soilClass ?? "грунт") + ", " + (mr.groundState ?? mr.season ?? "") + ") снижает скорость: коэффициент " + r2(sf) + "." : "";
       addLog(state, "movement", {
         unitId: u.id, side: u.side, category: "движение",
-        text: (u.name ?? u.id) + ": пройдено " + Math.round(res.movedM) + " м в режиме «" + mode.labelRu + "» (" + r2(speedMps) + " м/с), позиция " + u.mgrs + ", осталось " + Math.round(u.route.remainingM) + " м, ETA ≈ " + u.etaMin + " мин (" + u.etaTurns + " ход.)." + slow,
+        text: (u.name ?? u.id) + ": пройдено " + Math.round(movedM) + " м в режиме «" + mode.labelRu + "» (" + r2(speedMps) + " м/с), позиция " + u.mgrs + ", осталось " + Math.round(u.route.remainingM) + " м, ETA ≈ " + u.etaMin + " мин (" + u.etaTurns + " ход.)." + slow,
         details: { ...u.lastMove, remainingM: u.route.remainingM, etaMin: u.etaMin, etaTurns: u.etaTurns },
-      });
+      }, sink);
     }
-    out.push({ unitId: u.id, movedM: r1(res.movedM), arrived: res.arrived, position: { ...u.position }, mgrs: u.mgrs, etaMin: u.etaMin, etaTurns: u.etaTurns, maneuverMode: mode.id, soilFactor: r2(soil.factor) });
+    out.push({ unitId: u.id, movedM: r1(movedM), arrived: Boolean(step.arrived), position: { lat: u.position.lat, lon: u.position.lon }, mgrs: u.mgrs, etaMin: u.etaMin, etaTurns: u.etaTurns, maneuverMode: u.maneuverMode, soilFactor: mr.soilFactor ?? null });
   }
   return out;
 }
@@ -1060,117 +1094,101 @@ function runFireSupport(state, options, sink) {
 
 // ------------------------------------------------------------------ TCCC
 
-function persistCasualty(s, c) {
-  const { soldier, timeline, ...rest } = c;
-  void soldier;
-  s.tccc = deepClone(rest);
-  s.tccc.timelineLength = Array.isArray(timeline) ? timeline.length : 0;
+/**
+ * Совместимость: старый формат soldier.tccc движка (плоский объект таймлайна с minute/wounds)
+ * переносится в формат моста src/tccc_turn_bridge.js (soldier.tccc.casualty).
+ */
+function migrateLegacyTccc(s) {
+  const t = s.tccc;
+  if (!t || typeof t !== "object" || t.casualty || !Array.isArray(t.wounds)) return;
+  const { timelineLength, stabilized, needsCasevac, ...flat } = t;
+  void timelineLength; void stabilized; void needsCasevac;
+  s.tccc = {
+    version: 1,
+    casualty: deepClone(flat),
+    casevac: null,
+    goldenHourWarningLogged: false,
+    goldenHourExpiredLogged: false,
+    partialAssistWasActive: false,
+    lastTurnNumber: null,
+    lastTurnMinutes: null,
+  };
+  if (typeof s.goldenHourElapsedMin !== "number" && typeof flat.minute === "number") s.goldenHourElapsedMin = flat.minute;
 }
 
-function restoreCasualty(s) {
-  const saved = s.tccc;
-  if (!saved) return createCasualty({ id: s.id, soldier: s });
-  const c = createCasualty({ id: s.id, soldier: s, wounds: deepClone(saved.wounds ?? []) });
-  for (const k of ["minute", "bloodLoss", "shock", "alive", "diedAtMin", "deathCause", "evacuated", "evacuatedAtMin", "evacOutcome", "ifakUsesLeft", "fluidStabilized"]) {
-    if (saved[k] !== undefined) c[k] = deepClone(saved[k]);
-  }
-  if (saved.partialAssist) c.partialAssist = deepClone(saved.partialAssist);
-  if (Array.isArray(saved.aidEvents)) c.aidEvents = deepClone(saved.aidEvents);
-  // Новые ранения, полученные после прошлого тика.
-  const known = new Set(c.wounds.map((w) => w.id));
-  for (const w of s.statuses?.wounds || []) {
-    if (!known.has(w.id)) {
-      c.wounds.push({ id: w.id, initialSeverity: w.severity, severity: w.severity, location: w.location ?? "leg", inflictedAtMin: c.minute, ifakApplied: Boolean(w.ifakApplied), ifakMode: null, ifakAtMin: null, clsApplied: Boolean(w.clsApplied), clsAtMin: null, aidReceived: Boolean(w.ifakApplied || w.clsApplied), bleedingControlled: Boolean(w.ifakApplied || w.clsApplied) });
-    }
-  }
-  // Помощь, оказанная извне между тиками (UI).
-  for (const w of c.wounds) {
-    const sw = (s.statuses?.wounds || []).find((x) => x.id === w.id);
-    if (!sw) continue;
-    if (sw.ifakApplied && !w.ifakApplied) { w.ifakApplied = true; w.ifakMode = "buddy_aid"; w.aidReceived = true; w.bleedingControlled = true; }
-    if (sw.clsApplied && !w.clsApplied) { w.clsApplied = true; w.aidReceived = true; w.bleedingControlled = true; }
-  }
-  return c;
-}
-
-function medicFor(state, unit) {
-  const pool = [];
-  for (const u of state.units) if (sideGroup(u.side) === sideGroup(unit.side)) for (const s of u.soldiers || []) pool.push({ s, u });
-  const own = pool.find(({ s, u }) => u === unit && s.isPlatoonMedic && !soldierDead(s) && (s.equipment?.clsBag?.chargesRemaining ?? 0) > 0);
-  if (own) return own.s;
-  return null;
+/** Зеркалит поля таймлайна моста на верхний уровень soldier.tccc (совместимость прежних читателей). */
+function mirrorTcccFields(s, needs) {
+  const c = s.tccc?.casualty;
+  if (!c) return;
+  const aided = (c.wounds || []).some((w) => w.ifakApplied || w.clsApplied);
+  const stabilized = aided && (c.wounds || []).every((w) => w.bleedingControlled || w.clsApplied);
+  s.tccc.minute = c.minute;
+  s.tccc.bloodLoss = c.bloodLoss;
+  s.tccc.shock = c.shock;
+  s.tccc.alive = c.alive;
+  s.tccc.wounds = deepClone(c.wounds || []);
+  s.tccc.stabilized = Boolean(stabilized);
+  s.tccc.needsCasevac = Boolean(needs);
+  s.tccc.goldenHourElapsedMin = s.goldenHourElapsedMin ?? c.minute;
 }
 
 function phaseTccc(state, sink, options = {}) {
   const events = [];
   const dt = state.turnDurationMin;
   for (const u of state.units) {
+    // Помощь по явному запросу (requestedCare) — через мост, до продвижения времени.
     for (const s of u.soldiers || []) {
       if (!s) continue;
-      const wounds = s.statuses?.wounds || [];
-      if (!wounds.length && !s.tccc) continue;
-      if (soldierDead(s) && s.tccc && s.tccc.alive === false) continue;
-      const c = restoreCasualty(s);
-      const sevBefore = c.wounds.length ? worstOf(c) : null;
-      const bloodBefore = c.bloodLoss;
-      // Помощь: по явному запросу (requestedCare) — само-/взаимопомощь IFAK или CLS медика.
+      migrateLegacyTccc(s);
       const want = s.requestedCare ?? null;
-      if (want && c.alive && !c.evacuated) {
-        const untreated = c.wounds.find((w) => (want === "cls_bag" ? !w.clsApplied : !w.ifakApplied));
-        if (untreated) {
-          let r;
-          if (want === "cls_bag") {
-            const medic = medicFor(state, u);
-            r = medic ? applyCare(c, { mode: "cls_bag", woundId: untreated.id, rng: state.rng, clsBag: createTimelineClsBag(medic.equipment.clsBag), provider: medic }) : { ok: false, reason: "нет медика с CLS bag" };
-          } else {
-            r = applyCare(c, { mode: want === "self_aid" ? "self_aid" : "buddy_aid", woundId: untreated.id, rng: state.rng });
-          }
-          if (r.ok) {
-            s.requestedCare = null;
-            const ev = { type: "care", soldierId: s.id, unitId: u.id, mode: want, woundId: untreated.id };
-            events.push(ev);
-            addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: (s.shortName ?? s.id) + ": оказана помощь (" + (want === "cls_bag" ? "CLS bag медика" : want === "self_aid" ? "самопомощь IFAK" : "взаимопомощь IFAK") + "), кровотечение остановлено.", details: ev });
-          }
-        }
+      if (!want) continue;
+      const mode = want === "cls_bag" ? "cls_bag" : want === "self_aid" ? "self_aid" : "buddy_aid";
+      let r;
+      try {
+        r = applySoldierTcccCare(u, s.id, { mode, rng: state.rng, turnNumber: state.turn });
+      } catch (e) {
+        r = { ok: false, reason: String(e?.message ?? e), logEntries: [] };
       }
-      const target = c.minute + dt;
-      advanceTo(c, target, state.rng);
-      const sevAfter = c.wounds.length ? worstOf(c) : null;
-      if (!c.alive) {
-        s.alive = false;
-        s.statuses.consciousness = "dead";
-        s.statuses.casualtyStatus = "dead";
-        const ev = { type: "died", soldierId: s.id, unitId: u.id, minute: c.diedAtMin, cause: c.deathCause };
+      if (r.ok) {
+        s.requestedCare = null;
+        const ev = { type: "care", soldierId: s.id, unitId: u.id, mode, minute: s.goldenHourElapsedMin ?? 0, goldenHourElapsedMin: s.goldenHourElapsedMin ?? 0 };
         events.push(ev);
-        addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: (s.shortName ?? s.id) + " погиб от потери крови (минута " + c.diedAtMin + " после ранения).", details: ev });
-      } else if (sevBefore && sevAfter && sevAfter !== sevBefore) {
-        const ev = { type: "worsened", soldierId: s.id, unitId: u.id, from: sevBefore, to: sevAfter, minute: c.minute };
-        events.push(ev);
-        addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: (s.shortName ?? s.id) + ": состояние ухудшилось " + sevRu(sevBefore) + " → " + sevRu(sevAfter) + " (минута " + c.minute + ", кровопотеря " + r2(c.bloodLoss) + ").", details: ev });
-      } else if (c.alive && c.bloodLoss > bloodBefore + 1e-9) {
-        events.push({ type: "bleeding", soldierId: s.id, unitId: u.id, bloodLoss: r3(c.bloodLoss), minute: c.minute });
       }
-      const aided = c.wounds.some((w) => w.ifakApplied || w.clsApplied);
-      const stabilized = aided && c.wounds.every((w) => w.bleedingControlled || w.clsApplied);
-      const needs = c.alive && !c.evacuated && c.wounds.length > 0 && (sevAfter === "severe" || sevAfter === "moderate" || c.bloodLoss >= CASEVAC_BLOOD_LOSS || c.minute >= GOLDEN_HOUR_MIN || !stabilized);
-      const wasNeeded = Boolean(s.needsCasevac);
-      s.needsCasevac = Boolean(needs);
-      s.casevacPriority = !needs ? null : sevAfter === "severe" || c.bloodLoss >= CASEVAC_BLOOD_LOSS ? "urgent" : sevAfter === "moderate" ? "priority" : "routine";
-      s.statuses.evacRequired = Boolean(needs) || Boolean(s.statuses.evacRequired && c.alive);
+      for (const line of r.logEntries || []) {
+        addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: line, details: { soldierId: s.id, minute: s.goldenHourElapsedMin ?? 0 } }, sink);
+      }
+    }
+
+    const before = new Map();
+    for (const s of u.soldiers || []) if (s) before.set(s.id, Boolean(s.needsCasevac));
+
+    // Единая шкала времени TCCC: мост src/tccc_turn_bridge.js.
+    const tr = advanceUnitTcccForTurn(u, { turnMinutes: dt, rng: state.rng, turnNumber: state.turn });
+    const needSet = new Set(tr.needsCasevac || []);
+    for (const ev of tr.events || []) {
+      const s = (u.soldiers || []).find((x) => x && x.id === ev.soldierId);
+      events.push({ ...ev, unitId: u.id, goldenHourElapsedMin: s?.goldenHourElapsedMin ?? ev.minute ?? null });
+    }
+    for (const line of tr.logEntries || []) {
+      addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: line }, sink);
+    }
+    for (const s of u.soldiers || []) {
+      if (!s || !s.tccc?.casualty) continue;
+      const c = s.tccc.casualty;
+      const wounded = Array.isArray(c.wounds) && c.wounds.length > 0;
+      if (!wounded) continue;
+      const sev = s.statuses?.woundLevel ?? "light";
+      const needs = Boolean(c.alive) && !c.evacuated && (needSet.has(s.id) || c.bloodLoss >= CASEVAC_BLOOD_LOSS || sev !== "none");
+      s.needsCasevac = needs;
+      s.casevacPriority = !needs ? null : sev === "severe" || c.bloodLoss >= CASEVAC_BLOOD_LOSS ? "urgent" : sev === "moderate" ? "priority" : "routine";
       s.goldenHourRemainingMin = Math.max(0, GOLDEN_HOUR_MIN - c.minute);
-      if (needs && !wasNeeded) {
-        const ev = { type: "casevac", soldierId: s.id, unitId: u.id, priority: s.casevacPriority, minute: c.minute, goldenHourRemainingMin: s.goldenHourRemainingMin };
+      if (needs) s.statuses.evacRequired = true;
+      if (needs && !before.get(s.id)) {
+        const ev = { type: "casevac", soldierId: s.id, unitId: u.id, priority: s.casevacPriority, minute: c.minute, goldenHourElapsedMin: s.goldenHourElapsedMin ?? c.minute, goldenHourRemainingMin: s.goldenHourRemainingMin };
         events.push(ev);
-        addLog(state, "tccc", { unitId: u.id, side: u.side, category: "эвакуация", text: (s.shortName ?? s.id) + ": запрошена эвакуация CASEVAC (приоритет " + s.casevacPriority + "), до конца «золотого часа» " + s.goldenHourRemainingMin + " мин.", details: ev });
+        addLog(state, "tccc", { unitId: u.id, side: u.side, category: "эвакуация", text: (s.shortName ?? s.id) + ": требуется эвакуация CASEVAC (приоритет " + s.casevacPriority + "), с момента ранения " + (s.goldenHourElapsedMin ?? c.minute) + " мин, до конца «золотого часа» " + s.goldenHourRemainingMin + " мин.", details: ev }, sink);
       }
-      if (stabilized && c.alive && !s.tcccStabilizedLogged) {
-        s.tcccStabilizedLogged = true;
-        events.push({ type: "stabilized", soldierId: s.id, unitId: u.id, minute: c.minute });
-        addLog(state, "tccc", { unitId: u.id, side: u.side, category: "медицина", text: (s.shortName ?? s.id) + ": состояние стабилизировано после оказания помощи (кровопотеря " + r2(c.bloodLoss) + ").", details: { soldierId: s.id } });
-      }
-      persistCasualty(s, c);
-      s.tccc.stabilized = Boolean(stabilized);
-      s.tccc.needsCasevac = Boolean(needs);
+      mirrorTcccFields(s, needs);
     }
 
     // Мораль, усталость, снабжение.
