@@ -397,12 +397,76 @@ function isWoundedSoldier(s) {
   return soldierWorstLevel(s) !== "none" || soldierWounds(s).length > 0 || Boolean(s.tccc && s.tccc.casualty && s.tccc.casualty.wounds.length);
 }
 
+// ---------- защита от двойного тика: раненые под управлением челночного CASEVAC ----------
+
+const SHUTTLE_MANAGED_STATUSES = new Set([
+  "queued", "queued_partial", "assigned", "loading", "onboard", "in_transit", "en_route",
+  "en_route_to_pickup", "en_route_to_stab", "unloading",
+]);
+const SHUTTLE_DONE_STATUSES = new Set(["delivered", "stabilized_at_stab", "evacuated", "evacuated_died"]);
+
+function addSkipId(set, unitId, id) {
+  if (id === undefined || id === null) return;
+  const sid = String(id);
+  set.add(sid);
+  if (unitId !== undefined && unitId !== null && !sid.includes("/")) set.add(String(unitId) + "/" + sid);
+}
+
+function collectSkipIds(options, unitId) {
+  const set = new Set();
+  const addList = (list) => {
+    if (!list) return;
+    const arr = list instanceof Set ? [...list] : Array.isArray(list) ? list : null;
+    if (!arr) return;
+    for (const x of arr) {
+      if (x && typeof x === "object") addSkipId(set, x.unitId ?? unitId, x.soldierId ?? x.id);
+      else addSkipId(set, null, x);
+    }
+  };
+  addList(options.skipSoldierIds);
+  addList(options.managedSoldierIds);
+  const cs = options.casevacShuttle ?? options.casevacState ?? null;
+  if (cs && typeof cs === "object") {
+    for (const q of [...(Array.isArray(cs.queue) ? cs.queue : []), ...(Array.isArray(cs.inProgress) ? cs.inProgress : [])]) {
+      for (const c of q?.casualties || []) addSkipId(set, c.unitId ?? q.unitId, c.soldierId);
+    }
+    for (const v of Array.isArray(cs.vehicles) ? cs.vehicles : []) {
+      for (const c of [...(v?.loadingPlan || []), ...(v?.onboard || [])]) addSkipId(set, c.unitId, c.soldierId);
+    }
+    for (const d of Array.isArray(cs.delivered) ? cs.delivered : []) addSkipId(set, d.unitId, d.soldierId);
+  }
+  return set;
+}
+
+/**
+ * Раненый находится под управлением челночной эвакуации (src/casevac_shuttle.js):
+ * в очереди заявок, на погрузке, в пути, на выгрузке или уже доставлен на стабпункт.
+ * Его таймлайн в этом ходе продвигает челночная эвакуация (или он уже вне риска после доставки).
+ */
+export function isManagedByCasevacShuttle(soldier, unitId, skipIds = null) {
+  if (!soldier) return false;
+  const cs = soldier.casevacShuttle;
+  if (cs && typeof cs === "object") {
+    if (cs.managed === true) return true;
+    const st = typeof cs.status === "string" ? cs.status : null;
+    if (st && (SHUTTLE_MANAGED_STATUSES.has(st) || SHUTTLE_DONE_STATUSES.has(st))) return true;
+  }
+  if (soldier.casevacRequested === true && cs) return true;
+  if (skipIds && skipIds.size) {
+    const sid = String(soldier.id);
+    if (skipIds.has(sid)) return true;
+    if (unitId !== undefined && unitId !== null && skipIds.has(String(unitId) + "/" + sid)) return true;
+  }
+  return false;
+}
+
 // ---------- продвижение хода ----------
 
 /**
  * advanceUnitTcccForTurn(unit, { turnMinutes = 5, rng, turnNumber = 1 })
  */
-export function advanceUnitTcccForTurn(unit, { turnMinutes = DEFAULT_TURN_MINUTES, rng, turnNumber = 1 } = {}) {
+export function advanceUnitTcccForTurn(unit, options = {}) {
+  const { turnMinutes = DEFAULT_TURN_MINUTES, rng, turnNumber = 1 } = options ?? {};
   if (!unit || typeof unit !== "object") throw new TypeError("advanceUnitTcccForTurn: unit required");
   if (rng !== undefined && rng !== null) requireRng(rng, "advanceUnitTcccForTurn");
   const minutes = Number.isFinite(turnMinutes) ? Math.max(0, Math.round(turnMinutes)) : DEFAULT_TURN_MINUTES;
@@ -414,6 +478,8 @@ export function advanceUnitTcccForTurn(unit, { turnMinutes = DEFAULT_TURN_MINUTE
   const kia = [];
   const needsCasevac = [];
   const processed = [];
+  const skippedCasevacShuttle = [];
+  const skipIds = collectSkipIds(options ?? {}, unitId);
 
   const push = (ev, log) => {
     events.push({ turnNumber, unitId, ...ev });
@@ -423,6 +489,13 @@ export function advanceUnitTcccForTurn(unit, { turnMinutes = DEFAULT_TURN_MINUTE
   for (const s of listUnitSoldiers(unit)) {
     if (!isWoundedSoldier(s) && !(s.tccc && s.tccc.casualty)) continue;
     if (!isWoundedSoldier(s)) continue;
+    // Двойной тик запрещён: раненого под управлением челночного CASEVAC
+    // (очередь, погрузка, путь, выгрузка, доставлен на стабпункт) продвигает
+    // stepCasevacShuttleTurn, а не мост.
+    if (isManagedByCasevacShuttle(s, unitId, skipIds)) {
+      skippedCasevacShuttle.push(s.id);
+      continue;
+    }
     const label = soldierLabel(s);
     const { state, casualty: c } = loadCasualty(s);
 
@@ -533,6 +606,7 @@ export function advanceUnitTcccForTurn(unit, { turnMinutes = DEFAULT_TURN_MINUTE
     turnNumber,
     turnMinutes: minutes,
     processed,
+    skippedCasevacShuttle,
     events,
     deteriorated,
     stabilized,

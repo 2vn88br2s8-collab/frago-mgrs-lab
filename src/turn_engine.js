@@ -32,6 +32,14 @@ import {
 import { GOLDEN_HOUR_MIN } from "./tccc_timeline.js";
 import { advanceUnitTcccForTurn, applySoldierTcccCare } from "./tccc_turn_bridge.js";
 import {
+  createStabilizationPoint,
+  createMedevacVehicle,
+  createCasevacShuttleState,
+  requestCasevac as shuttleRequestCasevac,
+  stepCasevacShuttleTurn,
+  normalizeShuttlePosition,
+} from "./casevac_shuttle.js";
+import {
   evaluateStateComms,
   issueOrderWithCommsCheck,
   createReportQueue,
@@ -622,6 +630,8 @@ export function createGameState(options = {}) {
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
   state.units = rawUnits.map((u) => initUnit(u, state));
   state.initialUnits = deepClone(state.units);
+  state.events = [];
+  state.casevac = createDefaultCasevac(state);
   addLog(state, "init", {
     category: "система",
     text: "Партия создана: ход " + state.turn + ", " + state.clock + ", сезон «" + state.season + "» (грунт: " + soilSeasonFor(state.season) + "), подразделений: " + state.units.length + ".",
@@ -629,6 +639,411 @@ export function createGameState(options = {}) {
   });
   return state;
 }
+
+// ------------------------------------------------------------------ челночный CASEVAC (src/casevac_shuttle.js)
+//
+// Кнопка CASEVAC — заявка на подъезд реальной медмашины старшего начальника от
+// тылового стабпункта. Заявка не эвакуирует и не лечит: золотой час тикает, пока
+// раненый не выгружен на стабпункте. Таймлайн раненых под управлением челнока
+// продвигает stepCasevacShuttleTurn; мост tccc_turn_bridge их пропускает (1× за ход).
+
+const CASEVAC_STAB_REAR_OFFSET_M = 1500;
+const CASEVAC_ENEMY_FIRE_RADIUS_M = 250;
+
+function casevacUnitsArray(state) {
+  return Array.isArray(state?.units) ? state.units : [];
+}
+
+/** Привязывает челночное состояние к актуальным подразделениям мира (после загрузки ссылки расходятся). */
+function linkCasevacUnits(state) {
+  if (state?.casevac && typeof state.casevac === "object") state.casevac.units = casevacUnitsArray(state);
+  return state?.casevac ?? null;
+}
+
+function defaultStabAnchor(state) {
+  const player = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
+  const units = casevacUnitsArray(state);
+  const friendly = units.filter((u) => u && sideGroup(u.side) === player && posOf(u.position ?? u.mgrs));
+  const pool = friendly.length ? friendly : units.filter((u) => u && posOf(u.position ?? u.mgrs));
+  let rear = null;
+  for (const u of pool) {
+    const p = posOf(u.position ?? u.mgrs);
+    if (!rear || p.northingM < rear.northingM) rear = p;
+  }
+  const base = rear ?? posOf({ lat: 50.6025, lon: 30.1895 });
+  return offsetMeters({ eastingM: base.eastingM, northingM: base.northingM, zone: base.zone, hemisphere: base.hemisphere }, 0, -CASEVAC_STAB_REAR_OFFSET_M);
+}
+
+function createDefaultCasevac(state) {
+  const side = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
+  const anchor = defaultStabAnchor(state);
+  const pos = { lat: anchor.lat, lon: anchor.lon };
+  const sp = createStabilizationPoint({
+    id: "stab_rear_" + side,
+    side,
+    name: "Тыловой стабилизационный пункт (" + sideRu(side) + ")",
+    pos,
+    mgrs: anchor.mgrs,
+  });
+  const v = createMedevacVehicle({
+    id: "medevac_hq_" + side,
+    side,
+    name: "Медэвакуационная машина старшего начальника",
+    model: "санитарный автомобиль",
+    pos,
+    mgrs: anchor.mgrs,
+    homeStabPointId: sp.id,
+    litterCapacity: 2,
+    ambulatoryCapacity: 4,
+    mobilityClass: "wheeled",
+    maxSpeedKmh: 50,
+    armorLevel: 1,
+  });
+  const cv = createCasevacShuttleState({ stabPoints: [sp], vehicles: [v], units: casevacUnitsArray(state), turnNumber: 0 });
+  cv.staging = { defaultPlacement: true, placedTurn: null };
+  return cv;
+}
+
+/** Создаёт world.casevac при отсутствии (новая партия или старое сохранение). */
+export function ensureCasevacState(state) {
+  if (!state || typeof state !== "object") return null;
+  if (!state.casevac || typeof state.casevac !== "object" || !Array.isArray(state.casevac.vehicles) || !Array.isArray(state.casevac.stabPoints)) {
+    state.casevac = createDefaultCasevac(state);
+  }
+  if (!Array.isArray(state.casevac.queue)) state.casevac.queue = [];
+  if (!Array.isArray(state.casevac.inProgress)) state.casevac.inProgress = [];
+  if (!Array.isArray(state.casevac.delivered)) state.casevac.delivered = [];
+  if (!Array.isArray(state.casevac.lost)) state.casevac.lost = [];
+  if (!Array.isArray(state.casevac.events)) state.casevac.events = [];
+  if (!Array.isArray(state.events)) state.events = [];
+  return linkCasevacUnits(state);
+}
+
+function casevacLog(state, text, details = null, unitId = null, side = null) {
+  const rec = addLog(state, "tccc", { unitId, side, category: "эвакуация", text, details }, null);
+  if (!Array.isArray(state.events)) state.events = [];
+  state.events.push({ ...rec, type: details?.type ?? "casevac" });
+  return rec;
+}
+
+function finiteNum(v) {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+/** Разбор координат стабпункта/машины: MGRS, lat/lon, UTM, локальные метры { x, y }. */
+function parseCasevacPlacement(spec) {
+  if (spec === undefined || spec === null) return { ok: true, norm: null };
+  let raw = spec;
+  if (typeof spec === "object") {
+    raw = spec.pos ?? spec.position ?? null;
+    if (raw === null && typeof spec.mgrs === "string") raw = spec.mgrs;
+    if (raw === null && (finiteNum(spec.lat) || finiteNum(spec.x) || finiteNum(spec.eastingM) || finiteNum(spec.easting))) raw = spec;
+    if (raw === null) return { ok: true, norm: null };
+  }
+  if (typeof raw === "object" && raw) {
+    for (const k of ["x", "y", "lat", "lon", "eastingM", "northingM", "easting", "northing"]) {
+      if (raw[k] !== undefined && !finiteNum(raw[k])) return { ok: false, reason: "invalid_coordinates" };
+    }
+    if ((finiteNum(raw.easting) || finiteNum(raw.northing)) && !finiteNum(raw.eastingM)) {
+      raw = { ...raw, eastingM: raw.easting, northingM: raw.northing };
+    }
+    if (finiteNum(raw.x) !== finiteNum(raw.y)) return { ok: false, reason: "invalid_coordinates" };
+    if (finiteNum(raw.lat) && !finiteNum(raw.lon)) return { ok: false, reason: "invalid_coordinates" };
+    if (finiteNum(raw.lat) && (raw.lat < -90 || raw.lat > 90 || raw.lon < -180 || raw.lon > 180)) return { ok: false, reason: "invalid_coordinates" };
+  }
+  let norm = null;
+  try {
+    norm = normalizeShuttlePosition(raw, typeof spec === "object" ? spec.mgrs ?? null : null);
+  } catch {
+    return { ok: false, reason: "invalid_coordinates" };
+  }
+  if (!norm) return { ok: false, reason: "invalid_coordinates" };
+  const x = norm.frame === "local" ? norm.x : norm.eastingM;
+  const y = norm.frame === "local" ? norm.y : norm.northingM;
+  if (!finiteNum(x) || !finiteNum(y)) return { ok: false, reason: "invalid_coordinates" };
+  return { ok: true, norm, raw };
+}
+
+function withinAoBounds(state, norm) {
+  const b = state?.scene?.bounds ?? state?.aoBounds ?? null;
+  if (!b || typeof b !== "object" || !norm) return true;
+  if (norm.frame === "local") {
+    if (finiteNum(b.minX) && norm.x < b.minX) return false;
+    if (finiteNum(b.maxX) && norm.x > b.maxX) return false;
+    if (finiteNum(b.minY) && norm.y < b.minY) return false;
+    if (finiteNum(b.maxY) && norm.y > b.maxY) return false;
+    return true;
+  }
+  const d = describePosition({ eastingM: norm.eastingM, northingM: norm.northingM, zone: norm.zone, hemisphere: norm.hemisphere });
+  const south = finiteNum(b.minLat) ? b.minLat : finiteNum(b.south) ? b.south : null;
+  const north = finiteNum(b.maxLat) ? b.maxLat : finiteNum(b.north) ? b.north : null;
+  const west = finiteNum(b.minLon) ? b.minLon : finiteNum(b.west) ? b.west : null;
+  const east = finiteNum(b.maxLon) ? b.maxLon : finiteNum(b.east) ? b.east : null;
+  if (south !== null && d.lat < south) return false;
+  if (north !== null && d.lat > north) return false;
+  if (west !== null && d.lon < west) return false;
+  if (east !== null && d.lon > east) return false;
+  if (finiteNum(b.minEastingM) && norm.eastingM < b.minEastingM) return false;
+  if (finiteNum(b.maxEastingM) && norm.eastingM > b.maxEastingM) return false;
+  if (finiteNum(b.minNorthingM) && norm.northingM < b.minNorthingM) return false;
+  if (finiteNum(b.maxNorthingM) && norm.northingM > b.maxNorthingM) return false;
+  return true;
+}
+
+function isPlanningPhase(state) {
+  if (state.planningPhase === false) return false;
+  const ph = typeof state.phase === "string" ? state.phase.toLowerCase() : null;
+  if (ph && !["planning", "plan", "setup", "deployment"].includes(ph)) return false;
+  return true;
+}
+
+function posFromNorm(norm) {
+  if (norm.frame === "local") return { x: norm.x, y: norm.y };
+  return { eastingM: norm.eastingM, northingM: norm.northingM, zone: norm.zone, hemisphere: norm.hemisphere };
+}
+
+function placeLabel(o) {
+  if (!o) return "—";
+  if (o.mgrs) return o.mgrs;
+  if (o.pos && typeof o.pos.mgrs === "string") return o.pos.mgrs;
+  if (o.pos && finiteNum(o.pos.x)) return "x=" + Math.round(o.pos.x) + " м, y=" + Math.round(o.pos.y) + " м";
+  return "—";
+}
+
+/**
+ * Размещение стабпункта и/или медмашины на этапе планирования.
+ * setCasevacStaging(world, { stabilizationPoint, medevacVehicle })
+ */
+export function setCasevacStaging(state, { stabilizationPoint = null, medevacVehicle = null } = {}) {
+  if (!state || typeof state !== "object") return { ok: false, reason: "invalid_state" };
+  const cv = ensureCasevacState(state);
+  const fail = (reason) => ({ ok: false, reason, stabilizationPoint: deepClone(cv.stabPoints[0] ?? null), medevacVehicle: deepClone(cv.vehicles[0] ?? null), casevac: cv });
+  if (!isPlanningPhase(state)) return fail("not_planning_phase");
+  if (!stabilizationPoint && !medevacVehicle) return fail("nothing_to_place");
+  if (stabilizationPoint !== null && typeof stabilizationPoint !== "object") return fail("invalid_stabilization_point");
+  if (medevacVehicle !== null && typeof medevacVehicle !== "object") return fail("invalid_medevac_vehicle");
+
+  const spParse = parseCasevacPlacement(stabilizationPoint);
+  if (!spParse.ok) return fail("invalid_stabilization_point_coordinates");
+  const vParse = parseCasevacPlacement(medevacVehicle);
+  if (!vParse.ok) return fail("invalid_medevac_vehicle_coordinates");
+  if (spParse.norm && !withinAoBounds(state, spParse.norm)) return fail("stabilization_point_outside_ao");
+  if (vParse.norm && !withinAoBounds(state, vParse.norm)) return fail("medevac_vehicle_outside_ao");
+
+  const spId = stabilizationPoint?.id ?? cv.stabPoints[0]?.id ?? null;
+  let sp = cv.stabPoints.find((p) => p.id === spId) ?? null;
+  const vId = medevacVehicle?.id ?? cv.vehicles[0]?.id ?? null;
+  let v = cv.vehicles.find((x) => x.id === vId) ?? null;
+  if (v && v.stage !== "idle_at_stab" && (vParse.norm || spParse.norm)) return fail("medevac_vehicle_busy");
+
+  const changes = [];
+  if (stabilizationPoint) {
+    if (!sp) {
+      if (!spParse.norm) return fail("stabilization_point_coordinates_required");
+      sp = createStabilizationPoint({ id: spId ?? ("stab_" + (cv.stabPoints.length + 1)), side: stabilizationPoint.side ?? state.playerSide ?? "zsu",
+        name: stabilizationPoint.name ?? null, pos: posFromNorm(spParse.norm), capacity: stabilizationPoint.capacity });
+      cv.stabPoints.push(sp);
+      changes.push("создан " + sp.name);
+    } else {
+      if (spParse.norm) {
+        const fresh = createStabilizationPoint({ id: sp.id, pos: posFromNorm(spParse.norm) });
+        sp.pos = fresh.pos;
+        sp.mgrs = fresh.mgrs;
+        sp.frame = fresh.frame;
+      }
+      if (typeof stabilizationPoint.name === "string") sp.name = stabilizationPoint.name;
+      if (finiteNum(stabilizationPoint.capacity)) sp.capacity = Math.max(0, Math.floor(stabilizationPoint.capacity));
+      if (stabilizationPoint.side !== undefined) sp.side = stabilizationPoint.side;
+      changes.push("стабпункт «" + sp.name + "» — " + placeLabel(sp));
+    }
+  }
+  if (medevacVehicle && !v) {
+    const home = medevacVehicle.homeStabPointId ?? sp?.id ?? cv.stabPoints[0]?.id ?? null;
+    const homeSp = cv.stabPoints.find((p) => p.id === home) ?? null;
+    const at = vParse.norm ? posFromNorm(vParse.norm) : homeSp ? homeSp.pos : null;
+    if (!at) return fail("medevac_vehicle_coordinates_required");
+    v = createMedevacVehicle({ ...medevacVehicle, id: vId ?? ("medevac_" + (cv.vehicles.length + 1)), pos: at, mgrs: null, homeStabPointId: home });
+    cv.vehicles.push(v);
+    changes.push("добавлена " + v.name);
+  } else if (v) {
+    const spec = medevacVehicle ?? {};
+    if (typeof spec.homeStabPointId === "string" && cv.stabPoints.some((p) => p.id === spec.homeStabPointId)) v.homeStabPointId = spec.homeStabPointId;
+    if (vParse.norm) {
+      const fresh = createMedevacVehicle({ id: v.id, pos: posFromNorm(vParse.norm) });
+      v.pos = fresh.pos;
+      v.mgrs = fresh.mgrs;
+      v.frame = fresh.frame;
+    } else if (v.stage === "idle_at_stab" && sp && spParse.norm && (v.homeStabPointId === sp.id || !v.homeStabPointId)) {
+      v.pos = deepClone(sp.pos);
+      v.mgrs = sp.mgrs ?? null;
+      v.frame = sp.frame;
+    }
+    if (typeof spec.name === "string") v.name = spec.name;
+    if (typeof spec.model === "string") v.model = spec.model;
+    if (finiteNum(spec.litterCapacity)) v.litterCapacity = Math.max(0, Math.floor(spec.litterCapacity));
+    if (finiteNum(spec.ambulatoryCapacity)) v.ambulatoryCapacity = Math.max(0, Math.floor(spec.ambulatoryCapacity));
+    if (typeof spec.mobilityClass === "string") v.mobilityClass = spec.mobilityClass.toLowerCase() === "tracked" ? "tracked" : "wheeled";
+    if (finiteNum(spec.maxSpeedKmh) && spec.maxSpeedKmh > 0) v.maxSpeedKmh = spec.maxSpeedKmh;
+    if (finiteNum(spec.armorLevel)) v.armorLevel = Math.max(0, spec.armorLevel);
+    if (spec.side !== undefined) v.side = spec.side;
+    if (medevacVehicle || spParse.norm) changes.push("медмашина «" + v.name + "» — " + placeLabel(v));
+  }
+  cv.staging = { defaultPlacement: false, placedTurn: state.turn ?? null };
+  linkCasevacUnits(state);
+  casevacLog(state, "Планирование CASEVAC: " + changes.join("; ") + ".", { type: "casevac_staging" }, null, sp?.side ?? v?.side ?? null);
+  return {
+    ok: true,
+    reason: null,
+    stabilizationPoint: deepClone(sp ?? cv.stabPoints[0] ?? null),
+    medevacVehicle: deepClone(v ?? cv.vehicles[0] ?? null),
+    casevac: cv,
+  };
+}
+
+function unitPickupPosition(unit) {
+  const p = posOf(unit?.position ?? unit?.mgrs ?? null);
+  if (p) return { lat: p.lat, lon: p.lon };
+  const raw = unit?.pos ?? null;
+  if (raw && typeof raw === "object" && finiteNum(raw.x) && finiteNum(raw.y)) return { x: raw.x, y: raw.y };
+  return null;
+}
+
+function soldierIsWoundedForCasevac(s) {
+  if (!s) return false;
+  const c = s.tccc?.casualty;
+  if (c && Array.isArray(c.wounds) && c.wounds.length) return true;
+  const wl = s.statuses?.woundLevel ?? s.woundLevel;
+  if (wl && wl !== "none") return true;
+  if (Array.isArray(s.statuses?.wounds) && s.statuses.wounds.length) return true;
+  if (Array.isArray(s.wounds) && s.wounds.length) return true;
+  return false;
+}
+
+/**
+ * Заявка на CASEVAC из мира: реальная постановка в очередь челночной эвакуации.
+ * Никакого мгновенного лечения или телепортации.
+ * submitCasevacRequest(world, { unitId, soldierIds, priority })
+ */
+export function submitCasevacRequest(state, { unitId, soldierIds = null, priority = 0 } = {}) {
+  if (!state || typeof state !== "object") return { ok: false, request: null, queueLength: 0, reason: "invalid_state" };
+  const cv = ensureCasevacState(state);
+  const qLen = () => cv.queue.reduce((n, q) => n + (q.casualties?.length ?? 0), 0);
+  const unit = casevacUnitsArray(state).find((u) => u && (u.id === unitId || u.unitId === unitId)) ?? null;
+  if (!unit) return { ok: false, request: null, queueLength: qLen(), reason: "unit_not_found" };
+  const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : Array.isArray(unit.roster) ? unit.roster : [];
+  let ids = Array.isArray(soldierIds) ? soldierIds : (soldierIds !== undefined && soldierIds !== null ? [soldierIds] : null);
+  if (ids === null) ids = soldiers.filter((s) => s && soldierIsWoundedForCasevac(s) && !s.evacuated && !soldierDead(s)).map((s) => s.id);
+  const missing = ids.filter((id) => !soldiers.some((s) => s && s.id === id));
+  const unwounded = ids.filter((id) => {
+    const s = soldiers.find((x) => x && x.id === id);
+    return s && !soldierIsWoundedForCasevac(s);
+  });
+  ids = ids.filter((id) => !missing.includes(id) && !unwounded.includes(id));
+  if (!ids.length) {
+    return { ok: false, request: null, queueLength: qLen(), reason: missing.length ? "soldier_not_found" : unwounded.length ? "soldier_not_wounded" : "no_soldiers",
+      rejected: [...missing.map((id) => ({ soldierId: id, reason: "soldier_not_found" })), ...unwounded.map((id) => ({ soldierId: id, reason: "soldier_not_wounded" }))] };
+  }
+  const pr = typeof priority === "string"
+    ? ({ urgent: 3, priority: 2, routine: 1 }[priority.toLowerCase()] ?? 0)
+    : (finiteNum(priority) ? priority : 0);
+  const pickupPos = unitPickupPosition(unit);
+  const res = shuttleRequestCasevac(cv, { unitId: unit.id ?? unit.unitId, soldierIds: ids, pickupPos, priority: pr, requestedTurn: state.turn ?? 0, side: sideGroup(unit.side) });
+  const rejected = [...(res.rejected || []), ...missing.map((id) => ({ soldierId: id, reason: "soldier_not_found" })), ...unwounded.map((id) => ({ soldierId: id, reason: "soldier_not_wounded" }))];
+  if (!res.ok) return { ok: false, request: null, queueLength: qLen(), reason: res.reason ?? "rejected", rejected };
+  for (const e of res.events || []) {
+    casevacLog(state, e.text, { type: e.type, requestId: res.requestId, soldierIds: e.soldierIds ?? ids }, unit.id, unit.side);
+  }
+  return { ok: true, request: res.request, requestId: res.requestId, queueLength: qLen(), reason: null, rejected };
+}
+
+/** Раненые под управлением челнока: составной ключ «unitId/soldierId». */
+export function listCasevacManagedSoldierIds(state) {
+  const cv = state?.casevac;
+  const out = new Set();
+  if (!cv || typeof cv !== "object") return out;
+  for (const q of [...(cv.queue || []), ...(cv.inProgress || [])]) {
+    for (const c of q?.casualties || []) out.add(String(c.unitId ?? q.unitId) + "/" + String(c.soldierId));
+  }
+  for (const v of cv.vehicles || []) {
+    for (const c of [...(v?.loadingPlan || []), ...(v?.onboard || [])]) out.add(String(c.unitId) + "/" + String(c.soldierId));
+  }
+  for (const d of cv.delivered || []) out.add(String(d.unitId) + "/" + String(d.soldierId));
+  return out;
+}
+
+function deriveCasevacFireZones(state) {
+  const zones = [];
+  if (Array.isArray(state.enemyFireZones)) for (const z of state.enemyFireZones) if (z) zones.push(z);
+  const player = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
+  for (const u of casevacUnitsArray(state)) {
+    if (!u || sideGroup(u.side) === player || !unitAlive(u)) continue;
+    const live = (u.soldiers || []).filter((s) => s && !soldierDead(s));
+    if (Array.isArray(u.soldiers) && u.soldiers.length && !live.length) continue;
+    const p = posOf(u.position ?? u.mgrs);
+    if (!p) continue;
+    const armed = live.length ? Math.min(1, 0.2 + live.length * 0.05) : 0.3;
+    zones.push({ id: "enemy_fire_" + u.id, side: sideGroup(u.side), pos: { lat: p.lat, lon: p.lon }, radiusM: CASEVAC_ENEMY_FIRE_RADIUS_M, intensity: r2(armed) });
+  }
+  return zones;
+}
+
+function casevacTerrain(state) {
+  const t = { season: soilSeasonFor(state.season) };
+  if (state.ground !== undefined && state.ground !== null) t.ground = state.ground;
+  if (state.groundState !== undefined && state.groundState !== null) t.groundState = state.groundState;
+  return t;
+}
+
+/** Шаг челночной эвакуации в фазе TCCC (после продвижения таймлайнов мостом). */
+function stepCasevacForTurn(state, sink) {
+  const cv = ensureCasevacState(state);
+  const dt = state.turnDurationMin;
+  const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("casevac_shuttle:turn:" + state.turn) : state.rng;
+  let res;
+  try {
+    res = stepCasevacShuttleTurn(cv, {
+      turnMinutes: dt,
+      weather: state.weather ?? null,
+      terrain: casevacTerrain(state),
+      enemyFireZones: deriveCasevacFireZones(state),
+      rng,
+    });
+  } catch (e) {
+    addLog(state, "tccc", { category: "эвакуация", text: "Ошибка челночной эвакуации CASEVAC: " + (e?.message ?? e) }, sink);
+    return { events: [], delivered: [], kia: [], error: String(e?.message ?? e) };
+  }
+  for (const e of res.events || []) {
+    const side = e.unitId ? findUnit(state, e.unitId)?.side ?? null : (cv.vehicles.find((v) => v.id === e.vehicleId)?.side ?? null);
+    const rec = addLog(state, "tccc", { unitId: e.unitId ?? null, side, category: "эвакуация", text: e.text,
+      details: { type: e.type, vehicleId: e.vehicleId ?? null, soldierId: e.soldierId ?? null, shuttleTurn: e.turnNumber } }, sink);
+    if (!Array.isArray(state.events)) state.events = [];
+    state.events.push({ ...rec, type: e.type, vehicleId: e.vehicleId ?? null, soldierId: e.soldierId ?? null });
+    if (e.type === "casualty_delivered" || e.type === "casualty_delivered_died" || e.type === "casualty_died_waiting") {
+      const u = e.unitId ? findUnit(state, e.unitId) : null;
+      recordAar(state, {
+        type: e.type === "casualty_died_waiting" ? "casualty" : "casevac_delivered",
+        side: u?.side ?? null,
+        unitId: e.unitId ?? null,
+        soldierId: e.soldierId ?? null,
+        position: u?.position ?? null,
+        effect: e.text,
+      });
+    }
+  }
+  // Доставленные: обновить производные поля (таймер золотого часа остановлен).
+  for (const d of res.delivered || []) {
+    const u = findUnit(state, d.unitId);
+    const s = u && (u.soldiers || []).find((x) => x && x.id === d.soldierId);
+    if (!s) continue;
+    s.needsCasevac = false;
+    s.casevacPriority = null;
+    if (s.statuses) s.statuses.evacRequired = false;
+    if (typeof s.goldenHourElapsedMin === "number") s.goldenHourRemainingMin = Math.max(0, GOLDEN_HOUR_MIN - s.goldenHourElapsedMin);
+  }
+  linkCasevacUnits(state);
+  return res;
+}
+
 
 // ------------------------------------------------------------------ команды игрока
 
@@ -2620,6 +3035,9 @@ function mirrorTcccFields(s, needs) {
 function phaseTccc(state, sink, options = {}) {
   const events = [];
   const dt = state.turnDurationMin;
+  ensureCasevacState(state);
+  // Раненые под управлением челночного CASEVAC: их таймлайн тикает только в stepCasevacShuttleTurn.
+  const managedByShuttle = listCasevacManagedSoldierIds(state);
   for (const u of state.units) {
     // Помощь по явному запросу (requestedCare) — через мост, до продвижения времени.
     for (const s of u.soldiers || []) {
@@ -2656,7 +3074,7 @@ function phaseTccc(state, sink, options = {}) {
     for (const s of u.soldiers || []) if (s) before.set(s.id, Boolean(s.needsCasevac));
 
     // Единая шкала времени TCCC: строго 1× за ход через src/tccc_turn_bridge.js!
-    const tr = advanceUnitTcccForTurn(u, { turnMinutes: dt, rng: state.rng, turnNumber: state.turn });
+    const tr = advanceUnitTcccForTurn(u, { turnMinutes: dt, rng: state.rng, turnNumber: state.turn, skipSoldierIds: managedByShuttle });
     const needSet = new Set(tr.needsCasevac || []);
     for (const ev of tr.events || []) {
       const s = (u.soldiers || []).find((x) => x && x.id === ev.soldierId);
@@ -2716,6 +3134,9 @@ function phaseTccc(state, sink, options = {}) {
     }
     if (ammoLeft || u.ammoRemaining !== undefined) u.ammoRemaining = ammoLeft;
   }
+
+  // 6a. Челночная эвакуация CASEVAC: физическое движение медмашины, погрузка, доставка на стабпункт.
+  stepCasevacForTurn(state, sink);
 
   // 6b. Мораль (src/morale.js) + точка расширения options.moraleHook.
   try {
