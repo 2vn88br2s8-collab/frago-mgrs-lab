@@ -707,6 +707,130 @@ test("инварианты: 0 недетерминированной случа�
   for (const l of r.logEntries) assert(/[а-яіїє]/i.test(l.text), l.text);
 });
 
+
+// ------------------------------------------------------------------ Блок 3A: GNSS, OECM, причины NOCOMM, буфер донесений
+
+suite("Блок 3A: глушение GNSS и метка NOGNSS");
+
+test("evaluateGnssJamming: зона NOGNSS, сила глушения, рост КВО и активное излучение для РТР", () => {
+  const jam = [{ id: "pole", typeId: "r340rp_pole21", side: "rf", position: ANCHOR }];
+  const inside = C.evaluateGnssJamming(at(500, 0), jam);
+  assertEqual(inside.nognss, true);
+  assertEqual(inside.tag, "NOGNSS");
+  assert(inside.jammingStrength > 0 && inside.degradation <= 1);
+  assert(inside.cepMultiplier > 2, "КВО заметно растёт: " + inside.cepMultiplier);
+  assert(inside.navErrorM > 5);
+  assertEqual(inside.affectingJammerIds.join(","), "pole");
+  assertEqual(inside.emitters.length, 1);
+  assertEqual(inside.emitters[0].activeEmission, true);
+  assertEqual(inside.emitters[0].sigintDetectable, true);
+  assert(inside.emitters[0].emissionPowerW > 0);
+  const outside = C.evaluateGnssJamming(at(40000, 0), jam);
+  assertEqual(outside.nognss, false);
+  assertEqual(outside.tag, null);
+  assertEqual(outside.cepMultiplier, 1);
+  const off = C.evaluateGnssJamming(at(500, 0), [{ ...jam[0], active: false }]);
+  assertEqual(off.nognss, false);
+  assertEqual(off.emitters[0].activeEmission, false);
+  const commsOnly = C.evaluateGnssJamming(at(500, 0), [{ id: "m", typeId: "mandat_b1e", side: "zsu", position: ANCHOR }]);
+  assertEqual(commsOnly.nognss, false, "станция без GNSS-подавления не даёт NOGNSS");
+  assertEqual(C.evaluateGnssJamming({ x: 0, y: 0 }, []).nognss, false);
+  assert(C.listEwEmitters(jam).every((e) => e.activeEmission === true && e.gnssJammer === true));
+});
+
+suite("Блок 3A: шумовые помехи по наземным РЛС (OECM)");
+
+test("evaluateRadarOecm снижает дальность Фара-ВР, Кредо-М1, GO12 и КБР; постановщик помех излучает", () => {
+  const jammers = [{ id: "oecm1", side: "rf", position: at(0, 3000), powerW: 1000, radiusM: 15000, broadband: true }];
+  for (const t of ["fara_vr", "kredo_m1", "go12_radar", "cbr"]) {
+    const radar = { radarType: t, position: ANCHOR, side: "zsu", facingDeg: 0 };
+    const clear = C.evaluateRadarOecm(radar, []);
+    const jammed = C.evaluateRadarOecm(radar, jammers);
+    assertEqual(clear.radarType, t);
+    assertEqual(clear.jammed, false);
+    assertEqual(clear.effectiveRangeM, clear.nominalRangeM);
+    assertEqual(jammed.jammed, true, t + " подавлена");
+    assertEqual(jammed.sectorMatched, true);
+    assert(jammed.effectiveRangeM < clear.effectiveRangeM, t + ": дальность снижена");
+    assert(jammed.rangeMultiplier < 1 && jammed.rangeMultiplier >= 0.2);
+    assertEqual(jammed.affectingJammerIds.join(","), "oecm1");
+    assertEqual(jammed.jammers[0].activeEmission, true);
+    assertEqual(jammed.emitters[0].sigintDetectable, true);
+  }
+  assertEqual(C.evaluateRadarOecm({ typeId: "1l219m_zoopark1m", position: ANCHOR, side: "rf" }, [{ ...jammers[0], side: "zsu" }]).radarType, "cbr");
+  const behind = C.evaluateRadarOecm({ radarType: "fara_vr", position: ANCHOR, side: "zsu", facingDeg: 180 }, jammers);
+  assertEqual(behind.jammed, false, "помеха вне сектора Фара-ВР");
+  assertEqual(behind.sectorMatched, false);
+  const inactive = C.evaluateRadarOecm({ radarType: "go12_radar", position: ANCHOR, side: "zsu" }, [{ ...jammers[0], active: false }]);
+  assertEqual(inactive.jammed, false);
+  assertEqual(inactive.jammers[0].activeEmission, false);
+});
+
+suite("Блок 3A: причины NOCOMM и буфер донесений");
+
+test("структурированные nocomm / nocommReason: ew, terrain, range, emcon и null при связи", () => {
+  const h = hq();
+  const ok = C.evaluateCommsNetwork([h, squad("u_ok", "zsu", at(2000, 0))], {}).units.u_ok;
+  assertEqual(ok.status, "ok");
+  assertEqual(ok.nocomm, false);
+  assertEqual(ok.nocommReason, null);
+  const range = C.evaluateCommsNetwork([h, squad("u_far", "zsu", at(40000, 0))], {}).units.u_far;
+  assertEqual(range.status, "lost");
+  assertEqual(range.nocomm, true);
+  assertEqual(range.nocommReason, "range");
+  const ew = C.evaluateCommsNetwork([h, squad("u_ew", "zsu", at(3000, 0))], { jammers: [{ id: "ew", side: "rf", typeId: "rb301b_borisoglebsk2", position: at(1500, 100) }] }).units.u_ew;
+  assertEqual(ew.status, "lost");
+  assertEqual(ew.nocommReason, "ew");
+  const terrain = C.evaluateStateComms({ units: [squad("u_hill", "zsu", at(3000, 0))], hq: [h] }, hillBetween(1500)).units.u_hill;
+  assertEqual(terrain.status, "lost");
+  assertEqual(terrain.nocommReason, "terrain");
+  const emcon = C.evaluateUnitComms("u_em", [h, squad("u_em", "zsu", at(2000, 0), { emcon: true })], {});
+  assertEqual(emcon.status, "lost");
+  assertEqual(emcon.nocomm, true);
+  assertEqual(emcon.nocommReason, "emcon");
+  const silent = C.evaluateUnitComms({ id: "u_rs" }, [h, squad("u_rs", "zsu", at(2000, 0), { radioSilence: true })], {});
+  assertEqual(silent.nocommReason, "emcon");
+  const link = C.evaluateLink(h, squad("u_l", "zsu", at(40000, 0)), {});
+  assertEqual(link.nocomm, true);
+  assertEqual(link.nocommReason, "range");
+  assertEqual(C.evaluateDirectLink(h, squad("u_l2", "zsu", at(1000, 0)), {}).nocomm, false);
+  for (const r of ["ew", "terrain", "range", "emcon"]) assert(C.NOCOMM_REASONS.includes(r));
+  const deadHq = C.evaluateStateComms({ units: [squad("u_d", "zsu", at(2000, 0))], hq: [{ ...h, destroyed: true }] }, {});
+  assert(deadHq.units.u_d, "уничтоженный КП обрабатывается без ошибки");
+  assertEqual(typeof deadHq.units.u_d.nocomm, "boolean");
+});
+
+test("bufferOfflineIntel / flushOfflineIntel: контакты и BDA копятся без связи и сливаются при восстановлении", () => {
+  const unit = { id: "u_cut", side: "zsu", comms: { status: "lost", nocomm: true } };
+  const b1 = C.bufferOfflineIntel(unit, { id: "c1", kind: "contact", targetId: "rf1", turn: 3 }, { turn: 3 });
+  assertEqual(b1.buffered, true);
+  C.bufferOfflineIntel(unit, [{ id: "c1", kind: "contact", targetId: "rf1" }, { id: "b1", kind: "bda", targetId: "rf2", result: "destroyed" }], { turn: 4 });
+  assertEqual(unit.offlineIntelBuffer.length, 2, "дубликат не добавлен");
+  const early = C.flushOfflineIntel(unit, { turn: 5 });
+  assertEqual(early.flushed, false);
+  assertEqual(unit.offlineIntelBuffer.length, 2);
+  unit.comms = { status: "ok" };
+  const store = { knownIntel: [] };
+  const f = C.flushOfflineIntel(unit, { store, turn: 6 });
+  assertEqual(f.flushed, true);
+  assertEqual(f.items.length, 2);
+  assertEqual(f.merged, 2);
+  assertEqual(f.bda, 1);
+  assertEqual(f.contacts, 1);
+  assertEqual(store.knownIntel.length, 2);
+  assertEqual(store.knownIntel[0].bufferedTurn, 3);
+  assertEqual(unit.offlineIntelBuffer.length, 0);
+  const direct = C.bufferOfflineIntel(unit, { id: "c9", kind: "contact" });
+  assertEqual(direct.buffered, false);
+  assertEqual(direct.delivered.length, 1);
+  const state = { units: [{ id: "s1", side: "zsu" }], knownIntel: [] };
+  C.bufferOfflineIntel(state, { id: "x1", kind: "bda" }, { unitId: "s1", commsState: { units: { s1: { status: "lost", nocomm: true } } } });
+  assertEqual(state.units[0].offlineIntelBuffer.length, 1);
+  const fs2 = C.flushOfflineIntel(state, { unitId: "s1", commsState: { units: { s1: { status: "ok", nocomm: false } } } });
+  assertEqual(fs2.flushed, true);
+  assertEqual(state.knownIntel.length, 1);
+});
+
 const { results, passed, failed, total } = summarize();
 let cur = "";
 for (const r of results) {

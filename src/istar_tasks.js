@@ -11,7 +11,7 @@ import { describePosition, offsetMeters, distanceMeters, toUtm } from "./mgrs.js
 import {
   evaluateDetection, createIstarZone, isPointInIstarZone, normalizeSide, otherSide,
 } from "./fow_istar.js";
-import { jammingOnLink } from "./comms_ew.js";
+import { jammingOnLink, evaluateGnssJamming } from "./comms_ew.js";
 
 export const ISTAR_TASKS_CONTRACT_VERSION = "1.0.0";
 export const ISTAR_TASKS_SCHEMA = "frago-mgrs-istar-tasks-v1";
@@ -207,6 +207,7 @@ export function createIstarTasksState(opts = {}) {
     sigintStations: [],
     zones: [],
     detections: [],
+    decoys: [],
     logEntries: [],
   };
 }
@@ -288,6 +289,14 @@ export function addUav(state, spec = {}) {
     linkQuality: 1,
     jammingLevel: 0,
     sensorEffectiveness: 1,
+    autonomyMode: normalizeAutonomyMode(spec.autonomyMode ?? spec.commsLossBehavior ?? null),
+    commsLost: false,
+    hovering: false,
+    intelBuffer: [],
+    nognss: false,
+    navStatus: "gnss_ok",
+    navErrorM: 5,
+    tags: [],
     distanceFlownM: 0,
     flightTimeMin: 0,
     rtbReason: null,
@@ -339,6 +348,8 @@ export function assignUavMission(state, spec = {}, env = {}) {
     launched: false,
   };
   if (typeof spec.altitudeM === "number") uav.altitudeM = spec.altitudeM;
+  const autonomy = normalizeAutonomyMode(spec.autonomyMode ?? spec.commsLossBehavior ?? null);
+  if (autonomy) uav.autonomyMode = autonomy;
   state.missions.push(mission);
   uav.missionId = mission.id;
   uav.rtbReason = null;
@@ -461,7 +472,13 @@ function observeFromUav(state, uav, mission, env, rng) {
       zoneId: zone.id, inZone, position: level === "suspected" ? null : ep, mgrs: level === "suspected" ? null : ep.mgrs,
       source: "uav",
     };
+    tagContactNav(state, uav, rec, rng);
     found.push(rec);
+    if (uav.bufferingIntel) {
+      bufferUavIntel(uav, rec);
+      if (!mission.contactsFound.includes(rec.targetId) && rec.targetId) mission.bufferedContactIds = [...new Set([...(mission.bufferedContactIds ?? []), rec.targetId])];
+      continue;
+    }
     const prev = state.detections.find((d) => d.observerId === uav.id && d.targetId === rec.targetId);
     const order = ["none", "suspected", "detected", "identified"];
     if (!prev || order.indexOf(level) > order.indexOf(prev.level)) {
@@ -470,6 +487,29 @@ function observeFromUav(state, uav, mission, env, rng) {
       const lvlRu = { suspected: "подозрение на цель", detected: "цель обнаружена", identified: "цель опознана" }[level];
       log(state, uav.side, "разведка", "БпЛА " + uav.name + " над " + zone.kind + " «" + zone.name + "»: " + lvlRu + " " + where + " (дальность " + Math.round(det.distanceM) + " м, БпЛА в " + uav.position.mgrs + ").", { uavId: uav.id, targetId: rec.targetId, level, zoneId: zone.id });
       if (!mission.contactsFound.includes(rec.targetId)) mission.contactsFound.push(rec.targetId);
+    }
+  }
+  for (const d of state.decoys ?? []) {
+    if (d.side === uav.side || d.active === false || d.destroyed === true) continue;
+    const dp = worldPos(d.position);
+    if (dist(dp, uav.position) > radius * 1.6) continue;
+    const inZone = isPointInIstarZone(dp, { ...zone, active: true });
+    if (!(inZone || dist(dp, zoneCenter(zone)) <= zoneExtentM(zone) + radius)) continue;
+    const view = evaluateDecoyObservation(d, { id: uav.id, position: uav.position, isUav: true, kind: "uav" }, { sensor: "optical" });
+    if (!view.detected) continue;
+    const rec = {
+      timeMin: r2(state.timeMin), turn: state.turn, observerId: uav.id, side: uav.side,
+      targetId: d.id, level: "detected", score: r3(0.6 * uav.sensorEffectiveness), distanceM: view.distanceM,
+      zoneId: zone.id, inZone, position: clone(dp), mgrs: dp.mgrs, source: "uav",
+      apparentClass: view.apparentClass, isDecoy: false,
+    };
+    tagContactNav(state, uav, rec, rng);
+    found.push(rec);
+    if (uav.bufferingIntel) { bufferUavIntel(uav, rec); continue; }
+    const prev = state.detections.find((x) => x.observerId === uav.id && x.targetId === d.id);
+    if (!prev) {
+      state.detections.push(rec);
+      log(state, uav.side, "разведка", "БпЛА " + uav.name + " над " + zone.kind + " «" + zone.name + "»: цель обнаружена в " + dp.mgrs + " (дальность " + Math.round(view.distanceM) + " м, БпЛА в " + uav.position.mgrs + ").", { uavId: uav.id, targetId: d.id, level: "detected", zoneId: zone.id });
     }
   }
   return found;
@@ -546,7 +586,11 @@ function stepUav(state, uav, h, env, rng, events) {
   // канал управления
   const link = evaluateUavLink(uav, env);
   const prevLink = uav.linkStatus;
-  uav.linkStatus = link.status;
+  const autonomy = uavAutonomyMode(uav, mission);
+  const lostNow = autonomy ? uavLinkLost(uav, link, env) : link.status === "lost";
+  uav.linkStatus = autonomy && lostNow ? "lost" : link.status;
+  uav.commsLost = lostNow;
+  applyGnssNav(state, uav, env, rng);
   uav.linkQuality = link.quality;
   uav.jammingLevel = link.jammingLevel;
   uav.sensorEffectiveness = r3(clamp(weatherSensorFactor(env) * (0.35 + 0.65 * link.quality), 0, 1));
@@ -554,7 +598,41 @@ function stepUav(state, uav, h, env, rng, events) {
     const src = link.sources.map((s) => s.name).join(", ");
     log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") в " + uav.position.mgrs + ": канал " + (link.status === "lost" ? "потерян" : "ухудшен") + (src ? " (РЭБ: " + src + ")" : "") + ", качество " + r2(link.quality) + ".", { uavId: uav.id, linkStatus: link.status, jammingLevel: link.jammingLevel });
   }
-  if (link.status === "lost" && uav.status !== "returning") {
+  let holdPosition = false;
+  if (autonomy && lostNow) {
+    uav.autonomyActive = autonomy;
+    if (autonomy === "lost_hover") {
+      // дешёвый коптер: зависает на месте, маршрут не продолжается
+      if (!uav.hovering) {
+        uav.hovering = true;
+        events.push({ type: "uav_lost_hover", uavId: uav.id });
+        log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") потерял канал управления в " + uav.position.mgrs + " и завис на месте (режим lost_hover).", { uavId: uav.id, autonomyMode: autonomy });
+      }
+      holdPosition = true;
+    } else if (autonomy === "autonomous_route") {
+      // разведывательное крыло: продолжает маршрут автономно, копит разведданные на борту
+      if (!uav.bufferingIntel) {
+        uav.bufferingIntel = true;
+        events.push({ type: "uav_autonomous_route", uavId: uav.id });
+        log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") потерял связь в " + uav.position.mgrs + " и продолжает маршрут автономно (режим autonomous_route), разведданные записываются на борт.", { uavId: uav.id, autonomyMode: autonomy });
+      }
+    } else if (uav.status !== "returning") {
+      startRtb(state, uav, "потеря канала управления из-за РЭБ");
+    }
+  } else if (autonomy && !lostNow && (uav.hovering || uav.bufferingIntel || uav.autonomyActive)) {
+    if (uav.hovering) {
+      uav.hovering = false;
+      log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") восстановил канал управления в " + uav.position.mgrs + " и продолжает задачу.", { uavId: uav.id });
+    }
+    uav.bufferingIntel = false;
+    uav.autonomyActive = null;
+    if ((uav.intelBuffer ?? []).length) {
+      const merged = flushUavIntelBuffer(state, uav.id);
+      events.push({ type: "uav_intel_flushed", uavId: uav.id, count: merged.length });
+    }
+  }
+
+  if (!autonomy && link.status === "lost" && uav.status !== "returning") {
     // потеря канала: автономный возврат; при сильном подавлении навигации лёгкий коптер может быть потерян
     const crashP = uav.airframe === "quadcopter" ? clamp((link.jammingLevel - 0.8) * (1 - uav.jamResistance) * 1.5, 0, 0.6) : 0;
     if (crashP > 0 && rng.chance(crashP)) {
@@ -565,7 +643,7 @@ function stepUav(state, uav, h, env, rng, events) {
       return;
     }
     startRtb(state, uav, "потеря канала управления из-за РЭБ");
-  } else if (link.status === "lost" && uav.airframe === "quadcopter" && uav.status === "returning") {
+  } else if (!autonomy && link.status === "lost" && uav.airframe === "quadcopter" && uav.status === "returning") {
     const crashP = clamp((link.jammingLevel - 0.9) * (1 - uav.jamResistance), 0, 0.3) * h;
     if (crashP > 0 && rng.chance(crashP)) {
       uav.status = "crashed";
@@ -589,7 +667,12 @@ function stepUav(state, uav, h, env, rng, events) {
   }
 
   const budgetM = uav.cruiseSpeedMps * h * 60 * (link.status === "degraded" ? 0.9 : 1);
-  if (uav.status === "transit" && mission) {
+  if (holdPosition) {
+    if (uav.status === "on_station" && mission) {
+      mission.onStationMin += h;
+      observeFromUav(state, uav, mission, env, rng);
+    }
+  } else if (uav.status === "transit" && mission) {
     const target = mission.patrolWaypoints[0];
     const mv = moveToward(uav.position, target, budgetM);
     uav.position = mv.pos;
@@ -628,6 +711,12 @@ function stepUav(state, uav, h, env, rng, events) {
       if (mission) mission.status = mission.status === "returning" ? "completed" : mission.status;
       uav.missionId = null;
       events.push({ type: "uav_landed", uavId: uav.id });
+      uav.bufferingIntel = false;
+      uav.hovering = false;
+      if ((uav.intelBuffer ?? []).length) {
+        const merged = flushUavIntelBuffer(state, uav.id);
+        events.push({ type: "uav_intel_flushed", uavId: uav.id, count: merged.length });
+      }
       log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") вернулся на площадку " + uav.base.mgrs + ", остаток полёта " + r1(uav.batteryMin) + " мин; начато обслуживание.", { uavId: uav.id });
     }
   }
@@ -808,8 +897,281 @@ export function completeReconTask(state, taskId) {
   return true;
 }
 
+
+// ------------------------------------------------------------------ Блок 3A: автономность БпЛА при потере связи, макеты, NOGNSS
+
+/** Режимы поведения БпЛА при потере канала управления. */
+export const UAV_AUTONOMY_MODES = Object.freeze({
+  LOST_HOVER: "lost_hover",
+  RTH: "rth",
+  AUTONOMOUS_ROUTE: "autonomous_route",
+});
+const AUTONOMY_SET = new Set(Object.values(UAV_AUTONOMY_MODES));
+
+export function normalizeAutonomyMode(mode) {
+  if (mode === undefined || mode === null) return null;
+  const k = String(mode).trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const aliases = {
+    lost_hover: "lost_hover", hover: "lost_hover", lost: "lost_hover", зависание: "lost_hover",
+    rth: "rth", rtb: "rth", return_home: "rth", return_to_home: "rth",
+    autonomous_route: "autonomous_route", autonomous: "autonomous_route", route: "autonomous_route",
+  };
+  const m = aliases[k];
+  if (!m || !AUTONOMY_SET.has(m)) throw new RangeError("Неизвестный режим автономности БпЛА: " + mode);
+  return m;
+}
+
+/** Режим автономности БпЛА: явный autonomyMode / commsLossBehavior, иначе null (прежнее поведение — возврат). */
+export function uavAutonomyMode(uav, mission = null) {
+  return normalizeAutonomyMode(uav?.autonomyMode ?? uav?.commsLossBehavior ?? mission?.autonomyMode ?? mission?.commsLossBehavior ?? null);
+}
+
+function uavLinkLost(uav, link, env) {
+  if (env.commsLost === true) return true;
+  if (env.commsLost && typeof env.commsLost === "object" && env.commsLost[uav.id] === true) return true;
+  if (Array.isArray(env.commsLostUavIds) && env.commsLostUavIds.includes(uav.id)) return true;
+  if (typeof env.uavLinkCheck === "function") {
+    const r = env.uavLinkCheck(uav, env);
+    if (r === false || r === "lost") return true;
+    if (r === true || r === "ok") return false;
+  }
+  return link.status === "lost";
+}
+
+function bufferUavIntel(uav, rec) {
+  if (!Array.isArray(uav.intelBuffer)) uav.intelBuffer = [];
+  const key = (rec.targetId ?? "") + "|" + (rec.turn ?? "") + "|" + (rec.level ?? "");
+  const prev = uav.intelBuffer.find((b) => b.bufferKey === key);
+  if (prev) { Object.assign(prev, rec, { bufferKey: key }); return; }
+  uav.intelBuffer.push({ ...clone(rec), bufferKey: key, bufferedOnboard: true });
+}
+
+/** Слить бортовой буфер разведданных БпЛА в state.detections (при восстановлении связи или посадке). */
+export function flushUavIntelBuffer(state, uavId) {
+  const uav = uavById(state, uavId);
+  const buf = Array.isArray(uav.intelBuffer) ? uav.intelBuffer : [];
+  const order = ["none", "suspected", "detected", "identified"];
+  const merged = [];
+  for (const b of buf) {
+    const rec = { ...clone(b), deliveredFromBuffer: true, deliveredTurn: state.turn };
+    delete rec.bufferKey;
+    const prev = state.detections.find((d) => d.observerId === rec.observerId && d.targetId === rec.targetId);
+    if (!prev) state.detections.push(rec);
+    else if (order.indexOf(rec.level) >= order.indexOf(prev.level)) Object.assign(prev, rec);
+    merged.push(rec);
+    const m = state.missions.find((x) => x.uavId === uav.id);
+    if (m && rec.targetId && !m.contactsFound.includes(rec.targetId)) m.contactsFound.push(rec.targetId);
+  }
+  uav.intelBuffer = [];
+  if (merged.length) {
+    log(state, uav.side, "разведка", "БпЛА " + uav.name + " (" + uav.id + ") восстановил связь и передал накопленные на борту разведданные: контактов — " + merged.length + ".", { uavId: uav.id, flushed: merged.length });
+  }
+  return merged;
+}
+
+/** Буфер бортовых разведданных БпЛА (копия). */
+export function getUavIntelBuffer(state, uavId) {
+  const uav = uavById(state, uavId);
+  return clone(uav.intelBuffer ?? []);
+}
+
+function gnssJammersOf(env) {
+  return env.gnssJammers ?? env.ewJammers ?? env.jammers ?? [];
+}
+
+function applyGnssNav(state, uav, env, rng) {
+  const jammers = gnssJammersOf(env);
+  let g = null;
+  if (env.gnssJamming && typeof env.gnssJamming === "object" && typeof env.gnssJamming.nognss === "boolean" && !jammers.length) g = env.gnssJamming;
+  else g = evaluateGnssJamming(uav.position, jammers, {});
+  if (env.nognss === true && !g.nognss) g = { ...g, nognss: true, tag: "NOGNSS", navStatus: "NOGNSS", navErrorM: Math.max(g.navErrorM ?? 0, 60), degradation: Math.max(g.degradation ?? 0, 0.5) };
+  const was = uav.nognss === true;
+  uav.nognss = Boolean(g.nognss);
+  uav.navStatus = uav.nognss ? "NOGNSS" : "gnss_ok";
+  uav.tags = (uav.tags ?? []).filter((t) => t !== "NOGNSS");
+  if (uav.nognss) uav.tags.push("NOGNSS");
+  uav.navErrorM = r1(g.navErrorM ?? 5);
+  uav.gnssDegradation = g.degradation ?? 0;
+  if (uav.nognss) {
+    const ang = rng.next() * 2 * Math.PI;
+    const rad = uav.navErrorM * Math.sqrt(rng.next());
+    uav.estimatedPosition = worldPos(offsetMeters(uav.position.utm, rad * Math.sin(ang), rad * Math.cos(ang)));
+  } else {
+    uav.estimatedPosition = clone(uav.position);
+  }
+  if (uav.nognss && !was) {
+    log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") в " + uav.position.mgrs + ": подавление спутниковой навигации GNSS — метка NOGNSS, ошибка позиционирования до " + Math.round(uav.navErrorM) + " м.", { uavId: uav.id, navErrorM: uav.navErrorM });
+  }
+}
+
+function tagContactNav(state, uav, rec, rng) {
+  if (!uav.nognss) return rec;
+  rec.nognss = true;
+  rec.navStatus = "NOGNSS";
+  rec.tags = [...new Set([...(rec.tags ?? []), "NOGNSS"])];
+  rec.navErrorM = uav.navErrorM;
+  if (rec.position) {
+    const ang = rng.next() * 2 * Math.PI;
+    const rad = uav.navErrorM * Math.sqrt(rng.next());
+    const est = worldPos(offsetMeters(rec.position.utm ?? rec.position, rad * Math.sin(ang), rad * Math.cos(ang)));
+    rec.estimatedPosition = est;
+    rec.positionErrorM = r1(dist(est, rec.position));
+  }
+  return rec;
+}
+
+// ------------------------------------------------------------------ макеты техники / ложные цели
+
+export const DECOY_KINDS = Object.freeze(["tank", "artillery", "radar"]);
+export const DECOY_CLOSE_INSPECTION_M = 150;
+export const DECOY_MEDIUM_RANGE_M = 400;
+
+const DECOY_KIND_ALIASES = Object.freeze({
+  tank: "tank", mbt: "tank", танк: "tank",
+  artillery: "artillery", howitzer: "artillery", gun: "artillery", артиллерия: "artillery", орудие: "artillery",
+  radar: "radar", рлс: "radar",
+});
+
+const DECOY_CLASS_RU = Object.freeze({ tank: "танк", artillery: "артиллерийское орудие", radar: "РЛС" });
+
+/**
+ * Создать макет техники / ложную цель.
+ * spec: { id?, decoyKind | type | kind: "tank"|"artillery"|"radar", side, position, thermalImitation?, rfImitation?, name? }
+ */
+export function createDecoy(state, spec = {}) {
+  const kindRaw = String(spec.decoyKind ?? spec.type ?? spec.kind ?? "tank").trim().toLowerCase();
+  const decoyKind = DECOY_KIND_ALIASES[kindRaw];
+  if (!decoyKind) throw new RangeError("Неизвестный тип макета: " + kindRaw);
+  const side = normalizeSide(spec.side ?? "zsu");
+  const position = worldPos(spec.position ?? spec.mgrs ?? spec.pos);
+  const decoy = {
+    id: spec.id ? String(spec.id) : (state ? nextId(state, "decoy") : "decoy"),
+    name: spec.name ?? ("макет: " + DECOY_CLASS_RU[decoyKind]),
+    side,
+    decoyKind,
+    isDecoy: true,
+    position,
+    mgrs: position.mgrs,
+    thermalImitation: spec.thermalImitation === true,
+    rfImitation: spec.rfImitation === true,
+    headingDeg: typeof spec.headingDeg === "number" ? spec.headingDeg : null,
+    active: spec.active !== false,
+    destroyed: spec.destroyed === true,
+    exposed: false,
+    exposedBy: [],
+  };
+  if (state) {
+    if (!Array.isArray(state.decoys)) state.decoys = [];
+    if (state.decoys.some((d) => d.id === decoy.id)) throw new RangeError("duplicate decoy id: " + decoy.id);
+    state.decoys.push(decoy);
+  }
+  return clone(decoy);
+}
+
+/** Зарегистрировать заранее созданный макет в состоянии. */
+export function registerDecoy(state, decoy) {
+  if (!Array.isArray(state.decoys)) state.decoys = [];
+  const d = decoy.isDecoy === true && decoy.decoyKind ? clone(decoy) : createDecoy(null, decoy);
+  const i = state.decoys.findIndex((x) => x.id === d.id);
+  if (i >= 0) state.decoys[i] = d; else state.decoys.push(d);
+  return clone(d);
+}
+
+function observerSensor(observer, options) {
+  const s = String(options.sensor ?? observer?.sensor ?? "").toLowerCase();
+  if (s) return s;
+  if (observer?.thermalOnly === true) return "thermal";
+  if (observer?.rfSensor === true || observer?.esm === true) return "rf";
+  return "optical";
+}
+
+/**
+ * Как макет выглядит для наблюдателя.
+ * observer: { position, isUav?, kind?, sensor?, side? }
+ * options: { sensor?, verify?, inspect?, closeInspectionM? }
+ * С БпЛА и на средней/большой дистанции макет выглядит как настоящая цель своего класса, isDecoy скрыт.
+ * Разоблачение — только при ближнем наземном досмотре или явной верификации (verify / inspect).
+ */
+export function evaluateDecoyObservation(decoy, observer = {}, options = {}) {
+  const dp = worldPos(decoy.position ?? decoy.mgrs);
+  let distanceM = null;
+  const op = observer?.position ?? observer?.mgrs ?? (observer && (observer.utm || typeof observer.x === "number") ? observer : null);
+  if (op) distanceM = dist(worldPos(op), dp);
+  const isUav = Boolean(observer?.isUav || observer?.kind === "uav" || observer?.type === "uav" || options.fromUav);
+  const sensor = observerSensor(observer, options);
+  const closeM = options.closeInspectionM ?? DECOY_CLOSE_INSPECTION_M;
+  const explicitVerify = options.verify === true || options.inspect === true || observer?.verify === true;
+  const groundClose = !isUav && distanceM !== null && distanceM <= closeM && (observer?.groundInspection !== false);
+  const verified = explicitVerify || groundClose || decoy.exposed === true && options.keepExposed === true;
+
+  let visible = decoy.active !== false && decoy.destroyed !== true;
+  if (sensor === "thermal" && !decoy.thermalImitation) visible = false;
+  if ((sensor === "rf" || sensor === "sigint" || sensor === "radar") && !decoy.rfImitation) visible = false;
+
+  const view = {
+    contactId: decoy.id,
+    targetId: decoy.id,
+    detected: visible,
+    apparentClass: decoy.decoyKind,
+    apparentClassRu: DECOY_CLASS_RU[decoy.decoyKind],
+    kind: decoy.decoyKind,
+    side: decoy.side,
+    position: clone(dp),
+    mgrs: dp.mgrs,
+    distanceM: distanceM === null ? null : r1(distanceM),
+    sensor,
+    observerIsUav: isUav,
+    rangeBand: distanceM === null ? null : distanceM <= closeM ? "close" : distanceM <= (options.mediumRangeM ?? 2500) ? "medium" : "long",
+    thermalSignature: Boolean(decoy.thermalImitation),
+    rfSignature: Boolean(decoy.rfImitation),
+    isDecoy: false,
+    exposed: false,
+    verified: false,
+    source: isUav ? "uav" : "ground",
+  };
+  if (verified) {
+    view.isDecoy = true;
+    view.exposed = true;
+    view.verified = true;
+    view.apparentClass = "decoy_" + decoy.decoyKind;
+    view.verification = explicitVerify ? "verification_check" : "close_ground_inspection";
+  }
+  return view;
+}
+
+/** Осмотреть все макеты состояния одним наблюдателем. options.includeUndetected — вернуть и невидимые. */
+export function observeDecoys(state, observer = {}, options = {}) {
+  const out = [];
+  for (const d of state.decoys ?? []) {
+    if (observer?.side && normalizeSideSafe(observer.side) === d.side && !options.includeFriendly) continue;
+    const v = evaluateDecoyObservation(d, observer, options);
+    if (v.exposed && !d.exposed) {
+      d.exposed = true;
+      d.exposedBy.push(observer?.id ?? null);
+      if (state.logEntries) log(state, observer?.side ?? null, "разведка", "Ближний досмотр в " + d.mgrs + ": объект опознан как макет (" + DECOY_CLASS_RU[d.decoyKind] + ").", { decoyId: d.id });
+    }
+    if (v.detected || options.includeUndetected) out.push(v);
+  }
+  return out;
+}
+
+/** Явная верификация объекта: возвращает разоблачённый вид, если это макет. */
+export function inspectDecoy(state, decoyId, inspector = {}, options = {}) {
+  const d = (state.decoys ?? []).find((x) => x.id === String(decoyId));
+  if (!d) return { found: false, isDecoy: false };
+  const v = evaluateDecoyObservation(d, inspector, { ...options, verify: true });
+  if (!d.exposed) {
+    d.exposed = true;
+    d.exposedBy.push(inspector?.id ?? null);
+    log(state, inspector?.side ?? null, "разведка", "Верификация объекта в " + d.mgrs + ": это макет (" + DECOY_CLASS_RU[d.decoyKind] + "), а не настоящая цель.", { decoyId: d.id });
+  }
+  return { found: true, ...v };
+}
+
 export default {
   createIstarTasksState, addUav, assignUavMission, recallUavToBase, stepIstarTasks, getUavObservers,
   addSigintStation, assignSigintTask, evaluateSigintTasks, listTacticalUavs, listSigintSystems,
   buildPatrolWaypoints, registerIstarZone, addReconTask, weatherLaunchCheck,
+  UAV_AUTONOMY_MODES, createDecoy, registerDecoy, evaluateDecoyObservation, observeDecoys, inspectDecoy,
+  flushUavIntelBuffer, getUavIntelBuffer,
 };

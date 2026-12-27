@@ -597,6 +597,53 @@ test("окоп как полилиния (line, facingDeg, lengthM, coverDistanc
   assert(covEnemy.found && covEnemy.dugIn, "подразделение противника в <= 10 м также получает бонус окопа");
 });
 
+
+suite("Блок 3A: GNSS-боеприпасы в зоне NOGNSS");
+
+test("GPS/GNSS-боеприпас в зоне NOGNSS получает заметно больший КВО, неуправляемый снаряд не меняется", () => {
+  const jam = [{ id: "pole", typeId: "r340rp_pole21", side: "rf", position: at(0, 0) }];
+  for (const m of ["excalibur", "gmlrs", "krasnopol_gnss", { gnssGuided: true, cepM: 5 }, { guidance: "gps", cepM: 6 }]) {
+    const clear = fs.evaluateMunitionGnssAccuracy(m, at(300, 0), {});
+    const jammed = fs.evaluateMunitionGnssAccuracy(m, at(300, 0), { ewJammers: jam });
+    assertEqual(clear.gnssGuided, true);
+    assertEqual(clear.nognss, false);
+    assertEqual(jammed.nognss, true);
+    assertEqual(jammed.tag, "NOGNSS");
+    assert(jammed.cepM >= clear.cepM * 2, "КВО GNSS-боеприпаса растёт: " + clear.cepM + " → " + jammed.cepM);
+  }
+  const flag = fs.evaluateMunitionGnssAccuracy("excalibur", at(300, 0), { nognss: true });
+  assert(flag.cepM > flag.baseCepM * 2);
+  const dumbClear = fs.evaluateMunitionGnssAccuracy({ cepM: 30 }, at(300, 0), {});
+  const dumbJam = fs.evaluateMunitionGnssAccuracy({ cepM: 30 }, at(300, 0), { ewJammers: jam });
+  assertEqual(dumbClear.gnssGuided, false);
+  assertEqual(dumbJam.cepM, dumbClear.cepM, "неуправляемый снаряд не зависит от GNSS");
+  assertEqual(dumbJam.nognss, false);
+
+  const run = (req, opts = {}) => {
+    const st = fs.createFireSupportState({ seed: 9, batteries: [{ id: "b1", side: "zsu", asset: "howitzer_152", position: at(0, -5000) }] });
+    const r = fs.requestFireMission(st, { batteryId: "b1", target: at(300, 0), fireMode: "planned", salvos: 1, ...req });
+    assert(r.ok, r.reason);
+    let salvo = null;
+    for (let t = 0; t < 4 && !salvo; t++) {
+      const ev = fs.advanceFireSupportTurn(st, [], opts).events.find((e) => e.type === "salvo");
+      if (ev) salvo = ev;
+    }
+    return { r, salvo };
+  };
+  const gClear = run({ precisionMunition: "excalibur" });
+  const gJam = run({ precisionMunition: "excalibur", ewJammers: jam });
+  assertEqual(gClear.r.gnssGuided, true);
+  assertEqual(gJam.r.nognss, true);
+  assertEqual(gJam.r.tag, "NOGNSS");
+  assertEqual(gJam.salvo.nognss, true);
+  assertEqual(gJam.salvo.tag, "NOGNSS");
+  assert(gJam.salvo.cepM >= gClear.salvo.cepM * 2, "залп Excalibur: КВО " + gClear.salvo.cepM + " → " + gJam.salvo.cepM);
+  const dClear = run({});
+  const dJam = run({}, { ewJammers: jam });
+  assertEqual(dJam.salvo.cepM, dClear.salvo.cepM, "обычный ОФ-снаряд: КВО без изменений");
+  assertEqual(dJam.salvo.nognss, undefined);
+});
+
 const { results, passed, failed, total } = summarize();
 let cur = "";
 for (const r of results) {
