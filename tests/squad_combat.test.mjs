@@ -7,6 +7,7 @@ import { computeLineOfSight } from "../src/physical_los.js";
 import {
   SQUAD_COMBAT_CONTRACT_VERSION, canSquadEngage, resolveSquadVolley, soldierAmmoFor,
   resolveSquadEngagement, resolveSoldierCover,
+  resolveMultiSquadEngagement, WEAPON_COMBAT_ROF, FIRE_INTENSITY_MODES, computeTurnAmmoExpenditure, combatRofFor, fireIntensityOf,
 } from "../src/squad_combat.js";
 
 let passed = 0; let failed = 0;
@@ -524,6 +525,216 @@ test("детерминизм двустороннего контакта и ра
   eq(e.ammoSpent.total, e.ammoSpent.attacker + e.ammoSpent.defender);
   eq(e.attackerVolley.ammoSpent, e.attackerVolley.shots.reduce((n, s) => n + s.rounds, 0));
   eq(e.returnFireVolley.ammoSpent, e.returnFireVolley.shots.reduce((n, s) => n + s.rounds, 0));
+});
+
+// ------------------------------------------------------------------ калибровка боя (задача 28)
+
+const NINE = ["squad_leader", "senior_rifleman", "rifleman", "rifleman", "machine_gunner", "grenadier", "assistant_grenadier", "sniper", "rifleman"];
+function squad9(id, side, east, north, extra = {}, soldierExtra = {}) {
+  const soldiers = NINE.map((b, i) => soldier(b, side, { position: pos(east + (i - 4) * 4, north), ...soldierExtra }));
+  return { id, name: id, side, position: pos(east, north), suppression: 0, soldiers, ...extra };
+}
+const isDeadS = (s) => s.alive === false || s.statuses?.casualtyStatus === "dead";
+const isCapableS = (s) => !isDeadS(s) && s.statuses?.woundLevel !== "severe" && s.statuses?.consciousness !== "unconscious";
+const isWoundedS = (s) => (s.statuses?.wounds?.length ?? 0) > 0;
+function effectiveSuppression(u) {
+  const live = u.soldiers.filter(isCapableS);
+  if (!live.length) return 100;
+  return live.reduce((a, s) => a + Math.max(s.statuses?.suppression ?? 0, u.suppression ?? 0), 0) / live.length;
+}
+function decaySuppression(u, amount) {
+  u.suppression = Math.max(0, (u.suppression || 0) - amount);
+  for (const s of u.soldiers) if (s.statuses) s.statuses.suppression = Math.max(0, (s.statuses.suppression || 0) - amount);
+}
+
+test("1 ствол = 1 ресурс за ход: firedSoldierIds (Set и Array) запрещает повторный полный залп", () => {
+  for (const make of [() => new Set(), () => []]) {
+    const fired = make();
+    const A0 = squad9("A", "zsu", 0, 0); const B0 = squad9("B", "rf", 0, 250);
+    const e1 = resolveSquadEngagement(clone(A0), clone(B0), { seed: 5, firedSoldierIds: fired });
+    const size = fired instanceof Set ? fired.size : fired.length;
+    eq(size, 18, "все 18 стволов обеих сторон отмечены");
+    eq(e1.firedThisEngagement.length, 18);
+    const A1 = clone(A0); const B1 = clone(B0);
+    const e2 = resolveSquadEngagement(A1, B1, { seed: 6, firedSoldierIds: fired });
+    eq(e2.attackerVolley.shots.length, 0, "A уже отстреляла — повторного залпа нет");
+    eq(e2.returnFireVolley.shots.length, 0, "B уже отвечала — повторного ответа нет");
+    eq(e2.ammoSpent.total, 0, "повторного расхода БК нет");
+    assert(e2.attackerVolley.skipped.every((s) => s.reason === "already_fired"), "причина already_fired");
+    assert(e2.logEntries.some((l) => /ресурс ствола уже израсходован/.test(l.text)), "русская запись журнала");
+  }
+});
+
+test("resolveMultiSquadEngagement: оборона против 3 отделений — каждый ствол обороны стреляет не более раза за ход", () => {
+  const D = squad9("D", "zsu", 0, 0, { cover: "trench" }, { posture: "dug_in", cover: "trench" });
+  const A = [squad9("A1", "rf", -60, 250), squad9("A2", "rf", 0, 250), squad9("A3", "rf", 60, 250)];
+  const fired = new Set();
+  const m = resolveMultiSquadEngagement(A, D, { seed: 3, firedSoldierIds: fired });
+  const retIds = m.engagements.flatMap((e) => e.result.returnFireVolley.shots.map((s) => s.shooterId));
+  eq(new Set(retIds).size, retIds.length, "нет дублирования ответного огня");
+  assert(retIds.length <= 9 && retIds.length >= 7, "оборона отвечает своими стволами: " + retIds.length);
+  eq(m.shots.attackers, 27, "каждый атакующий стреляет своими стволами");
+  eq(m.defenderAssignment.map((a) => a.defenderIds.length).join(","), "3,3,3", "стволы распределены поровну");
+  const assigned = m.defenderAssignment.flatMap((a) => a.defenderIds);
+  eq(new Set(assigned).size, 9, "каждый ствол назначен ровно одному атакующему");
+  // расход БК обороны равен сумме выстрелов её ответного огня, без дублей
+  const retAmmo = m.engagements.reduce((n, e) => n + e.result.returnFireVolley.ammoSpent, 0);
+  eq(m.ammoSpent.defender, retAmmo);
+  const perShooter = {};
+  for (const e of m.engagements) for (const s of e.result.returnFireVolley.shots) perShooter[s.shooterId] = (perShooter[s.shooterId] || 0) + 1;
+  assert(Object.values(perShooter).every((n) => n === 1), "один ствол — один ответ");
+  eq(fired.size, 36, "27 атакующих + 9 обороняющихся стволов");
+  // повторный вызов в том же ходу с тем же набором — никто не стреляет снова
+  const again = resolveMultiSquadEngagement(A, D, { seed: 4, firedSoldierIds: fired });
+  eq(again.ammoSpent.total, 0, "повторный вызов в том же ходу без огня");
+  assert(/[А-Яа-яЁё]/.test(m.summary.text) && /не более одного раза/.test(m.summary.text), "русская сводка");
+  for (const l of m.logEntries) assert(/[А-Яа-яЁё]/.test(l.text), "русский журнал: " + l.text);
+  // без общего набора — детерминизм
+  const A0 = [squad9("A1", "rf", -60, 250), squad9("A2", "rf", 0, 250), squad9("A3", "rf", 60, 250)]; const D0 = squad9("D", "zsu", 0, 0);
+  const x = resolveMultiSquadEngagement(clone(A0), clone(D0), { seed: 8 });
+  const y = resolveMultiSquadEngagement(clone(A0), clone(D0), { seed: 8 });
+  eq(JSON.stringify(x.engagements), JSON.stringify(y.engagements), "детерминизм по seed");
+});
+
+test("WEAPON_COMBAT_ROF и FIRE_INTENSITY_MODES: расход БК АК-74 за 10-мин ход по режимам", () => {
+  const ak = WEAPON_COMBAT_ROF.ak74;
+  eq(ak.combatRofSingle, 40); eq(ak.combatRofBurst, 100); eq(ak.magSize, 30); eq(ak.carryAmmo, 180);
+  for (const id of ["ak74m", "akm"]) { eq(WEAPON_COMBAT_ROF[id].combatRofSingle, 40); eq(WEAPON_COMBAT_ROF[id].combatRofBurst, 100); eq(WEAPON_COMBAT_ROF[id].carryAmmo, 180); }
+  eq(WEAPON_COMBAT_ROF.rpk74.combatRofSingle, 50); eq(WEAPON_COMBAT_ROF.rpk74.combatRofBurst, 150); eq(WEAPON_COMBAT_ROF.rpk74.magSize, 45); eq(WEAPON_COMBAT_ROF.rpk74.carryAmmo, 450);
+  for (const id of ["pk", "pkm", "pkt"]) eq(WEAPON_COMBAT_ROF[id].combatRofBurst, 250, id);
+  eq(WEAPON_COMBAT_ROF.pkm.barrelLimit, 400); eq(WEAPON_COMBAT_ROF.pk.barrelLimit, 500); eq(WEAPON_COMBAT_ROF.pkt.barrelLimit, 500);
+  const inRange = (v, [lo, hi], m) => assert(v >= lo && v <= hi, `${m}: ${v} вне [${lo}, ${hi}]`);
+  inRange(WEAPON_COMBAT_ROF.m249.combatRofBurst, [100, 200], "M249");
+  inRange(WEAPON_COMBAT_ROF.m240b.combatRofBurst, [120, 200], "M240B");
+  inRange(WEAPON_COMBAT_ROF.mg3.combatRofBurst, [150, 250], "MG-3");
+  inRange(WEAPON_COMBAT_ROF.mg42.combatRofBurst, [50, 100], "MG-42");
+  for (const id of ["m4a1", "m16a2", "uar15", "scar_l", "scar_h", "hk416", "sig516"]) {
+    inRange(WEAPON_COMBAT_ROF[id].combatRofSingle, [40, 45], id + " single");
+    inRange(WEAPON_COMBAT_ROF[id].combatRofBurst, [90, 100], id + " burst");
+  }
+  inRange(WEAPON_COMBAT_ROF.rpg7.combatRofSingle, [4, 6], "РПГ-7");
+  eq(WEAPON_COMBAT_ROF.lmp2017.combatRofSingle, 10, "60-мм миномёт");
+  eq(combatRofFor("lmp-2017").combatRofSingle, 10, "алиас LMP-2017");
+
+  eq(FIRE_INTENSITY_MODES.economical.labelRu, "Экономный");
+  eq(FIRE_INTENSITY_MODES.normal.labelRu, "Обычный");
+  eq(FIRE_INTENSITY_MODES.intensive.labelRu, "Интенсивный-подавляющий");
+  eq(fireIntensityOf(undefined).id, "normal", "по умолчанию обычный");
+  eq(fireIntensityOf("экономный").id, "economical");
+
+  const eco = computeTurnAmmoExpenditure("ak74", { fireIntensity: "economical" }).rounds;
+  const nor = computeTurnAmmoExpenditure("ak74").rounds;
+  const inten = computeTurnAmmoExpenditure("ak74", { fireIntensity: "intensive" }).rounds;
+  inRange(eco, [15, 20], "АК-74 экономный");
+  inRange(nor, [30, 45], "АК-74 обычный");
+  inRange(inten, [60, 90], "АК-74 интенсивный");
+  eq(computeTurnAmmoExpenditure("ak74", { remainingAmmo: 12 }).rounds, 12, "ограничение остатком БК");
+  eq(computeTurnAmmoExpenditure("ak74", { remainingAmmo: 0 }).rounds, 0);
+  eq(computeTurnAmmoExpenditure("ak74", { turnDurationMin: 5 }).rounds, Math.round(nor / 2), "масштабирование по длительности хода");
+  console.log(`      АК-74 за ход: экономный ${eco}, обычный ${nor}, интенсивный ${inten} патр.`);
+
+  // фактический расход в бою совпадает с расчётом
+  for (const [mode, lo, hi] of [["economical", 15, 20], ["normal", 30, 45], ["intensive", 60, 90]]) {
+    const a = soldier("rifleman", "zsu");
+    const A = unit("A", "zsu", [a], 0, 0);
+    const B = unit("B", "rf", rifleSquad("rf"), 0, 200);
+    const r = resolveSquadVolley(A, B, { seed: 2, fireIntensity: mode });
+    const shot = r.shots.find((s) => s.shooterId === a.id);
+    assert(shot, "стрелок вёл огонь");
+    inRange(shot.rounds, [lo, hi], "боевой расход АК-74 " + mode);
+  }
+  const low = soldier("rifleman", "zsu", { ammo: 9 });
+  const rl = resolveSquadVolley(unit("A", "zsu", [low], 0, 0), unit("B", "rf", rifleSquad("rf"), 0, 200), { seed: 2 });
+  eq(rl.shots[0].rounds, 9, "в бою расход ограничен остатком БК");
+  eq(low.ammo, 0);
+});
+
+test("режим интенсивности огня масштабирует исходящее подавление", () => {
+  const sup = {};
+  for (const mode of ["economical", "normal", "intensive"]) {
+    let total = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      const A = squad9("A", "zsu", 0, 0);
+      const B = squad9("B", "rf", 0, 250);
+      resolveSquadVolley(A, B, { seed, fireIntensity: mode });
+      total += B.soldiers.reduce((n, s) => n + (s.statuses.suppression || 0), 0);
+    }
+    sup[mode] = total;
+  }
+  assert(sup.economical < sup.normal, `экономный подавляет меньше: ${sup.economical} vs ${sup.normal}`);
+  assert(sup.intensive > sup.normal, `интенсивный подавляет больше: ${sup.intensive} vs ${sup.normal}`);
+});
+
+test("подготовленная оборона: dug_in + окоп получает заметно меньше подавления от стрелкового огня, чем открытая пехота", () => {
+  const measure = (prepared) => {
+    let unitSup = 0; let personal = 0;
+    for (let seed = 1; seed <= 20; seed++) {
+      const D = prepared
+        ? squad9("D", "zsu", 0, 0, { cover: "trench" }, { posture: "dug_in", cover: "trench" })
+        : squad9("D", "zsu", 0, 0);
+      const A = [squad9("A1", "rf", -60, 250), squad9("A2", "rf", 0, 250), squad9("A3", "rf", 60, 250)];
+      for (const a of A) resolveSquadVolley(a, D, { seed: seed * 10 + A.indexOf(a) });
+      unitSup += D.suppression;
+      personal += D.soldiers.reduce((n, s) => n + (s.statuses.suppression || 0), 0);
+    }
+    return { unitSup: unitSup / 20, personal: personal / 20 };
+  };
+  const open = measure(false);
+  const prep = measure(true);
+  assert(prep.unitSup < open.unitSup * 0.6, `окоп режет подавление подразделения: ${prep.unitSup} vs ${open.unitSup}`);
+  assert(prep.personal < open.personal * 0.5, `окоп режет личное подавление: ${prep.personal.toFixed(1)} vs ${open.personal.toFixed(1)}`);
+  assert(prep.unitSup < 90, "оборона в окопе не подавлена до 90% на 1-м ходу");
+});
+
+/**
+ * Эталон 3:1: 1 окопанное отделение (9 бойцов, dug_in + окоп) против 3 наступающих отделений (27 бойцов) на 250 м.
+ * Каждый ход — resolveMultiSquadEngagement (1 ствол = 1 ресурс), затем спад подавления как в движке хода (5 под огнём).
+ * Оборона удержала позицию, если она сохранила боеспособность и нанесла наступающим больше потерь
+ * (выбывшие, при равенстве — раненые), чем понесла сама.
+ */
+function runDefenseBenchmark(seeds = 30, turns = 6) {
+  const out = [];
+  for (let seed = 1; seed <= seeds; seed++) {
+    const D = squad9("DEF", "zsu", 0, 0, { cover: "trench" }, { posture: "dug_in", cover: "trench" });
+    const A = [squad9("ATT1", "rf", -60, 250), squad9("ATT2", "rf", 0, 250), squad9("ATT3", "rf", 60, 250)];
+    let t1 = null;
+    for (let t = 1; t <= turns; t++) {
+      const m = resolveMultiSquadEngagement(A, D, { seed: seed * 100 + t, firedSoldierIds: new Set() });
+      const defShots = m.engagements.flatMap((e) => e.result.returnFireVolley.shots.map((s) => s.shooterId));
+      if (t === 1) t1 = { suppression: effectiveSuppression(D), defenderShots: defShots.length, uniqueDefenderShots: new Set(defShots).size };
+      for (const u of [D, ...A]) decaySuppression(u, 5);
+    }
+    const dW = D.soldiers.filter(isWoundedS).length;
+    const aW = A.reduce((n, a) => n + a.soldiers.filter(isWoundedS).length, 0);
+    const dLost = D.soldiers.filter((s) => !isCapableS(s)).length;
+    const aLost = A.reduce((n, a) => n + a.soldiers.filter((s) => !isCapableS(s)).length, 0);
+    const dCapable = D.soldiers.filter(isCapableS).length;
+    let hold;
+    if (dCapable < 5) hold = false;
+    else if (aLost !== dLost) hold = aLost > dLost;
+    else hold = aW > dW;
+    out.push({ seed, hold, t1, dW, aW, dLost, aLost });
+  }
+  return out;
+}
+
+test("эталон обороны 3:1: окопанное отделение против трёх наступающих на 250 м — около 50/50 на 30 сидах", () => {
+  const rows = runDefenseBenchmark(30, 6);
+  assert(rows.length >= 20);
+  const holds = rows.filter((r) => r.hold).length;
+  const rate = holds / rows.length;
+  const avg = (f) => rows.reduce((n, r) => n + f(r), 0) / rows.length;
+  const t1Sup = avg((r) => r.t1.suppression);
+  const t1Shots = avg((r) => r.t1.defenderShots);
+  assert(rate >= 0.35 && rate <= 0.65, `доля удержания обороны ${(rate * 100).toFixed(1)}% вне 35–65%`);
+  assert(t1Sup < 70, `подавление обороны на 1-м ходу ${t1Sup.toFixed(1)}%`);
+  assert(rows.every((r) => r.t1.suppression < 90), "ни на одном сиде оборона не подавлена до 90% на 1-м ходу");
+  assert(rows.every((r) => r.t1.defenderShots > 0), "оборона отвечает огнём на 1-м ходу");
+  assert(rows.every((r) => r.t1.defenderShots === r.t1.uniqueDefenderShots), "стволы обороны не дублируются");
+  const aCas = avg((r) => r.aW);
+  assert(aCas >= 1.5, `наступающие несут заметные потери: ${aCas.toFixed(2)}`);
+  assert(rows.filter((r) => r.aW > 0).length >= rows.length * 0.8, "потери наступающих почти на всех сидах");
+  console.log(`      Эталон 3:1: сидов ${rows.length}, удержание обороны ${holds}/${rows.length} = ${(rate * 100).toFixed(1)}%; подавление обороны на 1-м ходу ${t1Sup.toFixed(1)}%, ответных стволов ${t1Shots.toFixed(1)}; раненые: наступающие ${aCas.toFixed(2)}, оборона ${avg((r) => r.dW).toFixed(2)}; выбывшие: наступающие ${avg((r) => r.aLost).toFixed(2)}, оборона ${avg((r) => r.dLost).toFixed(2)}`);
 });
 
 test("нет Math.random и запрещённой аббревиатуры в исходниках", () => {
