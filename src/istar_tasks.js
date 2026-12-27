@@ -1,0 +1,815 @@
+// src/istar_tasks.js — Разведзадачи ISTAR: тактические БпЛА и РЭР/РТР нативно на MGRS (Пакет паритета 2).
+// Объединяет матрицу задач ISTAR из wargamer-lab/engine/istar_tasks.js (NAI/TAI, индикатор, срок,
+// статусы active/found/overdue/completed, уведомления) с непрерывной метрической LOS и зонами
+// NAI/TAI из src/fow_istar.js, справочником тактических БпЛА/РЭР data/comms_ew_radar_uav.json
+// (только тактические БпЛА, без БпЛА класса MALE) и оценкой подавления РЭБ src/comms_ew.js.
+// Чистый ES-модуль без DOM. Состояние JSON-сериализуемо. Случайность — только src/rng.js.
+
+import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
+import { createRng } from "./rng.js";
+import { describePosition, offsetMeters, distanceMeters, toUtm } from "./mgrs.js";
+import {
+  evaluateDetection, createIstarZone, isPointInIstarZone, normalizeSide, otherSide,
+} from "./fow_istar.js";
+import { jammingOnLink } from "./comms_ew.js";
+
+export const ISTAR_TASKS_CONTRACT_VERSION = "1.0.0";
+export const ISTAR_TASKS_SCHEMA = "frago-mgrs-istar-tasks-v1";
+
+export const TASK_STATUSES = Object.freeze({
+  ACTIVE: "active", FOUND: "found", OVERDUE: "overdue", COMPLETED: "completed",
+});
+
+export const UAV_STATUSES = Object.freeze([
+  "ready", "transit", "on_station", "returning", "recharging", "grounded", "lost", "crashed",
+]);
+
+/** Лётные характеристики по типу планера (игровые допущения, симметрично для обеих сторон). */
+export const AIRFRAME_PROFILES = Object.freeze({
+  quadcopter: Object.freeze({
+    cruiseSpeedMps: 12, defaultAltitudeM: 120, maxWindMps: 12, windToleranceMps: 6,
+    sensorRadiusM: 800, rechargeMin: 25, launchPrepMin: 3,
+  }),
+  fixed_wing: Object.freeze({
+    cruiseSpeedMps: 25, defaultAltitudeM: 600, maxWindMps: 18, windToleranceMps: 10,
+    sensorRadiusM: 1800, rechargeMin: 40, launchPrepMin: 10,
+  }),
+});
+
+/** Резерв энергии на возврат: доля пути до базы сверх расчётной + фиксированный запас, мин. */
+const RTB_RESERVE_FACTOR = 1.15;
+const RTB_RESERVE_MIN = 2;
+const ARRIVE_EPS_M = 2;
+const ORBIT_POINTS = 8;
+
+const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const r1 = (v) => Math.round(v * 10) / 10;
+const r2 = (v) => Math.round(v * 100) / 100;
+const r3 = (v) => Math.round(v * 1000) / 1000;
+
+// ------------------------------------------------------------------ справочник
+
+const MALE_RE = /bayraktar|tb-?2|orion|орион|байрактар|male|reaper|forpost|форпост/i;
+
+function isMale(entry) {
+  return MALE_RE.test(String(entry.id) + " " + String(entry.name ?? "")) || entry.uavClass === "male";
+}
+
+/** Тактические БпЛА из справочника (БпЛА класса MALE исключены). */
+export function listTacticalUavs(side = null) {
+  const s = side ? normalizeSide(side) : null;
+  return (CATALOG.uavs || [])
+    .filter((u) => u.category === "uav" && !isMale(u))
+    .filter((u) => !s || u.side === "both" || u.side === s)
+    .map((u) => clone(u));
+}
+
+export function getTacticalUavSpec(typeId) {
+  const spec = (CATALOG.uavs || []).find((u) => u.id === typeId);
+  if (!spec) throw new RangeError("Неизвестный тип БпЛА: " + typeId);
+  if (isMale(spec)) throw new RangeError("БпЛА класса MALE не поддерживается тактическим уровнем: " + typeId);
+  return clone(spec);
+}
+
+/** Средства РЭР/РТР из справочника. */
+export function listSigintSystems(side = null) {
+  const s = side ? normalizeSide(side) : null;
+  return (CATALOG.sigint || []).filter((x) => !s || x.side === "both" || x.side === s).map((x) => clone(x));
+}
+
+export function getSigintSpec(typeId) {
+  const spec = (CATALOG.sigint || []).find((x) => x.id === typeId);
+  if (!spec) throw new RangeError("Неизвестное средство РЭР/РТР: " + typeId);
+  return clone(spec);
+}
+
+// ------------------------------------------------------------------ позиции и геометрия
+
+export function worldPos(pos) {
+  let p = pos;
+  if (p && typeof p === "object" && !p.utm && !p.pose && typeof p.mgrs !== "string" && typeof p.lat !== "number"
+      && typeof p.eastingM !== "number" && typeof p.easting !== "number" && p.position) p = p.position;
+  if (p && typeof p === "object" && typeof p.easting === "number" && p.eastingM === undefined) {
+    p = { zone: p.zone, hemisphere: p.hemisphere ?? "N", eastingM: p.easting, northingM: p.northing };
+  }
+  const d = describePosition(p);
+  return { lat: d.lat, lon: d.lon, utm: { ...d.utm }, mgrs: d.mgrs };
+}
+
+function en(pos) {
+  const u = toUtm(pos && pos.utm ? pos.utm : pos);
+  return { e: u.eastingM, n: u.northingM };
+}
+
+function dist(a, b) { return distanceMeters(a.utm ?? a, b.utm ?? b); }
+
+function moveToward(from, to, maxM) {
+  const a = en(from); const b = en(to);
+  const d = Math.hypot(b.e - a.e, b.n - a.n);
+  if (d <= maxM + 1e-9) return { pos: worldPos(to), movedM: d, arrived: true };
+  const k = maxM / d;
+  const p = offsetMeters(from.utm ?? from, (b.e - a.e) * k, (b.n - a.n) * k);
+  return { pos: worldPos(p), movedM: maxM, arrived: false };
+}
+
+function normalizeZone(zone) {
+  if (!zone) return null;
+  if (zone.shape && (zone.center || zone.vertices)) return clone(zone);
+  return createIstarZone(zone);
+}
+
+function zoneCenter(zone) {
+  if (zone.shape === "circle") return worldPos(zone.center ?? zone.centerMgrs);
+  const vs = (zone.vertices ?? zone.verticesMgrs).map(en);
+  const e = vs.reduce((s, v) => s + v.e, 0) / vs.length;
+  const n = vs.reduce((s, v) => s + v.n, 0) / vs.length;
+  const ref = toUtm(zone.vertices[0].utm ?? zone.vertices[0]);
+  return worldPos({ zone: ref.zone, hemisphere: ref.hemisphere ?? "N", eastingM: e, northingM: n });
+}
+
+function zoneExtentM(zone) {
+  if (zone.shape === "circle") return zone.radiusM;
+  const c = zoneCenter(zone);
+  return Math.max(...zone.vertices.map((v) => dist(c, v)));
+}
+
+/** Маршрут патрулирования над зоной: орбита вокруг центра круга или обход вершин полигона. */
+export function buildPatrolWaypoints(zone, airframe = "fixed_wing") {
+  const z = normalizeZone(zone);
+  if (z.shape === "polygon") {
+    return z.vertices.map((v) => worldPos(v));
+  }
+  const c = zoneCenter(z);
+  const r = Math.max(60, Math.min(z.radiusM * 0.6, airframe === "quadcopter" ? 250 : 600));
+  const pts = [];
+  for (let i = 0; i < ORBIT_POINTS; i++) {
+    const a = (2 * Math.PI * i) / ORBIT_POINTS;
+    pts.push(worldPos(offsetMeters(c.utm, r * Math.sin(a), r * Math.cos(a))));
+  }
+  return pts;
+}
+
+// ------------------------------------------------------------------ погода
+
+function weatherOf(env = {}) {
+  const w = env.weather;
+  const kind = String((typeof w === "object" && w ? (w.kind ?? w.type) : w) ?? "clear").toLowerCase();
+  const windMps = Number(env.windMps ?? (typeof w === "object" && w ? w.windMps : undefined) ?? 0) || 0;
+  const tempC = Number(env.temperatureC ?? env.tempC ?? (typeof w === "object" && w ? w.temperatureC : undefined) ?? 15);
+  return { kind, windMps: Math.max(0, windMps), tempC: Number.isFinite(tempC) ? tempC : 15 };
+}
+
+const WEATHER_SENSOR_FACTOR = Object.freeze({
+  clear: 1, overcast: 0.95, "облачно": 0.95, haze: 0.85, mist: 0.6, rain: 0.7, "дождь": 0.7,
+  snow: 0.6, "снег": 0.6, storm: 0.4, "гроза": 0.4, fog: 0.3, "туман": 0.3,
+});
+
+/** Можно ли выпускать БпЛА данного планера при текущей погоде. */
+export function weatherLaunchCheck(airframe, env = {}) {
+  const prof = AIRFRAME_PROFILES[airframe] ?? AIRFRAME_PROFILES.fixed_wing;
+  const w = weatherOf(env);
+  const reasons = [];
+  if (w.windMps > prof.maxWindMps) reasons.push("ветер " + r1(w.windMps) + " м/с выше предела " + prof.maxWindMps + " м/с");
+  if (airframe === "quadcopter" && (w.kind === "storm" || w.kind === "гроза")) reasons.push("гроза");
+  if (airframe === "quadcopter" && w.kind !== "snow" && (env.precipitation === "heavy" || env.heavyRain === true)) reasons.push("сильный дождь");
+  return { ok: reasons.length === 0, reasons, windMps: w.windMps, weather: w.kind };
+}
+
+function weatherDrainFactor(airframe, env) {
+  const prof = AIRFRAME_PROFILES[airframe] ?? AIRFRAME_PROFILES.fixed_wing;
+  const w = weatherOf(env);
+  const wind = 1 + 0.5 * clamp(w.windMps / prof.windToleranceMps, 0, 2) * (airframe === "quadcopter" ? 1 : 0.6);
+  const cold = w.tempC < 0 ? 1 + Math.min(0.35, -w.tempC * 0.012) : 1;
+  return wind * cold;
+}
+
+function weatherSensorFactor(env) {
+  const w = weatherOf(env);
+  return WEATHER_SENSOR_FACTOR[w.kind] ?? 1;
+}
+
+// ------------------------------------------------------------------ состояние
+
+export function createIstarTasksState(opts = {}) {
+  const seed = opts.seed ?? 1;
+  return {
+    schema: ISTAR_TASKS_SCHEMA,
+    contractVersion: ISTAR_TASKS_CONTRACT_VERSION,
+    seed,
+    rng: createRng(seed).getState(),
+    timeMin: 0,
+    turn: 0,
+    seq: 0,
+    uavs: [],
+    missions: [],
+    sigintTasks: [],
+    sigintStations: [],
+    zones: [],
+    detections: [],
+    logEntries: [],
+  };
+}
+
+function rngOf(state) {
+  const r = createRng(state.seed ?? 1);
+  if (state.rng) r.setState(state.rng);
+  return r;
+}
+
+function saveRng(state, r) { state.rng = r.getState(); }
+
+function log(state, side, category, text, details = {}) {
+  const entry = { seq: ++state.seq, timeMin: r2(state.timeMin), turn: state.turn, side: side ?? null, category, text, details };
+  state.logEntries.push(entry);
+  return entry;
+}
+
+function nextId(state, prefix) {
+  state.seq += 1;
+  return prefix + "_" + state.seq;
+}
+
+function findZone(state, zoneOrId, env = {}) {
+  if (zoneOrId && typeof zoneOrId === "object") return normalizeZone(zoneOrId);
+  const id = String(zoneOrId);
+  const pools = [state.zones, env.zones, env.istarZones, env.intel?.zones];
+  for (const p of pools) {
+    if (Array.isArray(p)) {
+      const z = p.find((q) => String(q.id) === id);
+      if (z) return normalizeZone(z);
+    }
+  }
+  return null;
+}
+
+/** Зарегистрировать зону NAI/TAI в состоянии задач ISTAR. */
+export function registerIstarZone(state, spec) {
+  const z = normalizeZone(spec);
+  const i = state.zones.findIndex((q) => q.id === z.id);
+  if (i >= 0) state.zones[i] = z; else state.zones.push(z);
+  return clone(z);
+}
+
+// ------------------------------------------------------------------ БпЛА
+
+/**
+ * Добавить тактический БпЛА на площадку запуска.
+ * spec: { id?, typeId, side, base | baseMgrs | position, altitudeM? }
+ */
+export function addUav(state, spec = {}) {
+  const cat = getTacticalUavSpec(spec.typeId);
+  const side = normalizeSide(spec.side ?? (cat.side !== "both" ? cat.side : "zsu"));
+  const base = worldPos(spec.base ?? spec.baseMgrs ?? spec.position ?? "36UUB0129709498");
+  const prof = AIRFRAME_PROFILES[cat.airframe] ?? AIRFRAME_PROFILES.fixed_wing;
+  const uav = {
+    id: spec.id ? String(spec.id) : nextId(state, "uav"),
+    typeId: cat.id,
+    name: cat.name,
+    side,
+    kind: "uav",
+    isUav: true,
+    airframe: cat.airframe,
+    enduranceMin: cat.enduranceMin,
+    batteryMin: typeof spec.batteryMin === "number" ? spec.batteryMin : cat.enduranceMin,
+    rangeKm: cat.rangeKm,
+    jamResistance: cat.jamResistance ?? 0.3,
+    hasThermal: cat.hasThermal !== false,
+    optics: cat.hasThermal !== false ? ["uav_eo", "uav_thermal"] : ["uav_eo"],
+    cruiseSpeedMps: spec.cruiseSpeedMps ?? prof.cruiseSpeedMps,
+    altitudeM: spec.altitudeM ?? Math.min(prof.defaultAltitudeM, cat.ceilingM ?? prof.defaultAltitudeM),
+    sensorRadiusM: spec.sensorRadiusM ?? prof.sensorRadiusM,
+    frequencyBandsMHz: clone(cat.frequencyBandsMHz),
+    base,
+    position: clone(base),
+    status: "ready",
+    missionId: null,
+    linkStatus: "ok",
+    linkQuality: 1,
+    jammingLevel: 0,
+    sensorEffectiveness: 1,
+    distanceFlownM: 0,
+    flightTimeMin: 0,
+    rtbReason: null,
+  };
+  if (state.uavs.some((u) => u.id === uav.id)) throw new RangeError("duplicate UAV id: " + uav.id);
+  state.uavs.push(uav);
+  return clone(uav);
+}
+
+function uavById(state, id) {
+  const u = state.uavs.find((x) => x.id === String(id));
+  if (!u) throw new RangeError("БпЛА не найден: " + id);
+  return u;
+}
+
+/**
+ * Назначить БпЛА задачу патрулирования над зоной NAI/TAI.
+ * spec: { uavId | typeId (+side, base), zone | zoneId, patrolDurationMin?, altitudeM?, turn? }
+ */
+export function assignUavMission(state, spec = {}, env = {}) {
+  let uav;
+  if (spec.uavId) uav = uavById(state, spec.uavId);
+  else { const uid = addUav(state, spec).id; uav = state.uavs.find((u) => u.id === uid); }
+  const zone = findZone(state, spec.zone ?? spec.zoneId, env);
+  if (!zone) return { ok: false, reason: "zone_not_found", error: "Зона NAI/TAI не найдена" };
+  if (!["ready", "grounded"].includes(uav.status)) {
+    return { ok: false, reason: "uav_busy", error: "БпЛА " + uav.name + " занят (" + uav.status + ")" };
+  }
+  const launch = weatherLaunchCheck(uav.airframe, env);
+  const center = zoneCenter(zone);
+  const toZoneM = dist(uav.base, center);
+  if (toZoneM > uav.rangeKm * 1000) {
+    return { ok: false, reason: "out_of_range", error: "Зона дальше радиуса действия БпЛА (" + r1(toZoneM / 1000) + " км > " + uav.rangeKm + " км)" };
+  }
+  const mission = {
+    id: spec.missionId ? String(spec.missionId) : nextId(state, "mission"),
+    uavId: uav.id,
+    side: uav.side,
+    zoneId: zone.id,
+    zoneKind: zone.kind,
+    zone: clone(zone),
+    patrolWaypoints: buildPatrolWaypoints(zone, uav.airframe),
+    patrolIndex: 0,
+    patrolDurationMin: typeof spec.patrolDurationMin === "number" ? spec.patrolDurationMin : null,
+    onStationMin: 0,
+    assignedTurn: spec.turn ?? state.turn,
+    status: "assigned",
+    contactsFound: [],
+    launched: false,
+  };
+  if (typeof spec.altitudeM === "number") uav.altitudeM = spec.altitudeM;
+  state.missions.push(mission);
+  uav.missionId = mission.id;
+  uav.rtbReason = null;
+  if (!launch.ok) {
+    uav.status = "grounded";
+    mission.status = "grounded";
+    log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") не выпущен к зоне " + zone.kind + " «" + zone.name + "»: " + launch.reasons.join(", ") + ".", { uavId: uav.id, missionId: mission.id });
+    return { ok: true, grounded: true, mission: clone(mission), uav: clone(uav) };
+  }
+  uav.status = "transit";
+  mission.status = "transit";
+  mission.launched = true;
+  log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") взлетел с площадки " + uav.base.mgrs + " к зоне " + zone.kind + " «" + zone.name + "» (" + center.mgrs + "), запас полёта " + r1(uav.batteryMin) + " мин.", { uavId: uav.id, missionId: mission.id, zoneId: zone.id });
+  return { ok: true, grounded: false, mission: clone(mission), uav: clone(uav) };
+}
+
+/** Отозвать БпЛА на площадку запуска. */
+export function recallUavToBase(state, uavId, reason = "приказ на возврат") {
+  const uav = uavById(state, uavId);
+  if (["ready", "recharging"].includes(uav.status)) return { ok: false, reason: "already_at_base", uav: clone(uav) };
+  if (uav.status === "grounded") {
+    uav.status = "ready";
+    const m = state.missions.find((x) => x.id === uav.missionId);
+    if (m) m.status = "cancelled";
+    uav.missionId = null;
+    return { ok: true, uav: clone(uav) };
+  }
+  if (["lost", "crashed"].includes(uav.status)) return { ok: false, reason: uav.status, uav: clone(uav) };
+  startRtb(state, uav, reason);
+  return { ok: true, uav: clone(uav) };
+}
+
+function startRtb(state, uav, reason) {
+  if (uav.status === "returning") return;
+  uav.status = "returning";
+  uav.rtbReason = reason;
+  const m = state.missions.find((x) => x.id === uav.missionId);
+  if (m && !["completed", "cancelled"].includes(m.status)) m.status = "returning";
+  log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") возвращается на площадку " + uav.base.mgrs + " из " + uav.position.mgrs + ": " + reason + ". Остаток полёта " + r1(uav.batteryMin) + " мин.", { uavId: uav.id, reason });
+}
+
+function energyToBaseMin(uav, env) {
+  const d = dist(uav.position, uav.base);
+  const t = d / uav.cruiseSpeedMps / 60;
+  return t * weatherDrainFactor(uav.airframe, env) * RTB_RESERVE_FACTOR + RTB_RESERVE_MIN;
+}
+
+// ------------------------------------------------------------------ РЭБ
+
+function evaluateUavLink(uav, env) {
+  const jammers = env.jammers ?? env.ewJammers ?? [];
+  const gcs = { side: uav.side, position: uav.base, isUav: false };
+  const node = {
+    side: uav.side, position: uav.position, isUav: true, kind: "uav", altitudeM: uav.altitudeM,
+  };
+  const radio = { jamResistance: uav.jamResistance, bandsMHz: uav.frequencyBandsMHz, radioClass: "uav" };
+  let jam = { rawLevel: 0, effectiveLevel: 0, sources: [] };
+  if (Array.isArray(jammers) && jammers.length) {
+    jam = jammingOnLink(node, gcs, radio, radio, jammers, {});
+  }
+  const d = dist(uav.position, uav.base);
+  const rangeFrac = d / (uav.rangeKm * 1000);
+  const rangeLoss = rangeFrac > 0.8 ? clamp((rangeFrac - 0.8) / 0.2, 0, 1) * 0.6 : 0;
+  const quality = clamp(1 - jam.effectiveLevel - rangeLoss, 0, 1);
+  const status = jam.effectiveLevel >= 0.6 || quality < 0.25 ? "lost" : (quality < 0.6 ? "degraded" : "ok");
+  return { status, quality: r3(quality), jammingLevel: jam.effectiveLevel, sources: jam.sources, distanceToBaseM: r1(d) };
+}
+
+// ------------------------------------------------------------------ наблюдение
+
+function enemiesOf(env, side) {
+  const list = env.enemyUnits ?? env.units ?? [];
+  const foe = otherSide(side);
+  return list.filter((u) => u && (env.enemyUnits ? true : normalizeSideSafe(u.side) === foe) && aliveUnit(u));
+}
+
+function normalizeSideSafe(s) {
+  try { return normalizeSide(s); } catch { return null; }
+}
+
+function aliveUnit(u) {
+  if (u.alive === false || u.destroyed === true) return false;
+  if (Array.isArray(u.soldiers) && u.soldiers.length) {
+    return u.soldiers.some((s) => s && s.alive !== false && s.statuses?.casualtyStatus !== "dead");
+  }
+  return true;
+}
+
+function unitPosition(u) {
+  return worldPos(u.position ?? u.mgrs ?? u);
+}
+
+function observeFromUav(state, uav, mission, env, rng) {
+  const zone = mission.zone;
+  const radius = uav.sensorRadiusM * uav.sensorEffectiveness;
+  const found = [];
+  const observer = {
+    id: uav.id, side: uav.side, position: uav.position, isUav: true, kind: "uav",
+    altitudeM: uav.altitudeM, optics: uav.optics, hasThermal: uav.hasThermal,
+  };
+  for (const enemy of enemiesOf(env, uav.side)) {
+    const ep = unitPosition(enemy);
+    const inZone = isPointInIstarZone(ep, { ...zone, active: true });
+    const nearZone = inZone || dist(ep, zoneCenter(zone)) <= zoneExtentM(zone) + radius;
+    if (!nearZone) continue;
+    if (dist(ep, uav.position) > radius * 1.6) continue;
+    const det = evaluateDetection(observer, { ...enemy, position: ep }, env, rng);
+    let level = det.level;
+    // подавление канала и погода снижают качество наблюдения
+    const score = det.detectionScore * uav.sensorEffectiveness;
+    if (uav.sensorEffectiveness < 0.999) {
+      level = score >= 0.65 ? "identified" : score >= 0.35 ? "detected" : score >= 0.15 ? "suspected" : "none";
+      const order = ["none", "suspected", "detected", "identified"];
+      if (order.indexOf(level) > order.indexOf(det.level)) level = det.level;
+    }
+    if (level === "none") continue;
+    const rec = {
+      timeMin: r2(state.timeMin), turn: state.turn, observerId: uav.id, side: uav.side,
+      targetId: enemy.id ?? null, level, score: r3(score), distanceM: r1(det.distanceM),
+      zoneId: zone.id, inZone, position: level === "suspected" ? null : ep, mgrs: level === "suspected" ? null : ep.mgrs,
+      source: "uav",
+    };
+    found.push(rec);
+    const prev = state.detections.find((d) => d.observerId === uav.id && d.targetId === rec.targetId);
+    const order = ["none", "suspected", "detected", "identified"];
+    if (!prev || order.indexOf(level) > order.indexOf(prev.level)) {
+      if (prev) Object.assign(prev, rec); else state.detections.push(rec);
+      const where = level === "suspected" ? "в районе зоны " + zone.kind + " «" + zone.name + "»" : "в " + ep.mgrs;
+      const lvlRu = { suspected: "подозрение на цель", detected: "цель обнаружена", identified: "цель опознана" }[level];
+      log(state, uav.side, "разведка", "БпЛА " + uav.name + " над " + zone.kind + " «" + zone.name + "»: " + lvlRu + " " + where + " (дальность " + Math.round(det.distanceM) + " м, БпЛА в " + uav.position.mgrs + ").", { uavId: uav.id, targetId: rec.targetId, level, zoneId: zone.id });
+      if (!mission.contactsFound.includes(rec.targetId)) mission.contactsFound.push(rec.targetId);
+    }
+  }
+  return found;
+}
+
+/** Наблюдатели-БпЛА на дежурстве — для передачи в src/fow_istar.js (stepIntelForSide / evaluateIstarZones). */
+export function getUavObservers(state, side = null) {
+  const s = side ? normalizeSide(side) : null;
+  return state.uavs
+    .filter((u) => ["transit", "on_station", "returning"].includes(u.status) && (!s || u.side === s))
+    .map((u) => ({
+      id: u.id, side: u.side, position: clone(u.position), mgrs: u.position.mgrs, kind: "uav", isUav: true,
+      altitudeM: u.altitudeM, optics: [...u.optics], hasThermal: u.hasThermal,
+      sensorRadiusM: r1(u.sensorRadiusM * u.sensorEffectiveness), status: u.status, linkStatus: u.linkStatus,
+    }));
+}
+
+// ------------------------------------------------------------------ шаг
+
+/**
+ * Продвинуть все задачи ISTAR на dtMinutes.
+ * env: { weather, windMps, temperatureC, jammers, units | enemyUnits, zones, turn, light, smokeClouds, elevationAt ... }
+ */
+export function stepIstarTasks(state, dtMinutes, env = {}) {
+  if (!(dtMinutes >= 0)) throw new RangeError("dtMinutes must be >= 0");
+  const rng = rngOf(state);
+  if (typeof env.turn === "number") state.turn = env.turn;
+  const events = [];
+  // подшаги не длиннее 1 минуты — устойчивое движение и расход
+  const steps = Math.max(1, Math.ceil(dtMinutes));
+  const h = dtMinutes / steps;
+  for (let i = 0; i < steps; i++) {
+    state.timeMin += h;
+    for (const uav of state.uavs) stepUav(state, uav, h, env, rng, events);
+    stepGroundedLaunches(state, env);
+  }
+  evaluateSigintTasks(state, env, rng);
+  evaluateReconTasks(state, env);
+  saveRng(state, rng);
+  return { state, events, timeMin: r2(state.timeMin), observers: getUavObservers(state) };
+}
+
+function stepGroundedLaunches(state, env) {
+  for (const uav of state.uavs) {
+    if (uav.status !== "grounded" || !uav.missionId) continue;
+    const chk = weatherLaunchCheck(uav.airframe, env);
+    if (!chk.ok) continue;
+    const m = state.missions.find((x) => x.id === uav.missionId);
+    uav.status = "transit";
+    if (m) { m.status = "transit"; m.launched = true; }
+    log(state, uav.side, "БпЛА", "Погода улучшилась: БпЛА " + uav.name + " (" + uav.id + ") взлетел с площадки " + uav.base.mgrs + ".", { uavId: uav.id });
+  }
+}
+
+function stepUav(state, uav, h, env, rng, events) {
+  if (uav.status === "recharging") {
+    const prof = AIRFRAME_PROFILES[uav.airframe] ?? AIRFRAME_PROFILES.fixed_wing;
+    uav.batteryMin = Math.min(uav.enduranceMin, uav.batteryMin + (uav.enduranceMin / prof.rechargeMin) * h);
+    if (uav.batteryMin >= uav.enduranceMin - 1e-9) {
+      uav.batteryMin = uav.enduranceMin;
+      uav.status = "ready";
+      log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") обслужен на площадке " + uav.base.mgrs + " и готов к вылету.", { uavId: uav.id });
+    }
+    return;
+  }
+  if (!["transit", "on_station", "returning"].includes(uav.status)) return;
+  const mission = state.missions.find((x) => x.id === uav.missionId) ?? null;
+
+  // расход энергии
+  const drain = weatherDrainFactor(uav.airframe, env) * (uav.status === "transit" || uav.status === "returning" ? 1.05 : 1);
+  uav.batteryMin = Math.max(0, uav.batteryMin - h * drain);
+  uav.flightTimeMin += h;
+
+  // канал управления
+  const link = evaluateUavLink(uav, env);
+  const prevLink = uav.linkStatus;
+  uav.linkStatus = link.status;
+  uav.linkQuality = link.quality;
+  uav.jammingLevel = link.jammingLevel;
+  uav.sensorEffectiveness = r3(clamp(weatherSensorFactor(env) * (0.35 + 0.65 * link.quality), 0, 1));
+  if (link.status !== prevLink && link.status !== "ok") {
+    const src = link.sources.map((s) => s.name).join(", ");
+    log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") в " + uav.position.mgrs + ": канал " + (link.status === "lost" ? "потерян" : "ухудшен") + (src ? " (РЭБ: " + src + ")" : "") + ", качество " + r2(link.quality) + ".", { uavId: uav.id, linkStatus: link.status, jammingLevel: link.jammingLevel });
+  }
+  if (link.status === "lost" && uav.status !== "returning") {
+    // потеря канала: автономный возврат; при сильном подавлении навигации лёгкий коптер может быть потерян
+    const crashP = uav.airframe === "quadcopter" ? clamp((link.jammingLevel - 0.8) * (1 - uav.jamResistance) * 1.5, 0, 0.6) : 0;
+    if (crashP > 0 && rng.chance(crashP)) {
+      uav.status = "crashed";
+      if (mission) mission.status = "failed";
+      events.push({ type: "uav_crashed", uavId: uav.id });
+      log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") потерян в " + uav.position.mgrs + " после подавления канала управления средствами РЭБ.", { uavId: uav.id });
+      return;
+    }
+    startRtb(state, uav, "потеря канала управления из-за РЭБ");
+  } else if (link.status === "lost" && uav.airframe === "quadcopter" && uav.status === "returning") {
+    const crashP = clamp((link.jammingLevel - 0.9) * (1 - uav.jamResistance), 0, 0.3) * h;
+    if (crashP > 0 && rng.chance(crashP)) {
+      uav.status = "crashed";
+      if (mission) mission.status = "failed";
+      events.push({ type: "uav_crashed", uavId: uav.id });
+      log(state, uav.side, "РЭБ", "БпЛА " + uav.name + " (" + uav.id + ") потерян в " + uav.position.mgrs + " при возврате под воздействием РЭБ.", { uavId: uav.id });
+      return;
+    }
+  }
+
+  // энергия: автоматический возврат
+  if (uav.status !== "returning" && uav.batteryMin <= energyToBaseMin(uav, env)) {
+    startRtb(state, uav, "остаток энергии близок к резерву на возврат");
+  }
+  if (uav.batteryMin <= 0) {
+    uav.status = "lost";
+    if (mission) mission.status = "failed";
+    events.push({ type: "uav_energy_exhausted", uavId: uav.id });
+    log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") исчерпал запас энергии и упал в " + uav.position.mgrs + ".", { uavId: uav.id });
+    return;
+  }
+
+  const budgetM = uav.cruiseSpeedMps * h * 60 * (link.status === "degraded" ? 0.9 : 1);
+  if (uav.status === "transit" && mission) {
+    const target = mission.patrolWaypoints[0];
+    const mv = moveToward(uav.position, target, budgetM);
+    uav.position = mv.pos;
+    uav.distanceFlownM += mv.movedM;
+    if (mv.arrived) {
+      uav.status = "on_station";
+      mission.status = "on_station";
+      mission.patrolIndex = 1 % mission.patrolWaypoints.length;
+      log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") вышел в район патрулирования " + mission.zoneKind + " «" + mission.zone.name + "» (" + uav.position.mgrs + "), высота " + Math.round(uav.altitudeM) + " м.", { uavId: uav.id, zoneId: mission.zoneId });
+    }
+  } else if (uav.status === "on_station" && mission) {
+    let left = budgetM;
+    let guard = 0;
+    while (left > 1e-6 && guard++ < 64) {
+      const target = mission.patrolWaypoints[mission.patrolIndex];
+      const mv = moveToward(uav.position, target, left);
+      uav.position = mv.pos;
+      uav.distanceFlownM += mv.movedM;
+      left -= mv.movedM;
+      if (mv.arrived) mission.patrolIndex = (mission.patrolIndex + 1) % mission.patrolWaypoints.length;
+      else break;
+    }
+    mission.onStationMin += h;
+    observeFromUav(state, uav, mission, env, rng);
+    if (mission.patrolDurationMin !== null && mission.onStationMin >= mission.patrolDurationMin - 1e-9 && uav.status === "on_station") {
+      startRtb(state, uav, "время патрулирования истекло");
+    }
+  } else if (uav.status === "returning" || (uav.status === "transit" && !mission)) {
+    const mv = moveToward(uav.position, uav.base, budgetM);
+    uav.position = mv.pos;
+    uav.distanceFlownM += mv.movedM;
+    if (mv.arrived || dist(uav.position, uav.base) <= ARRIVE_EPS_M) {
+      uav.position = clone(uav.base);
+      uav.status = "recharging";
+      uav.linkStatus = "ok";
+      if (mission) mission.status = mission.status === "returning" ? "completed" : mission.status;
+      uav.missionId = null;
+      events.push({ type: "uav_landed", uavId: uav.id });
+      log(state, uav.side, "БпЛА", "БпЛА " + uav.name + " (" + uav.id + ") вернулся на площадку " + uav.base.mgrs + ", остаток полёта " + r1(uav.batteryMin) + " мин; начато обслуживание.", { uavId: uav.id });
+    }
+  }
+}
+
+// ------------------------------------------------------------------ РЭР/РТР
+
+/**
+ * Развернуть станцию РЭР/РТР.
+ * spec: { id?, typeId, side, position }
+ */
+export function addSigintStation(state, spec = {}) {
+  const cat = getSigintSpec(spec.typeId);
+  const st = {
+    id: spec.id ? String(spec.id) : nextId(state, "sigint"),
+    typeId: cat.id,
+    name: cat.name,
+    side: normalizeSide(spec.side ?? cat.side),
+    position: worldPos(spec.position ?? spec.mgrs),
+    rangeM: cat.rangeKm * 1000,
+    dfAccuracyDeg: cat.dfAccuracyDeg ?? 3,
+    frequencyBandsMHz: clone(cat.frequencyBandsMHz),
+    active: spec.active !== false,
+  };
+  state.sigintStations.push(st);
+  return clone(st);
+}
+
+/**
+ * Поставить задачу РЭР/РТР: обнаружение излучающих радиостанций/РЛС противника.
+ * spec: { stationId | typeId (+position, side), zone? | zoneId?, dueTurn?, indicator? }
+ */
+export function assignSigintTask(state, spec = {}, env = {}) {
+  let st = spec.stationId ? state.sigintStations.find((s) => s.id === String(spec.stationId)) : null;
+  if (!st) { const sid = addSigintStation(state, spec).id; st = state.sigintStations.find((s) => s.id === sid); }
+  const zone = spec.zone || spec.zoneId ? findZone(state, spec.zone ?? spec.zoneId, env) : null;
+  const task = {
+    id: spec.id ? String(spec.id) : nextId(state, "sigint_task"),
+    kind: "sigint",
+    stationId: st.id,
+    side: st.side,
+    zoneId: zone ? zone.id : null,
+    zone: zone ? clone(zone) : null,
+    indicator: spec.indicator ?? "работа радиосредств противника",
+    dueTurn: typeof spec.dueTurn === "number" ? spec.dueTurn : null,
+    status: TASK_STATUSES.ACTIVE,
+    findings: [],
+  };
+  state.sigintTasks.push(task);
+  log(state, st.side, "РЭР", "Средству РЭР " + st.name + " (" + st.id + ") в " + st.position.mgrs + " поставлена задача: " + task.indicator + (zone ? " в зоне " + zone.kind + " «" + zone.name + "»" : "") + ".", { taskId: task.id });
+  return clone(task);
+}
+
+function bandsOverlap(a, b) {
+  if (!a?.length || !b?.length) return true;
+  return a.some(([a0, a1]) => b.some(([b0, b1]) => Math.max(a0, b0) <= Math.min(a1, b1)));
+}
+
+function emitterBands(em, env) {
+  if (em.frequencyBandsMHz) return em.frequencyBandsMHz;
+  const id = em.radioId ?? em.typeId ?? em.systemId;
+  for (const k of ["radios", "ew", "cbr", "ad_radars", "uavs", "sigint"]) {
+    const e = (CATALOG[k] || []).find((x) => x.id === id);
+    if (e) return e.frequencyBandsMHz;
+  }
+  return null;
+}
+
+function isEmitting(em) {
+  if (em.emitting === false || em.radioSilence === true || em.active === false) return false;
+  if (em.destroyed === true || em.alive === false) return false;
+  return em.emitting === true || em.transmitting === true || em.radarOn === true || em.emitting === undefined;
+}
+
+/**
+ * Обнаружение излучающих средств противника станциями РЭР. Пассивное средство: цель должна излучать.
+ * Оценка позиции — с ошибкой пеленгации (dfAccuracyDeg) в метрах, детерминированно через rng.
+ */
+export function evaluateSigintTasks(state, env = {}, rng = null) {
+  const r = rng ?? rngOf(state);
+  const emitters = env.emitters ?? [];
+  const results = [];
+  for (const task of state.sigintTasks) {
+    if (![TASK_STATUSES.ACTIVE, TASK_STATUSES.OVERDUE].includes(task.status)) continue;
+    const st = state.sigintStations.find((s) => s.id === task.stationId);
+    if (!st || !st.active) continue;
+    const foe = otherSide(st.side);
+    for (const em of emitters) {
+      if (!em || normalizeSideSafe(em.side) !== foe || !isEmitting(em)) continue;
+      const ep = worldPos(em.position ?? em.mgrs ?? em);
+      if (task.zone && !isPointInIstarZone(ep, { ...task.zone, active: true })) continue;
+      const d = dist(st.position, ep);
+      const powerW = Number(em.emissionPowerW ?? em.powerW ?? 5) || 5;
+      const effRange = st.rangeM * clamp(Math.sqrt(powerW / 5), 0.5, 3);
+      if (d > effRange) continue;
+      if (!bandsOverlap(st.frequencyBandsMHz, emitterBands(em, env))) continue;
+      const key = st.id + "|" + (em.id ?? ep.mgrs);
+      if (task.findings.some((f) => f.key === key)) continue;
+      const errM = d * Math.tan((st.dfAccuracyDeg * Math.PI) / 180);
+      const ang = r.next() * 2 * Math.PI;
+      const rad = errM * Math.sqrt(r.next());
+      const est = worldPos(offsetMeters(ep.utm, rad * Math.sin(ang), rad * Math.cos(ang)));
+      const finding = {
+        key, emitterId: em.id ?? null, stationId: st.id, timeMin: r2(state.timeMin), turn: state.turn,
+        estimatedPosition: est, estimatedMgrs: est.mgrs, errorRadiusM: r1(errM), distanceM: r1(d),
+        emitterKind: em.kind ?? em.category ?? "radio",
+      };
+      task.findings.push(finding);
+      results.push(finding);
+      state.detections.push({ ...finding, side: st.side, level: "detected", source: "sigint", targetId: em.id ?? null });
+      log(state, st.side, "РЭР", "РЭР " + st.name + ": зафиксировано излучение (" + finding.emitterKind + ") противника, расчётная точка " + est.mgrs + " ± " + Math.round(errM) + " м, дальность " + Math.round(d) + " м.", { taskId: task.id, emitterId: finding.emitterId });
+    }
+    if (task.findings.length && task.status !== TASK_STATUSES.FOUND) {
+      task.status = TASK_STATUSES.FOUND;
+      task.foundTurn = state.turn;
+    }
+  }
+  if (!rng) saveRng(state, r);
+  return results;
+}
+
+// ------------------------------------------------------------------ матрица задач разведки (паритет wargamer-lab)
+
+/**
+ * Задача наблюдения за зоной NAI/TAI с индикатором и сроком.
+ * spec: { zone | zoneId, indicator, dueTurn?, assigneeId?, id? }
+ */
+export function addReconTask(state, spec = {}, env = {}) {
+  const zone = findZone(state, spec.zone ?? spec.zoneId, env);
+  if (!zone) return { ok: false, error: "zone_not_found" };
+  const task = {
+    id: spec.id ? String(spec.id) : nextId(state, "recon_task"),
+    kind: "recon",
+    side: spec.side ? normalizeSide(spec.side) : zone.side,
+    zoneId: zone.id,
+    zoneKind: zone.kind,
+    indicator: spec.indicator ?? "противник в зоне",
+    assigneeId: spec.assigneeId ?? null,
+    dueTurn: typeof spec.dueTurn === "number" ? spec.dueTurn : null,
+    status: TASK_STATUSES.ACTIVE,
+    matchedTargetIds: [],
+  };
+  state.reconTasks ||= [];
+  state.reconTasks.push(task);
+  return { ok: true, task: clone(task) };
+}
+
+function evaluateReconTasks(state, env) {
+  for (const task of state.reconTasks ?? []) {
+    const zone = findZone(state, task.zoneId, env) ?? null;
+    const canFind = task.status === TASK_STATUSES.ACTIVE || task.status === TASK_STATUSES.OVERDUE;
+    if (canFind && zone) {
+      const hits = state.detections.filter((d) => d.side === task.side && d.level !== "suspected" || d.side === task.side)
+        .filter((d) => {
+          const p = d.position ?? d.estimatedPosition;
+          if (p) return isPointInIstarZone(p, { ...zone, active: true });
+          return d.zoneId === zone.id;
+        });
+      if (hits.length) {
+        task.status = TASK_STATUSES.FOUND;
+        task.foundTurn = state.turn;
+        task.matchedTargetIds = [...new Set(hits.map((h) => h.targetId).filter(Boolean))];
+        log(state, task.side, "ISTAR", "Задача ISTAR «" + task.indicator + "» по зоне " + task.zoneKind + " «" + zone.name + "» выполнена: обнаружено целей — " + hits.length + ".", { taskId: task.id });
+        continue;
+      }
+    }
+    if (task.status === TASK_STATUSES.ACTIVE && task.dueTurn !== null && state.turn > task.dueTurn) {
+      task.status = TASK_STATUSES.OVERDUE;
+      log(state, task.side, "ISTAR", "Задача ISTAR «" + task.indicator + "» просрочена (срок — ход " + task.dueTurn + ").", { taskId: task.id });
+    }
+  }
+}
+
+export function completeReconTask(state, taskId) {
+  const t = (state.reconTasks ?? []).find((x) => x.id === taskId);
+  if (!t) return false;
+  t.status = TASK_STATUSES.COMPLETED;
+  return true;
+}
+
+export default {
+  createIstarTasksState, addUav, assignUavMission, recallUavToBase, stepIstarTasks, getUavObservers,
+  addSigintStation, assignSigintTask, evaluateSigintTasks, listTacticalUavs, listSigintSystems,
+  buildPatrolWaypoints, registerIstarZone, addReconTask, weatherLaunchCheck,
+};
