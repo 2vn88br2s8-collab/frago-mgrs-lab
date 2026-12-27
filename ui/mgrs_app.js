@@ -41,7 +41,6 @@ import {
   formatEtaLabel,
 } from "../src/maneuver_modes.js";
 import {
-  advanceUnitTcccForTurn,
   requestCasevac as bridgeRequestCasevac,
   getUnitTcccStatus,
 } from "../src/tccc_turn_bridge.js";
@@ -1507,51 +1506,13 @@ export function initMgrsHud() {
   }
 
   /**
-   * Реальное разрешение хода Волны A через src/turn_engine.js + src/tccc_turn_bridge.js + src/victory.js.
+   * Реальное разрешение хода Волны A через src/turn_engine.js (включая фазу 6 TCCC) + src/victory.js.
    */
   function advanceTurn(options = {}) {
-    const resolvingTurn = state.turn;
-
-    // Сохраняем состояние моста TCCC (casevac + pre-turn casualty), чтобы turn_engine.phaseTccc не перезаписал очередь CASEVAC
-    // и не было двойного начисления кровопотери.
-    const savedBridgeBySoldier = new Map();
-    for (const u of state.units || []) {
-      for (const s of u.soldiers || []) {
-        if (!s) continue;
-        if (s.tccc && (s.tccc.casevac || s.tccc.casualty)) {
-          savedBridgeBySoldier.set(s.id, {
-            casevac: s.tccc.casevac ? JSON.parse(JSON.stringify(s.tccc.casevac)) : null,
-            casualty: s.tccc.casualty ? JSON.parse(JSON.stringify(s.tccc.casualty)) : null,
-          });
-        }
-      }
-    }
-
+    // Фаза 6 src/turn_engine.js сама продвигает таймлайн TCCC через мост tccc_turn_bridge
+    // и записывает русскоязычные события/логи в state.log и report.tcccEvents.
     const report = engineResolveTurn(state, { returnFire: true, ...options });
     normalizeEngineLogEntries();
-
-    // Подключаем таймлайн TCCC (золотой час, CASEVAC ETA, русскоязычные записи моста).
-    const tcccBridgeReports = [];
-    for (const u of state.units || []) {
-      for (const s of u.soldiers || []) {
-        if (!s) continue;
-        const prev = savedBridgeBySoldier.get(s.id);
-        if (prev) {
-          if (!s.tccc || typeof s.tccc !== "object") s.tccc = {};
-          if (prev.casualty) s.tccc.casualty = prev.casualty;
-          if (prev.casevac) s.tccc.casevac = prev.casevac;
-        }
-      }
-      const tr = advanceUnitTcccForTurn(u, {
-        turnMinutes: state.turnDurationMin,
-        rng: state.rng,
-        turnNumber: resolvingTurn,
-      });
-      tcccBridgeReports.push(tr);
-      for (const line of tr.logEntries || []) {
-        addLog("медицина", line);
-      }
-    }
 
     // Обновляем грунт/MGRS для всех отрядов после реального движения.
     for (const u of state.units || []) {
@@ -1587,7 +1548,7 @@ export function initMgrsHud() {
     persistHistory();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
-    return { ...report, tcccBridgeReports, victoryStatus: state.victoryStatus };
+    return { ...report, victoryStatus: state.victoryStatus };
   }
 
   q("endBtn")?.addEventListener("click", () => openPreTurnSummary());
