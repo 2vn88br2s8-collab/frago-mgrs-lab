@@ -1,0 +1,1192 @@
+// src/sensor_fusion.js — Волна B: слияние сенсоров нативно на MGRS.
+// Контрбатарейный радар (КБР): зона вылета и приблизительное место прилёта, уточнение по
+// визуальному подтверждению прилёта. РТР: пеленгация и триангуляция с радиогоризонтом и рельефом.
+// Слияние независимых источников наблюдения с доктринальным ограничением классификации:
+// 1 источник — только обобщённый класс цели, 2–3 независимых источника — эшелон и образец.
+//
+// Чистый ES-модуль без DOM и без node:. Состояние сериализуемо в JSON. Случайность только
+// из ./rng.js (детерминированно). Все зоны — непрерывные метрические эллипсы в координатах MGRS.
+
+import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
+import { toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters } from "./mgrs.js";
+import { computeLineOfSight } from "./physical_los.js";
+import { createRng, hashSeed } from "./rng.js";
+
+export const SENSOR_FUSION_VERSION = "1.0.0";
+export const RENDER_STYLE_UNCERTAIN = "pale_red_dashed";
+export const RADIO_HORIZON_FACTOR = 3.57;
+export const DEFAULT_CORRELATION_RADIUS_M = 350;
+
+const DEG = Math.PI / 180;
+const ZONE = 36;
+const HEMI = "N";
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+const r1 = (v) => Math.round(v * 10) / 10;
+const r2 = (v) => Math.round(v * 100) / 100;
+const r3 = (v) => Math.round(v * 1000) / 1000;
+
+// ------------------------------------------------------------------ справочник
+
+export function getSensorCatalog() {
+  return CATALOG;
+}
+
+export function listCounterBatteryRadars() {
+  return (CATALOG.cbr ?? []).map((r) => ({ ...r }));
+}
+
+export function listSigintStations() {
+  return (CATALOG.sigint ?? []).map((r) => ({ ...r }));
+}
+
+// ------------------------------------------------------------------ позиции
+
+/** Позиция любого поддерживаемого формата -> { e, n } в сетке UTM зоны 36N (AO Гостомеля). */
+export function toGrid(pos) {
+  if (pos === null || pos === undefined) throw new TypeError("Позиция не задана");
+  if (typeof pos === "object" && !Array.isArray(pos)) {
+    if (pos.center && typeof pos.mgrs !== "string" && typeof pos.eastingM !== "number" && typeof pos.easting !== "number"
+        && typeof pos.lat !== "number" && !pos.utm) return toGrid(pos.center);
+    if (typeof pos.easting === "number" && typeof pos.northing === "number" && pos.zone === undefined
+        && typeof pos.eastingM !== "number" && typeof pos.lat !== "number" && typeof pos.mgrs !== "string" && !pos.utm) {
+      return { e: pos.easting, n: pos.northing };
+    }
+    if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && pos.zone === undefined
+        && typeof pos.lat !== "number" && !pos.utm) {
+      return { e: pos.eastingM, n: pos.northingM };
+    }
+    if (typeof pos.x === "number" && typeof pos.y === "number" && typeof pos.lat !== "number"
+        && pos.eastingM === undefined && pos.easting === undefined) return { e: pos.x, n: pos.y };
+    if (typeof pos.e === "number" && typeof pos.n === "number" && typeof pos.lat !== "number") return { e: pos.e, n: pos.n };
+    for (const k of ["position", "pos", "location"]) {
+      if (pos[k] !== undefined && pos[k] !== pos && typeof pos.mgrs !== "string" && typeof pos.lat !== "number"
+          && pos.eastingM === undefined && pos.easting === undefined && !pos.utm) return toGrid(pos[k]);
+    }
+  }
+  let p = pos;
+  if (typeof p === "object" && p.utm && typeof p.utm === "object" && typeof p.utm.easting === "number" && typeof p.utm.eastingM !== "number") {
+    p = { ...p, utm: { ...p.utm, eastingM: p.utm.easting, northingM: p.utm.northing } };
+  }
+  if (typeof p === "object" && !p.utm && !p.pose && typeof p.easting === "number" && typeof p.northing === "number"
+      && p.zone !== undefined && typeof p.eastingM !== "number") {
+    p = { zone: p.zone, hemisphere: p.hemisphere ?? HEMI, eastingM: p.easting, northingM: p.northing };
+  }
+  const u = toUtm(p);
+  const h = u.hemisphere ?? HEMI;
+  if (u.zone === ZONE && h === HEMI) return { e: u.eastingM, n: u.northingM };
+  return { e: u.eastingM, n: u.northingM, zone: u.zone };
+}
+
+function gridPoint(e, n) {
+  const d = describePosition({ zone: ZONE, hemisphere: HEMI, eastingM: e, northingM: n });
+  return {
+    eastingM: r2(e), northingM: r2(n), easting: r2(e), northing: r2(n),
+    zone: ZONE, hemisphere: HEMI, mgrs: d.mgrs, lat: d.lat, lon: d.lon,
+  };
+}
+
+const dist = (a, b) => Math.hypot(b.e - a.e, b.n - a.n);
+function bearing(a, b) {
+  let d = Math.atan2(b.e - a.e, b.n - a.n) / DEG;
+  if (d < 0) d += 360;
+  return d % 360;
+}
+function angDiff(a, b) {
+  let d = ((a - b) % 360 + 540) % 360 - 180;
+  return d;
+}
+const unit = (azDeg) => ({ e: Math.sin(azDeg * DEG), n: Math.cos(azDeg * DEG) });
+
+// ------------------------------------------------------------------ рельеф
+
+function elevationSampler(env) {
+  if (!env) return null;
+  if (typeof env === "function") return (e, n) => env(e, n);
+  if (typeof env.elevationAt === "function") {
+    return (e, n) => {
+      const v = env.elevationAt(e, n);
+      if (Number.isFinite(v)) return v;
+      const w = env.elevationAt({ easting: e, northing: n });
+      return Number.isFinite(w) ? w : 0;
+    };
+  }
+  const t = env.terrain;
+  if (typeof t === "function") return (e, n) => t(e, n);
+  if (t && typeof t === "object" && typeof t.elevationAt === "function") {
+    return (e, n) => {
+      const v = t.elevationAt({ easting: e, northing: n });
+      if (Number.isFinite(v)) return v;
+      const w = t.elevationAt(e, n);
+      return Number.isFinite(w) ? w : 0;
+    };
+  }
+  return null;
+}
+
+function groundAt(sampler, p) {
+  if (!sampler) return 0;
+  const v = sampler(p.e, p.n);
+  return Number.isFinite(v) ? v : 0;
+}
+
+/**
+ * Проверка радиовидимости точки в воздухе (абсолютная высота altB) из точки A (абсолютная высота altA)
+ * с учётом рельефа и кривизны Земли с радиорефракцией (эффективный радиус 4/3 R).
+ */
+function rayClear(A, altA, B, altB, sampler, obstacles, stepM = 20) {
+  const D = dist(A, B);
+  if (D < 1) return { clear: true, blockedAtM: null, minClearanceM: null };
+  const n = Math.max(2, Math.ceil(D / stepM));
+  let minClear = Infinity;
+  let blockedAt = null;
+  for (let i = 1; i < n; i++) {
+    const f = i / n;
+    const x = D * f;
+    const p = { e: A.e + (B.e - A.e) * f, n: A.n + (B.n - A.n) * f };
+    let top = groundAt(sampler, p);
+    for (const o of obstacles) {
+      if (Math.hypot(o.c.e - p.e, o.c.n - p.n) <= o.r) top = Math.max(top, groundAt(sampler, p) + o.h);
+    }
+    const bulge = (x * (D - x)) / (2 * 6371000 * 1.333);
+    const ray = altA + (altB - altA) * f - bulge;
+    const cl = ray - top;
+    if (cl < minClear) minClear = cl;
+    if (cl < 0 && blockedAt === null) blockedAt = x;
+  }
+  return { clear: blockedAt === null, blockedAtM: blockedAt === null ? null : r1(blockedAt), minClearanceM: r1(minClear) };
+}
+
+function envObstacles(env) {
+  const out = [];
+  if (!env || typeof env !== "object") return out;
+  const lists = [env.obstacles, env.terrain && typeof env.terrain === "object" ? env.terrain.obstacles : null];
+  for (const l of lists) {
+    if (!Array.isArray(l)) continue;
+    for (const o of l) {
+      if (!o) continue;
+      const type = String(o.type ?? o.kind ?? "").toLowerCase();
+      if (type === "forest" || type === "лес") continue; // лес для радиоволн не жёсткая преграда на этих дистанциях
+      try {
+        if (o.polygon && Array.isArray(o.polygon) && o.polygon.length) {
+          const pts = o.polygon.map((q) => toGrid(q));
+          const c = { e: pts.reduce((s, q) => s + q.e, 0) / pts.length, n: pts.reduce((s, q) => s + q.n, 0) / pts.length };
+          const r = o.radiusM ?? Math.max(...pts.map((q) => Math.hypot(q.e - c.e, q.n - c.n)));
+          out.push({ c, r, h: o.heightM ?? 8 });
+        } else if (o.position !== undefined || o.center !== undefined || typeof o.eastingM === "number" || typeof o.mgrs === "string") {
+          out.push({ c: toGrid(o.position ?? o.center ?? o), r: o.radiusM ?? 30, h: o.heightM ?? 8 });
+        }
+      } catch { /* пропускаем нераспознанное препятствие */ }
+    }
+  }
+  return out;
+}
+
+function losViaPhysicalLos(A, hA, B, hB, sampler) {
+  // Дополнительная сверка через src/physical_los.js (непрерывная LOS с кривизной Земли).
+  if (!sampler) return null;
+  try {
+    const D = dist(A, B);
+    const res = computeLineOfSight({
+      observer: { zone: ZONE, hemisphere: HEMI, eastingM: A.e, northingM: A.n },
+      target: { zone: ZONE, hemisphere: HEMI, eastingM: B.e, northingM: B.n },
+      observerEyeHeightM: hA,
+      targetSilhouetteHeightM: Math.max(0.1, hB),
+      targetSilhouetteBottomM: Math.max(0, hB - 0.1),
+      terrain: { elevationAt: (x, p) => (p ? sampler(p.eastingM ?? p.easting, p.northingM ?? p.northing) : sampler(A.e + (B.e - A.e) * (D > 0 ? x / D : 0), A.n + (B.n - A.n) * (D > 0 ? x / D : 0))) },
+      earthCurvature: true,
+      refractionK: 0.25,
+      sampleStepM: 20,
+    });
+    return res.hasLOS;
+  } catch {
+    return null;
+  }
+}
+
+// ------------------------------------------------------------------ детерминированная случайность
+
+function rngFor(seed, ...parts) {
+  const base = seed === undefined || seed === null ? 1 : seed;
+  const key = parts.map((p) => (typeof p === "number" ? p.toFixed(2) : String(p))).join("|");
+  return createRng(base, undefined, 0).fork(key);
+}
+
+/** Приблизительно нормальное отклонение (сумма 4 равномерных), sigma = 1. */
+function gauss(rng) {
+  return (rng.next() + rng.next() + rng.next() + rng.next() - 2) * Math.sqrt(3);
+}
+
+// ------------------------------------------------------------------ эллипсы
+
+function makeZone(center, semiMajorM, semiMinorM, orientationDeg, extra = {}) {
+  const a = Math.max(semiMajorM, semiMinorM);
+  const b = Math.min(semiMajorM, semiMinorM);
+  let o = orientationDeg;
+  if (semiMinorM > semiMajorM) o += 90;
+  o = ((o % 180) + 180) % 180;
+  return {
+    center: gridPoint(center.e, center.n),
+    semiMajorM: r1(a),
+    semiMinorM: r1(b),
+    orientationDeg: r1(o),
+    areaM2: Math.round(Math.PI * a * b),
+    renderStyle: RENDER_STYLE_UNCERTAIN,
+    ...extra,
+  };
+}
+
+// ================================================================== КБР
+
+function resolveRadar(radar) {
+  const r = typeof radar === "string" ? { id: radar } : (radar ?? {});
+  const id = r.radarId ?? r.typeId ?? r.specId ?? r.id;
+  const spec = (CATALOG.cbr ?? []).find((c) => c.id === id) ?? null;
+  const pos = r.position ?? r.pos ?? r.mgrs ?? null;
+  if (pos === null) throw new TypeError("Позиция РЛС КБР не задана");
+  const pick = (k, d) => (typeof r[k] === "number" ? r[k] : (spec && typeof spec[k] === "number" ? spec[k] : d));
+  return {
+    id: r.id ?? id ?? "cbr",
+    specId: spec?.id ?? null,
+    name: r.name ?? spec?.name ?? "РЛС КБР",
+    side: r.side ?? spec?.side ?? null,
+    sensorType: r.sensorType ?? spec?.sensorType ?? "radar",
+    grid: toGrid(pos),
+    rangeKm: pick("rangeKm", 15),
+    mortarRangeKm: pick("mortarRangeKm", pick("rangeKm", 15)),
+    artyRangeKm: pick("artyRangeKm", pick("rangeKm", 15)),
+    mlrsRangeKm: pick("mlrsRangeKm", pick("artyRangeKm", pick("rangeKm", 15))),
+    sectorDeg: pick("azimuthDeg", 360),
+    facingDeg: typeof r.facingDeg === "number" ? r.facingDeg : (typeof r.boresightDeg === "number" ? r.boresightDeg : (typeof r.sectorCenterDeg === "number" ? r.sectorCenterDeg : null)),
+    cepM: pick("cepM", 40),
+    antennaHeightM: pick("antennaHeightM", 4),
+    active: r.active !== false,
+  };
+}
+
+function weaponKind(shot) {
+  const w = String(shot.weaponType ?? shot.weapon ?? shot.kind ?? shot.ammoSystem ?? "artillery").toLowerCase();
+  if (/mortar|мином/.test(w)) return "mortar";
+  if (/mlrs|рсзо|град|ураган|смерч|himars/.test(w)) return "mlrs";
+  return "artillery";
+}
+
+const WEAPON_RU = { mortar: "миномёт", artillery: "артиллерия", mlrs: "РСЗО" };
+
+function apexFor(kind, rangeM, override) {
+  if (typeof override === "number") return override;
+  if (kind === "mortar") return Math.max(150, rangeM * 0.45);
+  if (kind === "mlrs") return Math.max(200, rangeM * 0.2);
+  return Math.max(100, rangeM * 0.16);
+}
+
+function buildTrajectory(L, I, kind, apexM, gL, gI, samples = 24) {
+  const D = dist(L, I);
+  const pts = [];
+  for (let i = 0; i <= samples; i++) {
+    const f = i / samples;
+    const p = { e: L.e + (I.e - L.e) * f, n: L.n + (I.n - L.n) * f };
+    const ground = gL + (gI - gL) * f;
+    pts.push({ ...gridPoint(p.e, p.n), distanceM: r1(D * f), heightAboveGroundM: r1(4 * apexM * f * (1 - f)), altitudeM: r1(ground + 4 * apexM * f * (1 - f)) });
+  }
+  return {
+    points: pts,
+    azimuthDeg: r1(bearing(L, I)),
+    backAzimuthDeg: r1(bearing(I, L)),
+    apexM: r1(apexM),
+    distanceM: r1(D),
+    weaponKind: kind,
+  };
+}
+
+/**
+ * Обнаружение артиллерийского/миномётного выстрела контрбатарейным радаром.
+ * radar: id из справочника или объект { radarId|id, position, facingDeg?, antennaHeightM?, cepM?, ... }.
+ * shot: { launchPos|origin, impactPos|target, weaponType?, apexM?, turn? }.
+ * options: { env?, seed?, radar? }.
+ */
+export function trackArtilleryShot(radar, shot, options = {}) {
+  const R = resolveRadar(radar ?? options.radar);
+  const s = shot ?? {};
+  const launchRaw = s.launchPos ?? s.origin ?? s.from ?? s.firingPos ?? s.launch;
+  const impactRaw = s.impactPos ?? s.target ?? s.to ?? s.impact;
+  if (launchRaw === undefined || impactRaw === undefined) throw new TypeError("Выстрел: нужны launchPos и impactPos");
+  const L = toGrid(launchRaw);
+  const I = toGrid(impactRaw);
+  const kind = weaponKind(s);
+  const logEntries = [];
+  const sampler = elevationSampler(options.env);
+  const obstacles = envObstacles(options.env);
+  const turn = s.turn ?? options.turn ?? null;
+
+  const fail = (reason, code) => {
+    logEntries.push("КБР «" + R.name + "»: выстрел (" + WEAPON_RU[kind] + ") не засечён — " + reason + ".");
+    return { detected: false, code, reason, radarId: R.id, logEntries };
+  };
+  if (!R.active) return fail("станция выключена", "inactive");
+
+  const dRadar = dist(R.grid, L);
+  const maxRangeM = (kind === "mortar" ? R.mortarRangeKm : kind === "mlrs" ? R.mlrsRangeKm : R.artyRangeKm) * 1000;
+  if (dRadar > maxRangeM) return fail("огневая позиция вне дальности обнаружения (" + Math.round(dRadar) + " м > " + Math.round(maxRangeM) + " м)", "out_of_range");
+
+  const azToGun = bearing(R.grid, L);
+  if (R.sectorDeg < 360 && R.facingDeg !== null) {
+    const off = Math.abs(angDiff(azToGun, R.facingDeg));
+    if (off > R.sectorDeg / 2) return fail("огневая позиция вне сектора обзора (отклонение " + Math.round(off) + "° при секторе " + Math.round(R.sectorDeg) + "°)", "out_of_sector");
+  }
+
+  const shotRange = dist(L, I);
+  const apexM = apexFor(kind, shotRange, s.apexM);
+  const gL = groundAt(sampler, L);
+  const gI = groundAt(sampler, I);
+  const traj = buildTrajectory(L, I, kind, apexM, gL, gI);
+  const radarGround = groundAt(sampler, R.grid);
+  const radarAlt = radarGround + R.antennaHeightM;
+
+  // Видимость баллистической дуги: доля точек траектории, наблюдаемых радаром над рельефом.
+  let visible = 0;
+  let checked = 0;
+  let firstBlocked = null;
+  const arcVis = [];
+  for (const p of traj.points) {
+    const P = { e: p.eastingM, n: p.northingM };
+    if (dist(R.grid, P) < 1) { visible++; checked++; arcVis.push(true); continue; }
+    const rc = rayClear(R.grid, radarAlt, P, p.altitudeM, sampler, obstacles, 25);
+    checked++;
+    arcVis.push(rc.clear);
+    if (rc.clear) visible++;
+    else if (firstBlocked === null) firstBlocked = rc.blockedAtM;
+  }
+  const visibleFraction = checked ? visible / checked : 1;
+  traj.points.forEach((p, i) => { p.visibleToRadar = arcVis[i]; });
+  traj.visibleFraction = r3(visibleFraction);
+  // Восходящая ветвь у огневой позиции: именно по ней КБР экстраполирует точку вылета.
+  const ascCount = Math.max(1, Math.ceil(arcVis.length * 0.4));
+  const ascendingVisibleFraction = arcVis.slice(0, ascCount).filter(Boolean).length / ascCount;
+  traj.ascendingVisibleFraction = r3(ascendingVisibleFraction);
+
+  // Акустический комплекс не требует радиовидимости дуги (пеленгует звук выстрела), но рельеф глушит звук частично.
+  const acoustic = R.sensorType === "acoustic";
+  if (!acoustic && (visibleFraction < 0.12 || ascendingVisibleFraction < 0.2)) {
+    return fail("баллистическая дуга закрыта рельефом (видно " + Math.round(visibleFraction * 100) + "% дуги)", "arc_masked");
+  }
+  // Наземная LOS от радара до огневой позиции — справочно.
+  const groundLos = sampler ? rayClear(R.grid, radarAlt, L, gL + 2, sampler, obstacles, 25).clear : null;
+
+  const rangeFactor = 1 + 0.8 * (dRadar / Math.max(1, maxRangeM));
+  const visFactor = acoustic ? 1.3 : 1 + 0.8 * (1 - visibleFraction) + 0.8 * (1 - ascendingVisibleFraction);
+  const cep = R.cepM * rangeFactor * visFactor;
+
+  const rng = rngFor(options.seed ?? s.seed, "cbr", R.id, L.e, L.n, I.e, I.n, turn ?? 0);
+  const trajAz = bearing(L, I);
+  const u = unit(trajAz);
+  const v = { e: u.n, n: -u.e };
+
+  // Ошибка оценки точки вылета: вдоль траектории (обратная экстраполяция) больше, поперёк — меньше.
+  const sigAlong = cep * 1.1;
+  const sigCross = cep * 0.55;
+  const errAlong = gauss(rng) * sigAlong;
+  const errCross = gauss(rng) * sigCross;
+  const estL = { e: L.e + u.e * errAlong + v.e * errCross, n: L.n + u.n * errAlong + v.n * errCross };
+
+  const launchSemiMajor = Math.max(25, cep * 2.2);
+  const launchSemiMinor = Math.max(15, cep * 1.15);
+  const launchZone = makeZone(estL, launchSemiMajor, launchSemiMinor, trajAz, { kind: "launch_zone", label: "Вероятная зона вылета (КБР)" });
+
+  // Приблизительное место прилёта: радар экстраполирует нисходящую ветвь, ошибка больше.
+  const impErrScale = cep * 1.6 * rangeFactor;
+  const impAlong = gauss(rng) * impErrScale * 1.1;
+  const impCross = gauss(rng) * impErrScale * 0.6;
+  const estI = { e: I.e + u.e * impAlong + v.e * impCross, n: I.n + u.n * impAlong + v.n * impCross };
+  const impactZone = makeZone(estI, Math.max(30, impErrScale * 2.4), Math.max(20, impErrScale * 1.25), trajAz, { kind: "impact_zone", label: "Приблизительное место прилёта (КБР)" });
+
+  const launchCenterErrorM = dist(estL, L);
+  logEntries.push(
+    "КБР «" + R.name + "»: засечён выстрел (" + WEAPON_RU[kind] + ") на удалении " + Math.round(dRadar) + " м, видно " + Math.round(visibleFraction * 100)
+    + "% баллистической дуги. Вероятная зона вылета " + launchZone.center.mgrs + " (полуоси " + Math.round(launchZone.semiMajorM) + "×" + Math.round(launchZone.semiMinorM)
+    + " м), приблизительное место прилёта " + impactZone.center.mgrs + ".",
+  );
+
+  return {
+    detected: true,
+    kind: "cbr_track",
+    trackId: "cbr_" + hashSeed([R.id, L.e.toFixed(1), L.n.toFixed(1), I.e.toFixed(1), I.n.toFixed(1), String(turn ?? 0), String(options.seed ?? s.seed ?? 1)].join("|")).toString(16),
+    radarId: R.id,
+    radarName: R.name,
+    radarSide: R.side,
+    sensorType: R.sensorType,
+    turn,
+    weaponKind: kind,
+    distanceToLaunchM: r1(dRadar),
+    azimuthToLaunchDeg: r1(azToGun),
+    arcVisibleFraction: r3(visibleFraction),
+    groundLosToLaunch: groundLos,
+    launchZone,
+    impactZone,
+    trajectory: traj,
+    impactConfirmed: false,
+    impactExactPos: null,
+    launchCenterErrorM: r1(launchCenterErrorM),
+    estimatedCepM: r1(cep),
+    classification: { classificationLevel: "generic", targetClass: "artillery", targetClassRu: "Пушка/Артиллерия", echelon: null, model: null },
+    // Служебные данные для детерминированного уточнения (фактические точки выстрела известны движку).
+    _truth: { launch: gridPoint(L.e, L.n), impact: gridPoint(I.e, I.n), launchGroundM: r1(gL), impactGroundM: r1(gI) },
+    seed: options.seed ?? s.seed ?? null,
+    refinements: [],
+    logEntries,
+  };
+}
+
+export const detectCounterBatteryShot = trackArtilleryShot;
+
+const OBSERVER_RU = { ground_observer: "наземный наблюдатель", uav: "воздушная разведка (БпЛА)", aerial_recon: "воздушная разведка", drone: "БпЛА" };
+
+function normalizeObserver(src) {
+  if (!src) return null;
+  const t = typeof src === "string" ? src : (src.sourceType ?? src.type ?? src.kind ?? src.observerType ?? "");
+  const k = String(t).toLowerCase();
+  if (["ground_observer", "ground", "observer", "forward_observer", "наземный наблюдатель"].includes(k)) return "ground_observer";
+  if (["uav", "drone", "aerial_recon", "aerial", "бпла"].includes(k)) return "uav";
+  return k || null;
+}
+
+/**
+ * Визуальное подтверждение места прилёта наземными силами или воздушной разведкой.
+ * Точка прилёта фиксируется точно, обратная баллистическая траектория и зона вылета сужаются.
+ */
+export function refineCbrTrackWithVisualConfirmation(track, visualImpactPos, observerSource = "ground_observer") {
+  if (!track || track.detected === false) {
+    return { ...(track ?? {}), refined: false, reason: "Нет трека КБР для уточнения", logEntries: [...(track?.logEntries ?? []), "Уточнение КБР невозможно: трек отсутствует или выстрел не был засечён."] };
+  }
+  const obs = normalizeObserver(observerSource);
+  const logEntries = [...(track.logEntries ?? [])];
+  if (obs !== "ground_observer" && obs !== "uav") {
+    logEntries.push("Уточнение КБР отклонено: источник «" + (obs ?? "не указан") + "» не даёт визуального подтверждения прилёта.");
+    return { ...track, refined: false, reason: "Источник не является визуальным подтверждением", logEntries };
+  }
+  const V = toGrid(visualImpactPos);
+  const truth = track._truth ?? null;
+  const trueL = truth ? { e: truth.launch.eastingM, n: truth.launch.northingM } : null;
+  const estL = { e: track.launchZone.center.eastingM, n: track.launchZone.center.northingM };
+
+  // Сужение осей: детерминированно на 45–65 %, сильнее при хорошей видимости дуги и для визуального БпЛА.
+  const vis = typeof track.arcVisibleFraction === "number" ? track.arcVisibleFraction : 1;
+  let shrink = 0.45 + 0.15 * vis + (obs === "uav" ? 0.05 : 0);
+  shrink = clamp(shrink, 0.45, 0.65);
+  const keep = 1 - shrink;
+
+  let newL;
+  if (trueL) {
+    // Подтверждённый прилёт задаёт точный вектор обратной траектории: центр подтягивается к фактической точке вылета.
+    const pull = 0.55 + 0.2 * vis;
+    newL = { e: estL.e + (trueL.e - estL.e) * pull, n: estL.n + (trueL.n - estL.n) * pull };
+  } else {
+    // Без якоря: сдвигаем центр вдоль подтверждённого направления «прилёт → вылет» пропорционально сужению.
+    const oldI = { e: track.impactZone.center.eastingM, n: track.impactZone.center.northingM };
+    const shift = { e: V.e - oldI.e, n: V.n - oldI.n };
+    newL = { e: estL.e + shift.e * keep, n: estL.n + shift.n * keep };
+  }
+
+  const newMajor = Math.max(10, track.launchZone.semiMajorM * keep);
+  const newMinor = Math.max(8, track.launchZone.semiMinorM * keep);
+  let orient = track.launchZone.orientationDeg;
+  if (trueL && dist(V, trueL) > 1) orient = bearing(V, trueL);
+  else if (dist(V, newL) > 1) orient = bearing(V, newL);
+  const launchZone = makeZone(newL, newMajor, newMinor, orient, { kind: "launch_zone", label: "Уточнённая зона вылета (КБР + визуальное подтверждение)" });
+
+  const exact = gridPoint(V.e, V.n);
+  const impactZone = makeZone(V, 10, 10, 0, { kind: "impact_zone", label: "Подтверждённая точка прилёта", confirmed: true });
+
+  const kind = track.weaponKind ?? "artillery";
+  const shotRange = trueL ? dist(trueL, V) : dist(newL, V);
+  const apexM = track.trajectory?.apexM ?? apexFor(kind, shotRange);
+  const gL = truth?.launchGroundM ?? 0;
+  const gI = truth?.impactGroundM ?? 0;
+  const refinedTraj = buildTrajectory(newL, V, kind, apexM, gL, gI);
+  refinedTraj.reversed = true;
+  refinedTraj.narrowed = true;
+  refinedTraj.previousLaunchCenter = track.launchZone.center;
+
+  const prevErr = trueL ? dist(estL, trueL) : (track.launchCenterErrorM ?? null);
+  const newErr = trueL ? dist(newL, trueL) : null;
+  const obsRu = OBSERVER_RU[obs] ?? obs;
+  const srcName = typeof observerSource === "object" && observerSource ? (observerSource.sourceId ?? observerSource.id ?? null) : null;
+  logEntries.push(
+    "Визуальное подтверждение прилёта (" + obsRu + (srcName ? " " + srcName : "") + "): точка прилёта зафиксирована точно — " + exact.mgrs
+    + ". Обратная баллистическая траектория уточнена, эллипс зоны вылета КБР сужен на " + Math.round(shrink * 100) + "% (полуоси "
+    + Math.round(track.launchZone.semiMajorM) + "×" + Math.round(track.launchZone.semiMinorM) + " → " + Math.round(launchZone.semiMajorM) + "×" + Math.round(launchZone.semiMinorM)
+    + " м), центр " + launchZone.center.mgrs + ".",
+  );
+
+  return {
+    ...track,
+    refined: true,
+    launchZone,
+    impactZone,
+    trajectory: refinedTraj,
+    impactConfirmed: true,
+    impactExactPos: exact,
+    impactConfirmationSource: obs,
+    launchCenterErrorM: newErr === null ? track.launchCenterErrorM : r1(newErr),
+    previousLaunchZone: track.launchZone,
+    previousImpactZone: track.impactZone,
+    launchShrinkFraction: r3(shrink),
+    refinements: [...(track.refinements ?? []), { source: obs, sourceId: srcName, impact: exact, shrinkFraction: r3(shrink), previousCenterErrorM: prevErr === null ? null : r1(prevErr), centerErrorM: newErr === null ? null : r1(newErr) }],
+    logEntries,
+  };
+}
+
+// ================================================================== РТР
+
+/** Радиогоризонт, км: d ≈ 3.57·(√h1 + √h2), высоты антенн в метрах над местным рельефом. */
+export function radioHorizonKm(h1M, h2M) {
+  return RADIO_HORIZON_FACTOR * (Math.sqrt(Math.max(0, h1M)) + Math.sqrt(Math.max(0, h2M)));
+}
+export function radioHorizonM(h1M, h2M) {
+  return 1000 * radioHorizonKm(h1M, h2M);
+}
+
+function resolveSigintStation(st, idx) {
+  const s = typeof st === "string" ? { id: st } : (st ?? {});
+  const id = s.stationId ?? s.typeId ?? s.specId ?? s.id;
+  const spec = (CATALOG.sigint ?? []).find((c) => c.id === id) ?? null;
+  const pos = s.position ?? s.pos ?? s.mgrs ?? null;
+  if (pos === null) throw new TypeError("Позиция станции РТР не задана");
+  const pick = (k, d) => (typeof s[k] === "number" ? s[k] : (spec && typeof spec[k] === "number" ? spec[k] : d));
+  return {
+    id: s.id ?? id ?? "sigint_" + idx,
+    specId: spec?.id ?? null,
+    name: s.name ?? spec?.name ?? "станция РТР",
+    side: s.side ?? spec?.side ?? null,
+    grid: toGrid(pos),
+    antennaHeightM: pick("antennaHeightM", spec?.platform ? 300 : 8),
+    maxRangeM: typeof s.maxRangeM === "number" ? s.maxRangeM : pick("rangeKm", 20) * 1000,
+    bearingErrorDeg: typeof s.bearingErrorDeg === "number" ? s.bearingErrorDeg : pick("dfAccuracyDeg", 2.5),
+    bands: s.frequencyBandsMHz ?? spec?.frequencyBandsMHz ?? null,
+    airborne: Boolean(s.airborne ?? spec?.platform),
+    active: s.active !== false,
+  };
+}
+
+function bandCovers(bands, freq) {
+  if (!bands || !bands.length || typeof freq !== "number") return true;
+  return bands.some(([a, b]) => freq >= a && freq <= b);
+}
+
+function dbmToW(dbm) { return Math.pow(10, (dbm - 30) / 10); }
+
+/**
+ * РТР: пеленгация излучающей цели станциями с учётом радиогоризонта, рельефа и дальности.
+ * stations: массив станций (id справочника или объекты с position, antennaHeightM, maxRangeM, bearingErrorDeg, side).
+ * emitter: { position, antennaHeightM?, powerW? | txPowerDbm?, freqMHz? | band? }.
+ * options: { env?, seed? }.
+ */
+export function locateSigintEmitter(stations, emitter, options = {}) {
+  const list = (Array.isArray(stations) ? stations : [stations]).map(resolveSigintStation);
+  const em = emitter ?? {};
+  const E = toGrid(em.position ?? em.pos ?? em.mgrs ?? em);
+  const sampler = elevationSampler(options.env);
+  const obstacles = envObstacles(options.env);
+  const h2 = typeof em.antennaHeightM === "number" ? em.antennaHeightM : 3;
+  const powerW = typeof em.powerW === "number" ? em.powerW : (typeof em.txPowerDbm === "number" ? dbmToW(em.txPowerDbm) : 5);
+  const freq = typeof em.freqMHz === "number" ? em.freqMHz : (typeof em.frequencyMHz === "number" ? em.frequencyMHz : null);
+  const gE = groundAt(sampler, E);
+  const logEntries = [];
+  const bearings = [];
+
+  list.forEach((S, idx) => {
+    const D = dist(S.grid, E);
+    const h1 = S.antennaHeightM;
+    const horizonM = radioHorizonM(h1, h2);
+    const powerFactor = clamp(Math.pow(Math.max(0.01, powerW) / 5, 0.25), 0.35, 2.5);
+    const effRangeM = S.maxRangeM * powerFactor;
+    const rec = {
+      stationId: S.id, stationName: S.name, side: S.side, stationPos: gridPoint(S.grid.e, S.grid.n),
+      distanceM: r1(D), antennaHeightM: h1, emitterAntennaHeightM: h2,
+      radioHorizonM: r1(horizonM), effectiveRangeM: r1(effRangeM),
+      detected: false, bearingDeg: null, bearingErrorDeg: S.bearingErrorDeg, reason: null, code: null,
+    };
+    const no = (code, reason) => {
+      rec.code = code; rec.reason = reason;
+      logEntries.push("РТР «" + S.name + "»: источник излучения не запеленгован — " + reason + ".");
+      bearings.push(rec);
+    };
+    if (!S.active) return no("inactive", "станция выключена");
+    if (!bandCovers(S.bands, freq)) return no("out_of_band", "частота " + freq + " МГц вне диапазона станции");
+    if (D > horizonM) return no("beyond_radio_horizon", "цель за радиогоризонтом (" + Math.round(D) + " м > " + Math.round(horizonM) + " м при высотах антенн " + h1 + " и " + h2 + " м)");
+    if (D > effRangeM) return no("out_of_range", "цель вне дальности станции (" + Math.round(D) + " м > " + Math.round(effRangeM) + " м)");
+    const gS = groundAt(sampler, S.grid);
+    const rc = rayClear(S.grid, gS + h1, E, gE + h2, sampler, obstacles, 15);
+    if (!rc.clear) {
+      const losCheck = losViaPhysicalLos(S.grid, h1, E, h2, sampler);
+      rec.physicalLos = losCheck;
+      return no("terrain_ridge", "радиотрасса перекрыта складкой рельефа на удалении " + Math.round(rc.blockedAtM) + " м от станции");
+    }
+    const trueBearing = bearing(S.grid, E);
+    const rng = rngFor(options.seed ?? em.seed, "sigint", S.id, idx, S.grid.e, S.grid.n, E.e, E.n);
+    const err = gauss(rng) * S.bearingErrorDeg * 0.5;
+    rec.detected = true;
+    rec.bearingDeg = r2(((trueBearing + err) % 360 + 360) % 360);
+    rec.reason = "пеленг получен";
+    logEntries.push("РТР «" + S.name + "»: получен пеленг " + rec.bearingDeg.toFixed(1) + "° ± " + S.bearingErrorDeg + "° на источник излучения (удаление около " + Math.round(D) + " м).");
+    bearings.push(rec);
+  });
+
+  const det = bearings.filter((b) => b.detected);
+  const base = {
+    kind: "sigint_fix",
+    bearings,
+    detectingStations: det.length,
+    model: null,
+    echelon: null,
+    renderStyle: RENDER_STYLE_UNCERTAIN,
+  };
+  if (det.length === 0) {
+    logEntries.push("РТР: ни одна станция не запеленговала источник излучения.");
+    return { ...base, detected: false, zone: null, method: null, logEntries };
+  }
+
+  const stationOf = (b) => ({ e: b.stationPos.eastingM, n: b.stationPos.northingM });
+
+  if (det.length === 1) {
+    const b = det[0];
+    const S = stationOf(b);
+    const u = unit(b.bearingDeg);
+    // Дальность неизвестна: сектор от ближней границы до предела обнаружения.
+    const near = Math.min(300, b.effectiveRangeM * 0.05);
+    const far = Math.min(b.effectiveRangeM, b.radioHorizonM);
+    const mid = (near + far) / 2;
+    const c = { e: S.e + u.e * mid, n: S.n + u.n * mid };
+    const semiMajor = Math.max(200, (far - near) / 2);
+    const semiMinor = Math.max(30, mid * Math.tan(b.bearingErrorDeg * DEG) * 1.5);
+    const zone = makeZone(c, semiMajor, semiMinor, b.bearingDeg, {
+      kind: "sigint_sector", label: "Сектор пеленга РТР (1 станция)",
+      sector: { apex: b.stationPos, bearingDeg: b.bearingDeg, halfWidthDeg: r2(b.bearingErrorDeg * 1.5), nearM: r1(near), farM: r1(far) },
+    });
+    logEntries.push("РТР: одна станция даёт широкий сектор по азимуту " + b.bearingDeg.toFixed(1) + "° — приблизительный район источника " + zone.center.mgrs + ", образец техники не определяется.");
+    return { ...base, detected: true, zone, method: "single_bearing_sector", classificationLevel: "generic", logEntries };
+  }
+
+  // 2–3+ станции: взвешенный МНК по перпендикулярам к линиям пеленгов.
+  let A11 = 0; let A12 = 0; let A22 = 0; let b1 = 0; let b2 = 0;
+  const lines = det.map((b) => {
+    const S = stationOf(b);
+    const u = unit(b.bearingDeg);
+    const nrm = { e: u.n, n: -u.e }; // нормаль к линии пеленга
+    const sigma = Math.max(15, b.distanceM * Math.tan(b.bearingErrorDeg * DEG));
+    const w = 1 / (sigma * sigma);
+    A11 += w * nrm.e * nrm.e; A12 += w * nrm.e * nrm.n; A22 += w * nrm.n * nrm.n;
+    const c = nrm.e * S.e + nrm.n * S.n;
+    b1 += w * nrm.e * c; b2 += w * nrm.n * c;
+    return { S, u, nrm, sigma, bearingDeg: b.bearingDeg };
+  });
+  const detA = A11 * A22 - A12 * A12;
+  let est;
+  if (Math.abs(detA) < 1e-18) {
+    // почти параллельные пеленги — пересечение неустойчиво
+    const b = det[0];
+    const S = stationOf(b);
+    const u = unit(b.bearingDeg);
+    est = { e: S.e + u.e * b.distanceM, n: S.n + u.n * b.distanceM };
+  } else {
+    est = { e: (A22 * b1 - A12 * b2) / detA, n: (A11 * b2 - A12 * b1) / detA };
+  }
+  // Ковариация оценки = A^{-1}
+  let C11; let C12; let C22;
+  if (Math.abs(detA) < 1e-18) {
+    C11 = 1e6; C22 = 1e6; C12 = 0;
+  } else {
+    C11 = A22 / detA; C22 = A11 / detA; C12 = -A12 / detA;
+  }
+  const tr = C11 + C22;
+  const dsc = Math.sqrt(Math.max(0, ((C11 - C22) / 2) ** 2 + C12 * C12));
+  const l1 = Math.max(1, tr / 2 + dsc);
+  const l2 = Math.max(1, tr / 2 - dsc);
+  // собственный вектор для l1: (C11 - l1, C12) либо (C12, C22 - l1)
+  let ve; let vn;
+  if (Math.abs(C12) > 1e-12) { ve = l1 - C22; vn = C12; } else { ve = C11 >= C22 ? 1 : 0; vn = C11 >= C22 ? 0 : 1; }
+  const orient = ((Math.atan2(ve, vn) / DEG) % 180 + 180) % 180;
+  // 90 % доверительный эллипс для 2 степеней свободы: sqrt(4.605) ≈ 2.146
+  const k = 2.146;
+  let semiMajor = Math.sqrt(l1) * k;
+  let semiMinor = Math.sqrt(l2) * k;
+  // почти параллельные пеленги: ограничим вытянутость разумным пределом обнаружения
+  const maxAxis = Math.max(...det.map((b) => Math.min(b.effectiveRangeM, b.radioHorizonM)));
+  semiMajor = clamp(semiMajor, 20, maxAxis);
+  semiMinor = clamp(semiMinor, 15, semiMajor);
+
+  // Геометрия пересечения лучей (точки пересечения пар пеленгов) — для отображения.
+  const intersections = [];
+  for (let i = 0; i < lines.length; i++) {
+    for (let j = i + 1; j < lines.length; j++) {
+      const a = lines[i]; const c = lines[j];
+      const den = a.u.e * c.u.n - a.u.n * c.u.e;
+      if (Math.abs(den) < 1e-9) continue;
+      const dx = c.S.e - a.S.e; const dy = c.S.n - a.S.n;
+      const t = (dx * c.u.n - dy * c.u.e) / den;
+      intersections.push(gridPoint(a.S.e + a.u.e * t, a.S.n + a.u.n * t));
+    }
+  }
+  const zone = makeZone(est, semiMajor, semiMinor, orient, { kind: "sigint_triangulation", label: "Триангуляционная зона РТР (" + det.length + " станции)", rayIntersections: intersections });
+  logEntries.push("РТР: триангуляция по " + det.length + " станциям — приблизительный район источника излучения " + zone.center.mgrs + " (полуоси " + Math.round(zone.semiMajorM) + "×" + Math.round(zone.semiMinorM) + " м), образец техники по данным РТР не раскрывается.");
+  return { ...base, detected: true, zone, method: "triangulation", classificationLevel: "generic", logEntries };
+}
+
+export const triangulateSigint = locateSigintEmitter;
+
+// ================================================================== слияние
+
+export const GENERIC_CLASS_RU = Object.freeze({
+  artillery: "Пушка/Артиллерия",
+  infantry: "Пехота",
+  armor: "Бронетехника",
+  vehicle: "Техника",
+  hq: "Штаб",
+});
+
+export const ECHELON_RU = Object.freeze({
+  squad: "Отделение",
+  platoon: "Взвод",
+  battery: "Батарея",
+  company: "Рота",
+  battalion: "Батальон",
+  team: "Группа",
+});
+
+const CLASS_ALIASES = {
+  artillery: "artillery", gun: "artillery", howitzer: "artillery", mortar: "artillery", mlrs: "artillery", cannon: "artillery", "артиллерия": "artillery", "миномёт": "artillery", "пушка": "artillery",
+  infantry: "infantry", troops: "infantry", personnel: "infantry", "пехота": "infantry",
+  armor: "armor", armour: "armor", tank: "armor", ifv: "armor", apc: "armor", "бронетехника": "armor", "танк": "armor",
+  vehicle: "vehicle", truck: "vehicle", car: "vehicle", "техника": "vehicle", "автомобиль": "vehicle",
+  hq: "hq", command: "hq", command_post: "hq", "штаб": "hq", "кп": "hq",
+};
+
+const SOURCE_ALIASES = {
+  uav: "uav", drone: "uav", aerial: "uav", aerial_recon: "uav", "бпла": "uav",
+  ground_observer: "ground_observer", ground: "ground_observer", observer: "ground_observer", forward_observer: "ground_observer",
+  sigint: "sigint", rtr: "sigint", df: "sigint", "ртр": "sigint",
+  cbr: "cbr", counter_battery: "cbr", counterbattery: "cbr", "кбр": "cbr",
+  radar: "radar", ground_radar: "radar",
+};
+
+export function normalizeSourceType(t) {
+  const k = String(t ?? "").toLowerCase().trim();
+  return SOURCE_ALIASES[k] ?? (k || "unknown");
+}
+
+function contactPosition(c) {
+  const cand = c.position ?? c.pos ?? c.mgrs ?? c.zone ?? c.launchZone ?? c.estimatedPosition ?? null;
+  if (cand === null || cand === undefined) return null;
+  try { return toGrid(cand); } catch { return null; }
+}
+
+function contactUncertainty(c) {
+  if (typeof c.uncertaintyM === "number") return c.uncertaintyM;
+  const z = c.zone ?? c.launchZone ?? (c.position && typeof c.position === "object" && typeof c.position.semiMajorM === "number" ? c.position : null);
+  if (z && typeof z.semiMajorM === "number") return Math.sqrt(z.semiMajorM * (z.semiMinorM ?? z.semiMajorM));
+  const st = normalizeSourceType(c.sourceType ?? c.source ?? c.type);
+  return { uav: 40, ground_observer: 60, sigint: 400, cbr: 150, radar: 120 }[st] ?? 150;
+}
+
+function genericClassOf(c) {
+  const raw = c.targetClass ?? c.genericClass ?? c.category ?? c.contactClass ?? null;
+  if (raw !== null && raw !== undefined) {
+    const k = CLASS_ALIASES[String(raw).toLowerCase().trim()];
+    if (k) return k;
+  }
+  const m = String(c.model ?? "").toLowerCase();
+  if (/д-30|2с1|2с3|2с19|мста|гвоздика|мином|бм-21|град|himars|m777|fh70|caesar/.test(m)) return "artillery";
+  if (/т-\d|т72|т-72|т-80|т-64|бмп|бтр|leopard|bradley|m113|танк/.test(m)) return "armor";
+  const st = normalizeSourceType(c.sourceType ?? c.source ?? c.type);
+  if (st === "cbr") return "artillery";
+  return null;
+}
+
+/**
+ * Слияние независимых наблюдений по целям.
+ * contacts: [{ sourceType, sourceId, position|zone, turn?, targetClass?, echelon?, model?, confidence? }]
+ * options: { correlationRadiusM = 350, turnWindow? }
+ * Возвращает { tracks, logEntries }.
+ */
+export function fuseSensorContacts(contacts, options = {}) {
+  const radius = typeof options.correlationRadiusM === "number" ? options.correlationRadiusM : DEFAULT_CORRELATION_RADIUS_M;
+  const turnWindow = typeof options.turnWindow === "number" ? options.turnWindow : Infinity;
+  const list = (Array.isArray(contacts) ? contacts : []).map((c, i) => ({ c, i, p: contactPosition(c) })).filter((x) => x.p !== null);
+
+  // Кластеризация: связные компоненты по метрическому порогу (и окну ходов, если задано).
+  const parent = list.map((_, i) => i);
+  const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
+  const union = (a, b) => { const ra = find(a); const rb = find(b); if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb); };
+  for (let i = 0; i < list.length; i++) {
+    for (let j = i + 1; j < list.length; j++) {
+      if (dist(list[i].p, list[j].p) > radius) continue;
+      const ti = list[i].c.turn; const tj = list[j].c.turn;
+      if (Number.isFinite(turnWindow) && typeof ti === "number" && typeof tj === "number" && Math.abs(ti - tj) > turnWindow) continue;
+      union(i, j);
+    }
+  }
+  const groups = new Map();
+  list.forEach((x, i) => {
+    const r = find(i);
+    if (!groups.has(r)) groups.set(r, []);
+    groups.get(r).push(x);
+  });
+
+  const logEntries = [];
+  const tracks = [];
+  const ordered = [...groups.values()].sort((a, b) => a[0].i - b[0].i);
+  ordered.forEach((g, gi) => {
+    const obs = g.map((x) => x.c);
+    const sourceTypes = [...new Set(obs.map((c) => normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType)))];
+    const sourceIds = [...new Set(obs.map((c) => c.sourceId ?? c.sensorId ?? c.id ?? null).filter((v) => v !== null))];
+    const independent = sourceTypes.length;
+
+    // Взвешенный центр и стягивание неопределённости.
+    let sw = 0; let se = 0; let sn = 0;
+    const perSourceBest = new Map();
+    g.forEach((x) => {
+      const st = normalizeSourceType(x.c.sourceType ?? x.c.source ?? x.c.sensorType);
+      const unc = Math.max(5, contactUncertainty(x.c));
+      const conf = typeof x.c.confidence === "number" ? clamp(x.c.confidence, 0.05, 1) : 0.6;
+      const w = conf / (unc * unc);
+      sw += w; se += w * x.p.e; sn += w * x.p.n;
+      const prev = perSourceBest.get(st);
+      if (!prev || unc < prev) perSourceBest.set(st, unc);
+    });
+    const center = { e: se / sw, n: sn / sw };
+    const uncs = [...perSourceBest.values()];
+    const bestUnc = Math.min(...uncs);
+    // Объединение независимых измерений: 1/σ² = Σ 1/σᵢ²
+    const fusedUnc = 1 / Math.sqrt(uncs.reduce((s, u) => s + 1 / (u * u), 0));
+    const spread = Math.max(0, ...g.map((x) => dist(x.p, center)));
+    const semi = Math.max(8, fusedUnc + spread * 0.25);
+    void bestUnc;
+
+    const classVotes = new Map();
+    for (const c of obs) {
+      const k = genericClassOf(c);
+      if (k) classVotes.set(k, (classVotes.get(k) ?? 0) + (typeof c.confidence === "number" ? c.confidence : 0.6));
+    }
+    let targetClass = null;
+    for (const [k, v] of classVotes) if (targetClass === null || v > classVotes.get(targetClass)) targetClass = k;
+    if (targetClass === null) targetClass = "vehicle";
+
+    const detailed = independent >= 2;
+    let echelon = null;
+    let model = null;
+    if (detailed) {
+      const byConf = [...obs].sort((a, b) => (b.confidence ?? 0.6) - (a.confidence ?? 0.6));
+      for (const c of byConf) { if (echelon === null && c.echelon) echelon = String(c.echelon); }
+      for (const c of byConf) { if (model === null && c.model) model = String(c.model); }
+    }
+    const confidence = clamp(1 - Math.exp(-obs.reduce((s, c) => s + (typeof c.confidence === "number" ? c.confidence : 0.6), 0) * (detailed ? 0.9 : 0.6)), 0, 0.99);
+    const orbat = orbatFromObservations(obs);
+    const turns = obs.map((c) => c.turn).filter((t) => typeof t === "number");
+    const zone = makeZone(center, semi * 1.15, semi, 0, { kind: "fused_contact", label: detailed ? "Опознанная цель" : "Неопознанная цель" });
+    if (Math.abs(zone.semiMajorM - zone.semiMinorM) < 0.05) zone.orientationDeg = 0;
+
+    const track = {
+      trackId: "fused_" + (gi + 1),
+      position: gridPoint(center.e, center.n),
+      zone,
+      uncertaintyM: r1(semi),
+      observations: obs.length,
+      sourceTypes,
+      sourceIds,
+      independentSources: independent,
+      classificationLevel: detailed ? "detailed" : "generic",
+      targetClass,
+      targetClassRu: GENERIC_CLASS_RU[targetClass] ?? "Техника",
+      echelon: detailed ? echelon : null,
+      echelonRu: detailed && echelon ? (ECHELON_RU[echelon] ?? echelon) : null,
+      model: detailed ? model : null,
+      label: detailed
+        ? [GENERIC_CLASS_RU[targetClass] ?? "Техника", echelon ? (ECHELON_RU[echelon] ?? echelon) : null, model].filter(Boolean).join(", ")
+        : (GENERIC_CLASS_RU[targetClass] ?? "Техника"),
+      confidence: r3(confidence),
+      lastTurn: turns.length ? Math.max(...turns) : null,
+      renderStyle: detailed ? "confirmed" : RENDER_STYLE_UNCERTAIN,
+      vehicleType: opticalVehicleType(obs),
+      ...orbat,
+    };
+    tracks.push(track);
+    if (detailed) {
+      logEntries.push("Слияние данных (" + sourceTypes.length + " независимых источника: " + sourceTypes.join(", ") + "): цель в " + track.position.mgrs + " опознана — " + track.label + ".");
+    } else {
+      logEntries.push("Обнаружена цель в " + track.position.mgrs + " одним источником (" + sourceTypes.join(", ") + "): только обобщённый класс «" + track.targetClassRu + "», эшелон и образец не установлены.");
+    }
+  });
+
+  return { tracks, correlationRadiusM: radius, logEntries };
+}
+
+export function createSensorFusionState(options = {}) {
+  return { version: SENSOR_FUSION_VERSION, correlationRadiusM: options.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M, contacts: [], cbrTracks: [], sigintFixes: [], fusedTracks: [], logEntries: [] };
+}
+
+export function addSensorContact(state, contact) {
+  const contacts = [...(state.contacts ?? []), JSON.parse(JSON.stringify(contact))];
+  const fused = fuseSensorContacts(contacts, { correlationRadiusM: state.correlationRadiusM });
+  return { ...state, contacts, fusedTracks: fused.tracks, logEntries: [...(state.logEntries ?? []), ...fused.logEntries] };
+}
+
+
+// ------------------------------------------------------------------ оптика и ОРБАТ
+
+export const VEHICLE_TYPE_RU = Object.freeze({
+  btr: "БТР", bmp: "БМП", tank: "танк", gun: "пушка", infantry: "пехота", hq: "штаб", vehicle: "техника",
+});
+
+function isOpticalSource(c) {
+  const st = normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType);
+  return st === "uav" || st === "ground_observer";
+}
+
+/** Тип/класс машины по оптическому наблюдению (БТР, БМП, танк, пушка, пехота) — без конкретной модификации. */
+export function opticalVehicleType(observations) {
+  const obs = (Array.isArray(observations) ? observations : [observations]).filter((c) => c && isOpticalSource(c));
+  for (const c of obs) {
+    const explicit = c.vehicleType ?? c.vehicleClass ?? null;
+    if (explicit) {
+      const k = String(explicit).toLowerCase();
+      if (/бтр|btr|apc/.test(k)) return "БТР";
+      if (/бмп|bmp|ifv/.test(k)) return "БМП";
+      if (/танк|tank/.test(k)) return "танк";
+      if (/пушк|артиллер|gun|howitzer|artillery|мином/.test(k)) return "пушка";
+      if (/пехот|infantry/.test(k)) return "пехота";
+      return String(explicit);
+    }
+  }
+  for (const c of obs) {
+    const m = String(c.model ?? "").toLowerCase();
+    if (/бтр|btr/.test(m)) return "БТР";
+    if (/бмп|bmp|bradley/.test(m)) return "БМП";
+    if (/т-\d|танк|tank|leopard|abrams/.test(m)) return "танк";
+    if (/д-30|2с\d|мста|гвоздика|пушк|гаубиц|мином|himars|m777|бм-21/.test(m)) return "пушка";
+    const cls = genericClassOf(c);
+    if (cls === "infantry") return "пехота";
+    if (cls === "artillery") return "пушка";
+    if (cls === "armor") return "бронетехника";
+    if (cls === "hq") return "штаб";
+    if (cls === "vehicle") return "техника";
+  }
+  return null;
+}
+
+/**
+ * Принадлежность к ОРБАТ раскрывает только радиоперехват/пеленгация РТР.
+ * Оптика (БпЛА, наземный наблюдатель) даёт тип машины, но не ОРБАТ и не позывной.
+ */
+export function orbatFromObservations(observations) {
+  const obs = Array.isArray(observations) ? observations : [observations];
+  const sig = obs.filter((c) => c && normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType) === "sigint");
+  let affiliation = null;
+  let callsign = null;
+  let echelon = null;
+  for (const c of sig) {
+    if (affiliation === null && (c.orbatAffiliation ?? c.orbat ?? c.unitName)) affiliation = String(c.orbatAffiliation ?? c.orbat ?? c.unitName);
+    if (callsign === null && (c.callsign ?? c.callSign)) callsign = String(c.callsign ?? c.callSign);
+    if (echelon === null && c.orbatEchelon) echelon = String(c.orbatEchelon);
+    if (echelon === null && c.echelon && (affiliation !== null || callsign !== null)) echelon = String(c.echelon);
+  }
+  const known = sig.length > 0 && (affiliation !== null || callsign !== null);
+  return {
+    orbatKnown: known,
+    orbatAffiliation: known ? affiliation : null,
+    orbatEchelon: known ? echelon : null,
+    orbatEchelonRu: known && echelon ? (ECHELON_RU[echelon] ?? echelon) : null,
+    callsign: known ? callsign : null,
+  };
+}
+
+// ------------------------------------------------------------------ трекер контактов с «призраками»
+
+export function createContactTracker(options = {}) {
+  return {
+    version: SENSOR_FUSION_VERSION,
+    kind: "contact_tracker",
+    correlationRadiusM: options.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M,
+    nextTrackSeq: 1,
+    turn: null,
+    tracks: [],
+    retiredTracks: [],
+    logEntries: [],
+  };
+}
+
+function clone(o) { return JSON.parse(JSON.stringify(o)); }
+
+function trackerVehicleType(c) {
+  const t = opticalVehicleType([{ ...c, sourceType: isOpticalSource(c) ? (c.sourceType ?? "uav") : "uav" }]);
+  return t;
+}
+
+/**
+ * Обновление трекера контактов за ход.
+ * observations: наблюдения текущего хода (оптика, РТР). Активный трек, не подтверждённый оптикой
+ * на этом ходу, переходит в status "ghost" (lastKnownPosition, lostAtTurn) и остаётся в списке.
+ * Новый визуальный контакт вне непрерывного сопровождения НИКОГДА не сливается автоматически
+ * со старым «призраком» — оба трека сохраняются до подтверждения РТР.
+ * Подтверждение РТР: наблюдение sigint с confirmCorrelation: true (и/или ghostTrackId / trackId,
+ * совпадающим позывным) связывает новый активный контакт со старым «призраком» и снимает дубликат.
+ */
+export function trackContacts(state, observations, turn, options = {}) {
+  const st = state ? clone(state) : createContactTracker(options);
+  const radius = typeof options.correlationRadiusM === "number" ? options.correlationRadiusM : (st.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M);
+  const obs = (Array.isArray(observations) ? observations : []).filter(Boolean);
+  const log = [];
+  const t = typeof turn === "number" ? turn : ((st.turn ?? 0) + 1);
+  const tracks = st.tracks.map((x) => ({ ...x }));
+
+  const visual = obs.filter((c) => isOpticalSource(c) && c.lost !== true && contactPosition(c) !== null);
+  const sigint = obs.filter((c) => normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType) === "sigint");
+
+  // 1. Непрерывное сопровождение: визуальное наблюдение рядом с АКТИВНЫМ треком обновляет его.
+  const seen = new Set();
+  const unmatched = [];
+  for (const c of visual) {
+    const p = contactPosition(c);
+    let best = null;
+    for (const tr of tracks) {
+      if (tr.status !== "active" || seen.has(tr.trackId)) continue;
+      const tp = { e: tr.position.eastingM, n: tr.position.northingM };
+      const d = dist(p, tp);
+      if (d <= radius && (!best || d < best.d)) best = { tr, d };
+    }
+    if (best) {
+      const tr = best.tr;
+      seen.add(tr.trackId);
+      tr.position = gridPoint(p.e, p.n);
+      tr.lastSeenTurn = t;
+      tr.observations = [...(tr.observations ?? []), clone(c)];
+      const vt = trackerVehicleType(c);
+      if (vt) tr.vehicleType = vt;
+      log.push("Визуальный контакт " + tr.trackId + " (" + (tr.vehicleType ?? "цель") + ") сопровождается в " + tr.position.mgrs + ".");
+    } else {
+      unmatched.push({ c, p });
+    }
+  }
+
+  // 2. Потеря визуального контакта: активный трек без наблюдения становится «призраком».
+  // Ход только с данными РТР (без оптического обзора) сам по себе не означает потерю визуального контакта.
+  const visualScan = typeof options.visualScan === "boolean" ? options.visualScan : (visual.length > 0 || sigint.length === 0);
+  for (const tr of tracks) {
+    if (visualScan && tr.status === "active" && !seen.has(tr.trackId)) {
+      tr.status = "ghost";
+      tr.lastKnownPosition = tr.position;
+      tr.lostAtTurn = t;
+      log.push("Визуальный контакт " + tr.trackId + " (" + (tr.vehicleType ?? "цель") + ") потерян на ходу " + t + ": трек переведён в статус «призрак», последняя известная позиция " + tr.position.mgrs + ".");
+    }
+  }
+
+  // 3. Новые визуальные контакты — отдельные треки, без автослияния с «призраками».
+  for (const { c, p } of unmatched) {
+    const id = "trk_" + st.nextTrackSeq++;
+    const vt = trackerVehicleType(c);
+    const cls = genericClassOf(c) ?? (vt === "пехота" ? "infantry" : vt === "пушка" ? "artillery" : "armor");
+    const ghostsNear = tracks.filter((g) => g.status === "ghost");
+    const tr = {
+      trackId: id,
+      status: "active",
+      position: gridPoint(p.e, p.n),
+      lastKnownPosition: null,
+      lostAtTurn: null,
+      firstSeenTurn: t,
+      lastSeenTurn: t,
+      vehicleType: vt,
+      targetClass: cls,
+      targetClassRu: GENERIC_CLASS_RU[cls] ?? "Техника",
+      sourceTypes: [normalizeSourceType(c.sourceType)],
+      observations: [clone(c)],
+      classificationLevel: "generic",
+      echelon: null,
+      model: null,
+      orbatKnown: false,
+      orbatAffiliation: null,
+      orbatEchelon: null,
+      orbatEchelonRu: null,
+      callsign: null,
+      correlatedGhostIds: [],
+      renderStyle: RENDER_STYLE_UNCERTAIN,
+    };
+    tracks.push(tr);
+    const similar = ghostsNear.filter((g) => !vt || !g.vehicleType || g.vehicleType === vt);
+    log.push("Новый визуальный контакт " + id + " (" + (vt ?? "цель") + ") в " + tr.position.mgrs + ": тип определён оптикой, принадлежность к ОРБАТ и позывной не установлены."
+      + (similar.length ? " Похожий «призрак» (" + similar.map((g) => g.trackId).join(", ") + ") не объединяется автоматически до подтверждения РТР." : ""));
+  }
+
+  // 4. РТР: принадлежность к ОРБАТ, позывной и подтверждение корреляции.
+  const retired = [];
+  for (const s of sigint) {
+    const sp = contactPosition(s);
+    let target = null;
+    if (s.trackId) target = tracks.find((x) => x.trackId === s.trackId) ?? null;
+    if (!target && sp) {
+      let best = null;
+      for (const tr of tracks) {
+        if (tr.status !== "active") continue;
+        const d = dist(sp, { e: tr.position.eastingM, n: tr.position.northingM });
+        if (d <= radius && (!best || d < best.d)) best = { tr, d };
+      }
+      target = best?.tr ?? null;
+    }
+    if (!target) {
+      const act = tracks.filter((x) => x.status === "active");
+      if (act.length === 1) target = act[0];
+    }
+    const orb = orbatFromObservations([s]);
+    if (target && orb.orbatKnown) {
+      target.orbatKnown = true;
+      target.orbatAffiliation = orb.orbatAffiliation;
+      target.orbatEchelon = orb.orbatEchelon;
+      target.orbatEchelonRu = orb.orbatEchelonRu;
+      target.callsign = orb.callsign;
+      if (!target.sourceTypes.includes("sigint")) target.sourceTypes = [...target.sourceTypes, "sigint"];
+      target.classificationLevel = "detailed";
+      if (s.model && !target.model) target.model = String(s.model);
+      if (orb.orbatEchelon) target.echelon = orb.orbatEchelon;
+      log.push("Радиоперехват РТР: контакт " + target.trackId + " связан с подразделением ОРБАТ «" + (orb.orbatAffiliation ?? "не указано") + "»"
+        + (orb.callsign ? ", позывной «" + orb.callsign + "»" : "") + ".");
+    } else if (!target) {
+      log.push("Радиоперехват РТР: подходящий визуальный контакт для привязки ОРБАТ не найден.");
+    }
+
+    const confirms = s.confirmCorrelation === true || s.correlatesWithGhost !== undefined || s.ghostTrackId !== undefined;
+    if (confirms && target) {
+      const ghostId = s.ghostTrackId ?? s.correlatesWithGhost ?? null;
+      let ghosts = tracks.filter((g) => g.status === "ghost" && g.trackId !== target.trackId);
+      if (ghostId) ghosts = ghosts.filter((g) => g.trackId === ghostId);
+      else {
+        const cs = orb.callsign;
+        const byCall = cs ? ghosts.filter((g) => g.callsign && g.callsign === cs) : [];
+        if (byCall.length) ghosts = byCall;
+        else ghosts = ghosts.filter((g) => !g.vehicleType || !target.vehicleType || g.vehicleType === target.vehicleType);
+      }
+      for (const g of ghosts) {
+        g.status = "retired";
+        g.retiredAtTurn = t;
+        g.mergedIntoTrackId = target.trackId;
+        retired.push(g);
+        target.correlatedGhostIds = [...(target.correlatedGhostIds ?? []), g.trackId];
+        if (!target.orbatKnown && g.orbatKnown) {
+          target.orbatKnown = true; target.orbatAffiliation = g.orbatAffiliation; target.callsign = g.callsign;
+          target.orbatEchelon = g.orbatEchelon; target.orbatEchelonRu = g.orbatEchelonRu;
+        }
+        if (target.lastKnownPosition === null && g.lastKnownPosition) target.previousKnownPosition = g.lastKnownPosition;
+        log.push("Подтверждение РТР: новый контакт " + target.trackId + " — та же машина/подразделение, что и «призрак» " + g.trackId
+          + (target.callsign ? " (позывной «" + target.callsign + "»" : "") + "; устаревший дубликат «призрака» снят с учёта.");
+      }
+    }
+  }
+
+  const remaining = tracks.filter((x) => x.status !== "retired");
+  return {
+    ...st,
+    turn: t,
+    tracks: remaining,
+    retiredTracks: [...(st.retiredTracks ?? []), ...retired],
+    logEntries: [...(st.logEntries ?? []), ...log],
+  };
+}
+
+export { distanceMeters, azimuthDeg, offsetMeters };
