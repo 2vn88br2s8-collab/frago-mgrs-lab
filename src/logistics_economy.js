@@ -825,8 +825,1145 @@ export function verifyLedger(econ) {
   return { ok: true };
 }
 
+// ==================================================================
+// Блок 6, Часть 2 — Глубокая логистика, пополнение, Readying/Surge БпЛА,
+// двухуровневый ремонт техники и автономность пехоты.
+// 100% детерминизм через src/rng.js, без DOM, JSON-сериализуемое состояние.
+// ==================================================================
+
+function metricDistanceM(a, b) {
+  const pa = a && typeof a === "object" && a.position ? a.position : a;
+  const pb = b && typeof b === "object" && b.position ? b.position : b;
+  if (!pa || !pb) return Infinity;
+  if (typeof pa.x === "number" && typeof pa.y === "number" && typeof pb.x === "number" && typeof pb.y === "number") {
+    return Math.hypot(pa.x - pb.x, pa.y - pb.y);
+  }
+  if (typeof pa.eastingM === "number" && typeof pa.northingM === "number" && typeof pb.eastingM === "number" && typeof pb.northingM === "number") {
+    return Math.hypot(pa.eastingM - pb.eastingM, pa.northingM - pb.northingM);
+  }
+  if (pa.utm && pb.utm && typeof pa.utm.eastingM === "number" && typeof pb.utm.eastingM === "number") {
+    return Math.hypot(pa.utm.eastingM - pb.utm.eastingM, pa.utm.northingM - pb.utm.northingM);
+  }
+  return distanceMeters(worldPos(pa), worldPos(pb));
+}
+
+function normalizePosInput(pos) {
+  if (!pos) return { x: 0, y: 0 };
+  if (typeof pos.x === "number" && typeof pos.y === "number") return { x: r2(pos.x), y: r2(pos.y) };
+  return worldPos(pos);
+}
+
+// ------------------------------------------------------------------ 1. Двухуровневый боекомплект (ready vs magazine)
+
+export function createTwoTierAmmo(spec = {}) {
+  const readyMax = Math.max(0, Math.floor(spec.readyMax ?? spec.ready ?? 30));
+  const ready = clamp(Math.floor(spec.ready ?? readyMax), 0, readyMax);
+  const magazineMax = Math.max(0, Math.floor(spec.magazineMax ?? spec.magazine ?? 120));
+  const magazine = clamp(Math.floor(spec.magazine ?? magazineMax), 0, magazineMax);
+  const reloadDurationTurns = Math.max(1, Math.floor(spec.reloadDurationTurns ?? spec.reloadTurns ?? 1));
+  const reloadDurationMin = Math.max(1, r1(spec.reloadDurationMin ?? spec.reloadMinutes ?? reloadDurationTurns * 5));
+  return {
+    schema: "frago-two-tier-ammo-v1",
+    weaponId: String(spec.weaponId ?? "generic"),
+    labelRu: String(spec.labelRu ?? "Боекомплект"),
+    ready,
+    readyMax,
+    magazine,
+    magazineMax,
+    fired: 0,
+    initialTotal: ready + magazine,
+    reloadDurationTurns,
+    reloadDurationMin,
+    reloadingFromMagazine: false,
+    reloadRemainingTurns: 0,
+    reloadRemainingMin: 0,
+    pendingTransferRounds: 0,
+    emergencyFireMult: clamp(Number(spec.emergencyFireMult ?? 0), 0, 0.25),
+    logEntries: [],
+  };
+}
+
+export function canConductIntensiveFire(ammoState) {
+  if (!ammoState || typeof ammoState !== "object") {
+    return { allowed: false, canIntensiveFire: false, fireRateMultiplier: 0, reasonRu: "Состояние боекомплекта не задано" };
+  }
+  if (ammoState.reloadingFromMagazine) {
+    return {
+      allowed: false,
+      canIntensiveFire: false,
+      fireRateMultiplier: ammoState.emergencyFireMult ?? 0,
+      reasonRu: "Идёт перегрузка БК из возимого запаса в боеукладку первой очереди — интенсивный огонь заблокирован",
+    };
+  }
+  if ((ammoState.ready ?? 0) <= 0) {
+    return {
+      allowed: false,
+      canIntensiveFire: false,
+      fireRateMultiplier: 0,
+      reasonRu: "Боеукладка первой очереди пуста — требуется перезарядка из возимого запаса",
+    };
+  }
+  return {
+    allowed: true,
+    canIntensiveFire: true,
+    fireRateMultiplier: 1,
+    reasonRu: "Готов к ведению интенсивного огня",
+  };
+}
+
+export function consumeReadyAmmo(ammoState, rounds, opts = {}) {
+  const wanted = Math.max(0, Math.floor(rounds ?? 0));
+  if (ammoState.reloadingFromMagazine) {
+    if (opts.emergency && (ammoState.emergencyFireMult ?? 0) > 0 && ammoState.ready > 0) {
+      const cap = Math.max(1, Math.floor(wanted * ammoState.emergencyFireMult));
+      const actual = Math.min(cap, ammoState.ready);
+      ammoState.ready -= actual;
+      ammoState.fired += actual;
+      const reasonRu = `Ограниченный аварийный огонь во время перегрузки БК: израсходовано ${actual} ед.`;
+      ammoState.logEntries.push(reasonRu);
+      return {
+        ok: true,
+        fired: actual,
+        intensiveBlocked: true,
+        remainingReady: ammoState.ready,
+        remainingMagazine: ammoState.magazine,
+        needsReload: ammoState.ready < ammoState.readyMax && ammoState.magazine > 0,
+        reasonRu,
+      };
+    }
+    const reasonRu = "Интенсивный огонь невозможен: идёт перегрузка БК из возимого запаса";
+    return {
+      ok: false,
+      fired: 0,
+      intensiveBlocked: true,
+      remainingReady: ammoState.ready,
+      remainingMagazine: ammoState.magazine,
+      needsReload: false,
+      reasonRu,
+    };
+  }
+  if (ammoState.ready <= 0) {
+    return {
+      ok: false,
+      fired: 0,
+      intensiveBlocked: false,
+      remainingReady: 0,
+      remainingMagazine: ammoState.magazine,
+      needsReload: ammoState.magazine > 0,
+      reasonRu: "Боеукладка первой очереди пуста",
+    };
+  }
+  const actual = Math.min(wanted, ammoState.ready);
+  ammoState.ready -= actual;
+  ammoState.fired += actual;
+  return {
+    ok: true,
+    fired: actual,
+    intensiveBlocked: false,
+    remainingReady: ammoState.ready,
+    remainingMagazine: ammoState.magazine,
+    needsReload: ammoState.ready < ammoState.readyMax && ammoState.magazine > 0,
+    reasonRu: `Израсходовано из боеукладки первой очереди: ${actual} ед. (осталось ${ammoState.ready}/${ammoState.readyMax})`,
+  };
+}
+
+export function startReloadFromMagazine(ammoState, opts = {}) {
+  if (ammoState.reloadingFromMagazine) {
+    return { ok: false, reloadingFromMagazine: true, reasonRu: "Перегрузка БК из возимого запаса уже выполняется" };
+  }
+  const space = Math.max(0, ammoState.readyMax - ammoState.ready);
+  if (space <= 0) {
+    return { ok: false, reloadingFromMagazine: false, reasonRu: "Боеукладка первой очереди уже полностью заполнена" };
+  }
+  if (ammoState.magazine <= 0) {
+    return { ok: false, reloadingFromMagazine: false, reasonRu: "Возимый запас БК (magazine) исчерпан" };
+  }
+  const requested = opts.rounds != null ? Math.max(0, Math.floor(opts.rounds)) : space;
+  const transfer = Math.min(requested, space, ammoState.magazine);
+  if (transfer <= 0) {
+    return { ok: false, reloadingFromMagazine: false, reasonRu: "Нет доступных боеприпасов для перегрузки" };
+  }
+  ammoState.reloadingFromMagazine = true;
+  ammoState.pendingTransferRounds = transfer;
+  ammoState.reloadRemainingTurns = Math.max(1, Math.floor(opts.turns ?? ammoState.reloadDurationTurns));
+  ammoState.reloadRemainingMin = Math.max(1, r1(opts.minutes ?? ammoState.reloadDurationMin));
+  const reasonRu = `Начата перегрузка БК (${transfer} ед.) из возимого запаса в боеукладку первой очереди (${ammoState.reloadRemainingTurns} ход.)`;
+  ammoState.logEntries.push(reasonRu);
+  return {
+    ok: true,
+    reloadingFromMagazine: true,
+    pendingTransferRounds: transfer,
+    reloadRemainingTurns: ammoState.reloadRemainingTurns,
+    reloadRemainingMin: ammoState.reloadRemainingMin,
+    reasonRu,
+  };
+}
+
+export function stepAmmoReload(ammoState, step = {}) {
+  if (!ammoState.reloadingFromMagazine) {
+    return {
+      completed: false,
+      reloadingFromMagazine: false,
+      transferred: 0,
+      ready: ammoState.ready,
+      magazine: ammoState.magazine,
+      reasonRu: "Перегрузка БК не активна",
+    };
+  }
+  const byMinutes = typeof step === "object" && step !== null && typeof step.minutes === "number";
+  if (byMinutes) {
+    ammoState.reloadRemainingMin = Math.max(0, r1(ammoState.reloadRemainingMin - Math.max(0, step.minutes)));
+    if (ammoState.reloadRemainingMin <= 0) ammoState.reloadRemainingTurns = 0;
+  } else {
+    const dtTurns = typeof step === "number" ? Math.max(0, step) : Math.max(0, step.turns ?? 1);
+    ammoState.reloadRemainingTurns = Math.max(0, ammoState.reloadRemainingTurns - dtTurns);
+    if (ammoState.reloadRemainingTurns <= 0) ammoState.reloadRemainingMin = 0;
+  }
+
+  if (ammoState.reloadRemainingTurns <= 0 || ammoState.reloadRemainingMin <= 0) {
+    const transferred = Math.min(ammoState.pendingTransferRounds, ammoState.magazine, ammoState.readyMax - ammoState.ready);
+    ammoState.magazine -= transferred;
+    ammoState.ready += transferred;
+    ammoState.reloadingFromMagazine = false;
+    ammoState.pendingTransferRounds = 0;
+    ammoState.reloadRemainingTurns = 0;
+    ammoState.reloadRemainingMin = 0;
+    const reasonRu = `Перегрузка БК завершена: пополнено ${transferred} ед. (ready ${ammoState.ready}/${ammoState.readyMax}, запас ${ammoState.magazine})`;
+    ammoState.logEntries.push(reasonRu);
+    return {
+      completed: true,
+      reloadingFromMagazine: false,
+      transferred,
+      ready: ammoState.ready,
+      magazine: ammoState.magazine,
+      reasonRu,
+    };
+  }
+
+  const reasonRu = `Перегрузка БК продолжается: осталось ${ammoState.reloadRemainingTurns} ход. (${ammoState.reloadRemainingMin} мин)`;
+  return {
+    completed: false,
+    reloadingFromMagazine: true,
+    transferred: 0,
+    reloadRemainingTurns: ammoState.reloadRemainingTurns,
+    reloadRemainingMin: ammoState.reloadRemainingMin,
+    ready: ammoState.ready,
+    magazine: ammoState.magazine,
+    reasonRu,
+  };
+}
+
+// ------------------------------------------------------------------ 2. Физическое пополнение с машины снабжения (Land Replenishment)
+
+export const SUPPLY_NODE_TYPES = Object.freeze({
+  supply_truck: Object.freeze({
+    id: "supply_truck",
+    labelRu: "Машина снабжения (ВМТО)",
+    replenishRadiusM: 50,
+    transferRateKgPerTurn: 400,
+    transferRateRoundsPerTurn: 60,
+    transferRateFuelLPerTurn: 120,
+    armored: false,
+  }),
+  ammo_depot: Object.freeze({
+    id: "ammo_depot",
+    labelRu: "Полевой склад БК/ГСМ",
+    replenishRadiusM: 60,
+    transferRateKgPerTurn: 800,
+    transferRateRoundsPerTurn: 120,
+    transferRateFuelLPerTurn: 240,
+    armored: false,
+  }),
+});
+
+export function createSupplyNode(spec = {}) {
+  const kind = SUPPLY_NODE_TYPES[spec.kind] ? spec.kind : "supply_truck";
+  const base = SUPPLY_NODE_TYPES[kind];
+  const stockIn = spec.stock ?? {};
+  const stock = {
+    ammoRounds: Math.max(0, Math.floor(stockIn.ammoRounds ?? 300)),
+    fuelL: Math.max(0, r2(stockIn.fuelL ?? 600)),
+    waterL: Math.max(0, r2(stockIn.waterL ?? 100)),
+    rations: Math.max(0, Math.floor(stockIn.rations ?? 60)),
+    batteriesPct: Math.max(0, r1(stockIn.batteriesPct ?? 400)),
+  };
+  return {
+    schema: "frago-supply-node-v1",
+    id: String(spec.id ?? "supply_node_1"),
+    kind,
+    labelRu: String(spec.labelRu ?? base.labelRu),
+    side: sideOf(spec.side ?? "zsu"),
+    position: normalizePosInput(spec.position),
+    replenishRadiusM: Math.max(1, r1(spec.replenishRadiusM ?? base.replenishRadiusM)),
+    transferRateKgPerTurn: Math.max(1, r1(spec.transferRateKgPerTurn ?? base.transferRateKgPerTurn)),
+    transferRateRoundsPerTurn: Math.max(1, Math.floor(spec.transferRateRoundsPerTurn ?? base.transferRateRoundsPerTurn)),
+    transferRateFuelLPerTurn: Math.max(1, r1(spec.transferRateFuelLPerTurn ?? base.transferRateFuelLPerTurn)),
+    ammoMassPerRoundKg: Math.max(0.01, Number(spec.ammoMassPerRoundKg ?? 0.5)),
+    armored: Boolean(spec.armored ?? base.armored),
+    stock,
+    maxStock: clone(spec.maxStock ?? stock),
+    active: spec.active !== false,
+    destroyed: Boolean(spec.destroyed ?? false),
+    channelLost: Boolean(spec.channelLost ?? false),
+    immobilizedForReplenishment: false,
+    activeTransferTargetId: null,
+    logEntries: [],
+  };
+}
+
+export function stepLandReplenishment(supplier, recipient, request = {}, opts = {}) {
+  const radiusM = Math.max(1, r1(opts.replenishRadiusM ?? supplier.replenishRadiusM ?? 50));
+  const dtTurns = Math.max(0.1, Number(opts.turns ?? 1));
+  const clearImmobilization = () => {
+    supplier.immobilizedForReplenishment = false;
+    supplier.activeTransferTargetId = null;
+    recipient.immobilizedForReplenishment = false;
+  };
+
+  if (!supplier.active || supplier.destroyed || supplier.channelLost) {
+    clearImmobilization();
+    const reasonRu = "Пополнение невозможно: узел снабжения уничтожен или канал потерян";
+    return { ok: false, active: false, completed: false, inRange: false, distanceM: Infinity, radiusM, immobilizedForReplenishment: false, transferred: { ammoRounds: 0, fuelL: 0, waterL: 0, rations: 0, totalKg: 0 }, reasonRu };
+  }
+
+  if (opts.interrupt) {
+    clearImmobilization();
+    const reasonRu = "Перегрузка снабжения прервана";
+    return { ok: false, active: false, completed: false, inRange: true, distanceM: r1(metricDistanceM(supplier, recipient)), radiusM, immobilizedForReplenishment: false, transferred: { ammoRounds: 0, fuelL: 0, waterL: 0, rations: 0, totalKg: 0 }, reasonRu };
+  }
+
+  const distM = metricDistanceM(supplier, recipient);
+  if (distM > radiusM + 1e-6) {
+    clearImmobilization();
+    const reasonRu = `Машина снабжения вне радиуса перегрузки: ${r1(distM)} м > ${radiusM} м`;
+    return { ok: false, active: false, completed: false, inRange: false, distanceM: r1(distM), radiusM, immobilizedForReplenishment: false, transferred: { ammoRounds: 0, fuelL: 0, waterL: 0, rations: 0, totalKg: 0 }, reasonRu };
+  }
+
+  // Вычисляем потребности получателя
+  const ammoCapLeft = recipient.twoTierAmmo
+    ? Math.max(0, recipient.twoTierAmmo.magazineMax - recipient.twoTierAmmo.magazine)
+    : recipient.ammoMax != null
+      ? Math.max(0, recipient.ammoMax - (recipient.ammoRounds ?? 0))
+      : Infinity;
+  const wantAmmo = Math.min(Math.max(0, Math.floor(request.ammoRounds ?? (ammoCapLeft === Infinity ? 0 : ammoCapLeft))), ammoCapLeft);
+
+  const fuelCapLeft = recipient.fuelMaxL != null ? Math.max(0, recipient.fuelMaxL - (recipient.fuelL ?? 0)) : Infinity;
+  const wantFuel = Math.min(Math.max(0, r2(request.fuelL ?? (fuelCapLeft === Infinity ? 0 : fuelCapLeft))), fuelCapLeft);
+
+  const waterCapLeft = recipient.endurance ? Math.max(0, recipient.endurance.waterMaxL - recipient.endurance.waterL) : Infinity;
+  const wantWater = Math.min(Math.max(0, r2(request.waterL ?? 0)), waterCapLeft);
+
+  const rationsCapLeft = recipient.endurance ? Math.max(0, recipient.endurance.rationsMax - recipient.endurance.rations) : Infinity;
+  const wantRations = Math.min(Math.max(0, Math.floor(request.rations ?? 0)), rationsCapLeft);
+
+  // Ограничение пропускной способности за ход (не мгновенно)
+  const kgBudget = (supplier.transferRateKgPerTurn ?? 400) * dtTurns;
+  const roundRateCap = Math.floor((supplier.transferRateRoundsPerTurn ?? 60) * dtTurns);
+  const fuelRateCap = r2((supplier.transferRateFuelLPerTurn ?? 120) * dtTurns);
+  const roundKg = supplier.ammoMassPerRoundKg ?? 0.5;
+
+  let kgLeft = kgBudget;
+  const availAmmo = Math.max(0, Math.floor(supplier.stock.ammoRounds ?? 0));
+  const maxAmmoByKg = Math.floor(kgLeft / roundKg);
+  const giveAmmo = Math.min(wantAmmo, availAmmo, roundRateCap, maxAmmoByKg);
+  kgLeft = Math.max(0, r2(kgLeft - giveAmmo * roundKg));
+
+  const availFuel = Math.max(0, r2(supplier.stock.fuelL ?? 0));
+  const maxFuelByKg = r2(kgLeft / CARGO_UNIT_MASS_KG.fuelLiterKg);
+  const giveFuel = r2(Math.min(wantFuel, availFuel, fuelRateCap, maxFuelByKg));
+  kgLeft = Math.max(0, r2(kgLeft - giveFuel * CARGO_UNIT_MASS_KG.fuelLiterKg));
+
+  const availWater = Math.max(0, r2(supplier.stock.waterL ?? 0));
+  const giveWater = r2(Math.min(wantWater, availWater, kgLeft));
+  kgLeft = Math.max(0, r2(kgLeft - giveWater));
+
+  const availRations = Math.max(0, Math.floor(supplier.stock.rations ?? 0));
+  const giveRations = Math.min(wantRations, availRations, Math.floor(kgLeft / 0.8));
+  kgLeft = Math.max(0, r2(kgLeft - giveRations * 0.8));
+
+  const totalKg = r2(giveAmmo * roundKg + giveFuel * CARGO_UNIT_MASS_KG.fuelLiterKg + giveWater + giveRations * 0.8);
+
+  // Строгое сохранение массы/количества между складом и получателем
+  supplier.stock.ammoRounds -= giveAmmo;
+  supplier.stock.fuelL = r2(supplier.stock.fuelL - giveFuel);
+  supplier.stock.waterL = r2(supplier.stock.waterL - giveWater);
+  supplier.stock.rations -= giveRations;
+
+  if (giveAmmo > 0) {
+    if (recipient.twoTierAmmo) {
+      recipient.twoTierAmmo.magazine += giveAmmo;
+      recipient.twoTierAmmo.initialTotal += giveAmmo;
+    } else {
+      recipient.ammoRounds = (recipient.ammoRounds ?? 0) + giveAmmo;
+    }
+  }
+  if (giveFuel > 0) recipient.fuelL = r2((recipient.fuelL ?? 0) + giveFuel);
+  if (giveWater > 0) {
+    if (recipient.endurance) recipient.endurance.waterL = r2(recipient.endurance.waterL + giveWater);
+    else recipient.waterL = r2((recipient.waterL ?? 0) + giveWater);
+  }
+  if (giveRations > 0) {
+    if (recipient.endurance) recipient.endurance.rations += giveRations;
+    else recipient.rations = (recipient.rations ?? 0) + giveRations;
+  }
+
+  const remainingAmmoNeed = Math.max(0, wantAmmo - giveAmmo);
+  const remainingFuelNeed = Math.max(0, r2(wantFuel - giveFuel));
+  const remainingWaterNeed = Math.max(0, r2(wantWater - giveWater));
+  const remainingRationsNeed = Math.max(0, wantRations - giveRations);
+
+  const moreCanTransfer =
+    (remainingAmmoNeed > 0 && supplier.stock.ammoRounds > 0) ||
+    (remainingFuelNeed > 0 && supplier.stock.fuelL > 0) ||
+    (remainingWaterNeed > 0 && supplier.stock.waterL > 0) ||
+    (remainingRationsNeed > 0 && supplier.stock.rations > 0);
+
+  const didTransfer = giveAmmo > 0 || giveFuel > 0 || giveWater > 0 || giveRations > 0;
+  const completed = !moreCanTransfer;
+
+  if (moreCanTransfer) {
+    supplier.immobilizedForReplenishment = true;
+    supplier.activeTransferTargetId = recipient.id ?? null;
+    recipient.immobilizedForReplenishment = true;
+  } else {
+    clearImmobilization();
+  }
+
+  const reasonRu = moreCanTransfer
+    ? `Идёт перегрузка снабжения (${totalKg} кг за ход): оба подразделения неподвижны`
+    : didTransfer
+      ? `Перегрузка снабжения завершена (${totalKg} кг передано)`
+      : "Пополнение не требуется или запас исчерпан";
+
+  if (didTransfer) supplier.logEntries.push(reasonRu);
+
+  return {
+    ok: didTransfer || completed,
+    active: moreCanTransfer,
+    completed,
+    inRange: true,
+    distanceM: r1(distM),
+    radiusM,
+    immobilizedForReplenishment: moreCanTransfer,
+    wasImmobilizedDuringTurn: didTransfer,
+    transferred: { ammoRounds: giveAmmo, fuelL: giveFuel, waterL: giveWater, rations: giveRations, totalKg },
+    remainingNeed: { ammoRounds: remainingAmmoNeed, fuelL: remainingFuelNeed, waterL: remainingWaterNeed, rations: remainingRationsNeed },
+    reasonRu,
+  };
+}
+
+// ------------------------------------------------------------------ 3. Порог автозапроса и привязка к тылу
+
+export const DEFAULT_REORDER_THRESHOLD = 0.35;
+
+export function assignSupplySource(unit, sourceId) {
+  unit.supplySourceId = sourceId ?? null;
+  const reasonRu = unit.supplySourceId
+    ? `Подразделение ${unit.id ?? ""} привязано к узлу снабжения ${unit.supplySourceId}`.trim()
+    : `Привязка подразделения ${unit.id ?? ""} к узлу снабжения снята (автоподбор)`.trim();
+  return { ok: true, unitId: unit.id ?? null, supplySourceId: unit.supplySourceId, reasonRu };
+}
+
+function nodeHasResource(node, resource) {
+  if (!node || !node.active || node.destroyed || node.channelLost || !node.stock) return false;
+  if (resource === "ammo") return (node.stock.ammoRounds ?? 0) > 0;
+  if (resource === "fuel") return (node.stock.fuelL ?? 0) > 0;
+  if (resource === "water") return (node.stock.waterL ?? 0) > 0;
+  if (resource === "rations") return (node.stock.rations ?? 0) > 0;
+  if (resource === "batteries") return (node.stock.batteriesPct ?? 0) > 0;
+  return false;
+}
+
+export function evaluateSupplyRequests(units = [], supplyNodes = [], opts = {}) {
+  const defaultThreshold = clamp(Number(opts.reorderThreshold ?? DEFAULT_REORDER_THRESHOLD), 0.05, 0.95);
+  const requests = [];
+  const logEntries = [];
+
+  const resourceLabelsRu = {
+    ammo: "БК",
+    fuel: "топливо",
+    water: "вода",
+    rations: "пайки",
+    batteries: "батареи",
+  };
+
+  for (const unit of units) {
+    if (!unit || unit.destroyed) continue;
+    const uSide = sideOf(unit.side ?? "zsu");
+    const uThresh = unit.reorderThreshold ?? {};
+    const getThresh = (res) => clamp(
+      Number(typeof uThresh === "number" ? uThresh : (uThresh[res] ?? defaultThreshold)),
+      0.05,
+      0.95,
+    );
+
+    const checks = [];
+    if (unit.twoTierAmmo) {
+      const cur = unit.twoTierAmmo.ready + unit.twoTierAmmo.magazine;
+      const max = unit.twoTierAmmo.readyMax + unit.twoTierAmmo.magazineMax;
+      if (max > 0) checks.push({ resource: "ammo", current: cur, max });
+    } else if (unit.ammoMax > 0) {
+      checks.push({ resource: "ammo", current: unit.ammoRounds ?? 0, max: unit.ammoMax });
+    }
+    if (unit.fuelMaxL > 0) {
+      checks.push({ resource: "fuel", current: unit.fuelL ?? 0, max: unit.fuelMaxL });
+    }
+    const end = unit.endurance;
+    if (end) {
+      if (end.waterMaxL > 0) checks.push({ resource: "water", current: end.waterL, max: end.waterMaxL });
+      if (end.rationsMax > 0) checks.push({ resource: "rations", current: end.rations, max: end.rationsMax });
+      checks.push({ resource: "batteries", current: end.batteriesPct, max: 100 });
+    } else {
+      if (unit.waterMaxL > 0) checks.push({ resource: "water", current: unit.waterL ?? 0, max: unit.waterMaxL });
+      if (unit.rationsMax > 0) checks.push({ resource: "rations", current: unit.rations ?? 0, max: unit.rationsMax });
+      if (typeof unit.batteriesPct === "number") checks.push({ resource: "batteries", current: unit.batteriesPct, max: 100 });
+    }
+
+    for (const c of checks) {
+      const threshold = getThresh(c.resource);
+      const currentPct = c.max > 0 ? clamp(c.current / c.max, 0, 1) : 1;
+      if (currentPct >= threshold) continue;
+
+      const neededAmount = r2(Math.max(0, c.max - c.current));
+      const priority = currentPct < 0.15 ? "critical" : currentPct < 0.25 ? "high" : "normal";
+      const priorityScore = priority === "critical" ? 3 : priority === "high" ? 2 : 1;
+
+      let assignedSourceId = null;
+      let sourceSelection = "none";
+      let distanceM = null;
+      let boundSourceUnavailable = false;
+
+      if (unit.supplySourceId) {
+        const bound = supplyNodes.find((n) => n.id === unit.supplySourceId);
+        if (bound && sideOf(bound.side) === uSide && nodeHasResource(bound, c.resource)) {
+          assignedSourceId = bound.id;
+          sourceSelection = "bound";
+          distanceM = r1(metricDistanceM(unit, bound));
+        } else {
+          boundSourceUnavailable = true;
+          sourceSelection = "bound_unavailable";
+        }
+      } else {
+        let best = null;
+        let bestDist = Infinity;
+        for (const n of supplyNodes) {
+          if (sideOf(n.side) !== uSide) continue;
+          if (!nodeHasResource(n, c.resource)) continue;
+          const d = metricDistanceM(unit, n);
+          if (d < bestDist || (d === bestDist && best && String(n.id) < String(best.id))) {
+            bestDist = d;
+            best = n;
+          }
+        }
+        if (best) {
+          assignedSourceId = best.id;
+          sourceSelection = "auto_nearest";
+          distanceM = r1(bestDist);
+        }
+      }
+
+      const pctLabel = Math.round(currentPct * 100);
+      const thrLabel = Math.round(threshold * 100);
+      const resLabel = resourceLabelsRu[c.resource] ?? c.resource;
+      const srcNote = assignedSourceId
+        ? (sourceSelection === "bound" ? `привязанный узел ${assignedSourceId}` : `ближайший узел ${assignedSourceId} (${distanceM} м)`)
+        : (boundSourceUnavailable ? `привязанный узел ${unit.supplySourceId} недоступен` : "подходящий узел снабжения не найден");
+      const reasonRu = `Автозапрос (${resLabel}): остаток ${pctLabel}% ниже порога ${thrLabel}% (нужно ${neededAmount}); ${srcNote}`;
+
+      requests.push({
+        unitId: unit.id ?? null,
+        side: uSide,
+        resource: c.resource,
+        priority,
+        priorityScore,
+        currentPct: r3(currentPct),
+        threshold: r3(threshold),
+        neededAmount,
+        assignedSourceId,
+        sourceSelection,
+        boundSourceUnavailable,
+        distanceM,
+        reasonRu,
+      });
+      logEntries.push(reasonRu);
+    }
+  }
+
+  requests.sort((a, b) =>
+    (b.priorityScore - a.priorityScore) ||
+    (a.currentPct - b.currentPct) ||
+    String(a.unitId ?? "").localeCompare(String(b.unitId ?? "")) ||
+    String(a.resource).localeCompare(String(b.resource)),
+  );
+
+  return { requests, totalRequests: requests.length, logEntries };
+}
+
+// ------------------------------------------------------------------ 4. Уязвимость тылового узла (вторичная детонация / cook-off)
+
+const HIT_SEVERITY_WEIGHT = Object.freeze({
+  light: 0.2,
+  moderate: 0.45,
+  heavy: 0.75,
+  direct_hit: 0.92,
+});
+
+export function evaluateSupplyHitAndCookoff(supplyNode, hit = {}, opts = {}) {
+  const rng = opts.rng ?? hit.rng ?? createRng(opts.seed ?? hit.seed ?? 1);
+  const severityRaw = hit.severity ?? "moderate";
+  const severityWeight = typeof severityRaw === "number"
+    ? clamp(severityRaw, 0, 1)
+    : (HIT_SEVERITY_WEIGHT[severityRaw] ?? 0.45);
+
+  const ammoRounds = Math.max(0, supplyNode.stock?.ammoRounds ?? 0);
+  const fuelL = Math.max(0, supplyNode.stock?.fuelL ?? 0);
+  const ammoKg = ammoRounds * (supplyNode.ammoMassPerRoundKg ?? 0.5);
+  const fuelKg = fuelL * CARGO_UNIT_MASS_KG.fuelLiterKg;
+  const volatileKg = r2(ammoKg + fuelKg);
+
+  const loadFactor = volatileKg <= 0 ? 0 : clamp(0.25 + Math.min(1, volatileKg / 1200) * 0.75, 0, 1);
+  const armorFactor = supplyNode.armored ? 0.6 : 1.0;
+  const cookoffProbability = volatileKg <= 0 ? 0 : r3(clamp(severityWeight * loadFactor * armorFactor, 0, 0.98));
+
+  const roll = rng.next();
+  const secondaryDetonation = cookoffProbability > 0 && roll < cookoffProbability;
+  const logEntries = [];
+  const affectedUnits = [];
+  const invalidatedUnitIds = [];
+
+  if (secondaryDetonation) {
+    const blastRadiusM = r1(clamp(25 + Math.sqrt(volatileKg) * 2.2, 25, 130));
+    const baseBlastDamage = r1(clamp(35 + volatileKg * 0.04, 35, 120));
+    const stockLost = clone(supplyNode.stock);
+
+    supplyNode.stock = { ammoRounds: 0, fuelL: 0, waterL: 0, rations: 0, batteriesPct: 0 };
+    supplyNode.destroyed = true;
+    supplyNode.active = false;
+    supplyNode.channelLost = true;
+    supplyNode.immobilizedForReplenishment = false;
+    supplyNode.activeTransferTargetId = null;
+
+    const nearby = opts.nearbyUnits ?? opts.allUnits ?? [];
+    for (const u of nearby) {
+      if (!u || u.id === supplyNode.id) continue;
+      const distM = metricDistanceM(supplyNode, u);
+      if (distM <= blastRadiusM) {
+        const falloff = clamp(1 - distM / blastRadiusM, 0, 1);
+        const blastDamage = r1(baseBlastDamage * (0.25 + 0.75 * falloff * falloff));
+        const suppressed = falloff >= 0.3;
+        const casualtyRisk = r3(clamp(falloff * 0.65, 0, 0.85));
+        affectedUnits.push({
+          unitId: u.id ?? null,
+          distanceM: r1(distM),
+          falloff: r3(falloff),
+          blastDamage,
+          suppressed,
+          casualtyRisk,
+          reasonRu: `Попадание в зону вторичной детонации (${r1(distM)} м <= ${blastRadiusM} м): урон ${blastDamage}`,
+        });
+      }
+    }
+
+    const allUnits = opts.allUnits ?? opts.nearbyUnits ?? [];
+    for (const u of allUnits) {
+      if (u && u.supplySourceId === supplyNode.id) {
+        u.supplySourceId = null;
+        invalidatedUnitIds.push(u.id ?? null);
+      }
+    }
+
+    const msg = `Вторичная детонация (cook-off) узла ${supplyNode.id} (${supplyNode.labelRu}): радиус поражения ${blastRadiusM} м, уничтожены запасы (${stockLost.ammoRounds} БК, ${stockLost.fuelL} л ГСМ), канал снабжения потерян`;
+    logEntries.push(msg);
+    supplyNode.logEntries.push(msg);
+    if (invalidatedUnitIds.length > 0) {
+      logEntries.push(`Потеряна привязка к тылу у подразделений: ${invalidatedUnitIds.join(", ")}`);
+    }
+
+    return {
+      secondaryDetonation: true,
+      cookoffProbability,
+      roll: r3(roll),
+      blastRadiusM,
+      stockLost,
+      channelLost: true,
+      invalidatedUnitIds,
+      affectedUnits,
+      rngState: rng.getState(),
+      logEntries,
+    };
+  }
+
+  // Без детонации — частичные потери груза от попадания
+  const lossFrac = r3(clamp(severityWeight * 0.25, 0.05, 0.25));
+  const lostAmmo = Math.floor(ammoRounds * lossFrac);
+  const lostFuel = r2(fuelL * lossFrac);
+  supplyNode.stock.ammoRounds = Math.max(0, ammoRounds - lostAmmo);
+  supplyNode.stock.fuelL = Math.max(0, r2(fuelL - lostFuel));
+  const stockLost = { ammoRounds: lostAmmo, fuelL: lostFuel, waterL: 0, rations: 0, batteriesPct: 0 };
+  const msg = `Попадание по узлу ${supplyNode.id} без вторичной детонации: потеряно ${lostAmmo} БК и ${lostFuel} л ГСМ`;
+  logEntries.push(msg);
+  supplyNode.logEntries.push(msg);
+
+  return {
+    secondaryDetonation: false,
+    cookoffProbability,
+    roll: r3(roll),
+    blastRadiusM: 0,
+    stockLost,
+    channelLost: false,
+    invalidatedUnitIds: [],
+    affectedUnits: [],
+    rngState: rng.getState(),
+    logEntries,
+  };
+}
+
+// ------------------------------------------------------------------ 5. Подготовка вылетов БпЛА (Readying) и темп Sustained vs Surge
+
+export const UAV_TEMPO_MODES = Object.freeze({
+  sustained: Object.freeze({
+    id: "sustained",
+    labelRu: "Штатный темп (Sustained)",
+    timeMultiplier: 1.0,
+    fatigueDeltaPerTurn: -4,
+    fatiguePerReadying: 0,
+  }),
+  surge: Object.freeze({
+    id: "surge",
+    labelRu: "Форсированный темп (Surge)",
+    timeMultiplier: 0.5,
+    fatigueDeltaPerTurn: 16,
+    fatiguePerReadying: 14,
+  }),
+});
+
+export function createUavReadyingState(spec = {}) {
+  const tempoMode = UAV_TEMPO_MODES[spec.tempoMode] ? spec.tempoMode : "sustained";
+  const phase = spec.phase ?? "ready";
+  return {
+    schema: "frago-uav-readying-v1",
+    uavId: String(spec.uavId ?? "uav_1"),
+    labelRu: String(spec.labelRu ?? "Расчёт БпЛА"),
+    baseReadyingTurns: Math.max(1, Math.floor(spec.baseReadyingTurns ?? 3)),
+    tempoMode,
+    phase,
+    readyForSortie: phase === "ready",
+    readyingRemainingTurns: phase === "readying" ? Math.max(1, Math.floor(spec.readyingRemainingTurns ?? spec.baseReadyingTurns ?? 3)) : 0,
+    crewFatigue: clamp(r1(spec.crewFatigue ?? 0), 0, 100),
+    surgeFatigueThreshold: clamp(r1(spec.surgeFatigueThreshold ?? 70), 30, 95),
+    surgeExhausted: Boolean(spec.surgeExhausted ?? false),
+    cooldownTurnsRemaining: Math.max(0, Math.floor(spec.cooldownTurnsRemaining ?? 0)),
+    sortieReadinessMult: clamp(r2(spec.sortieReadinessMult ?? 1), 0.5, 1),
+    sortiesCompleted: Math.max(0, Math.floor(spec.sortiesCompleted ?? 0)),
+    logEntries: [],
+  };
+}
+
+export function startUavReadying(uavState, opts = {}) {
+  if (opts.tempoMode && UAV_TEMPO_MODES[opts.tempoMode]) {
+    uavState.tempoMode = opts.tempoMode;
+  }
+  const mode = UAV_TEMPO_MODES[uavState.tempoMode] ?? UAV_TEMPO_MODES.sustained;
+  const base = uavState.baseReadyingTurns;
+  let neededTurns = base;
+  if (mode.id === "surge" && !uavState.surgeExhausted) {
+    neededTurns = base >= 2 ? Math.max(1, Math.min(base - 1, Math.round(base * mode.timeMultiplier))) : 1;
+    uavState.crewFatigue = clamp(r1(uavState.crewFatigue + mode.fatiguePerReadying), 0, 100);
+  } else if (uavState.surgeExhausted) {
+    neededTurns = base + 2;
+  }
+
+  uavState.phase = "readying";
+  uavState.readyForSortie = false;
+  uavState.readyingRemainingTurns = neededTurns;
+  const msg = `БпЛА ${uavState.uavId} на земле: начата подготовка к вылету (${neededTurns} ход., режим: ${mode.labelRu})`;
+  uavState.logEntries.push(msg);
+  return {
+    ok: true,
+    phase: uavState.phase,
+    readyForSortie: false,
+    readyingRemainingTurns: neededTurns,
+    tempoMode: mode.id,
+    surgeExhausted: uavState.surgeExhausted,
+    reasonRu: msg,
+  };
+}
+
+export function stepUavReadying(uavState, opts = {}) {
+  if (opts.tempoMode && UAV_TEMPO_MODES[opts.tempoMode]) {
+    uavState.tempoMode = opts.tempoMode;
+  }
+  if (opts.landed) {
+    uavState.sortiesCompleted += 1;
+    startUavReadying(uavState, { tempoMode: uavState.tempoMode });
+  }
+
+  const turns = Math.max(1, Math.floor(opts.turns ?? 1));
+  const mode = UAV_TEMPO_MODES[uavState.tempoMode] ?? UAV_TEMPO_MODES.sustained;
+  const stepLogs = [];
+
+  for (let i = 0; i < turns; i++) {
+    if (uavState.surgeExhausted) {
+      // Во время отката усталость снижается, даже если игрок держит surge, но скорость подготовки штрафуется
+      uavState.cooldownTurnsRemaining = Math.max(0, uavState.cooldownTurnsRemaining - 1);
+      if (mode.id === "sustained") {
+        uavState.crewFatigue = clamp(r1(uavState.crewFatigue - 6), 0, 100);
+      } else {
+        uavState.crewFatigue = clamp(r1(uavState.crewFatigue + 4), 0, 100);
+      }
+      if (uavState.cooldownTurnsRemaining <= 0 && uavState.crewFatigue <= uavState.surgeFatigueThreshold * 0.6) {
+        uavState.surgeExhausted = false;
+        uavState.sortieReadinessMult = 1;
+        const recMsg = `Расчёт БпЛА ${uavState.uavId} восстановился после форсированного темпа (Surge)`;
+        stepLogs.push(recMsg);
+        uavState.logEntries.push(recMsg);
+      }
+    } else {
+      uavState.crewFatigue = clamp(r1(uavState.crewFatigue + mode.fatigueDeltaPerTurn), 0, 100);
+      if (mode.id === "surge" && uavState.crewFatigue >= uavState.surgeFatigueThreshold) {
+        uavState.surgeExhausted = true;
+        uavState.cooldownTurnsRemaining = 2;
+        uavState.sortieReadinessMult = 0.7;
+        if (uavState.phase === "readying") {
+          uavState.readyingRemainingTurns += 1;
+        }
+        const exMsg = `Расчёт БпЛА ${uavState.uavId} истощён форсированным темпом (Surge): откат готовности (x${uavState.sortieReadinessMult}) и штраф к подготовке`;
+        stepLogs.push(exMsg);
+        uavState.logEntries.push(exMsg);
+      }
+    }
+
+    if (uavState.phase === "readying") {
+      uavState.readyingRemainingTurns = Math.max(0, uavState.readyingRemainingTurns - 1);
+      if (uavState.readyingRemainingTurns <= 0) {
+        uavState.phase = "ready";
+        uavState.readyForSortie = true;
+        const doneMsg = `БпЛА ${uavState.uavId} прошёл подготовку (Readying) и готов к вылету`;
+        stepLogs.push(doneMsg);
+        uavState.logEntries.push(doneMsg);
+      }
+    }
+  }
+
+  return {
+    uavId: uavState.uavId,
+    phase: uavState.phase,
+    readyForSortie: uavState.readyForSortie,
+    readyingRemainingTurns: uavState.readyingRemainingTurns,
+    tempoMode: uavState.tempoMode,
+    tempoLabelRu: mode.labelRu,
+    crewFatigue: uavState.crewFatigue,
+    surgeExhausted: uavState.surgeExhausted,
+    cooldownTurnsRemaining: uavState.cooldownTurnsRemaining,
+    sortieReadinessMult: uavState.sortieReadinessMult,
+    logEntries: stepLogs,
+  };
+}
+
+// ------------------------------------------------------------------ 6. Двухуровневый ремонт техники (field vs rear_arv)
+
+export const REPAIR_TIERS = Object.freeze({
+  field: Object.freeze({
+    id: "field",
+    labelRu: "Полевой ремонт экипажем",
+    allowedModules: Object.freeze(["mobility", "comms", "optics"]),
+    maxIntegrityPct: 75,
+    minRepairableIntegrityPct: 35,
+    repairRatePerTurn: 15,
+    canRepairHeavy: false,
+    canRepairHull: false,
+  }),
+  rear_arv: Object.freeze({
+    id: "rear_arv",
+    labelRu: "Капитальный ремонт (БРЭМ / рембат)",
+    allowedModules: Object.freeze(["mobility", "comms", "optics", "weapon", "hull"]),
+    maxIntegrityPct: 100,
+    minRepairableIntegrityPct: 0,
+    repairRatePerTurn: 30,
+    canRepairHeavy: true,
+    canRepairHull: true,
+  }),
+});
+
+export function createVehicleDamageState(spec = {}) {
+  const m = spec.modules ?? {};
+  return {
+    schema: "frago-vehicle-damage-v1",
+    unitId: String(spec.unitId ?? "veh_1"),
+    labelRu: String(spec.labelRu ?? "Бронетехника"),
+    modules: {
+      mobility: clamp(r1(m.mobility ?? 100), 0, 100),
+      comms: clamp(r1(m.comms ?? 100), 0, 100),
+      optics: clamp(r1(m.optics ?? 100), 0, 100),
+      weapon: clamp(r1(m.weapon ?? 100), 0, 100),
+      hull: clamp(r1(m.hull ?? 100), 0, 100),
+    },
+    onFire: Boolean(spec.onFire ?? false),
+    underFire: Boolean(spec.underFire ?? false),
+    repairBlocked: false,
+    lastBlockReasonRu: null,
+    logEntries: [],
+  };
+}
+
+export function stepVehicleRepair(vehicleState, tier = "field", opts = {}) {
+  const onFire = Boolean(opts.onFire ?? vehicleState.onFire);
+  const underFire = Boolean(opts.underFire ?? vehicleState.underFire);
+
+  // Жёсткое правило: ремонт запрещён при пожаре или под прямым огнём
+  if (onFire) {
+    const reasonRu = "Ремонт запрещён: активный пожар";
+    vehicleState.repairBlocked = true;
+    vehicleState.lastBlockReasonRu = reasonRu;
+    vehicleState.logEntries.push(reasonRu);
+    return {
+      ok: false,
+      repaired: false,
+      repairBlocked: true,
+      blockReason: "on_fire",
+      reasonRu,
+      repairedModules: {},
+      skippedModules: {},
+      modules: clone(vehicleState.modules),
+      logEntries: [reasonRu],
+    };
+  }
+  if (underFire) {
+    const reasonRu = "Ремонт приостановлен: техника под прямым огнём";
+    vehicleState.repairBlocked = true;
+    vehicleState.lastBlockReasonRu = reasonRu;
+    vehicleState.logEntries.push(reasonRu);
+    return {
+      ok: false,
+      repaired: false,
+      repairBlocked: true,
+      blockReason: "under_fire",
+      reasonRu,
+      repairedModules: {},
+      skippedModules: {},
+      modules: clone(vehicleState.modules),
+      logEntries: [reasonRu],
+    };
+  }
+
+  vehicleState.repairBlocked = false;
+  vehicleState.lastBlockReasonRu = null;
+
+  const cfg = REPAIR_TIERS[tier];
+  if (!cfg) {
+    return {
+      ok: false,
+      repaired: false,
+      repairBlocked: false,
+      reasonRu: `Неизвестный уровень ремонта: ${tier}`,
+      repairedModules: {},
+      skippedModules: {},
+      modules: clone(vehicleState.modules),
+      logEntries: [],
+    };
+  }
+
+  const turns = Math.max(1, Math.floor(opts.turns ?? 1));
+  const rate = cfg.repairRatePerTurn * turns;
+  const targetKeys = opts.module ? [opts.module] : Object.keys(vehicleState.modules);
+  const repairedModules = {};
+  const skippedModules = {};
+  const stepLogs = [];
+
+  for (const key of targetKeys) {
+    if (!(key in vehicleState.modules)) continue;
+    const cur = vehicleState.modules[key];
+    if (cur >= cfg.maxIntegrityPct) continue;
+
+    if (!cfg.allowedModules.includes(key)) {
+      skippedModules[key] = `Модуль ${key} недоступен для уровня "${cfg.labelRu}" — требуется БРЭМ / рембат`;
+      continue;
+    }
+    if (cur < cfg.minRepairableIntegrityPct) {
+      skippedModules[key] = `Тяжёлое повреждение модуля ${key} (${cur}%) не подлежит полевому ремонту — требуется БРЭМ / рембат`;
+      continue;
+    }
+
+    const next = clamp(r1(cur + rate), cur, cfg.maxIntegrityPct);
+    const delta = r1(next - cur);
+    if (delta > 0) {
+      vehicleState.modules[key] = next;
+      repairedModules[key] = { before: cur, after: next, delta };
+      const msg = `${cfg.labelRu}: модуль ${key} восстановлен ${cur}% -> ${next}%`;
+      stepLogs.push(msg);
+      vehicleState.logEntries.push(msg);
+    }
+  }
+
+  const repaired = Object.keys(repairedModules).length > 0;
+  const reasonRu = repaired
+    ? `${cfg.labelRu}: восстановлены модули (${Object.keys(repairedModules).join(", ")})`
+    : Object.keys(skippedModules).length > 0
+      ? Object.values(skippedModules)[0]
+      : "Техника не требует ремонта в пределах данного уровня";
+
+  return {
+    ok: true,
+    repaired,
+    repairBlocked: false,
+    tier: cfg.id,
+    tierLabelRu: cfg.labelRu,
+    repairedModules,
+    skippedModules,
+    modules: clone(vehicleState.modules),
+    reasonRu,
+    logEntries: stepLogs,
+  };
+}
+
+// ------------------------------------------------------------------ 7. Автономность пехоты — вода, пайки, батареи
+
+export function createInfantryEndurance(spec = {}) {
+  const soldierCount = Math.max(1, Math.floor(spec.soldierCount ?? 8));
+  const waterMaxL = Math.max(0.5, r2(spec.waterMaxL ?? soldierCount * 2));
+  const waterL = clamp(r2(spec.waterL ?? waterMaxL), 0, waterMaxL);
+  const rationsMax = Math.max(1, Math.floor(spec.rationsMax ?? soldierCount * 3));
+  const rations = clamp(r2(spec.rations ?? rationsMax), 0, rationsMax);
+  const batteriesPct = clamp(r1(spec.batteriesPct ?? 100), 0, 100);
+  const batteriesDepleted = batteriesPct <= 0;
+  return {
+    schema: "frago-infantry-endurance-v1",
+    unitId: String(spec.unitId ?? "inf_1"),
+    labelRu: String(spec.labelRu ?? "Пехотное отделение"),
+    soldierCount,
+    waterL,
+    waterMaxL,
+    rations,
+    rationsMax,
+    batteriesPct,
+    fatigue: clamp(r1(spec.fatigue ?? 0), 0, 100),
+    combatEffectivenessMult: 1,
+    nvgActive: !batteriesDepleted,
+    thermalActive: !batteriesDepleted,
+    radioAvailable: !batteriesDepleted,
+    radioRangeMult: batteriesDepleted ? 0.15 : 1,
+    dehydrated: waterL <= 0,
+    hungry: rations <= 0,
+    batteriesDepleted,
+    logEntries: [],
+  };
+}
+
+export function stepInfantryEndurance(endurance, opts = {}) {
+  const dtMinutes = Math.max(1, Number(opts.dtMinutes ?? ((opts.turns ?? 1) * 10)));
+  const hours = dtMinutes / 60;
+  const soldiers = Math.max(1, endurance.soldierCount ?? 8);
+
+  const weather = String(opts.weather ?? "normal").toLowerCase();
+  const tempC = Number(opts.ambientTempC ?? (weather === "hot" ? 34 : weather === "cold" ? -5 : 18));
+  const hotMult = (weather === "hot" || tempC >= 30) ? 2.0 : tempC >= 25 ? 1.4 : 1.0;
+
+  const maneuverMode = String(opts.maneuverMode ?? (opts.moving ? "march" : "hold")).toLowerCase();
+  const moving = Boolean(opts.moving || maneuverMode === "march" || maneuverMode === "assault");
+  const moveWaterMult = maneuverMode === "assault" ? 2.1 : moving ? 1.7 : 1.0;
+  const moveRationMult = moving ? 1.25 : 1.0;
+
+  // Расход воды (л) и пайков
+  const waterConsumed = r3(soldiers * 0.18 * hotMult * moveWaterMult * hours);
+  const rationsConsumed = r3(soldiers * 0.125 * moveRationMult * hours);
+
+  // Расход батарей (%): ПНВ, тепловизор, рации, планшеты
+  const nightOps = Boolean(opts.nightOps ?? false);
+  const thermalOn = opts.thermalOn !== false;
+  const radioActive = opts.radioActive !== false;
+  const tabletActive = opts.tabletActive !== false;
+  const batteryDrainPerHour = 1.5
+    + (nightOps ? 2.5 : 0)
+    + (thermalOn ? 3.0 : 0)
+    + (radioActive ? 2.0 : 0)
+    + (tabletActive ? 1.0 : 0);
+  const batteriesConsumed = r2(batteryDrainPerHour * hours);
+
+  const prevDehydrated = endurance.dehydrated;
+  const prevHungry = endurance.hungry;
+  const prevBatteriesDepleted = endurance.batteriesDepleted;
+
+  endurance.waterL = Math.max(0, r3(endurance.waterL - waterConsumed));
+  endurance.rations = Math.max(0, r3(endurance.rations - rationsConsumed));
+  endurance.batteriesPct = Math.max(0, r2(endurance.batteriesPct - batteriesConsumed));
+
+  endurance.dehydrated = endurance.waterL <= 0;
+  endurance.hungry = endurance.rations <= 0;
+  endurance.batteriesDepleted = endurance.batteriesPct <= 0;
+
+  // Последствия истощения: усталость и боеспособность
+  const baseFatigueGain = moving ? 3 * hours * hotMult : 0;
+  const dehydrationFatigue = endurance.dehydrated ? 14 * hours * hotMult : 0;
+  const hungerFatigue = endurance.hungry ? 7 * hours : 0;
+  const fatigueDelta = r2(baseFatigueGain + dehydrationFatigue + hungerFatigue);
+  endurance.fatigue = clamp(r2(endurance.fatigue + fatigueDelta), 0, 100);
+
+  let eff = 1.0;
+  if (endurance.dehydrated) eff -= 0.25;
+  if (endurance.hungry) eff -= 0.15;
+  eff -= 0.25 * (endurance.fatigue / 100);
+  endurance.combatEffectivenessMult = clamp(r3(eff), 0.25, 1.0);
+
+  // Последствия разряда батарей: ПНВ, тепловизор, радиосвязь
+  if (endurance.batteriesDepleted) {
+    endurance.nvgActive = false;
+    endurance.thermalActive = false;
+    endurance.radioAvailable = false;
+    endurance.radioRangeMult = 0.15;
+  } else if (endurance.batteriesPct <= 15) {
+    endurance.nvgActive = true;
+    endurance.thermalActive = true;
+    endurance.radioAvailable = true;
+    endurance.radioRangeMult = 0.65;
+  } else {
+    endurance.nvgActive = true;
+    endurance.thermalActive = true;
+    endurance.radioAvailable = true;
+    endurance.radioRangeMult = 1.0;
+  }
+
+  const stepLogs = [];
+  if (endurance.dehydrated && !prevDehydrated) {
+    stepLogs.push(`Вода исчерпана (${endurance.unitId}): ускоренный рост усталости и падение боеспособности`);
+  }
+  if (endurance.hungry && !prevHungry) {
+    stepLogs.push(`Пайки исчерпаны (${endurance.unitId}): рост усталости и снижение боеспособности`);
+  }
+  if (endurance.batteriesDepleted && !prevBatteriesDepleted) {
+    stepLogs.push(`Батареи разряжены (${endurance.unitId}): отключены ПНВ и тепловизоры, радиосвязь потеряна/ограничена`);
+  }
+  for (const m of stepLogs) endurance.logEntries.push(m);
+
+  return {
+    consumed: { waterL: waterConsumed, rations: rationsConsumed, batteriesPct: batteriesConsumed },
+    waterL: endurance.waterL,
+    rations: endurance.rations,
+    batteriesPct: endurance.batteriesPct,
+    fatigue: endurance.fatigue,
+    fatigueDelta,
+    combatEffectivenessMult: endurance.combatEffectivenessMult,
+    dehydrated: endurance.dehydrated,
+    hungry: endurance.hungry,
+    batteriesDepleted: endurance.batteriesDepleted,
+    sensorsAndComms: {
+      nvgActive: endurance.nvgActive,
+      thermalActive: endurance.thermalActive,
+      radioAvailable: endurance.radioAvailable,
+      radioRangeMult: endurance.radioRangeMult,
+    },
+    logEntries: stepLogs,
+  };
+}
+
 export default {
   createLogisticsState, addSupplyDepot, addSupplyCarrier, planSupplyRun, dispatchSupplyRun, stepSupplyRuns,
   executeResupply, assessRouteThreat, createEconomyState, canAfford, spendBudget, creditBudget,
   allocatePrepAction, getLedger, verifyLedger,
+  createTwoTierAmmo, canConductIntensiveFire, consumeReadyAmmo, startReloadFromMagazine, stepAmmoReload,
+  SUPPLY_NODE_TYPES, createSupplyNode, stepLandReplenishment,
+  DEFAULT_REORDER_THRESHOLD, assignSupplySource, evaluateSupplyRequests,
+  evaluateSupplyHitAndCookoff,
+  UAV_TEMPO_MODES, createUavReadyingState, startUavReadying, stepUavReadying,
+  REPAIR_TIERS, createVehicleDamageState, stepVehicleRepair,
+  createInfantryEndurance, stepInfantryEndurance,
 };
