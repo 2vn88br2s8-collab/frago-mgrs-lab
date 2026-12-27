@@ -1,0 +1,1605 @@
+// src/quick_battle.js — Блок 10: Генератор быстрых боёв (Quick Battle Generator)
+// для доктринального режима (MDMP) на реальных координатах MGRS.
+// Чистый детерминированный ES-модуль без DOM, без скрытых бонусов, JSON-сериализуемый.
+
+import { createRng, hashSeed } from "./rng.js";
+import {
+  latLonToMgrs,
+  mgrsToLatLon,
+  describePosition,
+  offsetMeters,
+  distanceMeters,
+  azimuthDeg,
+} from "./mgrs.js";
+import { getSoilAtLatLon } from "./theater_soil_map.js";
+import {
+  generatePlatoon,
+  createSoldier,
+  assignTraining,
+  computeUnitOodaSeconds,
+  normalizeServiceType,
+} from "./soldier_model.js";
+import { createMdmpPlan, MDMP_POSTURES } from "./mdmp_campaign.js";
+import { buildDoctrineBattleConfig, createAoCircle } from "./victory.js";
+
+export const QUICK_BATTLE_SCHEMA = "frago-mgrs-quick-battle-v1";
+export const QUICK_BATTLE_VERSION = "1.0.0";
+
+const DEG = Math.PI / 180;
+const METERS_PER_DEG_LAT = 111132.92;
+const METERS_PER_DEG_LON_EQ = 111319.49;
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function r1(v) {
+  return Math.round(v * 10) / 10;
+}
+
+function r2(v) {
+  return Math.round(v * 100) / 100;
+}
+
+function r6(v) {
+  return Math.round(v * 1e6) / 1e6;
+}
+
+function normBearing(deg) {
+  const m = deg % 360;
+  return m < 0 ? m + 360 : m;
+}
+
+function clone(obj) {
+  return obj === undefined ? undefined : JSON.parse(JSON.stringify(obj));
+}
+
+function sideRu(side) {
+  return side === "rf" ? "ВС РФ" : "ЗСУ";
+}
+
+function bearingOffsetMeters(anchor, bearingDeg, distM) {
+  const rad = normBearing(bearingDeg) * DEG;
+  const dxEastM = Math.sin(rad) * distM;
+  const dyNorthM = Math.cos(rad) * distM;
+  return offsetMeters(anchor, dxEastM, dyNorthM);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Непрерывная линия северной границы и ЛБС (FLOT_POLYLINE) и участки (FLOT_SECTORS)
+// ---------------------------------------------------------------------------
+// Ориентация полилинии: с северо-запада (Житомирщина/Черниговщина) на восток и юг
+// до Херсона/Днепра. По ходу полилинии (+90° справа) всегда находится сторона ЗСУ,
+// слева (-90°) — сторона ВС РФ / внешняя сторона границы.
+
+const RAW_FLOT_POLYLINE = [
+  { id: "wp_zhytomyr", nameRu: "Житомирский участок границы", regionRu: "Житомирская область (северная граница)", sectorId: "northern_chernihiv", lat: 51.45, lon: 28.55, terrainType: "forest_marsh" },
+  { id: "wp_kyiv_north", nameRu: "Полесский участок границы", regionRu: "Киевская область (северная граница)", sectorId: "northern_chernihiv", lat: 51.35, lon: 30.05, terrainType: "forest_marsh" },
+  { id: "wp_chernihiv", nameRu: "Черниговский участок границы", regionRu: "Черниговская область", sectorId: "northern_chernihiv", lat: 52.10, lon: 31.85, terrainType: "forest_marsh" },
+  { id: "wp_novhorod", nameRu: "Новгород-Северский участок", regionRu: "Черниговская область (восток)", sectorId: "northern_sumy", lat: 52.00, lon: 33.25, terrainType: "forest_steppe" },
+  { id: "wp_sumy", nameRu: "Сумской участок", regionRu: "Сумская область", sectorId: "northern_sumy", lat: 51.18, lon: 35.15, terrainType: "forest_steppe" },
+  { id: "wp_kharkiv", nameRu: "Харьковско-Волчанский участок", regionRu: "Харьковская область (север)", sectorId: "kharkiv_vovchansk", lat: 50.29, lon: 36.94, terrainType: "urban_river" },
+  { id: "wp_kupiansk", nameRu: "Купянский участок", regionRu: "Харьковская область (восток)", sectorId: "kupiansk", lat: 49.71, lon: 37.68, terrainType: "river_crossing" },
+  { id: "wp_lyman", nameRu: "Лиманско-Кременской участок", regionRu: "Донецкая / Луганская области (Лиман)", sectorId: "lyman_kreminna", lat: 49.03, lon: 38.12, terrainType: "pine_forest" },
+  { id: "wp_chasiv_yar", nameRu: "Бахмутско-Часовоярский участок", regionRu: "Донецкая область (Часов Яр — Бахмут)", sectorId: "chasiv_yar_bakhmut", lat: 48.59, lon: 37.85, terrainType: "urban_heights" },
+  { id: "wp_pokrovsk", nameRu: "Покровский участок", regionRu: "Донецкая область (Покровск)", sectorId: "pokrovsk", lat: 48.25, lon: 37.38, terrainType: "steppe_industrial" },
+  { id: "wp_vuhledar", nameRu: "Угледарско-Кураховский участок", regionRu: "Донецкая область (Угледар — Курахово)", sectorId: "vuhledar_kurakhove", lat: 47.82, lon: 37.24, terrainType: "open_steppe" },
+  { id: "wp_zaporizhzhia", nameRu: "Запорожско-Ореховский участок", regionRu: "Запорожская область (Орехов)", sectorId: "zaporizhzhia_orikhiv", lat: 47.48, lon: 35.80, terrainType: "open_steppe" },
+  { id: "wp_kakhovka", nameRu: "Днепровско-Каховский рубеж", regionRu: "Херсонская область (Днепр)", sectorId: "kherson_dnipro", lat: 46.78, lon: 33.37, terrainType: "river_delta" },
+  { id: "wp_kherson", nameRu: "Херсонский участок", regionRu: "Херсонская область (Херсон)", sectorId: "kherson_dnipro", lat: 46.63, lon: 32.66, terrainType: "river_delta" },
+];
+
+export const FLOT_POLYLINE = Object.freeze(
+  RAW_FLOT_POLYLINE.map((wp, index) => Object.freeze({
+    ...wp,
+    index,
+    mgrs: latLonToMgrs(wp.lat, wp.lon, 1),
+  }))
+);
+
+function localTangentBearing(latA, lonA, latB, lonB) {
+  const meanLatRad = ((latA + latB) / 2) * DEG;
+  const dEast = (lonB - lonA) * Math.cos(meanLatRad) * METERS_PER_DEG_LON_EQ;
+  const dNorth = (latB - latA) * METERS_PER_DEG_LAT;
+  if (Math.hypot(dEast, dNorth) < 1e-6) return 90;
+  return r1(normBearing(Math.atan2(dEast, dNorth) / DEG));
+}
+
+function summarizeSoil(lat, lon) {
+  const raw = getSoilAtLatLon(lat, lon);
+  return {
+    soilType: raw.soilClass,
+    soilClassRu: raw.soilClassRu,
+    regionId: raw.regionId,
+    regionName: raw.regionName,
+    drainage: raw.drainage,
+    usdaTexture: raw.usdaTexture,
+    inTheater: raw.inTheater,
+    trafficability: raw.trafficability,
+  };
+}
+
+const RAW_FLOT_SECTORS = [
+  {
+    id: "northern_chernihiv",
+    nameRu: "Черниговский (северная граница)",
+    regionRu: "Черниговская область",
+    descriptionRu: "Лесисто-болотистое Полесье вдоль северной границы: узкие дороги, каналы и ограниченный обзор.",
+    lat: 52.10,
+    lon: 31.85,
+    terrainType: "forest_marsh",
+    aoWidthM: 6000,
+    aoDepthM: 5000,
+    flotBearingDeg: 82,
+  },
+  {
+    id: "northern_sumy",
+    nameRu: "Сумской (северо-восточный)",
+    regionRu: "Сумская область",
+    descriptionRu: "Лесостепные холмы, балки и пограничные сёла с перепадом высот и лесополосами.",
+    lat: 51.18,
+    lon: 35.15,
+    terrainType: "forest_steppe",
+    aoWidthM: 6000,
+    aoDepthM: 5000,
+    flotBearingDeg: 132,
+  },
+  {
+    id: "kharkiv_vovchansk",
+    nameRu: "Харьковский (Волчанск)",
+    regionRu: "Харьковская область (север)",
+    descriptionRu: "Приграничная застройка, пойма реки Волчья, пересечённые овраги и промышленные кварталы.",
+    lat: 50.29,
+    lon: 36.94,
+    terrainType: "urban_river",
+    aoWidthM: 5500,
+    aoDepthM: 5000,
+    flotBearingDeg: 140,
+  },
+  {
+    id: "kupiansk",
+    nameRu: "Купянский (Оскол)",
+    regionRu: "Харьковская область (восток)",
+    descriptionRu: "Рубеж реки Оскол, переправы, меловые склоны и лесополосы на подступах к железнодорожному узлу.",
+    lat: 49.71,
+    lon: 37.68,
+    terrainType: "river_crossing",
+    aoWidthM: 6000,
+    aoDepthM: 5500,
+    flotBearingDeg: 156,
+  },
+  {
+    id: "lyman_kreminna",
+    nameRu: "Лиманский (Кременской лес)",
+    regionRu: "Донецкая / Луганская области",
+    descriptionRu: "Сплошной сосновый лес Серебрянского лесничества и песчаные грунты с ближними огневыми дистанциями.",
+    lat: 49.03,
+    lon: 38.12,
+    terrainType: "pine_forest",
+    aoWidthM: 5500,
+    aoDepthM: 5000,
+    flotBearingDeg: 175,
+  },
+  {
+    id: "chasiv_yar_bakhmut",
+    nameRu: "Бахмутско-Часовоярский",
+    regionRu: "Донецкая область (Часов Яр — Бахмут)",
+    descriptionRu: "Господствующие высоты, канал Северский Донец — Донбасс и разрушенная городская застройка.",
+    lat: 48.59,
+    lon: 37.85,
+    terrainType: "urban_heights",
+    aoWidthM: 5500,
+    aoDepthM: 5000,
+    flotBearingDeg: 205,
+  },
+  {
+    id: "pokrovsk",
+    nameRu: "Покровский",
+    regionRu: "Донецкая область (Покровск)",
+    descriptionRu: "Степные поля, посадки, терриконы и узлы железнодорожных насыпей с широкими секторами огня.",
+    lat: 48.25,
+    lon: 37.38,
+    terrainType: "steppe_industrial",
+    aoWidthM: 6500,
+    aoDepthM: 5500,
+    flotBearingDeg: 215,
+  },
+  {
+    id: "vuhledar_kurakhove",
+    nameRu: "Угледарско-Кураховский",
+    regionRu: "Донецкая область (Угледар — Курахово)",
+    descriptionRu: "Открытая степь с плотными минными полями, балками и капитальными опорными пунктами.",
+    lat: 47.82,
+    lon: 37.24,
+    terrainType: "open_steppe",
+    aoWidthM: 7000,
+    aoDepthM: 6000,
+    flotBearingDeg: 235,
+  },
+  {
+    id: "zaporizhzhia_orikhiv",
+    nameRu: "Запорожский (Орехов)",
+    regionRu: "Запорожская область",
+    descriptionRu: "Открытые чернозёмные поля, прямые лесополосы, эшелонированные траншеи и плотное минирование.",
+    lat: 47.48,
+    lon: 35.80,
+    terrainType: "open_steppe",
+    aoWidthM: 7000,
+    aoDepthM: 6000,
+    flotBearingDeg: 255,
+  },
+  {
+    id: "kherson_dnipro",
+    nameRu: "Херсонский (рубеж Днепра)",
+    regionRu: "Херсонская область",
+    descriptionRu: "Широкая пойма Днепра, острова и плавни; бой за плацдармы, переправы и контрбатарейное господство.",
+    lat: 46.63,
+    lon: 32.66,
+    terrainType: "river_delta",
+    aoWidthM: 6500,
+    aoDepthM: 5500,
+    flotBearingDeg: 248,
+  },
+];
+
+export const FLOT_SECTORS = Object.freeze(
+  RAW_FLOT_SECTORS.map((sec) => {
+    const soil = summarizeSoil(sec.lat, sec.lon);
+    return Object.freeze({
+      ...sec,
+      mgrs: latLonToMgrs(sec.lat, sec.lon, 1),
+      aoRadiusM: Math.round(Math.max(sec.aoWidthM, sec.aoDepthM) / 2),
+      soilType: soil.soilType,
+      soilClassRu: soil.soilClassRu,
+      soil: Object.freeze(soil),
+    });
+  })
+);
+
+const SECTOR_BY_ID = Object.freeze(
+  Object.fromEntries(FLOT_SECTORS.map((s) => [s.id, s]))
+);
+
+function nearestSectorForLatLon(lat, lon) {
+  let best = FLOT_SECTORS[0];
+  let bestDist = Infinity;
+  const meanLat = lat * DEG;
+  const cosLat = Math.cos(meanLat);
+  for (const s of FLOT_SECTORS) {
+    const dE = (s.lon - lon) * cosLat * METERS_PER_DEG_LON_EQ;
+    const dN = (s.lat - lat) * METERS_PER_DEG_LAT;
+    const d = Math.hypot(dE, dN);
+    if (d < bestDist) {
+      bestDist = d;
+      best = s;
+    }
+  }
+  return { sector: best, distanceM: r1(bestDist) };
+}
+
+/**
+ * Проекция произвольной точки клика (lat, lon) на ближайший сегмент непрерывной
+ * линии северной границы и ЛБС (FLOT_POLYLINE).
+ */
+export function pickFlotPoint(latOrPoint, lonArg, opts = {}) {
+  let lat;
+  let lon;
+  let options = opts;
+  if (latOrPoint && typeof latOrPoint === "object") {
+    options = lonArg && typeof lonArg === "object" ? lonArg : opts;
+    if (typeof latOrPoint.mgrs === "string") {
+      const ll = mgrsToLatLon(latOrPoint.mgrs);
+      lat = ll.lat;
+      lon = ll.lon;
+    } else {
+      lat = Number(latOrPoint.lat);
+      lon = Number(latOrPoint.lon);
+    }
+  } else if (typeof latOrPoint === "string") {
+    options = lonArg && typeof lonArg === "object" ? lonArg : opts;
+    const ll = mgrsToLatLon(latOrPoint);
+    lat = ll.lat;
+    lon = ll.lon;
+  } else {
+    lat = Number(latOrPoint);
+    lon = Number(lonArg);
+  }
+
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+    throw new TypeError("pickFlotPoint: lat и lon должны быть конечными числами");
+  }
+
+  const cosLat0 = Math.cos(lat * DEG);
+  let bestDist = Infinity;
+  let bestSeg = 0;
+  let bestT = 0;
+  let bestLat = FLOT_POLYLINE[0].lat;
+  let bestLon = FLOT_POLYLINE[0].lon;
+  let bestBearing = 90;
+
+  for (let i = 0; i < FLOT_POLYLINE.length - 1; i++) {
+    const a = FLOT_POLYLINE[i];
+    const b = FLOT_POLYLINE[i + 1];
+    // Локальная касательная плоскость с началом в точке клика (lat, lon)
+    const ax = (a.lon - lon) * cosLat0 * METERS_PER_DEG_LON_EQ;
+    const ay = (a.lat - lat) * METERS_PER_DEG_LAT;
+    const bx = (b.lon - lon) * cosLat0 * METERS_PER_DEG_LON_EQ;
+    const by = (b.lat - lat) * METERS_PER_DEG_LAT;
+    const vx = bx - ax;
+    const vy = by - ay;
+    const lenSq = vx * vx + vy * vy;
+    let t = 0;
+    if (lenSq > 1e-6) {
+      t = clamp(((-ax) * vx + (-ay) * vy) / lenSq, 0, 1);
+    }
+    const px = ax + t * vx;
+    const py = ay + t * vy;
+    const dist = Math.hypot(px, py);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestSeg = i;
+      bestT = t;
+      bestLat = a.lat + t * (b.lat - a.lat);
+      bestLon = a.lon + t * (b.lon - a.lon);
+      bestBearing = localTangentBearing(a.lat, a.lon, b.lat, b.lon);
+    }
+  }
+
+  const snappedLat = r6(bestLat);
+  const snappedLon = r6(bestLon);
+  const mgrs = latLonToMgrs(snappedLat, snappedLon, 1);
+  const mgrs100 = latLonToMgrs(snappedLat, snappedLon, 100);
+  const soil = summarizeSoil(snappedLat, snappedLon);
+  const segA = FLOT_POLYLINE[bestSeg];
+  const segB = FLOT_POLYLINE[bestSeg + 1];
+  const anchorWp = bestT < 0.5 ? segA : segB;
+  const { sector: nearestSector } = nearestSectorForLatLon(snappedLat, snappedLon);
+  const aoWidthM = Number.isFinite(options.aoWidthM) ? options.aoWidthM : nearestSector.aoWidthM;
+  const aoDepthM = Number.isFinite(options.aoDepthM) ? options.aoDepthM : nearestSector.aoDepthM;
+
+  return {
+    id: `flot_click_${bestSeg}_${Math.round(bestT * 100)}`,
+    source: "flot_click",
+    nameRu: `${anchorWp.regionRu} (ЛБС · ${mgrs100})`,
+    regionRu: anchorWp.regionRu,
+    descriptionRu: `Участок ЛБС по выбору на карте между точками «${segA.nameRu}» и «${segB.nameRu}». Грунт: ${soil.soilClassRu}.`,
+    nearestSectorId: nearestSector.id,
+    lat: snappedLat,
+    lon: snappedLon,
+    mgrs,
+    clickedLat: r6(lat),
+    clickedLon: r6(lon),
+    distanceToFlotM: r1(bestDist),
+    segmentIndex: bestSeg,
+    t: Math.round(bestT * 10000) / 10000,
+    flotBearingDeg: bestBearing,
+    terrainType: anchorWp.terrainType || nearestSector.terrainType,
+    soilType: soil.soilType,
+    soilClassRu: soil.soilClassRu,
+    soil,
+    aoWidthM,
+    aoDepthM,
+    aoRadiusM: Math.round(Math.max(aoWidthM, aoDepthM) / 2),
+  };
+}
+
+export const pickFlotPointByClick = pickFlotPoint;
+
+/**
+ * Выбор участка ЛБС: случайный (детерминированно по seed), по sectorId,
+ * по клику на карте (clickPoint) или по произвольному центру (customCenter: {lat,lon} | {mgrs} | string).
+ */
+export function pickFlotSector(opts = {}) {
+  const { sectorId = "random", customCenter = null, clickPoint = null, seed = 1, rng = null } = opts || {};
+
+  if (clickPoint) {
+    return pickFlotPoint(clickPoint, opts);
+  }
+
+  if (customCenter) {
+    let lat;
+    let lon;
+    if (typeof customCenter === "string") {
+      const ll = mgrsToLatLon(customCenter);
+      lat = ll.lat;
+      lon = ll.lon;
+    } else if (typeof customCenter === "object" && typeof customCenter.mgrs === "string") {
+      const ll = mgrsToLatLon(customCenter.mgrs);
+      lat = ll.lat;
+      lon = ll.lon;
+    } else if (typeof customCenter === "object" && Number.isFinite(customCenter.lat) && Number.isFinite(customCenter.lon)) {
+      lat = customCenter.lat;
+      lon = customCenter.lon;
+    } else {
+      throw new TypeError("pickFlotSector: customCenter должен содержать { lat, lon } или MGRS-строку");
+    }
+    const mgrs = latLonToMgrs(lat, lon, 1);
+    const soil = summarizeSoil(lat, lon);
+    const snapped = pickFlotPoint(lat, lon);
+    const bearing = Number.isFinite(opts.flotBearingDeg) ? normBearing(opts.flotBearingDeg) : snapped.flotBearingDeg;
+    const aoWidthM = Number.isFinite(opts.aoWidthM) ? opts.aoWidthM : 6000;
+    const aoDepthM = Number.isFinite(opts.aoDepthM) ? opts.aoDepthM : 5000;
+    return {
+      id: "custom_sector",
+      source: "custom_center",
+      nameRu: `Пользовательский участок (${latLonToMgrs(lat, lon, 100)})`,
+      regionRu: soil.regionName || snapped.regionRu,
+      descriptionRu: `Пользовательский район AO в точке ${mgrs}. Грунт: ${soil.soilClassRu}.`,
+      nearestSectorId: snapped.nearestSectorId,
+      lat: r6(lat),
+      lon: r6(lon),
+      mgrs,
+      flotBearingDeg: bearing,
+      terrainType: opts.terrainType || snapped.terrainType,
+      soilType: soil.soilType,
+      soilClassRu: soil.soilClassRu,
+      soil,
+      aoWidthM,
+      aoDepthM,
+      aoRadiusM: Math.round(Math.max(aoWidthM, aoDepthM) / 2),
+    };
+  }
+
+  if (sectorId && sectorId !== "random") {
+    const found = SECTOR_BY_ID[sectorId];
+    if (!found) {
+      throw new RangeError(`Неизвестный участок ЛБС: ${sectorId}`);
+    }
+    return { ...clone(found), source: "named_sector" };
+  }
+
+  const prng = rng || createRng(hashSeed(`flot_sector_${seed}`));
+  const chosen = prng.pick(FLOT_SECTORS);
+  return { ...clone(chosen), source: "random_sector" };
+}
+
+// ---------------------------------------------------------------------------
+// 2. Конструктор составов обеих сторон (FORCE_ECHELONS, REINFORCEMENT_OPTIONS)
+// ---------------------------------------------------------------------------
+
+export const FORCE_ECHELONS = Object.freeze({
+  squad: Object.freeze({
+    id: "squad",
+    labelRu: "Отделение",
+    shortRu: "Отд.",
+    scaleRank: 1,
+    maneuverSquads: 1,
+    platoons: 0,
+    hqGroups: 0,
+    frontageM: 450,
+    descriptionRu: "1 манёвренное стрелковое/механизированное отделение.",
+  }),
+  platoon: Object.freeze({
+    id: "platoon",
+    labelRu: "Взвод",
+    shortRu: "Взв.",
+    scaleRank: 2,
+    maneuverSquads: 3,
+    platoons: 1,
+    hqGroups: 1,
+    frontageM: 1100,
+    descriptionRu: "3 манёвренных отделения и управление взвода.",
+  }),
+  company: Object.freeze({
+    id: "company",
+    labelRu: "Рота",
+    shortRu: "Рота",
+    scaleRank: 3,
+    maneuverSquads: 9,
+    platoons: 3,
+    hqGroups: 4,
+    frontageM: 2200,
+    descriptionRu: "3 взвода (9 манёвренных отделений) и управление роты.",
+  }),
+});
+
+export const REINFORCEMENT_OPTIONS = Object.freeze({
+  armor: Object.freeze({
+    id: "armor",
+    labelRu: "Бронетехника",
+    shortRu: "Броня",
+    role: "armor",
+    descriptionRu: "Приданный экипаж БМП/танка для огневой поддержки и прорыва.",
+  }),
+  artillery: Object.freeze({
+    id: "artillery",
+    labelRu: "Артиллерия и миномёты",
+    shortRu: "Арта",
+    role: "artillery",
+    descriptionRu: "Миномётный расчёт / секция непрямого огня для подавления и дымов.",
+  }),
+  uav: Object.freeze({
+    id: "uav",
+    labelRu: "Тактические БпЛА",
+    shortRu: "БпЛА",
+    role: "uav",
+    descriptionRu: "Расчёт тактических разведывательных и корректировочных БпЛА.",
+  }),
+  ew: Object.freeze({
+    id: "ew",
+    labelRu: "Средства РЭБ",
+    shortRu: "РЭБ",
+    role: "ew",
+    descriptionRu: "Мобильный пост радиоэлектронной борьбы и радиотехнической разведки.",
+  }),
+  engineering: Object.freeze({
+    id: "engineering",
+    labelRu: "Инженерное обеспечение",
+    shortRu: "Инж.",
+    role: "engineering",
+    descriptionRu: "Инженерно-сапёрное отделение: минирование, разминирование и фортификация.",
+  }),
+});
+
+export const REINFORCEMENT_IDS = Object.freeze(Object.keys(REINFORCEMENT_OPTIONS));
+
+function normalizeReinforcements(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const id = typeof item === "string" ? item.trim().toLowerCase() : "";
+    if (!REINFORCEMENT_OPTIONS[id]) {
+      throw new RangeError(`Неизвестное усиление: ${item}`);
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function makeSupportSoldiers({ side, billets, idPrefix, squadId, anchor, rng, usedNames, usedCallsigns, serviceType }) {
+  const soldiers = [];
+  for (let i = 0; i < billets.length; i++) {
+    const pos = offsetMeters(anchor, (i - (billets.length - 1) / 2) * 4, 0);
+    const s = createSoldier({
+      side,
+      billetId: billets[i],
+      rng,
+      usedNames,
+      usedCallsigns,
+      position: pos,
+      id: `${idPrefix}_${i + 1}`,
+      squadId,
+      serviceType,
+    });
+    soldiers.push(s);
+  }
+  return soldiers;
+}
+
+function buildUnitRecord({ id, name, shortName, side, role, echelon, pos, soldiers, extra = {} }) {
+  const desc = describePosition(pos);
+  const base = {
+    id,
+    name,
+    shortName,
+    side,
+    role,
+    echelon,
+    position: { lat: r6(desc.lat), lon: r6(desc.lon) },
+    mgrs: desc.mgrs,
+    eastingM: r1(desc.utm.eastingM),
+    northingM: r1(desc.utm.northingM),
+    soldiers,
+    morale: 100,
+    suppression: 0,
+    maneuverMode: "contact",
+    hiddenBonuses: false,
+    ...extra,
+  };
+  base.oodaSec = r1(computeUnitOodaSeconds(base));
+  return base;
+}
+
+/**
+ * Собрать состав одной стороны (ЗСУ или ВС РФ) с живыми бойцами из src/soldier_model.js.
+ */
+export function buildQuickBattleForce(opts = {}) {
+  const side = opts.side === "rf" ? "rf" : "zsu";
+  const echelonId = opts.echelon || "platoon";
+  const ech = FORCE_ECHELONS[echelonId];
+  if (!ech) throw new RangeError(`Неизвестный масштаб подразделения: ${echelonId}`);
+  if (opts.serviceType !== undefined) normalizeServiceType(opts.serviceType);
+
+  const reinforcements = normalizeReinforcements(opts.reinforcements || []);
+  const seed = Number.isFinite(opts.seed) ? Math.floor(opts.seed) : hashSeed(String(opts.seed ?? 1));
+  const rng = opts.rng || createRng(hashSeed(`qb_force_${side}_${echelonId}_${seed}`));
+
+  const anchor = opts.anchor
+    ? describePosition(opts.anchor)
+    : describePosition({ lat: FLOT_SECTORS[0].lat, lon: FLOT_SECTORS[0].lon });
+  const tangentDeg = Number.isFinite(opts.flotBearingDeg) ? normBearing(opts.flotBearingDeg) : 90;
+  // Направление в тыл стороны: ЗСУ справа (+90°), ВС РФ слева (-90°)
+  const rearDeg = side === "zsu" ? normBearing(tangentDeg + 90) : normBearing(tangentDeg - 90);
+
+  const units = [];
+  const usedNames = new Set();
+  const usedCallsigns = new Set();
+
+  if (echelonId === "squad") {
+    const sqSeed = hashSeed(`sq_${side}_${seed}`);
+    const sqData = generatePlatoon({
+      side,
+      templateId: "rifle_squad",
+      anchorMgrs: anchor.mgrs,
+      seed: sqSeed,
+      serviceType: opts.serviceType,
+    });
+    for (const s of sqData.soldiers) {
+      usedNames.add(s.fullName);
+      usedCallsigns.add(s.callsign);
+    }
+    units.push(
+      buildUnitRecord({
+        id: `${side}_sq1`,
+        name: `1-е отделение (${sideRu(side)})`,
+        shortName: `1-е отд. ${sideRu(side)}`,
+        side,
+        role: "infantry",
+        echelon: "squad",
+        pos: anchor,
+        soldiers: sqData.soldiers,
+      })
+    );
+  } else if (echelonId === "platoon") {
+    const pltSeed = hashSeed(`plt_${side}_${seed}`);
+    const plt = generatePlatoon({
+      side,
+      templateId: "mechanized_platoon",
+      anchorMgrs: anchor.mgrs,
+      seed: pltSeed,
+      serviceType: opts.serviceType,
+    });
+    for (const s of plt.soldiers) {
+      usedNames.add(s.fullName);
+      usedCallsigns.add(s.callsign);
+    }
+    const hqSoldiers = plt.soldiers.filter((s) => s.squadId === "hq");
+    const hqPos = bearingOffsetMeters(anchor, rearDeg, 140);
+    units.push(
+      buildUnitRecord({
+        id: `${side}_plt_hq`,
+        name: `Управление взвода (${sideRu(side)})`,
+        shortName: `Упр. взв. ${sideRu(side)}`,
+        side,
+        role: "hq",
+        echelon: "platoon",
+        pos: hqPos,
+        soldiers: hqSoldiers,
+      })
+    );
+    const offsets = [-260, 0, 260];
+    ["sq1", "sq2", "sq3"].forEach((sqId, idx) => {
+      const sqPos = bearingOffsetMeters(anchor, tangentDeg, offsets[idx]);
+      const sqSoldiers = plt.soldiers.filter((s) => s.squadId === sqId);
+      units.push(
+        buildUnitRecord({
+          id: `${side}_${sqId}`,
+          name: `${idx + 1}-е отделение (${sideRu(side)})`,
+          shortName: `${idx + 1}-е отд. ${sideRu(side)}`,
+          side,
+          role: "infantry",
+          echelon: "squad",
+          pos: sqPos,
+          soldiers: sqSoldiers,
+        })
+      );
+    });
+  } else if (echelonId === "company") {
+    const hqAnchor = bearingOffsetMeters(anchor, rearDeg, 320);
+    const coHq = generatePlatoon({
+      side,
+      templateId: "company_hq",
+      anchorMgrs: hqAnchor.mgrs,
+      seed: hashSeed(`co_hq_${side}_${seed}`),
+      serviceType: opts.serviceType,
+    });
+    for (const s of coHq.soldiers) {
+      usedNames.add(s.fullName);
+      usedCallsigns.add(s.callsign);
+    }
+    units.push(
+      buildUnitRecord({
+        id: `${side}_co_hq`,
+        name: `Управление роты (${sideRu(side)})`,
+        shortName: `Упр. роты ${sideRu(side)}`,
+        side,
+        role: "hq",
+        echelon: "company",
+        pos: hqAnchor,
+        soldiers: coHq.soldiers,
+      })
+    );
+
+    const platoonOffsets = [-680, 0, 680];
+    for (let p = 0; p < 3; p++) {
+      const pltAnchor = bearingOffsetMeters(anchor, tangentDeg, platoonOffsets[p]);
+      const plt = generatePlatoon({
+        side,
+        templateId: "mechanized_platoon",
+        anchorMgrs: pltAnchor.mgrs,
+        seed: hashSeed(`co_plt${p + 1}_${side}_${seed}`),
+        serviceType: opts.serviceType,
+      });
+      // Переназначаем уникальные id бойцов в пределах роты
+      for (const s of plt.soldiers) {
+        s.id = `${side}_p${p + 1}_${s.id}`;
+        usedNames.add(s.fullName);
+        usedCallsigns.add(s.callsign);
+      }
+      const sqOffsets = [-180, 0, 180];
+      ["sq1", "sq2", "sq3"].forEach((sqId, idx) => {
+        const sqPos = bearingOffsetMeters(pltAnchor, tangentDeg, sqOffsets[idx]);
+        const sqSoldiers = idx === 0
+          ? plt.soldiers.filter((s) => s.squadId === "hq" || s.squadId === sqId)
+          : plt.soldiers.filter((s) => s.squadId === sqId);
+        units.push(
+          buildUnitRecord({
+            id: `${side}_p${p + 1}_${sqId}`,
+            name: `${p + 1}-й взв. / ${idx + 1}-е отд. (${sideRu(side)})`,
+            shortName: `${p + 1}в/${idx + 1}о ${sideRu(side)}`,
+            side,
+            role: "infantry",
+            echelon: "squad",
+            pos: sqPos,
+            soldiers: sqSoldiers,
+          })
+        );
+      });
+    }
+  }
+
+  // Модульные усиления (размещаются за боевым порядком или на флангах)
+  reinforcements.forEach((reinfId, rIdx) => {
+    const lateral = (rIdx - (reinforcements.length - 1) / 2) * 240;
+    const depth = reinfId === "artillery" ? 480 : reinfId === "ew" || reinfId === "uav" ? 360 : 210;
+    const basePos = bearingOffsetMeters(
+      bearingOffsetMeters(anchor, tangentDeg, lateral),
+      rearDeg,
+      depth
+    );
+
+    if (reinfId === "armor") {
+      const armorTpl = `bmp_crew_${side}`;
+      const armorData = generatePlatoon({
+        side,
+        templateId: armorTpl,
+        anchorMgrs: basePos.mgrs,
+        seed: hashSeed(`reinf_armor_${side}_${seed}`),
+        serviceType: opts.serviceType,
+      });
+      units.push(
+        buildUnitRecord({
+          id: `${side}_reinf_armor`,
+          name: `Бронегруппа БМП/танк (${sideRu(side)})`,
+          shortName: `Броня ${sideRu(side)}`,
+          side,
+          role: "armor",
+          echelon: "reinforcement",
+          pos: basePos,
+          soldiers: armorData.soldiers,
+          extra: {
+            reinforcementType: "armor",
+            moverClass: "tracked",
+            vehicle: {
+              type: echelonId === "company" ? "tank_and_ifv" : "ifv",
+              labelRu: echelonId === "company" ? "Танк + БМП" : "БМП",
+              armorClass: echelonId === "company" ? "heavy" : "medium",
+            },
+          },
+        })
+      );
+    } else if (reinfId === "artillery") {
+      const mortarTpl = echelonId === "company" ? `mortar_platoon_${side}` : `mortar_crew_${side}`;
+      const artData = generatePlatoon({
+        side,
+        templateId: mortarTpl,
+        anchorMgrs: basePos.mgrs,
+        seed: hashSeed(`reinf_art_${side}_${seed}`),
+        serviceType: opts.serviceType,
+      });
+      units.push(
+        buildUnitRecord({
+          id: `${side}_reinf_artillery`,
+          name: `Миномётная секция 82/120-мм (${sideRu(side)})`,
+          shortName: `Миномёты ${sideRu(side)}`,
+          side,
+          role: "artillery",
+          echelon: "reinforcement",
+          pos: basePos,
+          soldiers: artData.soldiers,
+          extra: {
+            reinforcementType: "artillery",
+            artilleryAsset: {
+              caliberMm: echelonId === "company" ? 120 : 82,
+              tubes: echelonId === "company" ? 2 : 1,
+              maxRangeM: echelonId === "company" ? 7200 : 4000,
+              heRounds: echelonId === "company" ? 48 : 24,
+              smokeRounds: echelonId === "company" ? 12 : 6,
+            },
+          },
+        })
+      );
+    } else if (reinfId === "uav") {
+      const uavSoldiers = makeSupportSoldiers({
+        side,
+        billets: ["recon_squad_leader", "scout_radiotelephonist", "scout"],
+        idPrefix: `${side}_reinf_uav`,
+        squadId: "uav_team",
+        anchor: basePos,
+        rng,
+        usedNames,
+        usedCallsigns,
+        serviceType: opts.serviceType,
+      });
+      units.push(
+        buildUnitRecord({
+          id: `${side}_reinf_uav`,
+          name: `Расчёт тактических БпЛА (${sideRu(side)})`,
+          shortName: `БпЛА ${sideRu(side)}`,
+          side,
+          role: "uav",
+          echelon: "reinforcement",
+          pos: basePos,
+          soldiers: uavSoldiers,
+          extra: {
+            reinforcementType: "uav",
+            uavAssets: {
+              dronesAvailable: echelonId === "company" ? 4 : 2,
+              enduranceMin: 35,
+              maxRangeM: 5500,
+              sensorModes: ["eo", "ir"],
+            },
+          },
+        })
+      );
+    } else if (reinfId === "ew") {
+      const ewSoldiers = makeSupportSoldiers({
+        side,
+        billets: ["squad_leader", "scout_radiotelephonist", "rifleman"],
+        idPrefix: `${side}_reinf_ew`,
+        squadId: "ew_team",
+        anchor: basePos,
+        rng,
+        usedNames,
+        usedCallsigns,
+        serviceType: opts.serviceType,
+      });
+      units.push(
+        buildUnitRecord({
+          id: `${side}_reinf_ew`,
+          name: `Пост РЭБ / РТР (${sideRu(side)})`,
+          shortName: `РЭБ ${sideRu(side)}`,
+          side,
+          role: "ew",
+          echelon: "reinforcement",
+          pos: basePos,
+          soldiers: ewSoldiers,
+          extra: {
+            reinforcementType: "ew",
+            ewJammer: {
+              jamRadiusM: echelonId === "company" ? 3200 : 2000,
+              rtrDetectRadiusM: 4500,
+              targets: ["radio", "uav_link"],
+            },
+          },
+        })
+      );
+    } else if (reinfId === "engineering") {
+      const engSoldiers = makeSupportSoldiers({
+        side,
+        billets: ["squad_leader", "senior_rifleman", "rifleman", "rifleman"],
+        idPrefix: `${side}_reinf_eng`,
+        squadId: "eng_team",
+        anchor: basePos,
+        rng,
+        usedNames,
+        usedCallsigns,
+        serviceType: opts.serviceType,
+      });
+      units.push(
+        buildUnitRecord({
+          id: `${side}_reinf_engineering`,
+          name: `Инженерно-сапёрная группа (${sideRu(side)})`,
+          shortName: `Сапёры ${sideRu(side)}`,
+          side,
+          role: "engineering",
+          echelon: "reinforcement",
+          pos: basePos,
+          soldiers: engSoldiers,
+          extra: {
+            reinforcementType: "engineering",
+            engineeringKit: {
+              atMines: echelonId === "company" ? 24 : 12,
+              apMines: echelonId === "company" ? 18 : 8,
+              breachCharges: 4,
+              diggingRateMult: 1.5,
+            },
+          },
+        })
+      );
+    }
+  });
+
+  const totalSoldiers = units.reduce((acc, u) => acc + (u.soldiers ? u.soldiers.length : 0), 0);
+
+  return {
+    side,
+    sideLabelRu: sideRu(side),
+    echelon: echelonId,
+    echelonLabelRu: ech.labelRu,
+    reinforcements,
+    unitCount: units.length,
+    totalSoldiers,
+    hiddenBonuses: false,
+    units,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Автоматический подбор сил противника (autoSelectEnemyForce)
+// ---------------------------------------------------------------------------
+
+const TERRAIN_REINFORCEMENT_BIAS = Object.freeze({
+  forest_marsh: ["engineering", "uav", "ew"],
+  forest_steppe: ["uav", "artillery", "armor"],
+  urban_river: ["engineering", "artillery", "uav"],
+  river_crossing: ["artillery", "engineering", "uav"],
+  pine_forest: ["engineering", "uav", "ew"],
+  urban_heights: ["artillery", "engineering", "uav"],
+  steppe_industrial: ["armor", "artillery", "uav"],
+  open_steppe: ["armor", "artillery", "uav"],
+  river_delta: ["artillery", "uav", "ew"],
+});
+
+const ECHELON_ORDER = Object.freeze(["squad", "platoon", "company"]);
+
+function stepEchelon(echelonId, delta) {
+  const idx = ECHELON_ORDER.indexOf(echelonId);
+  if (idx < 0) return "platoon";
+  return ECHELON_ORDER[clamp(idx + delta, 0, ECHELON_ORDER.length - 1)];
+}
+
+/**
+ * Автоматически подбирает доктринально сбалансированный состав противника
+ * под масштаб игрока, задачу боя и участок ЛБС (без скрытых бонусов).
+ */
+export function autoSelectEnemyForce(playerForce = {}, sector = null, task = null, seed = 1) {
+  const playerSide = playerForce.side === "rf" ? "rf" : "zsu";
+  const enemySide = playerSide === "rf" ? "zsu" : "rf";
+  const playerEchelon = FORCE_ECHELONS[playerForce.echelon] ? playerForce.echelon : "platoon";
+  const playerReinf = Array.isArray(playerForce.reinforcements) ? playerForce.reinforcements : [];
+
+  const taskId = typeof task === "string" ? task : (task && task.id) || "meeting_engagement";
+  const taskDef = QUICK_BATTLE_TASKS[taskId] || QUICK_BATTLE_TASKS.meeting_engagement;
+  const terrainType = (sector && sector.terrainType) || "forest_steppe";
+  const terrainBias = TERRAIN_REINFORCEMENT_BIAS[terrainType] || TERRAIN_REINFORCEMENT_BIAS.forest_steppe;
+
+  const rng = createRng(hashSeed(`auto_enemy_${enemySide}_${playerEchelon}_${taskId}_${terrainType}_${seed}`));
+
+  let enemyEchelon = playerEchelon;
+  let ratioTarget = "1:1";
+  const desiredReinf = new Set();
+  let rationaleRu = "";
+
+  if (taskId === "prepared_defense" || taskId === "hasty_defense") {
+    // Игрок в обороне -> противник наступает с доктринальным перевесом (до 3:1) и ударными усилениями
+    enemyEchelon = playerEchelon === "company" ? "company" : stepEchelon(playerEchelon, 1);
+    ratioTarget = taskId === "prepared_defense" ? "3:1" : "2:1";
+    desiredReinf.add("armor");
+    desiredReinf.add("artillery");
+    if (taskId === "prepared_defense" || playerEchelon === "company" || playerReinf.length >= 2) {
+      desiredReinf.add("uav");
+    }
+    if (playerEchelon === "company") {
+      desiredReinf.add("ew");
+      if (terrainBias.includes("engineering")) desiredReinf.add("engineering");
+    }
+    rationaleRu = `Противник (${sideRu(enemySide)}) ведёт наступление в соотношении ~${ratioTarget} с бронегруппой и артподдержкой.`;
+  } else if (taskId === "deliberate_attack" || taskId === "hasty_attack") {
+    // Игрок наступает -> противник обороняется на подготовленном/поспешном рубеже
+    enemyEchelon = playerEchelon === "squad" ? "squad" : (taskId === "hasty_attack" ? stepEchelon(playerEchelon, -1) : playerEchelon);
+    ratioTarget = taskId === "deliberate_attack" ? "1:2" : "1:2.5";
+    desiredReinf.add("engineering");
+    desiredReinf.add("artillery");
+    if (terrainBias.includes("uav") || playerReinf.includes("uav")) desiredReinf.add("uav");
+    if (playerReinf.includes("uav") || playerReinf.includes("ew")) desiredReinf.add("ew");
+    rationaleRu = `Противник (${sideRu(enemySide)}) держит оборону с инженерным оборудованием и миномётным прикрытием.`;
+  } else if (taskId === "recon_in_force") {
+    // Разведка боем -> противник выделяет боевое охранение / подвижный резерв
+    enemyEchelon = playerEchelon === "company" ? "platoon" : playerEchelon;
+    ratioTarget = "1:1.5";
+    desiredReinf.add(terrainBias[0]);
+    if (rng.chance(0.65) || playerReinf.length > 0) desiredReinf.add("uav");
+    rationaleRu = `Противник (${sideRu(enemySide)}) развернул боевое охранение с учётом местности (${terrainType}).`;
+  } else {
+    // Встречный бой -> паритет ~1:1 + профильные усиления местности
+    enemyEchelon = playerEchelon;
+    ratioTarget = "1:1";
+    const targetCount = Math.max(1, Math.min(3, playerReinf.length || 1));
+    for (const r of terrainBias) {
+      if (desiredReinf.size >= targetCount) break;
+      desiredReinf.add(r);
+    }
+    if (desiredReinf.size < targetCount) {
+      const pool = REINFORCEMENT_IDS.filter((id) => !desiredReinf.has(id));
+      while (desiredReinf.size < targetCount && pool.length) {
+        const pick = rng.pick(pool);
+        desiredReinf.add(pick);
+        pool.splice(pool.indexOf(pick), 1);
+      }
+    }
+    rationaleRu = `Встречный бой: противник (${sideRu(enemySide)}) подобран в паритете ~${ratioTarget} под рельеф участка.`;
+  }
+
+  // Детерминированный порядок усилений по REINFORCEMENT_IDS
+  const reinforcements = REINFORCEMENT_IDS.filter((id) => desiredReinf.has(id));
+
+  return {
+    side: enemySide,
+    sideLabelRu: sideRu(enemySide),
+    echelon: enemyEchelon,
+    echelonLabelRu: FORCE_ECHELONS[enemyEchelon].labelRu,
+    reinforcements,
+    ratioTarget,
+    taskId: taskDef.id,
+    terrainType,
+    autoSelected: true,
+    hiddenBonuses: false,
+    rationaleRu,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Задачи (6 доктринальных типов боя), погода и время суток
+// ---------------------------------------------------------------------------
+
+export const QUICK_BATTLE_TASKS = Object.freeze({
+  meeting_engagement: Object.freeze({
+    id: "meeting_engagement",
+    labelRu: "Встречный бой",
+    descriptionRu: "Обе стороны выдвигаются с марша к центральному рубежу в равных условиях подготовки.",
+    combatType: "meeting",
+    transitionMode: "from_depth",
+    playerPosture: "attack",
+    enemyPosture: "attack",
+    attackerRole: "both",
+    prepBudgetMin: 45,
+    engineeringBudget: 1,
+    maxTurns: 16,
+    flotStandoffM: { zsu: 950, rf: 950 },
+  }),
+  deliberate_attack: Object.freeze({
+    id: "deliberate_attack",
+    labelRu: "Планомерное наступление",
+    descriptionRu: "Подготовленный прорыв рубежа обороны противника с разведкой, ОВгП и инженерным обеспечением.",
+    combatType: "breakthrough",
+    transitionMode: "from_depth",
+    playerPosture: "attack",
+    enemyPosture: "defend",
+    attackerRole: "player",
+    prepBudgetMin: 90,
+    engineeringBudget: 2,
+    maxTurns: 20,
+    flotStandoffM: { zsu: 900, rf: 700 },
+  }),
+  hasty_attack: Object.freeze({
+    id: "hasty_attack",
+    labelRu: "Наступление с ходу",
+    descriptionRu: "Быстрая атака из непосредственного соприкосновения при ограниченном времени подготовки.",
+    combatType: "breakthrough",
+    transitionMode: "direct_contact",
+    playerPosture: "attack",
+    enemyPosture: "defend",
+    attackerRole: "player",
+    prepBudgetMin: 45,
+    engineeringBudget: 1,
+    maxTurns: 16,
+    flotStandoffM: { zsu: 650, rf: 650 },
+  }),
+  prepared_defense: Object.freeze({
+    id: "prepared_defense",
+    labelRu: "Подготовленная оборона",
+    descriptionRu: "Удержание заранее оборудованного рубежа обороны против превосходящих сил наступающего.",
+    combatType: "breakthrough",
+    transitionMode: "from_depth",
+    playerPosture: "defend",
+    enemyPosture: "attack",
+    attackerRole: "enemy",
+    prepBudgetMin: 120,
+    engineeringBudget: 3,
+    maxTurns: 20,
+    flotStandoffM: { zsu: 650, rf: 1050 },
+  }),
+  hasty_defense: Object.freeze({
+    id: "hasty_defense",
+    labelRu: "Поспешная оборона",
+    descriptionRu: "Срочный переход к обороне в условиях непосредственного соприкосновения с противником.",
+    combatType: "breakthrough",
+    transitionMode: "direct_contact",
+    playerPosture: "defend",
+    enemyPosture: "attack",
+    attackerRole: "enemy",
+    prepBudgetMin: 60,
+    engineeringBudget: 1,
+    maxTurns: 16,
+    flotStandoffM: { zsu: 600, rf: 750 },
+  }),
+  recon_in_force: Object.freeze({
+    id: "recon_in_force",
+    labelRu: "Разведка боем",
+    descriptionRu: "Вскрытие системы огня, позиций и резервов противника ограниченным составом с последующим выходом.",
+    combatType: "meeting",
+    transitionMode: "direct_contact",
+    playerPosture: "recon",
+    enemyPosture: "defend",
+    attackerRole: "player",
+    prepBudgetMin: 45,
+    engineeringBudget: 1,
+    maxTurns: 14,
+    flotStandoffM: { zsu: 750, rf: 750 },
+  }),
+});
+
+export const WEATHER_PRESETS = Object.freeze({
+  clear: Object.freeze({
+    id: "clear",
+    labelRu: "Ясно",
+    visibilityMult: 1.0,
+    opticsMult: 1.0,
+    thermalMult: 1.0,
+    groundWetness: 0.1,
+    defaultWindSpeedMs: 3,
+    defaultTempC: 18,
+    seasonHint: "summer",
+  }),
+  overcast: Object.freeze({
+    id: "overcast",
+    labelRu: "Пасмурно",
+    visibilityMult: 0.9,
+    opticsMult: 0.92,
+    thermalMult: 0.96,
+    groundWetness: 0.2,
+    defaultWindSpeedMs: 5,
+    defaultTempC: 13,
+    seasonHint: "autumn",
+  }),
+  fog: Object.freeze({
+    id: "fog",
+    labelRu: "Туман",
+    visibilityMult: 0.35,
+    opticsMult: 0.3,
+    thermalMult: 0.65,
+    groundWetness: 0.35,
+    defaultWindSpeedMs: 1.5,
+    defaultTempC: 7,
+    seasonHint: "autumn",
+  }),
+  rain: Object.freeze({
+    id: "rain",
+    labelRu: "Дождь",
+    visibilityMult: 0.68,
+    opticsMult: 0.65,
+    thermalMult: 0.8,
+    groundWetness: 0.65,
+    defaultWindSpeedMs: 6,
+    defaultTempC: 10,
+    seasonHint: "autumn",
+  }),
+  heavy_rain: Object.freeze({
+    id: "heavy_rain",
+    labelRu: "Ливень",
+    visibilityMult: 0.45,
+    opticsMult: 0.4,
+    thermalMult: 0.62,
+    groundWetness: 0.92,
+    defaultWindSpeedMs: 10,
+    defaultTempC: 8,
+    seasonHint: "autumn",
+  }),
+  snow: Object.freeze({
+    id: "snow",
+    labelRu: "Снег",
+    visibilityMult: 0.58,
+    opticsMult: 0.55,
+    thermalMult: 0.9,
+    groundWetness: 0.5,
+    defaultWindSpeedMs: 5.5,
+    defaultTempC: -5,
+    seasonHint: "winter",
+  }),
+  storm: Object.freeze({
+    id: "storm",
+    labelRu: "Шторм / гроза",
+    visibilityMult: 0.38,
+    opticsMult: 0.35,
+    thermalMult: 0.55,
+    groundWetness: 0.98,
+    defaultWindSpeedMs: 16,
+    defaultTempC: 6,
+    seasonHint: "autumn",
+  }),
+});
+
+export const TIME_OF_DAY_PRESETS = Object.freeze({
+  dawn: Object.freeze({
+    id: "dawn",
+    labelRu: "Рассвет",
+    startClock: "05:30",
+    light: "dawn",
+    ambientLight: 0.45,
+    nvgRequired: false,
+  }),
+  day: Object.freeze({
+    id: "day",
+    labelRu: "День",
+    startClock: "11:00",
+    light: "day",
+    ambientLight: 1.0,
+    nvgRequired: false,
+  }),
+  dusk: Object.freeze({
+    id: "dusk",
+    labelRu: "Сумерки",
+    startClock: "19:30",
+    light: "dusk",
+    ambientLight: 0.4,
+    nvgRequired: false,
+  }),
+  night: Object.freeze({
+    id: "night",
+    labelRu: "Ночь",
+    startClock: "23:30",
+    light: "night",
+    ambientLight: 0.12,
+    nvgRequired: true,
+  }),
+});
+
+// ---------------------------------------------------------------------------
+// 5. Генерация полного доктринального сценария (generateQuickBattle)
+// ---------------------------------------------------------------------------
+
+/**
+ * Генерирует готовый сценарий быстрого боя в доктринальном режиме (MDMP),
+ * совместимый с src/turn_engine.js (createGameState) и src/mdmp_campaign.js.
+ */
+export function generateQuickBattle(options = {}) {
+  const seed = Number.isFinite(options.seed) ? Math.floor(options.seed) : hashSeed(String(options.seed ?? 20260101));
+  const rng = createRng(seed);
+
+  const playerSide = options.playerSide === "rf" ? "rf" : "zsu";
+  const enemySide = playerSide === "rf" ? "zsu" : "rf";
+
+  // 1. Участок ЛБС
+  const sector = pickFlotSector({
+    sectorId: options.sectorId ?? "random",
+    customCenter: options.customCenter ?? null,
+    clickPoint: options.clickPoint ?? null,
+    seed,
+    rng: rng.fork("sector"),
+  });
+
+  // 2. Задача (6 доктринальных типов)
+  const taskId = options.taskId || options.task || "meeting_engagement";
+  const taskDef = QUICK_BATTLE_TASKS[taskId];
+  if (!taskDef) throw new RangeError(`Неизвестная задача быстрого боя: ${taskId}`);
+
+  // 3. Погода и время суток
+  const weatherId = options.weather || "clear";
+  const weatherPreset = WEATHER_PRESETS[weatherId];
+  if (!weatherPreset) throw new RangeError(`Неизвестный пресет погоды: ${weatherId}`);
+
+  const todId = options.timeOfDay || "day";
+  const todPreset = TIME_OF_DAY_PRESETS[todId];
+  if (!todPreset) throw new RangeError(`Неизвестное время суток: ${todId}`);
+
+  const moonPhase = clamp(
+    Number.isFinite(options.moonPhase) ? options.moonPhase : r2(rng.fork("moon").next()),
+    0,
+    1
+  );
+  const windSpeedMs = Number.isFinite(options.windSpeedMs)
+    ? Math.max(0, r1(options.windSpeedMs))
+    : weatherPreset.defaultWindSpeedMs;
+  const windDirDeg = Number.isFinite(options.windDirDeg)
+    ? normBearing(options.windDirDeg)
+    : rng.fork("wind").nextInt(0, 359);
+  const temperatureC = Number.isFinite(options.temperatureC)
+    ? r1(options.temperatureC)
+    : weatherPreset.defaultTempC;
+  const season = options.season || weatherPreset.seasonHint || "summer";
+
+  const nightMoonBonus = todId === "night" ? moonPhase * 0.18 : 0;
+  const effectiveLight = r2(clamp(todPreset.ambientLight + nightMoonBonus, 0.05, 1.0));
+
+  const environment = {
+    weatherId,
+    weatherLabelRu: weatherPreset.labelRu,
+    visibilityMult: weatherPreset.visibilityMult,
+    opticsMult: weatherPreset.opticsMult,
+    thermalMult: weatherPreset.thermalMult,
+    groundWetness: weatherPreset.groundWetness,
+    windSpeedMs,
+    windDirDeg,
+    temperatureC,
+    season,
+    timeOfDay: todId,
+    timeOfDayLabelRu: todPreset.labelRu,
+    startClock: todPreset.startClock,
+    light: todPreset.light,
+    moonPhase,
+    ambientLight: effectiveLight,
+    nvgRequired: todPreset.nvgRequired,
+    soilType: sector.soilType,
+    soilClassRu: sector.soilClassRu,
+    terrainType: sector.terrainType,
+  };
+
+  // 4. Составы сторон: игрок + автоподбор (по умолчанию enemyAuto: true) либо ручной override
+  const playerEchelon = options.playerEchelon
+    || (playerSide === "zsu" ? options.zsuEchelon : options.rfEchelon)
+    || "platoon";
+  const playerReinforcements = normalizeReinforcements(
+    options.playerReinforcements
+      ?? (playerSide === "zsu" ? options.zsuReinforcements : options.rfReinforcements)
+      ?? []
+  );
+
+  const explicitEnemyOverride = options.enemyOverride && typeof options.enemyOverride === "object"
+    ? options.enemyOverride
+    : null;
+  const hasExplicitEnemySpec = Boolean(
+    explicitEnemyOverride
+      || (enemySide === "rf" && (options.rfEchelon !== undefined || options.rfReinforcements !== undefined))
+      || (enemySide === "zsu" && (options.zsuEchelon !== undefined || options.zsuReinforcements !== undefined))
+  );
+  const enemyAuto = options.enemyAuto === false
+    ? false
+    : (options.enemyAuto === true ? true : !hasExplicitEnemySpec);
+
+  let enemySelection;
+  if (enemyAuto) {
+    enemySelection = autoSelectEnemyForce(
+      { side: playerSide, echelon: playerEchelon, reinforcements: playerReinforcements },
+      sector,
+      taskDef,
+      seed
+    );
+  } else {
+    const manualEchelon = explicitEnemyOverride?.echelon
+      || (enemySide === "rf" ? options.rfEchelon : options.zsuEchelon)
+      || playerEchelon;
+    const manualReinf = normalizeReinforcements(
+      explicitEnemyOverride?.reinforcements
+        ?? (enemySide === "rf" ? options.rfReinforcements : options.zsuReinforcements)
+        ?? []
+    );
+    if (!FORCE_ECHELONS[manualEchelon]) {
+      throw new RangeError(`Неизвестный масштаб противника: ${manualEchelon}`);
+    }
+    enemySelection = {
+      side: enemySide,
+      sideLabelRu: sideRu(enemySide),
+      echelon: manualEchelon,
+      echelonLabelRu: FORCE_ECHELONS[manualEchelon].labelRu,
+      reinforcements: manualReinf,
+      ratioTarget: "manual",
+      taskId: taskDef.id,
+      terrainType: sector.terrainType,
+      autoSelected: false,
+      hiddenBonuses: false,
+      rationaleRu: `Состав противника (${sideRu(enemySide)}) задан вручную.`,
+    };
+  }
+
+  const sideSpecs = {
+    [playerSide]: { echelon: playerEchelon, reinforcements: playerReinforcements },
+    [enemySide]: { echelon: enemySelection.echelon, reinforcements: enemySelection.reinforcements },
+  };
+
+  // 5. Геометрия ЛБС и расстановка обеих сторон строго по разные стороны ЛБС
+  const centerDesc = describePosition({ lat: sector.lat, lon: sector.lon });
+  const flotBearingDeg = normBearing(sector.flotBearingDeg);
+  const normalZsuDeg = normBearing(flotBearingDeg + 90);
+  const normalRfDeg = normBearing(flotBearingDeg - 90);
+  const halfLen = Math.round((sector.aoWidthM || 6000) / 2);
+  const lineStart = describePosition(bearingOffsetMeters(centerDesc, normBearing(flotBearingDeg + 180), halfLen));
+  const lineEnd = describePosition(bearingOffsetMeters(centerDesc, flotBearingDeg, halfLen));
+
+  const flot = {
+    center: { lat: r6(centerDesc.lat), lon: r6(centerDesc.lon), mgrs: centerDesc.mgrs, eastingM: r1(centerDesc.utm.eastingM), northingM: r1(centerDesc.utm.northingM) },
+    bearingDeg: flotBearingDeg,
+    normalZsuDeg,
+    normalRfDeg,
+    lineStart: { lat: r6(lineStart.lat), lon: r6(lineStart.lon), mgrs: lineStart.mgrs },
+    lineEnd: { lat: r6(lineEnd.lat), lon: r6(lineEnd.lon), mgrs: lineEnd.mgrs },
+    lengthM: halfLen * 2,
+    source: sector.source,
+  };
+
+  // Смещение сторон от ЛБС по нормалям (+90° ЗСУ, -90° ВС РФ)
+  const standoffZsu = taskDef.flotStandoffM.zsu;
+  const standoffRf = taskDef.flotStandoffM.rf;
+  const zsuAnchor = describePosition(bearingOffsetMeters(centerDesc, normalZsuDeg, standoffZsu));
+  const rfAnchor = describePosition(bearingOffsetMeters(centerDesc, normalRfDeg, standoffRf));
+
+  const zsuForce = buildQuickBattleForce({
+    side: "zsu",
+    echelon: sideSpecs.zsu.echelon,
+    reinforcements: sideSpecs.zsu.reinforcements,
+    anchor: zsuAnchor,
+    flotBearingDeg,
+    serviceType: options.zsuServiceType ?? options.serviceType,
+    seed: hashSeed(`qb_zsu_${seed}`),
+    rng: rng.fork("zsu_force"),
+  });
+
+  const rfForce = buildQuickBattleForce({
+    side: "rf",
+    echelon: sideSpecs.rf.echelon,
+    reinforcements: sideSpecs.rf.reinforcements,
+    anchor: rfAnchor,
+    flotBearingDeg,
+    serviceType: options.rfServiceType ?? options.serviceType,
+    seed: hashSeed(`qb_rf_${seed}`),
+    rng: rng.fork("rf_force"),
+  });
+
+  const units = [...zsuForce.units, ...rfForce.units];
+
+  // 6. Равный доктринальный бюджет подготовки (0 скрытых бонусов) и MDMP-конфигурация
+  const sharedPrepMin = Number.isFinite(options.prepBudgetMin)
+    ? Math.max(0, Math.floor(options.prepBudgetMin))
+    : taskDef.prepBudgetMin;
+  const prepBudget = {
+    sharedBudgetMin: sharedPrepMin,
+    bySide: { zsu: sharedPrepMin, rf: sharedPrepMin },
+    engineeringBudget: taskDef.engineeringBudget,
+    equalRules: true,
+    hiddenBonuses: false,
+  };
+
+  const attackerSide = taskDef.attackerRole === "player"
+    ? playerSide
+    : (taskDef.attackerRole === "enemy" ? enemySide : "rf");
+
+  const ao = createAoCircle(centerDesc.mgrs, sector.aoRadiusM || 3000);
+  const deploymentZones = {
+    zsu: {
+      id: "deploy_zsu",
+      name: "Район развёртывания (ЗСУ)",
+      shape: "circle",
+      center: zsuAnchor.mgrs,
+      radiusM: Math.max(600, Math.round(FORCE_ECHELONS[zsuForce.echelon].frontageM * 0.7)),
+      side: "zsu",
+    },
+    rf: {
+      id: "deploy_rf",
+      name: "Район развёртывания (ВС РФ)",
+      shape: "circle",
+      center: rfAnchor.mgrs,
+      radiusM: Math.max(600, Math.round(FORCE_ECHELONS[rfForce.echelon].frontageM * 0.7)),
+      side: "rf",
+    },
+  };
+
+  const doctrineConfig = buildDoctrineBattleConfig({
+    combatType: taskDef.combatType,
+    transitionMode: taskDef.transitionMode,
+    attackerSide,
+    playerSide,
+    aoCenter: centerDesc.mgrs,
+    aoRadiusM: ao.radiusM,
+    maxTurns: taskDef.maxTurns,
+    deploymentZones,
+  });
+  // Фиксируем равный бюджет подготовки по правилам быстрого боя (без скрытых бонусов)
+  doctrineConfig.prepTimeBudgetMin = { zsu: sharedPrepMin, rf: sharedPrepMin };
+
+  const postureBySide = {
+    [playerSide]: MDMP_POSTURES[taskDef.playerPosture] ? taskDef.playerPosture : "defend",
+    [enemySide]: MDMP_POSTURES[taskDef.enemyPosture] ? taskDef.enemyPosture : "defend",
+  };
+
+  const mdmpPlans = {
+    zsu: createMdmpPlan({
+      side: "zsu",
+      posture: postureBySide.zsu,
+      prepBudgetMin: sharedPrepMin,
+      ao,
+      deploymentZones,
+      doctrineConfig,
+    }),
+    rf: createMdmpPlan({
+      side: "rf",
+      posture: postureBySide.rf,
+      prepBudgetMin: sharedPrepMin,
+      ao,
+      deploymentZones,
+      doctrineConfig,
+    }),
+  };
+
+  const mdmpConfig = {
+    mode: "doctrinal",
+    taskId: taskDef.id,
+    taskLabelRu: taskDef.labelRu,
+    combatType: taskDef.combatType,
+    transitionMode: taskDef.transitionMode,
+    maxTurns: taskDef.maxTurns,
+    prepBudget,
+    ao,
+    deploymentZones,
+    plans: mdmpPlans,
+    hiddenBonuses: false,
+  };
+
+  const objectives = clone(doctrineConfig.objectiveZones || []);
+
+  const summaryRu = [
+    `Быстрый бой (доктринальный режим MDMP): «${taskDef.labelRu}».`,
+    `Участок ЛБС: ${sector.nameRu} (${sector.mgrs}), грунт — ${sector.soilClassRu}.`,
+    `ЗСУ: ${zsuForce.echelonLabelRu} (${zsuForce.totalSoldiers} чел.${zsuForce.reinforcements.length ? ", усиления: " + zsuForce.reinforcements.map((r) => REINFORCEMENT_OPTIONS[r].shortRu).join(", ") : ""}).`,
+    `ВС РФ: ${rfForce.echelonLabelRu} (${rfForce.totalSoldiers} чел.${rfForce.reinforcements.length ? ", усиления: " + rfForce.reinforcements.map((r) => REINFORCEMENT_OPTIONS[r].shortRu).join(", ") : ""})${enemyAuto ? " [автоподбор]" : " [вручную]"}.`,
+    `Погода: ${environment.weatherLabelRu} (${environment.temperatureC}°C, ветер ${environment.windSpeedMs} м/с), время суток: ${environment.timeOfDayLabelRu} (${environment.startClock}).`,
+    `Бюджет подготовки: ${sharedPrepMin} мин (равные правила, без скрытых бонусов).`,
+  ].join(" ");
+
+  return {
+    schema: QUICK_BATTLE_SCHEMA,
+    version: QUICK_BATTLE_VERSION,
+    mode: "doctrinal",
+    seed,
+    playerSide,
+    enemyAuto,
+    enemySelection,
+    sector,
+    flot,
+    task: clone(taskDef),
+    environment,
+    // Поля верхнего уровня для прямой передачи в createGameState(scenario)
+    season,
+    weather: weatherId,
+    light: todPreset.light,
+    clock: todPreset.startClock,
+    doctrineConfig,
+    mdmpConfig,
+    prepBudget,
+    forces: {
+      zsu: zsuForce,
+      rf: rfForce,
+    },
+    units,
+    objectives,
+    hiddenBonuses: false,
+    summaryRu,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. Сериализация и десериализация JSON
+// ---------------------------------------------------------------------------
+
+export function serializeQuickBattle(scenario) {
+  if (!scenario || typeof scenario !== "object") {
+    throw new TypeError("serializeQuickBattle: ожидается объект сценария");
+  }
+  return JSON.stringify(scenario);
+}
+
+export function deserializeQuickBattle(json) {
+  const parsed = typeof json === "string" ? JSON.parse(json) : clone(json);
+  if (!parsed || typeof parsed !== "object" || parsed.schema !== QUICK_BATTLE_SCHEMA) {
+    throw new TypeError(`deserializeQuickBattle: неверная схема (ожидалась ${QUICK_BATTLE_SCHEMA})`);
+  }
+  if (parsed.mode !== "doctrinal") {
+    throw new TypeError("deserializeQuickBattle: поддерживается только режим doctrinal");
+  }
+  return parsed;
+}
+
+export default generateQuickBattle;
