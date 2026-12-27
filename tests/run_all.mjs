@@ -59,6 +59,7 @@ const specialists = [
   { name: "concentrated_fire", file: "./concentrated_fire.test.mjs" },
   { name: "higher_hq_ovt", file: "./higher_hq_ovt.test.mjs" },
   { name: "battle_replay", file: "./battle_replay.test.mjs" },
+  { name: "tactical_overlays", file: "./tactical_overlays.test.mjs" },
 ];
 
 function parseCounts(text) {
