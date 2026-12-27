@@ -341,6 +341,143 @@ async function verifyViewport(label, width, height) {
     fs.writeFileSync(path.join(SHOTS_DIR, `hud_${width}x${height}_cls.png`), Buffer.from(shotCls.result.data, "base64"));
     await evalJs(`(() => { const app = window.__MGRS_APP__; app.toggleSheetExpanded(false); app.selectUnit('zsu_1sq'); })()`);
 
+
+    // 10. Векторные SVG-иконки действий из renderActionSvg в радиальном меню и карточке отряда
+    const actionIconsCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.selectUnit('zsu_1sq');
+      app.toggleSheetExpanded(true);
+      const btns = [...document.querySelectorAll('#ttHudRoot .mgrs-action-btn[data-tactical-action]')];
+      const cardActions = btns.map((b) => {
+        const svg = b.querySelector('svg[data-symbol-id][data-action]');
+        const r = b.getBoundingClientRect();
+        return {
+          key: b.dataset.tacticalAction,
+          hasSvg: !!svg,
+          symbolId: svg?.getAttribute('data-symbol-id') || null,
+          primitives: svg ? svg.querySelectorAll('path, line, polyline, polygon, circle, rect').length : 0,
+          w: Math.round(r.width),
+          h: Math.round(r.height),
+        };
+      });
+      const overflowExpanded = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+      return { count: btns.length, cardActions, overflowExpanded };
+    })()`);
+    assert(actionIconsCheck.count === 9, `${label}: expected 9 action buttons in unit card, got ${actionIconsCheck.count}`);
+    assert(actionIconsCheck.cardActions.every((a) => a.hasSvg && a.primitives > 0 && a.w >= 44 && a.h >= 44),
+      `${label}: invalid card action SVG/touch target ${JSON.stringify(actionIconsCheck.cardActions)}`);
+    assert(actionIconsCheck.overflowExpanded === 0, `${label}: expanded card horizontal overflow=${actionIconsCheck.overflowExpanded}px`);
+
+    const shotsActionDir = "/tmp/mgrs-action-icons";
+    fs.mkdirSync(shotsActionDir, { recursive: true });
+    await sleep(100);
+    const shotCardActions = await send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(shotsActionDir, `card_actions_${width}x${height}.png`), Buffer.from(shotCardActions.result.data, "base64"));
+
+    // Проверка SVG-иконок в секторах внешнего кольца радиального меню (Манёвр, Огонь, Оборона)
+    const radialSvgCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.toggleSheetExpanded(false);
+      const found = {};
+      for (const innerId of ['maneuver', 'fire', 'defense']) {
+        app.openRadialForUnit('zsu_1sq');
+        const innerG = document.querySelector('#radialMenuHost .radial-sector[data-radial-id="' + innerId + '"]');
+        if (innerG) innerG.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        const outerSvgs = [...document.querySelectorAll('#radialMenuHost .radial-sector.outer svg.radial-action-svg')];
+        found[innerId] = outerSvgs.map((s) => ({
+          action: s.getAttribute('data-action'),
+          symbolId: s.getAttribute('data-symbol-id'),
+          primitives: s.querySelectorAll('path, line, polyline, polygon, circle, rect').length,
+          w: Number(s.getAttribute('width')),
+          h: Number(s.getAttribute('height')),
+        }));
+      }
+      return found;
+    })()`);
+    const allRadialSvgs = [...(radialSvgCheck.maneuver || []), ...(radialSvgCheck.fire || []), ...(radialSvgCheck.defense || [])];
+    assert(allRadialSvgs.length === 10, `${label}: expected 10 outer radial SVG action icons, got ${allRadialSvgs.length} ${JSON.stringify(radialSvgCheck)}`);
+    assert(allRadialSvgs.every((s) => s.symbolId && s.primitives > 0 && s.w >= 20 && s.h >= 20),
+      `${label}: invalid radial SVG icons ${JSON.stringify(allRadialSvgs)}`);
+    await sleep(100);
+    const shotRadSvg = await send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(shotsActionDir, `radial_defense_svg_${width}x${height}.png`), Buffer.from(shotRadSvg.result.data, "base64"));
+    await evalJs("window.__MGRS_APP__.radial.close()");
+
+    // 11. Сектор засады (ambush): инициализация 60°, переориентация тапом по карте и setUnitAmbushSector
+    const ambushSectorCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.selectUnit('zsu_1sq');
+      const u = app.setUnitTacticalAction('zsu_1sq', 'ambush', { promptOrient: true });
+      const initArc = u.sectorArcDeg;
+      const initBearing = u.sectorBearingDeg;
+      const promptVisible = getComputedStyle(document.getElementById('radialPromptPill')).display !== 'none';
+      // Симулируем тап строго к востоку от позиции юнита
+      const vp = app.mapLayer.getViewport();
+      const uPt = vp.worldToScreen(u.position.lat, u.position.lon);
+      const eastX = Math.min(window.innerWidth - 20, uPt.x + 80);
+      const eastY = uPt.y;
+      const canvas = document.getElementById('map');
+      const rect = canvas.getBoundingClientRect();
+      const cx = rect.left + eastX;
+      const cy = rect.top + eastY;
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true, button: 0 }));
+      canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: cx, clientY: cy, pointerId: 1, isPrimary: true, button: 0 }));
+      const afterTapBearing = u.sectorBearingDeg;
+      const promptHiddenAfter = getComputedStyle(document.getElementById('radialPromptPill')).display === 'none';
+      app.setUnitAmbushSector('zsu_1sq', { bearingDeg: 405, arcDeg: 90 });
+      const apiBearing = u.sectorBearingDeg;
+      const apiArc = u.sectorArcDeg;
+      return { initArc, initBearing, promptVisible, afterTapBearing, promptHiddenAfter, apiBearing, apiArc };
+    })()`);
+    assert(ambushSectorCheck.initArc === 60 && Number.isFinite(ambushSectorCheck.initBearing),
+      `${label}: ambush init failed ${JSON.stringify(ambushSectorCheck)}`);
+    assert(ambushSectorCheck.promptVisible && ambushSectorCheck.promptHiddenAfter,
+      `${label}: ambush prompt lifecycle failed ${JSON.stringify(ambushSectorCheck)}`);
+    assert(Math.abs(ambushSectorCheck.afterTapBearing - 90) <= 5,
+      `${label}: ambush tap east expected ~90°, got ${ambushSectorCheck.afterTapBearing}`);
+    assert(ambushSectorCheck.apiBearing === 45 && ambushSectorCheck.apiArc === 90,
+      `${label}: setUnitAmbushSector normalization failed ${JSON.stringify(ambushSectorCheck)}`);
+
+    // 12. Сектор наблюдения (observationSector): API + переориентация тапом по карте + очистка
+    const obsSectorCheck = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const u = app.setUnitObservationSector('zsu_1sq', { bearingDeg: 215, arcDeg: 90, rangeM: 850 });
+      const setObj = { ...u.observationSector };
+      app.beginObservationOrientation('zsu_1sq');
+      const promptVisible = getComputedStyle(document.getElementById('radialPromptPill')).display !== 'none';
+      const vp = app.mapLayer.getViewport();
+      const uPt = vp.worldToScreen(u.position.lat, u.position.lon);
+      // Тап к югу от юнита
+      const southX = uPt.x;
+      const southY = Math.min(window.innerHeight - 160, uPt.y + 70);
+      const canvas = document.getElementById('map');
+      const rect = canvas.getBoundingClientRect();
+      const cx = rect.left + southX;
+      const cy = rect.top + southY;
+      canvas.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, pointerId: 2, isPrimary: true, button: 0 }));
+      canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: cx, clientY: cy, pointerId: 2, isPrimary: true, button: 0 }));
+      const afterTap = { ...u.observationSector };
+      // Снимем скриншот раскрытой карточки с активными секторами
+      app.toggleSheetExpanded(true);
+      return { setObj, promptVisible, afterTap };
+    })()`);
+    assert(obsSectorCheck.setObj.bearingDeg === 215 && obsSectorCheck.setObj.arcDeg === 90 && obsSectorCheck.setObj.rangeM === 850,
+      `${label}: setUnitObservationSector failed ${JSON.stringify(obsSectorCheck)}`);
+    assert(obsSectorCheck.promptVisible && Math.abs(obsSectorCheck.afterTap.bearingDeg - 180) <= 5 && obsSectorCheck.afterTap.rangeM >= 150,
+      `${label}: observation tap south expected ~180°, got ${JSON.stringify(obsSectorCheck)}`);
+    await sleep(100);
+    const shotSectors = await send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(path.join(shotsActionDir, `card_sectors_${width}x${height}.png`), Buffer.from(shotSectors.result.data, "base64"));
+
+    const obsCleared = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      app.setUnitObservationSector('zsu_1sq', null);
+      app.setUnitTacticalAction('zsu_1sq', null);
+      app.toggleSheetExpanded(false);
+      return app.state.units.find((u) => u.id === 'zsu_1sq').observationSector;
+    })()`);
+    assert(obsCleared === null, `${label}: clearing observationSector failed`);
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 

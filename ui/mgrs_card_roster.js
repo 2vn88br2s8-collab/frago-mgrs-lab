@@ -1,7 +1,7 @@
 // ui/mgrs_card_roster.js — Волна 2 (@FRAGO):
 // Карточка подразделения и бойцов, IFAK/CLS медпомощь, MGRS/грунт в шапке и журнал боя.
 
-import { renderTacticalSymbolSvg, renderSoldierSvg } from "../src/nato_symbol_renderer.js";
+import { renderTacticalSymbolSvg, renderSoldierSvg, renderActionSvg } from "../src/nato_symbol_renderer.js";
 import { snapshotMedical } from "../src/soldier_model.js";
 import { getSoilAtLatLon, getSoilAtMgrs } from "../src/theater_soil_map.js";
 import { latLonToMgrs } from "../src/mgrs.js";
@@ -285,6 +285,26 @@ function weaponSvg(s, unit) {
   }
 }
 
+const TACTICAL_ACTION_BUTTONS = Object.freeze([
+  { key: "attack_by_fire", label: "Атака огнём" },
+  { key: "support_by_fire", label: "Поддержка" },
+  { key: "ambush", label: "Засада" },
+  { key: "recon", label: "Разведка" },
+  { key: "defend", label: "Оборона" },
+  { key: "assault", label: "Штурм" },
+  { key: "block", label: "Блок" },
+  { key: "suppress", label: "Подавление" },
+  { key: "withdraw", label: "Отход" },
+]);
+
+function actionSvg(actionKey, unit, size = 24) {
+  try {
+    return renderActionSvg(actionKey, { size, side: unit?.side || "zsu", halo: true });
+  } catch (_) {
+    return "";
+  }
+}
+
 const BTN_BASE = "min-height:44px;min-width:44px;padding:0 10px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;white-space:nowrap";
 const BTN_DISABLED = "opacity:.45;cursor:not-allowed";
 
@@ -366,6 +386,46 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
     `;
   }).join("");
 
+  const activeActionObj = TACTICAL_ACTION_BUTTONS.find((a) => a.key === unit.tacticalAction) || null;
+  const actionButtonsHtml = TACTICAL_ACTION_BUTTONS.map((a) => {
+    const active = unit.tacticalAction === a.key;
+    return `<button type="button" class="mgrs-action-btn${active ? " active" : ""}" data-tactical-action="${esc(a.key)}" data-unit-id="${esc(unit.id)}" aria-pressed="${active}">
+      <span class="mgrs-action-icon" aria-hidden="true">${actionSvg(a.key, unit, 24)}</span>
+      <span class="mgrs-action-label">${esc(a.label)}</span>
+    </button>`;
+  }).join("");
+
+  const ambushArc = num(unit.sectorArcDeg) ?? 60;
+  const ambushBearing = num(unit.sectorBearingDeg);
+  const ambushSectorHtml = unit.tacticalAction === "ambush" ? `
+    <div class="mgrs-sector-box" data-sector-kind="ambush">
+      <div class="mgrs-sector-head">
+        <span class="mgrs-sector-title">Сектор засады</span>
+        <span class="mgrs-sector-val">${ambushBearing != null ? Math.round(ambushBearing) + "°" : "—"} · дуга ${Math.round(ambushArc)}°</span>
+      </div>
+      <div class="mgrs-sector-pills">
+        <button type="button" class="mgrs-sector-pill primary" data-orient-ambush="${esc(unit.id)}">Направление на карте</button>
+        ${[45, 60, 90, 120].map((deg) => `<button type="button" class="mgrs-sector-pill${Math.round(ambushArc) === deg ? " active" : ""}" data-ambush-arc="${deg}" data-unit-id="${esc(unit.id)}">${deg}°</button>`).join("")}
+      </div>
+    </div>
+  ` : "";
+
+  const obs = unit.observationSector && typeof unit.observationSector === "object" ? unit.observationSector : null;
+  const obsSectorHtml = `
+    <div class="mgrs-sector-box" data-sector-kind="observation">
+      <div class="mgrs-sector-head">
+        <span class="mgrs-sector-title">Сектор наблюдения</span>
+        <span class="mgrs-sector-val">${obs ? `${Math.round(obs.bearingDeg)}° · дуга ${Math.round(obs.arcDeg)}° · ${Math.round(obs.rangeM)} м` : "не задан"}</span>
+      </div>
+      <div class="mgrs-sector-pills">
+        <button type="button" class="mgrs-sector-pill primary" data-orient-observation="${esc(unit.id)}">Сектор на карте</button>
+        ${obs ? [45, 60, 90, 120].map((deg) => `<button type="button" class="mgrs-sector-pill${Math.round(obs.arcDeg) === deg ? " active" : ""}" data-obs-arc="${deg}" data-unit-id="${esc(unit.id)}">${deg}°</button>`).join("") : ""}
+        ${obs ? [300, 600, 1000, 1500].map((m) => `<button type="button" class="mgrs-sector-pill${Math.round(obs.rangeM) === m ? " active" : ""}" data-obs-range="${m}" data-unit-id="${esc(unit.id)}">${m} м</button>`).join("") : ""}
+        ${obs ? `<button type="button" class="mgrs-sector-pill danger" data-obs-clear="${esc(unit.id)}">Сброс</button>` : ""}
+      </div>
+    </div>
+  `;
+
   container.innerHTML = `
     <div class="tt-detail-grid" data-card-state="expanded">
       <div class="tt-detail-block">
@@ -373,6 +433,10 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
         <div class="mgrs-meta-line">MGRS: <b>${esc(unit.mgrs || "—")}</b></div>
         <div class="mgrs-meta-line">Грунт: <b>${esc(unit.soilLabel || "суглинок")}</b> · Подавление: <b>${clampPct(unit.suppression)}%</b></div>
         <div class="mgrs-meta-line mgrs-cls-summary" data-cls-charges="${charges}/${maxCharges}">Санинструктор: <b>${esc(medicLabel || "нет")}</b> · CLS bag: <b>${medic ? `${charges}/${maxCharges}` : "—"}</b></div>
+        ${activeActionObj ? `<div class="mgrs-active-action" data-active-action="${esc(activeActionObj.key)}"><span class="mgrs-action-icon" aria-hidden="true">${actionSvg(activeActionObj.key, unit, 22)}</span><span>Текущая задача: <b>${esc(activeActionObj.label)}</b></span></div>` : ""}
+        <div class="mgrs-action-grid" role="group" aria-label="Тактические действия">${actionButtonsHtml}</div>
+        ${ambushSectorHtml}
+        ${obsSectorHtml}
         <div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="tt-btn primary" data-roster-radial="${esc(unit.id)}" style="min-height:44px;padding:0 12px">Радиальное меню приказов</button>
         </div>
@@ -402,6 +466,52 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
       }
     });
   }
+
+  container.querySelectorAll("[data-tactical-action]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof callbacks.onSelectTacticalAction === "function") {
+        callbacks.onSelectTacticalAction(btn.dataset.unitId, btn.dataset.tacticalAction);
+      }
+    });
+  });
+
+  container.querySelector("[data-orient-ambush]")?.addEventListener("click", (ev) => {
+    if (typeof callbacks.onOrientAmbush === "function") {
+      callbacks.onOrientAmbush(ev.currentTarget.dataset.orientAmbush);
+    }
+  });
+  container.querySelectorAll("[data-ambush-arc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof callbacks.onSetAmbushArc === "function") {
+        callbacks.onSetAmbushArc(btn.dataset.unitId, Number(btn.dataset.ambushArc));
+      }
+    });
+  });
+
+  container.querySelector("[data-orient-observation]")?.addEventListener("click", (ev) => {
+    if (typeof callbacks.onOrientObservation === "function") {
+      callbacks.onOrientObservation(ev.currentTarget.dataset.orientObservation);
+    }
+  });
+  container.querySelectorAll("[data-obs-arc]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof callbacks.onSetObservationSector === "function") {
+        callbacks.onSetObservationSector(btn.dataset.unitId, { arcDeg: Number(btn.dataset.obsArc) });
+      }
+    });
+  });
+  container.querySelectorAll("[data-obs-range]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (typeof callbacks.onSetObservationSector === "function") {
+        callbacks.onSetObservationSector(btn.dataset.unitId, { rangeM: Number(btn.dataset.obsRange) });
+      }
+    });
+  });
+  container.querySelector("[data-obs-clear]")?.addEventListener("click", (ev) => {
+    if (typeof callbacks.onSetObservationSector === "function") {
+      callbacks.onSetObservationSector(ev.currentTarget.dataset.obsClear, null);
+    }
+  });
 }
 
 // ---------------------------------------------------------------- журнал

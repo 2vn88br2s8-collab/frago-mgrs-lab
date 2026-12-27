@@ -113,7 +113,7 @@ function el(tag, attrs = {}) {
   return node;
 }
 
-export function createRadialMenu({ onAction, onClose } = {}) {
+export function createRadialMenu({ onAction, onClose, renderActionIcon } = {}) {
   let backdrop = document.getElementById("radialMenuBackdrop");
   if (!backdrop) {
     backdrop = document.createElement("div");
@@ -160,12 +160,34 @@ export function createRadialMenu({ onAction, onClose } = {}) {
     const midR = (r0 + r1) / 2;
     const [mx, my] = polar(midR, midA);
 
-    const iconG = el("g", {
-      class: "radial-icon",
-      transform: `translate(${mx.toFixed(1)}, ${(my - 6).toFixed(1)}) scale(${isOuter ? 0.88 : 1.0})`,
-    });
-    iconG.innerHTML = ICONS[icon] || ICONS.info;
-    g.appendChild(iconG);
+    let usedCustomSvg = false;
+    if (typeof renderActionIcon === "function") {
+      const svgMarkup = renderActionIcon({ id, label, icon, isOuter }, currentUnit);
+      if (typeof svgMarkup === "string" && svgMarkup.includes("<svg")) {
+        const tmp = document.createElementNS(SVG_NS, "svg");
+        tmp.innerHTML = svgMarkup.trim();
+        const innerSvg = tmp.querySelector("svg");
+        if (innerSvg) {
+          const iconSize = isOuter ? 22 : 24;
+          innerSvg.setAttribute("class", "radial-action-svg");
+          innerSvg.setAttribute("x", (mx - iconSize / 2).toFixed(1));
+          innerSvg.setAttribute("y", (my - iconSize / 2 - 7).toFixed(1));
+          innerSvg.setAttribute("width", String(iconSize));
+          innerSvg.setAttribute("height", String(iconSize));
+          innerSvg.setAttribute("pointer-events", "none");
+          g.appendChild(innerSvg);
+          usedCustomSvg = true;
+        }
+      }
+    }
+    if (!usedCustomSvg) {
+      const iconG = el("g", {
+        class: "radial-icon",
+        transform: `translate(${mx.toFixed(1)}, ${(my - 6).toFixed(1)}) scale(${isOuter ? 0.88 : 1.0})`,
+      });
+      iconG.innerHTML = ICONS[icon] || ICONS.info;
+      g.appendChild(iconG);
+    }
 
     const txt = el("text", {
       class: "radial-label",

@@ -14,7 +14,34 @@ import { createRng } from "../src/rng.js";
 import { latLonToMgrs, distanceMeters, azimuthDeg } from "../src/mgrs.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
 import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
+import { renderActionSvg } from "../src/nato_symbol_renderer.js";
 import { getSoilAtLatLon } from "../src/theater_soil_map.js";
+
+export const DEFAULT_SECTOR_ARC_DEG = 60;
+export const DEFAULT_OBSERVATION_RANGE_M = 600;
+
+/** Нормализация компасного азимута в [0, 360). */
+export function normalizeBearingDeg(deg, fallback = 90) {
+  const n = Number(deg);
+  if (!Number.isFinite(n)) return ((Number(fallback) % 360) + 360) % 360;
+  const mod = ((n % 360) + 360) % 360;
+  const rounded = Math.round(mod * 10) / 10;
+  return rounded >= 360 ? 0 : rounded;
+}
+
+/** Ограничение угла сектора в тактических пределах [20°, 180°]. */
+export function clampSectorArcDeg(deg, fallback = DEFAULT_SECTOR_ARC_DEG) {
+  const n = Number(deg);
+  const v = Number.isFinite(n) ? n : fallback;
+  return Math.max(20, Math.min(180, Math.round(v * 10) / 10));
+}
+
+/** Ограничение дальности сектора наблюдения [150 м, 2500 м]. */
+export function clampObservationRangeM(rangeM, fallback = DEFAULT_OBSERVATION_RANGE_M) {
+  const n = Number(rangeM);
+  const v = Number.isFinite(n) ? n : fallback;
+  return Math.max(150, Math.min(2500, Math.round(v)));
+}
 
 // Единый светло-голубой цвет всех дружественных подразделений ЗСУ (APP-6D friendly stroke).
 export const FRIENDLY_COLOR = "#93c5fd";
@@ -172,6 +199,11 @@ function buildInitialState() {
       color: side === "rf" ? HOSTILE_COLOR : FRIENDLY_COLOR,
       // Текущее тактическое действие (для знаков @MAPSIGNS): null = не назначено.
       tacticalAction: null,
+      // Направление и ширина сектора засады (компасный азимут 0°=север, по часовой).
+      sectorBearingDeg: null,
+      sectorArcDeg: DEFAULT_SECTOR_ARC_DEG,
+      // Сектор наблюдения { bearingDeg, arcDeg, rangeM } | null (для границ recon).
+      observationSector: null,
     };
   };
 
@@ -319,11 +351,11 @@ export function initMgrsHud() {
   function setPrompt(text) {
     if (!promptPill || !promptText) return;
     if (!text) {
-      promptPill.classList.remove("show");
+      promptPill.classList.remove("open", "show");
       return;
     }
     promptText.textContent = text;
-    promptPill.classList.add("show");
+    promptPill.classList.add("open", "show");
   }
 
   function setDrawer(name) {
@@ -393,6 +425,25 @@ export function initMgrsHud() {
       cardRoster.renderUnitCardRoster(q("details"), unit, state, {
         onMedicalAction: handleMedicalAction,
         onOpenRadial: (uid) => openRadialForUnit(uid),
+        onSelectTacticalAction: (uid, actionKey) => {
+          const u = setUnitTacticalAction(uid, actionKey, {
+            promptOrient: actionKey === "ambush" || actionKey === "recon",
+          });
+          if (u) {
+            addLog("приказ", `${u.name}: ${TACTICAL_ACTION_LABELS_RU[actionKey] || actionKey}.`);
+            if (actionKey === "ambush" || actionKey === "recon") toggleSheetExpanded(false);
+          }
+        },
+        onOrientAmbush: (uid) => {
+          toggleSheetExpanded(false);
+          beginAmbushOrientation(uid);
+        },
+        onSetAmbushArc: (uid, arcDeg) => setUnitAmbushSector(uid, { arcDeg }),
+        onOrientObservation: (uid) => {
+          toggleSheetExpanded(false);
+          beginObservationOrientation(uid);
+        },
+        onSetObservationSector: (uid, patch) => setUnitObservationSector(uid, patch),
       });
     }
     syncCssMetrics();
@@ -444,8 +495,170 @@ export function initMgrsHud() {
     renderUnitSheet();
   }
 
-  // Подключаем НЕИЗМЕНЁННЫЙ ui/radial_menu.js
+  function defaultBearingForUnit(unit) {
+    if (!unit?.position) return 90;
+    const enemies = state.units.filter((o) => o && o.side !== unit.side && o.position);
+    if (!enemies.length) return 90;
+    let nearest = enemies[0];
+    let bestD = distanceMeters(unit.position, nearest.position);
+    for (let i = 1; i < enemies.length; i++) {
+      const d = distanceMeters(unit.position, enemies[i].position);
+      if (d < bestD) { bestD = d; nearest = enemies[i]; }
+    }
+    return normalizeBearingDeg(azimuthDeg(unit.position, nearest.position), 90);
+  }
+
+  function beginAmbushOrientation(unitId) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit) return null;
+    unit.tacticalAction = "ambush";
+    if (!Number.isFinite(Number(unit.sectorBearingDeg))) {
+      unit.sectorBearingDeg = defaultBearingForUnit(unit);
+    }
+    unit.sectorArcDeg = clampSectorArcDeg(unit.sectorArcDeg, DEFAULT_SECTOR_ARC_DEG);
+    state.pendingAction = { type: "orient_ambush", unitId: unit.id };
+    setPrompt(`Тап по карте: направление засады (${Math.round(unit.sectorArcDeg)}°)`);
+    renderAll();
+    return unit;
+  }
+
+  function beginObservationOrientation(unitId) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit) return null;
+    const arcDeg = clampSectorArcDeg(unit.observationSector?.arcDeg, DEFAULT_SECTOR_ARC_DEG);
+    state.pendingAction = { type: "orient_observation", unitId: unit.id };
+    setPrompt(`Тап по карте: сектор наблюдения (${Math.round(arcDeg)}°)`);
+    renderAll();
+    return unit;
+  }
+
+  function setUnitAmbushSector(unitId, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return null;
+    unit.tacticalAction = "ambush";
+    const curBearing = Number.isFinite(Number(unit.sectorBearingDeg))
+      ? Number(unit.sectorBearingDeg)
+      : defaultBearingForUnit(unit);
+    unit.sectorBearingDeg = normalizeBearingDeg(
+      opts.bearingDeg !== undefined ? opts.bearingDeg : curBearing,
+      curBearing
+    );
+    unit.sectorArcDeg = clampSectorArcDeg(
+      opts.arcDeg !== undefined ? opts.arcDeg : unit.sectorArcDeg,
+      DEFAULT_SECTOR_ARC_DEG
+    );
+    renderAll();
+    return unit;
+  }
+
+  function setUnitObservationSector(unitId, spec) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return null;
+    if (spec === null) {
+      unit.observationSector = null;
+      if (state.pendingAction?.type === "orient_observation" && state.pendingAction.unitId === unit.id) {
+        state.pendingAction = null;
+        setPrompt(null);
+      }
+      renderAll();
+      return unit;
+    }
+    const prev = unit.observationSector && typeof unit.observationSector === "object" ? unit.observationSector : {};
+    const fallbackBearing = Number.isFinite(Number(prev.bearingDeg))
+      ? Number(prev.bearingDeg)
+      : defaultBearingForUnit(unit);
+    unit.observationSector = {
+      bearingDeg: normalizeBearingDeg(
+        spec?.bearingDeg !== undefined ? spec.bearingDeg : fallbackBearing,
+        fallbackBearing
+      ),
+      arcDeg: clampSectorArcDeg(
+        spec?.arcDeg !== undefined ? spec.arcDeg : prev.arcDeg,
+        DEFAULT_SECTOR_ARC_DEG
+      ),
+      rangeM: clampObservationRangeM(
+        spec?.rangeM !== undefined ? spec.rangeM : prev.rangeM,
+        DEFAULT_OBSERVATION_RANGE_M
+      ),
+    };
+    renderAll();
+    return unit;
+  }
+
+  function setUnitTacticalAction(unitId, action, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId);
+    if (!unit) return null;
+    if (action !== null && !TACTICAL_ACTIONS.includes(action)) return null;
+    unit.tacticalAction = action;
+    if (action === null) {
+      if (state.pendingAction && state.pendingAction.unitId === unit.id) {
+        state.pendingAction = null;
+        setPrompt(null);
+      }
+      renderAll();
+      return unit;
+    }
+    if (action === "ambush") {
+      const curBearing = Number.isFinite(Number(unit.sectorBearingDeg))
+        ? Number(unit.sectorBearingDeg)
+        : defaultBearingForUnit(unit);
+      unit.sectorBearingDeg = normalizeBearingDeg(
+        opts.bearingDeg !== undefined ? opts.bearingDeg : curBearing,
+        curBearing
+      );
+      unit.sectorArcDeg = clampSectorArcDeg(
+        opts.arcDeg !== undefined ? opts.arcDeg : unit.sectorArcDeg,
+        DEFAULT_SECTOR_ARC_DEG
+      );
+      if (opts.promptOrient) {
+        state.pendingAction = { type: "orient_ambush", unitId: unit.id };
+        setPrompt(`Тап по карте: направление засады (${Math.round(unit.sectorArcDeg)}°)`);
+      }
+    } else if (action === "recon") {
+      if (!unit.observationSector || opts.bearingDeg !== undefined || opts.arcDeg !== undefined || opts.rangeM !== undefined) {
+        const prev = unit.observationSector || {};
+        const fallbackBearing = Number.isFinite(Number(prev.bearingDeg))
+          ? Number(prev.bearingDeg)
+          : defaultBearingForUnit(unit);
+        unit.observationSector = {
+          bearingDeg: normalizeBearingDeg(
+            opts.bearingDeg !== undefined ? opts.bearingDeg : fallbackBearing,
+            fallbackBearing
+          ),
+          arcDeg: clampSectorArcDeg(
+            opts.arcDeg !== undefined ? opts.arcDeg : prev.arcDeg,
+            DEFAULT_SECTOR_ARC_DEG
+          ),
+          rangeM: clampObservationRangeM(
+            opts.rangeM !== undefined ? opts.rangeM : prev.rangeM,
+            DEFAULT_OBSERVATION_RANGE_M
+          ),
+        };
+      }
+      if (opts.promptOrient) {
+        state.pendingAction = { type: "orient_observation", unitId: unit.id };
+        setPrompt(`Тап по карте: сектор наблюдения (${Math.round(unit.observationSector.arcDeg)}°)`);
+      }
+    }
+    renderAll();
+    return unit;
+  }
+
+  // Подключаем ui/radial_menu.js с каноническими SVG-знаками действий из renderActionSvg
   const radial = createRadialMenu({
+    renderActionIcon(item, u) {
+      const actionKey = RADIAL_TO_TACTICAL_ACTION[item?.id];
+      if (!actionKey) return null;
+      try {
+        return renderActionSvg(actionKey, {
+          size: item.isOuter ? 22 : 24,
+          side: u?.side || selectedUnit()?.side || "zsu",
+          halo: true,
+        });
+      } catch (_) {
+        return null;
+      }
+    },
     onAction(item, u) {
       const actionId = typeof item === "string" ? item : (item?.id || "");
       const unit = u || selectedUnit();
@@ -461,12 +674,20 @@ export function initMgrsHud() {
         mapLayer.setActiveRoute(null);
         mapLayer.setLosRay(null);
         addLog("приказ", `${unit.name}: сброс активного приказа.`);
+        renderAll();
         return;
       }
       const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
-      if (tactical) unit.tacticalAction = tactical;
+      if (tactical === "ambush") {
+        setUnitTacticalAction(unit.id, "ambush", { promptOrient: true });
+        addLog("приказ", `${unit.name}: ${item?.label || actionId} → Засада (выберите направление на карте).`);
+        return;
+      }
+      if (tactical) {
+        setUnitTacticalAction(unit.id, tactical);
+      }
       if (actionId === "fire_target") {
-        const enemy = state.units.find((u) => u.side !== unit.side);
+        const enemy = state.units.find((o) => o.side !== unit.side);
         if (enemy) {
           const res = resolveSquadVolley(unit, enemy, { rng: state.rng, turn: state.turn });
           for (const e of res.logEntries) addLog(e.kind, e.text);
@@ -476,7 +697,7 @@ export function initMgrsHud() {
         return;
       }
       if (actionId.startsWith("maneuver_")) {
-        state.pendingAction = { type: "move", actionId, label: item?.label || "Манёвр" };
+        state.pendingAction = { type: "move", actionId, label: item?.label || "Манёвр", unitId: unit.id };
         setPrompt(`${item?.prompt || "Выберите точку маршрута"} — коснитесь карты`);
         if (tactical) renderAll();
         return;
@@ -501,6 +722,37 @@ export function initMgrsHud() {
     onMapTap({ worldPos, screenPos, hitUnits }) {
       lastCursorWorld = worldPos;
       hideStackPicker();
+
+      if (state.pendingAction && state.pendingAction.type === "orient_ambush") {
+        const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        if (unit && unit.position) {
+          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), 90);
+          unit.tacticalAction = "ambush";
+          unit.sectorBearingDeg = bearing;
+          unit.sectorArcDeg = clampSectorArcDeg(unit.sectorArcDeg, DEFAULT_SECTOR_ARC_DEG);
+          addLog("приказ", `${unit.name}: сектор засады ориентирован на ${Math.round(bearing)}° (дуга ${Math.round(unit.sectorArcDeg)}°).`);
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
+        return;
+      }
+
+      if (state.pendingAction && state.pendingAction.type === "orient_observation") {
+        const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        if (unit && unit.position) {
+          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), 90);
+          const dist = distanceMeters(unit.position, worldPos);
+          const arcDeg = clampSectorArcDeg(unit.observationSector?.arcDeg, DEFAULT_SECTOR_ARC_DEG);
+          const rangeM = clampObservationRangeM(dist, unit.observationSector?.rangeM ?? DEFAULT_OBSERVATION_RANGE_M);
+          unit.observationSector = { bearingDeg: bearing, arcDeg, rangeM };
+          addLog("разведка", `${unit.name}: сектор наблюдения ${Math.round(bearing)}° (дуга ${Math.round(arcDeg)}°, дальность ${rangeM} м).`);
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
+        return;
+      }
 
       if (state.pendingAction && state.pendingAction.type === "move") {
         const unit = selectedUnit();
@@ -612,15 +864,11 @@ export function initMgrsHud() {
     handleMedicalAction,
     findClsProvider: (unitId) => findClsProvider(state.units.find((u) => u.id === unitId), state),
     tacticalActions: TACTICAL_ACTIONS,
-    /** Назначить тактическое действие подразделению (null — снять). Возвращает unit или null. */
-    setUnitTacticalAction(unitId, action) {
-      const unit = state.units.find((u) => u.id === unitId);
-      if (!unit) return null;
-      if (action !== null && !TACTICAL_ACTIONS.includes(action)) return null;
-      unit.tacticalAction = action;
-      renderAll();
-      return unit;
-    },
+    setUnitTacticalAction,
+    setUnitAmbushSector,
+    setUnitObservationSector,
+    beginAmbushOrientation,
+    beginObservationOrientation,
   };
   window.__MGRS_APP__ = api;
   return api;

@@ -93,6 +93,10 @@
 .radial-sector.outer .radial-label {
   font-size: 9px;
 }
+.radial-action-svg {
+  pointer-events: none;
+  overflow: visible;
+}
 .radial-icon {
   fill: none;
   stroke: #ffffff;
@@ -137,7 +141,8 @@
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
   white-space: nowrap;
 }
-#radialPromptPill.open {
+#radialPromptPill.open,
+#radialPromptPill.show {
   display: inline-flex;
 }
 #radialPromptText {
