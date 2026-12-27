@@ -554,6 +554,95 @@ test("Детерминизм маршрутизатора", () => {
   assertEqual(JSON.stringify(a.waypoints), JSON.stringify(b.waypoints));
 });
 
+suite("Уклоны, тип движителя и груз");
+
+test("Гусеничные преодолевают более крутой грязный подъём, чем колёсные", () => {
+  const mudClimb = (id) => L.effectiveVehicleMass(id, { surface: "mud" }).effectiveMaxClimbDeg;
+  assert(mudClimb("bmp2") > mudClimb("btr80"), "БМП на грязи круче БТР");
+  assert(mudClimb("t72b") > mudClimb("ural_4320"), "танк на грязи круче грузовика");
+  const slope = 15;
+  assert(L.evaluateSlopePassability("bmp2", { climbDeg: slope, surface: "mud" }).passable);
+  const btr = L.evaluateSlopePassability("btr80", { climbDeg: slope, surface: "mud" });
+  assert(!btr.passable);
+  assertEqual(btr.reason, "insufficient_traction");
+  assert(!L.evaluateSlopePassability("ural_4320", { climbDeg: slope, surface: "mud" }).passable);
+  assert(L.evaluateSlopePassability("btr80", { climbDeg: 29, surface: "road" }).passable);
+  assertEqual(L.effectiveVehicleMass("ural_4320").driveType, "wheeled");
+  assertEqual(L.effectiveVehicleMass("t72b").driveType, "tracked");
+});
+
+test("Груз: ниже предельный подъём и поперечный уклон, ниже скорость в гору, длиннее тормозной путь под гору, больше топливо", () => {
+  for (const id of ["bmp2", "btr80", "t72b", "ural_4320"]) {
+    const empty = L.effectiveVehicleMass(id, { surface: "asphalt" });
+    const loaded = L.effectiveVehicleMass(id, { surface: "asphalt", loadRatio: 1 });
+    assertEqual(empty.payloadKg, 0, id);
+    assertNear(loaded.payloadKg, loaded.maxPayloadKg, 1e-9, id);
+    assertNear(loaded.totalMassKg, loaded.baseMassKg + loaded.maxPayloadKg, 1e-9, id);
+    assert(loaded.effectiveMaxClimbDeg < empty.effectiveMaxClimbDeg, id + " climb");
+    assert(loaded.effectiveMaxSideSlopeDeg < empty.effectiveMaxSideSlopeDeg, id + " side");
+    assert(loaded.powerToWeightRatio < empty.powerToWeightRatio, id + " p/w");
+    const upEmpty = L.gradeability(id, 12, { loadRatio: 0 });
+    const upLoaded = L.gradeability(id, 12, { loadRatio: 1 });
+    assert(upLoaded.maxSustainableSpeedMps < upEmpty.maxSustainableSpeedMps, id + " uphill speed " + upLoaded.maxSustainableSpeedMps + " vs " + upEmpty.maxSustainableSpeedMps);
+    const downEmpty = L.stoppingDistance(id, 10, { slopeDeg: -8, surface: "asphalt" }).stoppingDistanceM;
+    const downLoaded = L.stoppingDistance(id, 10, { slopeDeg: -8, surface: "asphalt", loadRatio: 1 }).stoppingDistanceM;
+    assert(downLoaded > downEmpty, id + " downhill stop");
+    const mEmpty = L.integrateVehicleMotion(id, { speedMps: 5 }, 0, {});
+    const mLoaded = L.integrateVehicleMotion(id, { speedMps: 5 }, 0, { loadRatio: 1 });
+    assert(mLoaded.momentumKgMps > mEmpty.momentumKgMps, id + " momentum");
+    assert(L.turningRadius(id, 10, { loadRatio: 1 }).turningRadiusM >= L.turningRadius(id, 10).turningRadiusM, id + " turn");
+    const byKg = L.effectiveVehicleMass(id, { payloadKg: loaded.maxPayloadKg / 2 });
+    assertNear(byKg.loadRatio, 0.5, 1e-12, id);
+    assert(L.effectiveVehicleMass(id, { loadRatio: 1.2 }).overloaded, id + " overload");
+    const fEmpty = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: id, surface: "asphalt" });
+    const fLoaded = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: id, surface: "asphalt", loadRatio: 1 });
+    assert(fEmpty.found && fLoaded.found, id);
+    assert(fLoaded.fuelLiters > fEmpty.fuelLiters, id + " fuel");
+    assertNear(fLoaded.payloadKg, loaded.maxPayloadKg, 1e-9);
+    assertNear(fLoaded.totalMassKg, loaded.totalMassKg, 1e-9);
+    assert(fLoaded.totalTimeS > fEmpty.totalTimeS, id + " loaded slower");
+  }
+  const over = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: "btr80", loadRatio: 1.3 });
+  assertEqual(over.found, false);
+  assertEqual(over.reason, "overloaded");
+});
+
+test("Маршрутизация с грузом: подъём, проходимый порожняком, с полным грузом невозможен", () => {
+  const ramp = (e) => { const x = e - oU.eastingM; return x <= 0 ? 0 : x >= 100 ? 100 * Math.tan(21 * D2R) : x * Math.tan(21 * D2R); };
+  const bounds = { minEasting: oU.eastingM - 30, maxEasting: oU.eastingM + 230, minNorthing: oU.northingM - 20, maxNorthing: oU.northingM + 20 };
+  const empty = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: "ural_4320", surface: "asphalt", elevationAt: ramp, bounds });
+  const loaded = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: "ural_4320", surface: "asphalt", elevationAt: ramp, bounds, loadRatio: 1 });
+  assert(empty.found, "порожний грузовик берёт 21°");
+  assert(empty.totalDistanceM >= 200 - 1e-6);
+  assertEqual(loaded.found, false, "гружёный грузовик: предел ~16.6°, объезд закрыт границами");
+  const bmpEmpty = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: "bmp2", surface: "asphalt", elevationAt: ramp, bounds });
+  const bmpLoaded = PF.findPath({ start: at(0, 0), goal: at(200, 0), profileId: "bmp2", surface: "asphalt", elevationAt: ramp, bounds, payloadKg: 1200 });
+  assert(bmpEmpty.found && bmpLoaded.found, "БМП с грузом предел 27° > 21°");
+  assert(bmpLoaded.elevationGainM > 30);
+  assert(bmpLoaded.fuelLiters > bmpEmpty.fuelLiters);
+  assert(bmpLoaded.totalTimeS > bmpEmpty.totalTimeS, "гружёная БМП медленнее в гору");
+});
+
+test("Колёсный грузовик против гусеничной брони на поперечных склонах с грузом", () => {
+  const truck = L.effectiveVehicleMass("ural_4320", { loadRatio: 1 });
+  const tank = L.effectiveVehicleMass("t72b", { loadRatio: 1 });
+  assert(tank.effectiveMaxClimbDeg > truck.effectiveMaxClimbDeg);
+  assert(tank.effectiveMaxSideSlopeDeg > truck.effectiveMaxSideSlopeDeg);
+  const side = L.evaluateSlopePassability("ural_4320", { climbDeg: 0, sideSlopeDeg: 20, loadRatio: 1 });
+  assert(!side.passable && side.reason === "exceeds_side_slope_limit");
+  assert(L.evaluateSlopePassability("t72b", { climbDeg: 0, sideSlopeDeg: 20, loadRatio: 1 }).passable);
+  assert(L.evaluateSlopePassability("ural_4320", { climbDeg: 0, sideSlopeDeg: 20, loadRatio: 0 }).passable, "порожний грузовик держит 20° поперечного");
+  const sideDem = (e) => (e - oU.eastingM) * Math.tan(20 * D2R);
+  const sideBounds = { minEasting: oU.eastingM - 30, maxEasting: oU.eastingM + 30, minNorthing: oU.northingM - 20, maxNorthing: oU.northingM + 120 };
+  const truckEmpty = PF.findPath({ start: at(0, 0), goal: at(0, 100), profileId: "ural_4320", elevationAt: sideDem, bounds: sideBounds });
+  const truckLoaded = PF.findPath({ start: at(0, 0), goal: at(0, 100), profileId: "ural_4320", elevationAt: sideDem, bounds: sideBounds, loadRatio: 1 });
+  const tankLoaded = PF.findPath({ start: at(0, 0), goal: at(0, 100), profileId: "t72b", elevationAt: sideDem, bounds: sideBounds, loadRatio: 1 });
+  assert(truckEmpty.found, "порожний грузовик проходит");
+  assertEqual(truckLoaded.found, false, "гружёный грузовик не проходит поперечный склон");
+  assert(tankLoaded.found, "гружёный танк проходит");
+  assertEqual(tankLoaded.driveType, "tracked");
+});
+
 suite("Статические проверки");
 
 test("Нет вызовов недетерминированного ГПСЧ и запрещённого сокращения в файлах модуля", () => {

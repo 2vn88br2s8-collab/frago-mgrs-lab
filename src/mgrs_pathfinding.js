@@ -8,10 +8,12 @@
 import { readFileSync } from "node:fs";
 import { describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
+import { effectiveVehicleMass, evaluateSlopePassability } from "./physical_los.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const PF = PROFILES.pathfinding ?? {};
 const EPS = 1e-7;
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const DEG = Math.PI / 180;
 
 // ------------------------------------------------------------------ геометрия
@@ -216,12 +218,20 @@ function asLine(o, toLocal) {
  */
 export function findPath(req = {}) {
   const mover = moverInfo(req.profileId);
+  const surfaceReq = req.surface ?? "dirt";
+  // груз техники: payloadKg или loadRatio (по умолчанию 0 — прежнее поведение)
+  const loadInfo = mover.isVehicle ? effectiveVehicleMass(mover.id, { surface: surfaceReq, payloadKg: req.payloadKg, loadRatio: req.loadRatio }) : null;
+  if (loadInfo) {
+    mover.maxClimbDeg = loadInfo.effectiveMaxClimbDeg;
+    mover.maxSideSlopeDeg = loadInfo.effectiveMaxSideSlopeDeg;
+    mover.massRatio = loadInfo.massRatio;
+  }
   const startU = normPos(req.start);
   const origin = { zone: startU.zone, hemisphere: startU.hemisphere ?? "N", eastingM: startU.eastingM, northingM: startU.northingM };
   const toLocal = toLocalFactory(origin);
   const S = { x: 0, y: 0 };
   const Gt = toLocal(req.goal);
-  const surface = req.surface ?? "dirt";
+  const surface = surfaceReq;
 
   const buildings = (req.buildings ?? []).map((b, i) => ({ id: b.id ?? "building_" + i, poly: asPolygon(b, toLocal) }));
   const fences = (req.fences ?? []).map((f, i) => ({ id: f.id ?? "fence_" + i, type: f.type ?? "light_wood", line: asLine(f, toLocal) }));
@@ -273,6 +283,7 @@ export function findPath(req = {}) {
     coverFraction: 0, exposedDistanceM: 0, fuelLiters: 0, fatigueDelta: 0, elevationGainM: 0,
   });
 
+  if (loadInfo && loadInfo.overloaded) return { ...fail("overloaded"), payloadKg: loadInfo.payloadKg, loadRatio: loadInfo.loadRatio, totalMassKg: loadInfo.totalMassKg, overloaded: true };
   if (blockedByBuilding(S) || blockedByBuilding(Gt)) return fail("start or goal inside building clearance");
   if ((inWater(S) && !onCrossing(S)) || (inWater(Gt) && !onCrossing(Gt))) return fail("start or goal in water");
 
@@ -375,7 +386,9 @@ export function findPath(req = {}) {
     if (typeof req.speedMps === "number") return req.speedMps;
     const ent = createPhysicalEntity({ profileId: mover.id });
     const v = computeMaxSpeedMps(ent, surface, 0, { gait: req.gait ?? "walk" });
-    return v > 0 ? v : 1.0;
+    const v0 = v > 0 ? v : 1.0;
+    // гружёная машина медленнее и на ровном: скорость ~ 1/sqrt(полной массы / базовой)
+    return loadInfo ? v0 / Math.sqrt(loadInfo.massRatio) : v0;
   })();
 
   const sampleStep = Math.min(1, cell / 2);
@@ -409,12 +422,18 @@ export function findPath(req = {}) {
       const r = elev({ x: pm.x + uy * w, y: pm.y - ux * w });
       const side = Math.atan2(l - r, 2 * w) / DEG;
       if (mover.isVehicle) {
-        if (Math.abs(grade) > mover.maxClimbDeg + 1e-9 || Math.abs(side) > mover.maxSideSlopeDeg + 1e-9) return { ok: false };
+        const ps = evaluateSlopePassability(mover.id, { climbDeg: Math.abs(grade), sideSlopeDeg: side, surface, payloadKg: req.payloadKg, loadRatio: req.loadRatio });
+        if (!ps.passable) return { ok: false };
       } else if (Math.abs(grade) > mover.maxClimbDeg + 1e-9) return { ok: false };
       worst = Math.max(worst, grade);
     }
     let factor = 1;
     if (worst > 0) factor = Math.max(0.2, 1 - worst * (mover.isVehicle ? 0.03 : 0.035));
+    if (mover.isVehicle && worst > 0) {
+      // скорость в гору падает с грузом: запас до эффективного предельного подъёма
+      const margin = clamp01(1 - worst / Math.max(mover.maxClimbDeg, 1e-6));
+      factor *= Math.max(0.15, 0.4 + 0.6 * margin) / Math.max(0.15, 0.4 + 0.6 * clamp01(1 - worst / 30));
+    }
     return { ok: true, factor };
   }
 
@@ -657,8 +676,9 @@ export function findPath(req = {}) {
     const rate = surfKey === "road" ? (kin.fuelLitersPerKmRoad ?? 1) : (kin.fuelLitersPerKmOffroad ?? 1.6);
     const grip = PROFILES.surfaceGrip?.[surface];
     const rrFactor = surfKey === "road" ? 1 : (grip?.rollingResistanceFactor ?? 1.4);
-    const tonnes = (mover.profile.massKg ?? 0) / 1000;
-    fuelLiters = km * rate * (surfKey === "road" ? 1 : 1 + 0.15 * (rrFactor - 1)) + elevationGainM * (kin.fuelLitersPerMClimbPerTonne ?? 0.01) * tonnes;
+    const tonnes = (loadInfo ? loadInfo.totalMassKg : (mover.profile.massKg ?? 0)) / 1000;
+    const massRatio = loadInfo ? loadInfo.massRatio : 1;
+    fuelLiters = km * rate * massRatio * (surfKey === "road" ? 1 : 1 + 0.15 * (rrFactor - 1)) + elevationGainM * (kin.fuelLitersPerMClimbPerTonne ?? 0.01) * tonnes;
   } else {
     const inf = PF.infantry ?? {};
     const load = req.loadKg ?? 0;
@@ -703,6 +723,16 @@ export function findPath(req = {}) {
     clearanceRadiusM: clr,
     speedMps: baseSpeed,
     cellM: cell,
+    ...(loadInfo ? {
+      payloadKg: loadInfo.payloadKg,
+      loadRatio: loadInfo.loadRatio,
+      totalMassKg: loadInfo.totalMassKg,
+      baseMassKg: loadInfo.baseMassKg,
+      overloaded: loadInfo.overloaded,
+      driveType: loadInfo.driveType,
+      effectiveMaxClimbDeg: loadInfo.effectiveMaxClimbDeg,
+      effectiveMaxSideSlopeDeg: loadInfo.effectiveMaxSideSlopeDeg,
+    } : {}),
   };
 }
 

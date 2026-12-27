@@ -475,14 +475,29 @@ export function targetAngularSize(opts = {}) {
 
 // ---------------------------------------------------------------- кинематика техники
 
-export function vehicleKinematics(profileId) {
+export function vehicleKinematics(profileId, opts = {}) {
   const p = profileOf(profileId);
   if (!p.kinematics) throw new RangeError("Profile has no extended kinematics: " + profileId);
-  return { profileId, massKg: p.massKg, maxRoadSpeedMps: p.maxRoadSpeedMps, maxOffroadSpeedMps: p.maxOffroadSpeedMps, ...p.kinematics };
+  const base = { profileId, massKg: p.massKg, maxRoadSpeedMps: p.maxRoadSpeedMps, maxOffroadSpeedMps: p.maxOffroadSpeedMps, ...p.kinematics };
+  const e = effectiveVehicleMass(profileId, opts);
+  return {
+    ...base,
+    driveType: e.driveType,
+    baseMassKg: e.baseMassKg,
+    payloadKg: e.payloadKg,
+    maxPayloadKg: e.maxPayloadKg,
+    totalMassKg: e.totalMassKg,
+    loadRatio: e.loadRatio,
+    massRatio: e.massRatio,
+    overloaded: e.overloaded,
+    effectiveMaxClimbDeg: e.effectiveMaxClimbDeg,
+    effectiveMaxSideSlopeDeg: e.effectiveMaxSideSlopeDeg,
+    powerToWeightRatio: e.powerToWeightRatio,
+  };
 }
 
 function surfaceFactors(surface) {
-  const name = surface ?? "asphalt";
+  const name = canonicalSurface(surface);
   const grip = PROFILES.surfaceGrip?.[name];
   if (!grip) throw new RangeError("Unknown terrain surface: " + name);
   return { name, ...grip };
@@ -493,10 +508,12 @@ function surfaceFactors(surface) {
  * Геометрический минимум (колёсный БТР) и ограничение по боковому ускорению v^2/(mu*g).
  */
 export function turningRadius(profileId, speedMps = 0, opts = {}) {
-  const k = vehicleKinematics(profileId);
+  const k = vehicleKinematics(profileId, opts);
   finite(speedMps, "speedMps");
   const surf = surfaceFactors(opts.surface);
-  const mu = k.lateralGripMu * surf.gripFactor;
+  // груз повышает центр тяжести: безопасное боковое ускорение немного снижается
+  const loadLatFactor = 1 / (1 + 0.15 * Math.min(k.loadRatio, 1.5));
+  const mu = k.lateralGripMu * surf.gripFactor * loadLatFactor;
   const geometric = k.runningGear === "tracked" && k.pivotTurn ? k.minTurningRadiusM : k.minTurningRadiusM;
   const speedLimited = speedMps > 0 ? (speedMps * speedMps) / (mu * G) : 0;
   const radius = Math.max(geometric, speedLimited);
@@ -510,22 +527,28 @@ export function turningRadius(profileId, speedMps = 0, opts = {}) {
     minTurningRadiusM: radius,
     pivotPossible: !!k.pivotTurn && speedMps <= (k.pivotMaxSpeedMps ?? 0) + EPS,
     lateralAccelLimitMps2: mu * G,
+    payloadKg: k.payloadKg,
+    loadRatio: k.loadRatio,
+    totalMassKg: k.totalMassKg,
   };
 }
 
 /** Замедление при торможении с учётом уклона (slopeDeg > 0 — в гору по ходу), сцепления и сопротивления качению. */
 export function brakingDeceleration(profileId, opts = {}) {
-  const k = vehicleKinematics(profileId);
+  const k = vehicleKinematics(profileId, opts);
   const slope = (opts.slopeDeg ?? 0) * DEG;
   const surf = surfaceFactors(opts.surface);
-  const brake = opts.emergency ? k.emergencyBrakeDecelMps2 : k.serviceBrakeDecelMps2;
-  const gripLimit = k.longitudinalGripMu * surf.gripFactor * G * Math.cos(slope);
+  // тормозное усилие рассчитано на базовую массу: с грузом замедление падает как m0 / (m0 + груз)
+  const brake = (opts.emergency ? k.emergencyBrakeDecelMps2 : k.serviceBrakeDecelMps2) / k.massRatio;
+  // сцепление: базовый коэффициент продольного сцепления, на мягких покрытиях — не выше сцепления движителя с покрытием
+  const muLong = k.terrainTraction ? Math.min(k.longitudinalGripMu * surf.gripFactor, tractionMu(k, surf.name)) : k.longitudinalGripMu * surf.gripFactor;
+  const gripLimit = muLong * G * Math.cos(slope);
   const brakeEff = Math.min(brake, gripLimit);
   const gravity = G * Math.sin(slope);
   const rolling = k.rollingResistanceCoeff * surf.rollingResistanceFactor * G * Math.cos(slope);
   // Тормозное замедление: тормоза (в пределах сцепления) + составляющая веса вдоль уклона.
   // На ровной поверхности stoppingDistance = v^2 / (2 * a_brake).
-  return { brakeEffMps2: brakeEff, gravityMps2: gravity, rollingMps2: rolling, decelMps2: brakeEff + gravity };
+  return { brakeEffMps2: brakeEff, gravityMps2: gravity, rollingMps2: rolling, decelMps2: brakeEff + gravity, payloadKg: k.payloadKg, loadRatio: k.loadRatio, totalMassKg: k.totalMassKg };
 }
 
 export function stoppingDistance(profileId, speedMps, opts = {}) {
@@ -536,32 +559,43 @@ export function stoppingDistance(profileId, speedMps, opts = {}) {
   return { profileId, speedMps, stoppingDistanceM: distanceM, stoppingTimeS: timeS, ...b };
 }
 
-/** Способность преодолеть подъём. */
+/** Способность преодолеть подъём (с учётом покрытия и груза; без груза на асфальте — прежнее поведение). */
 export function gradeability(profileId, slopeDeg, opts = {}) {
-  const k = vehicleKinematics(profileId);
+  const k = vehicleKinematics(profileId, opts);
   const p = profileOf(profileId);
   finite(slopeDeg, "slopeDeg");
   const slope = slopeDeg * DEG;
   const surf = surfaceFactors(opts.surface);
   const gravity = G * Math.sin(slope);
   const rolling = k.rollingResistanceCoeff * surf.rollingResistanceFactor * G * Math.cos(slope);
-  const tractionLimit = k.longitudinalGripMu * surf.gripFactor * G * Math.cos(slope);
+  const muLong = k.terrainTraction ? tractionMu(k, surf.name) : k.longitudinalGripMu * surf.gripFactor;
+  const tractionLimit = muLong * G * Math.cos(slope);
   // Тяга на малой скорости: достаточна для предельного подъёма maxClimbDeg на сухом покрытии, но не выше сцепления.
   const mc = ((k.maxClimbDeg ?? k.maxSlopeDeg) * Math.PI) / 180;
-  const drive = Math.max(k.accelMps2, G * Math.sin(mc) + k.rollingResistanceCoeff * G * Math.cos(mc)) + 1e-9;
+  const driveEmpty = Math.max(k.accelMps2, G * Math.sin(mc) + k.rollingResistanceCoeff * G * Math.cos(mc)) + 1e-9;
+  const drive = driveEmpty / k.massRatio;
   const available = Math.min(drive, tractionLimit);
   const netAccel = available - gravity - rolling;
   const maxClimb = k.maxClimbDeg ?? k.maxSlopeDeg;
-  const withinLimit = slopeDeg <= maxClimb + EPS;
-  const canClimb = withinLimit && netAccel > 0 && slopeDeg > -90;
-  const base = opts.surface && opts.surface !== "asphalt" ? p.maxOffroadSpeedMps : p.maxRoadSpeedMps;
-  const flatNet = Math.min(drive, k.longitudinalGripMu * surf.gripFactor * G) - k.rollingResistanceCoeff * surf.rollingResistanceFactor * G;
+  const eff = effectiveVehicleMass(profileId, opts);
+  const effClimb = eff.effectiveMaxClimbDeg;
+  const withinLimit = slopeDeg <= maxClimb + EPS && slopeDeg <= effClimb + 1e-9;
+  const canClimb = withinLimit && (netAccel > 0 || slopeDeg <= effClimb + 1e-9) && slopeDeg > -90 && !k.overloaded;
+  const base = opts.surface && canonicalSurface(opts.surface) !== "asphalt" ? p.maxOffroadSpeedMps : p.maxRoadSpeedMps;
+  const flatNet = Math.min(drive, muLong * G) - k.rollingResistanceCoeff * surf.rollingResistanceFactor * G;
   let maxSustainableSpeedMps = 0;
   if (canClimb) {
-    const ratio = slopeDeg > 0 ? clamp(netAccel / Math.max(flatNet, EPS), 0, 1) : 1;
-    const slopeFactor = slopeDeg > 0 ? clamp(1 - slopeDeg / maxClimb, 0, 1) : 1;
-    maxSustainableSpeedMps = base * surf.gripFactor ** 0 * Math.sqrt(ratio) * (0.5 + 0.5 * slopeFactor) * (PROFILES.terrainSurfaces[surf.name]?.vehicleFactor ?? 1);
-    if (slopeDeg <= 0) maxSustainableSpeedMps = base * (PROFILES.terrainSurfaces[surf.name]?.vehicleFactor ?? 1);
+    let ratio = slopeDeg > 0 ? clamp(netAccel / Math.max(flatNet, EPS), 0, 1) : 1;
+    // если предел задан тягой/грузом, используем запас до эффективного предела
+    if (slopeDeg > 0 && ratio <= 0) ratio = clamp(1 - slopeDeg / Math.max(effClimb, EPS), 0, 1);
+    const slopeFactor = slopeDeg > 0 ? clamp(1 - slopeDeg / Math.max(effClimb, EPS), 0, 1) : 1;
+    maxSustainableSpeedMps = base * Math.sqrt(ratio) * (0.5 + 0.5 * slopeFactor) * (PROFILES.terrainSurfaces[surf.name]?.vehicleFactor ?? 1) / Math.sqrt(k.massRatio);
+    if (slopeDeg <= 0) maxSustainableSpeedMps = base * (PROFILES.terrainSurfaces[surf.name]?.vehicleFactor ?? 1) / Math.sqrt(k.massRatio);
+  }
+  let reason = "ok";
+  if (k.overloaded) reason = "overloaded";
+  else if (!canClimb && slopeDeg > 0) {
+    reason = slopeDeg > eff.tractionLimitedClimbDeg + 1e-9 && eff.tractionLimitedClimbDeg < eff.nominalMaxClimbDeg ? "insufficient_traction" : "exceeds_climb_limit";
   }
   return {
     profileId,
@@ -576,6 +610,16 @@ export function gradeability(profileId, slopeDeg, opts = {}) {
     canClimbSlope: canClimb,
     stalled: !canClimb && slopeDeg > 0,
     maxSustainableSpeedMps,
+    driveType: k.driveType,
+    surface: surf.name,
+    payloadKg: k.payloadKg,
+    loadRatio: k.loadRatio,
+    totalMassKg: k.totalMassKg,
+    overloaded: k.overloaded,
+    effectiveMaxClimbDeg: effClimb,
+    effectiveMaxSideSlopeDeg: eff.effectiveMaxSideSlopeDeg,
+    tractionLimitedClimbDeg: eff.tractionLimitedClimbDeg,
+    reason,
   };
 }
 
@@ -585,7 +629,7 @@ export function gradeability(profileId, slopeDeg, opts = {}) {
  * control: { throttle: -1..1 } либо { mode: "accelerate"|"brake"|"emergency_brake"|"coast" }, slopeDeg, surface
  */
 export function integrateVehicleMotion(profileId, state = {}, dtSec = 0, control = {}) {
-  const k = vehicleKinematics(profileId);
+  const k = vehicleKinematics(profileId, control);
   const p = profileOf(profileId);
   if (!(dtSec >= 0)) throw new RangeError("dtSec must be >= 0");
   let v = state.speedMps ?? 0;
@@ -600,16 +644,17 @@ export function integrateVehicleMotion(profileId, state = {}, dtSec = 0, control
     else { mode = "coast"; throttle = 0; }
   }
   const mag = typeof throttle === "number" ? Math.abs(throttle) : 1;
-  const vmax = (surf.name === "asphalt" ? p.maxRoadSpeedMps : p.maxOffroadSpeedMps) * (PROFILES.terrainSurfaces[surf.name]?.vehicleFactor ?? 1);
+  const vmax = ((surf.name === "asphalt" ? p.maxRoadSpeedMps : p.maxOffroadSpeedMps) * (PROFILES.terrainSurfaces[surf.name]?.vehicleFactor ?? 1)) / Math.sqrt(k.massRatio);
   const rolling = k.rollingResistanceCoeff * surf.rollingResistanceFactor * G * Math.cos(slope);
   const gravity = G * Math.sin(slope);
   const v0 = v;
   let a;
   if (mode === "accelerate") {
-    const traction = Math.min(k.accelMps2 * mag + k.rollingResistanceCoeff * G * mag, k.longitudinalGripMu * surf.gripFactor * G * Math.cos(slope));
+    const muLong = k.terrainTraction ? Math.min(k.longitudinalGripMu * surf.gripFactor, tractionMu(k, surf.name)) : k.longitudinalGripMu * surf.gripFactor;
+    const traction = Math.min((k.accelMps2 * mag + k.rollingResistanceCoeff * G * mag) / k.massRatio, muLong * G * Math.cos(slope));
     a = traction - gravity - rolling;
   } else if (mode === "brake" || mode === "emergency_brake") {
-    const b = brakingDeceleration(profileId, { slopeDeg, surface: surf.name, emergency: mode === "emergency_brake" });
+    const b = brakingDeceleration(profileId, { slopeDeg, surface: surf.name, emergency: mode === "emergency_brake", payloadKg: control.payloadKg, loadRatio: control.loadRatio });
     a = -(b.brakeEffMps2 * mag) - gravity;
   } else {
     a = -gravity - (v > 0 ? rolling : 0);
@@ -654,22 +699,163 @@ export function integrateVehicleMotion(profileId, state = {}, dtSec = 0, control
     accelerationMps2: a,
     distanceM: (state.distanceM ?? 0) + Math.max(0, dist),
     traveledM: Math.max(0, dist),
-    momentumKgMps: p.massKg * v,
+    momentumKgMps: k.totalMassKg * v,
+    payloadKg: k.payloadKg,
+    totalMassKg: k.totalMassKg,
     dtSec: t,
     mode,
   };
 }
 
 export function timeToSpeed(profileId, fromMps, toMps, opts = {}) {
-  const k = vehicleKinematics(profileId);
+  const k = vehicleKinematics(profileId, opts);
   const slope = (opts.slopeDeg ?? 0) * DEG;
   const surf = surfaceFactors(opts.surface);
   const rolling = k.rollingResistanceCoeff * surf.rollingResistanceFactor * G * Math.cos(slope);
   // согласовано с integrateVehicleMotion: на разгоне тяга компенсирует сопротивление качению
-  const a = k.accelMps2 - G * Math.sin(slope);
+  const a = k.accelMps2 / k.massRatio - G * Math.sin(slope) - (k.massRatio > 1 ? rolling * (1 - 1 / k.massRatio) : 0);
   if (toMps <= fromMps) return 0;
   if (a <= EPS) return Infinity;
   return (toMps - fromMps) / a;
+}
+
+// ---------------------------------------------------------------- груз и проходимость по уклонам
+
+const SURFACE_ALIASES = PROFILES.slopeLoadModel?.surfaceAliases ?? { road: "asphalt" };
+
+function canonicalSurface(surface) {
+  const n = surface ?? "asphalt";
+  return SURFACE_ALIASES[n] ?? n;
+}
+
+function resolveLoad(p, opts = {}) {
+  const kin = p.kinematics ?? {};
+  const maxPayloadKg = kin.maxPayloadKg ?? p.maxPayloadKg ?? 0;
+  let payloadKg = 0;
+  if (typeof opts.payloadKg === "number") payloadKg = finite(opts.payloadKg, "payloadKg");
+  else if (typeof opts.loadRatio === "number") payloadKg = finite(opts.loadRatio, "loadRatio") * maxPayloadKg;
+  if (payloadKg < 0) throw new RangeError("payloadKg must be >= 0");
+  const loadRatio = maxPayloadKg > 0 ? payloadKg / maxPayloadKg : (payloadKg > 0 ? Infinity : 0);
+  const baseMassKg = p.massKg ?? p.bodyMassKg ?? 0;
+  return {
+    baseMassKg,
+    payloadKg,
+    maxPayloadKg,
+    totalMassKg: baseMassKg + payloadKg,
+    loadRatio,
+    overloaded: payloadKg > maxPayloadKg + 1e-9,
+    massRatio: baseMassKg > 0 ? (baseMassKg + payloadKg) / baseMassKg : 1,
+  };
+}
+
+function tractionMu(kin, surface) {
+  const t = kin.terrainTraction ?? {};
+  if (typeof t[surface] === "number") return t[surface];
+  const grip = PROFILES.surfaceGrip?.[surface];
+  return (kin.longitudinalGripMu ?? 0.6) * (grip?.gripFactor ?? 1);
+}
+
+/**
+ * Эффективные параметры машины с учётом груза.
+ * opts: { payloadKg | loadRatio, surface }
+ */
+export function effectiveVehicleMass(profileId, opts = {}) {
+  const p = profileOf(profileId);
+  if (!p.kinematics) throw new RangeError("Profile has no extended kinematics: " + profileId);
+  const kin = p.kinematics;
+  const load = resolveLoad(p, opts);
+  const surface = canonicalSurface(opts.surface);
+  if (!PROFILES.surfaceGrip?.[surface]) throw new RangeError("Unknown terrain surface: " + surface);
+  const driveType = kin.driveType ?? p.driveType ?? kin.runningGear ?? "tracked";
+  const nominalClimb = kin.maxClimbDeg ?? kin.maxSlopeDeg ?? 30;
+  const nominalSide = kin.maxSideSlopeDeg ?? 25;
+  const lr = Math.min(load.loadRatio, 1.5);
+
+  // 1) номинальный предел минус штраф за груз
+  const loadClimb = nominalClimb - (kin.loadSlopePenaltyDeg ?? 3) * lr;
+  // 2) тяга: tan(theta) <= mu_surface - c_rr_surface
+  const surf = PROFILES.surfaceGrip[surface];
+  const mu = tractionMu(kin, surface);
+  const crr = (kin.rollingResistanceCoeff ?? 0.05) * (surf.rollingResistanceFactor ?? 1);
+  const tractionClimb = Math.atan(Math.max(0, mu - crr)) / DEG;
+  // 3) мощность: тяговое усилие делится на полную массу
+  const mc = nominalClimb * DEG;
+  const driveEmpty = Math.max(kin.accelMps2 ?? 1, G * Math.sin(mc) + (kin.rollingResistanceCoeff ?? 0.05) * G * Math.cos(mc));
+  const driveLoaded = driveEmpty / load.massRatio;
+  // sin(theta) + c_rr cos(theta) = drive/g  => theta = asin(d / sqrt(1+crr^2)) - atan(crr)
+  const crr0 = kin.rollingResistanceCoeff ?? 0.05;
+  const dd = Math.min(1, driveLoaded / G / Math.sqrt(1 + crr0 * crr0));
+  const powerClimb = Math.max(0, Math.asin(dd) - Math.atan(crr0)) / DEG;
+
+  let effectiveMaxClimbDeg = Math.max(0, Math.min(loadClimb, tractionClimb, powerClimb + 0.5));
+  // поперечная устойчивость: выше центр тяжести с грузом
+  const cg = kin.cgHeightM ?? 1.1;
+  const cgLoaded = cg * (1 + 0.25 * lr * (load.payloadKg / Math.max(load.baseMassKg, 1)) * 4);
+  let effectiveMaxSideSlopeDeg = Math.max(0, nominalSide - (kin.loadSideSlopePenaltyDeg ?? 4) * lr);
+  // боковое сцепление ограничивает поперечный уклон на скользком покрытии
+  const sideTraction = Math.atan(Math.max(0, mu)) / DEG;
+  effectiveMaxSideSlopeDeg = Math.min(effectiveMaxSideSlopeDeg, sideTraction);
+  if (load.overloaded) { effectiveMaxClimbDeg = 0; effectiveMaxSideSlopeDeg = 0; }
+
+  const specPower = kin.specificPowerKwPerT ?? 14;
+  return {
+    profileId,
+    driveType,
+    surface,
+    ...load,
+    nominalMaxClimbDeg: nominalClimb,
+    nominalMaxSideSlopeDeg: nominalSide,
+    loadLimitedClimbDeg: loadClimb,
+    tractionLimitedClimbDeg: tractionClimb,
+    powerLimitedClimbDeg: powerClimb,
+    tractionMu: mu,
+    effectiveMaxClimbDeg,
+    effectiveMaxSideSlopeDeg,
+    cgHeightM: cg,
+    cgHeightLoadedM: cgLoaded,
+    powerToWeightRatio: specPower * (load.baseMassKg / Math.max(load.totalMassKg, 1)),
+    specificPowerKwPerT: specPower * (load.baseMassKg / Math.max(load.totalMassKg, 1)),
+  };
+}
+
+/**
+ * Проходимость склона для машины с учётом продольного и поперечного уклона, покрытия и груза.
+ * spec: { climbDeg, sideSlopeDeg, surface, payloadKg, loadRatio }
+ */
+export function evaluateSlopePassability(profileId, spec = {}) {
+  const climbDeg = spec.climbDeg ?? spec.slopeDeg ?? 0;
+  const sideSlopeDeg = spec.sideSlopeDeg ?? 0;
+  finite(climbDeg, "climbDeg"); finite(sideSlopeDeg, "sideSlopeDeg");
+  const e = effectiveVehicleMass(profileId, spec);
+  const climbPassable = !e.overloaded && climbDeg <= e.effectiveMaxClimbDeg + 1e-9;
+  const sideSlopePassable = !e.overloaded && Math.abs(sideSlopeDeg) <= e.effectiveMaxSideSlopeDeg + 1e-9;
+  let reason = "ok";
+  if (e.overloaded) reason = "overloaded";
+  else if (!climbPassable) {
+    reason = climbDeg > e.tractionLimitedClimbDeg + 1e-9 && e.tractionLimitedClimbDeg < e.nominalMaxClimbDeg ? "insufficient_traction" : "exceeds_climb_limit";
+  } else if (!sideSlopePassable) reason = "exceeds_side_slope_limit";
+  const g = gradeability(profileId, climbDeg, spec);
+  const passable = climbPassable && sideSlopePassable && (climbDeg <= 0 || g.canClimbSlope || climbDeg <= e.effectiveMaxClimbDeg);
+  return {
+    profileId,
+    driveType: e.driveType,
+    surface: e.surface,
+    climbDeg,
+    sideSlopeDeg,
+    payloadKg: e.payloadKg,
+    loadRatio: e.loadRatio,
+    totalMassKg: e.totalMassKg,
+    overloaded: e.overloaded,
+    passable: climbPassable && sideSlopePassable,
+    canClimb: climbPassable,
+    climbPassable,
+    sideSlopePassable,
+    effectiveMaxClimbDeg: e.effectiveMaxClimbDeg,
+    effectiveMaxSideSlopeDeg: e.effectiveMaxSideSlopeDeg,
+    tractionLimitedClimbDeg: e.tractionLimitedClimbDeg,
+    maxSpeedMps: climbPassable && sideSlopePassable ? g.maxSustainableSpeedMps : 0,
+    reason: passable || reason !== "ok" ? reason : reason,
+  };
 }
 
 // ---------------------------------------------------------------- опорные точки Гостомеля (AO, 36UUB)
