@@ -275,16 +275,37 @@ function run() {
     s.tccc = { version: 1, casualty: { id: "a", minute: 0, wounds: [{ id: "a_w1", severity: "severe", location: "leg", bleedingControlled: false }],
       bloodLoss: 0.3, shock: 0.2, alive: true, diedAtMin: null, deathCause: null, evacuated: false, evacuatedAtMin: null, evacOutcome: null,
       ifakUsesRemaining: 1, partialAssist: {}, aidEvents: [] }, casevac: null };
+    const s0tccc = JSON.parse(JSON.stringify(s.tccc));
     const { state } = scenario({ soldiers: [s], speed: 10 });
     C.requestCasevac(state, { unitId: "sq1", soldierIds: ["a"], pickupPos: { x: 3000, y: 0 } });
     C.stepCasevacShuttleTurn(state, { rng: createRng(4) });
     assert(s.tccc.casualty.minute >= 5, "минута таймлайна растёт");
     assert(s.tccc.casualty.bloodLoss >= 0.3, "кровопотеря не уменьшается");
     for (let t = 0; t < 60 && !state.delivered.length; t++) C.stepCasevacShuttleTurn(state, { rng: createRng(4) });
-    assert(state.delivered.length === 1, "раненый доставлен на стабпункт");
-    assertEqual(s.evacuated, true);
+    // Без помощи тяжёлый может погибнуть в пути — это допустимый исход; доставка проверяется быстрой машиной ниже.
+    assert(state.delivered.length + state.lost.length === 1, "раненый либо доставлен, либо погиб в ожидании");
     assertEqual(s.combatCapable, false);
     assert(s.statuses.casualtyStatus !== "healthy");
+    if (state.delivered.length) assertEqual(s.evacuated, true);
+    else assertEqual(state.lost[0].reason, "died_waiting");
+
+    const fast = soldier("f", "severe", 0);
+    fast.tccc = JSON.parse(JSON.stringify(s0tccc));
+    const sp2 = C.createStabilizationPoint({ id: "stab1", side: "blue", pos: { x: 0, y: 0 } });
+    const v2 = C.createMedevacVehicle({ id: "med1", side: "blue", pos: { x: 0, y: 0 }, homeStabPointId: "stab1", maxSpeedKmh: 60 });
+    const st2 = C.createCasevacShuttleState({ stabPoints: [sp2], vehicles: [v2], units: [{ id: "sq1", side: "blue", soldiers: [fast] }] });
+    C.requestCasevac(st2, { unitId: "sq1", soldierIds: ["f"], pickupPos: { x: 1500, y: 0 } });
+    for (let t = 0; t < 40 && !st2.delivered.length && !st2.lost.length; t++) C.stepCasevacShuttleTurn(st2, { rng: createRng(4) });
+    assertEqual(st2.delivered.length, 1, "быстрая машина доставляет тяжёлого");
+    assertEqual(fast.evacuated, true);
+    // исход выживания при эвакуации разыгрывается таймлайном TCCC; в любом случае исцеления нет
+    assert(["stabilized_at_stab", "evacuated_died"].includes(st2.delivered[0].status));
+    assertEqual(fast.stabilizedAtStab, st2.delivered[0].survived);
+    assertEqual(st2.delivered[0].healed, false);
+    assertEqual(fast.combatCapable, false);
+    assertEqual(fast.statuses.woundLevel, "severe", "тяжесть сохраняется — без исцеления");
+    assert(fast.statuses.casualtyStatus !== "healthy");
+    assertEqual(fast.tccc.casualty.evacuated, true);
   });
 
   suite("Гигиена");
