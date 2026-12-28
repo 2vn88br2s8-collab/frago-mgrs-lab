@@ -17,6 +17,8 @@ import {
   planManeuverRoute,
   stepUnitAlongRoute,
   updateSoldiersWorldPositions,
+  isSoldierAlive,
+  worldPoint,
 } from "./maneuver_modes.js";
 import { computeLineOfSight } from "./physical_los.js";
 import { generatePlatoon, refreshSoldierMedicalState } from "./soldier_model.js";
@@ -70,6 +72,7 @@ import {
   createHostomelTerrainEnv,
   buildCombatEnvironmentForSquads,
   coverAt,
+  toAoGrid,
 } from "./terrain_dem.js";
 import {
   createIntelState,
@@ -3970,7 +3973,9 @@ export function getUnitCombatStatus(state, unitId) {
       } else {
         const uClone = deepClone(u);
         const targetClone = deepClone(target);
-        ensureStatusSoldierPositions(uClone, targetClone);
+        if (state?.useTerrainDem !== false) {
+          try { ensureStatusSoldierPositions(uClone, targetClone); } catch { /* ignore */ }
+        }
         const ctx = {
           turn: state.turn,
           turnDurationMin: state.turnDurationMin,
@@ -4143,57 +4148,60 @@ export function buildTurnSummary(state, report, side) {
 }
 
 
-function hasLatLon(p) {
-  return Boolean(p && typeof p === "object" && typeof p.lat === "number" && Number.isFinite(p.lat) && typeof p.lon === "number" && Number.isFinite(p.lon));
+const STATUS_AO_DEG = Math.PI / 180;
+const STATUS_AO_ZONE = 36;
+const STATUS_AO_HEMI = "N";
+
+function statusLivingSoldiers(unit) {
+  return (unit?.soldiers ?? []).filter((s) => s && isSoldierAlive(s) && s.evacuated !== true);
 }
 
-function normalizeSoldierWorldPos(s) {
+function statusHasWorldPos(s) {
   const p = s?.combatPosition ?? s?.position;
-  if (!p || typeof p !== "object") return false;
-  if (hasLatLon(p)) {
-    if (!hasLatLon(s.position)) s.position = { ...(s.position || {}), lat: p.lat, lon: p.lon };
-    return true;
-  }
-  try {
-    const d = describePosition(p);
-    if (d && Number.isFinite(d.lat) && Number.isFinite(d.lon)) {
-      const wp = { lat: d.lat, lon: d.lon };
-      s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
-      if (s.combatPosition && typeof s.combatPosition === "object") s.combatPosition = { ...s.combatPosition, ...wp };
-      return true;
-    }
-  } catch { /* ignore */ }
-  return false;
+  if (!p) return false;
+  if (typeof p === "string") return true;
+  if (typeof p !== "object") return false;
+  return typeof p.mgrs === "string" || (typeof p.lat === "number" && typeof p.lon === "number") || !!p.utm
+    || typeof p.eastingM === "number" || typeof p.easting === "number";
 }
 
-function ensureUnitFormationForStatus(unit, bearingDeg, defaultFormation) {
-  const living = (unit?.soldiers || []).filter((s) => s && !soldierDead(s));
+function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
+  const living = statusLivingSoldiers(unit);
   if (!living.length) return;
-  let allHave = true;
-  for (const s of living) {
-    if (!normalizeSoldierWorldPos(s)) allHave = false;
+  if (living.every(statusHasWorldPos)) {
+    for (const s of living) {
+      const p = s.combatPosition ?? s.position;
+      const g = toAoGrid(p);
+      const wp = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+      if (s.position && typeof s.position === "object") s.position = { ...s.position, ...wp };
+      else s.position = { ...wp };
+      if (s.combatPosition && typeof s.combatPosition === "object" && !(typeof s.combatPosition.lat === "number")) {
+        s.combatPosition = { ...s.combatPosition, ...wp };
+      }
+    }
+    return;
   }
-  if (allHave) return;
-  try {
-    updateSoldiersWorldPositions(unit, bearingDeg, unit?.formation ?? defaultFormation);
-  } catch { /* ignore */ }
-  const anchor = posOf(unit?.position);
+  updateSoldiersWorldPositions(unit, bearingDeg, formation);
   for (const s of living) {
-    if (!normalizeSoldierWorldPos(s) && anchor) {
-      s.position = { lat: anchor.lat, lon: anchor.lon };
+    if (!statusHasWorldPos(s)) {
+      const g = toAoGrid(unit.position ?? unit);
+      s.position = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+    } else {
+      const g = toAoGrid(s.combatPosition ?? s.position);
+      const wp = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+      s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
     }
   }
 }
 
 function ensureStatusSoldierPositions(attacker, defender) {
-  const aPos = posOf(attacker?.position);
-  const bPos = posOf(defender?.position);
-  let brgAD = 0;
-  if (aPos && bPos) {
-    const de = (bPos.eastingM ?? 0) - (aPos.eastingM ?? 0);
-    const dn = (bPos.northingM ?? 0) - (aPos.northingM ?? 0);
-    if (de !== 0 || dn !== 0) brgAD = ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
-  }
-  ensureUnitFormationForStatus(attacker, brgAD, "offense");
-  ensureUnitFormationForStatus(defender, (brgAD + 180) % 360, "defense");
+  const brgAD = (() => {
+    try {
+      const a = toAoGrid(attacker.position ?? attacker);
+      const b = toAoGrid(defender.position ?? defender);
+      return (Math.atan2(b.e - a.e, b.n - a.n) / STATUS_AO_DEG + 360) % 360;
+    } catch { return 0; }
+  })();
+  ensureUnitWorldPositionsForStatus(attacker, brgAD, attacker?.formation ?? "offense");
+  ensureUnitWorldPositionsForStatus(defender, (brgAD + 180) % 360, defender?.formation ?? "defense");
 }

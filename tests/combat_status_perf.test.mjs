@@ -54,14 +54,16 @@ function referenceFullEnvEngage(state, unitId, targetId) {
     (Array.isArray(state.scene?.obstacles) && state.scene.obstacles.length > 0) ||
     (Array.isArray(state.scene?.losObstacles) && state.scene.losObstacles.length > 0)
   );
-  const demEnv = buildCombatEnvironmentForSquads(uClone, tClone, terrainEnv, state.engineering, {
-    smokeClouds,
-    includeReturnFire: true,
-  });
-  const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
-  if (Object.keys(mergedCover).length > 0) ctx.coverBySoldierId = mergedCover;
-  if (!hasCustomObstacles && demEnv.losByPair) {
-    ctx.losByPair = { ...demEnv.losByPair, ...(state.losByPair || {}) };
+  if (state?.useTerrainDem !== false) {
+    const demEnv = buildCombatEnvironmentForSquads(uClone, tClone, terrainEnv, state.engineering, {
+      smokeClouds,
+      includeReturnFire: true,
+    });
+    const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
+    if (Object.keys(mergedCover).length > 0) ctx.coverBySoldierId = mergedCover;
+    if (!hasCustomObstacles && demEnv.losByPair) {
+      ctx.losByPair = { ...demEnv.losByPair, ...(state.losByPair || {}) };
+    }
   }
   return canSquadEngage(uClone, tClone, ctx);
 }
@@ -189,4 +191,65 @@ test("4. Без координат у бойцов: сохраняется ра�
   });
   for (const u of stEdge.units) for (const s of u.soldiers) { delete s.position; delete s.combatPosition; }
   assertStatusMatchesReference(stEdge, "z1", "r1", "без координат на границе дальности");
+});
+
+test("5. Диагональный пеленг (45°), не-lat/lon позиции бойцов (MGRS-строка, AO-grid, combatPosition) и useTerrainDem: false", () => {
+  // 5a. Диагональный пеленг (NE ~45°) без координат у бойцов, включая эвакуированного бойца
+  const posZ = { ...ANCHOR };
+  const posRDiag = offsetMeters(ANCHOR, 180, 180);
+  const stDiag = TE.createGameState({
+    seed: 3107,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-Диаг", side: "zsu", formation: "offense", position: posZ, soldiers: makeSquad("zsu", posZ, 13, "z1", false), detectedEnemyIds: ["r1"] },
+      { id: "r1", name: "РФ-Диаг", side: "rf", formation: "defense", position: posRDiag, soldiers: makeSquad("rf", posRDiag, 14, "r1", false), holdFire: true },
+    ],
+  });
+  for (const u of stDiag.units) for (const s of u.soldiers) { delete s.position; delete s.combatPosition; }
+  stDiag.units[0].soldiers[0].evacuated = true;
+  assertStatusMatchesReference(stDiag, "z1", "r1", "диагональный пеленг без координат");
+
+  // 5b. Не-lat/lon позиции бойцов: MGRS-строка, AO-grid { easting, northing } и combatPosition (ближе к цели, чем position)
+  const posR = offsetMeters(ANCHOR, 1400, 0);
+  const nearPos = offsetMeters(ANCHOR, 1150, 0);
+  const nearDesc = describePosition(nearPos);
+  const stNonLatLon = TE.createGameState({
+    seed: 3108,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-Grid", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 15, "z1"), detectedEnemyIds: ["r1"] },
+      { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 16, "r1"), holdFire: true },
+    ],
+  });
+  // Ставим разные не-lat/lon форматы: MGRS-строку, AO-grid { easting, northing } и combatPosition
+  stNonLatLon.units[0].soldiers[0].position = nearDesc.mgrs;
+  stNonLatLon.units[0].soldiers[1].position = { easting: nearDesc.utm.eastingM, northing: nearDesc.utm.northingM };
+  stNonLatLon.units[0].soldiers[2].position = { ...posZ };
+  stNonLatLon.units[0].soldiers[2].combatPosition = { easting: nearDesc.utm.eastingM, northing: nearDesc.utm.northingM };
+  for (let i = 3; i < stNonLatLon.units[0].soldiers.length; i++) {
+    stNonLatLon.units[0].soldiers[i].position = describePosition(posZ).mgrs;
+  }
+  const resNonLatLon = TE.getUnitCombatStatus(stNonLatLon, "z1");
+  assert.equal(resNonLatLon.fire.canFire, true, "бойцы с MGRS/AO-grid/combatPosition на 250 м могут вести огонь");
+  assertStatusMatchesReference(stNonLatLon, "z1", "r1", "не-lat/lon позиции (MGRS/AO-grid/combatPosition)");
+
+  // 5c. useTerrainDem: false — расстановка пропускается так же, как в старом пути (боец с combatPosition без lat/lon не переписывает position)
+  const stNoDem = TE.createGameState({
+    seed: 3109,
+    aiEnabled: false,
+    useTerrainDem: false,
+    units: [
+      { id: "z1", name: "ЗСУ-NoDEM", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 17, "z1"), detectedEnemyIds: ["r1"] },
+      { id: "r1", name: "РФ-NoDEM", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 18, "r1"), holdFire: true },
+    ],
+  });
+  // Все бойцы стоят далеко (750 м > дальности ak74), но имеют combatPosition ближе (500 м):
+  // при useTerrainDem: false ensureWorldPositions НЕ запускался, поэтому combatPosition не переписывал position -> вне дальности!
+  for (const s of stNoDem.units[0].soldiers) {
+    s.position = { ...posZ };
+    s.combatPosition = { easting: nearDesc.utm.eastingM, northing: nearDesc.utm.northingM };
+  }
+  const resNoDem = TE.getUnitCombatStatus(stNoDem, "z1");
+  assert.equal(resNoDem.fire.canFire, false, "при useTerrainDem: false расстановка пропускается так же, как в эталоне");
+  assertStatusMatchesReference(stNoDem, "z1", "r1", "useTerrainDem: false");
 });
