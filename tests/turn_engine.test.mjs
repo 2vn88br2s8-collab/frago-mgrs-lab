@@ -809,7 +809,7 @@ test("Статическая проверка: без DOM, без Math.random, �
   assert.ok(!/from\s+["']node:/.test(src), "модуль не должен зависеть от node:* напрямую");
 });
 
-// ------------------------------------------------------------------ Интеграция CMO (Блоки 1, 3, 4, 5)
+// ------------------------------------------------------------------ Связь, доктрина, инициатива и повреждения техники
 
 import { captureEnemyRadio } from "../src/captured_radio.js";
 import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
@@ -821,7 +821,7 @@ function aliveNow(unit) {
   return unit.soldiers.filter((s) => s.alive !== false && s.statuses?.casualtyStatus !== "dead").length;
 }
 
-test("CMO Блок 3: NOCOMM замораживает unit.knownState, контакты/BDA копятся в офлайн-буфере и выгружаются при восстановлении связи", () => {
+test("Связь и донесения: NOCOMM замораживает unit.knownState, контакты/BDA копятся в офлайн-буфере и выгружаются при восстановлении связи", () => {
   const st = TE.createGameState({
     seed: 5,
     units: contactUnits(),
@@ -865,10 +865,10 @@ test("CMO Блок 3: NOCOMM замораживает unit.knownState, конт�
   assert.equal(z.knownState.lastReportTurn, rep.turn);
   assert.equal(z.knownState.aliveCount, aliveNow(z), "после восстановления связи доклад отражает фактическую численность");
   assert.ok(rep.logEntries.some((l) => /офлайн-буфера передано в общую разведку/.test(l.text)), "русская запись о выгрузке буфера");
-  assert.ok(rep.commsCmo && rep.commsCmo.units.some((x) => x.unitId === "z1" && x.flushed === buffered));
+  assert.ok(rep.commsState && rep.commsState.units.some((x) => x.unitId === "z1" && x.flushed === buffered));
 });
 
-test("CMO Блок 3: NOGNSS при глушении GNSS средствами РЭБ", () => {
+test("Связь и РЭБ: NOGNSS при глушении GNSS средствами РЭБ", () => {
   const st = TE.createGameState({ seed: 5, units: isolatedUnits(), aiEnabled: false, ewJammers: [{ id: "j1", typeId: "r340rp_pole21", side: "rf", position: { ...ANCHOR } }] });
   TE.resolveTurn(st);
   assert.equal(st.units[0].nognss, true);
@@ -879,7 +879,7 @@ test("CMO Блок 3: NOGNSS при глушении GNSS средствами �
   assert.equal(clean.units[0].nocomm, false);
 });
 
-test("CMO Блок 3: трофейная рация — прослушка пока активна, проверки командира и kill-switch, прекращение после блокировки", () => {
+test("Связь и разведка: трофейная рация — прослушка пока активна, проверки командира и kill-switch, прекращение после блокировки", () => {
   const run = (model) => {
     const st = TE.createGameState({ seed: 5, units: contactUnits(), aiEnabled: false });
     st.units[0].holdFire = true;
@@ -917,7 +917,7 @@ test("CMO Блок 3: трофейная рация — прослушка по�
   assert.ok(killA.turn < killT.turn, "«Арахис» блокируется быстрее коммерческой TYT");
 });
 
-test("CMO Блок 1: OODA-инициатива — быстрее реагирующее подразделение открывает огонь первым", () => {
+test("Инициатива OODA: быстрее реагирующее подразделение открывает огонь первым", () => {
   const st = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
   st.useOodaInitiative = true;
   st.units[1].oodaCtx = { baseOodaSec: 4 };
@@ -937,7 +937,7 @@ test("CMO Блок 1: OODA-инициатива — быстрее реагир�
   assert.ok(rb.engagements.every((x) => x.ooda === undefined), "без запроса OODA поведение прежнее");
 });
 
-test("CMO Блок 4: weapons_hold блокирует самостоятельный огонь без прямого приказа", () => {
+test("Доктрина и ROE: weapons_hold блокирует самостоятельный огонь без прямого приказа", () => {
   const st = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
   st.units[0].doctrine = { roe: "weapons_hold" };
   st.units[1].doctrine = { roe: "weapons_hold" };
@@ -954,14 +954,14 @@ test("CMO Блок 4: weapons_hold блокирует самостоятельн
   assert.ok(fired, "по прямому приказу огонь разрешён");
 });
 
-test("CMO Блок 4: EMCON даёт NOCOMM с причиной emcon и автоматически снимается под огнём", () => {
+test("Доктрина и радиомолчание: EMCON даёт NOCOMM с причиной emcon и автоматически снимается под огнём", () => {
   const st = TE.createGameState({ seed: 17, units: contactUnits(), aiEnabled: false });
   st.doctrines = { zsu: { emcon: { radio: false } } };
   const rep = TE.resolveTurn(st);
   const z = st.units[0];
-  const cmo = rep.commsCmo.units.find((x) => x.unitId === "z1");
-  assert.equal(cmo.nocomm, true);
-  assert.equal(cmo.nocommReason, "emcon");
+  const cs = rep.commsState.units.find((x) => x.unitId === "z1");
+  assert.equal(cs.nocomm, true);
+  assert.equal(cs.nocommReason, "emcon");
   assert.equal(st.units[1].nocomm, false, "у РФ EMCON не задан");
   assert.ok(rep.engagements.length >= 1, "огневой контакт состоялся");
   assert.equal(z.underFireThisTurn, true);
@@ -969,8 +969,8 @@ test("CMO Блок 4: EMCON даёт NOCOMM с причиной emcon и авт�
   assert.equal(z.emconState.radioActive, true);
   assert.ok(st.log.some((l) => l.category === "EMCON" && /Авто-снятие EMCON под огнём/.test(l.text)));
   const rep2 = TE.resolveTurn(st);
-  const cmo2 = rep2.commsCmo.units.find((x) => x.unitId === "z1");
-  assert.equal(cmo2.nocomm, false, "после снятия EMCON связь снова есть");
+  const cs2 = rep2.commsState.units.find((x) => x.unitId === "z1");
+  assert.equal(cs2.nocomm, false, "после снятия EMCON связь снова есть");
 
   // Без огневого контакта радиомолчание сохраняется.
   const quiet = TE.createGameState({ seed: 17, units: isolatedUnits(), aiEnabled: false });
@@ -981,7 +981,7 @@ test("CMO Блок 4: EMCON даёт NOCOMM с причиной emcon и авт�
   assert.equal(quiet.units[0].nocommReason, "emcon");
 });
 
-test("CMO Блок 5: вторичный пожар техники шагает каждый ход детерминированно с русским журналом", () => {
+test("Повреждения и пожар техники: вторичный пожар техники шагает каждый ход детерминированно с русским журналом", () => {
   const mk = () => {
     const st = TE.createGameState({ seed: 17, units: isolatedUnits(), aiEnabled: false });
     st.units[0].damageState = createVehicleDamageState({ id: "bmp1", name: "БМП-1", hullHp: 60, fire: { active: true, intensity: 60 } });
@@ -1013,7 +1013,7 @@ test("CMO Блок 5: вторичный пожар техники шагает 
   assert.ok(d.log.some((l) => /уничтожена пожаром/.test(l.text)));
 });
 
-test("CMO: JSON round-trip состояния с интеграционными полями", () => {
+test("Сериализация: JSON round-trip состояния с интеграционными полями", () => {
   const st = TE.createGameState({ seed: 9, units: contactUnits(), aiEnabled: false, hq: [{ id: "hq_z", side: "zsu", position: { lat: HQ_FAR.lat, lon: HQ_FAR.lon } }] });
   st.doctrines = { rf: { roe: "weapons_tight" } };
   TE.resolveTurn(st);

@@ -1244,7 +1244,7 @@ function missionGnssOptions(mission, opts = {}) {
 }
 
 
-// ------------------------------------------------------------------ Блок 8.6: пристрелка по наблюдаемым разрывам («Walking the Guns»)
+// ------------------------------------------------------------------ Пристрелка по наблюдаемым разрывам
 
 export const WALKING_GUNS = Object.freeze({ shrinkPerSalvo: 0.72, floorFraction: 0.35, minFloorM: 4, shiftThresholdM: 150 });
 

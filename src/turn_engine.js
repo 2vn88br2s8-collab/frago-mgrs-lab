@@ -1307,7 +1307,7 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
 
 // ------------------------------------------------------------------ фазы хода
 
-// ------------------------------------------------------------------ Интеграция CMO: доктрина / ROE / EMCON, NOCOMM, трофейные рации, пожар техники
+// ------------------------------------------------------------------ Связь и доктрина: ROE / EMCON, NOCOMM, трофейные рации, пожар техники
 
 const NOCOMM_REASON_RU = Object.freeze({ ew: "подавление средствами РЭБ", terrain: "радиотень / рельеф", range: "выход за пределы дальности связи", emcon: "режим радиомолчания (EMCON)" });
 
@@ -1519,7 +1519,7 @@ function stepCapturedRadios(state, sink) {
 }
 
 /** Фаза 1 (дополнение): EMCON, NOCOMM / NOGNSS, knownState «последний доклад», выгрузка офлайн-буфера, трофейные рации. */
-function integrateCommsCmo(state, sink) {
+function integrateCommsState(state, sink) {
   const summary = { units: [], capturedRadios: [] };
   for (const u of state.units || []) {
     if (!u || !unitAlive(u)) continue;
@@ -1797,9 +1797,9 @@ function phaseComms(state, sink, terrainEnv) {
     // Безопасный пропуск при неполных тестовых объектах.
   }
 
-  // Интеграция CMO: EMCON, NOCOMM / NOGNSS, «последний доклад», офлайн-буфер, трофейные рации.
+  // Связь и донесения: EMCON, NOCOMM / NOGNSS, «последний доклад», офлайн-буфер, трофейные рации.
   try {
-    state.lastCommsCmo = integrateCommsCmo(state, sink);
+    state.lastCommsState = integrateCommsState(state, sink);
   } catch {
     // Безопасный пропуск.
   }
@@ -3313,7 +3313,7 @@ export function resolveTurn(state, options = {}) {
     sopDecisions: state.sopDecisions,
     engineering: state.lastEngineeringTurn ?? null,
     detectionMeta: state.lastDetectionMeta ?? null,
-    commsCmo: state.lastCommsCmo ?? null,
+    commsState: state.lastCommsState ?? null,
     capturedRadioIntel: state.lastCapturedRadioIntel ?? null,
     sideIntel: state.sideIntel ?? null,
     unitEntities: state.unitEntities,
