@@ -5,7 +5,6 @@ import { createGameState, resolveTurn } from "../src/turn_engine.js";
 import { offsetMeters, distanceMeters } from "../src/mgrs.js";
 import { createSoldier } from "../src/soldier_model.js";
 
-const POKROVSK = "37U DQ 00000 00000";
 function anchor() {
   try { return offsetMeters("37UDQ1000010000", 0, 0).mgrs; } catch { return offsetMeters("36UUB0129709498", 0, 0).mgrs; }
 }
@@ -190,15 +189,42 @@ test("места устойчивы после потери одного отр�
   const plan = planAiTurn(s, "rf", { view: { detectedEnemies: [], friendlyUnits: own() }, task: task("attack") });
   applyAiOrders(s, plan);
   const slots = new Map(own().map((u) => [u.id, JSON.stringify(u.aiTaskSlot)]));
-  const goals = new Map(plan.orders.map((o) => [o.unitId, JSON.stringify(goalOf(o))]));
+  const goals = new Map(plan.orders.map((o) => [o.unitId, goalOf(o)]));
   s.units = s.units.filter((u) => u.id !== "rf_3");
   const plan2 = planAiTurn(s, "rf", { view: { detectedEnemies: [], friendlyUnits: own() }, task: task("attack") });
   for (const o of plan2.orders) {
     if (!goals.has(o.unitId)) continue;
     const u = s.units.find((x) => x.id === o.unitId);
     assert(JSON.stringify(u.aiTaskSlot) === slots.get(o.unitId), "место сохранено " + o.unitId);
+    assert(goalOf(o) && distanceMeters(goalOf(o), goals.get(o.unitId)) < 1, "цель маршрута прежняя " + o.unitId);
   }
   assert(plan2.orders.length === 9);
+});
+
+test("после контакта наступающий не останавливается режимом ожидания", () => {
+  const s = battle("rf", 6);
+  const own = s.units.filter((u) => u.side === "rf");
+  const contact = { id: "C-2", contactId: "C-2", contactLevel: "detected", position: at(0, 0) };
+  const plan = planAiTurn(s, "rf", { view: { detectedEnemies: [contact], friendlyUnits: own }, task: task("attack") });
+  const moving = plan.orders.filter((o) => goalOf(o));
+  assert(moving.length === 6, "все продолжают выдвижение");
+  assert(moving.every((o) => o.maneuverMode !== "contact"), "нет режима с остановкой при контакте");
+});
+
+test("обеспечение обороны остаётся в районе и держит своё место", () => {
+  const s = battle("zsu", 6);
+  const own = s.units.filter((u) => u.side === "zsu");
+  own[0].structureRole = "mortar";
+  own[0].sectorBearingDeg = 90;
+  s.controllers = { zsu: "ai", rf: "ai" };
+  const opts = () => ({ view: { detectedEnemies: [], friendlyUnits: own }, task: task("defense") });
+  const plan = planAiTurn(s, "zsu", opts());
+  const g1 = goalOf(plan.orders.find((o) => o.unitId === own[0].id));
+  assert(g1 && distanceMeters(g1, at(0, 0)) <= 300, "место обеспечения внутри района");
+  applyAiOrders(s, plan);
+  for (const u of own.slice(1)) u.position = at(0, 200);
+  const g2 = goalOf(planAiTurn(s, "zsu", opts()).orders.find((o) => o.unitId === own[0].id));
+  assert(g2 && distanceMeters(g1, g2) < 1, "место обеспечения не сместилось");
 });
 
 const sum = summarize();

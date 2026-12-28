@@ -6,9 +6,9 @@
   "arriveSlotM": 35,
   "reuseRouteGoalM": 40,
   "attackAdvanceMode": "fast",
-  "attackContactMode": "contact",
+  "attackContactMode": "assault",
   "attackAssaultMode": "assault",
-  "defenseMoveMode": "contact",
+  "defenseMoveMode": "fast",
   "defenseFarMode": "fast",
   "defenseFarDistanceM": 800,
   "defaultAreaRadiusM": 300,
@@ -20,5 +20,18 @@
   "unreachableRetryLimit": 4,
   "unreachableOffsetM": 30,
   "slotNudgeM": 20,
+  "supportMoveMode": "fast",
+  "supportRoles": [
+    "hq",
+    "staff",
+    "mortar",
+    "artillery",
+    "indirect",
+    "logistics",
+    "maintenance",
+    "medical",
+    "signal",
+    "supply"
+  ],
   "tag": "допущение"
 }

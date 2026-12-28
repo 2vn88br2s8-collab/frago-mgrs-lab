@@ -1038,7 +1038,23 @@ function rawRoleOf(state, unit) {
 }
 
 function isSupportRole(role) {
-  return /^(hq|mortar|fire_support|artillery|logistics|medical|signal|supply)/.test(role) || /штаб|мином|тыл|медиц|связ/.test(role);
+  const list = Array.isArray(AI_TASK_RULES.supportRoles) ? AI_TASK_RULES.supportRoles : [];
+  return list.some((r) => role === r || role.startsWith(r + "_")) || /штаб|мином|тыл|медиц|связ/.test(role);
+}
+
+/** Устойчивое направление тыла стороны: по сектору развёртывания, иначе от района к своим. */
+function taskRearBearing(state, unit, area, ownCentroid) {
+  const raw = rawUnitOf(state, unit.id);
+  const saved = raw?.aiTaskSlot;
+  if (saved && String(saved.areaId) === String(area.id) && Number.isFinite(saved.rearDeg)) return saved.rearDeg;
+  if (raw && Number.isFinite(raw.sectorBearingDeg)) return (raw.sectorBearingDeg + 180) % 360;
+  if (ownCentroid && dist(ownCentroid, area.center) > 30) return azimuthDeg(area.center, ownCentroid);
+  return null;
+}
+
+function clampInsideArea(p, area) {
+  const r = (area.radiusM ?? 300) * (AI_TASK_RULES.slotRadiusFraction ?? 0.8);
+  return dist(p, area.center) > r ? pointAlong(area.center, azimuthDeg(area.center, p), r) : p;
 }
 
 function taskWaypointRoute(goal, mode, turn, extra = {}) {
@@ -1061,7 +1077,8 @@ function adjustUnreachable(state, unit, goal, area) {
   if (!r || !r.taskGoal) return { goal, tries: 0 };
   const prevGoal = posOf(r.taskGoal);
   if (!prevGoal || dist(prevGoal, goal) > (AI_TASK_RULES.reuseRouteGoalM ?? 40) * 3) return { goal, tries: 0 };
-  const failed = r.maneuverRoute === undefined || r.maneuverRoute === null;
+  // Путь строится в фазе движения, поэтому неудачей считается только маршрут прошлого хода.
+  const failed = (r.maneuverRoute === undefined || r.maneuverRoute === null) && Number.isFinite(r.assignedTurn) && r.assignedTurn < (state?.turn ?? 0);
   const tries = Number.isInteger(r.taskRouteTries) ? r.taskRouteTries : 0;
   if (!failed || tries >= (AI_TASK_RULES.unreachableRetryLimit ?? 4)) return { goal, tries };
   const off = (AI_TASK_RULES.unreachableOffsetM ?? 30) * (tries + 1);
@@ -1173,16 +1190,16 @@ function planAiTaskTurn(state, g, options, task) {
     const assigned = slotMap.get(unit.id);
     let slot = assigned?.point ?? area.center;
     const support = isSupportRole(rawRoleOf(state, unit));
-    if (support && ownCentroid && dist(ownCentroid, area.center) > 30) {
-      const backAz = azimuthDeg(area.center, ownCentroid);
-      const trail = AI_TASK_RULES.supportTrailM ?? 250;
-      slot = pointAlong(slot, backAz, trail);
+    const rearDeg = support ? taskRearBearing(state, unit, area, ownCentroid) : null;
+    if (rearDeg !== null) {
+      slot = pointAlong(slot, rearDeg, AI_TASK_RULES.supportTrailM ?? 250);
+      if (type === "defense") slot = clampInsideArea(slot, area);
     }
-    base.taskSlot = assigned ? { areaId: area.id, index: assigned.index } : null;
+    base.taskSlot = assigned ? { areaId: area.id, index: assigned.index, ...(rearDeg !== null ? { rearDeg: r1(rearDeg) } : {}) } : null;
     const fire = knownFireTarget(view, unit);
     const contact = relevantContact(view, unit, area);
     const dSlot = dist(unit.position, slot);
-    const inside = dist(unit.position, area.center) <= (area.radiusM ?? 300) + (support ? (AI_TASK_RULES.supportTrailM ?? 250) : 0);
+    const inside = dist(unit.position, area.center) <= (area.radiusM ?? 300);
     const atSlot = dSlot <= arrive;
 
     if (type === "defense" && inside && atSlot) {
@@ -1216,11 +1233,15 @@ function planAiTaskTurn(state, g, options, task) {
       if (fire) mode = AI_TASK_RULES.attackAssaultMode ?? "assault";
       else if (contact) mode = AI_TASK_RULES.attackContactMode ?? "contact";
       else mode = AI_TASK_RULES.attackAdvanceMode ?? "fast";
-      if (support && !fire) mode = AI_TASK_RULES.attackContactMode ?? "contact";
+      if (support) mode = AI_TASK_RULES.supportMoveMode ?? "fast";
     } else {
       mode = dist(unit.position, area.center) > (AI_TASK_RULES.defenseFarDistanceM ?? 800)
         ? (AI_TASK_RULES.defenseFarMode ?? "fast")
-        : (AI_TASK_RULES.defenseMoveMode ?? "contact");
+        : (AI_TASK_RULES.defenseMoveMode ?? "fast");
+    }
+    // Режим с остановкой при контакте не даёт дойти до своего места в районе.
+    if (MANEUVER_MODES[mode]?.haltOnContact && (contact || fire || (unit.detectedEnemyIds || []).length)) {
+      mode = type === "attack" && !support ? (AI_TASK_RULES.attackAssaultMode ?? "assault") : (AI_TASK_RULES.supportMoveMode ?? "fast");
     }
 
     const existing = unit.route;
@@ -1619,6 +1640,10 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
         if (!Array.isArray(route.waypoints) || !route.waypoints.length) route.waypoints = [deepClone(route.taskGoal)];
         route.waypoints = route.waypoints.map((p) => posOf(p)).filter(Boolean);
         route.maneuverMode = o.maneuverMode ?? route.maneuverMode ?? unit.maneuverMode;
+        if (route.maneuverRoute && route.maneuverRoute.mode && route.maneuverRoute.mode !== route.maneuverMode) {
+          // Путь тот же, меняется только режим движения по нему.
+          route.maneuverRoute.mode = route.maneuverMode;
+        }
         if (!route.maneuverRoute) {
           route.points = Array.isArray(route.points) ? route.points : [];
           route.waypointsReached = 0;
@@ -1636,7 +1661,7 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
         unit.etaTurns = 0;
       }
     }
-    if (taskOrder && o.taskSlot && Number.isInteger(o.taskSlot.index)) unit.aiTaskSlot = { areaId: o.taskSlot.areaId ?? null, index: o.taskSlot.index };
+    if (taskOrder && o.taskSlot && Number.isInteger(o.taskSlot.index)) unit.aiTaskSlot = { areaId: o.taskSlot.areaId ?? null, index: o.taskSlot.index, ...(Number.isFinite(o.taskSlot.rearDeg) ? { rearDeg: o.taskSlot.rearDeg } : {}) };
     unit.order = {
       maneuverMode: unit.maneuverMode,
       tacticalAction: unit.tacticalAction ?? null,
