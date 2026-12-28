@@ -1040,7 +1040,10 @@ export function drawEngineeringOnCanvas(ctx, input, options = {}) {
     ? input
     : buildEngineeringOverlaySpec(input, options);
   if (!ctx) return spec;
-  for (const item of spec.items) {
+  const toneOverride = options && options.sideTones && typeof options.sideTones === "object";
+  for (const src of spec.items) {
+    // готовая спецификация могла быть построена без sideTones — оттенок из options применяется при отрисовке
+    const item = toneOverride ? { ...src, color: sideColorsFor(src.side, options).stroke, fill: sideColorsFor(src.side, options).fill } : src;
     const prims = primsForItem(item, options);
     ctx.save();
     ctx.strokeStyle = item.color;
@@ -1454,7 +1457,7 @@ export function drawEngineeringCoverIndicators(ctx, input, options = {}) {
       const up = project(pos);
       if (finitePt(up)) {
         const side = normalizeEngineeringSide(u.side);
-        drawCoverBadge(ctx, coverBadgeText(hit), up.x + (options.badgeOffsetPx ?? 18), up.y + 14, ENGINEERING_SIDE_COLORS[side].stroke);
+        drawCoverBadge(ctx, coverBadgeText(hit), up.x + (options.badgeOffsetPx ?? 18), up.y + 14, sideColorsFor(side, options).stroke);
       }
     }
   }

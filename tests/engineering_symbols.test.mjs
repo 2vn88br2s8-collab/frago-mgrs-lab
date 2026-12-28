@@ -525,6 +525,27 @@ test("sideTones: сторона с dark_blue рисуется тёмно-син�
   assert.equal(spec.items.find((i) => i.side === "zsu").color, "#003A8C");
 });
 
+test("sideTones: бейдж укрытия юнита и готовая спецификация тоже учитывают оттенок", () => {
+  const forts = [{ id: "f1", side: "rf", stage: "standing_trench", line: line(), facingDeg: 0, coverDistanceM: 10 }];
+  const units = [{ id: "rf_1", side: "rf", position: { x: 30, y: 5 } }];
+  const badgeStrokes = (opts) => {
+    const { ctx, ops } = createMockCanvas();
+    const r = V.drawEngineeringCoverIndicators(ctx, { fortifications: forts }, { ...opts, units });
+    assert.equal(r.units.length, 1);
+    return ops.filter((o) => o.op === "stroke").map((o) => o.strokeStyle);
+  };
+  assert.ok(badgeStrokes(OPTS).includes("#D63636"), "без sideTones бейдж РФ красный");
+  const toned = badgeStrokes({ ...OPTS, sideTones: { rf: "dark_blue" } });
+  assert.ok(toned.includes("#003A8C") && !toned.includes("#D63636"), "с sideTones бейдж РФ тёмно-синий: " + toned.join(","));
+  assert.ok(badgeStrokes({ ...OPTS, sideTones: { rf: "purple" } }).includes("#D63636"), "неизвестный оттенок — прежний цвет");
+  const spec = V.buildEngineeringOverlaySpec({ fortifications: forts }, OPTS);
+  const { ctx, ops } = createMockCanvas();
+  V.drawEngineeringOnCanvas(ctx, spec, { ...OPTS, sideTones: { rf: "dark_blue" } });
+  assert.ok(ops.some((o) => o.strokeStyle === "#003A8C") && !ops.some((o) => o.strokeStyle === "#D63636"), "готовая спецификация перекрашена при отрисовке");
+  assert.equal(spec.items[0].color, "#D63636", "сама спецификация не изменена");
+  assert.equal(spec.items[0].side, "rf");
+});
+
 test("Гигиена: без Math.random, без запрещённой аббревиатуры, без внешних источников", () => {
   const banned = "\u0411\u0420\u041e";
   for (const f of ["src/engineering_viz.js", "tests/engineering_symbols.test.mjs"]) {
