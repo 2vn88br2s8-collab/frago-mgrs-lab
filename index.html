@@ -34,11 +34,11 @@
   .tt-log-meta { font-size: 10.5px; color: #9aa7b5; text-transform: uppercase; letter-spacing: 0.04em; }
   .tt-log-text { font-size: 12.5px; color: #e6edf3; margin-top: 2px; }
 </style>
-<link rel="stylesheet" href="ui/menu.css?v=20261228-r3">
-<link rel="stylesheet" href="ui/radial_menu.css?v=20261228-r3">
-<link rel="stylesheet" href="ui/tactical_tablet.css?v=20261228-r3">
-<link rel="stylesheet" href="ui/mgrs_coa_istar_ui.css?v=20261228-r3">
-<link rel="stylesheet" href="ui/mgrs_menu_mdmp.css?v=20261228-r3">
+<link rel="stylesheet" href="ui/menu.css?v=20261228-r4">
+<link rel="stylesheet" href="ui/radial_menu.css?v=20261228-r4">
+<link rel="stylesheet" href="ui/tactical_tablet.css?v=20261228-r4">
+<link rel="stylesheet" href="ui/mgrs_coa_istar_ui.css?v=20261228-r4">
+<link rel="stylesheet" href="ui/mgrs_menu_mdmp.css?v=20261228-r4">
 </head>
 <body class="tactical-tablet-ui in-battle">
 <canvas id="map"></canvas>
@@ -95,6 +95,16 @@
 
   <div class="tt-scrim" data-tt="scrim" hidden></div>
 
+  <div class="tt-elev-legend" id="ttElevLegend" data-tt="elevLegend" role="note" aria-label="Шкала высот рельефа" hidden>
+    <div class="tt-elev-legend-title">Высоты</div>
+    <div class="tt-elev-legend-bar" data-tt="elevBar"></div>
+    <div class="tt-elev-legend-scale"><span data-tt="elevMin">— м</span><span data-tt="elevMax">— м</span></div>
+  </div>
+
+  <button id="ttHqEdgeTab" class="tt-hq-edge-tab" type="button" data-tt="hqEdgeTab" data-tp-open="reserves" aria-label="HQ" title="Штаб (HQ)">
+    <svg viewBox="0 0 16 24" aria-hidden="true"><path d="M11 4 4 12l7 8"/></svg>
+  </button>
+
   <section class="tt-drawer tt-drawer-layers" id="ttLayersDrawer" role="dialog" aria-label="Информационные слои" hidden>
     <div class="tt-drawer-head tt-folder-head"><span>Слои</span><button class="tt-drawer-close" type="button" data-tt="closeLayers" aria-label="Закрыть">✕</button></div>
     <div class="tt-drawer-body" data-tt="layersBody"></div>
@@ -124,6 +134,8 @@
     <button type="button" class="tt-cycler-btn" data-tt="cyclePrev" aria-label="Предыдущий отряд ЗСУ" title="Предыдущий отряд">‹</button>
     <button type="button" class="tt-cycler-label" data-tt="cycleLabel" aria-haspopup="listbox" aria-expanded="false" aria-controls="ttUnitCyclerList" title="Список отрядов">1/3 · 1-е отд.</button>
     <button type="button" class="tt-cycler-btn" data-tt="cycleNext" aria-label="Следующий отряд ЗСУ" title="Следующий отряд">›</button>
+    <span class="tt-cycler-sep" aria-hidden="true"></span>
+    <button type="button" class="tt-cycler-oob" data-tt="cyclerOob" data-tp-open="oob" aria-label="Состав сил (OOB)" title="Состав сил (OOB)">OOB</button>
   </div>
 
   <div class="tt-victory-banner" id="ttVictoryBanner" data-tt="victoryBanner" role="status" aria-live="polite" hidden>
@@ -166,6 +178,6 @@
 
 <div id="unitStackPicker" class="unit-stack-picker" hidden role="listbox" aria-label="Выбор отряда"></div>
 
-<script type="module" src="./ui/mgrs_app.js?v=20261228-r3"></script>
+<script type="module" src="./ui/mgrs_app.js?v=20261228-r4"></script>
 </body>
 </html>

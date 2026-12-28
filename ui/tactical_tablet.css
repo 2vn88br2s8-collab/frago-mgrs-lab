@@ -1718,9 +1718,9 @@ body.tactical-tablet-ui #radialPromptCancel {
 
 .mgrs-ue-row {
   display: grid;
-  grid-template-columns: minmax(98px, 118px) 1fr 28px 14px;
+  grid-template-columns: minmax(128px, max-content) 1fr 26px 12px;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
   min-height: 30px;
   padding: 3px 6px;
@@ -1728,7 +1728,7 @@ body.tactical-tablet-ui #radialPromptCancel {
   border: 1px solid transparent;
   background: rgba(255, 255, 255, 0.03);
   color: #e2e8f0;
-  font-size: 11.5px;
+  font-size: 11px;
   text-align: left;
   cursor: pointer;
 }
@@ -3398,4 +3398,265 @@ body.ux-radial-open #tacRightControls .tt-layers-fab { visibility: hidden; point
 #ttLayersDrawer .tt-folder-tile[aria-pressed="true"] .tt-folder-icon {
   border-color: #3b82f6;
   box-shadow: 0 0 0 1px #3b82f6;
+}
+
+
+/* ==========================================================================
+   2D Гипсометрия (Швейцарский рельеф) + полировка мобильного HUD
+   ========================================================================== */
+
+/* 1. Скрываем пустой #flash, чтобы пустая тёмная пилюля не висела вверху экрана */
+#flash:empty,
+body.tactical-tablet-ui.in-battle #flash:empty {
+  display: none !important;
+}
+
+/* 2. Скрываем шкалу «Топливо» у чисто пехотных подразделений (fuelPct == null -> data-level="na") */
+.tt-bar[data-kind="fuel"][data-level="na"] {
+  display: none !important;
+}
+.tt-bars:has(.tt-bar[data-kind="fuel"][data-level="na"]),
+.tt-unit-sheet:not(.expanded) .tt-bars:has(.tt-bar[data-kind="fuel"][data-level="na"]) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* 3. Мини-легенда высот рельефа (видна только при включённом слое «Высоты») */
+.tt-elev-legend {
+  position: fixed;
+  top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, env(safe-area-inset-top, 0px)) + 8px);
+  left: max(8px, env(safe-area-inset-left, 0px));
+  z-index: 32;
+  pointer-events: none;
+  width: 156px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: rgba(15, 20, 28, 0.88);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+  color: #e6edf3;
+}
+.tt-elev-legend[hidden] { display: none !important; }
+.tt-elev-legend-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #cbd5e1;
+  margin-bottom: 4px;
+}
+.tt-elev-legend-bar {
+  height: 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+.tt-elev-legend-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f1f5f9;
+  margin-top: 3px;
+}
+
+/* 4. Папка «Слои» (#ttLayersDrawer): высота по содержимому, 3 ряда + 9 подписей + точки без обрезки на 390×844 и 390×660 */
+#ttLayersDrawer,
+#ttLayersDrawer.tt-drawer-layers,
+body.ux-overlay-open #ttLayersDrawer.tt-drawer-layers {
+  height: auto !important;
+  max-height: min(48dvh, 330px) !important;
+  display: flex;
+  flex-direction: column;
+}
+#ttLayersDrawer[hidden],
+#ttLayersDrawer.tt-drawer-layers[hidden] {
+  display: none !important;
+}
+#ttLayersDrawer .tt-folder-head {
+  padding: 2px 4px 2px 12px;
+  min-height: 32px;
+  font-size: 12.5px;
+  flex: 0 0 auto;
+}
+#ttLayersDrawer .tt-folder-head .tt-drawer-close {
+  min-width: 30px;
+  min-height: 30px;
+}
+#ttLayersDrawer .tt-drawer-body {
+  padding: 4px 8px 6px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+#ttLayersDrawer .tt-folder-grid {
+  gap: 4px 4px;
+}
+#ttLayersDrawer .tt-folder-tile {
+  min-height: 62px;
+  gap: 2px;
+  padding: 1px;
+}
+#ttLayersDrawer .tt-folder-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+}
+#ttLayersDrawer .tt-folder-icon svg {
+  width: 21px;
+  height: 21px;
+}
+#ttLayersDrawer .tt-folder-cap {
+  font-size: 10.5px;
+  line-height: 1.15;
+}
+#ttLayersDrawer .tt-folder-losrow {
+  margin-top: 5px;
+  padding: 3px;
+  gap: 4px;
+}
+#ttLayersDrawer .tt-folder-los {
+  min-height: 28px;
+  font-size: 11px;
+}
+#ttLayersDrawer .tt-folder-dots {
+  padding: 4px 0 2px;
+}
+
+/* 5. Встроенная кнопка OOB внутри пилюли циклера отрядов */
+.tt-cycler-sep {
+  width: 1px;
+  height: 22px;
+  background: rgba(148, 163, 184, 0.3);
+  flex: 0 0 1px;
+}
+.tt-cycler-oob {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: #93c5fd;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.tt-cycler-oob:hover {
+  background: rgba(56, 189, 248, 0.16);
+  color: #e0f2fe;
+}
+@media (max-width: 480px) {
+  .tt-unit-cycler {
+    max-width: calc(100vw - 116px);
+  }
+  .tt-cycler-btn {
+    min-width: 48px;
+    min-height: 48px;
+  }
+  button.tt-cycler-label {
+    min-height: 48px;
+    min-width: 72px;
+    max-width: 112px;
+    padding: 0 4px;
+    font-size: 11.5px;
+  }
+  .tt-cycler-oob {
+    min-width: 44px;
+    min-height: 48px;
+    padding: 0 8px;
+  }
+}
+
+/* 6. Правый краевой язычок шторки «Штаб · HQ» (только левый шеврон, без текстовой подписи) */
+.tt-hq-edge-tab {
+  position: fixed;
+  right: 0;
+  top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, env(safe-area-inset-top, 0px)) + 16px);
+  z-index: 33;
+  pointer-events: auto;
+  width: 24px;
+  height: 56px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 12px 0 0 12px;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  border-right: 0;
+  background: rgba(21, 24, 30, 0.92);
+  color: #e2e8f0;
+  box-shadow: -3px 4px 14px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.tt-hq-edge-tab:hover,
+.tt-hq-edge-tab:active {
+  background: rgba(30, 41, 59, 0.96);
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+.tt-hq-edge-tab svg {
+  width: 14px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+body.ux-radial-open .tt-hq-edge-tab,
+body.tp-replay-active .tt-hq-edge-tab {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* 7. Правая выезжающая шторка «Штаб · HQ» (.tp-modal[data-kind="reserves"]) */
+.tp-modal[data-kind="reserves"] {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 56 !important;
+  display: flex !important;
+  justify-content: flex-end !important;
+  align-items: stretch !important;
+  padding: 0 !important;
+  background: rgba(7, 11, 18, 0.56) !important;
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  pointer-events: auto !important;
+}
+.tp-modal[data-kind="reserves"][hidden] {
+  display: none !important;
+}
+.tp-modal[data-kind="reserves"] .tp-card {
+  width: min(86vw, 380px) !important;
+  max-width: 380px !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  margin: 0 !important;
+  border-radius: 16px 0 0 16px !important;
+  border-right: 0 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  pointer-events: auto !important;
+  box-shadow: -10px 0 32px rgba(0, 0, 0, 0.55) !important;
+  animation: ttHqSlideIn 0.2s ease-out;
+}
+.tp-modal[data-kind="reserves"] .tp-body {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
+@keyframes ttHqSlideIn {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
 }
