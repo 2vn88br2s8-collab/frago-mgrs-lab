@@ -1708,7 +1708,13 @@ export function initMgrsHud() {
     }
     const vp = mapLayer.getViewport();
     const b = chainUnitScreenBounds(unit, vp);
-    const rect = canvas.getBoundingClientRect();
+    const safe = chainControlsSafeViewport();
+    // Отряд ушёл за видимую часть карты (под верхнюю панель, под карточку или за край) — кнопки не держим у края экрана.
+    const ub = b.unitBox;
+    if (ub.right < safe.left || ub.left > safe.left + safe.width || ub.bottom < safe.top || ub.top > safe.top + safe.height) {
+      ctl.hide();
+      return;
+    }
     ctl.update({
       x: b.x,
       y: b.y,
@@ -1716,8 +1722,34 @@ export function initMgrsHud() {
       canRemove: hasCurrentOrder(unit) || queuedChainCount(unit.id) > 0,
       unitBox: b.unitBox,
       labelBox: b.labelBox,
-      viewport: { left: rect.left, top: rect.top, width: rect.width || window.innerWidth, height: rect.height || window.innerHeight },
+      viewport: safe,
     });
+  }
+
+  /** Видимая часть карты между верхней панелью HUD и нижней карточкой отряда (экранные координаты). */
+  function chainControlsSafeViewport() {
+    const rect = canvas.getBoundingClientRect();
+    const left = rect.left;
+    let top = rect.top;
+    let right = rect.left + (rect.width || window.innerWidth);
+    let bottom = rect.top + (rect.height || window.innerHeight);
+    const topbar = document.querySelector(".tt-topbar");
+    if (topbar && !topbar.hidden) {
+      const tr = topbar.getBoundingClientRect();
+      if (tr.height > 0) top = Math.max(top, tr.bottom);
+    }
+    const sheet = document.querySelector('[data-tt="sheet"]');
+    if (sheet && !sheet.hidden && getComputedStyle(sheet).display !== "none") {
+      const sr = sheet.getBoundingClientRect();
+      if (sr.height > 0) bottom = Math.min(bottom, sr.top);
+    }
+    const pill = document.getElementById("radialPromptPill");
+    if (pill && !pill.hidden && getComputedStyle(pill).display !== "none") {
+      const pr = pill.getBoundingClientRect();
+      if (pr.height > 0 && pr.top > top) bottom = Math.min(bottom, pr.top);
+    }
+    if (bottom < top) bottom = top;
+    return { left, top, width: Math.max(0, right - left), height: Math.max(0, bottom - top) };
   }
 
   function enqueueBuilderMove(unit, target, trigger) {
@@ -3668,9 +3700,22 @@ export function initMgrsHud() {
     return snap;
   }
 
+  // Снимки истории пишутся только на границах ходов. Чтобы приказы, отданные посреди хода
+  // (маршрут, цепочка приказов), не терялись при сохранении и перезагрузке, снимок текущего хода
+  // перед записью обновляется текущим состоянием партии. Прошлые ходы не меняются.
+  function syncCurrentTurnSnapshot() {
+    if (!historyStore || !Array.isArray(historyStore.snapshots)) return;
+    const idx = historyStore.snapshots.findIndex((sn) => sn && sn.turn === historyStore.currentTurn);
+    if (idx < 0) return;
+    const live = snapshotPayload();
+    if (live.turn !== undefined && live.turn !== null && Number(live.turn) !== Number(historyStore.currentTurn)) return;
+    historyStore.snapshots[idx] = { ...historyStore.snapshots[idx], state: live };
+  }
+
   function persistHistory() {
     const storage = getStorage();
     if (!storage || !historyStore) return;
+    try { syncCurrentTurnSnapshot(); } catch {}
     try { saveToStorage(historyStore, storage, DEFAULT_STORAGE_KEY); } catch {}
   }
 
@@ -3734,6 +3779,7 @@ export function initMgrsHud() {
   }
 
   function historyExportSaveJson() {
+    syncCurrentTurnSnapshot();
     return exportSaveJson(historyStore);
   }
 
@@ -4237,6 +4283,12 @@ export function initMgrsHud() {
       else hideMapInfo();
     }
   });
+
+  // Автосохранение текущего состояния при уходе со страницы (перезагрузка, закрытие вкладки, сворачивание).
+  const persistLiveOnLeave = () => { try { persistHistory(); } catch {} };
+  window.addEventListener("pagehide", persistLiveOnLeave);
+  window.addEventListener("beforeunload", persistLiveOnLeave);
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") persistLiveOnLeave(); });
 
   // Восстановление автосохранения из localStorage или запись стартового снимка хода 1.
   const loadedSave = loadFromStorage(getStorage(), DEFAULT_STORAGE_KEY);
