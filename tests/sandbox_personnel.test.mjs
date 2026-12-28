@@ -562,6 +562,37 @@ test("Командир танка не младше экипажа; первый
     assertEqual(J(P.buildBilletSlots({ unitId: "a_" + n.structureId + "_" + n.id, role: n.role, echelon: n.echelon, count: n.count }).map((x) => x.billetId)), J(s.map((x) => x.billetId)), n.id + " slots");
   }
 });
+test("Добивка штата — обычные рядовые роли, без специалистов и без лишних командиров", () => {
+  const mech = P.buildBilletSlots({ unitId: "m10", role: "mechanized", echelon: "squad", count: 10 }).map((x) => x.billetId);
+  assertEqual(J(mech), J(["squad_leader", "gunner_operator", "driver_mechanic", "senior_rifleman", "rifleman", "machine_gunner", "grenadier", "assistant_grenadier", "sniper", "rifleman"]));
+  const inf = P.buildBilletSlots({ unitId: "i10", role: "infantry", echelon: "squad", count: 10 }).map((x) => x.billetId);
+  assertEqual(J(inf), J(["squad_leader", "senior_rifleman", "rifleman", "rifleman", "machine_gunner", "grenadier", "assistant_grenadier", "sniper", "rifleman", "rifleman"]));
+  assert(mech.filter((b) => b === "squad_leader").length <= 1);
+  assert(inf.filter((b) => b === "squad_leader").length <= 1);
+  const recon = P.buildBilletSlots({ unitId: "r10", role: "recon", echelon: "squad", count: 10 }).map((x) => x.billetId);
+  assert(recon.slice(7).every((b) => b === "scout"), J(recon));
+  const hq = P.buildBilletSlots({ unitId: "h11", role: "hq", echelon: "section", parentEchelon: "battalion", count: 11 }).map((x) => x.billetId);
+  assert(hq.filter((b) => b === "company_leader").length <= 2, J(hq));
+  assertEqual(hq[hq.length - 1], "rifleman");
+});
+
+test("generateReplacement: необязательные role/echelon дают танковому экипажу те же звания", () => {
+  const g = P.createPersonnelGenerator({ seed: 21, side: "zsu" });
+  const unit = g.generateUnitPersonnel({ unitId: "tankr", role: "armor", echelon: "platoon", count: 9 });
+  const cmd = g.generateReplacement({ unitId: "tankr", slotId: unit[3].slotId, billetId: "vehicle_commander_bmp", batch: 1, role: "armor", echelon: "platoon" });
+  assertEqual(cmd.rankId, "junior_sergeant");
+  assertEqual(cmd.billetTitleRu, "Командир танка");
+  const gun = g.generateReplacement({ unitId: "tankr", slotId: unit[4].slotId, billetId: "gunner_operator", batch: 1, role: "armor", echelon: "platoon" });
+  const drv = g.generateReplacement({ unitId: "tankr", slotId: unit[5].slotId, billetId: "driver_mechanic", batch: 1, role: "armor", echelon: "platoon" });
+  assertEqual(gun.rankId, "senior_soldier");
+  assertEqual(drv.rankId, "senior_soldier");
+  assert(P.RANK_ORDER[cmd.rankId] >= P.RANK_ORDER[gun.rankId] && P.RANK_ORDER[cmd.rankId] >= P.RANK_ORDER[drv.rankId]);
+  const plain = g.generateReplacement({ unitId: "tankr", slotId: unit[3].slotId, billetId: "vehicle_commander_bmp", batch: 2 });
+  const plain2 = P.createPersonnelGenerator({ seed: 21, side: "zsu" }).generateReplacement({ unitId: "tankr", slotId: unit[3].slotId, billetId: "vehicle_commander_bmp", batch: 2 });
+  assertEqual(plain.rankId, plain2.rankId);
+  assertEqual(plain.fullName ?? plain.name, plain2.fullName ?? plain2.name);
+});
+
 test("Статические проверки: без недетерминированного ГПСЧ и без запрещённого сокращения", () => {
   const needle = "Math." + "random(";
   const forbidden = "\u0411\u0420\u041E";

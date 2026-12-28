@@ -183,6 +183,14 @@ const SENIOR_BILLETS = new Set([
   "platoon_leader", "platoon_sergeant", "company_leader", "company_sergeant", "battalion_sergeant_major",
   "vehicle_commander_bmp", "vehicle_commander_btr",
 ]);
+const ORDINARY_ENLISTED_BILLETS = ["rifleman", "scout", "mortar_ammo_bearer", "atgm_crew", "manpads_crew"];
+
+/** Обычная рядовая должность роли для добивки штата: стрелок либо рядовой эквивалент роли. */
+function ordinaryEnlistedBillet(base) {
+  for (const b of ORDINARY_ENLISTED_BILLETS) if (base.includes(b)) return b;
+  return "rifleman";
+}
+
 const LEADER_BILLETS = new Set([
   "squad_leader", "recon_squad_leader", "atgm_squad_leader", "manpads_squad_leader", "mortar_crew_leader", "atgm_crew_leader",
 ]);
@@ -203,15 +211,10 @@ export function fitBillets(base, count, role, echelon) {
   }
   let start = -1;
   for (let i = 0; i < base.length; i++) if (LEADER_BILLETS.has(base[i])) start = i;
-  const tailEnlisted = () => {
-    const tail = base.filter((b) => !LEADER_BILLETS.has(b) && !SENIOR_BILLETS.has(b));
-    return tail.length ? tail : ["rifleman"];
-  };
   const fillEnlisted = () => {
-    const pool = tailEnlisted();
-    // с конца раскладки: последние рядовые должности
-    let i = 0;
-    while (out.length < count) out.push(pool[pool.length - 1 - (i++ % pool.length)]);
+    // только обычный рядовой состав роли, без снайперов, помощников, наводчиков и прочих специалистов
+    const filler = ordinaryEnlistedBillet(base);
+    while (out.length < count) out.push(filler);
   };
   if (start < 0) { fillEnlisted(); return out; }
   if (e === "squad" || e === "section" || e === "fireteam") { fillEnlisted(); return out; }
@@ -810,12 +813,12 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
   }
 
   /**
-   * generateReplacement({ unitId, slotId, billetId, batch, position }) → soldier
+   * generateReplacement({ unitId, slotId, billetId, batch, position, role?, echelon? }) → soldier
    * Пополнение на штатное место. id = unitId + "_repl_" + batch + "_" + <slot>, детерминирован от seed, unitId, slotId, batch;
    * при совпадении с занятым id добавляется суффикс. ФИО и позывной уникальны среди всех занятых.
    */
   function generateReplacement(spec = {}) {
-    const { unitId, slotId, billetId, batch, position } = spec;
+    const { unitId, slotId, billetId, batch, position, role, echelon } = spec;
     if (unitId === undefined || unitId === null || String(unitId) === "") throw new RangeError("unitId is required");
     if (slotId === undefined || slotId === null || String(slotId) === "") throw new RangeError("slotId is required");
     const uid = String(unitId);
@@ -834,9 +837,22 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
 
     const rng = createRng(hashSeed(["poligon-replacement", String(seed), engineSide, uid, sid, batchKey].join("|")));
     const placed = resolvePosition(position, 0);
+    // Необязательные role/echelon: для танкового экипажа те же звания, что при генерации подразделения.
+    // Без них поведение прежнее. Должность места не меняется.
+    let tankRank = null;
+    let tankTitle = null;
+    if (role !== undefined && role !== null && normalizeSandboxRole(role) === "armor") {
+      if (billet === "vehicle_commander_bmp") {
+        tankRank = "junior_sergeant";
+        tankTitle = TANK_COMMANDER_TITLE;
+      } else if (billet === "gunner_operator" || billet === "driver_mechanic") {
+        tankRank = "senior_soldier";
+      }
+    }
     const soldier = createSoldier({
       side: PERSONNEL_FACTION,
       billetId: billet,
+      ...(tankRank ? { rankId: tankRank } : {}),
       rng,
       usedNames,
       usedCallsigns,
@@ -850,6 +866,7 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
     soldier.faction = PERSONNEL_FACTION;
     soldier.unitId = uid;
     soldier.slotId = sid;
+    if (tankTitle) soldier.billetTitleRu = tankTitle;
     soldier.replacement = { batch: b, slotId: sid };
     soldier.physics.id = "phys_" + id;
     placeSoldier(soldier, placed);
