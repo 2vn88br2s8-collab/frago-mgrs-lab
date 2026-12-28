@@ -89,7 +89,11 @@ console.log("[orbat model]");
 
   const a = model.generateId("n");
   const b = model.generateId("n");
-  check(a !== b && model.generateId("n") !== b, "generateId выдаёт разные id подряд");
+  const idRoot = { id: "r", children: [{ id: "squad_2", children: [] }] };
+  const idA = model.generateId("squad", idRoot);
+  const idB = model.generateId("squad", idRoot);
+  check(idA === idB && !model.collectNodeIds(idRoot).has(idA), "одно и то же состояние дерева даёт один и тот же следующий id, не занятый в дереве: " + idA + " / " + idB);
+  void a; void b;
   const src = fs.readFileSync(path.join(ROOT, "src/orbat_model.js"), "utf8")
     + fs.readFileSync(path.join(ROOT, "src/orbat_store.js"), "utf8")
     + fs.readFileSync(path.join(ROOT, "ui/orbat_editor.js"), "utf8");
@@ -106,6 +110,11 @@ console.log("[orbat model]");
   const ids2 = allIds(edit.root);
   check(new Set(ids2).size === ids2.length && dup.id !== "fx_co", "дублирование поддерева даёт новые уникальные id");
   check(dup.symbolSpec && dup.symbolSpec.icon === "mechanized" && dup.unitTypeRef === "mech", "дубликат сохраняет symbolSpec и unitTypeRef");
+  check((dup.children || []).length === 2 && dup.children[0] && typeof dup.children[0].id === "string", "дубликат сохраняет подчинённые подразделения");
+  const again = model.deepClone(edit);
+  const c1 = model.addChildNode(edit.root, "fx_pl", { name: "Расчёт" });
+  const c2 = model.addChildNode(again.root, "fx_pl", { name: "Расчёт" });
+  check(c1.id === c2.id, "одинаковое дерево даёт одинаковый id нового узла: " + c1.id + " / " + c2.id);
 
   const hqBefore = JSON.stringify(model.findNode(edit.root, "fx_hq").symbolSpec);
   model.updateNode(edit.root, "fx_hq", { name: "Управление батальона", personnel: { current: 3 } });
@@ -115,7 +124,7 @@ console.log("[orbat model]");
   check(Array.isArray(hq.personnel.roles) && hq.personnel.roles[0].title === "Командир", "должности personnel.roles сохраняются");
 
   let threw = false;
-  try { model.reparentNode(edit.root, "fx_co", dup.children[0]?.id || "fx_pl"); } catch { threw = true; }
+  try { model.reparentNode(edit.root, "fx_co", "fx_pl"); } catch { threw = true; }
   check(threw, "нельзя переместить узел в собственного потомка");
 
   const roll = model.computeRollup(fx.root);
@@ -330,6 +339,29 @@ try {
     check(tree.small.length === 0, label + ": кнопки дерева не меньше 44 px " + JSON.stringify(tree.small));
     check(tree.scrollW <= 390, label + ": дерево без горизонтальной прокрутки");
 
+    // Шапка: всё над прокручиваемой областью.
+    const headerHeights = {};
+    for (const [view, act] of [["node", "view-node"], ["tree", "view-tree"]]) {
+      await evalJs(`document.querySelector('[data-act="${act}"]').click()`);
+      await sleep(150);
+      headerHeights[view] = await evalJs(`(() => {
+        const el = document.querySelector(".obe-overlay");
+        const body = el.querySelector(".obe-body");
+        return { view: el.dataset.view, h: Math.round(body.getBoundingClientRect().top - el.getBoundingClientRect().top) };
+      })()`);
+    }
+    console.log("  INFO  высота шапки: " + JSON.stringify(headerHeights));
+    check(headerHeights.tree.view === "tree" && headerHeights.tree.h < 343, label + ": шапка на вкладке дерева ниже прежних 343 px: " + headerHeights.tree.h);
+    check(headerHeights.node.view === "node" && headerHeights.node.h < headerHeights.tree.h, label + ": шапка на вкладке свойств компактнее, чем на дереве: " + headerHeights.node.h);
+    const nameFit = await evalJs(`(() => {
+      const ta = document.querySelector('[data-obe="structure-name"]');
+      if (!ta) return null;
+      return { value: ta.value, clipped: ta.scrollHeight > ta.clientHeight + 1 || ta.scrollWidth > ta.clientWidth + 1, variant: Boolean(document.querySelector('[data-field="structure.variantLabel"]')) };
+    })()`);
+    check(nameFit && !nameFit.clipped && nameFit.value.length > 0, label + ": название штата видно целиком " + JSON.stringify(nameFit));
+    check(nameFit && nameFit.variant, label + ": подпись варианта штата редактируется");
+
+
     await evalJs(`document.querySelector('.obe-node[data-node-id="fx_hq"] .obe-node-main').click()`);
     await sleep(200);
     const props = await evalJs(`(() => {
@@ -358,10 +390,83 @@ try {
     check(saved.hqSpec === true && saved.builtin === 4, label + ": symbolSpec сохранён, встроенный штат не изменён");
     check(saved.stored === 1, label + ": штат записан в localStorage");
 
+    // Несохранённые правки: «‹ Штаты», «×» и Escape спрашивают внутри окна.
+    await evalJs(`document.querySelector('[data-act="view-tree"]').click()`);
+    await sleep(100);
+    await evalJs(`(() => { const i = document.querySelector('[data-field="structure.variantLabel"]'); i.value = "Вариант проверки"; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await evalJs(`document.querySelector('[data-act="back-list"]').click()`);
+    await sleep(100);
+    const prompt1 = await evalJs(`(() => {
+      const el = document.querySelector(".obe-overlay");
+      const pr = el.querySelector('[data-obe="prompt"]');
+      const labels = pr ? [...pr.querySelectorAll("button")].map((b) => b.textContent.trim()) : [];
+      const small = pr ? [...pr.querySelectorAll("button")].filter((b) => { const q = b.getBoundingClientRect(); return q.height < 44 || q.width < 44; }).length : -1;
+      return { open: Boolean(pr), labels, small, view: el.dataset.view };
+    })()`);
+    check(prompt1.open && prompt1.view === "tree", label + ": «‹ Штаты» при несохранённых правках показывает вопрос в окне " + JSON.stringify(prompt1));
+    check(["Сохранить", "Выйти без сохранения", "Остаться"].every((t) => prompt1.labels.includes(t)) && prompt1.small === 0, label + ": в вопросе есть «Сохранить», «Выйти без сохранения», «Остаться», кнопки не меньше 44 px " + JSON.stringify(prompt1.labels));
+
+    await evalJs(`document.querySelector(".obe-overlay").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await sleep(100);
+    const esc1 = await evalJs(`({ prompt: Boolean(document.querySelector('[data-obe="prompt"]')), view: document.querySelector(".obe-overlay")?.dataset.view, overlay: Boolean(document.querySelector(".obe-overlay")) })`);
+    check(esc1.overlay && !esc1.prompt && esc1.view === "tree", label + ": Escape при открытом вопросе закрывает вопрос и оставляет в редакторе " + JSON.stringify(esc1));
+
+    await evalJs(`document.querySelector('[data-act="back-list"]').click()`);
+    await sleep(100);
+    await evalJs(`document.querySelector('[data-act="prompt-stay"]').click()`);
+    await sleep(100);
+    const stay = await evalJs(`({ prompt: Boolean(document.querySelector('[data-obe="prompt"]')), view: document.querySelector(".obe-overlay")?.dataset.view, variant: window.__ed.getStructure()?.variantLabel })`);
+    check(!stay.prompt && stay.view === "tree" && stay.variant === "Вариант проверки", label + ": «Остаться» закрывает вопрос и сохраняет правки " + JSON.stringify(stay));
+
     await evalJs(`document.querySelector('[data-act="close"]').click()`);
     await sleep(100);
+    const closeAsk = await evalJs(`({ prompt: Boolean(document.querySelector('[data-obe="prompt"]')), overlay: Boolean(document.querySelector(".obe-overlay")), closed: window.__closed })`);
+    check(closeAsk.prompt && closeAsk.overlay && closeAsk.closed === 0, label + ": «×» при несохранённых правках спрашивает, а не закрывает " + JSON.stringify(closeAsk));
+    await evalJs(`document.querySelector('[data-act="prompt-discard"]').click()`);
+    await sleep(100);
+    const discarded = await evalJs(`({ overlay: Boolean(document.querySelector(".obe-overlay")), closed: window.__closed, stored: JSON.parse(localStorage.getItem("frago.orbat.custom.v1") || "[]").map((x) => x.variantLabel) })`);
+    check(!discarded.overlay && discarded.closed === 1 && !discarded.stored.includes("Вариант проверки"), label + ": «Выйти без сохранения» закрывает редактор и не записывает правки " + JSON.stringify(discarded));
+
+    // Сохранение из вопроса.
+    await evalJs(`window.__open()`);
+    await sleep(200);
+    await evalJs(`document.querySelector('.obe-card-main[data-kind="builtin"]').click()`);
+    await sleep(150);
+    await evalJs(`(() => { const i = document.querySelector('[data-field="structure.variantLabel"]'); i.value = "Вариант сохранён"; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await evalJs(`document.querySelector('[data-act="back-list"]').click()`);
+    await sleep(100);
+    await evalJs(`document.querySelector('[data-act="prompt-save"]').click()`);
+    await sleep(150);
+    const savedFromPrompt = await evalJs(`({ view: document.querySelector(".obe-overlay")?.dataset.view, prompt: Boolean(document.querySelector('[data-obe="prompt"]')), stored: JSON.parse(localStorage.getItem("frago.orbat.custom.v1") || "[]").map((x) => x.variantLabel) })`);
+    check(savedFromPrompt.view === "list" && !savedFromPrompt.prompt && savedFromPrompt.stored.includes("Вариант сохранён"), label + ": «Сохранить» в вопросе записывает штат с подписью варианта и уходит к списку " + JSON.stringify(savedFromPrompt));
+
+    // Неудачное сохранение из вопроса оставляет в редакторе и показывает ошибку.
+    await evalJs(`document.querySelector('.obe-card-main[data-kind="builtin"]').click()`);
+    await sleep(150);
+    await evalJs(`(() => { const i = document.querySelector('[data-field="structure.name"]'); i.value = ""; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await evalJs(`document.querySelector('[data-act="close"]').click()`);
+    await sleep(100);
+    await evalJs(`document.querySelector('[data-act="prompt-save"]').click()`);
+    await sleep(150);
+    const failedSave = await evalJs(`(() => { const m = document.querySelector('[data-obe="message"]'); return { overlay: Boolean(document.querySelector(".obe-overlay")), view: document.querySelector(".obe-overlay")?.dataset.view, prompt: Boolean(document.querySelector('[data-obe="prompt"]')), error: Boolean(m && m.classList.contains("obe-message-error")), closed: window.__closed }; })()`);
+    check(failedSave.overlay && failedSave.view !== "list" && !failedSave.prompt && failedSave.error && failedSave.closed === 1, label + ": если сохранение из вопроса не удалось, редактор остаётся открыт и показывает ошибку " + JSON.stringify(failedSave));
+
+    // Сообщение об успешном сохранении исчезает само.
+    await evalJs(`(() => { const i = document.querySelector('[data-field="structure.name"]'); i.value = "Штат после ошибки"; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await evalJs(`document.querySelector('[data-act="save"]').click()`);
+    await sleep(150);
+    const msgShown = await evalJs(`document.querySelector('[data-obe="message"]')?.className || ""`);
+    await sleep(3400);
+    const msgGone = await evalJs(`!document.querySelector('[data-obe="message"]')`);
+    check(msgShown.includes("obe-message-ok") && msgGone, label + ": сообщение об успешном сохранении показано и исчезло само " + JSON.stringify([msgShown, msgGone]));
+
+    await evalJs(`document.querySelector('[data-act="close"]').click()`);
+    await sleep(100);
+    const askAgain = await evalJs(`Boolean(document.querySelector('[data-obe="prompt"]'))`);
+    if (askAgain) await evalJs(`document.querySelector('[data-act="prompt-discard"]').click()`);
+    await sleep(100);
     const closed = await evalJs(`({ gone: !document.querySelector(".obe-overlay"), closed: window.__closed })`);
-    check(closed.gone && closed.closed === 1, label + ": кнопка закрытия убирает окно и вызывает onClose");
+    check(closed.gone && closed.closed === 2, label + ": кнопка закрытия убирает окно и вызывает onClose " + JSON.stringify(closed));
   });
 } catch (e) {
   failures.push(String(e && e.stack || e));

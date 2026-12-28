@@ -275,3 +275,121 @@
   .obe-only-narrow { display: none; }
   .obe-scroll, .obe-body, .obe-topbar, .obe-toolbar, .obe-structure-bar { padding-left: max(16px, calc((100% - 1200px) / 2)); padding-right: max(16px, calc((100% - 1200px) / 2)); }
 }
+
+/* --- Компактная шапка на узком экране --- */
+.obe-topbar { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: 6px; }
+.obe-structure-bar {
+  position: relative;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--obe-border);
+}
+.obe-structure-bar > .obe-btn { flex: 0 0 auto; }
+.obe-structure-bar > .obe-btn.obe-primary { flex: 1 1 auto; }
+.obe-menu-wrap { position: relative; flex: 0 0 auto; }
+.obe-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 200px;
+  padding: 6px;
+  border: 1px solid var(--obe-border-strong);
+  border-radius: 10px;
+  background: var(--obe-raised);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5);
+}
+.obe-menu .obe-btn { width: 100%; text-align: left; }
+.obe-structure-meta { flex: 0 0 auto; padding: 6px 10px 4px; border-bottom: 1px solid var(--obe-border); }
+.obe-structure-meta .obe-field { margin: 2px 0; }
+.obe-structure-meta textarea {
+  min-height: 44px;
+  width: 100%;
+  max-width: 100%;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--obe-border-strong);
+  background: var(--obe-raised);
+  color: var(--obe-text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.3;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.obe-structure-meta .obe-kind { display: block; padding: 2px 0 0; }
+.obe-tabs { padding-top: 6px; }
+
+/* --- Вооружение: две строки --- */
+.obe-weapon { margin: 6px 0; padding: 8px; border: 1px solid var(--obe-border); border-radius: 8px; background: rgba(255, 255, 255, 0.02); }
+.obe-weapon-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.obe-weapon-head .obe-item-name { font-weight: 600; }
+.obe-weapon-fields { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 6px; }
+
+/* --- Действия с узлом: одна строка --- */
+.obe-node-actions { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 44px 44px minmax(0, 1.1fr); gap: 6px; margin: 4px 0 8px; }
+.obe-node-actions .obe-btn { padding: 8px 4px; min-width: 44px; white-space: nowrap; }
+.obe-node-head { margin-bottom: 4px; }
+
+/* --- Вопрос о несохранённых правках --- */
+.obe-prompt-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(6, 8, 11, 0.72);
+}
+.obe-prompt {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--obe-border-strong);
+  border-radius: 12px;
+  background: var(--obe-surface);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+.obe-prompt-title { font-size: 17px; font-weight: 700; }
+.obe-prompt-text { color: var(--obe-muted); margin-bottom: 4px; }
+.obe-prompt .obe-btn { width: 100%; }
+.obe-structure-meta { padding: 4px 10px 2px; }
+.obe-structure-meta .obe-field { gap: 2px; margin: 1px 0; }
+.obe-tabs { padding-top: 4px; }
+.obe-structure-bar { padding-top: max(6px, env(safe-area-inset-top)); }
+/* --- Должности: две строки, название целиком --- */
+.obe-role { margin: 6px 0; padding: 8px; border: 1px solid var(--obe-border); border-radius: 8px; background: rgba(255, 255, 255, 0.02); }
+.obe-role-head { display: flex; align-items: flex-start; gap: 8px; }
+.obe-role-fields { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 6px; }
+.obe-role textarea, .obe-eq textarea {
+  flex: 1 1 auto;
+  min-height: 44px;
+  width: 100%;
+  max-width: 100%;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--obe-border-strong);
+  background: var(--obe-raised);
+  color: var(--obe-text);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.3;
+  resize: none;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.obe-eq-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.obe-eq-fields .obe-eq-name { grid-column: 1 / -1; }

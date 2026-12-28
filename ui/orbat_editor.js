@@ -132,6 +132,8 @@ export function openOrbatEditor(options = {}) {
     dirty: false,
     message: null, // { kind: "ok" | "warn" | "error", text }
     confirmDelete: null,
+    menuOpen: false,
+    prompt: null, // { action: "list" | "close" } — вопрос о несохранённых правках
   };
 
   const root = doc.createElement("div");
@@ -143,8 +145,24 @@ export function openOrbatEditor(options = {}) {
   container.appendChild(root);
 
   let closed = false;
+  let messageTimer = null;
+  const win0 = doc.defaultView;
 
-  function setMessage(kind, text) { state.message = text ? { kind, text } : null; }
+  function setMessage(kind, text) {
+    if (messageTimer) { win0?.clearTimeout(messageTimer); messageTimer = null; }
+    state.message = text ? { kind, text } : null;
+    // Сообщение об успехе исчезает само.
+    if (kind === "ok" && text && win0) {
+      messageTimer = win0.setTimeout(() => {
+        messageTimer = null;
+        if (state.message && state.message.kind === "ok") {
+          state.message = null;
+          const m = root.querySelector('[data-obe="message"]');
+          if (m) m.remove();
+        }
+      }, 3000);
+    }
+  }
 
   function messageHtml() {
     if (!state.message) return "";
@@ -225,16 +243,39 @@ export function openOrbatEditor(options = {}) {
   function structureBarHtml() {
     const s = state.structure;
     const kind = state.origin?.kind === "custom" || (typeof s.id === "string" && s.id.startsWith("user_")) ? "пользовательский" : "копия встроенного";
-    return `<div class="obe-structure-bar">
-      <button type="button" class="obe-btn" data-act="back-list" aria-label="К списку штатов">‹ Штаты</button>
-      <label class="obe-field obe-field-grow"><span>Название штата</span><input type="text" data-field="structure.name" value="${esc(s.name)}" /></label>
+    const menu = state.menuOpen ? `<div class="obe-menu" role="menu" data-obe="menu">
+        <button type="button" class="obe-btn" role="menuitem" data-act="export">Выгрузить JSON</button>
+        <button type="button" class="obe-btn" role="menuitem" data-act="import">Загрузить JSON</button>
+      </div>` : "";
+    const meta = state.view === "node" ? "" : `<div class="obe-structure-meta" data-obe="structure-meta">
+      <label class="obe-field"><span>Название штата</span><textarea rows="1" data-field="structure.name" data-obe="structure-name">${esc(s.name)}</textarea></label>
+      <label class="obe-field"><span>Вариант (подпись)</span><textarea rows="1" data-field="structure.variantLabel" data-obe="structure-variant">${esc(s.variantLabel || "")}</textarea></label>
       <span class="obe-kind">${esc(kind)}${state.dirty ? " · не сохранено" : ""}</span>
-    </div>
-    <div class="obe-toolbar">
+    </div>`;
+    return `<div class="obe-structure-bar" data-obe="structure-bar">
+      <button type="button" class="obe-btn" data-act="back-list" aria-label="К списку штатов">‹ Штаты</button>
       <button type="button" class="obe-btn obe-primary" data-act="save">Сохранить</button>
-      <button type="button" class="obe-btn" data-act="export">Выгрузить JSON</button>
-      <button type="button" class="obe-btn" data-act="import">Загрузить JSON</button>
+      <div class="obe-menu-wrap">
+        <button type="button" class="obe-btn obe-icon" data-act="menu" aria-haspopup="menu" aria-expanded="${state.menuOpen}" aria-label="Действия со штатом: выгрузка и загрузка JSON" title="Действия">⋯</button>
+        ${menu}
+      </div>
+      <button type="button" class="obe-btn obe-close" data-act="close" aria-label="Закрыть редактор ОШС">×</button>
       <input type="file" accept="application/json,.json" class="obe-file" data-obe="file" hidden />
+    </div>
+    ${meta}`;
+  }
+
+  function promptHtml() {
+    if (!state.prompt) return "";
+    const what = state.prompt.action === "close" ? "закрыть редактор" : "вернуться к списку штатов";
+    return `<div class="obe-prompt-backdrop" data-obe="prompt">
+      <div class="obe-prompt" role="alertdialog" aria-modal="true" aria-labelledby="obePromptTitle">
+        <div class="obe-prompt-title" id="obePromptTitle">Есть несохранённые правки</div>
+        <div class="obe-prompt-text">Сохранить штат, прежде чем ${esc(what)}?</div>
+        <button type="button" class="obe-btn obe-primary" data-act="prompt-save">Сохранить</button>
+        <button type="button" class="obe-btn obe-danger-outline" data-act="prompt-discard">Выйти без сохранения</button>
+        <button type="button" class="obe-btn" data-act="prompt-stay">Остаться</button>
+      </div>
     </div>`;
   }
 
@@ -264,10 +305,6 @@ export function openOrbatEditor(options = {}) {
   function renderTree() {
     const total = computeRollup(state.structure.root);
     root.innerHTML = `
-      <header class="obe-topbar">
-        <div class="obe-title"><span class="obe-title-main">Редактор ОШС</span><span class="obe-title-sub">${esc(state.structure.name)}</span></div>
-        <button type="button" class="obe-btn obe-close" data-act="close" aria-label="Закрыть редактор ОШС">×</button>
-      </header>
       ${structureBarHtml()}
       ${messageHtml()}
       ${tabsHtml()}
@@ -279,8 +316,20 @@ export function openOrbatEditor(options = {}) {
           ${summaryHtml()}
         </section>
         <section class="obe-pane obe-pane-node" data-obe="node-pane">${nodeHtml()}</section>
-      </div>`;
+      </div>
+      ${promptHtml()}`;
     bindFileInput();
+    autosizeName();
+  }
+
+  function autosizeName() {
+    const ta = root.querySelector('[data-obe="structure-name"]');
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = Math.max(44, ta.scrollHeight + 2) + "px";
+    for (const t of root.querySelectorAll('textarea[data-role="title"], textarea[data-equipment="name"]')) { t.style.height = "auto"; t.style.height = Math.max(44, t.scrollHeight + 2) + "px"; }
+    const tv = root.querySelector('[data-obe="structure-variant"]');
+    if (tv) { tv.style.height = "auto"; tv.style.height = Math.max(44, tv.scrollHeight + 2) + "px"; }
   }
 
   // ---------------- Свойства узла ----------------
@@ -288,15 +337,17 @@ export function openOrbatEditor(options = {}) {
   function rolesHtml(node) {
     const roles = Array.isArray(node.personnel?.roles) ? node.personnel.roles : [];
     const weapons = ORBAT_CATALOG.weapons || [];
-    const rows = roles.map((r, i) => `<div class="obe-row obe-role-row" data-role-index="${i}">
-        <input type="text" data-role="title" data-index="${i}" value="${esc(r.title || "")}" aria-label="Должность" placeholder="Должность" />
-        <input type="number" inputmode="numeric" min="0" data-role="count" data-index="${i}" value="${esc(r.count ?? 0)}" aria-label="Количество мест" />
-        <select data-role="weaponId" data-index="${i}" aria-label="Вооружение должности"><option value="">—</option>${optionsHtml(weapons.map((w) => ({ id: w.id, labelRu: w.name })), r.weaponId || "")}</select>
-        <button type="button" class="obe-btn obe-icon obe-danger-outline" data-act="del-role" data-index="${i}" aria-label="Удалить должность">×</button>
+    const rows = roles.map((r, i) => `<div class="obe-role" data-role-index="${i}">
+        <div class="obe-role-head"><textarea rows="1" data-role="title" data-index="${i}" aria-label="Должность" placeholder="Должность">${esc(r.title || "")}</textarea>
+          <button type="button" class="obe-btn obe-icon obe-danger-outline" data-act="del-role" data-index="${i}" aria-label="Удалить должность">×</button></div>
+        <div class="obe-role-fields">
+          <label class="obe-field obe-field-count"><span>Мест</span><input type="number" inputmode="numeric" min="0" data-role="count" data-index="${i}" value="${esc(r.count ?? 0)}" aria-label="Количество мест" /></label>
+          <label class="obe-field"><span>Вооружение</span><select data-role="weaponId" data-index="${i}" aria-label="Вооружение должности"><option value="">—</option>${optionsHtml(weapons.map((w) => ({ id: w.id, labelRu: w.name })), r.weaponId || "")}</select></label>
+        </div>
       </div>`).join("");
     return `<section class="obe-block"><div class="obe-block-head"><h3 class="obe-subtitle">Должности</h3>
         <button type="button" class="obe-btn" data-act="add-role">+ Должность</button></div>
-      ${roles.length ? `<div class="obe-row obe-role-row obe-row-head"><span>Должность</span><span>Мест</span><span>Вооружение</span><span></span></div>${rows}` : '<div class="obe-muted">Должности не заданы.</div>'}
+      ${roles.length ? `${rows}` : '<div class="obe-muted">Должности не заданы.</div>'}
     </section>`;
   }
 
@@ -305,16 +356,17 @@ export function openOrbatEditor(options = {}) {
     const cat = ORBAT_CATALOG.weapons || [];
     const rows = list.map((w, i) => {
       const spec = catalogWeapon(w.id);
-      const profile = "combatProfileId" in w ? w.combatProfileId : spec?.combatProfileId;
-      return `<div class="obe-row obe-weapon-row" data-weapon-index="${i}">
-        <span class="obe-item-name">${esc(spec?.name || w.name || w.id)}<small>${esc(w.id)}${profile !== undefined ? " · профиль " + esc(profile ?? "нет") : ""}</small></span>
-        <input type="number" inputmode="numeric" min="0" data-weapon="count" data-index="${i}" value="${esc(w.count ?? 0)}" aria-label="Количество" />
-        <select data-weapon="role" data-index="${i}" aria-label="Назначение">${optionsHtml(ORBAT_CATALOG.weaponRoles, w.role || "primary")}</select>
-        <button type="button" class="obe-btn obe-icon obe-danger-outline" data-act="del-weapon" data-index="${i}" aria-label="Удалить вооружение">×</button>
+      return `<div class="obe-weapon" data-weapon-index="${i}">
+        <div class="obe-weapon-head"><span class="obe-item-name">${esc(spec?.name || w.name || w.id)}</span>
+          <button type="button" class="obe-btn obe-icon obe-danger-outline" data-act="del-weapon" data-index="${i}" aria-label="Удалить вооружение">×</button></div>
+        <div class="obe-weapon-fields">
+          <label class="obe-field obe-field-count"><span>Кол-во</span><input type="number" inputmode="numeric" min="0" data-weapon="count" data-index="${i}" value="${esc(w.count ?? 0)}" aria-label="Количество" /></label>
+          <label class="obe-field obe-field-role"><span>Назначение</span><select data-weapon="role" data-index="${i}" aria-label="Назначение">${optionsHtml(ORBAT_CATALOG.weaponRoles, w.role || "primary")}</select></label>
+        </div>
       </div>`;
     }).join("");
     return `<section class="obe-block"><h3 class="obe-subtitle">Вооружение</h3>
-      ${list.length ? `<div class="obe-row obe-weapon-row obe-row-head"><span>Образец</span><span>Кол-во</span><span>Назначение</span><span></span></div>${rows}` : '<div class="obe-muted">Вооружения нет.</div>'}
+      ${list.length ? rows : '<div class="obe-muted">Вооружения нет.</div>'}
       <div class="obe-add-row">
         <select data-obe="add-weapon" aria-label="Образец вооружения">${cat.map((w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`).join("")}</select>
         <button type="button" class="obe-btn" data-act="add-weapon">+ Добавить</button>
@@ -327,12 +379,11 @@ export function openOrbatEditor(options = {}) {
     const cat = ORBAT_CATALOG.equipment || [];
     const rows = list.map((eq, i) => {
       const spec = catalogEquipment(eq.id);
-      const profile = "combatProfileId" in eq ? eq.combatProfileId : spec?.combatProfileId;
       return `<div class="obe-eq" data-equipment-index="${i}">
-        <div class="obe-eq-head"><span class="obe-item-name">${esc(eq.name || spec?.name || eq.id)}<small>${esc(eq.id)} · ${esc(eq.category || spec?.category || "")}${profile !== undefined ? " · профиль " + esc(profile ?? "нет") : ""}</small></span>
+        <div class="obe-eq-head"><span class="obe-item-name">${esc(eq.name || spec?.name || eq.id)}</span>
           <button type="button" class="obe-btn obe-icon obe-danger-outline" data-act="del-equipment" data-index="${i}" aria-label="Удалить технику">×</button></div>
         <div class="obe-eq-fields">
-          <label class="obe-field"><span>Название</span><input type="text" data-equipment="name" data-index="${i}" value="${esc(eq.name || "")}" /></label>
+          <label class="obe-field obe-eq-name"><span>Название</span><textarea rows="1" data-equipment="name" data-index="${i}">${esc(eq.name || "")}</textarea></label>
           <label class="obe-field"><span>По штату</span><input type="number" inputmode="numeric" min="0" data-equipment="authorized" data-index="${i}" value="${esc(eq.authorized ?? 0)}" /></label>
           <label class="obe-field"><span>В наличии</span><input type="number" inputmode="numeric" min="0" data-equipment="current" data-index="${i}" value="${esc(eq.current ?? 0)}" /></label>
         </div>
@@ -361,23 +412,22 @@ export function openOrbatEditor(options = {}) {
     const p = node.personnel || {};
     return `
       <div class="obe-node-head">
-        <button type="button" class="obe-btn obe-only-narrow" data-act="view-tree">‹ К дереву</button>
-        <span class="obe-sym obe-sym-lg">${symbolHtml(node, 56)}</span>
+        <span class="obe-sym obe-sym-lg">${symbolHtml(node, 48)}</span>
         <div class="obe-node-head-text"><b>${esc(node.name)}</b><small>${esc(echelonLabelRu(node.echelon))} · ${esc(labelOf(ORBAT_CATALOG.roles, node.role) || "")}${parent ? " · в составе: " + esc(parent.name) : ""}</small></div>
       </div>
-      <div class="obe-toolbar obe-node-actions">
-        <button type="button" class="obe-btn" data-act="add-child" data-id="${esc(node.id)}">+ Подчинённое</button>
-        <button type="button" class="obe-btn" data-act="dup-node"${isRoot ? " disabled" : ""}>Дублировать</button>
+      <div class="obe-node-actions" data-obe="node-actions">
+        <button type="button" class="obe-btn" data-act="add-child" data-id="${esc(node.id)}">+ Подчин.</button>
+        <button type="button" class="obe-btn" data-act="dup-node"${isRoot ? " disabled" : ""}>Дубль</button>
         <button type="button" class="obe-btn" data-act="move-up"${isRoot ? " disabled" : ""} aria-label="Выше среди соседних">↑</button>
         <button type="button" class="obe-btn" data-act="move-down"${isRoot ? " disabled" : ""} aria-label="Ниже среди соседних">↓</button>
-        <button type="button" class="obe-btn obe-danger-outline" data-act="del-node"${isRoot ? " disabled" : ""}>Удалить узел</button>
+        <button type="button" class="obe-btn obe-danger-outline" data-act="del-node"${isRoot ? " disabled" : ""}>Удалить</button>
       </div>
       <section class="obe-block"><h3 class="obe-subtitle">Подразделение</h3>
         <label class="obe-field"><span>Название</span><input type="text" data-field="name" value="${esc(node.name)}" /></label>
+        <label class="obe-field"><span>Краткое название</span><input type="text" data-field="shortName" value="${esc(node.shortName || "")}" /></label>
+        <label class="obe-field"><span>Эшелон</span><select data-field="echelon">${optionsHtml(ORBAT_CATALOG.echelons, node.echelon)}</select></label>
+        <label class="obe-field"><span>Роль</span><select data-field="role">${optionsHtml(ORBAT_CATALOG.roles, node.role)}</select></label>
         <div class="obe-grid-2">
-          <label class="obe-field"><span>Краткое название</span><input type="text" data-field="shortName" value="${esc(node.shortName || "")}" /></label>
-          <label class="obe-field"><span>Эшелон</span><select data-field="echelon">${optionsHtml(ORBAT_CATALOG.echelons, node.echelon)}</select></label>
-          <label class="obe-field"><span>Роль</span><select data-field="role">${optionsHtml(ORBAT_CATALOG.roles, node.role)}</select></label>
           <label class="obe-field"><span>Статус подчинения</span><select data-field="attachmentStatus">${optionsHtml(ORBAT_CATALOG.attachmentStatuses, node.attachmentStatus || "organic")}</select></label>
           <label class="obe-field"><span>Подвижность</span><select data-field="mobility">${optionsHtml(ORBAT_CATALOG.mobilityModes, node.mobility || "foot")}</select></label>
           <label class="obe-field obe-check"><input type="checkbox" data-field="deployable"${node.deployable ? " checked" : ""} /><span>Развёртывается отдельно</span></label>
@@ -403,6 +453,27 @@ export function openOrbatEditor(options = {}) {
   }
 
   // ---------------- Действия ----------------
+
+  // Уход из открытого штата: при несохранённых правках спрашивает внутри окна.
+  function requestLeave(action) {
+    state.menuOpen = false;
+    if (state.structure && state.dirty) {
+      state.prompt = { action };
+      render();
+      return;
+    }
+    performLeave(action);
+  }
+
+  function performLeave(action) {
+    state.prompt = null;
+    if (action === "close") { close(true); return; }
+    state.view = "list";
+    state.structure = null;
+    state.dirty = false;
+    setMessage(null);
+    render();
+  }
 
   function openStructure(structure, origin) {
     state.structure = structure;
@@ -465,14 +536,20 @@ export function openOrbatEditor(options = {}) {
 
   function onClick(ev) {
     const btn = ev.target.closest("[data-act]");
+    if (state.menuOpen && !(btn && (btn.dataset.act === "menu" || btn.closest(".obe-menu")))) {
+      state.menuOpen = false;
+      if (!btn) { render(); return; }
+      render();
+    }
     if (!btn || !root.contains(btn) || btn.disabled) return;
+    if (state.prompt && !btn.closest('[data-obe="prompt"]')) return;
     const act = btn.dataset.act;
     const id = btn.dataset.id;
     const idx = btn.dataset.index !== undefined ? Number(btn.dataset.index) : -1;
     const s = state.structure;
     const node = s ? currentNode() : null;
     switch (act) {
-      case "close": close(); return;
+      case "close": requestLeave("close"); return;
       case "new": openStructure(createBlankStructure(), { kind: "new", id: null }); state.dirty = true; break;
       case "open": {
         if (btn.dataset.kind === "builtin") {
@@ -493,19 +570,38 @@ export function openOrbatEditor(options = {}) {
         setMessage(ok ? "ok" : "warn", ok ? "Пользовательский штат удалён." : "Штат не найден.");
         break;
       }
-      case "back-list": state.view = "list"; state.structure = null; setMessage(null); break;
+      case "back-list": requestLeave("list"); return;
+      case "menu": state.menuOpen = !state.menuOpen; break;
+      case "prompt-stay": state.prompt = null; break;
+      case "prompt-discard": performLeave(state.prompt ? state.prompt.action : "list"); return;
+      case "prompt-save": {
+        const action = state.prompt ? state.prompt.action : "list";
+        const res = save();
+        if (res && res.ok) { performLeave(action); return; }
+        state.prompt = null;
+        render();
+        return;
+      }
       case "view-tree": state.view = "tree"; break;
       case "view-node": state.view = "node"; break;
       case "toggle": if (state.collapsed.has(id)) state.collapsed.delete(id); else state.collapsed.add(id); break;
       case "select": state.selectedId = id; state.view = "node"; break;
       case "save": save(); return;
       case "export": {
+        state.menuOpen = false;
         const out = exportable(s);
         downloadJson(doc, out, `${out.id || "orbat_structure"}.json`);
         setMessage("ok", "JSON штата выгружен.");
         break;
       }
-      case "import": { const f = root.querySelector('[data-obe="file"]'); if (f) f.click(); return; }
+      case "import": {
+        state.menuOpen = false;
+        const f = root.querySelector('[data-obe="file"]');
+        render();
+        const f2 = root.querySelector('[data-obe="file"]') || f;
+        if (f2) f2.click();
+        return;
+      }
       case "add-child": {
         const parent = findNode(s.root, id) || node;
         const child = addChildNode(s.root, parent.id, { name: "Новое подразделение" });
@@ -566,8 +662,8 @@ export function openOrbatEditor(options = {}) {
     const el = ev.target;
     const s = state.structure;
     if (!s) return;
-    if (el.dataset.field === "structure.name") {
-      s.name = el.value;
+    if (el.dataset.field === "structure.name" || el.dataset.field === "structure.variantLabel") {
+      s[el.dataset.field === "structure.name" ? "name" : "variantLabel"] = el.value;
       markDirty();
       render();
       return;
@@ -629,19 +725,37 @@ export function openOrbatEditor(options = {}) {
   }
 
   function onKey(ev) {
-    if (ev.key === "Escape") { ev.stopPropagation(); close(); }
+    if (ev.key !== "Escape") return;
+    ev.stopPropagation();
+    if (state.prompt) { state.prompt = null; render(); return; }
+    if (state.menuOpen) { state.menuOpen = false; render(); return; }
+    if (state.structure) { requestLeave("close"); return; }
+    close();
+  }
+
+  function onInput(ev) {
+    const el = ev.target;
+    if (el.dataset && (el.dataset.obe === "structure-name" || el.dataset.obe === "structure-variant" || el.dataset.role === "title" || el.dataset.equipment === "name")) {
+      el.style.height = "auto";
+      el.style.height = Math.max(44, el.scrollHeight + 2) + "px";
+    }
   }
 
   root.addEventListener("click", onClick);
   root.addEventListener("change", onChange);
   root.addEventListener("keydown", onKey);
+  root.addEventListener("input", onInput);
 
-  function close() {
+  // force=true — закрытие уже подтверждено (или правок нет).
+  function close(force = false) {
     if (closed) return;
+    if (force !== true && state.structure && state.dirty) { requestLeave("close"); return; }
     closed = true;
+    if (messageTimer) { win0?.clearTimeout(messageTimer); messageTimer = null; }
     root.removeEventListener("click", onClick);
     root.removeEventListener("change", onChange);
     root.removeEventListener("keydown", onKey);
+    root.removeEventListener("input", onInput);
     root.remove();
     if (onClose) onClose();
   }

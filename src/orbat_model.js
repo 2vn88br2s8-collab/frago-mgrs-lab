@@ -28,8 +28,6 @@ export function deepClone(obj) {
 
 // --- Детерминированные идентификаторы ---
 
-let _idCounter = 0;
-
 export function collectNodeIds(root, into = new Set()) {
   if (!root || typeof root !== "object") return into;
   if (typeof root.id === "string") into.add(root.id);
@@ -37,15 +35,23 @@ export function collectNodeIds(root, into = new Set()) {
   return into;
 }
 
-// Следующий свободный id вида "<prefix>_<n>". Если передан корень, id не совпадает ни с одним узлом дерева.
+
+// Следующий свободный id вида "<prefix>_<n>". Номер выводится из id, уже имеющихся в дереве:
+// берётся наибольший номер среди id "<prefix>_<число>" плюс один, поэтому одно и то же состояние
+// дерева всегда даёт один и тот же следующий id. Занятые id пропускаются.
+// root — корень дерева или набор уже занятых id.
 export function generateId(prefix = "node", root = null) {
-  const used = root ? collectNodeIds(root) : null;
+  const used = root instanceof Set ? new Set(root) : root ? collectNodeIds(root) : new Set();
   const base = String(prefix || "node").replace(/[^\w-]+/g, "_") || "node";
-  for (;;) {
-    _idCounter += 1;
-    const id = `${base}_${_idCounter}`;
-    if (!used || !used.has(id)) return id;
+  const re = new RegExp("^" + base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "_(\\d+)$");
+  let max = 0;
+  for (const id of used) {
+    const m = re.exec(id);
+    if (m) max = Math.max(max, Number(m[1]));
   }
+  let n = max + 1;
+  while (used.has(`${base}_${n}`)) n += 1;
+  return `${base}_${n}`;
 }
 
 // --- Создание узлов и штатов ---
@@ -123,10 +129,11 @@ function reseedSubtreeIds(node, root) {
   const used = collectNodeIds(root);
   const assignUnique = (n) => {
     let id;
-    do { id = generateId(n.echelon || "u"); } while (used.has(id));
+    do { id = generateId(n.echelon || "u", used); } while (used.has(id));
     used.add(id);
     n.id = id;
     n.children = (n.children || []).map(assignUnique);
+    return n;
   };
   assignUnique(copy);
   return copy;
