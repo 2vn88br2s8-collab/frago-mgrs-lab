@@ -27,6 +27,7 @@ import {
   checkShooterLos,
   vehicleProfileOf,
   weaponProfile,
+  WEAPON_PROFILES,
   VEHICLE_ARMAMENT,
   shooterInability,
   SUPPRESSION_FIRE_THRESHOLD,
@@ -3631,7 +3632,8 @@ function phaseTccc(state, sink, options = {}) {
     try {
       const prevZones = deepClone(state.doctrineState?.zoneHold ?? {});
       updateDoctrineState(state, state.doctrineConfig);
-      state.victory = evaluateDoctrinalVictory(state, state.doctrineConfig, state.initialUnitsSnapshot || state.initialUnits);
+      const initUnits = Array.isArray(state.initialUnitsSnapshot) && state.initialUnitsSnapshot.length > 0 ? state.initialUnitsSnapshot : state.initialUnits;
+      state.victory = evaluateDoctrinalVictory(state, state.doctrineConfig, initUnits);
       const curZones = state.doctrineState?.zoneHold ?? {};
       for (const [zid, zh] of Object.entries(curZones)) {
         if (zh?.capturedBy && prevZones[zid]?.capturedBy !== zh.capturedBy) {
@@ -3835,12 +3837,11 @@ function secondaryWeaponIdReadOnly(s) {
 }
 
 function soldierWeaponsReadOnly(s) {
-  const out = [];
-  const p = primaryWeaponIdReadOnly(s);
-  if (p) out.push(p);
+  const list = [primaryWeaponIdReadOnly(s)];
   const sec = secondaryWeaponIdReadOnly(s);
-  if (sec && sec !== p) out.push(sec);
-  return out;
+  if (sec && sec !== list[0] && WEAPON_PROFILES[sec] && !["pm_pistol"].includes(sec)) list.push(sec);
+  if (Array.isArray(s?.extraWeapons)) for (const w of s.extraWeapons) if (!list.includes(w)) list.push(w);
+  return list;
 }
 
 function soldierAmmoReadOnly(s, weaponId) {

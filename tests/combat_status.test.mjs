@@ -222,3 +222,44 @@ test("5. buildTurnSummary берёт имя контакта из c.name", () =>
     assert.equal(c.labelRu, "Отделение РФ-Альфа", "имя опознанного контакта взято из c.name");
   }
 });
+
+test("6. soldierWeaponsReadOnly соответствует weaponsForSoldier: pm_pistol не даёт ложный БК, extraWeapons учитываются", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 250, 0);
+  const st = TE.createGameState({
+    seed: 706,
+    aiEnabled: false,
+    units: [
+      {
+        id: "z_pistol",
+        name: "ЗСУ-Пистолет",
+        side: "zsu",
+        position: posZ,
+        maneuverMode: "contact",
+        detectedEnemyIds: ["r1"],
+        soldiers: [
+          {
+            id: "z_p1",
+            alive: true,
+            position: { ...posZ },
+            weaponId: "ak74",
+            secondaryWeaponId: "pm_pistol",
+            combat: { ammo: { ak74: 0 } },
+          },
+        ],
+      },
+      { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 51, "r1") },
+    ],
+  });
+
+  // Основное пусто, вторичное — pm_pistol (игнорируется в weaponsForSoldier) => noAmmo: true
+  let cs = TE.getUnitCombatStatus(st, "z_pistol");
+  assert.equal(cs.noAmmo, true, "pm_pistol не должен считаться доступным БК при пустом основном оружии");
+  assert.equal(cs.status, "no_ammo");
+
+  // Добавляем extraWeapons (rpg7) с БК => noAmmo: false
+  st.units[0].soldiers[0].extraWeapons = ["rpg7"];
+  cs = TE.getUnitCombatStatus(st, "z_pistol");
+  assert.equal(cs.noAmmo, false, "extraWeapons учитываются в проверке БК");
+  assert.equal(cs.fire.canFire, true);
+});
