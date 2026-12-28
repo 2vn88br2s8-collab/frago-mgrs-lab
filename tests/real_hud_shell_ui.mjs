@@ -2649,6 +2649,200 @@ async function verifyViewport(label, width, height) {
     }
 
 
+    // Нижняя карточка: реальный вертикальный touch-свайп (CDP) по телу .tt-peek и по шапке.
+    if (width <= 600) {
+      const swipeTouch = async (x0, y0, x1, y1, steps = 8) => {
+        const tp = (x, y) => [{ x, y, radiusX: 5, radiusY: 5, force: 1, id: 1 }];
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: tp(x0, y0) });
+        for (let i = 1; i <= steps; i++) {
+          await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: tp(x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps) });
+          await sleep(16);
+        }
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(320);
+      };
+      const sheetState = () => evalJs(`(() => {
+        const sheet = document.querySelector('.tt-unit-sheet');
+        const peek = sheet.querySelector('.tt-peek');
+        const handle = sheet.querySelector('[data-tt="handle"]');
+        const pr = peek.getBoundingClientRect();
+        const hr = handle.getBoundingClientRect();
+        const sr = sheet.getBoundingClientRect();
+        const bars = peek.querySelector('.tt-bars').getBoundingClientRect();
+        const name = peek.querySelector('.tt-unit-name').getBoundingClientRect();
+        const at = (x, y) => { const el = document.elementFromPoint(x, y); return el ? (el.closest('[data-tt="handle"]') ? 'handle' : (el.closest('.tt-peek') ? 'peek' : el.className)) : null; };
+        return {
+          hidden: sheet.hidden, expanded: sheet.classList.contains('expanded'), h: sr.height,
+          peekPt: { x: bars.left + bars.width / 2, y: bars.top + bars.height / 2 },
+          peekHit: at(bars.left + bars.width / 2, bars.top + bars.height / 2),
+          headPt: { x: name.left + name.width / 2, y: name.top + name.height / 2 },
+          headHit: at(name.left + name.width / 2, name.top + name.height / 2),
+          handlePt: { x: hr.left + hr.width / 2, y: hr.top + hr.height / 2 },
+          peekTouch: getComputedStyle(peek).touchAction, sheetTouch: getComputedStyle(sheet).touchAction,
+          peekTop: pr.top,
+        };
+      })()`);
+      await evalJs(`(() => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); app.toggleSheetExpanded(false); })()`);
+      await sleep(250);
+      const c0 = await sheetState();
+      assert(!c0.hidden && !c0.expanded, `${label}: sheet not visible+collapsed before swipe ${JSON.stringify(c0)}`);
+      assert(c0.peekHit === 'peek', `${label}: swipe-up start point is not on .tt-peek body ${JSON.stringify(c0)}`);
+      assert(c0.sheetTouch === 'none' && c0.peekTouch === 'none', `${label}: collapsed sheet touch-action ${JSON.stringify(c0)}`);
+      // (a) свайп вверх по телу .tt-peek (не по ручке)
+      await swipeTouch(c0.peekPt.x, c0.peekPt.y, c0.peekPt.x, c0.peekPt.y - 90);
+      const c1 = await sheetState();
+      assert(c1.expanded && c1.h > c0.h + 40, `${label}: swipe up on collapsed .tt-peek body did not expand ${JSON.stringify({ c0, c1 })}`);
+      await sleep(600);
+      const c1b = await sheetState();
+      assert(c1b.expanded, `${label}: sheet bounced back closed after swipe up ${JSON.stringify(c1b)}`);
+      assert(c1b.headHit === 'peek', `${label}: swipe-down start point is not on expanded .tt-peek ${JSON.stringify(c1b)}`);
+      // (b) свайп вниз по шапке / .tt-peek развёрнутой карточки
+      await swipeTouch(c1b.headPt.x, c1b.headPt.y, c1b.headPt.x, c1b.headPt.y + 80);
+      const c2 = await sheetState();
+      assert(!c2.expanded && c2.h < c1b.h - 40, `${label}: swipe down on expanded header did not collapse ${JSON.stringify({ c1b, c2 })}`);
+      await sleep(600);
+      const c2b = await sheetState();
+      assert(!c2b.expanded, `${label}: sheet bounced back open after swipe down ${JSON.stringify(c2b)}`);
+      // Короткий тап по ручке по-прежнему разворачивает и сворачивает.
+      const tap = async (pt) => {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: pt.x, y: pt.y, radiusX: 5, radiusY: 5, force: 1, id: 1 }] });
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(320);
+      };
+      await tap(c2b.handlePt);
+      const c3 = await sheetState();
+      assert(c3.expanded, `${label}: short tap on handle did not expand ${JSON.stringify(c3)}`);
+      await tap(c3.handlePt);
+      const c4 = await sheetState();
+      assert(!c4.expanded, `${label}: short tap on handle did not collapse ${JSON.stringify(c4)}`);
+      // Развёрнутая: прокрутка содержимого вкладки вниз (палец вверх) и свайп вниз при scrollTop > 0 не сворачивают карточку.
+      await tap(c4.handlePt);
+      const content = await evalJs(`(async () => {
+        const sheet = document.querySelector('.tt-unit-sheet');
+        sheet.querySelector('[data-sheet-tab="med"]')?.click();
+        await new Promise((r) => setTimeout(r, 360));
+        const page = sheet.querySelector('.tt-sheet-page[data-sheet-page="med"]');
+        page.scrollTop = 0;
+        const r = page.getBoundingClientRect();
+        return { expanded: sheet.classList.contains('expanded'), x: r.left + r.width / 2, y: r.top + r.height / 2, canScroll: page.scrollHeight > page.clientHeight + 1 };
+      })()`);
+      assert(content.expanded && content.canScroll, `${label}: med tab content not scrollable ${JSON.stringify(content)}`);
+      await swipeTouch(content.x, content.y + 60, content.x, content.y - 80);
+      const afterScroll = await evalJs(`(() => { const sheet = document.querySelector('.tt-unit-sheet'); const page = sheet.querySelector('.tt-sheet-page[data-sheet-page="med"]'); return { expanded: sheet.classList.contains('expanded'), scrollTop: page.scrollTop }; })()`);
+      assert(afterScroll.expanded && afterScroll.scrollTop > 0, `${label}: content swipe up did not scroll or collapsed sheet ${JSON.stringify(afterScroll)}`);
+      await swipeTouch(content.x, content.y - 40, content.x, content.y + 50);
+      const afterDownMid = await evalJs(`(() => { const sheet = document.querySelector('.tt-unit-sheet'); const page = sheet.querySelector('.tt-sheet-page[data-sheet-page="med"]'); return { expanded: sheet.classList.contains('expanded'), scrollTop: page.scrollTop }; })()`);
+      assert(afterDownMid.expanded, `${label}: swipe down inside scrolled content collapsed sheet ${JSON.stringify(afterDownMid)}`);
+      // Свайп вниз в содержимом, когда оно в самом верху, сворачивает карточку.
+      await evalJs(`(() => { const page = document.querySelector('.tt-sheet-page[data-sheet-page="med"]'); page.scrollTop = 0; })()`);
+      await sleep(80);
+      await swipeTouch(content.x, content.y - 40, content.x, content.y + 50);
+      const afterDownTop = await evalJs(`(() => ({ expanded: document.querySelector('.tt-unit-sheet').classList.contains('expanded') }))()`);
+      assert(!afterDownTop.expanded, `${label}: swipe down in content at scrollTop 0 did not collapse ${JSON.stringify(afterDownTop)}`);
+      console.log(`PASS  Chrome ${label}: sheet touch swipe — peek body up expands (${Math.round(c0.h)}→${Math.round(c1.h)}px), header down collapses (${Math.round(c2.h)}px), handle taps OK, content scroll kept open (scrollTop=${afterScroll.scrollTop}), content down at top collapses`);
+    }
+
+    // «Бойцы / Мед»: список личного состава без ограничения 220px, содержимое вкладки доходит до низа карточки.
+    if (width <= 768) {
+      const roster = await evalJs(`(async () => {
+        const app = window.__MGRS_APP__;
+        app.selectUnit('zsu_1sq');
+        const sheet = document.querySelector('.tt-unit-sheet');
+        if (!sheet.classList.contains('expanded')) app.toggleSheetExpanded(true);
+        await new Promise((r) => setTimeout(r, 200));
+        sheet.querySelector('[data-sheet-tab="med"]')?.click();
+        await new Promise((r) => setTimeout(r, 380));
+        const page = sheet.querySelector('.tt-sheet-page[data-sheet-page="med"]');
+        const list = page.querySelector('.mgrs-roster-list');
+        const bar = sheet.querySelector('.tt-sheet-tabs');
+        const lcs = getComputedStyle(list);
+        const pcs = getComputedStyle(page);
+        const rows = list.querySelectorAll('.mgrs-soldier-row').length;
+        page.scrollTop = 0;
+        const top0 = bar.getBoundingClientRect().top;
+        page.scrollTop = 120;
+        await new Promise((r) => setTimeout(r, 80));
+        const top1 = bar.getBoundingClientRect().top;
+        return {
+          expanded: sheet.classList.contains('expanded'), rows,
+          listMaxHeight: lcs.maxHeight, listOverflowY: lcs.overflowY, listScrolls: list.scrollHeight > list.clientHeight + 1,
+          pageOverflowY: pcs.overflowY, pageFlex: pcs.flexGrow + ' ' + pcs.flexShrink + ' ' + pcs.flexBasis,
+          pageBottom: page.getBoundingClientRect().bottom, sheetBottom: sheet.getBoundingClientRect().bottom,
+          listHeight: list.getBoundingClientRect().height, pageHeight: page.getBoundingClientRect().height,
+          scrollTop: page.scrollTop, top0, top1,
+        };
+      })()`);
+      assert(roster.expanded && roster.rows > 0, `${label}: roster not rendered ${JSON.stringify(roster)}`);
+      assert(roster.listMaxHeight === 'none' && !/(auto|scroll)/.test(roster.listOverflowY) && !roster.listScrolls, `${label}: roster list still nested/capped ${JSON.stringify(roster)}`);
+      assert(/(auto|scroll)/.test(roster.pageOverflowY), `${label}: active tab page is not the scroll container ${JSON.stringify(roster)}`);
+      assert(roster.sheetBottom - roster.pageBottom <= 12 && roster.pageBottom <= roster.sheetBottom + 1, `${label}: tab content does not reach sheet bottom ${JSON.stringify(roster)}`);
+      assert(roster.scrollTop > 0, `${label}: roster tab content did not scroll ${JSON.stringify(roster)}`);
+      assert(Math.abs(roster.top1 - roster.top0) <= 0.5, `${label}: tab bar moved while roster scrolled ${JSON.stringify(roster)}`);
+      console.log(`PASS  Chrome ${label}: roster fills tab (${roster.rows} rows, list ${Math.round(roster.listHeight)}px, maxHeight=${roster.listMaxHeight}), page bottom gap ${Math.round(roster.sheetBottom - roster.pageBottom)}px, scrollTop=${roster.scrollTop}, tab bar fixed`);
+    }
+
+    // Горизонтальный touch-свайп по телу активной вкладки развёрнутой карточки переключает вкладку и содержимое.
+    if (width <= 600) {
+      const hSwipe = async (x0, y0, x1, y1, steps = 10) => {
+        const tp = (x, y) => [{ x, y, radiusX: 5, radiusY: 5, force: 1, id: 1 }];
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: tp(x0, y0) });
+        for (let i = 1; i <= steps; i++) {
+          await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: tp(x0 + ((x1 - x0) * i) / steps, y0 + ((y1 - y0) * i) / steps) });
+          await sleep(16);
+        }
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(650);
+      };
+      const tabState = () => evalJs(`(() => {
+        const sheet = document.querySelector('.tt-unit-sheet');
+        const pages = sheet.querySelector('.tt-sheet-pages');
+        const tabs = [...sheet.querySelectorAll('.tt-sheet-tab')];
+        const active = tabs.find((t) => t.classList.contains('active'));
+        const pr = pages.getBoundingClientRect();
+        const shown = [...sheet.querySelectorAll('.tt-sheet-page')].filter((p) => {
+          const r = p.getBoundingClientRect();
+          return r.width > 0 && r.left < pr.right - 4 && r.right > pr.left + 4 && Math.abs(r.left - pr.left) < pr.width / 2;
+        }).map((p) => p.dataset.sheetPage);
+        const cur = sheet.querySelector('.tt-sheet-page[data-sheet-page="' + (active?.dataset.sheetTab || '') + '"]');
+        const heading = (cur?.querySelector('h4')?.textContent || '').trim();
+        const bodyText = (cur?.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+        const body = pages.getBoundingClientRect();
+        const bar = sheet.querySelector('.tt-sheet-tabs').getBoundingClientRect();
+        return {
+          expanded: sheet.classList.contains('expanded'), activeId: active?.dataset.sheetTab || null, activeLabel: active?.textContent || null,
+          shown, heading, bodyText, scrollLeft: Math.round(pages.scrollLeft),
+          bodyPt: { x: body.left + body.width / 2, y: body.top + Math.min(body.height / 2, 120) },
+          barPt: { x: bar.left + bar.width / 2, y: bar.top + bar.height / 2 },
+        };
+      })()`);
+      await evalJs(`(async () => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); app.toggleSheetExpanded(true); await new Promise((r) => setTimeout(r, 220)); document.querySelector('.tt-sheet-tab[data-sheet-tab="state"]')?.click(); await new Promise((r) => setTimeout(r, 420)); })()`);
+      const t0 = await tabState();
+      assert(t0.expanded && t0.activeId === 'state' && t0.shown.length === 1 && t0.shown[0] === 'state', `${label}: tab swipe precondition ${JSON.stringify(t0)}`);
+      const seq = [t0];
+      // свайп влево по телу вкладки: state -> orders -> med
+      await hSwipe(t0.bodyPt.x + 120, t0.bodyPt.y, t0.bodyPt.x - 120, t0.bodyPt.y);
+      const t1 = await tabState();
+      seq.push(t1);
+      assert(t1.activeId === 'orders' && t1.shown.length === 1 && t1.shown[0] === 'orders', `${label}: body swipe left did not switch tab+content to orders ${JSON.stringify(t1)}`);
+      await hSwipe(t1.bodyPt.x + 120, t1.bodyPt.y, t1.bodyPt.x - 120, t1.bodyPt.y);
+      const t2 = await tabState();
+      seq.push(t2);
+      assert(t2.activeId === 'med' && t2.shown.length === 1 && t2.shown[0] === 'med', `${label}: body swipe left did not switch tab+content to med ${JSON.stringify(t2)}`);
+      // свайп вправо по телу вкладки: med -> orders
+      await hSwipe(t2.bodyPt.x - 120, t2.bodyPt.y, t2.bodyPt.x + 120, t2.bodyPt.y);
+      const t3 = await tabState();
+      seq.push(t3);
+      assert(t3.activeId === 'orders' && t3.shown.length === 1 && t3.shown[0] === 'orders', `${label}: body swipe right did not switch tab+content to orders ${JSON.stringify(t3)}`);
+      assert(t3.expanded, `${label}: horizontal swipe collapsed sheet ${JSON.stringify(t3)}`);
+      // свайп влево по ряду вкладок: orders -> med, подсветка и содержимое вместе
+      await hSwipe(t3.barPt.x + 100, t3.barPt.y, t3.barPt.x - 100, t3.barPt.y);
+      const t4 = await tabState();
+      seq.push(t4);
+      assert(t4.activeId === 'med' && t4.shown.length === 1 && t4.shown[0] === 'med', `${label}: tab bar swipe left desynced highlight/content ${JSON.stringify(t4)}`);
+      assert(t2.heading !== t0.heading || t2.bodyText !== t0.bodyText, `${label}: visible tab content text unchanged ${JSON.stringify({ t0, t2 })}`);
+      console.log(`PASS  Chrome ${label}: horizontal body swipe switches tab+content ${seq.map((t) => t.activeId + '/' + t.shown.join('+')).join(' -> ')}; med heading «${t2.heading}»`);
+    }
+
     // Язычок #ttHqEdgeTab: вертикальный drag двигает его, не открывает HQ и сохраняет позицию.
     {
       await send("Page.navigate", { url: baseUrl });
