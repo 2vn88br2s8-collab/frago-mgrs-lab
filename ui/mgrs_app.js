@@ -4123,12 +4123,47 @@ export function initMgrsHud() {
   document.addEventListener("click", () => syncOverlayOpenClass(), false);
   document.addEventListener("keyup", () => syncOverlayOpenClass(), false);
 
+  let hqBackdropPressTarget = null;
+  let hqSelectBackdropGuardUntil = 0;
+  let hqSelectBackdropFocused = false;
+  const hqSelectTarget = (t) => !!t && t.tagName === "SELECT" && typeof t.closest === "function" && !!t.closest('.tp-modal[data-kind="reserves"]');
+  document.addEventListener("pointerdown", (ev) => {
+    hqBackdropPressTarget = ev.target;
+    // Если список уже не в фокусе, бесконечная защита снимается и остаётся только короткое окно.
+    if (hqSelectBackdropGuardUntil === Number.POSITIVE_INFINITY && !hqSelectTarget(document.activeElement)) {
+      hqSelectBackdropFocused = false;
+      hqSelectBackdropGuardUntil = Date.now() + 450;
+    }
+  }, true);
+  document.addEventListener("focusin", (ev) => {
+    if (!hqSelectTarget(ev.target)) return;
+    hqSelectBackdropFocused = true;
+    hqSelectBackdropGuardUntil = Number.POSITIVE_INFINITY;
+  }, true);
+  document.addEventListener("focusout", (ev) => {
+    if (!hqSelectTarget(ev.target)) return;
+    hqSelectBackdropFocused = false;
+    hqSelectBackdropGuardUntil = Date.now() + 450;
+  }, true);
+  document.addEventListener("change", (ev) => {
+    if (!hqSelectTarget(ev.target)) return;
+    hqSelectBackdropGuardUntil = hqSelectBackdropFocused ? Number.POSITIVE_INFINITY : Date.now() + 450;
+  }, true);
+
   // Тап по затемнённому фону вне карточки закрывает модальные окна и выпадающий список отрядов.
   document.addEventListener("click", (ev) => {
     const t = ev.target;
     if (!t || t.nodeType !== 1) return;
     if (t.id === "ttAarModal") { closeAar(); return; }
-    if (t.classList.contains("tp-modal")) { tacticalPanels?.closeModal?.(); return; }
+    if (t.classList.contains("tp-modal")) {
+      // Закрываем только если нажатие началось на самом фоне (см. tactical_panels.js).
+      const pressed = hqBackdropPressTarget;
+      hqBackdropPressTarget = null;
+      if (pressed !== null && pressed !== t) return;
+      if (pressed !== t && t.dataset.kind === "reserves" && Date.now() < hqSelectBackdropGuardUntil) return;
+      tacticalPanels?.closeModal?.();
+      return;
+    }
     if (t.classList.contains("tt-qb-modal")) { if (quickBattleModal.isOpen()) quickBattleModal.close(); return; }
     if (t.classList.contains("mmd-overlay")) { menuMdmpUi?.close(); syncOverlayOpenClassSafe(); return; }
     if (t.id === "ttPreTurnModal") { closePreTurnSummary(); return; }
@@ -4331,12 +4366,17 @@ export function initMgrsHud() {
         pages.scrollTo({ left: i * pages.clientWidth, behavior: "smooth" });
         syncHqTabs(pages);
       });
-      pages.addEventListener("scroll", () => requestAnimationFrame(() => syncHqTabs(pages)), { passive: true });
+      const keepTab = hqTab;
+      let restoringTab = true;
+      pages.addEventListener("scroll", () => requestAnimationFrame(() => { if (!restoringTab) syncHqTabs(pages); }), { passive: true });
       placePanes();
       requestAnimationFrame(() => {
+        // Не перетираем вкладку, если openHq успел выбрать другую до этого кадра.
+        if (hqTab === keepTab) hqTab = keepTab;
         const i = Math.max(0, HQ_TABS.findIndex(([id]) => id === hqTab));
         pages.scrollLeft = i * pages.clientWidth;
         syncHqTabs(pages);
+        restoringTab = false;
       });
       syncPick();
     }
@@ -4434,6 +4474,8 @@ export function initMgrsHud() {
       if (!hqOpen && t.clientX >= window.innerWidth - 26 && modal.hidden) {
         edgeSwipe = { mode: "open", x: t.clientX, y: t.clientY };
       } else if (hqOpen && modal.contains(ev.target)) {
+        // Жест по <select> или его подписи не начинает закрывающий свайп.
+        if (ev.target.closest?.("select, label")) { edgeSwipe = null; return; }
         const pages = body.querySelector(".hq-pages");
         const inHead = !!ev.target.closest?.(".tt-drawer-head");
         if (inHead || !pages || pages.scrollLeft <= 2) {
@@ -4453,6 +4495,7 @@ export function initMgrsHud() {
       }
       edgeSwipe = null;
     }, { passive: true });
+    document.addEventListener("touchcancel", () => { edgeSwipe = null; }, { passive: true });
   })();
 
   window.__MGRS_APP__ = api;

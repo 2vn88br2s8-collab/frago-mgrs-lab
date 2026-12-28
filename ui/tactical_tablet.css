@@ -1716,9 +1716,23 @@ body.tactical-tablet-ui #radialPromptCancel {
   min-width: 0;
 }
 
+.mgrs-ue-box {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) 26px 12px;
+  column-gap: 5px;
+}
+.mgrs-ue-box > .mgrs-mode-title { grid-column: 1 / -1; }
+.mgrs-ue-item {
+  display: grid;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
+}
+.mgrs-ue-chain { grid-column: 1 / -1; }
+
 .mgrs-ue-row {
   display: grid;
-  grid-template-columns: minmax(128px, max-content) 1fr 26px 12px;
+  grid-template-columns: subgrid;
+  grid-column: 1 / -1;
   align-items: center;
   gap: 5px;
   width: 100%;
@@ -3772,4 +3786,14 @@ body.tactical-tablet-ui #radialPromptCancel {
   min-height: 0;
   overflow-y: auto;
   padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}
+
+/* HQ select 16px: без автозума iOS при фокусе на мобильном экране */
+@media (max-width: 768px) {
+  .tp-modal select,
+  .tp-modal select.tp-input,
+  .tp-modal .mci-select,
+  .hq-page select {
+    font-size: 16px;
+  }
 }

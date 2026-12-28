@@ -688,6 +688,16 @@ export function mountCoaIstarUI(options = {}) {
   }
   panel.addEventListener("click", onClick);
   panel.addEventListener("change", onChange);
+  // Панели COA / ISTAR переносятся внутрь окна «Штаб», поэтому change из них
+  // не всплывает до .mci-panel. Ловим такие события на документе и передаём обработчику.
+  const onChangeOutsidePanel = (ev) => {
+    const t = ev.target;
+    if (!t || panel.contains(t)) return;
+    if (typeof t.closest !== "function" || !t.closest(".hq-page")) return;
+    if (t.closest(".mci-pane") == null) return;
+    onChange(ev);
+  };
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("change", onChangeOutsidePanel);
 
   refresh();
 
@@ -696,6 +706,7 @@ export function mountCoaIstarUI(options = {}) {
     close();
     panel.removeEventListener("click", onClick);
     panel.removeEventListener("change", onChange);
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") document.removeEventListener("change", onChangeOutsidePanel);
     panel.remove();
     destroyed = true;
   }
