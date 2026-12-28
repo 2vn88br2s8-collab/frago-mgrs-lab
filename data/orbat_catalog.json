@@ -209,7 +209,8 @@
       },
       "points": 2,
       "combatProfileId": "ak74",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "svd",
@@ -224,7 +225,8 @@
       },
       "points": 6,
       "combatProfileId": "svd",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "rpg7_pg7vl",
@@ -239,7 +241,8 @@
       },
       "points": 10,
       "combatProfileId": "rpg7_pg7vl",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "rpk74",
@@ -254,7 +257,8 @@
       },
       "points": 4,
       "combatProfileId": "rpk74",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "pm_pistol",
@@ -269,7 +273,8 @@
       },
       "points": 1,
       "combatProfileId": "pm_pistol",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "nsv",
@@ -284,7 +289,8 @@
       },
       "points": 14,
       "combatProfileId": "nsv",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "pkm",
@@ -299,7 +305,8 @@
       },
       "points": 8,
       "combatProfileId": "pkm",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "ags17",
@@ -314,7 +321,8 @@
       },
       "points": 16,
       "combatProfileId": "ags17",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "igla",
@@ -329,7 +337,8 @@
       },
       "points": 26,
       "combatProfileId": "igla",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "fagot",
@@ -344,7 +353,8 @@
       },
       "points": 24,
       "combatProfileId": "fagot",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "javelin",
@@ -359,7 +369,8 @@
       },
       "points": 36,
       "combatProfileId": "javelin",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "mortar82",
@@ -374,7 +385,8 @@
       },
       "points": 30,
       "combatProfileId": "mortar82",
-      "profileExact": true
+      "profileExact": true,
+      "tag": "допущение"
     },
     {
       "id": "kpvt_145",
@@ -390,7 +402,8 @@
       "points": 15,
       "combatProfileId": "kpvt_14_5",
       "profileExact": false,
-      "profileNoteRu": "вооружение машины: профиль 14,5-мм КПВТ"
+      "profileNoteRu": "вооружение машины: профиль 14,5-мм КПВТ",
+      "tag": "допущение"
     },
     {
       "id": "2a42",
@@ -406,7 +419,8 @@
       "points": 25,
       "combatProfileId": "2a42_30mm",
       "profileExact": false,
-      "profileNoteRu": "вооружение машины: профиль 30-мм пушки 2А42"
+      "profileNoteRu": "вооружение машины: профиль 30-мм пушки 2А42",
+      "tag": "допущение"
     },
     {
       "id": "tank125",
@@ -422,7 +436,8 @@
       "points": 65,
       "combatProfileId": "2a46_125mm",
       "profileExact": false,
-      "profileNoteRu": "вооружение машины: профиль 125-мм пушки 2А46"
+      "profileNoteRu": "вооружение машины: профиль 125-мм пушки 2А46",
+      "tag": "допущение"
     },
     {
       "id": "mortar120",
@@ -438,7 +453,8 @@
       "points": 45,
       "combatProfileId": "mortar82",
       "profileExact": false,
-      "profileNoteRu": "120-мм миномёт: ближайший профиль 82-мм миномёта; как батарея — mortar_120 в огневой поддержке"
+      "profileNoteRu": "120-мм миномёт: ближайший профиль 82-мм миномёта; как батарея — mortar_120 в огневой поддержке",
+      "tag": "допущение"
     },
     {
       "id": "mortar60",
@@ -454,7 +470,8 @@
       "points": 22,
       "combatProfileId": "mortar82",
       "profileExact": false,
-      "profileNoteRu": "60-мм миномёт: ближайший профиль 82-мм миномёта"
+      "profileNoteRu": "60-мм миномёт: ближайший профиль 82-мм миномёта",
+      "tag": "допущение"
     },
     {
       "id": "spg9",
@@ -470,7 +487,8 @@
       "points": 18,
       "combatProfileId": "rpg7_pg7vl",
       "profileExact": false,
-      "profileNoteRu": "станковый гранатомёт: ближайший противотанковый профиль РПГ-7 (ПГ-7ВЛ)"
+      "profileNoteRu": "станковый гранатомёт: ближайший противотанковый профиль РПГ-7 (ПГ-7ВЛ)",
+      "tag": "допущение"
     },
     {
       "id": "nlaw",
@@ -486,7 +504,8 @@
       "points": 18,
       "combatProfileId": "rpg26",
       "profileExact": false,
-      "profileNoteRu": "одноразовый противотанковый гранатомёт: ближайший профиль РПГ-26"
+      "profileNoteRu": "одноразовый противотанковый гранатомёт: ближайший профиль РПГ-26",
+      "tag": "допущение"
     },
     {
       "id": "mk19",
@@ -502,7 +521,8 @@
       "points": 18,
       "combatProfileId": "ags17",
       "profileExact": false,
-      "profileNoteRu": "автоматический гранатомёт: ближайший профиль АГС-17"
+      "profileNoteRu": "автоматический гранатомёт: ближайший профиль АГС-17",
+      "tag": "допущение"
     },
     {
       "id": "fpv_strike",
@@ -518,7 +538,8 @@
       "points": 28,
       "combatProfileId": "gp25",
       "profileExact": false,
-      "profileNoteRu": "ударный FPV: ближайший осколочный профиль ГП-25"
+      "profileNoteRu": "ударный FPV: ближайший осколочный профиль ГП-25",
+      "tag": "допущение"
     },
     {
       "id": "uav_recon",
@@ -534,7 +555,8 @@
       "points": 24,
       "combatProfileId": null,
       "profileExact": false,
-      "profileNoteRu": "разведывательный БпАК: боевого профиля нет, в расчёте огня не участвует"
+      "profileNoteRu": "разведывательный БпАК: боевого профиля нет, в расчёте огня не участвует",
+      "tag": "допущение"
     },
     {
       "id": "ugv_combat",
@@ -550,7 +572,8 @@
       "points": 35,
       "combatProfileId": "nsv",
       "profileExact": false,
-      "profileNoteRu": "боевой НРК: ближайший профиль крупнокалиберного пулемёта НСВ-12,7"
+      "profileNoteRu": "боевой НРК: ближайший профиль крупнокалиберного пулемёта НСВ-12,7",
+      "tag": "допущение"
     }
   ],
   "equipment": [
@@ -567,7 +590,8 @@
       "profileExact": true,
       "fuelLPerKmRoad": 1.3,
       "fuelLPerKmOffroad": 1.69,
-      "fuelLPerHourIdle": 6
+      "fuelLPerHourIdle": 6,
+      "tag": "допущение"
     },
     {
       "id": "btr80",
@@ -582,7 +606,8 @@
       "profileExact": true,
       "fuelLPerKmRoad": 0.65,
       "fuelLPerKmOffroad": 0.85,
-      "fuelLPerHourIdle": 6
+      "fuelLPerHourIdle": 6,
+      "tag": "допущение"
     },
     {
       "id": "t64bv",
@@ -598,7 +623,8 @@
       "fuelLPerKmRoad": 2.8,
       "fuelLPerKmOffroad": 3.6,
       "fuelLPerHourIdle": 12,
-      "profileNoteRu": "танк: ближайший танковый профиль Т-72Б"
+      "profileNoteRu": "танк: ближайший танковый профиль Т-72Б",
+      "tag": "допущение"
     },
     {
       "id": "truck_cargo",
@@ -614,7 +640,8 @@
       "fuelLPerKmRoad": 0.4,
       "fuelLPerKmOffroad": 0.55,
       "fuelLPerHourIdle": 4,
-      "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320"
+      "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320",
+      "tag": "допущение"
     },
     {
       "id": "pickup_4x4",
@@ -630,7 +657,8 @@
       "fuelLPerKmRoad": 0.14,
       "fuelLPerKmOffroad": 0.2,
       "fuelLPerHourIdle": 1.5,
-      "profileNoteRu": "пикап: ближайший профиль небронированного грузовика Урал-4320"
+      "profileNoteRu": "пикап: ближайший профиль небронированного грузовика Урал-4320",
+      "tag": "допущение"
     },
     {
       "id": "medevac_apc",
@@ -646,7 +674,8 @@
       "fuelLPerKmRoad": 0.3,
       "fuelLPerKmOffroad": 0.42,
       "fuelLPerHourIdle": 3,
-      "profileNoteRu": "санитарная машина: ближайший профиль БТР-80"
+      "profileNoteRu": "санитарная машина: ближайший профиль БТР-80",
+      "tag": "допущение"
     },
     {
       "id": "ugv_platform",
@@ -659,7 +688,8 @@
       "points": 35,
       "combatProfileId": "ural_4320",
       "profileExact": false,
-      "profileNoteRu": "НРК: ближайший профиль небронированной машины Урал-4320"
+      "profileNoteRu": "НРК: ближайший профиль небронированной машины Урал-4320",
+      "tag": "допущение"
     }
   ]
 }

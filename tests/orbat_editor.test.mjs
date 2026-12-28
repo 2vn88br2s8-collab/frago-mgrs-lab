@@ -145,6 +145,9 @@ console.log("[orbat catalog]");
   check(items.every((x) => "combatProfileId" in x), "у каждого образца есть поле combatProfileId");
   check(items.every((x) => typeof x.name === "string" && typeof x.category === "string"), "у каждого образца есть название и категория");
   check(catalog.weapons.every((x) => x.ammoLoad && typeof x.ammoLoad === "object"), "у вооружения есть боекомплект ammoLoad");
+  check(items.every((x) => x.tag === "допущение"), "очки и масса образцов справочника помечены tag: допущение");
+  const fresh = [model.makeWeaponEntry("ak74", 1), model.makeEquipmentEntry("btr80")];
+  check(fresh.every((x) => !("tag" in x)), "новые записи вооружения и техники не переносят tag справочника");
   const text = JSON.stringify(catalog);
   check(!/"sources?"\s*:/.test(text) && !/https?:\/\//.test(text), "в справочнике нет source, sources и ссылок");
   const roleIds = new Set(catalog.roles.map((r) => r.id));
@@ -178,6 +181,7 @@ console.log("[orbat store]");
   check(new Set(ids).size === ids.length, "сохранённый штат имеет уникальные id узлов");
   const v = model.validateStructure(saved.structure, { requireProfiles: true });
   check(v.valid, "сохранённый штат проходит проверку формата и несёт combatProfileId");
+  check(!JSON.stringify(saved.structure).includes("допущение"), "tag справочника не попадает в сохранённый штат");
   check(saved.structure.root.children[0].symbolSpec.hq === true && saved.structure.root.children[1].attachmentStatus === "attached", "сохранение сохраняет symbolSpec и attachmentStatus");
 
   const again = store.saveCustomStructure(saved.structure);
@@ -325,13 +329,6 @@ try {
     check(tree.nodes === 4 && tree.svg === 4, label + ": дерево из 4 узлов со знаками " + JSON.stringify([tree.nodes, tree.svg]));
     check(tree.small.length === 0, label + ": кнопки дерева не меньше 44 px " + JSON.stringify(tree.small));
     check(tree.scrollW <= 390, label + ": дерево без горизонтальной прокрутки");
-
-    const shot = await send("Page.captureScreenshot", { format: "png" });
-    const shotDir = "/workspace/orbat-shots";
-    try {
-      fs.mkdirSync(shotDir, { recursive: true });
-      fs.writeFileSync(path.join(shotDir, "orbat-editor-390x844.png"), Buffer.from(shot.result.data, "base64"));
-    } catch {}
 
     await evalJs(`document.querySelector('.obe-node[data-node-id="fx_hq"] .obe-node-main').click()`);
     await sleep(200);
