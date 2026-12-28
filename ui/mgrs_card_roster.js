@@ -906,8 +906,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
   container.innerHTML = `
     <div class="tt-detail-grid" data-card-state="expanded">
       <div class="tt-detail-block">
-        <h4>Координаты и приказы</h4>
-        <div class="mgrs-meta-line">MGRS: <b>${esc(unit.mgrs || "—")}</b></div>
+        <h4>Местность и подавление</h4>
         <div class="mgrs-meta-line">Грунт: <b>${esc(unit.soilLabel || "суглинок")}</b> · Подавление: <b>${clampPct(unit.suppression)}%</b></div>
         <div class="mgrs-meta-line mgrs-cls-summary" data-cls-charges="${charges}/${maxCharges}">Санинструктор: <b>${esc(medicLabel || "нет")}</b> · CLS bag: <b>${medic ? `${charges}/${maxCharges}` : "—"}</b></div>
         <div class="mgrs-status-pills">

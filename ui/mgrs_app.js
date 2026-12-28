@@ -553,13 +553,13 @@ export function resolveSheetHandleGesture(dy, threshold = SHEET_SWIPE_THRESHOLD_
 
 
 /**
- * Строгое правило показа «Точка AO · MGRS»: только long-press по пустой местности без выбранного подразделения.
+ * «Точка AO · MGRS»: long-press по пустой местности, в том числе когда подразделение выбрано.
  */
 export function shouldOpenMapPointPopover({ selectedUnitId = null, hitCount = 0, pendingAction = null, longPress = true } = {}) {
   if (!longPress) return false;
   if (hitCount > 0) return false;
   if (pendingAction) return false;
-  return !selectedUnitId;
+  return true;
 }
 
 
@@ -1234,6 +1234,8 @@ export function initMgrsHud() {
     }
     const lbl = q("cycleLabel");
     const list = controllableUnits();
+    const cycRoot = document.getElementById("ttUnitCycler");
+    if (cycRoot) cycRoot.hidden = !state.selectedUnitId;
     if (!lbl) return;
     if (!list.length) {
       lbl.textContent = "0/0";
@@ -2490,6 +2492,22 @@ export function initMgrsHud() {
     }
   }, { capture: true });
 
+  // Пока радиальное меню открыто, #radialMenuBackdrop закрывает весь экран, и тап по пустой карте
+  // не доходит до onMapTap. Короткий тап по фону закрывает меню и снимает выделение.
+  document.addEventListener("click", (ev) => {
+    const backdrop = document.getElementById("radialMenuBackdrop");
+    if (!backdrop || ev.target !== backdrop) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (now - lastRadialOpenedAt <= RADIAL_SYNTHETIC_CLICK_GUARD_MS) return;
+    if (state.pendingAction) return;
+    if (casevacPickKind || (coaIstarUi && coaIstarUi.isPicking()) || tacticalPanels?.isMapPickActive?.()) return;
+    if (radial.isOpen()) radial.close();
+    if (state.selectedUnitId) {
+      closeCyclerList();
+      selectUnit(null);
+    }
+  }, true);
+
   const MOBILE_RADIAL_MAX_WIDTH = 768;
 
   function isMobileViewport() {
@@ -2661,12 +2679,20 @@ export function initMgrsHud() {
       state.activeSoilLabel = worldPos.soil?.textureRu || worldPos.soil?.usdaClass || "суглинок";
       // Строгое правило: короткий тап по пустой карте НЕ открывает «Точка AO · MGRS» (только long-press).
       hideMapInfo();
+      // Короткий тап по пустому фону карты снимает выделение: радиальное меню, карточка и циклер скрываются.
+      // В режимах указания точки сюда не попадаем — они обработаны и завершены выше.
       cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
+      if (!state.pendingAction && (state.selectedUnitId || (radial && radial.isOpen()))) {
+        if (radial && radial.isOpen()) radial.close();
+        closeCyclerList();
+        selectUnit(null);
+      }
     },
     onLongPress({ worldPos, screenPos, hitUnits, pointerType }) {
-      // Строгое правило: «Точка AO · MGRS» открывается ТОЛЬКО по long-press (>= 450 мс) по пустой местности,
-      // когда ни одно подразделение не выбрано (!selectedUnitId) и нет ожидающего приказа.
-      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
+      // «Точка AO · MGRS» открывается по long-press (>= 450 мс) по пустой местности,
+      // в том числе при выбранном подразделении, но не во время ожидающего приказа и не в режимах указания точки.
+      const mapPickBusy = !!(casevacPickKind || (coaIstarUi && coaIstarUi.isPicking()) || tacticalPanels?.isMapPickActive?.());
+      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction && !mapPickBusy) {
         if (shouldOpenMapPointPopover({ selectedUnitId: state.selectedUnitId, hitCount: 0, pendingAction: state.pendingAction })) showMapInfo(worldPos);
         else hideMapInfo();
         return;
@@ -4123,12 +4149,47 @@ export function initMgrsHud() {
   document.addEventListener("click", () => syncOverlayOpenClass(), false);
   document.addEventListener("keyup", () => syncOverlayOpenClass(), false);
 
+  let hqBackdropPressTarget = null;
+  let hqSelectBackdropGuardUntil = 0;
+  let hqSelectBackdropFocused = false;
+  const hqSelectTarget = (t) => !!t && t.tagName === "SELECT" && typeof t.closest === "function" && !!t.closest('.tp-modal[data-kind="reserves"]');
+  document.addEventListener("pointerdown", (ev) => {
+    hqBackdropPressTarget = ev.target;
+    // Если список уже не в фокусе, бесконечная защита снимается и остаётся только короткое окно.
+    if (hqSelectBackdropGuardUntil === Number.POSITIVE_INFINITY && !hqSelectTarget(document.activeElement)) {
+      hqSelectBackdropFocused = false;
+      hqSelectBackdropGuardUntil = Date.now() + 450;
+    }
+  }, true);
+  document.addEventListener("focusin", (ev) => {
+    if (!hqSelectTarget(ev.target)) return;
+    hqSelectBackdropFocused = true;
+    hqSelectBackdropGuardUntil = Number.POSITIVE_INFINITY;
+  }, true);
+  document.addEventListener("focusout", (ev) => {
+    if (!hqSelectTarget(ev.target)) return;
+    hqSelectBackdropFocused = false;
+    hqSelectBackdropGuardUntil = Date.now() + 450;
+  }, true);
+  document.addEventListener("change", (ev) => {
+    if (!hqSelectTarget(ev.target)) return;
+    hqSelectBackdropGuardUntil = hqSelectBackdropFocused ? Number.POSITIVE_INFINITY : Date.now() + 450;
+  }, true);
+
   // Тап по затемнённому фону вне карточки закрывает модальные окна и выпадающий список отрядов.
   document.addEventListener("click", (ev) => {
     const t = ev.target;
     if (!t || t.nodeType !== 1) return;
     if (t.id === "ttAarModal") { closeAar(); return; }
-    if (t.classList.contains("tp-modal")) { tacticalPanels?.closeModal?.(); return; }
+    if (t.classList.contains("tp-modal")) {
+      // Закрываем только если нажатие началось на самом фоне (см. tactical_panels.js).
+      const pressed = hqBackdropPressTarget;
+      hqBackdropPressTarget = null;
+      if (pressed !== null && pressed !== t) return;
+      if (pressed !== t && t.dataset.kind === "reserves" && Date.now() < hqSelectBackdropGuardUntil) return;
+      tacticalPanels?.closeModal?.();
+      return;
+    }
     if (t.classList.contains("tt-qb-modal")) { if (quickBattleModal.isOpen()) quickBattleModal.close(); return; }
     if (t.classList.contains("mmd-overlay")) { menuMdmpUi?.close(); syncOverlayOpenClassSafe(); return; }
     if (t.id === "ttPreTurnModal") { closePreTurnSummary(); return; }
@@ -4331,12 +4392,17 @@ export function initMgrsHud() {
         pages.scrollTo({ left: i * pages.clientWidth, behavior: "smooth" });
         syncHqTabs(pages);
       });
-      pages.addEventListener("scroll", () => requestAnimationFrame(() => syncHqTabs(pages)), { passive: true });
+      const keepTab = hqTab;
+      let restoringTab = true;
+      pages.addEventListener("scroll", () => requestAnimationFrame(() => { if (!restoringTab) syncHqTabs(pages); }), { passive: true });
       placePanes();
       requestAnimationFrame(() => {
+        // Не перетираем вкладку, если openHq успел выбрать другую до этого кадра.
+        if (hqTab === keepTab) hqTab = keepTab;
         const i = Math.max(0, HQ_TABS.findIndex(([id]) => id === hqTab));
         pages.scrollLeft = i * pages.clientWidth;
         syncHqTabs(pages);
+        restoringTab = false;
       });
       syncPick();
     }
@@ -4434,6 +4500,8 @@ export function initMgrsHud() {
       if (!hqOpen && t.clientX >= window.innerWidth - 26 && modal.hidden) {
         edgeSwipe = { mode: "open", x: t.clientX, y: t.clientY };
       } else if (hqOpen && modal.contains(ev.target)) {
+        // Жест по <select> или его подписи не начинает закрывающий свайп.
+        if (ev.target.closest?.("select, label")) { edgeSwipe = null; return; }
         const pages = body.querySelector(".hq-pages");
         const inHead = !!ev.target.closest?.(".tt-drawer-head");
         if (inHead || !pages || pages.scrollLeft <= 2) {
@@ -4453,6 +4521,7 @@ export function initMgrsHud() {
       }
       edgeSwipe = null;
     }, { passive: true });
+    document.addEventListener("touchcancel", () => { edgeSwipe = null; }, { passive: true });
   })();
 
   window.__MGRS_APP__ = api;
