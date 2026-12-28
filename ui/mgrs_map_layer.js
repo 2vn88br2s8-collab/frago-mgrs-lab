@@ -229,16 +229,22 @@ function polyLen(pts) {
  * → { turns: [{ turn, points, solid, dashed, startMin, endMin }], currentTurnPoints, futureTurnPoints,
  *     boundaries: [{ turn, label: "Х1", lat, lon, mgrs, atRouteEnd }], totalTurns, turnBadgeText, totalMinutes }
  */
-export function splitRouteByTurns(route, options = {}) {
-  const turnMin = isFiniteNum(options.turnDurationMin) && options.turnDurationMin > 0 ? options.turnDurationMin : DEFAULT_TURN_DURATION_MIN;
-  const poly = routePolylineOf(route);
-  const empty = {
-    turns: [], currentTurnPoints: [], futureTurnPoints: [], boundaries: [], totalTurns: 0,
-    turnBadgeText: "", totalMinutes: 0, turnDurationMin: turnMin, timingSource: "none",
-  };
-  if (poly.length < 2) return empty;
+function estimateSpeedMps(route, options = {}) {
+  const c = route && typeof route === "object" && !Array.isArray(route) ? routeContainerOf(route) : {};
+  const modeKey = MODE_ALIASES_LOCAL[String(options.maneuverMode ?? c.mode ?? (route && route.maneuverMode) ?? "contact").toLowerCase()] || "contact";
+  const vehicle = options.vehicle === true || (options.profileId && options.profileId !== "soldier") || (c.profileId && c.profileId !== "soldier");
+  let speed = isFiniteNum(options.speedMps) && options.speedMps > 0 ? options.speedMps
+    : (vehicle ? FALLBACK_VEHICLE_SPEED_MPS : FALLBACK_FOOT_SPEED_MPS) * MODE_SPEED_FACTORS[modeKey];
+  const ground = String(options.groundState ?? c.groundState ?? "").toLowerCase();
+  if (GROUND_SPEED_FACTORS[ground] !== undefined) speed *= GROUND_SPEED_FACTORS[ground];
+  return speed > 0 ? speed : FALLBACK_FOOT_SPEED_MPS;
+}
 
-  // Куски с длительностью.
+function buildRoutePieces(route, options = {}, prependFrom = null) {
+  const rawPoly = routePolylineOf(route);
+  if (rawPoly.length < 2) return { pieces: [], timingSource: "none", totalMinutes: 0 };
+  const needsConnector = prependFrom && distanceMeters(prependFrom, rawPoly[0]) > 1;
+
   let pieces = [];
   let timingSource = "segments";
   const segs = segmentsOf(route, options);
@@ -253,32 +259,80 @@ export function splitRouteByTurns(route, options = {}) {
       pieces.push({ pts, dist: polyLen(pts), dur });
     }
     const segLen = pieces.reduce((s, p) => s + p.dist, 0);
-    const polyTotal = polyLen(poly);
+    const polyTotal = polyLen(rawPoly);
     // Сегменты должны покрывать весь маршрут (многозвенные маршруты могут хранить сегменты только первого звена).
     if (!pieces.length || (polyTotal > 0 && Math.abs(segLen - polyTotal) > Math.max(5, polyTotal * 0.05))) pieces = [];
+    else if (needsConnector) {
+      const connPts = [prependFrom, rawPoly[0]];
+      const connDist = distanceMeters(prependFrom, rawPoly[0]);
+      const avgSpeed = segLen > 0 && pieces.reduce((s, p) => s + p.dur, 0) > 0
+        ? segLen / (pieces.reduce((s, p) => s + p.dur, 0) * 60)
+        : estimateSpeedMps(route, options);
+      pieces.unshift({ pts: connPts, dist: connDist, dur: avgSpeed > 0 ? connDist / avgSpeed / 60 : 0 });
+    }
   }
   if (!pieces.length) {
-    const pts = poly;
+    const pts = needsConnector ? [prependFrom, ...rawPoly] : rawPoly;
     const dist = polyLen(pts);
+    const rawDist = polyLen(rawPoly);
     const c = route && typeof route === "object" && !Array.isArray(route) ? routeContainerOf(route) : {};
     const eta = [options.etaMinutes, options.plan && options.plan.etaMinutes, c.etaMinutes, c.etaMin,
       route && typeof route === "object" ? route.etaMin : null].map(Number).find((v) => Number.isFinite(v) && v > 0);
     let dur;
-    if (eta) { dur = eta; timingSource = "eta"; }
-    else {
+    if (eta) {
+      dur = needsConnector && rawDist > 0 ? eta * (dist / rawDist) : eta;
+      timingSource = "eta";
+    } else {
       timingSource = "estimated";
-      const modeKey = MODE_ALIASES_LOCAL[String(options.maneuverMode ?? c.mode ?? (route && route.maneuverMode) ?? "contact").toLowerCase()] || "contact";
-      const vehicle = options.vehicle === true || (options.profileId && options.profileId !== "soldier") || (c.profileId && c.profileId !== "soldier");
-      let speed = isFiniteNum(options.speedMps) && options.speedMps > 0 ? options.speedMps
-        : (vehicle ? FALLBACK_VEHICLE_SPEED_MPS : FALLBACK_FOOT_SPEED_MPS) * MODE_SPEED_FACTORS[modeKey];
-      const ground = String(options.groundState ?? c.groundState ?? "").toLowerCase();
-      if (GROUND_SPEED_FACTORS[ground] !== undefined) speed *= GROUND_SPEED_FACTORS[ground];
+      const speed = estimateSpeedMps(route, options);
       dur = speed > 0 ? dist / speed / 60 : 0;
     }
     pieces = [{ pts, dist, dur }];
   }
-
   const totalMinutes = pieces.reduce((s, p) => s + p.dur, 0);
+  return { pieces, timingSource, totalMinutes };
+}
+
+function buildTimedVerts(pieces, startOffsetMin = 0) {
+  const verts = [];
+  let tAcc = startOffsetMin;
+  for (const pc of pieces) {
+    const lens = [];
+    let L = 0;
+    for (let i = 0; i + 1 < pc.pts.length; i++) { const d = distanceMeters(pc.pts[i], pc.pts[i + 1]); lens.push(d); L += d; }
+    verts.push({ ...pc.pts[0], t: tAcc });
+    let run = 0;
+    for (let i = 0; i + 1 < pc.pts.length; i++) {
+      run += lens[i];
+      const frac = L > 0 ? run / L : (i + 1) / (pc.pts.length - 1);
+      verts.push({ ...pc.pts[i + 1], t: tAcc + pc.dur * frac });
+    }
+    tAcc += pc.dur;
+  }
+  const pointAtTime = (t) => {
+    if (t <= verts[0].t) return { ...verts[0] };
+    for (let i = 0; i + 1 < verts.length; i++) {
+      const a = verts[i];
+      const b = verts[i + 1];
+      if (t <= b.t + 1e-12) {
+        const span = b.t - a.t;
+        const f = span > 1e-12 ? Math.max(0, Math.min(1, (t - a.t) / span)) : 1;
+        return { lat: a.lat + (b.lat - a.lat) * f, lon: a.lon + (b.lon - a.lon) * f };
+      }
+    }
+    return { ...verts[verts.length - 1] };
+  };
+  return { verts, pointAtTime, endMin: tAcc };
+}
+
+export function splitRouteByTurns(route, options = {}) {
+  const turnMin = isFiniteNum(options.turnDurationMin) && options.turnDurationMin > 0 ? options.turnDurationMin : DEFAULT_TURN_DURATION_MIN;
+  const empty = {
+    turns: [], currentTurnPoints: [], futureTurnPoints: [], boundaries: [], totalTurns: 0,
+    turnBadgeText: "", totalMinutes: 0, turnDurationMin: turnMin, timingSource: "none",
+  };
+  const { pieces, timingSource, totalMinutes } = buildRoutePieces(route, options);
+  if (!pieces.length) return empty;
   const totalTurns = Math.max(1, Math.ceil(totalMinutes / turnMin - 1e-9));
 
   // Плоская полилиния с накопленным временем в каждой вершине.
@@ -458,6 +512,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let routeTurnContext = null; // UX: контекст разбиения маршрута по ходам (план манёвра, длительность хода)
   let buildings3d = opts.buildings3d === true; // UX: 2.5D-экструзия зданий, по умолчанию выключена
   let lastRouteTurnSplit = null;
+  let queuedRoutes = []; // очередь будущих маршрутов [{ points, maneuverRoute, maneuverMode, labelRu, etaMinutes, side }]
+  let lastQueuedRouteSplit = null;
   let lastLosBadgeRect = null;
 
   // LOS: один луч или несколько.
@@ -1079,9 +1135,16 @@ export function createMgrsMapLayer(canvas, options = {}) {
    */
   function activeRouteSide() {
     if (routeSideExplicit) return routeSideExplicit;
-    if (Array.isArray(activeRoute) && activeRoute.length) {
+    const refRoute = (Array.isArray(activeRoute) && activeRoute.length)
+      ? activeRoute
+      : (queuedRoutes.length && queuedRoutes[0].points && queuedRoutes[0].points.length ? queuedRoutes[0].points : null);
+    if (!Array.isArray(activeRoute) || !activeRoute.length) {
+      const qSide = queuedRoutes.length ? queuedRoutes[0].side : null;
+      if (qSide) return qSide;
+    }
+    if (refRoute) {
       const units = Array.isArray(lastState && lastState.units) ? lastState.units : [];
-      const start = activeRoute[0];
+      const start = refRoute[0];
       const atStart = units.filter((u) => {
         const ll = u && toLatLon(u.position ?? u);
         return ll && distanceMeters(start, ll) <= 1.5 && normalizeRouteSide(u.side);
@@ -1147,6 +1210,31 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawRouteArrow(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
   }
 
+  const ROUTE_TURN_DASH_NEXT = [10, 7];
+  const ROUTE_TURN_DASH_LATER = [5, 6];
+
+  function turnDashPattern(turnNumber, dashed) {
+    if (!dashed) return [];
+    return Number(turnNumber) >= 3 ? ROUTE_TURN_DASH_LATER : ROUTE_TURN_DASH_NEXT;
+  }
+
+  function splitMatchesPolyline(split, poly) {
+    if (!split || !split.turns || !split.turns.length || !Array.isArray(poly) || poly.length < 2) return false;
+    const firstTurn = split.turns[0];
+    const lastTurn = split.turns[split.turns.length - 1];
+    if (!firstTurn.points.length || !lastTurn.points.length) return false;
+    const polyLenM = polyLen(poly);
+    const tolM = Math.max(15, polyLenM * 0.05);
+    const pStart = firstTurn.points[0];
+    const pEnd = lastTurn.points[lastTurn.points.length - 1];
+    if (distanceMeters(pStart, poly[0]) > tolM) return false;
+    if (distanceMeters(pEnd, poly[poly.length - 1]) > tolM) return false;
+    let splitLenM = 0;
+    for (const t of split.turns) splitLenM += polyLen(t.points);
+    if (polyLenM > 0 && Math.abs(splitLenM - polyLenM) > Math.max(15, polyLenM * 0.08)) return false;
+    return true;
+  }
+
   function computeRouteTurnSplit() {
     if (!Array.isArray(activeRoute) || activeRoute.length < 2) { lastRouteTurnSplit = null; return null; }
     const ctxOpts = routeTurnContext || {};
@@ -1163,26 +1251,165 @@ export function createMgrsMapLayer(canvas, options = {}) {
       vehicle: ctxOpts.vehicle,
     });
     // Если контекст маршрута не совпал по геометрии с отображаемой линией — делим саму линию.
-    if (!split.turns.length) {
-      lastRouteTurnSplit = splitRouteByTurns(activeRoute, ctxOpts);
+    if (!split.turns.length || !splitMatchesPolyline(split, activeRoute)) {
+      lastRouteTurnSplit = splitRouteByTurns(activeRoute, {
+        turnDurationMin: ctxOpts.turnDurationMin,
+        etaMinutes: ctxOpts.etaMinutes,
+        maneuverMode: ctxOpts.maneuverMode,
+        speedMps: ctxOpts.speedMps,
+        groundState: ctxOpts.groundState,
+        profileId: ctxOpts.profileId,
+        vehicle: ctxOpts.vehicle,
+      });
     } else {
       lastRouteTurnSplit = split;
     }
     return lastRouteTurnSplit;
   }
 
-  function strokeTurnPolyline(points, color, dashed) {
+  function computeQueuedRouteSplit() {
+    if (!queuedRoutes.length) { lastQueuedRouteSplit = null; return null; }
+    const hasActive = Array.isArray(activeRoute) && activeRoute.length >= 2;
+    const activeSplit = hasActive ? computeRouteTurnSplit() : null;
+    const ctxOpts = routeTurnContext || {};
+    const turnMin = activeSplit
+      ? activeSplit.turnDurationMin
+      : (isFiniteNum(ctxOpts.turnDurationMin) && ctxOpts.turnDurationMin > 0 ? ctxOpts.turnDurationMin : DEFAULT_TURN_DURATION_MIN);
+    const activeOffsetMin = activeSplit ? activeSplit.totalMinutes : 0;
+    const emittedNonEndTurns = new Set(
+      activeSplit ? activeSplit.boundaries.filter((b) => !b.atRouteEnd).map((b) => b.turn) : []
+    );
+
+    let tCursor = activeOffsetMin;
+    let prevEnd = hasActive ? activeRoute[activeRoute.length - 1] : null;
+    const allTurns = [];
+    const allBoundaries = [];
+    const joints = [];
+    const routesOut = [];
+
+    for (let idx = 0; idx < queuedRoutes.length; idx++) {
+      const item = queuedRoutes[idx];
+      const linkStartMin = tCursor;
+      const routeObj = item.maneuverRoute ? { points: item.points, maneuverRoute: item.maneuverRoute } : { points: item.points };
+      const linkOpts = {
+        turnDurationMin: turnMin,
+        plan: item.maneuverRoute || null,
+        etaMinutes: item.etaMinutes,
+        maneuverMode: item.maneuverMode || ctxOpts.maneuverMode || "contact",
+        groundState: ctxOpts.groundState,
+        profileId: ctxOpts.profileId,
+        vehicle: ctxOpts.vehicle,
+      };
+      const built = buildRoutePieces(routeObj, linkOpts, prevEnd);
+      if (!built.pieces.length) continue;
+
+      if (hasActive || idx > 0) {
+        const jointPt = withMgrs(prevEnd || item.points[0]);
+        joints.push({
+          queueIndex: idx,
+          stageNumber: hasActive ? idx + 2 : idx + 1,
+          lat: jointPt.lat,
+          lon: jointPt.lon,
+          mgrs: jointPt.mgrs,
+          labelRu: item.labelRu || null,
+        });
+      }
+
+      const { verts, pointAtTime, endMin } = buildTimedVerts(built.pieces, linkStartMin);
+      const firstTurn = Math.max(1, Math.floor(linkStartMin / turnMin + 1e-9) + 1);
+      const lastTurn = Math.max(firstTurn, Math.ceil(endMin / turnMin - 1e-9));
+      const linkTurns = [];
+      for (let k = firstTurn; k <= lastTurn; k++) {
+        const t0 = Math.max(linkStartMin, (k - 1) * turnMin);
+        const t1 = Math.min(endMin, k * turnMin);
+        if (t1 - t0 <= 1e-9 && endMin - linkStartMin > 1e-9) continue;
+        const pts = [pointAtTime(t0)];
+        for (const v of verts) if (v.t > t0 + 1e-9 && v.t < t1 - 1e-9) pts.push({ lat: v.lat, lon: v.lon, mgrs: v.mgrs });
+        pts.push(pointAtTime(t1));
+        const segObj = {
+          turn: k,
+          queueIndex: idx,
+          points: pts.map(withMgrs),
+          solid: k === 1,
+          dashed: k > 1,
+          startMin: t0,
+          endMin: t1,
+        };
+        linkTurns.push(segObj);
+        allTurns.push(segObj);
+      }
+
+      const isLastLink = idx === queuedRoutes.length - 1;
+      const linkBoundaries = [];
+      const minBoundaryTurn = Math.max(1, Math.floor(linkStartMin / turnMin + 1e-9));
+      for (let k = minBoundaryTurn; k <= lastTurn; k++) {
+        const bt = k * turnMin;
+        const atChainEnd = isLastLink && k === lastTurn;
+        if (atChainEnd) {
+          const pEnd = withMgrs({ ...verts[verts.length - 1] });
+          const b = { turn: k, label: "Х" + k, lat: pEnd.lat, lon: pEnd.lon, mgrs: pEnd.mgrs, atRouteEnd: true, queueIndex: idx };
+          linkBoundaries.push(b);
+          allBoundaries.push(b);
+          continue;
+        }
+        if (bt < linkStartMin - 1e-9 || bt > endMin + 1e-9) continue;
+        if (emittedNonEndTurns.has(k)) continue;
+        if (isLastLink && bt >= endMin - 1e-9) continue;
+        const p = withMgrs(pointAtTime(Math.min(endMin, Math.max(linkStartMin, bt))));
+        const b = { turn: k, label: "Х" + k, lat: p.lat, lon: p.lon, mgrs: p.mgrs, atRouteEnd: false, queueIndex: idx };
+        emittedNonEndTurns.add(k);
+        linkBoundaries.push(b);
+        allBoundaries.push(b);
+      }
+
+      routesOut.push({
+        queueIndex: idx,
+        labelRu: item.labelRu || null,
+        startMin: linkStartMin,
+        endMin,
+        durationMin: built.totalMinutes,
+        timingSource: built.timingSource,
+        turns: linkTurns,
+        boundaries: linkBoundaries,
+      });
+
+      tCursor = endMin;
+      prevEnd = item.points[item.points.length - 1];
+    }
+
+    const totalMinutes = tCursor;
+    const totalTurns = Math.max(1, Math.ceil(totalMinutes / turnMin - 1e-9));
+    lastQueuedRouteSplit = {
+      activeOffsetMin,
+      queuedMinutes: Math.max(0, totalMinutes - activeOffsetMin),
+      totalMinutes,
+      totalTurns,
+      turnDurationMin: turnMin,
+      turnBadgeText: formatTurnsBadgeRu(totalTurns),
+      turns: allTurns,
+      boundaries: allBoundaries,
+      joints,
+      routes: routesOut,
+    };
+    return lastQueuedRouteSplit;
+  }
+
+  function strokeTurnPolyline(points, color, dashed, turnNumber = 2) {
     const pts = points.map((p) => worldToScreen(p.lat, p.lon));
     if (pts.length < 2) return pts;
+    const dash = turnDashPattern(turnNumber, dashed);
+    const isDashed = dash.length > 0;
     ctx.lineJoin = "round";
-    ctx.lineCap = dashed ? "butt" : "round";
-    ctx.setLineDash([]);
+    ctx.lineCap = isDashed ? "butt" : "round";
+    if ("lineDashOffset" in ctx) ctx.lineDashOffset = 0;
+    // Подложка пунктирного участка — таким же пунктиром и в той же фазе, чтобы просветы оставались прозрачными.
+    ctx.setLineDash(dash);
     ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
     ctx.lineWidth = 5.5;
     ctx.beginPath();
     pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
     ctx.stroke();
-    ctx.setLineDash(dashed ? [9, 7] : []);
+    ctx.setLineDash(dash);
     ctx.strokeStyle = color;
     ctx.lineWidth = 2.8;
     ctx.beginPath();
@@ -1214,34 +1441,28 @@ export function createMgrsMapLayer(canvas, options = {}) {
   function drawTurnArrows(points, color, dashed, atEnd) {
     const pts = points.map((p) => worldToScreen(p.lat, p.lon));
     const segs = [];
+    let totalLen = 0;
     for (let i = 0; i + 1 < pts.length; i++) {
       const len = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
-      if (len > 0.5) segs.push({ a: pts[i], b: pts[i + 1], len });
+      if (len > 0.5) { segs.push({ a: pts[i], b: pts[i + 1], len, cumStart: totalLen }); totalLen += len; }
     }
     if (!segs.length) return;
     const draw = dashed ? drawDashedRouteArrow : drawRouteArrow;
-    for (const sg of segs) {
-      if (sg.len < ROUTE_ARROW_LONG_SEGMENT_PX) continue;
-      const angle = Math.atan2(sg.b.y - sg.a.y, sg.b.x - sg.a.x);
-      const n = Math.max(1, Math.round(sg.len / ROUTE_ARROW_SPACING_PX));
+    if (totalLen >= ROUTE_ARROW_LONG_SEGMENT_PX) {
+      const n = Math.max(1, Math.round(totalLen / ROUTE_ARROW_SPACING_PX));
       for (let k = 1; k <= n; k++) {
-        const t = k / (n + 1);
-        if (t * sg.len < ROUTE_ARROW_LEN_PX || (1 - t) * sg.len < ROUTE_ARROW_LEN_PX * 1.5) continue;
-        draw(sg.a.x + (sg.b.x - sg.a.x) * t, sg.a.y + (sg.b.y - sg.a.y) * t, angle, color);
+        const dist = (k / (n + 1)) * totalLen;
+        if (dist < ROUTE_ARROW_LEN_PX || (totalLen - dist) < ROUTE_ARROW_LEN_PX * 1.5) continue;
+        const sg = segs.find((s) => dist <= s.cumStart + s.len + 1e-6) || segs[segs.length - 1];
+        const f = sg.len > 0 ? clamp((dist - sg.cumStart) / sg.len, 0, 1) : 0;
+        const angle = Math.atan2(sg.b.y - sg.a.y, sg.b.x - sg.a.x);
+        draw(sg.a.x + (sg.b.x - sg.a.x) * f, sg.a.y + (sg.b.y - sg.a.y) * f, angle, color);
       }
     }
-    if (atEnd) {
-      const last = segs[segs.length - 1];
-      const angle = Math.atan2(last.b.y - last.a.y, last.b.x - last.a.x);
-      const back = Math.min(7, last.len * 0.5);
-      draw(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
-    } else {
-      // Стрелка у конца участка текущего хода (перед маркером Х1).
-      const last = segs[segs.length - 1];
-      const angle = Math.atan2(last.b.y - last.a.y, last.b.x - last.a.x);
-      const back = Math.min(16, last.len * 0.5);
-      draw(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
-    }
+    const last = segs[segs.length - 1];
+    const angle = Math.atan2(last.b.y - last.a.y, last.b.x - last.a.x);
+    const back = Math.min(atEnd ? 7 : 16, last.len * 0.5);
+    draw(last.b.x - Math.cos(angle) * back, last.b.y - Math.sin(angle) * back, angle, color);
   }
 
   function drawTurnPill(label, x, y, color, dashed) {
@@ -1279,14 +1500,33 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.stroke();
   }
 
-  function drawRouteTurnSplits(split, color) {
+  function drawStageJointMarker(x, y, color) {
+    const r = 4.6;
+    ctx.fillStyle = "#fde68a";
+    ctx.strokeStyle = "#0b111a";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(x, y - r);
+    ctx.lineTo(x + r, y);
+    ctx.lineTo(x, y + r);
+    ctx.lineTo(x - r, y);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawRouteTurnSplits(split, color, hasContinuation = false) {
     if (!split || !split.turns.length) return false;
-    const multi = split.totalTurns > 1;
+    const multi = split.totalTurns > 1 || hasContinuation;
     for (const t of split.turns) {
-      strokeTurnPolyline(t.points, color, t.dashed);
+      strokeTurnPolyline(t.points, color, t.dashed, t.turn);
     }
     for (const t of split.turns) {
-      const endsRoute = t.turn === split.totalTurns;
+      const endsRoute = !hasContinuation && t.turn === split.totalTurns;
       drawTurnArrows(t.points, color, t.dashed, endsRoute);
     }
     if (multi) {
@@ -1306,21 +1546,79 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return true;
   }
 
+  function drawQueuedRouteSplits(qSplit, color) {
+    if (!qSplit || !qSplit.turns.length) return;
+    for (let i = 0; i < qSplit.turns.length; i++) {
+      const t = qSplit.turns[i];
+      strokeTurnPolyline(t.points, color, t.dashed, t.turn);
+    }
+    for (let i = 0; i < qSplit.turns.length; i++) {
+      const t = qSplit.turns[i];
+      const endsChain = i === qSplit.turns.length - 1;
+      drawTurnArrows(t.points, color, t.dashed, endsChain);
+    }
+    for (const j of qSplit.joints) {
+      const s = worldToScreen(j.lat, j.lon);
+      drawStageJointMarker(s.x, s.y, color);
+    }
+    for (const b of qSplit.boundaries) {
+      if (b.atRouteEnd) continue;
+      const s = worldToScreen(b.lat, b.lon);
+      ctx.fillStyle = "#0b111a";
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawTurnPill(b.label, s.x, s.y, color, b.turn > 1);
+    }
+  }
+
   function drawRoute() {
     if (!layerFlags.routes) return;
     if (routeRequest) drawSceneObstacles(routeRequest);
-    if (!Array.isArray(activeRoute) || activeRoute.length === 0) {
+    const hasActive = Array.isArray(activeRoute) && activeRoute.length > 0;
+    const hasQueue = queuedRoutes.length > 0;
+    if (!hasActive && !hasQueue) {
       if (routeResult && routeResult.found === false) pendingFloatingBadges.push({ lines: routeBadgeLines().slice(0, 1), accent: ROUTE_COLORS.obstacle, kind: "route" });
       return;
     }
-    const pts = activeRoute.map((p) => worldToScreen(p.lat, p.lon));
     const sideColor = routeSideColor();
     const color = sideColor;
+    if (!hasActive && hasQueue) {
+      const qSplit = computeQueuedRouteSplit();
+      if (!qSplit || !qSplit.turns.length) return;
+      ctx.save();
+      drawQueuedRouteSplits(qSplit, sideColor);
+      const firstPt = qSplit.turns[0].points[0];
+      const lastTurn = qSplit.turns[qSplit.turns.length - 1];
+      const lastPt = lastTurn.points[lastTurn.points.length - 1];
+      const s0 = worldToScreen(firstPt.lat, firstPt.lon);
+      ctx.fillStyle = ROUTE_COLORS.start;
+      ctx.strokeStyle = "#052e16";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(s0.x, s0.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      const sg = worldToScreen(lastPt.lat, lastPt.lon);
+      ctx.fillStyle = sideColor;
+      ctx.strokeStyle = "#0b111a";
+      ctx.beginPath();
+      ctx.arc(sg.x, sg.y, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      return;
+    }
+    const pts = activeRoute.map((p) => worldToScreen(p.lat, p.lon));
     const turnSplit = pts.length >= 2 ? computeRouteTurnSplit() : null;
-    const splitDrawn = !!(turnSplit && turnSplit.totalTurns > 1);
+    const queuedSplit = hasQueue ? computeQueuedRouteSplit() : null;
+    const splitDrawn = !!(turnSplit && (turnSplit.totalTurns > 1 || (queuedSplit && queuedSplit.turns.length > 0)));
     ctx.save();
     if (splitDrawn) {
-      drawRouteTurnSplits(turnSplit, sideColor);
+      drawRouteTurnSplits(turnSplit, sideColor, !!(queuedSplit && queuedSplit.turns.length > 0));
     } else if (pts.length >= 2) {
       ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
       ctx.lineWidth = 5.5;
@@ -1335,15 +1633,23 @@ export function createMgrsMapLayer(canvas, options = {}) {
       pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
       ctx.stroke();
     }
-    // Промежуточные точки маршрута.
-    for (let i = 1; i + 1 < pts.length; i++) {
-      ctx.fillStyle = ROUTE_COLORS.waypoint;
-      ctx.strokeStyle = "#0b111a";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.arc(pts[i].x, pts[i].y, 3.2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+    if (queuedSplit && queuedSplit.turns.length > 0) {
+      drawQueuedRouteSplits(queuedSplit, sideColor);
+    }
+    // Промежуточные точки только для разреженных маршрутов без плотной дискретизации (иначе точки перекрывают пунктир).
+    if (!splitDrawn && pts.length > 2 && pts.length <= 12) {
+      for (let i = 1; i + 1 < pts.length; i++) {
+        const dPrev = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+        const dNext = Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+        if (dPrev < 16 || dNext < 16) continue;
+        ctx.fillStyle = ROUTE_COLORS.waypoint;
+        ctx.strokeStyle = "#0b111a";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(pts[i].x, pts[i].y, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
     }
     // Пользовательские промежуточные точки.
     for (const wp of routeWaypoints) {
@@ -1364,11 +1670,16 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.fill();
     ctx.stroke();
     if (pts.length >= 2) {
-      const sg = pts[pts.length - 1];
+      const goalPt = (queuedSplit && queuedSplit.turns.length > 0)
+        ? worldToScreen(
+            queuedSplit.turns[queuedSplit.turns.length - 1].points[queuedSplit.turns[queuedSplit.turns.length - 1].points.length - 1].lat,
+            queuedSplit.turns[queuedSplit.turns.length - 1].points[queuedSplit.turns[queuedSplit.turns.length - 1].points.length - 1].lon
+          )
+        : pts[pts.length - 1];
       ctx.fillStyle = sideColor;
       ctx.strokeStyle = "#0b111a";
       ctx.beginPath();
-      ctx.arc(sg.x, sg.y, 6, 0, Math.PI * 2);
+      ctx.arc(goalPt.x, goalPt.y, 6, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
     }
@@ -1493,6 +1804,39 @@ export function createMgrsMapLayer(canvas, options = {}) {
     if (!routeTurnContext && points && !Array.isArray(points) && typeof points === "object" && (points.maneuverRoute || points.segments)) {
       routeTurnContext = { route: points };
     }
+    render(lastState);
+  }
+
+  /**
+   * Задаёт очередь будущих маршрутов: массив { points, maneuverRoute?, maneuverMode?, labelRu? }.
+   * Каждый следующий участок продолжается от конца предыдущего, время и нумерация ходов (Х1, Х2, …) сквозные.
+   * Передача [] или null очищает очередь.
+   */
+  function setQueuedRoutes(list) {
+    if (!Array.isArray(list) || list.length === 0) {
+      queuedRoutes = [];
+      lastQueuedRouteSplit = null;
+      render(lastState);
+      return;
+    }
+    const next = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const rawPts = item.points || item.waypoints || (item.maneuverRoute && item.maneuverRoute.points);
+      const norm = normalizeRoutePoints(rawPts);
+      if (!norm || norm.length < 2) continue;
+      const etaRaw = item.etaMinutes ?? item.etaMin;
+      next.push({
+        points: norm,
+        maneuverRoute: item.maneuverRoute && typeof item.maneuverRoute === "object" ? item.maneuverRoute : null,
+        maneuverMode: typeof item.maneuverMode === "string" ? item.maneuverMode : (item.maneuverRoute && item.maneuverRoute.mode) || null,
+        labelRu: typeof item.labelRu === "string" ? item.labelRu : null,
+        etaMinutes: Number.isFinite(Number(etaRaw)) && Number(etaRaw) > 0 ? Number(etaRaw) : undefined,
+        side: sideFromSource(item),
+      });
+    }
+    queuedRoutes = next;
+    lastQueuedRouteSplit = null;
     render(lastState);
   }
 
@@ -2927,6 +3271,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
     getBuildings3d() { return buildings3d; },
     setRouteTurnContext(ctxPatch) { routeTurnContext = ctxPatch && typeof ctxPatch === "object" ? { ...ctxPatch } : null; render(lastState); },
     getRouteTurnSplit() { return computeRouteTurnSplit(); },
+    setQueuedRoutes,
+    getQueuedRouteSplit() { return computeQueuedRouteSplit(); },
     getLosBadgeRect() { return lastLosBadgeRect ? { ...lastLosBadgeRect } : null; },
     getVisibleTiles,
     getMgrsGridStepM: mgrsGridStepM,
