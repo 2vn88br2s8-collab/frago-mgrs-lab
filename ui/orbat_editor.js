@@ -241,17 +241,10 @@ export function openOrbatEditor(options = {}) {
   }
 
   function structureBarHtml() {
-    const s = state.structure;
-    const kind = state.origin?.kind === "custom" || (typeof s.id === "string" && s.id.startsWith("user_")) ? "пользовательский" : "копия встроенного";
     const menu = state.menuOpen ? `<div class="obe-menu" role="menu" data-obe="menu">
         <button type="button" class="obe-btn" role="menuitem" data-act="export">Выгрузить JSON</button>
         <button type="button" class="obe-btn" role="menuitem" data-act="import">Загрузить JSON</button>
       </div>` : "";
-    const meta = state.view === "node" ? "" : `<div class="obe-structure-meta" data-obe="structure-meta">
-      <label class="obe-field"><span>Название штата</span><textarea rows="1" data-field="structure.name" data-obe="structure-name">${esc(s.name)}</textarea></label>
-      <label class="obe-field"><span>Вариант (подпись)</span><textarea rows="1" data-field="structure.variantLabel" data-obe="structure-variant">${esc(s.variantLabel || "")}</textarea></label>
-      <span class="obe-kind">${esc(kind)}${state.dirty ? " · не сохранено" : ""}</span>
-    </div>`;
     return `<div class="obe-structure-bar" data-obe="structure-bar">
       <button type="button" class="obe-btn" data-act="back-list" aria-label="К списку штатов">‹ Штаты</button>
       <button type="button" class="obe-btn obe-primary" data-act="save">Сохранить</button>
@@ -261,8 +254,7 @@ export function openOrbatEditor(options = {}) {
       </div>
       <button type="button" class="obe-btn obe-close" data-act="close" aria-label="Закрыть редактор ОШС">×</button>
       <input type="file" accept="application/json,.json" class="obe-file" data-obe="file" hidden />
-    </div>
-    ${meta}`;
+    </div>`;
   }
 
   function promptHtml() {
@@ -276,6 +268,16 @@ export function openOrbatEditor(options = {}) {
         <button type="button" class="obe-btn obe-danger-outline" data-act="prompt-discard">Выйти без сохранения</button>
         <button type="button" class="obe-btn" data-act="prompt-stay">Остаться</button>
       </div>
+    </div>`;
+  }
+
+  // Название и вариант штата лежат в прокручиваемой области дерева и уезжают вместе с ним.
+  function structureMetaHtml() {
+    const s = state.structure;
+    const kind = state.origin?.kind === "custom" || (typeof s.id === "string" && s.id.startsWith("user_")) ? "пользовательский" : "копия встроенного";
+    return `<div class="obe-structure-meta" data-obe="structure-meta">
+      <label class="obe-field"><span>Название штата <small class="obe-kind">· ${esc(kind)}${state.dirty ? " · не сохранено" : ""}</small></span><textarea rows="1" data-field="structure.name" data-obe="structure-name">${esc(s.name)}</textarea></label>
+      <label class="obe-field"><span>Вариант (подпись)</span><textarea rows="1" data-field="structure.variantLabel" data-obe="structure-variant">${esc(s.variantLabel || "")}</textarea></label>
     </div>`;
   }
 
@@ -310,6 +312,7 @@ export function openOrbatEditor(options = {}) {
       ${tabsHtml()}
       <div class="obe-body">
         <section class="obe-pane obe-pane-tree" data-obe="tree-pane">
+          ${structureMetaHtml()}
           <div class="obe-pane-head"><span class="obe-muted">Подразделений: ${total.nodeCount}</span>
             <button type="button" class="obe-btn" data-act="add-child" data-id="${esc(state.selectedId || state.structure.root.id)}">+ Подчинённое к выбранному</button></div>
           <ul class="obe-tree">${treeLevelHtml(state.structure.root)}</ul>
@@ -327,7 +330,7 @@ export function openOrbatEditor(options = {}) {
     if (!ta) return;
     ta.style.height = "auto";
     ta.style.height = Math.max(44, ta.scrollHeight + 2) + "px";
-    for (const t of root.querySelectorAll('textarea[data-role="title"], textarea[data-equipment="name"]')) { t.style.height = "auto"; t.style.height = Math.max(44, t.scrollHeight + 2) + "px"; }
+    for (const t of root.querySelectorAll('textarea[data-role="title"], textarea[data-equipment="name"]')) { t.style.height = "auto"; t.style.height = Math.max(44, t.scrollHeight + 2) + "px"; if (t.scrollHeight > t.clientHeight + 1) t.style.height = (t.scrollHeight + 2) + "px"; }
     const tv = root.querySelector('[data-obe="structure-variant"]');
     if (tv) { tv.style.height = "auto"; tv.style.height = Math.max(44, tv.scrollHeight + 2) + "px"; }
   }
@@ -342,8 +345,8 @@ export function openOrbatEditor(options = {}) {
           <button type="button" class="obe-btn obe-icon obe-danger-outline" data-act="del-role" data-index="${i}" aria-label="Удалить должность">×</button></div>
         <div class="obe-role-fields">
           <label class="obe-field obe-field-count"><span>Мест</span><input type="number" inputmode="numeric" min="0" data-role="count" data-index="${i}" value="${esc(r.count ?? 0)}" aria-label="Количество мест" /></label>
-          <label class="obe-field"><span>Вооружение</span><select data-role="weaponId" data-index="${i}" aria-label="Вооружение должности"><option value="">—</option>${optionsHtml(weapons.map((w) => ({ id: w.id, labelRu: w.name })), r.weaponId || "")}</select></label>
         </div>
+        <label class="obe-field obe-role-weapon"><span>Вооружение</span><select data-role="weaponId" data-index="${i}" aria-label="Вооружение должности"><option value="">—</option>${optionsHtml(weapons.map((w) => ({ id: w.id, labelRu: w.name })), r.weaponId || "")}</select></label>
       </div>`).join("");
     return `<section class="obe-block"><div class="obe-block-head"><h3 class="obe-subtitle">Должности</h3>
         <button type="button" class="obe-btn" data-act="add-role">+ Должность</button></div>
@@ -467,7 +470,7 @@ export function openOrbatEditor(options = {}) {
 
   function performLeave(action) {
     state.prompt = null;
-    if (action === "close") { close(true); return; }
+    if (action === "close") { close(); return; }
     state.view = "list";
     state.structure = null;
     state.dirty = false;
@@ -746,10 +749,9 @@ export function openOrbatEditor(options = {}) {
   root.addEventListener("keydown", onKey);
   root.addEventListener("input", onInput);
 
-  // force=true — закрытие уже подтверждено (или правок нет).
-  function close(force = false) {
+  // Программное закрытие: без вопроса о несохранённых правках.
+  function close() {
     if (closed) return;
-    if (force !== true && state.structure && state.dirty) { requestLeave("close"); return; }
     closed = true;
     if (messageTimer) { win0?.clearTimeout(messageTimer); messageTimer = null; }
     root.removeEventListener("click", onClick);

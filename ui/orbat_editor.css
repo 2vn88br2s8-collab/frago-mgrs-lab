@@ -393,3 +393,15 @@
 }
 .obe-eq-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .obe-eq-fields .obe-eq-name { grid-column: 1 / -1; }
+
+/* Закреплённая шапка и вкладки: непрозрачный фон на всю ширину, содержимое не просвечивает. */
+.obe-structure-bar, .obe-tabs, .obe-topbar, .obe-message {
+  position: relative;
+  z-index: 3;
+  background: #0b0e12;
+}
+.obe-tabs { padding-bottom: 0; }
+.obe-structure-meta { padding: 0 0 8px; border-bottom: none; margin-bottom: 6px; }
+.obe-structure-meta .obe-kind { font-weight: 500; text-transform: none; letter-spacing: 0; }
+.obe-role-fields { grid-template-columns: 84px; }
+.obe-role-weapon { margin-top: 6px; }

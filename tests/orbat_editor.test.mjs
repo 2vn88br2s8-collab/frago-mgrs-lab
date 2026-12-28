@@ -339,7 +339,7 @@ try {
     check(tree.small.length === 0, label + ": кнопки дерева не меньше 44 px " + JSON.stringify(tree.small));
     check(tree.scrollW <= 390, label + ": дерево без горизонтальной прокрутки");
 
-    // Шапка: всё над прокручиваемой областью.
+    // Закреплённая шапка: всё над прокручиваемой областью (строка действий и вкладки).
     const headerHeights = {};
     for (const [view, act] of [["node", "view-node"], ["tree", "view-tree"]]) {
       await evalJs(`document.querySelector('[data-act="${act}"]').click()`);
@@ -351,8 +351,8 @@ try {
       })()`);
     }
     console.log("  INFO  высота шапки: " + JSON.stringify(headerHeights));
-    check(headerHeights.tree.view === "tree" && headerHeights.tree.h < 343, label + ": шапка на вкладке дерева ниже прежних 343 px: " + headerHeights.tree.h);
-    check(headerHeights.node.view === "node" && headerHeights.node.h < headerHeights.tree.h, label + ": шапка на вкладке свойств компактнее, чем на дереве: " + headerHeights.node.h);
+    check(headerHeights.tree.view === "tree" && headerHeights.tree.h <= 130, label + ": закреплённая шапка на вкладке дерева не выше 130 px: " + headerHeights.tree.h);
+    check(headerHeights.node.view === "node" && headerHeights.node.h <= 130, label + ": закреплённая шапка на вкладке свойств не выше 130 px: " + headerHeights.node.h);
     const nameFit = await evalJs(`(() => {
       const ta = document.querySelector('[data-obe="structure-name"]');
       if (!ta) return null;
@@ -360,6 +360,8 @@ try {
     })()`);
     check(nameFit && !nameFit.clipped && nameFit.value.length > 0, label + ": название штата видно целиком " + JSON.stringify(nameFit));
     check(nameFit && nameFit.variant, label + ": подпись варианта штата редактируется");
+    const metaPlace = await evalJs(`(() => { const m = document.querySelector('[data-obe="structure-meta"]'); const pane = document.querySelector('[data-obe="tree-pane"]'); const tree = document.querySelector(".obe-tree"); return { inPane: Boolean(m && pane && pane.contains(m)), aboveTree: Boolean(m && tree && (m.compareDocumentPosition(tree) & Node.DOCUMENT_POSITION_FOLLOWING)), pinned: Boolean(document.querySelector('.obe-structure-bar [data-obe="structure-meta"]')) }; })()`);
+    check(metaPlace.inPane && metaPlace.aboveTree && !metaPlace.pinned, label + ": название и вариант штата лежат в прокручиваемой области дерева над деревом " + JSON.stringify(metaPlace));
 
 
     await evalJs(`document.querySelector('.obe-node[data-node-id="fx_hq"] .obe-node-main').click()`);
@@ -460,8 +462,17 @@ try {
     const msgGone = await evalJs(`!document.querySelector('[data-obe="message"]')`);
     check(msgShown.includes("obe-message-ok") && msgGone, label + ": сообщение об успешном сохранении показано и исчезло само " + JSON.stringify([msgShown, msgGone]));
 
+    await evalJs(`(() => { const i = document.querySelector('[data-field="structure.name"]'); i.value = "Штат с несохранённой правкой"; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
     await evalJs(`document.querySelector('[data-act="close"]').click()`);
     await sleep(100);
+    const userCloseAsk = await evalJs(`({ prompt: Boolean(document.querySelector('[data-obe="prompt"]')), overlay: Boolean(document.querySelector(".obe-overlay")) })`);
+    check(userCloseAsk.prompt && userCloseAsk.overlay, label + ": «×» при несохранённых правках по-прежнему спрашивает " + JSON.stringify(userCloseAsk));
+    await evalJs(`document.querySelector('[data-act="prompt-stay"]').click()`);
+    await sleep(100);
+    await evalJs(`window.__ed.close()`);
+    await sleep(100);
+    const progClose = await evalJs(`({ prompt: Boolean(document.querySelector('[data-obe="prompt"]')), gone: !document.querySelector(".obe-overlay"), closed: window.__closed })`);
+    check(progClose.gone && !progClose.prompt && progClose.closed === 2, label + ": программный close() закрывает редактор без вопроса даже при несохранённых правках " + JSON.stringify(progClose));
     const askAgain = await evalJs(`Boolean(document.querySelector('[data-obe="prompt"]'))`);
     if (askAgain) await evalJs(`document.querySelector('[data-act="prompt-discard"]').click()`);
     await sleep(100);
