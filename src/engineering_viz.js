@@ -261,6 +261,10 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
     const colors = ENGINEERING_SIDE_COLORS[side];
     const progress = normalizeProgress(obj);
     const bearingDeg = bearingOf(obj);
+    const isMine = meta.category === "minefields";
+    // строящийся объект: ready: false, progress < 100, либо мины ещё не установлены (armed: false)
+    const unfinished = obj.ready === false || (progress !== null && progress < 1) || (isMine && obj.armed === false);
+    const stopped = obj.completed !== true && obj.active === false && obj.ready !== false && !(isMine && obj.armed === false);
     const item = {
       id: obj.id ?? null,
       type,
@@ -271,11 +275,13 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
       fill: colors.fill,
       bearingDeg,
       progress,
-      inProgress: progress !== null && progress < 1 && obj.active !== false && obj.completed !== true,
+      inProgress: unfinished && !stopped && obj.completed !== true,
+      detail: detailOf(ppm),
       label: typeof obj.label === "string" ? obj.label : (typeof obj.nameRu === "string" ? obj.nameRu : null),
       source: obj,
     };
 
+    if (type === "overhead_cover") item.shelter = shelterKindOf(obj);
     const isFortStage = type === "hasty" || type === "standing_trench" || type === "overhead_cover";
     if (isFortStage) {
       // Фортификация отделения — линия окопов вдоль фронта (fort.line / polyline / points),
@@ -338,6 +344,7 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
       const shape = buildMinefieldShape(obj, project, ppm);
       if (!shape) continue;
       item.shape = shape.kind;
+      if (shape.axis) { item.axis = shape.axis; item.axisLenPx = shape.axisLenPx; item.crossPx = shape.crossPx; }
       item.boundary = shape.boundary;
       item.center = shape.center;
       const suspected = obj.suspected === true || obj.confirmed === false
@@ -361,6 +368,7 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
           id: b.id ?? null,
           start: { x: r2(s.x), y: r2(s.y) },
           end: { x: r2(e.x), y: r2(e.y) },
+          widthM: isNum(b.widthM) ? b.widthM : 8,
           widthPx: r2(Math.max(6, (isNum(b.widthM) ? b.widthM : 8) * ppm)),
           cleared: b.cleared === true || prog === 1,
           progress: prog,
@@ -375,6 +383,7 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
           id: null,
           start: { x: item.center.x, y: r2(item.center.y + ext) },
           end: { x: item.center.x, y: r2(item.center.y - ext) },
+          widthM: 8,
           widthPx: r2(Math.max(8, ext * 0.3)),
           cleared: true,
           progress: 1,
@@ -430,7 +439,7 @@ function buildMinefieldShape(obj, project, ppm) {
       { x: a.x + nx * w, y: a.y + ny * w }, { x: b.x + nx * w, y: b.y + ny * w },
       { x: b.x - nx * w, y: b.y - ny * w }, { x: a.x - nx * w, y: a.y - ny * w },
     ].map((p) => ({ x: r2(p.x), y: r2(p.y) }));
-    return { kind: "strip", boundary, center: { x: r2((a.x + b.x) / 2), y: r2((a.y + b.y) / 2) }, extentPx: Math.max(12, Math.max(len / 2, w)) };
+    return { kind: "strip", axis: { x: r2((b.x - a.x) / len), y: r2((b.y - a.y) / len) }, axisLenPx: r2(len), crossPx: r2(w * 2), boundary, center: { x: r2((a.x + b.x) / 2), y: r2((a.y + b.y) / 2) }, extentPx: Math.max(12, Math.max(len / 2, w)) };
   }
   const c = project(obj.center ?? obj.position ?? obj);
   if (!finitePt(c)) return null;
@@ -458,27 +467,145 @@ function localFrame(center, bearingDeg) {
   return (u, v) => P(center.x + r.x * u + f.x * v, center.y + r.y * u + f.y * v);
 }
 
-function pointPrims(type, center, size, bearingDeg, inProgress) {
+// ---------------------------------------------------------------------------
+// Знаки по Наказу №140 (ВКДП 5(3)-00(01).02, підрозд. 6.7.1) и APP-6D / MIL-STD-2525D:
+//   система траншей / fortified line — прямоугольная кремальера;
+//   ячейка — открытая к тылу скоба (foxhole);
+//   укрытие (блиндаж) — залитый квадрат; перекрытая щель — залитый прямоугольник с чертой перекрытия;
+//   минное поле — прямоугольная рамка с минами: ПТ — залитый круг, ПП — залитый круг с двумя усиками;
+//   проход — линия (до 6 м) или две линии (более 6 м) с разведёнными концами;
+//   проволока — линия с крестиками «x»; надолбы — ряд залитых треугольников;
+//   завал — ломаные «деревья» поперёк линии; противотанковый ров — ряд треугольников
+//   (залитых — оборудован, контурных — в процессе оборудования).
+// Цвет — по стороне, как в остальном модуле: ЗСУ синий, РФ красный, без стороны — зелёный.
+// ---------------------------------------------------------------------------
+
+const CONSTRUCTION_DASH = Object.freeze([5, 4]);
+
+/** Вид перекрытого сооружения: блиндаж (залитый квадрат) или перекрытая щель. */
+function shelterKindOf(obj) {
+  const keys = [obj.shelterType, obj.structureType, obj.vizType, obj.engineeringType, obj.kind, obj.type, obj.fortificationType];
+  for (const c of keys) {
+    const k = String(c ?? "").trim().toLowerCase();
+    if (["covered_slot", "covered_slit", "slit", "covered_trench", "slot"].includes(k)) return "covered_slot";
+    if (["dugout", "bunker", "blindage"].includes(k)) return "dugout";
+  }
+  // стадия overhead_cover в src/engineering.js — «перекрытая щель»
+  if (String(obj.stage ?? "").toLowerCase() === "overhead_cover") return "covered_slot";
+  return "dugout";
+}
+
+function detailOf(ppm) {
+  if (!(ppm > 0)) return "near";
+  if (ppm < 0.2) return "far";
+  if (ppm < 0.6) return "mid";
+  return "near";
+}
+
+function polylineLengthPx(pts) {
+  let l = 0;
+  for (let i = 1; i < pts.length; i++) l += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  return l;
+}
+
+/** Точка и касательная на расстоянии d от начала ломаной. */
+function pointAtDistance(pts, d) {
+  let acc = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1]; const b = pts[i];
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    if (len <= 0) continue;
+    if (acc + len >= d || i === pts.length - 1) {
+      const t = clamp((d - acc) / len, 0, 1);
+      return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, tx: (b.x - a.x) / len, ty: (b.y - a.y) / len };
+    }
+    acc += len;
+  }
+  return { x: pts[0].x, y: pts[0].y, tx: 1, ty: 0 };
+}
+
+function tangentAtMid(pts) {
+  return pointAtDistance(pts, polylineLengthPx(pts) / 2);
+}
+
+/** Прямоугольная кремальера вдоль ломаной; зубцы выступают в сторону противника. */
+function crenelPoints(pts, period, amp, bearingDeg) {
+  const total = polylineLengthPx(pts);
+  const out = [];
+  const at = (d, off) => {
+    const q = pointAtDistance(pts, d);
+    const n = enemyNormal(q.tx, q.ty, bearingDeg);
+    return P(q.x + n.x * off, q.y + n.y * off);
+  };
+  out.push(at(0, 0));
+  let d = 0;
+  const low = period * 0.5;
+  const high = period * 0.5;
+  while (d + low < total - 0.5) {
+    const a = d + low;
+    out.push(at(a, 0));
+    out.push(at(a, amp));
+    const b = Math.min(total, a + high);
+    out.push(at(b, amp));
+    out.push(at(b, 0));
+    d = b;
+    if (b >= total) break;
+  }
+  out.push(at(total, 0));
+  return out;
+}
+
+function frameAt(q, bearingDeg) {
+  const n = enemyNormal(q.tx, q.ty, bearingDeg);
+  const t = { x: q.tx, y: q.ty };
+  return (u, v) => P(q.x + t.x * u + n.x * v, q.y + t.y * u + n.y * v);
+}
+
+/** Ячейка: скоба, открытая в тыл (APP-6D foxhole), раскрытие — в тыл. */
+function foxholePrims(q, bearingDeg, w, depth, dash, role) {
+  const L = frameAt(q, bearingDeg);
+  return [{
+    k: "polyline", role, width: 1.8, dash,
+    pts: [L(-w / 2, -depth * 0.55), L(-w / 2, depth * 0.45), L(w / 2, depth * 0.45), L(w / 2, -depth * 0.55)],
+  }];
+}
+
+/** Блиндаж: залитый квадрат с центром на линии. */
+function dugoutPrims(q, bearingDeg, h, inProgress) {
+  const L = frameAt(q, bearingDeg);
+  return [{
+    k: "polygon", closed: true, fill: !inProgress, width: 1.6, role: "dugout", dash: inProgress ? [3, 2] : null,
+    pts: [L(-h / 2, -h / 2), L(h / 2, -h / 2), L(h / 2, h / 2), L(-h / 2, h / 2)],
+  }];
+}
+
+/** Перекрытая щель: вытянутый вдоль траншеи прямоугольник с чертой перекрытия со стороны противника. */
+function coveredSlotPrims(q, bearingDeg, len, wid, inProgress) {
+  const L = frameAt(q, bearingDeg);
+  const dash = inProgress ? [3, 2] : null;
+  return [
+    { k: "polygon", closed: true, fill: !inProgress, width: 1.4, role: "covered-slot", dash,
+      pts: [L(-len / 2, -wid / 2), L(len / 2, -wid / 2), L(len / 2, wid / 2), L(-len / 2, wid / 2)] },
+    { k: "line", role: "slot-roof", width: 2.2, dash, pts: [L(-len * 0.62, wid * 0.5 + 3.2), L(len * 0.62, wid * 0.5 + 3.2)] },
+  ];
+}
+
+function pointPrims(type, center, size, bearingDeg, inProgress, item = null) {
   const s = size / 2;
   const L = localFrame(center, bearingDeg);
   const out = [];
   const dash = inProgress ? [4, 3] : null;
+  const q = { x: center.x, y: center.y, tx: -dirOf(bearingDeg).y, ty: dirOf(bearingDeg).x };
   if (type === "hasty") {
-    // открытая скоба / U-образная ячейка, открытая в тыл
-    out.push({ k: "polyline", pts: [L(-0.8 * s, -0.55 * s), L(-0.8 * s, 0.45 * s), L(0.8 * s, 0.45 * s), L(0.8 * s, -0.55 * s)], width: 2, dash });
+    out.push(...foxholePrims(q, bearingDeg, s * 1.5, s * 1.1, dash, "foxhole"));
   } else if (type === "standing_trench") {
-    out.push({ k: "polyline", pts: [L(-0.85 * s, -0.6 * s), L(-0.85 * s, 0.4 * s), L(0.85 * s, 0.4 * s), L(0.85 * s, -0.6 * s)], width: 2.2, dash });
-    // бруствер: утолщённая передняя линия + зубцы в сторону противника
-    out.push({ k: "line", pts: [L(-0.95 * s, 0.62 * s), L(0.95 * s, 0.62 * s)], width: 3.4, dash });
-    for (const u of [-0.6, -0.2, 0.2, 0.6]) out.push({ k: "line", pts: [L(u * s, 0.62 * s), L(u * s, 0.9 * s)], width: 1.6 });
+    const a = s * 0.55;
+    out.push({ k: "polyline", role: "trench", width: 2.2, dash, pts: [
+      L(-1.7 * s, 0), L(-1.15 * s, 0), L(-1.15 * s, a), L(-0.35 * s, a), L(-0.35 * s, 0),
+      L(0.35 * s, 0), L(0.35 * s, a), L(1.15 * s, a), L(1.15 * s, 0), L(1.7 * s, 0)] });
   } else if (type === "overhead_cover") {
-    // блиндаж: трапеция с двойной линией перекрытия и поперечными накатами
-    out.push({ k: "polygon", pts: [L(-0.9 * s, -0.6 * s), L(0.9 * s, -0.6 * s), L(0.7 * s, 0.55 * s), L(-0.7 * s, 0.55 * s)], closed: true, fill: true, width: 2, dash });
-    out.push({ k: "line", pts: [L(-0.78 * s, 0.3 * s), L(0.78 * s, 0.3 * s)], width: 2.4 });
-    for (const u of [-0.45, -0.15, 0.15, 0.45]) out.push({ k: "line", pts: [L(u * s, 0.55 * s), L(u * s * 1.15, -0.6 * s)], width: 1 });
-    // вход в тыл
-    out.push({ k: "line", pts: [L(-0.2 * s, -0.6 * s), L(-0.2 * s, -0.9 * s)], width: 1.4 });
-    out.push({ k: "line", pts: [L(0.2 * s, -0.6 * s), L(0.2 * s, -0.9 * s)], width: 1.4 });
+    if (item && item.shelter === "covered_slot") out.push(...coveredSlotPrims(q, bearingDeg, s * 2.2, s * 0.9, inProgress));
+    else out.push(...dugoutPrims(q, bearingDeg, s * 1.5, inProgress));
   }
   return out;
 }
@@ -509,55 +636,45 @@ function enemyNormal(tx, ty, bearingDeg) {
 }
 
 
-// Линия фортификации отделения: ячейки / траншея / траншея с перекрытыми щелями.
 function fortLinePrims(type, pts, bearingDeg, inProgress, sp, item) {
   const out = [];
-  const coverPx = isNum(item && item.coverDistancePx) ? item.coverDistancePx : sp * 0.55;
-  const pitStep = Math.max(8, Math.min(sp * 1.4, coverPx * 1.2));
+  const dash = inProgress ? CONSTRUCTION_DASH : null;
+  const len = polylineLengthPx(pts);
+  const detail = item && item.detail ? item.detail : "near";
+  const amp = detail === "far" ? 4 : 6;
+  const period = clamp(sp * (detail === "far" ? 1.6 : 1.2), 12, 30);
   if (type === "hasty") {
-    // пунктирная линия + отдельные неглубокие ячейки (открытые скобы) лицом к противнику
-    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.4, dash: [4, 3], role: "hasty-line" });
-    for (const q of samplePolyline(pts, pitStep)) {
-      const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      const t = { x: q.tx, y: q.ty };
-      const w = pitStep * 0.26;
-      const depth = Math.max(3, coverPx * 0.45);
-      const L = (u, v) => P(q.x + t.x * u + n.x * v, q.y + t.y * u + n.y * v);
-      out.push({ k: "polyline", role: "pit", width: 1.8, dash: inProgress ? [3, 2] : null,
-        pts: [L(-w, -depth), L(-w, depth * 0.6), L(w, depth * 0.6), L(w, -depth)] });
-    }
+    // ячейки для стрельбы лёжа: пунктирная линия и отдельные скобы, открытые в тыл
+    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.3, dash: [4, 3], role: "hasty-line" });
+    const step = clamp(sp * 1.5, 16, 34);
+    let cells = samplePolyline(pts, step);
+    if (!cells.length || len < step) cells = [tangentAtMid(pts)];
+    if (detail === "far" && cells.length > 3) cells = cells.filter((_, i) => i % 2 === 0);
+    for (const q of cells) out.push(...foxholePrims(q, bearingDeg, clamp(step * 0.42, 7, 12), clamp(step * 0.34, 6, 10), inProgress ? [3, 2] : null, "pit"));
     return out;
   }
-  // standing_trench / overhead_cover: сплошная траншея-кремальера + зубцы бруствера к противнику
-  const zig = [];
-  const samples = samplePolyline(pts, sp * 0.6);
-  zig.push(P(pts[0].x, pts[0].y));
-  samples.forEach((q, i) => {
-    const n = enemyNormal(q.tx, q.ty, bearingDeg);
-    const sgn = i % 2 === 0 ? 1 : -0.35;
-    zig.push(P(q.x + n.x * sp * 0.22 * sgn, q.y + n.y * sp * 0.22 * sgn));
-  });
-  zig.push(P(pts[pts.length - 1].x, pts[pts.length - 1].y));
-  out.push({ k: "polyline", pts: zig, width: 2.4, dash: inProgress ? [5, 4] : null, role: "trench" });
-  const tickBase = Math.max(2.5, coverPx * 0.35);
-  for (const q of samplePolyline(pts, sp)) {
-    const n = enemyNormal(q.tx, q.ty, bearingDeg);
-    out.push({ k: "line", role: "parapet", width: 1.5,
-      pts: [P(q.x + n.x * tickBase, q.y + n.y * tickBase), P(q.x + n.x * (tickBase + Math.max(3, coverPx * 0.4)), q.y + n.y * (tickBase + Math.max(3, coverPx * 0.4)))] });
+  // окоп полного профиля / траншея: прямоугольная кремальера
+  if (len < 10) {
+    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 2.2, dash, role: "trench" });
+  } else {
+    out.push({ k: "polyline", pts: crenelPoints(pts, period, amp, bearingDeg), width: 2.2, dash, role: "trench" });
+  }
+  if (type === "standing_trench" && detail !== "far") {
+    // бруствер: короткие штрихи перед передней стенкой, в сторону противника
+    for (const q of samplePolyline(pts, period * 1.5)) {
+      const n = enemyNormal(q.tx, q.ty, bearingDeg);
+      const b0 = amp + 2.5;
+      out.push({ k: "line", role: "parapet", width: 1.4, pts: [P(q.x + n.x * b0, q.y + n.y * b0), P(q.x + n.x * (b0 + 4), q.y + n.y * (b0 + 4))] });
+    }
   }
   if (type === "overhead_cover") {
-    // перекрытые щели / блиндажи в тылу линии (противоположно facingDeg)
-    const dugStep = Math.max(sp * 1.6, coverPx * 3);
-    const back = Math.max(5, coverPx * 0.9);
-    const h = Math.max(3.5, coverPx * 0.45);
-    for (const q of samplePolyline(pts, dugStep)) {
-      const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      const t = { x: q.tx, y: q.ty };
-      const cx = q.x - n.x * back; const cy = q.y - n.y * back;
-      const L = (u, v) => P(cx + t.x * u + n.x * v, cy + t.y * u + n.y * v);
-      out.push({ k: "polygon", closed: true, fill: true, width: 1.6, role: "dugout", dash: inProgress ? [3, 2] : null,
-        pts: [L(-h * 1.3, -h * 0.8), L(h * 1.3, -h * 0.8), L(h, h * 0.8), L(-h, h * 0.8)] });
-      out.push({ k: "line", role: "dugout-roof", width: 1.8, pts: [L(-h * 1.05, h * 0.4), L(h * 1.05, h * 0.4)] });
+    const step = clamp(sp * 2.6, 30, 60);
+    let spots = samplePolyline(pts, step);
+    if (!spots.length) spots = [tangentAtMid(pts)];
+    const slot = item && item.shelter === "covered_slot";
+    for (const q of spots) {
+      if (slot) out.push(...coveredSlotPrims(q, bearingDeg, detail === "far" ? 14 : 20, detail === "far" ? 5 : 6, inProgress));
+      else out.push(...dugoutPrims(q, bearingDeg, detail === "far" ? 8 : 11, inProgress));
     }
   }
   return out;
@@ -565,83 +682,79 @@ function fortLinePrims(type, pts, bearingDeg, inProgress, sp, item) {
 
 function linePrims(type, pts, bearingDeg, inProgress, spacingPx, item = null) {
   const out = [];
-  const dash = inProgress ? [5, 4] : null;
-  const sp = spacingPx;
+  const dash = inProgress ? CONSTRUCTION_DASH : null;
+  const detail = item && item.detail ? item.detail : "near";
+  const sp = clamp(spacingPx, 12, 30);
+  const len = polylineLengthPx(pts);
   if (type === "hasty" || type === "standing_trench" || type === "overhead_cover") {
     out.push(...fortLinePrims(type, pts, bearingDeg, inProgress, sp, item));
   } else if (type === "trench_line") {
-    // зигзаг / кремальера вдоль ломаной
-    const zig = [];
-    const samples = samplePolyline(pts, sp * 0.6);
-    zig.push(P(pts[0].x, pts[0].y));
-    samples.forEach((q, i) => {
-      const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      const sgn = i % 2 === 0 ? 1 : -0.35;
-      zig.push(P(q.x + n.x * sp * 0.28 * sgn, q.y + n.y * sp * 0.28 * sgn));
-    });
-    zig.push(P(pts[pts.length - 1].x, pts[pts.length - 1].y));
-    out.push({ k: "polyline", pts: zig, width: 2.2, dash });
-    for (const q of samplePolyline(pts, sp)) {
-      const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      out.push({ k: "line", pts: [P(q.x + n.x * sp * 0.36, q.y + n.y * sp * 0.36), P(q.x + n.x * sp * 0.62, q.y + n.y * sp * 0.62)], width: 1.4 });
-    }
+    const period = clamp(sp * (detail === "far" ? 1.6 : 1.2), 12, 30);
+    if (len < 10) out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 2.2, dash, role: "trench" });
+    else out.push({ k: "polyline", pts: crenelPoints(pts, period, detail === "far" ? 4 : 6, bearingDeg), width: 2.2, dash, role: "trench" });
   } else if (type === "wire") {
-    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.2, dash });
-    const h = sp * 0.3;
-    for (const q of samplePolyline(pts, sp * 0.8)) {
+    // однорядное проволочное заграждение: линия с крестиками «x»
+    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.3, dash, role: "wire" });
+    const h = detail === "far" ? 3 : 4.2;
+    let marks = samplePolyline(pts, clamp(sp * 0.9, 12, 24));
+    if (!marks.length) marks = [tangentAtMid(pts)];
+    for (const q of marks) {
       const n = { x: -q.ty, y: q.tx };
-      const a = P(q.x - q.tx * h - n.x * h, q.y - q.ty * h - n.y * h);
-      const b = P(q.x + q.tx * h + n.x * h, q.y + q.ty * h + n.y * h);
-      const c = P(q.x - q.tx * h + n.x * h, q.y - q.ty * h + n.y * h);
-      const d = P(q.x + q.tx * h - n.x * h, q.y + q.ty * h - n.y * h);
-      out.push({ k: "line", pts: [a, b], width: 1.6 });
-      out.push({ k: "line", pts: [c, d], width: 1.6 });
+      out.push({ k: "line", role: "wire-x", width: 1.5, dash, pts: [P(q.x - q.tx * h - n.x * h, q.y - q.ty * h - n.y * h), P(q.x + q.tx * h + n.x * h, q.y + q.ty * h + n.y * h)] });
+      out.push({ k: "line", role: "wire-x", width: 1.5, dash, pts: [P(q.x - q.tx * h + n.x * h, q.y - q.ty * h + n.y * h), P(q.x + q.tx * h - n.x * h, q.y + q.ty * h - n.y * h)] });
     }
   } else if (type === "dragons_teeth") {
-    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.4, dash });
-    const h = sp * 0.32;
-    for (const q of samplePolyline(pts, sp * 0.85)) {
+    // надолбы: ряд залитых треугольников основанием на линии, вершиной к противнику
+    const h = detail === "far" ? 6 : 9;
+    let marks = samplePolyline(pts, h * 1.15);
+    if (!marks.length) marks = [tangentAtMid(pts)];
+    for (const q of marks) {
       const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      out.push({
-        k: "polygon", closed: true, fill: true, width: 1.2,
-        pts: [P(q.x - q.tx * h, q.y - q.ty * h), P(q.x + q.tx * h, q.y + q.ty * h), P(q.x + n.x * h * 1.6, q.y + n.y * h * 1.6)],
-      });
+      const w = h * 0.5;
+      out.push({ k: "polygon", closed: true, fill: !inProgress, width: 1.3, dash: inProgress ? [3, 2] : null, role: "teeth",
+        pts: [P(q.x - q.tx * w, q.y - q.ty * w), P(q.x + q.tx * w, q.y + q.ty * w), P(q.x + n.x * h, q.y + n.y * h)] });
     }
   } else if (type === "abatis") {
-    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.4, dash });
-    const h = sp * 0.34;
-    for (const q of samplePolyline(pts, sp * 0.9)) {
+    // завал: ломаные «поваленные деревья» поперёк линии
+    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 1.2, dash, role: "abatis-line" });
+    const h = detail === "far" ? 6 : 9;
+    let marks = samplePolyline(pts, h * 1.6);
+    if (!marks.length) marks = [tangentAtMid(pts)];
+    marks.forEach((q, i) => {
       const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      const tip = P(q.x + n.x * h * 1.2, q.y + n.y * h * 1.2);
-      out.push({ k: "polyline", pts: [P(q.x - q.tx * h - n.x * h * 0.6, q.y - q.ty * h - n.y * h * 0.6), tip, P(q.x + q.tx * h - n.x * h * 0.6, q.y + q.ty * h - n.y * h * 0.6)], width: 1.6 });
-      // ветви
-      out.push({ k: "line", pts: [P(tip.x - q.tx * h * 0.5, tip.y - q.ty * h * 0.5), P(tip.x + q.tx * h * 0.5 + n.x * h * 0.3, tip.y + q.ty * h * 0.5 + n.y * h * 0.3)], width: 1 });
-    }
+      const t = { x: q.tx, y: q.ty };
+      const sgn = i % 2 === 0 ? 1 : -1;
+      const L = (u, v) => P(q.x + t.x * u + n.x * v, q.y + t.y * u + n.y * v);
+      out.push({ k: "polyline", role: "abatis", width: 1.6, dash, pts: [
+        L(-h * 0.55 * sgn, -h), L(-h * 0.15 * sgn, -h * 0.45), L(-h * 0.5 * sgn, -h * 0.1),
+        L(h * 0.1 * sgn, h * 0.35), L(h * 0.55 * sgn, h * 0.75), L(h * 0.15 * sgn, h)] });
+      out.push({ k: "line", role: "abatis", width: 1.4, dash, pts: [L(h * 0.1 * sgn, h), L(h * 0.6 * sgn, h)] });
+    });
   } else if (type === "at_ditch") {
-    out.push({ k: "polyline", pts: pts.map((p) => P(p.x, p.y)), width: 2.4, dash });
-    const h = sp * 0.3;
-    for (const q of samplePolyline(pts, sp * 0.7)) {
+    // противотанковый ров: ряд треугольников; оборудован — залитые, в процессе — контурные
+    const h = detail === "far" ? 6 : 9;
+    let marks = samplePolyline(pts, h * 1.05);
+    if (!marks.length) marks = [tangentAtMid(pts)];
+    for (const q of marks) {
       const n = enemyNormal(q.tx, q.ty, bearingDeg);
-      out.push({
-        k: "polygon", closed: true, fill: true, width: 1,
-        pts: [P(q.x - q.tx * h, q.y - q.ty * h), P(q.x + q.tx * h, q.y + q.ty * h), P(q.x + n.x * h * 1.5, q.y + n.y * h * 1.5)],
-      });
+      const w = h * 0.52;
+      out.push({ k: "polygon", closed: true, fill: !inProgress, width: 1.4, role: "ditch",
+        pts: [P(q.x - q.tx * w, q.y - q.ty * w), P(q.x + q.tx * w, q.y + q.ty * w), P(q.x + n.x * h, q.y + n.y * h)] });
     }
   }
   return out;
 }
 
-function mineGlyphPrims(kind, c, r) {
+function mineGlyphPrims(kind, c, r, hollow = false) {
   const out = [];
   if (kind === "at") {
-    // ПТ-мина: залитый круг
-    out.push({ k: "circle", c: P(c.x, c.y), r: r2(r), fill: true, width: 1.4 });
+    out.push({ k: "circle", c: P(c.x, c.y), r: r2(r), fill: !hollow, width: 1.3, role: "mine-at" });
   } else {
-    // ПП-мина: круг с расходящимися усиками
-    out.push({ k: "circle", c: P(c.x, c.y), r: r2(r * 0.8), fill: true, width: 1.2 });
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2 + Math.PI / 6;
-      out.push({ k: "line", pts: [P(c.x + Math.cos(a) * r * 0.8, c.y + Math.sin(a) * r * 0.8), P(c.x + Math.cos(a) * r * 1.6, c.y + Math.sin(a) * r * 1.6)], width: 1.2 });
+    out.push({ k: "circle", c: P(c.x, c.y), r: r2(r), fill: !hollow, width: 1.3, role: "mine-ap" });
+    // два усика вверх от круга (ПП-мина)
+    for (const s of [-1, 1]) {
+      out.push({ k: "line", role: "mine-ap", width: 1.2,
+        pts: [P(c.x + s * r * 0.45, c.y - r * 0.85), P(c.x + s * r * 1.15, c.y - r * 1.75)] });
     }
   }
   return out;
@@ -657,46 +770,88 @@ function arrowHead(tip, from, size) {
   };
 }
 
+/** Разведённые концы линии прохода («вилка»). */
+function forkPrims(end, dirOut, nx, ny, size, role) {
+  const bx = end.x + dirOut.x * size; const by = end.y + dirOut.y * size;
+  return [-1, 1].map((s) => ({ k: "line", role, width: 1.6,
+    pts: [P(end.x, end.y), P(bx + nx * size * 0.7 * s, by + ny * size * 0.7 * s)] }));
+}
+
 function minefieldPrims(item) {
   const out = [];
-  out.push({ k: "polygon", pts: item.boundary, closed: true, fill: true, width: 1.8, dash: item.suspected ? [6, 5] : null, role: "boundary" });
-  // «зубцы» минного поля APP-6D по границе (короткие наружные штрихи)
-  const b = item.boundary;
-  const per = [];
-  for (let i = 0; i < b.length; i++) per.push(b[i]);
-  per.push(b[0]);
-  const spacing = Math.max(10, Math.min(26, item.shape === "circle" ? (item.boundary.length ? Math.hypot(b[0].x - item.center.x, b[0].y - item.center.y) * 0.45 : 16) : 16));
-  for (const q of samplePolyline(per, spacing)) {
-    let nx = -q.ty; let ny = q.tx;
-    if ((q.x - item.center.x) * nx + (q.y - item.center.y) * ny < 0) { nx = -nx; ny = -ny; }
-    out.push({ k: "line", pts: [P(q.x, q.y), P(q.x + nx * 4, q.y + ny * 4)], width: 1.2, role: "boundary" });
+  const under = item.inProgress === true;
+  const dash = item.suspected || under ? [6, 4] : null;
+  let b = item.boundary;
+  if (item.shape === "strip" && item.crossPx !== undefined && item.crossPx < 12 && item.axis) {
+    // узкая на экране полоса: минимальная экранная толщина рамки, чтобы знак читался
+    const ax = item.axis; const nx = -ax.y; const ny = ax.x;
+    const grow = (12 - item.crossPx) / 2;
+    const c = item.center;
+    b = b.map((p) => {
+      const side = (p.x - c.x) * nx + (p.y - c.y) * ny;
+      const sg = side >= 0 ? 1 : -1;
+      return { x: p.x + nx * grow * sg, y: p.y + ny * grow * sg };
+    });
   }
-  const ext = Math.max(10, Math.hypot(b[0].x - item.center.x, b[0].y - item.center.y));
-  const gr = clamp(ext * 0.16, 3.5, 8);
+  out.push({ k: "polygon", pts: b, closed: true, fill: !under, width: 1.6, dash, role: "boundary" });
+  let minX = Infinity; let maxX = -Infinity; let minY = Infinity; let maxY = -Infinity;
+  for (const p of b) { minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x); minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y); }
   const c = item.center;
   const lanes = item.lanes || [];
-  const shift = lanes.length ? ext * 0.42 : 0;
-  if (item.type === "at_minefield") out.push(...mineGlyphPrims("at", { x: c.x - shift, y: c.y }, gr));
-  else if (item.type === "ap_minefield") out.push(...mineGlyphPrims("ap", { x: c.x - shift, y: c.y }, gr));
-  else {
-    out.push(...mineGlyphPrims("at", { x: c.x - shift - gr * 1.9, y: c.y }, gr));
-    out.push(...mineGlyphPrims("ap", { x: c.x - shift + gr * 1.9, y: c.y }, gr));
+  // доступная длина вдоль поля
+  let span = Math.max(maxX - minX, maxY - minY);
+  let axis = { x: 1, y: 0 };
+  if (item.axis) { axis = item.axis; span = item.axisLenPx ?? span; }
+  const cross = item.crossPx ?? Math.min(maxX - minX, maxY - minY);
+  const detail = item.detail || "near";
+  let count = detail === "far" ? 2 : 3;
+  if (span < 26) count = 1;
+  else if (span < 48) count = Math.min(count, 2);
+  let gr = clamp(Math.min(span / (count * 3.2), cross * 0.26), 2.2, detail === "far" ? 4 : 6);
+  const hollow = under;
+  const shift = lanes.length ? Math.min(span * 0.28, gr * 4) : 0;
+  const base = { x: c.x - axis.x * shift, y: c.y - axis.y * shift };
+  const step = gr * 3.4;
+  const positions = [];
+  for (let i = 0; i < count; i++) {
+    const off = (i - (count - 1) / 2) * step;
+    positions.push({ x: base.x + axis.x * off, y: base.y + axis.y * off });
   }
+  positions.forEach((p, i) => {
+    let kind = item.type === "ap_minefield" ? "ap" : "at";
+    if (item.type === "mixed_minefield") kind = count === 1 ? "at" : (i % 2 === 0 ? "ap" : "at");
+    if (item.type === "mixed_minefield" && count === 3) kind = i === 1 ? "at" : "ap";
+    out.push(...mineGlyphPrims(kind, p, gr, hollow));
+  });
+  if (item.type === "mixed_minefield" && count === 1) out.push(...mineGlyphPrims("ap", positions[0], gr, true).slice(1));
+
   for (const lane of lanes) {
     const len = Math.hypot(lane.end.x - lane.start.x, lane.end.y - lane.start.y) || 1;
     const tx = (lane.end.x - lane.start.x) / len; const ty = (lane.end.y - lane.start.y) / len;
     const nx = -ty; const ny = tx;
-    const hw = lane.widthPx / 2;
-    const tipEnd = lane.cleared ? lane.end : { x: lane.start.x + (lane.end.x - lane.start.x) * (lane.progress ?? 0), y: lane.start.y + (lane.end.y - lane.start.y) * (lane.progress ?? 0) };
-    for (const s of [-1, 1]) {
-      out.push({
-        k: "line", role: "lane", width: 2, dash: lane.cleared ? null : [4, 3],
-        pts: [P(lane.start.x + nx * hw * s, lane.start.y + ny * hw * s), P(tipEnd.x + nx * hw * s, tipEnd.y + ny * hw * s)],
-      });
+    const wide = lane.widthM > 6;
+    const hw = clamp(lane.widthPx / 2, 2.5, 9);
+    const prog = lane.cleared ? 1 : clamp(lane.progress ?? 0, 0, 1);
+    const tipEnd = { x: lane.start.x + (lane.end.x - lane.start.x) * prog, y: lane.start.y + (lane.end.y - lane.start.y) * prog };
+    const ld = lane.cleared ? null : [4, 3];
+    const lines = wide ? [-1, 1] : [0];
+    for (const s of lines) {
+      out.push({ k: "line", role: "lane", width: 1.8, dash: ld,
+        pts: [P(lane.start.x + nx * hw * s, lane.start.y + ny * hw * s), P(tipEnd.x + nx * hw * s, tipEnd.y + ny * hw * s)] });
     }
     if (lane.cleared) {
-      out.push({ ...arrowHead(P(lane.end.x, lane.end.y), lane.start, Math.max(6, hw * 1.2)), role: "lane" });
-      out.push({ ...arrowHead(P(lane.start.x, lane.start.y), lane.end, Math.max(6, hw * 1.2)), role: "lane" });
+      const fs = clamp(hw * 1.3, 4, 8);
+      if (wide) {
+        for (const s of [-1, 1]) {
+          const e1 = { x: lane.end.x + nx * hw * s, y: lane.end.y + ny * hw * s };
+          const s1 = { x: lane.start.x + nx * hw * s, y: lane.start.y + ny * hw * s };
+          out.push({ k: "line", role: "lane", width: 1.6, pts: [P(e1.x, e1.y), P(e1.x + tx * fs + nx * fs * 0.8 * s, e1.y + ty * fs + ny * fs * 0.8 * s)] });
+          out.push({ k: "line", role: "lane", width: 1.6, pts: [P(s1.x, s1.y), P(s1.x - tx * fs + nx * fs * 0.8 * s, s1.y - ty * fs + ny * fs * 0.8 * s)] });
+        }
+      } else {
+        out.push(...forkPrims(lane.end, { x: tx, y: ty }, nx, ny, fs, "lane"));
+        out.push(...forkPrims(lane.start, { x: -tx, y: -ty }, nx, ny, fs, "lane"));
+      }
     }
   }
   return out;
@@ -704,41 +859,50 @@ function minefieldPrims(item) {
 
 function progressPrims(item) {
   if (!item.inProgress || item.progress === null) return [];
-  const c = item.center;
-  if (!c) return [];
-  const meta = { geometry: item.geometry || ENGINEERING_SYMBOL_CATALOG[item.type].geometry };
-  const rad = meta.geometry === "point" ? item.sizePx * 0.72 : 11;
-  const cx = meta.geometry === "point" ? c.x : c.x;
-  const cy = meta.geometry === "point" ? c.y : c.y + (meta.geometry === "line" ? 0 : 0);
+  const a = labelAnchor(item, true);
   return [{
-    k: "arc", c: P(cx, cy), r: r2(rad), a0: -Math.PI / 2, a1: -Math.PI / 2 + Math.PI * 2 * item.progress,
-    width: 2.2, role: "progress", track: true,
+    k: "arc", c: P(a.x - 9, a.y - 3), r: 4, a0: -Math.PI / 2, a1: -Math.PI / 2 + Math.PI * 2 * item.progress,
+    width: 1.8, role: "progress", track: true,
   }];
 }
 
 function labelFor(item, options) {
   if (options.showLabels === false) return null;
   const parts = [];
-  if (item.label) parts.push(item.label);
-  else if (item.type.endsWith("minefield")) parts.push(item.breached ? "ПРОХОД" : item.suspected ? "МИНЫ?" : "МИНЫ");
-  if (item.inProgress && item.progress !== null) parts.push(Math.round(item.progress * 100) + "%");
+  if (item.label) parts.push(item.label.length > 10 ? item.label.slice(0, 9) + "…" : item.label);
+  else if (item.type.endsWith("minefield")) {
+    const kind = item.type === "at_minefield" ? "ПТ" : item.type === "ap_minefield" ? "ПП" : "СМ";
+    parts.push(item.breached ? "ПРОХОД" : item.suspected ? "МИНЫ? " + kind : "МИНЫ " + kind);
+  }
+  if (item.inProgress && item.progress !== null && item.progress < 1) parts.push(Math.round(item.progress * 100) + "%");
+  else if (item.inProgress) parts.push("стр.");
   return parts.length ? parts.join(" ") : null;
 }
 
-function labelAnchor(item) {
-  const meta = { geometry: item.geometry || ENGINEERING_SYMBOL_CATALOG[item.type].geometry };
-  if (meta.geometry === "point") return { x: item.center.x, y: r2(item.center.y + item.sizePx * 0.72 + 11) };
-  if (meta.geometry === "line") return { x: item.center.x, y: r2(item.center.y + 16) };
-  const b = item.boundary;
-  let maxY = -Infinity;
-  for (const p of b) maxY = Math.max(maxY, p.y);
-  return { x: item.center.x, y: r2(maxY + 12) };
+/** Компактная подпись: у конца линии с тыльной стороны, у минного поля — справа от рамки. */
+function labelAnchor(item, forProgress = false) {
+  const g = item.geometry || ENGINEERING_SYMBOL_CATALOG[item.type].geometry;
+  if (g === "point") return { x: r2(item.center.x), y: r2(item.center.y + item.sizePx * 0.6 + 9) };
+  if (g === "line" && Array.isArray(item.points) && item.points.length >= 2) {
+    const pts = item.points;
+    const e = pts[pts.length - 1];
+    const p = pts[pts.length - 2];
+    const l = Math.hypot(e.x - p.x, e.y - p.y) || 1;
+    const tx = (e.x - p.x) / l; const ty = (e.y - p.y) / l;
+    const n = enemyNormal(tx, ty, item.bearingDeg);
+    const back = 11;
+    return { x: r2(e.x + tx * 6 - n.x * back + (forProgress ? 0 : 8)), y: r2(e.y + ty * 6 - n.y * back + 3) };
+  }
+  const b = item.boundary || [];
+  let maxX = -Infinity; let cy = item.center.y;
+  for (const p of b) maxX = Math.max(maxX, p.x);
+  return { x: r2(maxX + 6 + (forProgress ? 0 : 8)), y: r2(cy + 3) };
 }
 
 function primsForItem(item, options) {
   const g = item.geometry || ENGINEERING_SYMBOL_CATALOG[item.type].geometry;
   let prims;
-  if (g === "point") prims = pointPrims(item.type, item.center, item.sizePx, item.bearingDeg, item.inProgress);
+  if (g === "point") prims = pointPrims(item.type, item.center, item.sizePx, item.bearingDeg, item.inProgress, item);
   else if (g === "line") prims = linePrims(item.type, item.points, item.bearingDeg, item.inProgress, isNum(options.spacingPx) ? options.spacingPx : 18, item);
   else prims = minefieldPrims(item);
   prims = prims.concat(progressPrims(item));
@@ -787,7 +951,7 @@ export function drawEngineeringOnCanvas(ctx, input, options = {}) {
         ctx.restore();
         continue;
       }
-      ctx.lineWidth = pr.width || 1.5;
+      ctx.lineWidth = clamp(pr.width || 1.5, 1, 3.2);
       setDash(ctx, pr.dash);
       if (pr.k === "circle") {
         ctx.beginPath();
@@ -808,10 +972,16 @@ export function drawEngineeringOnCanvas(ctx, input, options = {}) {
       ctx.restore();
     }
     const label = labelFor(item, options);
-    if (label && typeof ctx.fillText === "function") {
+    if (label && typeof ctx.fillText === "function" && item.detail !== "far") {
       const a = labelAnchor(item);
-      ctx.font = "600 10px system-ui, sans-serif";
-      ctx.textAlign = "center";
+      ctx.font = "600 8.5px system-ui, sans-serif";
+      ctx.textAlign = "left";
+      if (typeof ctx.strokeText === "function") {
+        ctx.lineWidth = 2.4;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+        setDash(ctx, null);
+        ctx.strokeText(label, a.x, a.y);
+      }
       ctx.fillStyle = item.color;
       ctx.fillText(label, a.x, a.y);
     }
@@ -840,7 +1010,7 @@ function primToSvg(pr, color, fill) {
     return bg + '<path data-role="progress" d="M ' + x0 + " " + y0 + " A " + pr.r + " " + pr.r + " 0 " + large + " 1 " + x1 + " " + y1 + '" fill="none" stroke="' + color + '" stroke-width="' + pr.width + '" stroke-linecap="round"/>';
   }
   if (pr.k === "circle") {
-    return '<circle cx="' + pr.c.x + '" cy="' + pr.c.y + '" r="' + pr.r + '" fill="' + (pr.fill ? color : "none") + '" stroke="' + color + '" stroke-width="' + pr.width + '"' + dash + "/>";
+    return '<circle' + (pr.role ? ' data-role="' + pr.role + '"' : "") + ' cx="' + pr.c.x + '" cy="' + pr.c.y + '" r="' + pr.r + '" fill="' + (pr.fill ? color : "none") + '" stroke="' + color + '" stroke-width="' + pr.width + '"' + dash + "/>";
   }
   const pts = pr.pts.map((p) => p.x + "," + p.y).join(" ");
   const tag = pr.closed ? "polygon" : "polyline";
@@ -867,7 +1037,8 @@ export function renderEngineeringSvg(typeOrObject, options = {}) {
   if (options.lane === true) merged.status = "lane";
   const bearingDeg = bearingOf(merged);
   let progress = normalizeProgress(merged);
-  const inProgress = progress !== null && progress < 1;
+  const svgMine = meta.category === "minefields";
+  const inProgress = (merged.ready === false || (progress !== null && progress < 1) || (svgMine && merged.armed === false)) && merged.completed !== true;
 
   // синтетическая геометрия в квадрате size×size
   const item = {
@@ -905,6 +1076,11 @@ export function renderEngineeringSvg(typeOrObject, options = {}) {
       }
     }
   }
+  if (type === "overhead_cover") {
+    const k = shelterKindOf(merged);
+    item.shelter = options.shelter === "covered_slot" || options.shelter === "dugout" ? options.shelter : (typeof typeOrObject === "string" && typeOrObject === "overhead_cover" ? "dugout" : k);
+  }
+  item.detail = "near";
   const prims = primsForItem(item, { spacingPx: size * 0.2 });
   const body = prims.map((p) => primToSvg(p, colors.stroke, colors.fill)).join("");
   let text = "";
