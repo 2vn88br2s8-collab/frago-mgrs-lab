@@ -1421,10 +1421,11 @@ export function initMgrsHud() {
     const isLog = openDrawer === "log";
     if (layersDrawer) layersDrawer.hidden = !isLayers;
     if (logDrawer) logDrawer.hidden = !isLog;
-    if (scrimEl) scrimEl.hidden = !openDrawer;
+    // Поповер «Слои» не затемняет и не размывает карту: скрим только у журнала.
+    if (scrimEl) scrimEl.hidden = !isLog;
     // UX: при открытой шторке «Слои» / журнала плашка подсказки приказа не перекрывает меню.
     if (promptPill) promptPill.classList.toggle("ux-hidden-by-drawer", !!openDrawer);
-    q("layersBtn")?.setAttribute("aria-expanded", String(isLayers));
+    document.querySelector('[data-tt="layersBtn"]')?.setAttribute("aria-expanded", String(isLayers));
     q("logBtn")?.setAttribute("aria-expanded", String(isLog));
     if (isLayers) renderLayersDrawer();
     if (isLog) {
@@ -1444,63 +1445,18 @@ export function initMgrsHud() {
   function renderLayersDrawer() {
     const body = q("layersBody");
     if (!body) return;
-    const flags = mapLayer.getLayerFlags();
-    const qbEntryHtml = `
-      <button type="button" class="tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">
-        <span class="tt-layer-txt"><strong>Быстрый бой</strong><small>Доктринальный режим · генератор по линии границы / ЛБС</small></span>
-        <span aria-hidden="true">→</span>
-      </button>
-    `;
-    const coaEntryHtml = `
-      <button type="button" class="mci-launch" data-tt="coaIstarBtn" data-mci-launch="1">
-        <span class="mci-launch-txt"><strong>COA / ISTAR</strong><small>Замысел, меры координации огня · зоны NAI / TAI / EA</small></span>
-        <span aria-hidden="true">→</span>
-      </button>
-    `;
-    const menuEntryHtml = `
-      <button type="button" class="mci-launch tt-menu-entry" data-tt="mainMenuBtn" data-mmd-launch="1">
-        <span class="mci-launch-txt"><strong>Меню</strong><small>Главное меню · MDMP · Кампания · Обучение · ОВТ</small></span>
-        <span aria-hidden="true">→</span>
-      </button>
-    `;
-    body.innerHTML = menuEntryHtml + qbEntryHtml + coaEntryHtml + LAYER_META.map((item) => {
-      const on = item.key === "fow" ? !!state.fowEnabled : !!flags[item.key];
-      return `
-        <button type="button" class="tt-layer-row" data-layer-key="${item.key}" aria-pressed="${on}">
-          <span class="tt-layer-txt">
-            <strong>${esc(item.label)}</strong>
-            <small>${esc(item.sub)}</small>
-          </span>
-          <span class="tt-toggle" aria-hidden="true"></span>
-        </button>
-      `;
-    }).join("");
-    body.querySelectorAll("[data-layer-key]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.layerKey;
-        if (key === "fow") {
-          setFowEnabled(!state.fowEnabled);
-          return;
-        }
-        const cur = mapLayer.getLayerFlags();
-        mapLayer.setLayerFlags({ [key]: !cur[key] });
-        renderLayersDrawer();
-      });
-    });
-    body.querySelector("[data-qb-entry]")?.addEventListener("click", () => {
-      setDrawer(null);
-      quickBattleModal.open();
-    });
-    body.querySelector("[data-mmd-launch]")?.addEventListener("click", () => {
-      setDrawer(null);
-      menuMdmpUi?.open("main");
-      syncOverlayOpenClassSafe();
-    });
-    body.querySelector("[data-mci-launch]")?.addEventListener("click", () => {
-      setDrawer(null);
-      coaIstarUi?.open("coa");
-    });
     tacticalPanels?.decorateLayersDrawer();
+    positionLayersPopover();
+  }
+
+  function positionLayersPopover() {
+    const drawer = layersDrawer;
+    if (!drawer || drawer.hidden) return;
+    // Компактная «папка» 3×3 внизу экрана по центру; верх карты остаётся открытым.
+    drawer.style.left = "50%";
+    drawer.style.right = "auto";
+    drawer.style.top = "auto";
+    drawer.style.bottom = "";
   }
 
   function syncActiveRouteForUnit(unit) {
@@ -2863,7 +2819,7 @@ export function initMgrsHud() {
   }
 
   // Привязка кнопок HUD
-  q("layersBtn")?.addEventListener("click", () => setDrawer("layers"));
+  document.querySelector('[data-tt="layersBtn"]')?.addEventListener("click", () => setDrawer("layers"));
   q("logBtn")?.addEventListener("click", () => setDrawer("log"));
   q("closeLayers")?.addEventListener("click", () => setDrawer(null));
   q("closeLog")?.addEventListener("click", () => setDrawer(null));
@@ -2874,7 +2830,74 @@ export function initMgrsHud() {
   });
   bindSheetHandleSwipe(q("handle"));
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
-  q("menu")?.addEventListener("click", () => setDrawer("layers"));
+  q("menu")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleBurgerMenu(); });
+
+  // Бургер-меню ☰: инструменты, которые раньше лежали внутри «Слоёв».
+  const burgerMenu = document.createElement("div");
+  burgerMenu.id = "ttBurgerMenu";
+  burgerMenu.className = "tt-burger-menu";
+  burgerMenu.hidden = true;
+  burgerMenu.setAttribute("role", "menu");
+  burgerMenu.setAttribute("aria-label", "Меню инструментов");
+  burgerMenu.innerHTML = `
+    <button type="button" role="menuitem" class="tt-burger-item mci-launch tt-menu-entry" data-tt="mainMenuBtn" data-mmd-launch="1">Меню</button>
+    <button type="button" role="menuitem" class="tt-burger-item tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">Быстрый бой</button>
+    <button type="button" role="menuitem" class="tt-burger-item mci-launch" data-tt="coaIstarBtn" data-mci-launch="1">COA / ISTAR</button>
+    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="reserves">Штаб</button>
+    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="oob">Состав сил (OOB)</button>
+    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="ovt">ОВТ</button>
+    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="save">Сохранить бой</button>
+    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="replay">Повтор боя</button>
+  `;
+  document.getElementById("ttHudRoot")?.appendChild(burgerMenu);
+
+  function setBurgerMenu(open) {
+    burgerMenu.hidden = !open;
+    q("menu")?.setAttribute("aria-expanded", String(!!open));
+  }
+  function toggleBurgerMenu() {
+    setBurgerMenu(burgerMenu.hidden);
+  }
+  burgerMenu.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button");
+    if (!btn) return;
+    setBurgerMenu(false);
+    if (btn.matches("[data-mmd-launch]")) {
+      if (openDrawer) setDrawer(null);
+      menuMdmpUi?.open("main");
+      syncOverlayOpenClassSafe();
+      return;
+    }
+    if (btn.matches("[data-qb-entry]")) {
+      if (openDrawer) setDrawer(null);
+      quickBattleModal.open();
+      return;
+    }
+    if (btn.matches("[data-mci-launch]")) {
+      if (openDrawer) setDrawer(null);
+      coaIstarUi?.open("coa");
+      return;
+    }
+    const what = btn.dataset.tpOpen;
+    if (!what) return;
+    if (openDrawer) setDrawer(null);
+    if (what === "oob") tacticalPanels?.openOob();
+    else if (what === "reserves") tacticalPanels?.openReserves();
+    else if (what === "ovt") tacticalPanels?.openOvt();
+    else if (what === "save") tacticalPanels?.manualSave();
+    else if (what === "replay") tacticalPanels?.startReplay();
+  });
+
+  // Тап вне поповера «Слои» (по карте) или вне бургер-меню закрывает их.
+  document.addEventListener("pointerdown", (ev) => {
+    const t = ev.target;
+    if (!t || typeof t.closest !== "function") return;
+    if (!burgerMenu.hidden && !t.closest("#ttBurgerMenu") && !t.closest('[data-tt="menu"]')) setBurgerMenu(false);
+    if (openDrawer === "layers" && layersDrawer && !layersDrawer.contains(t) && !t.closest('[data-tt="layersBtn"]')) {
+      setDrawer(null);
+    }
+  }, true);
+
   q("cyclePrev")?.addEventListener("click", () => { closeCyclerList(); cycleFriendlyUnit(-1); });
   q("cycleNext")?.addEventListener("click", () => { closeCyclerList(); cycleFriendlyUnit(1); });
   q("cycleLabel")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleCyclerList(); });
@@ -3446,6 +3469,7 @@ export function initMgrsHud() {
     showFlash,
     renderAll,
     closeDrawer: () => { if (openDrawer) setDrawer(null); },
+    setFowEnabled: (on) => setFowEnabled(on),
     getHistoryStore: () => historyStore,
     getStorage,
     assignFireTarget: (unitId, targetId, o) => setFireTarget(unitId, targetId, o),

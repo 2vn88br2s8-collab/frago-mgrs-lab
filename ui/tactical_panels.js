@@ -700,34 +700,154 @@ export function mountTacticalPanels(deps) {
   }
 
   // ------------------------------------------------------------------ инструменты в меню
+  let folderPage = 0;
+  function folderTile(attrs, icon, caption, on, extraClass) {
+    return `<button type="button" class="tt-layer-row tt-folder-tile${extraClass ? " " + extraClass : ""}" ${attrs} aria-pressed="${on ? "true" : "false"}">
+      <span class="tt-folder-icon" aria-hidden="true">${icon}</span>
+      <span class="tt-folder-cap">${caption}</span>
+    </button>`;
+  }
+  const FOLDER_ICONS = {
+    losField: "<svg viewBox='0 0 24 24'><path d='M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12z'/><circle cx='12' cy='12' r='2.5'/></svg>",
+    elevation: "<svg viewBox='0 0 24 24'><path d='M3 19 9 8l4 6 2-3 6 8z'/></svg>",
+    rangeRings: "<svg viewBox='0 0 24 24'><circle cx='12' cy='12' r='8'/><circle cx='12' cy='12' r='4'/><circle cx='12' cy='12' r='1'/></svg>",
+    fireSectors: "<svg viewBox='0 0 24 24'><path d='M12 20V5'/><path d='M12 20 4 9a10 10 0 0 1 16 0z'/></svg>",
+    fireVectors: "<svg viewBox='0 0 24 24'><path d='M5 19 19 5'/><path d='M11 5h8v8'/></svg>",
+    commsNet: "<svg viewBox='0 0 24 24'><circle cx='12' cy='5' r='2'/><circle cx='5' cy='19' r='2'/><circle cx='19' cy='19' r='2'/><path d='M12 7v4M12 11 6 17M12 11l6 6'/></svg>",
+    cbr: "<svg viewBox='0 0 24 24'><path d='M4 18a8 8 0 0 1 16 0'/><path d='M12 18 17 9'/><circle cx='12' cy='18' r='1.5'/></svg>",
+    ruler: "<svg viewBox='0 0 24 24'><path d='M4 16 16 4l4 4L8 20z'/><path d='M8 12l2 2M11 9l2 2M14 6l2 2'/></svg>",
+    b3d: "<svg viewBox='0 0 24 24'><path d='M12 3 4 7.5v9L12 21l8-4.5v-9z'/><path d='M4 7.5 12 12l8-4.5M12 12v9'/></svg>",
+    topo: "<svg viewBox='0 0 24 24'><path d='M3 7c3-3 6 3 9 0s6 3 9 0'/><path d='M3 12c3-3 6 3 9 0s6 3 9 0'/><path d='M3 17c3-3 6 3 9 0s6 3 9 0'/></svg>",
+    sat: "<svg viewBox='0 0 24 24'><circle cx='12' cy='12' r='7'/><path d='M5 12h14M12 5c2 2 2 12 0 14M12 5c-2 2-2 12 0 14'/></svg>",
+    osm: "<svg viewBox='0 0 24 24'><path d='M4 6h16v12H4z'/><path d='M4 10h16M9 6v12M15 6v12'/></svg>",
+    mgrsGrid: "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/><path d='M4 10h16M4 15h16M10 4v16M15 4v16'/></svg>",
+    soil: "<svg viewBox='0 0 24 24'><path d='M3 16c4-2 6 2 9 0s5-2 9 0'/><path d='M3 20h18'/><path d='M7 12c2-4 4-4 5-1 1-3 4-3 5 1'/></svg>",
+    fow: "<svg viewBox='0 0 24 24'><path d='M3 15c2-4 5-4 7-1 2-4 6-4 8 0 1 2 2 2 3 1'/><path d='M4 19h16'/></svg>",
+    units: "<svg viewBox='0 0 24 24'><path d='M4 7h16v10H4z'/><path d='M4 7l16 10M20 7 4 17'/></svg>",
+    routes: "<svg viewBox='0 0 24 24'><circle cx='6' cy='18' r='2'/><circle cx='18' cy='6' r='2'/><path d='M8 17c4 0 2-8 8-9'/></svg>",
+  };
+
   function decorateLayersDrawer() {
     const body = root?.querySelector('[data-tt="layersBody"]');
     if (!body) return;
-    const tools = mk("div", "tp-tools", `
-      <div class="tp-section-title">Инструменты</div>
-      <div class="tp-tools-grid">
-        <button type="button" class="tp-tool-btn" data-tp-open="oob">Состав сил (OOB)</button>
-        <button type="button" class="tp-tool-btn" data-tp-open="reserves">Резерв и штаб</button>
-        <button type="button" class="tp-tool-btn" data-tp-open="save">Сохранить бой</button>
-        <button type="button" class="tp-tool-btn" data-tp-open="replay">Повтор боя</button>
-      </div>
-      <div class="tp-section-title">Справочник</div>
-      <div class="tp-tools-grid">
-        <button type="button" class="tp-tool-btn" data-tp-open="ovt">ОВТ</button>
-      </div>
-      ${layersPanelHtml()}
-    `);
-    body.appendChild(tools);
-    bindLayersPanel(tools);
-    tools.querySelectorAll("[data-tp-open]").forEach((btn) => {
+    const prevPages = body.querySelector(".tt-folder-pages");
+    if (prevPages) folderPage = Math.round(prevPages.scrollLeft / Math.max(1, prevPages.clientWidth));
+    const baseFlags = mapLayer.getLayerFlags();
+    const curBase = typeof mapLayer.getTopoProvider === "function" ? mapLayer.getTopoProvider() : "opentopomap";
+    const b3d = typeof mapLayer.getBuildings3d === "function" ? !!mapLayer.getBuildings3d() : false;
+    const tac = [
+      ["losField", "LOS"], ["elevation", "Высоты"], ["rangeRings", "Кольца"],
+      ["fireSectors", "Сектора"], ["fireVectors", "Огонь"], ["commsNet", "Связь"],
+      ["cbr", "КБР"], ["ruler", "Линейка"],
+    ];
+    const page1 = tac.map(([key, cap]) => folderTile(`data-tp-layer="${key}" data-layer-key="${key}"`, FOLDER_ICONS[key], cap, !!flags[key])).join("")
+      + folderTile(`data-tp-buildings3d data-layer-key="buildings3d"`, FOLDER_ICONS.b3d, "3D", b3d);
+    const baseTiles = [
+      ["opentopomap", "topo", "Топо", "OpenTopoMap"],
+      ["esri_satellite", "sat", "Спутник", "Спутник (Esri)"],
+      ["osm", "osm", "OSM", "OpenStreetMap"],
+    ].map(([id, icon, cap, full]) => folderTile(`data-tp-basemap="${id}" aria-label="${escHtml(full)}"`, FOLDER_ICONS[icon], cap, curBase === id)).join("");
+    const mapTiles = [
+      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"],
+    ].map(([key, cap]) => {
+      const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
+      return folderTile(`data-layer-key="${key}"`, FOLDER_ICONS[key], cap, on);
+    }).join("");
+    const losOn = !!flags.losField;
+    const heights = [["infantry", "Пех", "Пехота"], ["vehicle", "Тех", "Техника"], ["uav", "БпЛА", "БпЛА"]].map(([id, short, full]) =>
+      `<button type="button" class="tp-seg tt-folder-los" data-tp-los-preset="${id}" aria-label="${full}" aria-pressed="${losPreset === id}">${short}</button>`).join("");
+    body.innerHTML = `
+      <div class="tt-folder" data-tp="layersPanel">
+        <div class="tt-folder-pages" data-folder-pages>
+          <div class="tt-folder-page" data-folder-page="0" aria-label="Тактические слои">
+            <div class="tt-folder-grid">${page1}</div>
+          </div>
+          <div class="tt-folder-page" data-folder-page="1" aria-label="Карта и база">
+            <div class="tt-folder-grid">${baseTiles}${mapTiles}</div>
+          </div>
+        </div>
+        <div class="tt-folder-losrow" data-tp="losHeight" ${losOn ? "" : "hidden"}>
+          <span class="tt-folder-loslabel">Высота цели LOS:</span>${heights}
+        </div>
+        <div class="tt-folder-dots" role="tablist" aria-label="Страницы слоёв">
+          <button type="button" class="tt-folder-dot" data-folder-dot="0" aria-label="Тактические слои" aria-pressed="${folderPage === 0}"></button>
+          <button type="button" class="tt-folder-dot" data-folder-dot="1" aria-label="Карта и база" aria-pressed="${folderPage === 1}"></button>
+        </div>
+      </div>`;
+    const pages = body.querySelector(".tt-folder-pages");
+    const syncDots = () => {
+      const idx = Math.round(pages.scrollLeft / Math.max(1, pages.clientWidth));
+      folderPage = idx;
+      body.querySelectorAll("[data-folder-dot]").forEach((d) => d.setAttribute("aria-pressed", String(Number(d.dataset.folderDot) === idx)));
+    };
+    pages.addEventListener("scroll", syncDots, { passive: true });
+    body.querySelectorAll("[data-folder-dot]").forEach((d) => {
+      d.addEventListener("click", () => {
+        const idx = Number(d.dataset.folderDot);
+        folderPage = idx;
+        pages.scrollTo({ left: idx * pages.clientWidth, behavior: "smooth" });
+        syncDots();
+      });
+    });
+    if (folderPage > 0) pages.scrollLeft = folderPage * pages.clientWidth;
+    syncDots();
+
+    const refreshFolderState = () => {
+      const baseFlags = mapLayer.getLayerFlags();
+      const curBase = typeof mapLayer.getTopoProvider === "function" ? mapLayer.getTopoProvider() : "opentopomap";
+      const b3dNow = typeof mapLayer.getBuildings3d === "function" ? !!mapLayer.getBuildings3d() : false;
+      body.querySelectorAll("[data-tp-layer]").forEach((b) => b.setAttribute("aria-pressed", String(!!flags[b.dataset.tpLayer])));
+      body.querySelectorAll("[data-tp-basemap]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tpBasemap === curBase)));
+      body.querySelector("[data-tp-buildings3d]")?.setAttribute("aria-pressed", String(b3dNow));
+      body.querySelectorAll("[data-layer-key]").forEach((b) => {
+        const key = b.dataset.layerKey;
+        if (!["mgrsGrid", "soil", "fow", "units", "routes"].includes(key)) return;
+        const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
+        b.setAttribute("aria-pressed", String(on));
+      });
+      body.querySelectorAll("[data-tp-los-preset]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tpLosPreset === losPreset)));
+      const losRow = body.querySelector(".tt-folder-losrow");
+      if (losRow) losRow.hidden = !flags.losField;
+    };
+    body.querySelectorAll("[data-tp-layer]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const what = btn.dataset.tpOpen;
-        closeDrawer();
-        if (what === "oob") openOob();
-        else if (what === "reserves") openReserves();
-        else if (what === "ovt") openOvt();
-        else if (what === "save") manualSave();
-        else if (what === "replay") startReplay();
+        const key = btn.dataset.tpLayer;
+        setLayer(key, !flags[key]);
+        refreshFolderState();
+      });
+    });
+    body.querySelectorAll("[data-tp-basemap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.tpBasemap;
+        try { mapLayer.setTopoProvider(id); } catch { /* неизвестная подложка */ }
+        refreshFolderState();
+      });
+    });
+    body.querySelector("[data-tp-buildings3d]")?.addEventListener("click", () => {
+      const next = !(typeof mapLayer.getBuildings3d === "function" && mapLayer.getBuildings3d());
+      if (typeof mapLayer.setBuildings3d === "function") mapLayer.setBuildings3d(next);
+      refreshFolderState();
+    });
+    body.querySelectorAll("[data-layer-key]").forEach((btn) => {
+      const key = btn.dataset.layerKey;
+      if (!["mgrsGrid", "soil", "fow", "units", "routes"].includes(key)) return;
+      btn.addEventListener("click", () => {
+        if (key === "fow") {
+          if (typeof deps.setFowEnabled === "function") deps.setFowEnabled(!state.fowEnabled);
+          else { state.fowEnabled = !state.fowEnabled; deps.renderAll?.(); }
+          refreshFolderState();
+          return;
+        }
+        const cur = mapLayer.getLayerFlags();
+        mapLayer.setLayerFlags({ [key]: !cur[key] });
+        refreshFolderState();
+      });
+    });
+    body.querySelectorAll("[data-tp-los-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        losPreset = btn.dataset.tpLosPreset;
+        syncOverlays();
+        refreshFolderState();
       });
     });
   }
