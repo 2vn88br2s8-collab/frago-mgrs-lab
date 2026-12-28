@@ -550,7 +550,7 @@ function ensureWaveBCState(state) {
     state.engineering = createEngineeringState({ seed, turn, season: soilSeasonFor(state.season ?? "summer") });
   }
   if (!state.intel || typeof state.intel !== "object" || !state.intel.contacts) {
-    state.intel = createIntelState({ seed, turn });
+    state.intel = createIntelState({ seed, turn: 0 });
   }
   if (!state.istarTasks || typeof state.istarTasks !== "object") {
     state.istarTasks = createIstarTasksState({ seed, turn });
@@ -629,7 +629,7 @@ export function createGameState(options = {}) {
     orderQueue: options.orderQueue ? deepClone(options.orderQueue) : createOrderQueue({ meta: { seed } }),
     sopDecisions: [],
     engineering: options.engineering ? deepClone(options.engineering) : createEngineeringState({ seed, turn, season: soilSeasonFor(season) }),
-    intel: options.intel ? deepClone(options.intel) : createIntelState({ seed, turn }),
+    intel: options.intel ? deepClone(options.intel) : createIntelState({ seed, turn: 0 }),
     intelViews: { zsu: null, rf: null },
     istarTasks: options.istarTasks ? deepClone(options.istarTasks) : createIstarTasksState({ seed, turn }),
     sensorFusion: options.sensorFusion ? deepClone(options.sensorFusion) : createSensorFusionState({ seed, turn }),
@@ -1536,6 +1536,7 @@ export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
   if (payload.maneuverMode !== undefined) cleanPayload.maneuverMode = payload.maneuverMode;
   if (payload.tacticalAction !== undefined) cleanPayload.tacticalAction = payload.tacticalAction;
   if (payload.fireTargetId !== undefined) cleanPayload.fireTargetId = payload.fireTargetId;
+  if (payload.fireManualOverride !== undefined) cleanPayload.fireManualOverride = Boolean(payload.fireManualOverride);
   if (payload.holdFire !== undefined) cleanPayload.holdFire = Boolean(payload.holdFire);
   if (payload.fireIntensity !== undefined) cleanPayload.fireIntensity = payload.fireIntensity;
   if (payload.digIn !== undefined) cleanPayload.digIn = Boolean(payload.digIn);
@@ -2134,6 +2135,7 @@ function knownContactForTarget(state, observerSide, targetUnit) {
   // Если FOW уже выполнялся (обновлялся intel или построена intelView стороны), но цели среди контактов нет — контакт не подтверждён.
   const fowRanForSide = state?.fowEnabled !== false && (
     Boolean(state?.intelViews?.[g]) ||
+    (typeof state?.intel?.turn === "number" && state.intel.turn > 0) ||
     Boolean(state?.intel?.contacts?.[g] && Object.keys(state.intel.contacts[g]).length > 0)
   );
   if (fowRanForSide) {
@@ -2145,15 +2147,14 @@ function knownContactForTarget(state, observerSide, targetUnit) {
 
 function classifyTargetClassForWra(targetUnit) {
   const vp = vehicleProfileOf(targetUnit);
-  if (vp) {
-    if (/tank|t64|t72|t80|t90|leopard|abrams/i.test(vp)) return "tank";
-    if (/bmp|btr|bradley|stryker|ifv|apc|mtlb|m113/i.test(vp)) return "ifv_apc";
-    if (/radar|sam|atgm|spg|mlrs/i.test(vp)) return "radar_atgm";
-    return "truck_soft";
-  }
+  if (vp) return mapVehicleProfileToWraClass(vp);
+  const sz = String(targetUnit?.sizeClass ?? "").toLowerCase();
+  if (sz === "tank") return "tank";
+  if (sz === "afv") return "ifv_apc";
+  if (sz === "light_vehicle") return "truck_soft";
   const role = String(targetUnit?.role ?? targetUnit?.type ?? targetUnit?.class ?? "").toLowerCase();
   if (/tank/.test(role)) return "tank";
-  if (/ifv|apc|bmp|btr/.test(role)) return "ifv_apc";
+  if (/ifv|apc|afv|bmp|btr/.test(role)) return "ifv_apc";
   if (/radar|atgm|птрк|рлс/.test(role)) return "radar_atgm";
   if (/truck|soft|medevac|supply|логист/.test(role)) return "truck_soft";
   return "infantry_cover";
@@ -2177,21 +2178,44 @@ function isExplicitPlayerOrder(unit, targetUnit, explicit) {
   return Boolean((explicit && unit.fireTargetSource === "player") || unit.fireManualOverride === true);
 }
 
-/** Класс цели для WRA и ранжирования строго по Known (неопознанный контакт -> "unknown"). */
+function mapVehicleProfileToWraClass(vp) {
+  if (!vp) return null;
+  if (/tank|t64|t72|t80|t90|leopard|abrams/i.test(vp)) return "tank";
+  if (/bmp|btr|bradley|stryker|ifv|apc|mtlb|m113/i.test(vp)) return "ifv_apc";
+  if (/radar|sam|atgm|spg|mlrs/i.test(vp)) return "radar_atgm";
+  return "truck_soft";
+}
+
+/** Класс цели для WRA и ранжирования строго по Known (неопознанный контакт -> "unknown", имя подразделения не используется). */
 function classifyKnownTargetClassForWra(state, observerSide, targetUnit, knownContactOverride = null) {
   const kc = knownContactOverride ?? knownContactForTarget(state, observerSide, targetUnit);
   if (!kc) return "unknown";
   const lvl = kc.contactLevel ?? kc.level ?? "suspected";
   if (lvl !== "identified") return "unknown";
-  const raw = kc.raw ?? kc;
-  if (raw && (raw.reportedType || raw.reportedClass || raw.type || raw.class || raw.reportedName || raw.name)) {
-    const desc = [raw.reportedType, raw.type, raw.reportedClass, raw.class, raw.reportedSizeClass, raw.sizeClass, raw.reportedName, raw.name].filter(Boolean).join(" ").toLowerCase();
-    if (/tank|t64|t72|t80|t90|leopard|abrams|танк/.test(desc)) return "tank";
-    if (/bmp|btr|bradley|stryker|ifv|apc|mtlb|m113|бмп|бтр/.test(desc)) return "ifv_apc";
-    if (/radar|sam|atgm|spg|mlrs|птрк|рлс|зрк/.test(desc)) return "radar_atgm";
-    if (/truck|soft|medevac|supply|логист|авто|vehicle|техник/.test(desc)) return "truck_soft";
-    if (/infantry|пехот|squad|отделен|rifle/.test(desc)) return "infantry_cover";
+  const raw = kc.raw !== undefined ? kc.raw : kc;
+  if (!raw) {
+    return targetUnit ? classifyTargetClassForWra(targetUnit) : "unknown";
   }
+  const repType = String(raw.reportedType ?? raw.type ?? "").trim();
+  const repTypeLower = repType.toLowerCase();
+  if (repType && repTypeLower !== "vehicle" && repTypeLower !== "armored" && repTypeLower !== "static") {
+    const vp = vehicleProfileOf({ profileId: repType });
+    if (vp) return mapVehicleProfileToWraClass(vp);
+    if (repTypeLower === "tank" || /^(t64|t72|t80|t90|leopard|abrams)/.test(repTypeLower)) return "tank";
+    if (/^(ifv|apc|afv|bmp|btr|bradley|stryker|mtlb|m113)/.test(repTypeLower)) return "ifv_apc";
+    if (/^(radar|atgm|sam_launcher|spg|mlrs|pzr)/.test(repTypeLower)) return "radar_atgm";
+    if (/^(truck|light_vehicle|soft_vehicle|medevac|supply)/.test(repTypeLower)) return "truck_soft";
+    if (repTypeLower === "infantry" || /^(squad|platoon|rifle)/.test(repTypeLower)) return "infantry_cover";
+  }
+  const sz = String(raw.reportedSizeClass ?? raw.sizeClass ?? "").trim().toLowerCase();
+  if (sz === "tank") return "tank";
+  if (sz === "afv") return "ifv_apc";
+  if (sz === "light_vehicle") return "truck_soft";
+  if (sz === "infantry") return "infantry_cover";
+  const broad = String(raw.reportedClass ?? raw.class ?? "").trim().toLowerCase();
+  if (broad === "armored") return "ifv_apc";
+  if (broad === "vehicle") return "truck_soft";
+  if (broad === "infantry") return "infantry_cover";
   return targetUnit ? classifyTargetClassForWra(targetUnit) : "unknown";
 }
 
@@ -2238,11 +2262,40 @@ function wraCheckForUnitVsTarget(state, unit, target, distM, knownContactOverrid
   return { allowed: false, reasonRu: lastReason || "Ограничение WRA для доступного вооружения" };
 }
 
+function bearingDegBetween(from, to) {
+  const a = posOf(from);
+  const b = posOf(to);
+  if (!a || !b) return null;
+  const de = (b.eastingM ?? 0) - (a.eastingM ?? 0);
+  const dn = (b.northingM ?? 0) - (a.northingM ?? 0);
+  if (de === 0 && dn === 0) return 0;
+  return ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
+}
+
+function isInFireSector(from, to, sector) {
+  if (!sector || typeof sector !== "object") return true;
+  const brg = bearingDegBetween(from, to);
+  if (brg === null) return true;
+  if (typeof sector.azimuthDeg === "number" && typeof sector.widthDeg === "number") {
+    const half = Math.max(0, sector.widthDeg) / 2;
+    const diff = Math.abs((((brg - sector.azimuthDeg) % 360) + 540) % 360 - 180);
+    return diff <= half + 1e-9;
+  }
+  if (typeof sector.fromDeg === "number" && typeof sector.toDeg === "number") {
+    const fromA = ((sector.fromDeg % 360) + 360) % 360;
+    const toA = ((sector.toDeg % 360) + 360) % 360;
+    return fromA <= toA ? (brg >= fromA && brg <= toA) : (brg >= fromA || brg <= toA);
+  }
+  return true;
+}
+
 function pickAutoFireTarget(state, unit) {
   const cands = [];
+  const sector = unit?.fireSector && typeof unit.fireSector === "object" ? unit.fireSector : null;
   for (const id of unit.detectedEnemyIds || []) {
     const e = findUnit(state, id);
     if (!e || !unitAlive(e) || sideGroup(e.side) === sideGroup(unit.side)) continue;
+    if (sector && !isInFireSector(unit.position, e.position, sector)) continue;
     cands.push({ e, d: distanceMeters(unit.position, e.position) });
   }
   if (!cands.length) return null;
@@ -2585,7 +2638,14 @@ function phaseOrders(state, sink, options = {}) {
           planOpts.ao = null;
         }
         const plan = planAiTurn(state, aiSide, planOpts);
+        const aiPrevFireTargets = new Map(state.units.map((x) => [x.id, x.fireTargetId ?? null]));
         aiResult = applyAiOrders(state, plan);
+        for (const x of state.units) {
+          if ((x.fireTargetId ?? null) !== aiPrevFireTargets.get(x.id)) {
+            x.fireManualOverride = false;
+            if (!x.fireTargetId) x.fireTargetSource = null;
+          }
+        }
         let aiFsPlan = null;
         let aiFsApplied = null;
         if (state.fireSupport && (state.fireSupport.batteries?.length ?? 0) > 0) {
@@ -2629,6 +2689,11 @@ function phaseOrders(state, sink, options = {}) {
   for (const u of state.units) {
     if (!unitAlive(u)) continue;
     u.haltedBySop = null;
+    u.fireSector = null;
+    if (!u.fireTargetId) {
+      u.fireManualOverride = false;
+      u.fireTargetSource = null;
+    }
     const ai = sideGroup(u.side) !== pSide;
     // Fallback SOP противника: выбрать ближайшую обнаруженную цель, если своей нет.
     if (ai && !u.fireTargetId) {
@@ -3407,6 +3472,10 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const roeHolds = [];
   const fireRefusals = [];
   for (const u of units) {
+    if (!u.fireTargetId) {
+      u.fireManualOverride = false;
+      u.fireTargetSource = null;
+    }
     let target = null;
     let explicit = false;
     if (u.fireTargetId) {
@@ -4548,8 +4617,7 @@ function executeSopAction(state, u, sopDec, sink) {
     case "open_fire_in_sector": {
       if (u.holdFire === true) break;
       if (sopDec.params?.intensity) u.fireIntensity = sopDec.params.intensity;
-      u.sopFireInSector = true;
-      if (!u.fireTargetId && sopDec.params?.sector) u.fireSector = sopDec.params.sector;
+      if (sopDec.params?.sector) u.fireSector = sopDec.params.sector;
       break;
     }
     case "cease_harassing_fire": {
@@ -4639,7 +4707,6 @@ function executeSopAction(state, u, sopDec, sink) {
     }
     case "continue_last_order":
     case "execute_current_order": {
-      u.haltedBySop = null;
       break;
     }
     case "take_cover":
@@ -4666,20 +4733,42 @@ export function previewFireOrder(state, unitId, targetId) {
     return { ok: false, reason: "no_shooters", reasonRu: "подразделение не найдено", targetId: targetId ?? null, distanceM: null, chance: null, factors: [] };
   }
   const gSide = sideGroup(u.side);
-  const cachedView = state?.intelViews?.[gSide];
-  const view = cachedView && cachedView.turn === state.turn
-    ? cachedView
-    : buildIntelViewForSide(state, gSide, { turn: state.turn });
-  const knownContact = (view?.enemyContacts || []).find((c) => c && (c.contactId === targetId || c.id === targetId || c.unitId === targetId)) || null;
+  let knownContact = null;
+  let resolvedTargetUnitId = null;
+  const sideContacts = state?.intel?.contacts?.[gSide];
+  if (sideContacts && typeof sideContacts === "object") {
+    let matchedRec = null;
+    const byKey = sideContacts[targetId];
+    if (byKey && !byKey.expired && (byKey.contactId === targetId || (byKey.targetId === targetId && byKey.level === "identified"))) {
+      matchedRec = byKey;
+    } else {
+      for (const r of Object.values(sideContacts)) {
+        if (!r || r.expired) continue;
+        if (r.contactId === targetId || (r.targetId === targetId && r.level === "identified")) {
+          matchedRec = r;
+          break;
+        }
+      }
+    }
+    if (matchedRec) {
+      const singleIntel = {
+        ...state.intel,
+        contacts: { [gSide]: { [matchedRec.targetId ?? targetId]: matchedRec } },
+        zones: [],
+        logEntries: [],
+      };
+      const singleView = buildIntelViewForSide({ intel: singleIntel }, gSide, { turn: state.turn, units: [] });
+      knownContact = singleView?.enemyContacts?.[0] ?? null;
+      resolvedTargetUnitId = matchedRec.targetId ?? knownContact?.unitId ?? null;
+    }
+  } else if (Array.isArray(state?.intelViews?.[gSide]?.enemyContacts)) {
+    knownContact = state.intelViews[gSide].enemyContacts.find((c) => c && (c.contactId === targetId || c.id === targetId || c.unitId === targetId)) || null;
+    resolvedTargetUnitId = knownContact?.unitId ?? null;
+  }
   if (!knownContact) {
     return { ok: false, reason: "no_target", reasonRu: "цель отсутствует в разведданных (Known)", targetId: targetId ?? null, distanceM: null, chance: null, factors: [] };
   }
   const isIdentified = knownContact.contactLevel === "identified";
-  let resolvedTargetUnitId = knownContact.unitId ?? null;
-  if (!resolvedTargetUnitId && state?.intel?.contacts?.[gSide]) {
-    const rawRec = Object.values(state.intel.contacts[gSide]).find((r) => r && !r.expired && r.contactId === knownContact.contactId);
-    if (rawRec) resolvedTargetUnitId = rawRec.targetId ?? null;
-  }
 
   const targetUnit = resolvedTargetUnitId ? findUnit(state, resolvedTargetUnitId) : null;
   const targetPos = knownContact.estimatedPosition ?? knownContact.position ?? (isIdentified ? targetUnit?.position : null) ?? null;

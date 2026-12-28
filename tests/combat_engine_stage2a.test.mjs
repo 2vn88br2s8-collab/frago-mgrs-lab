@@ -6,7 +6,8 @@ import { generatePlatoon } from "../src/soldier_model.js";
 import { offsetMeters, distanceMeters, describePosition } from "../src/mgrs.js";
 import { createFireSupportState, addBattery } from "../src/fire_support.js";
 import { createFireZonesState, createFireZone } from "../src/concentrated_fire.js";
-import { createDoctrineNode } from "../src/doctrine_roe_wra.js";
+import { createDoctrineNode, scoreTargetPriority, rankTargetsByPriority } from "../src/doctrine_roe_wra.js";
+import { updateFogOfWar } from "../src/fow_istar.js";
 import { SOP_ACTIONS, SOP_ACTION_LIST, createSopConfig } from "../src/sop_engine.js";
 import { resolveSquadVolley } from "../src/squad_combat.js";
 import sopParams from "../data/sop_params.json" with { type: "json" };
@@ -241,7 +242,7 @@ test("1c. Opportunity target mode, target priority ranking и WRA в бою и �
     units: [
       { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 8, "z1", 10, "rpg7") },
       { id: "r_inf", name: "РФ-Пех", side: "rf", position: posInf, soldiers: makeSquad("rf", posInf, 9, "ri"), holdFire: true },
-      { id: "r_tank", name: "РФ-Танк", side: "rf", role: "tank", position: posTank, soldiers: makeSquad("rf", posTank, 10, "rt"), holdFire: true },
+      { id: "r_tank", name: "РФ-Цель-2", side: "rf", profileId: "t72b", type: "tank", sizeClass: "tank", position: posTank, soldiers: makeSquad("rf", posTank, 10, "rt"), holdFire: true },
     ],
   });
   TE.setSideDoctrine(stPrio, "zsu", { roe: "weapons_free", targetingPriority: "armor", wra: { small_arms: { tank: { allowed: true, maxSalvoPerTarget: 2, maxEngageRangeM: 350, selfDefenceRangeM: 150 } } } });
@@ -303,37 +304,53 @@ test("3. Все 11 SOP-действий (lowercase через sopConfig) реа�
   assert.equal(SOP_ACTION_LIST.every((a) => a === a.toLowerCase()), true);
 
   const posZ = { ...ANCHOR };
-  const posR = offsetMeters(ANCHOR, 220, 0);
+  const posREast = offsetMeters(ANCHOR, 180, 0);   // азимут 90° (внутри сектора 90°±30°)
+  const posRNorth = offsetMeters(ANCHOR, 0, 140);  // азимут 0° (вне сектора 90°±30°, ближе!)
   const btyPos = offsetMeters(ANCHOR, -1500, 0);
 
   for (const act of SOP_ACTION_LIST) {
     const fs = createFireSupportState();
     addBattery(fs, makeBattery("bty_z", "zsu", btyPos));
+    const isRouteAction = act === "continue_last_order" || act === "execute_current_order";
+    const isSectorAction = act === "open_fire_in_sector";
+    const units = [
+      {
+        id: "z1",
+        name: "ЗСУ-" + act,
+        side: "zsu",
+        position: { ...posZ },
+        soldiers: makeSquad("zsu", posZ, 15, "z1"),
+        fireTargetId: act === "hold_fire_ambush" || act === "break_contact" ? "r1" : null,
+        fireManualOverride: act === "hold_fire_ambush" || act === "break_contact",
+        sopConfig: createSopConfig("standard", {
+          rules: [{
+            id: "r_" + act,
+            priority: 1,
+            enabled: true,
+            condition: { type: "always" },
+            action: act,
+            params: isSectorAction ? { intensity: "suppressive", sector: { azimuthDeg: 90, widthDeg: 60 } } : {},
+          }],
+        }),
+      },
+      { id: "r1", name: "РФ-Восток", side: "rf", position: { ...posREast }, soldiers: makeSquad("rf", posREast, 16, "r1"), holdFire: true },
+    ];
+    if (isSectorAction) {
+      units.push({ id: "r_out", name: "РФ-Север", side: "rf", position: { ...posRNorth }, soldiers: makeSquad("rf", posRNorth, 17, "ro"), holdFire: true });
+    }
     const st = TE.createGameState({
       seed: 2300,
       aiEnabled: false,
       fireSupport: fs,
-      units: [
-        {
-          id: "z1",
-          name: "ЗСУ-" + act,
-          side: "zsu",
-          position: { ...posZ },
-          soldiers: makeSquad("zsu", posZ, 15, "z1"),
-          fireTargetId: act === "hold_fire_ambush" || act === "break_contact" ? "r1" : null,
-          fireManualOverride: act === "hold_fire_ambush" || act === "break_contact",
-          haltedBySop: act === "continue_last_order" || act === "execute_current_order" ? "тестовая остановка" : null,
-          sopConfig: createSopConfig("standard", {
-            rules: [{ id: "r_" + act, priority: 1, enabled: true, condition: { type: "always" }, action: act, params: act === "open_fire_in_sector" ? { intensity: "high", sector: { azimuthDeg: 90, widthDeg: 60 } } : {} }],
-          }),
-        },
-        { id: "r1", name: "РФ-1", side: "rf", position: { ...posR }, soldiers: makeSquad("rf", posR, 16, "r1"), holdFire: true },
-      ],
+      units,
     });
-    if (act === "request_fire_support") {
-      st.intelViews = { zsu: { turn: 1, enemyContacts: [{ contactId: "C-zsu-1", unitId: "r1", contactLevel: "identified", position: posR, stale: false }] } };
+    if (isRouteAction) {
+      TE.setUnitRoute(st, "z1", [offsetMeters(posZ, 0, -400)], { maneuverMode: "stealth" });
     }
-    TE.resolveTurn(st);
+    if (act === "request_fire_support") {
+      st.intelViews = { zsu: { turn: 1, enemyContacts: [{ contactId: "C-zsu-1", unitId: "r1", contactLevel: "identified", position: posREast, stale: false }] } };
+    }
+    const rep = TE.resolveTurn(st);
     const u = st.units[0];
     assert.equal(u.lastSopAction, act, "движок реально исполнил SOP-действие " + act);
     if (act === "pop_smoke") {
@@ -361,11 +378,15 @@ test("3. Все 11 SOP-действий (lowercase через sopConfig) реа�
       assert.ok(u.soldiers.every((s) => s.stance === "prone" || s.statuses?.stance === "prone"));
       assert.ok((st.engineering?.fortifications || []).length >= 1 || Object.keys(st.engineering?.fortificationsByUnit || {}).length >= 1, "dig_in запустил окапывание");
     } else if (act === "open_fire_in_sector") {
-      assert.equal(u.sopFireInSector, true);
-      assert.equal(u.fireIntensity, "high");
-      assert.ok(u.fireSector);
+      assert.equal(u.fireIntensity, "suppressive");
+      const z1Engs = rep.engagements.filter((e) => e.attackerId === "z1");
+      assert.ok(z1Engs.some((e) => e.targetId === "r1" && e.shots > 0), "open_fire_in_sector открыл огонь по цели в секторе (r1)");
+      assert.equal(z1Engs.some((e) => e.targetId === "r_out"), false, "open_fire_in_sector не стрелял по более близкой цели вне сектора (r_out)");
     } else if (act === "continue_last_order" || act === "execute_current_order") {
-      assert.equal(u.haltedBySop, null, act + " снимает остановку и продолжает приказ");
+      assert.ok(u.route, act + " сохранил маршрут");
+      assert.ok(distanceMeters(posZ, u.position) > 20, act + " продолжил движение по маршруту");
+    } else {
+      assert.fail("Необработанное SOP-действие: " + act);
     }
   }
 });
@@ -725,7 +746,21 @@ test("7a. fireManualOverride привязан к назначенной цели
   const rep = TE.resolveTurn(st);
   assert.equal(st.units[0].fireTargetId, null, "после гибели r1 fireTargetId сброшен");
   assert.equal(st.units[0].fireManualOverride, false, "после гибели r1 fireManualOverride сброшен");
+  assert.ok(st.units[0].detectedEnemyIds.includes("r2"), "z1 действительно обнаружил r2");
   assert.equal(rep.engagements.filter((e) => e.attackerId === "z1" && e.targetId === "r2").length, 0, "при weapons_hold огонь по другой цели r2 не открывается");
+  assert.ok(rep.fireRefusals.some((f) => f.unitId === "z1" && f.targetId === "r2" && f.reason === "roe"), "отказ огня по r2 вызван именно ROE");
+
+  // Прямое снятие unit.fireTargetId = null (как в UI unit_cancel) очищает fireManualOverride в начале хода
+  TE.setUnitFireTarget(st, "z1", "r2");
+  st.units[0].fireManualOverride = true;
+  st.units[0].fireTargetId = null;
+  TE.resolveTurn(st);
+  assert.equal(st.units[0].fireManualOverride, false, "прямое снятие fireTargetId = null очищает fireManualOverride");
+
+  // enqueueChainedOrder сохраняет payload.fireManualOverride
+  const qMan = TE.enqueueChainedOrder(st, "z1", { type: "fire", fireTargetId: "r2", fireManualOverride: true });
+  assert.equal(qMan.ok, true);
+  assert.equal((qMan.entry.order ?? qMan.entry.payload)?.fireManualOverride, true, "очередь цепочки сохраняет fireManualOverride");
 
   // Проверка сброса через setUnitOrder(fireTargetId: null) и cancelLastChainOrder
   TE.setUnitFireTarget(st, "z1", "r2", { fireManualOverride: true });
@@ -733,6 +768,7 @@ test("7a. fireManualOverride привязан к назначенной цели
   TE.setUnitOrder(st, "z1", { fireTargetId: null });
   assert.equal(st.units[0].fireManualOverride, false, "setUnitOrder({ fireTargetId: null }) сбрасывает fireManualOverride");
 
+  TE.cancelLastChainOrder(st, "z1"); // снимаем ранее поставленное в очередь звено qMan
   TE.setUnitFireTarget(st, "z1", "r2", { fireManualOverride: true });
   TE.cancelLastChainOrder(st, "z1");
   assert.equal(st.units[0].fireManualOverride, false, "cancelLastChainOrder сбрасывает fireManualOverride");
@@ -792,4 +828,133 @@ test("7c. Неопознанный (detected) контакт: previewFireOrder �
   st.units[0].holdFire = false;
   const status = TE.getUnitCombatStatus(st, "z1");
   assert.equal(status.fire.canFire, true, "getUnitCombatStatus согласован с previewFireOrder для detected-контакта");
+});
+
+test("7d. Engine-level (resolveTurn): мораль обороняющегося меняет результативность ответного огня, а мораль атакующего — нет", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 180, 0);
+
+  function avgReturnHitRate(zMorale, zState, rMorale, rState) {
+    let totalShots = 0;
+    let totalHits = 0;
+    for (let s = 0; s < 40; s++) {
+      const st = TE.createGameState({
+        seed: 2740 + s,
+        aiEnabled: false,
+        units: [
+          { id: "z1", name: "ЗСУ", side: "zsu", morale: zMorale, moraleState: zState, position: posZ, soldiers: makeSquad("zsu", posZ, 80 + s, "z1") },
+          { id: "r1", name: "РФ", side: "rf", morale: rMorale, moraleState: rState, position: posR, soldiers: makeSquad("rf", posR, 180 + s, "r1"), holdFire: true },
+        ],
+      });
+      const rep = TE.resolveTurn(st);
+      const eng = rep.engagements.find((e) => e.attackerId === "z1" && e.targetId === "r1");
+      if (eng && eng.returnShots > 0) {
+        totalShots += eng.returnShots;
+        totalHits += eng.returnHits;
+      }
+    }
+    assert.ok(totalShots >= 50, "достаточно ответных выстрелов: " + totalShots);
+    return totalHits / totalShots;
+  }
+
+  const rateSteady = avgReturnHitRate(95, "steady", 95, "steady");
+  const rateDefPinned = avgReturnHitRate(95, "steady", 30, "pinned"); // defender pinned (fireAccuracy=0.5)
+  const rateAttPinned = avgReturnHitRate(30, "pinned", 95, "steady"); // attacker pinned, defender steady
+
+  assert.ok(rateDefPinned < rateSteady * 0.85, "снижение морали обороняющегося снижает точность ответного огня (" + rateDefPinned.toFixed(3) + " vs " + rateSteady.toFixed(3) + ")");
+  assert.ok(rateAttPinned >= rateSteady * 0.85, "снижение морали атакующего не снижает точность ответного огня обороняющегося (" + rateAttPinned.toFixed(3) + " vs " + rateSteady.toFixed(3) + ")");
+});
+
+test("7e. Классификация реальных identified БМП (afv -> ifv_apc) и танка (tank -> tank), без опоры на имя + нейтральный вес unknown в ранжировании", () => {
+  const posZ = { ...ANCHOR };
+  const posAfv = offsetMeters(ANCHOR, 140, 0);
+  const posTank = offsetMeters(ANCHOR, 220, 0);
+
+  // Реальный identified AFV (type='vehicle', class='armored', sizeClass='afv', имя со словом 'авто' не должно сбить в truck_soft!)
+  const stAfv = TE.createGameState({
+    seed: 2750,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 82, "z1") },
+      { id: "r_afv", name: "Авто-колонна sam", side: "rf", type: "vehicle", class: "armored", sizeClass: "afv", position: posAfv, soldiers: makeSquad("rf", posAfv, 83, "ra"), holdFire: true },
+    ],
+  });
+  // Запрещаем small_arms по ifv_apc, но разрешаем по truck_soft: если AFV ошибочно стал truck_soft, z1 выстрелит; правильно -> WRA запрет!
+  TE.setSideDoctrine(stAfv, "zsu", {
+    roe: "weapons_free",
+    wra: {
+      small_arms: {
+        ifv_apc: { allowed: false, maxSalvoPerTarget: 0, maxEngageRangeM: 0, selfDefenceRangeM: 0 },
+        truck_soft: { allowed: true, maxSalvoPerTarget: 2, maxEngageRangeM: 400, selfDefenceRangeM: 150 },
+      },
+    },
+  });
+  const repAfv = TE.resolveTurn(stAfv);
+  assert.equal(stAfv.intel?.contacts?.zsu?.r_afv?.level, "identified");
+  assert.equal(repAfv.engagements.filter((e) => e.attackerId === "z1").length, 0, "identified AFV классифицирован как ifv_apc (WRA заблокировал), а не truck_soft");
+  assert.ok(repAfv.fireRefusals.some((f) => f.unitId === "z1" && f.reason === "wra"));
+
+  // Реальный identified танк (profileId: 't72b3') -> tank (WRA по умолчанию запрещает small_arms по tank)
+  const stTank = TE.createGameState({
+    seed: 2751,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 84, "z1") },
+      { id: "r_tank", name: "Цель-Броня", side: "rf", profileId: "t72b", type: "vehicle", sizeClass: "tank", position: posTank, soldiers: makeSquad("rf", posTank, 85, "rt"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(stTank, "zsu", { roe: "weapons_free" });
+  const repTank = TE.resolveTurn(stTank);
+  assert.equal(stTank.intel?.contacts?.zsu?.r_tank?.level, "identified");
+  assert.ok(repTank.fireRefusals.some((f) => f.unitId === "z1" && f.reason === "wra"), "identified танк классифицирован как tank");
+
+  // Item 3: два неопознанных контакта с разными Actual-классами ранжируются строго по дистанции, включая пресет infantry
+  const docInf = createDoctrineNode({ targetingPriority: "infantry" }, "side");
+  const scUnk = scoreTargetPriority(docInf, { id: "u1", targetClass: "unknown", ambiguous: true, distanceM: 200 });
+  const scInf = scoreTargetPriority(docInf, { id: "i1", targetClass: "infantry_cover", distanceM: 200 });
+  assert.ok(scUnk.breakdown.baseWeight < scInf.breakdown.baseWeight, "под пресетом infantry unknown получает нейтральный вес (" + scUnk.breakdown.baseWeight + "), а не 120");
+  const ranked = rankTargetsByPriority(docInf, [
+    { id: "far_unk", targetClass: "unknown", ambiguous: true, distanceM: 320 },
+    { id: "near_unk", targetClass: "unknown", ambiguous: true, distanceM: 180 },
+  ]);
+  assert.equal(ranked[0].target.id, "near_unk", "два неопознанных контакта упорядочены по дистанции под пресетом infantry");
+  // И на уровне движка: два неопознанных (detected) контакта с разными Actual-классами (танк ближе, пехота дальше)
+  // под пресетом infantry выбирается ближайший по дистанции (танк), а не пехота из Actual!
+  const posNear = offsetMeters(ANCHOR, 160, 0);
+  const posFar = offsetMeters(ANCHOR, 260, 0);
+  const stUnkRank = TE.createGameState({
+    seed: 2755,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 90, "z1") },
+      { id: "r_tank_near", name: "Танк-близко", side: "rf", profileId: "t72b", type: "vehicle", sizeClass: "tank", position: posNear, soldiers: makeSquad("rf", posNear, 91, "rtn"), holdFire: true },
+      { id: "r_inf_far", name: "Пехота-дальше", side: "rf", type: "infantry", position: posFar, soldiers: makeSquad("rf", posFar, 92, "rif"), holdFire: true },
+    ],
+  });
+  stUnkRank.intel.turn = 1;
+  stUnkRank.intel.contacts.zsu = {
+    r_tank_near: { targetId: "r_tank_near", contactId: "c_tn", level: "detected", confidence: 0.4, lastSeenTurn: 1, lastSeenPos: posNear, reportedPos: posNear, errorRadiusM: 30, reportedType: "unknown", reportedClass: "unknown", reportedSizeClass: "unknown" },
+    r_inf_far: { targetId: "r_inf_far", contactId: "c_if", level: "detected", confidence: 0.4, lastSeenTurn: 1, lastSeenPos: posFar, reportedPos: posFar, errorRadiusM: 30, reportedType: "unknown", reportedClass: "unknown", reportedSizeClass: "unknown" },
+  };
+  TE.setSideDoctrine(stUnkRank, "zsu", { roe: "weapons_free", targetingPriority: "infantry" });
+  const engUnk = TE.resolveTurn(stUnkRank).engagements.find((e) => e.attackerId === "z1");
+  assert.ok(engUnk, "z1 открыл огонь по одному из неопознанных контактов при weapons_free");
+  assert.equal(engUnk.targetId, "r_tank_near", "под пресетом infantry два неопознанных контакта с разными Actual-классами ранжируются по дистанции");
+
+  // Item 7: прямой вызов updateFogOfWar с 0 контактов и без intelViews -> fowRanForSide === true (отсутствующая цель не считается identified)
+  const stDirectFow = TE.createGameState({
+    seed: 2752,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 86, "z1") },
+      { id: "r_far", name: "РФ", side: "rf", position: offsetMeters(ANCHOR, 4000, 0), soldiers: makeSquad("rf", offsetMeters(ANCHOR, 4000, 0), 87, "rf"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(stDirectFow, "zsu", { roe: "weapons_tight" });
+  updateFogOfWar(stDirectFow, 1, { units: stDirectFow.units, rng: stDirectFow.rng });
+  assert.equal(stDirectFow.intelViews.zsu, null, "intelViews не строился");
+  assert.equal(Object.keys(stDirectFow.intel.contacts.zsu).length, 0, "контактов 0");
+  stDirectFow.units[1].position = offsetMeters(ANCHOR, 180, 0);
+  stDirectFow.units[0].detectedEnemyIds = ["r_far"];
+  assert.equal(TE.getUnitCombatStatus(stDirectFow, "z1").fire.reason, "roe", "после прямого updateFogOfWar с 0 контактов и без intelViews цель не считается identified");
 });
