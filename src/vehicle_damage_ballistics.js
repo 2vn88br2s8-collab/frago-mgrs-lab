@@ -697,6 +697,7 @@ export function resolveBallisticShot(shot = {}) {
     distanceM: distToTarget, directHit, targetArmorMm: shot.targetArmorMm ?? target.armorMm,
     targetCover: shot.targetCover ?? target.cover, fuzeType: shot.fuzeType, weather: shot.weather,
     caliberMm: shot.caliberMm, targetSpeedMps: shot.targetSpeedMps,
+    ...(shot.penetrationMm !== undefined ? { penetrationMm: shot.penetrationMm } : {}),
   });
   const effR = impact.effectiveRadiusM;
   const kinetic = type === "HEAT" || type === "AP";
