@@ -466,7 +466,7 @@ test("Оружие: СВД отделения один, излишек свер�
   const carried = sq.flatMap((s) => [s.equipment.primaryWeapon?.weaponId, s.equipment.secondaryWeapon?.weaponId]).filter((w) => w === "svd");
   assertEqual(carried.length, 1);
   const tank = g.generateUnitPersonnel({ unitId: "tk", role: "armor", echelon: "platoon", count: 9, weapons: [{ id: "tank125", count: 3, role: "primary", requiresEquipment: "t64bv" }, { id: "nsv", count: 3, role: "support", requiresEquipment: "t64bv" }] });
-  assert(tank.every((s) => s.equipment.primaryWeapon?.weaponId === RANKS.billets[s.billetId].primaryWeapon), "tank crew keeps billet weapon");
+  assert(tank.every((s) => s.equipment.primaryWeapon?.weaponId === "aks74u"), "tank crew, including the platoon commander, carries aks74u");
   const ov = g.generateUnitPersonnel({ unitId: "ov", role: "mechanized", echelon: "squad", count: 2, weapons: [{ id: "ak74", count: 2 }, { id: "pkm", count: 2 }, { id: "svd", count: 2 }] });
   assertEqual(JS(assignedCounts(ov)), JS({ ak74: 2, pkm: 2, svd: 2 }), "overflow preserved");
   assertEqual(ov.reduce((a, s) => a + (s.equipment.extraWeapons?.length || 0), 0), 2);
@@ -591,6 +591,41 @@ test("generateReplacement: необязательные role/echelon дают т
   const plain2 = P.createPersonnelGenerator({ seed: 21, side: "zsu" }).generateReplacement({ unitId: "tankr", slotId: unit[3].slotId, billetId: "vehicle_commander_bmp", batch: 2 });
   assertEqual(plain.rankId, plain2.rankId);
   assertEqual(plain.fullName ?? plain.name, plain2.fullName ?? plain2.name);
+});
+
+test("Если оружия не меньше, чем бойцов, основное есть у каждого; медик не получает специальное оружие", () => {
+  const g = P.createPersonnelGenerator({ seed: 23, side: "zsu" });
+  const personalCount = (weapons) => P.expandWeapons(weapons || []).length;
+  for (const n of STRUCTURE_NODES) {
+    const s = g.generateUnitPersonnel({ unitId: "p_" + n.structureId + "_" + n.id, role: n.role, echelon: n.echelon, parentEchelon: n.parentEchelon, count: n.count, ...(n.billets ? { billets: n.billets } : {}), weapons: n.weapons });
+    if (personalCount(n.weapons) >= n.count) {
+      assert(s.every((x) => x.equipment.primaryWeapon), n.id + " missing primary");
+    }
+    for (const x of s.filter((x) => x.billetId === "platoon_medic")) {
+      const held = [x.equipment.primaryWeapon?.weaponId, x.equipment.secondaryWeapon?.weaponId, ...(x.equipment.extraWeapons || []).map((w) => w.weaponId)].filter(Boolean);
+      assert(held.every((w) => ["ak74", "ak74m", "aks74u", "pm_pistol"].includes(w)), n.id + " medic " + held.join("+"));
+    }
+  }
+  const g1 = g.generateUnitPersonnel({ unitId: "btg_a1_g1_19", role: "assault", echelon: "platoon", parentEchelon: "company", count: 19,
+    weapons: [{ id: "ak74", count: 15, role: "primary" }, { id: "pkm", count: 2, role: "support" }, { id: "rpg7_pg7vl", count: 2, role: "anti_armor" }, { id: "nlaw", count: 2, role: "anti_armor" }] });
+  assertEqual(g1.length, 19);
+  assert(g1.every((x) => x.equipment.primaryWeapon), "19/15/6: every soldier has a primary");
+  assertEqual(JS(assignedCounts(g1)), JS({ ak74: 15, pkm: 2, rpg7_pg7vl: 2, nlaw: 2 }));
+  assert(g1.every((x) => x.equipment.primaryWeapon?.weaponId !== x.equipment.secondaryWeapon?.weaponId || !x.equipment.secondaryWeapon));
+  const specialOn = (billet) => g1.filter((x) => x.billetId === billet).flatMap((x) => [x.equipment.primaryWeapon?.weaponId, x.equipment.secondaryWeapon?.weaponId]).filter((w) => w && !["ak74", "ak74m", "aks74u", "pm_pistol"].includes(w));
+  assertEqual(specialOn("platoon_medic").length, 0, "medic");
+  assertEqual(specialOn("platoon_sergeant").length, 0, "sergeant");
+  assert(g1.filter((x) => x.billetId === "machine_gunner").every((x) => x.equipment.primaryWeapon?.weaponId === "pkm"), "machine gunners hold pkm");
+});
+
+test("Командир танкового взвода и роты получает aks74u, если личного оружия в списке нет", () => {
+  const g = P.createPersonnelGenerator({ seed: 24, side: "rf" });
+  const tp = g.generateUnitPersonnel({ unitId: "tpw", role: "armor", echelon: "platoon", count: 9, weapons: [{ id: "tank125", count: 3, role: "primary", requiresEquipment: "t64bv" }] });
+  assertEqual(tp[0].billetId, "platoon_leader");
+  assert(tp.every((x) => x.equipment.primaryWeapon?.weaponId === "aks74u"), J(tp.map((x) => x.equipment.primaryWeapon?.weaponId)));
+  const tc = g.generateUnitPersonnel({ unitId: "tcw", role: "armor", echelon: "company", count: 3 });
+  assertEqual(tc[0].billetId, "company_leader");
+  assert(tc.every((x) => x.equipment.primaryWeapon?.weaponId === "aks74u"), J(tc.map((x) => x.equipment.primaryWeapon?.weaponId)));
 });
 
 test("Статические проверки: без недетерминированного ГПСЧ и без запрещённого сокращения", () => {

@@ -508,26 +508,84 @@ function assignWeapons(soldiers, weapons, weaponHints = []) {
       givePrimary(soldiers[idx], w);
     }
     const pendingSpecial = [...hintedSpecial.map((h) => ({ w: h.w, prefer: h.soldier })), ...special.map((w) => ({ w, prefer: -1 }))];
+    // Автоматов меньше, чем бойцов: недостающие основные места закрываются специальным оружием.
+    // Если подходящая должность уже получила автомат, автомат переносится бойцу без основного оружия,
+    // а специальное становится основным у подходящей должности.
+    const STAFF_LAST = new Set(["platoon_medic", "platoon_sergeant"]);
+    const stillSpecial = [];
+    const unarmed = () => hasPrimary.findIndex((x) => !x);
+    const rifleHolder = (pred) => soldiers.findIndex((s, i) => hasPrimary[i] && !hasSecondary[i]
+      && RIFLE_WEAPONS.has(s.equipment.primaryWeapon?.weaponId) && pred(s, i));
+    const moveRifleToUnarmed = (from) => {
+      const to = unarmed();
+      if (to < 0) return false;
+      const rifleId = soldiers[from].equipment.primaryWeapon.weaponId;
+      const rec = soldiers[from].assignedWeapons.find((a) => a.slot === "primary");
+      const source = rec ? rec.weaponId : rifleId;
+      soldiers[from].assignedWeapons = soldiers[from].assignedWeapons.filter((a) => a.slot !== "primary");
+      setPrimaryWeapon(soldiers[from], null);
+      hasPrimary[from] = false;
+      hasPrimary[to] = true;
+      givePrimary(soldiers[to], { weaponId: rifleId, sourceWeaponId: source });
+      return true;
+    };
+    const placeSpecialPrimary = (item) => {
+      const w = item.w;
+      const okStaff = (s) => !STAFF_LAST.has(s.billetId) && !COMMANDER_BILLETS_LAST.has(s.billetId);
+      if (item.prefer >= 0 && !hasPrimary[item.prefer]) {
+        hasPrimary[item.prefer] = true;
+        givePrimary(soldiers[item.prefer], w);
+        return true;
+      }
+      for (const group of [prefsOf(w), assistantsOf(w)]) {
+        for (const b of group) {
+          const empty = soldiers.findIndex((s, i) => !hasPrimary[i] && s.billetId === b && okStaff(s));
+          if (empty >= 0) {
+            hasPrimary[empty] = true;
+            givePrimary(soldiers[empty], w);
+            return true;
+          }
+          const held = rifleHolder((s) => s.billetId === b && okStaff(s));
+          if (held >= 0 && unarmed() >= 0 && moveRifleToUnarmed(held)) {
+            hasPrimary[held] = true;
+            givePrimary(soldiers[held], w);
+            return true;
+          }
+        }
+      }
+      let idx = soldiers.findIndex((s, i) => !hasPrimary[i] && okStaff(s));
+      if (idx < 0) idx = soldiers.findIndex((s, i) => !hasPrimary[i] && !STAFF_LAST.has(s.billetId));
+      if (idx < 0) idx = unarmed();
+      if (idx < 0) return false;
+      hasPrimary[idx] = true;
+      givePrimary(soldiers[idx], w);
+      return true;
+    };
+    for (const item of pendingSpecial) {
+      if (unarmed() < 0 || !placeSpecialPrimary(item)) stillSpecial.push(item);
+    }
     const canSecondary = (i, w) => !hasSecondary[i] && hasPrimary[i]
       && soldiers[i].equipment.primaryWeapon?.weaponId !== w.weaponId;
     const riflePrimary = (i) => RIFLE_WEAPONS.has(soldiers[i].equipment.primaryWeapon?.weaponId);
     const findBy = (w, billets, needRifle) => {
       for (const b of billets) {
-        const idx = soldiers.findIndex((s, i) => canSecondary(i, w) && s.billetId === b && (!needRifle || riflePrimary(i)) && !COMMANDER_BILLETS_LAST.has(s.billetId));
+        const idx = soldiers.findIndex((s, i) => canSecondary(i, w) && s.billetId === b && (!needRifle || riflePrimary(i)) && !COMMANDER_BILLETS_LAST.has(s.billetId) && !STAFF_LAST.has(s.billetId));
         if (idx >= 0) return idx;
       }
       return -1;
     };
     const unplaced = [];
-    for (const item of pendingSpecial) {
+    for (const item of stillSpecial) {
       const w = item.w;
       let idx = -1;
       if (item.prefer >= 0 && canSecondary(item.prefer, w)) idx = item.prefer;
       if (idx < 0) idx = findBy(w, prefsOf(w), true);
       if (idx < 0) idx = findBy(w, assistantsOf(w), true);
-      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && riflePrimary(i) && !COMMANDER_BILLETS_LAST.has(s.billetId));
-      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && riflePrimary(i));
-      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && !COMMANDER_BILLETS_LAST.has(s.billetId));
+      const staffFree = (s) => !STAFF_LAST.has(s.billetId);
+      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && riflePrimary(i) && !COMMANDER_BILLETS_LAST.has(s.billetId) && staffFree(s));
+      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && riflePrimary(i) && staffFree(s));
+      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && !COMMANDER_BILLETS_LAST.has(s.billetId) && staffFree(s));
+      if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w) && staffFree(s));
       if (idx < 0) idx = soldiers.findIndex((s, i) => canSecondary(i, w));
       if (idx < 0) { unplaced.push(w); continue; }
       hasSecondary[idx] = true;
@@ -556,7 +614,8 @@ function assignWeapons(soldiers, weapons, weaponHints = []) {
       if (alt >= 0) idx = alt;
     }
     if (idx < 0) {
-      idx = soldiers.findIndex((s, i) => !hasPrimary[i] && !reserved.has(i));
+      idx = soldiers.findIndex((s, i) => !hasPrimary[i] && !reserved.has(i) && s.billetId !== "platoon_medic" && s.billetId !== "platoon_sergeant");
+      if (idx < 0) idx = soldiers.findIndex((s, i) => !hasPrimary[i] && !reserved.has(i));
       if (idx < 0) idx = freePrimary();
     }
     if (idx < 0) { overflow.push(w); continue; }
@@ -603,6 +662,7 @@ function assignWeapons(soldiers, weapons, weaponHints = []) {
       idx = soldiers.findIndex((s, i) => !hasSecondary[i] && s.billetId === b && s.equipment.primaryWeapon?.weaponId !== w.weaponId);
       if (idx >= 0) break;
     }
+    if (idx < 0) idx = soldiers.findIndex((s, i) => !hasSecondary[i] && s.equipment.primaryWeapon?.weaponId !== w.weaponId && s.billetId !== "platoon_medic" && s.billetId !== "platoon_sergeant");
     if (idx < 0) idx = soldiers.findIndex((s, i) => !hasSecondary[i] && s.equipment.primaryWeapon?.weaponId !== w.weaponId);
     if (idx < 0) { leftover.push(w); continue; }
     hasSecondary[idx] = true;
@@ -809,6 +869,21 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
     if (weapons !== undefined && weapons !== null) assignWeapons(soldiers, weapons, hints);
     else if (hints.some(Boolean)) assignWeapons(soldiers, hints.filter(Boolean).map((id) => ({ id, count: 1 })), hints);
     else for (const s of soldiers) s.assignedWeapons = s.equipment.primaryWeapon ? [{ weaponId: s.equipment.primaryWeapon.weaponId, slot: "primary" }] : [];
+    // Танковый взвод/рота без личного оружия: командир получает aks74u, как остальной экипаж.
+    if (normalizeSandboxRole(role) === "armor" && ["platoon", "company"].includes(normalizeSandboxEchelon(echelon))) {
+      const personal = weapons === undefined || weapons === null ? [] : expandWeapons(weapons);
+      if (!personal.length && !hints.some(Boolean)) {
+        for (const soldier of soldiers) {
+          if (soldier.billetId !== "platoon_leader" && soldier.billetId !== "company_leader") continue;
+          setPrimaryWeapon(soldier, "aks74u");
+          soldier.equipment.secondaryWeapon = null;
+          soldier.equipment.extraWeapons = [];
+          soldier.assignedWeaponId = "aks74u";
+          soldier.assignedWeapons = [{ weaponId: "aks74u", slot: "primary" }];
+          recomputeSoldierMassSafe(soldier);
+        }
+      }
+    }
     return soldiers;
   }
 
