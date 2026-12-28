@@ -42,10 +42,14 @@ await test("Движок: статус, реакция марша и итог х
 
 await test("Подключение: стили, обновление значков, карточка, подсказка и итог хода", () => {
   const html = read("index.html");
-  assert(html.includes('href="ui/combat_hud.css?v=20261228-r7"'), "стиль подключён с текущей версией");
+  const versions = [...html.matchAll(/href="(ui\/[^"]+\.css)\?v=([^"]+)"/g)].map((m) => [m[1], m[2]]);
+  const ours = versions.find(([f]) => f === "ui/combat_hud.css");
+  const others = versions.filter(([f]) => f !== "ui/combat_hud.css");
+  assert(ours && others.length > 0 && others.every(([, v]) => v === ours[1]), "стиль подключён с той же версией, что и остальные: " + JSON.stringify(versions));
   const app = read("ui/mgrs_app.js");
-  assert(app.includes("refreshCombatStatuses();\n    mapLayer.render(state);"), "статусы обновляются в общем renderAll перед отрисовкой карты");
-  assert(app.includes("mapLayer.setCombatStatuses(next, { playerSide })"), "статусы передаются слою карты");
+  const renderAllBody = app.slice(app.indexOf("function renderAll()"), app.indexOf("function renderAll()") + 900);
+  assert(renderAllBody.includes("refreshCombatStatuses()"), "статусы обновляются в общем renderAll");
+  assert(app.includes("redraw: false"), "передача статусов не перерисовывает карту повторно");
   assert(app.includes("if (!u || u.id == null || !checkControllable(u)) continue;"), "только свои подразделения");
   assert(app.includes("mapLayer.hitTestCombatStatus("), "тап по значку статуса");
   assert(app.includes("showTurnSummary(report);"), "итог после хода");
@@ -119,6 +123,7 @@ async function withPage(width, height, fn) {
     try { ws?.close(); } catch {}
     chrome.kill();
     server.close();
+    try { fs.rmSync(`/tmp/chrome-status-wiring-test-${process.pid}-${width}`, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -138,6 +143,13 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(true)`);
     await sleep(200);
     assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="expanded"]'); return Boolean(h && !h.hidden && h.querySelector('[data-combat-status="expanded"]')); })()`), "развёрнутый блок в раскрытой карточке");
+    assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="compact"]'); return !h || h.hidden || getComputedStyle(h).display === "none"; })()`), "компактный блок скрыт в раскрытой карточке");
+    assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="expanded"]'); const pg = h && h.closest(".tt-sheet-page"); return Boolean(pg && pg === document.querySelector(".tt-sheet-page")); })()`), "развёрнутый блок в начале страницы «Состояние»");
+    await ev(`window.__MGRS_APP__.toggleSheetExpanded(false)`);
+    await sleep(200);
+    assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="compact"]'); return Boolean(h && !h.hidden && h.querySelector(".chu-status-compact")); })()`), "компактный блок снова виден после сворачивания");
+    await ev(`window.__MGRS_APP__.toggleSheetExpanded(true)`);
+    await sleep(200);
 
     await ev(`window.__MGRS_APP__.selectUnit(${JSON.stringify(enemyId)})`);
     await sleep(200);
@@ -149,6 +161,57 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     await sleep(200);
     assert(await ev(`document.querySelectorAll('[data-combat-status-host="expanded"] button[data-march-reaction-set]').length === 2`), "выбор реакции в развёрнутой карточке");
     assert(await ev(`document.querySelectorAll('[data-combat-status-host="compact"] button').length === 0`), "в свёрнутой карточке нет кнопок выбора");
+    const compactLine = await ev(`(() => { const l = document.querySelector('[data-combat-status-host="compact"] [data-march-reaction]'); return l ? { tag: l.tagName, set: l.hasAttribute("data-march-reaction-set"), pressed: l.hasAttribute("aria-pressed"), text: l.textContent } : null; })()`);
+    assert(compactLine && compactLine.tag === "SPAN" && !compactLine.set && !compactLine.pressed && compactLine.text.startsWith("При контакте:"), "компактная строка — простой текст: " + JSON.stringify(compactLine));
+    await ev(`document.querySelector('[data-combat-status-host="compact"] [data-march-reaction]')?.click()`);
+    await sleep(150);
+    const beforeLine = await ev(`window.__MGRS_APP__.state.units.find((u) => u.id === ${JSON.stringify(own)}).marchContactReaction`);
+    await sleep(150);
+    assert(await ev(`window.__MGRS_APP__.state.units.find((u) => u.id === ${JSON.stringify(own)}).marchContactReaction`) === beforeLine, "клик по компактной строке не меняет реакцию");
+
+    // Линейка: тап по значку статуса не должен перехватываться значком.
+    const badgePt = await ev(`(() => {
+      const app = window.__MGRS_APP__;
+      const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)});
+      u.haltedBySop = u.haltedBySop || "контакт с противником";
+      app.renderAll();
+      const c = document.getElementById("map").getBoundingClientRect();
+      for (let y = 0; y < c.height; y += 2) for (let x = 0; x < c.width; x += 2) {
+        const h = app.mapLayer.hitTestCombatStatus(x, y);
+        if (h && h.unitId === ${JSON.stringify(own)}) return { x: c.left + x, y: c.top + y };
+      }
+      return null;
+    })()`);
+    assert(badgePt, "значок статуса найден для проверки линейки");
+    if (badgePt) {
+      await ev(`window.__MGRS_APP__.tacticalPanels.setLayer("ruler", true)`);
+      await sleep(150);
+      await ev(`(() => {
+        const canvas = document.getElementById("map");
+        const opts = { bubbles: true, clientX: ${badgePt.x}, clientY: ${badgePt.y}, pointerId: 1, pointerType: "mouse", button: 0, isPrimary: true };
+        canvas.dispatchEvent(new PointerEvent("pointerdown", opts));
+        canvas.dispatchEvent(new PointerEvent("pointerup", opts));
+      })()`);
+      await sleep(200);
+      const ruler = await ev(`window.__MGRS_APP__.tacticalPanels.getRuler()`);
+      assert(ruler && ruler.a, "тап по значку при линейке ставит точку линейки: " + JSON.stringify(ruler));
+      await ev(`window.__MGRS_APP__.tacticalPanels.setLayer("ruler", false)`);
+    }
+
+    // Выбор переживает перезагрузку из хранилища.
+    await ev(`(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)}); u.maneuverMode = "fast"; app.selectUnit(${JSON.stringify(own)}); app.toggleSheetExpanded(true); })()`);
+    await sleep(200);
+    await ev(`document.querySelector('[data-combat-status-host="expanded"] button[data-march-reaction-set="breakthrough"]').click()`);
+    await sleep(200);
+    const saved = await ev(`localStorage.getItem("frago_mgrs_save_history_v1") || ""`);
+    assert(saved.includes("breakthrough"), "сохранение содержит выбранную реакцию");
+    await ev(`location.reload()`);
+    let ready = false;
+    for (let i = 0; i < 60 && !ready; i++) { await sleep(150); try { ready = await ev("Boolean(window.__MGRS_APP__)"); } catch {} }
+    assert(ready, "приложение перезапущено");
+    await sleep(300);
+    const reloaded = await ev(`(() => { const u = window.__MGRS_APP__.state.units.find((x) => x.id === ${JSON.stringify(own)}); return { mode: u.maneuverMode, rx: u.marchContactReaction ?? u.route?.marchContactReaction ?? null, status: window.__MGRS_APP__.mapLayer.getCombatStatuses()?.[${JSON.stringify(own)}]?.marchContactReaction ?? null }; })()`);
+    assert(reloaded.rx === "breakthrough", "после перезагрузки реакция сохранена: " + JSON.stringify(reloaded));
     await ev(`document.querySelector('[data-combat-status-host="expanded"] button[data-march-reaction-set="engage"]').click()`);
     await sleep(200);
     assert(await ev(`window.__MGRS_APP__.state.units.find((u) => u.id === ${JSON.stringify(own)}).marchContactReaction === "engage"`), "клик меняет реакцию через движок");
@@ -180,6 +243,19 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     assert(fastPrompt.includes("при контакте: Вступить в бой"), "подсказка марша показывает выбранную реакцию: " + fastPrompt);
     const contactPrompt = await promptOf("maneuver_contact");
     assert(contactPrompt && !contactPrompt.includes("при контакте") && contactPrompt !== "нет пункта", "другие режимы без изменений: " + contactPrompt);
+    // Сохранённая реакция марша в подсказке, когда подразделение сейчас не в марше.
+    const storedPrompt = await ev(`(() => {
+      const app = window.__MGRS_APP__;
+      const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)});
+      u.maneuverMode = "contact";
+      u.marchContactReaction = "engage";
+      app.selectUnit(${JSON.stringify(own)});
+      return u.maneuverMode;
+    })()`);
+    void storedPrompt;
+    const fastStored = await promptOf("maneuver_fast");
+    assert(fastStored.includes("при контакте: Вступить в бой"), "подсказка берёт сохранённую реакцию: " + fastStored);
+
 
     await ev(`(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)}); u.haltedBySop = "контакт с противником"; app.selectUnit(null); app.renderAll(); })()`);
     await sleep(300);
@@ -221,14 +297,28 @@ await test("Интерфейс: итог хода появляется свёр�
         const ox = Math.max(0, Math.min(r.right, hq.right) - Math.max(r.left, hq.left));
         const oy = Math.max(0, Math.min(r.bottom, hq.bottom) - Math.max(r.top, hq.top));
         const top = document.elementFromPoint(r.left + 20, r.top + r.height / 2);
-        return { open: d.open, text: d.querySelector("summary").textContent, overlap: ox * oy, visible: Boolean(top && d.contains(top)), inTopbar: Boolean(d.closest(".tt-topbar")), right: r.right, width: window.innerWidth };
+        const log = document.querySelector("#ttLogDrawer .tt-log");
+        return { open: d.open, text: d.querySelector("summary").textContent, overlap: ox * oy, inTopbar: Boolean(d.closest(".tt-topbar")), floating: getComputedStyle(d.parentElement).position === "fixed" || getComputedStyle(d.parentElement).position === "absolute", inDrawer: Boolean(d.closest("#ttLogDrawer")), beforeLog: Boolean(log && (d.parentElement.compareDocumentPosition(log) & Node.DOCUMENT_POSITION_FOLLOWING)) };
       })()`);
       assert(s, w + ": итог показан");
       assert(s.open === false, w + ": итог свёрнут");
       assert(s.text.includes("Итог хода"), w + ": заголовок итога");
       assert(s.overlap === 0, w + ": нет перекрытия вкладки штаба");
-      assert(s.visible, w + ": итог виден поверх карты");
-      assert(s.inTopbar, w + ": итог в верхней панели");
+      assert(!s.inTopbar && !s.floating, w + ": итог не плавает над картой");
+      assert(s.inDrawer && s.beforeLog, w + ": итог в журнале над списком событий");
+      await ev(`window.__MGRS_APP__.setDrawer("log")`);
+      await sleep(300);
+      const opened = await ev(`(() => { const d = document.querySelector('[data-turn-summary-host] details'); const r = d.getBoundingClientRect(); const top = document.elementFromPoint(r.left + 20, r.top + 10); return { visible: Boolean(top && d.contains(top)), rows: [...d.querySelectorAll(".chu-turn-row")].map((x) => x.innerText) }; })()`);
+      assert(opened.visible, w + ": итог виден в открытом журнале");
+      for (const row of opened.rows) {
+        const name = row.split(":")[0];
+        assert(row.split(name).length - 1 <= 1, w + ": строка итога без повтора имени: " + row);
+      }
+      await ev(`document.querySelector('#ttLogDrawer [data-log-tab="history"]')?.click()`);
+      await sleep(200);
+      assert(await ev(`(() => { const h = document.querySelector('[data-turn-summary-host]'); return !h || getComputedStyle(h).display === "none"; })()`), w + ": на вкладке истории итог скрыт");
+      await ev(`document.querySelector('#ttLogDrawer [data-log-tab="journal"]')?.click()`);
+      await ev(`window.__MGRS_APP__.setDrawer(null)`);
       await ev(`window.__MGRS_APP__.rewindToTurn(1)`);
       await sleep(300);
       assert(await ev(`!document.querySelector('[data-turn-summary-host] details')`), w + ": после отката итог очищен");

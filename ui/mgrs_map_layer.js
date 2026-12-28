@@ -3020,7 +3020,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
         selectedUnitId: lastState.selectedUnitId || null,
         showLabels: true,
         showIndividualSoldiers: zoom >= 16,
-        combatStatusByUnitId: combatStatuses,
+        combatStatusByUnitId: combatStatusState && lastState !== combatStatusState ? null : combatStatuses,
         playerSide: combatStatusPlayerSide || lastState?.playerSide || "zsu",
         linkBadgeState: lastState,
       });
@@ -3047,6 +3047,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
   // Статусы своих подразделений для значков (getUnitCombatStatus движка), задаются через setCombatStatuses.
   let combatStatuses = null;
   let combatStatusPlayerSide = null;
+  // Состояние, для которого заданы статусы: при отрисовке другого объекта (кадр повтора) значки статуса не рисуются.
+  let combatStatusState = null;
 
   function drawUnitLinkBadges(st) {
     const units = visibleUnitsOf(st);
@@ -3396,6 +3398,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setCombatStatuses(next, opts = {}) {
       combatStatuses = next && (typeof next === "object") ? next : null;
       combatStatusPlayerSide = typeof opts?.playerSide === "string" ? opts.playerSide : null;
+      if (opts && "state" in opts) combatStatusState = opts.state || null;
+      if (opts?.redraw === false) return;
       render(lastState);
     },
     getCombatStatuses() { return combatStatuses; },

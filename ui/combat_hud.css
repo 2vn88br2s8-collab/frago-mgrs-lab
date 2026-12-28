@@ -148,6 +148,10 @@
 .chu-card-status-peek { grid-column: 1 / -1; width: 100%; margin-top: 2px; }
 .chu-card-status-peek .chu-status { padding: 2px 6px; font-size: 11px; gap: 2px 8px; }
 .chu-card-status-expanded { margin: 6px 0; }
-.chu-turn-summary-host { position: absolute; top: 100%; left: 8px; z-index: 5; width: min(360px, calc(100vw - 56px)); max-width: calc(100vw - 56px); margin-top: 4px; }
+.chu-turn-summary-host { position: static; width: 100%; max-width: 100%; margin: 0 0 8px; }
+#ttLogDrawer[data-log-tab="history"] .chu-turn-summary-host { display: none; }
 .chu-turn-summary-host:empty { display: none; }
 .chu-turn-summary-host .chu-turn-summary-body { max-height: 40vh; overflow-y: auto; overflow-x: hidden; }
+.chu-card-status-peek[hidden] { display: none; }
+
+.chu-turn-row[data-turn-engine-line="1"] strong { display: inline; }

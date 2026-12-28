@@ -2961,19 +2961,6 @@ export function initMgrsHud() {
     onMapTap({ worldPos, screenPos, hitUnits }) {
       lastCursorWorld = worldPos;
       hideStackPicker();
-      if (!state.pendingAction && !casevacPickKind && !(coaIstarUi && coaIstarUi.isPicking()) && screenPos
-        && mapLayer && typeof mapLayer.hitTestCombatStatus === "function") {
-        const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
-        const badge = mapLayer.hitTestCombatStatus(screenPos.x - (rect.left || 0), screenPos.y - (rect.top || 0));
-        if (badge && badge.unitId != null) {
-          const reason = badge.haltReasonRu || badge.fireReasonRu || badge.statusRu || badge.labelRu || "";
-          const label = badge.labelRu && reason && reason !== badge.labelRu ? badge.labelRu + ": " + reason : (reason || badge.labelRu || "");
-          if (state.selectedUnitId !== badge.unitId) selectUnit(badge.unitId);
-          hideMapInfo();
-          if (label) showFlash(label);
-          return;
-        }
-      }
       if (legendTooltip) legendTooltip.hide();
       if (casevacPickKind && worldPos) {
         applyCasevacPick(worldPos);
@@ -2990,6 +2977,25 @@ export function initMgrsHud() {
         return;
       }
       if (!state.pendingAction && tacticalPanels && tacticalPanels.handleMapTap({ worldPos, hitUnits })) return;
+
+      if (!state.pendingAction && !casevacPickKind && !(coaIstarUi && coaIstarUi.isPicking())
+        && !(tacticalPanels && typeof tacticalPanels.isReplaying === "function" && tacticalPanels.isReplaying())
+        && screenPos && mapLayer && typeof mapLayer.hitTestCombatStatus === "function") {
+        const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+        const badge = mapLayer.hitTestCombatStatus(screenPos.x - (rect.left || 0), screenPos.y - (rect.top || 0));
+        if (badge && badge.unitId != null) {
+          // Причина — по виду значка: остановка, отказ от огня, нет связи / нет БК.
+          const reason = badge.status === "halted" ? badge.haltReasonRu
+            : badge.status === "no_fire" ? badge.fireReasonRu
+            : badge.statusRu;
+          const head = badge.labelRu || "";
+          const label = head && reason && reason !== head ? head + ": " + reason : (reason || head);
+          if (state.selectedUnitId !== badge.unitId) selectUnit(badge.unitId);
+          hideMapInfo();
+          if (label) showFlash(label);
+          return;
+        }
+      }
 
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
         const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
@@ -3256,14 +3262,17 @@ export function initMgrsHud() {
     }
     combatStatusMap = next;
     if (mapLayer && typeof mapLayer.setCombatStatuses === "function") {
-      mapLayer.setCombatStatuses(next, { playerSide });
+      mapLayer.setCombatStatuses(next, { playerSide, state, redraw: false });
     }
   }
 
   function combatStatusDeps() {
     return {
       getState: () => state,
-      getUnitCombatStatus,
+      // Статусы уже посчитаны в этом renderAll — карточка берёт их оттуда, без повторного расчёта.
+      getUnitCombatStatus: (st, unitId) => (combatStatusMap && Object.prototype.hasOwnProperty.call(combatStatusMap, unitId)
+        ? combatStatusMap[unitId]
+        : getUnitCombatStatus(st, unitId)),
       setMarchContactReaction: (st, unitId, value) => applyMarchContactReaction(unitId, value),
     };
   }
@@ -3298,14 +3307,31 @@ export function initMgrsHud() {
     }
     const details = q("details");
     if (!details) return null;
+    // Верх страницы «Состояние»; если страницы не построены — сетка подробностей.
+    const page = details.querySelector('.tt-sheet-page[data-sheet-page="state"]') || details.querySelector(".tt-sheet-page");
+    const target = page || details.querySelector(":scope > .tt-detail-grid") || details;
     let host = details.querySelector('[data-combat-status-host="expanded"]');
     if (!host) {
       host = document.createElement("div");
       host.className = "chu-card-status-host chu-card-status-expanded";
       host.setAttribute("data-combat-status-host", "expanded");
-      details.insertBefore(host, details.firstChild);
     }
+    if (host.parentElement !== target || target.firstChild !== host) target.insertBefore(host, target.firstChild);
     return host;
+  }
+
+  /** В свёрнутой карточке вместо кнопок выбора — строка «При контакте: …» без обработчиков. */
+  function replaceCompactMarchChoice(host) {
+    const group = host?.querySelector?.(".chu-march-reaction");
+    if (!group) return;
+    const value = group.getAttribute("data-march-reaction");
+    const label = combatStatusUi.marchContactReactionLabelRu(value);
+    if (!label) { group.remove(); return; }
+    const span = document.createElement("span");
+    span.className = "chu-status-line chu-march-reaction-compact";
+    span.setAttribute("data-march-reaction", value);
+    span.textContent = "При контакте: " + label;
+    group.replaceWith(span);
   }
 
   function renderCardCombatStatus(unit, own) {
@@ -3321,13 +3347,15 @@ export function initMgrsHud() {
         host.hidden = true;
         continue;
       }
-      host.hidden = false;
+      // Свёрнутый блок виден только в свёрнутой карточке.
+      host.hidden = kind === "compact" && !!state.sheetExpanded;
       if (!cardStatusCtls[kind] || cardStatusCtls[kind].host !== host) {
         cardStatusCtls[kind] = combatStatusUi.mountUnitCombatStatus(host, combatStatusDeps(), { unitId: unit.id, view: kind });
         cardStatusCtls[kind].host = host;
       } else {
         cardStatusCtls[kind].update(unit.id);
       }
+      if (kind === "compact") replaceCompactMarchChoice(host);
     }
     if (!state.sheetExpanded && cardStatusCtls.expanded && !q("details")?.contains?.(cardStatusCtls.expanded.host)) {
       cardStatusCtls.expanded = null;
@@ -3336,12 +3364,13 @@ export function initMgrsHud() {
 
   function ensureTurnSummaryHost() {
     if (turnSummaryHost || typeof document === "undefined") return turnSummaryHost;
-    const bar = root?.querySelector?.(".tt-topbar") || document.querySelector(".tt-topbar");
-    if (!bar) return null;
+    const drawer = document.getElementById("ttLogDrawer");
+    const log = drawer?.querySelector?.(".tt-log");
+    if (!drawer || !log) return null;
     turnSummaryHost = document.createElement("div");
     turnSummaryHost.className = "chu-turn-summary-host";
     turnSummaryHost.setAttribute("data-turn-summary-host", "1");
-    bar.appendChild(turnSummaryHost);
+    drawer.insertBefore(turnSummaryHost, log);
     return turnSummaryHost;
   }
 
@@ -3365,7 +3394,12 @@ export function initMgrsHud() {
 
   function marchPromptFor(unit, text, mode) {
     if (!unit) return text;
-    return combatStatusUi.marchRouteHintForUnit({ getUnitCombatStatus }, state, unit.id, text, { maneuverMode: mode });
+    const hint = combatStatusUi.marchRouteHintForUnit({ getUnitCombatStatus }, state, unit.id, text, { maneuverMode: mode });
+    if (mode !== "fast" || hint !== text) return hint;
+    // Подразделение сейчас в другом режиме, но сохранённая реакция марша будет использована новым маршрутом.
+    const stored = [unit.route?.marchContactReaction, unit.marchContactReaction, unit.order?.marchContactReaction]
+      .find((v) => v === "breakthrough" || v === "engage");
+    return stored ? combatStatusUi.formatMarchRouteHint(text, stored) : hint;
   }
 
   function renderAll() {
@@ -3374,10 +3408,10 @@ export function initMgrsHud() {
     normalizeEngineLogEntries();
     syncEngineeringViewAndCover();
     cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
+    refreshCombatStatuses();
     renderUnitSheet();
     renderVictoryBanner();
     syncRound2MapOverlays();
-    refreshCombatStatuses();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
     scheduleChainControlsUpdate();
