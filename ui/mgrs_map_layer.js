@@ -1057,6 +1057,52 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return out;
   }
 
+  function combatStatusForUnit(unitId) {
+    const src = combatStatuses;
+    if (!src || unitId == null) return null;
+    if (typeof src.get === "function") return src.get(unitId) || null;
+    if (typeof src === "object") return src[unitId] || null;
+    return null;
+  }
+
+  function isFriendlyRouteUnit(unit) {
+    if (!unit) return false;
+    const playerSide = combatStatusPlayerSide || lastState?.playerSide || "zsu";
+    const side = typeof unit.side === "string" ? unit.side.trim().toLowerCase() : "";
+    const p = String(playerSide).trim().toLowerCase();
+    if (side) {
+      if (side === p) return true;
+      if (p === "zsu" && ["friendly", "ua", "blue"].includes(side)) return true;
+      if (p === "rf" && ["hostile", "red"].includes(side)) return true;
+      return false;
+    }
+    const aff = typeof unit.affiliation === "string" ? unit.affiliation.trim().toLowerCase() : "";
+    if (aff) return aff === "friendly" && p === "zsu";
+    return p === "zsu";
+  }
+
+  /** Подразделение активного маршрута: units[].route === routeTurnContext.route; иначе выбранное, если его маршрут тот же объект. */
+  function activeRouteOwnerUnit() {
+    const route = routeTurnContext && typeof routeTurnContext === "object" ? routeTurnContext.route : null;
+    if (!route || typeof route !== "object" || !lastState || !Array.isArray(lastState.units)) return null;
+    const owner = lastState.units.find((u) => u && u.route === route);
+    if (owner) return owner;
+    const selId = lastState.selectedUnitId;
+    const sel = selId != null ? lastState.units.find((u) => u && u.id === selId) : null;
+    return sel && sel.route === route ? sel : null;
+  }
+
+  /** Строка подсказки маршрута «При контакте: …» для марша своего подразделения, иначе null. */
+  function marchContactRouteHintLine() {
+    const unit = activeRouteOwnerUnit();
+    if (!unit || !isFriendlyRouteUnit(unit)) return null;
+    const st = combatStatusForUnit(unit.id);
+    const reaction = st && typeof st === "object" ? st.marchContactReaction : null;
+    if (reaction === "breakthrough") return "При контакте: Прорываться";
+    if (reaction === "engage") return "При контакте: Вступить в бой";
+    return null;
+  }
+
   function routeBadgeLines() {
     const lines = [];
     if (routeResult && routeResult.found === false) {
@@ -1715,7 +1761,12 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     ctx.restore();
 
-    pendingFloatingBadges.push({ lines: routeBadgeLines().slice(0, 3), accent: color, kind: "route" });
+    {
+      const lines = routeBadgeLines().slice(0, 3);
+      const marchLine = marchContactRouteHintLine();
+      if (marchLine) lines.push(marchLine);
+      pendingFloatingBadges.push({ lines, accent: color, kind: "route" });
+    }
   }
 
   /**
@@ -2298,15 +2349,25 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const mpp = metersPerPixelAt(centerLat, zoom);
     const fs = st.fireSupport || null;
     if (fs) {
-      // Дымовые завесы
-      for (const cloud of fs.smokeClouds || []) {
-        if (!cloud || (isFiniteNum(cloud.turnsRemaining) && cloud.turnsRemaining <= 0)) continue;
-        const pt = projectSensorPoint(cloud.center || cloud.position);
+      // Дымовые завесы: канонический источник — smokeScreens движка огневой поддержки,
+      // smokeClouds — запасной вариант для старых записей.
+      const smokeList = Array.isArray(fs.smokeScreens) && fs.smokeScreens.length
+        ? fs.smokeScreens
+        : (Array.isArray(fs.smokeClouds) ? fs.smokeClouds : (Array.isArray(fs.smokeScreens) ? fs.smokeScreens : []));
+      for (const cloud of smokeList) {
+        if (!cloud) continue;
+        const left = isFiniteNum(cloud.remainingTurns) ? cloud.remainingTurns
+          : (isFiniteNum(cloud.turnsRemaining) ? cloud.turnsRemaining : null);
+        if (left !== null && left <= 0) continue;
+        const pt = projectSensorPoint(cloud.center || cloud.position || cloud.centerMgrs);
         if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
         const rPx = Math.max(18, Math.min(180, (cloud.radiusM || 150) / Math.max(0.05, mpp)));
+        const density = isFiniteNum(cloud.density) ? Math.max(0, Math.min(1, cloud.density)) : 0.85;
+        const fillA = (0.10 + 0.30 * density).toFixed(3);
+        const strokeA = (0.35 + 0.45 * density).toFixed(3);
         ctx.save();
-        ctx.fillStyle = "rgba(203, 213, 225, 0.34)";
-        ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+        ctx.fillStyle = "rgba(203, 213, 225, " + fillA + ")";
+        ctx.strokeStyle = "rgba(226, 232, 240, " + strokeA + ")";
         ctx.lineWidth = 1.6;
         if (typeof ctx.setLineDash === "function") ctx.setLineDash([6, 4]);
         ctx.beginPath();
@@ -2318,7 +2379,34 @@ export function createMgrsMapLayer(canvas, options = {}) {
           ctx.font = "700 10px system-ui, sans-serif";
           ctx.textAlign = "center";
           ctx.fillStyle = "#f1f5f9";
-          ctx.fillText("ДЫМ", pt.x, pt.y + 3);
+          ctx.fillText(left !== null ? "ДЫМ · " + Math.round(left) + " х." : "ДЫМ", pt.x, pt.y + 3);
+        }
+        ctx.restore();
+      }
+      // Осветительные зоны (осветительные снаряды ОВгП)
+      for (const zone of Array.isArray(fs.illuminationZones) ? fs.illuminationZones : []) {
+        if (!zone) continue;
+        const left = isFiniteNum(zone.remainingTurns) ? zone.remainingTurns
+          : (isFiniteNum(zone.turnsRemaining) ? zone.turnsRemaining : null);
+        if (left !== null && left <= 0) continue;
+        const pt = projectSensorPoint(zone.center || zone.position || zone.centerMgrs);
+        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+        const rPx = Math.max(18, Math.min(260, (zone.radiusM || 300) / Math.max(0.05, mpp)));
+        ctx.save();
+        ctx.fillStyle = "rgba(253, 224, 71, 0.12)";
+        ctx.strokeStyle = "rgba(253, 224, 71, 0.70)";
+        ctx.lineWidth = 1.4;
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([3, 5]);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+        if (typeof ctx.fillText === "function") {
+          ctx.font = "700 10px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = "#fef9c3";
+          ctx.fillText(left !== null ? "ОСВЕЩЕНИЕ · " + Math.round(left) + " х." : "ОСВЕЩЕНИЕ", pt.x, pt.y - rPx + 12);
         }
         ctx.restore();
       }
@@ -2932,6 +3020,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
         selectedUnitId: lastState.selectedUnitId || null,
         showLabels: true,
         showIndividualSoldiers: zoom >= 16,
+        combatStatusByUnitId: combatStatuses,
+        playerSide: combatStatusPlayerSide || lastState?.playerSide || "zsu",
+        linkBadgeState: lastState,
       });
     }
     drawEngineeringCoverLayer(lastState);
@@ -2953,6 +3044,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
   }
 
   // Блок 3B: бейджи NOCOMM (с причиной) и NOGNSS справа от знака подразделения.
+  // Статусы своих подразделений для значков (getUnitCombatStatus движка), задаются через setCombatStatuses.
+  let combatStatuses = null;
+  let combatStatusPlayerSide = null;
+
   function drawUnitLinkBadges(st) {
     const units = visibleUnitsOf(st);
     if (!units.length) return;
@@ -3297,6 +3392,20 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setCasevacState(next) { casevacOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
     getCasevacState() { return casevacOverlayState; },
     setCoaState(next) { coaOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
+    /** Статусы подразделений для значков: объект или Map unitId → getUnitCombatStatus(...), либо null для сброса. */
+    setCombatStatuses(next, opts = {}) {
+      combatStatuses = next && (typeof next === "object") ? next : null;
+      combatStatusPlayerSide = typeof opts?.playerSide === "string" ? opts.playerSide : null;
+      render(lastState);
+    },
+    getCombatStatuses() { return combatStatuses; },
+    /** Хит-тест значка статуса по экранным координатам: данные статуса с причиной остановки или null. */
+    hitTestCombatStatus(x, y) {
+      return typeof symbolsLayer?.hitTestCombatStatus === "function" ? symbolsLayer.hitTestCombatStatus(x, y) : null;
+    },
+    getUnitCombatStatusBadge(unitId) {
+      return typeof symbolsLayer?.getDrawnUnitCombatStatus === "function" ? symbolsLayer.getDrawnUnitCombatStatus(unitId) : null;
+    },
     getCoaState() { return coaOverlayState; },
     setIstarState(next) { istarOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
     getIstarState() { return istarOverlayState; },
