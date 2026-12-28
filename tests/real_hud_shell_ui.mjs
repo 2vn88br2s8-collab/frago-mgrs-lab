@@ -2166,7 +2166,7 @@ async function verifyViewport(label, width, height) {
       console.log("PASS  Chrome " + label + ": overlay pointer-events auto " + JSON.stringify(p) + "; scroll " + JSON.stringify(peScroll.scroll));
     }
 
-    // MilChat: компактная папка «Слои» 3×3 внизу + отсутствие пустого синего овала .hq-pickbar-float
+    // Компактная папка «Слои» 3×3 внизу + отсутствие пустого синего овала .hq-pickbar-float
     const folderCheck = await evalJs(`(async () => {
       const app = window.__MGRS_APP__;
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2276,7 +2276,7 @@ async function verifyViewport(label, width, height) {
       `${label}: pagination dots / swipe pages ${JSON.stringify(folderCheck)}`);
     assert(folderCheck.closedByOutside && folderCheck.reopened && folderCheck.closedByToggle,
       `${label}: layers folder close by outside tap / toggle ${JSON.stringify(folderCheck)}`);
-    console.log(`PASS  Chrome ${label}: MilChat layers folder ${JSON.stringify(folderCheck.panel)}, pages=2, dots OK, outside/toggle close OK, empty bottom fixed=${folderCheck.emptyDefault.length}/${folderCheck.emptyLayers.length}, .hq-pickbar-float hidden`);
+    console.log(`PASS  Chrome ${label}: layers folder ${JSON.stringify(folderCheck.panel)}, pages=2, dots OK, outside/toggle close OK, empty bottom fixed=${folderCheck.emptyDefault.length}/${folderCheck.emptyLayers.length}, .hq-pickbar-float hidden`);
 
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);

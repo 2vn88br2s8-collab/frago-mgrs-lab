@@ -1,4 +1,4 @@
-// ui/radial_menu.js — Двухкольцевое ATAK-радиальное меню приказов (SVG, 2D + 2.5D, touch + mouse)
+// ui/radial_menu.js — Двухкольцевое радиальное меню приказов (SVG, 2D + 2.5D, touch + mouse)
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
