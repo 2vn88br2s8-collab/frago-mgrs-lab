@@ -1272,9 +1272,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const hasActive = Array.isArray(activeRoute) && activeRoute.length >= 2;
     const activeSplit = hasActive ? computeRouteTurnSplit() : null;
     const ctxOpts = routeTurnContext || {};
+    const ctxTurnMin = Number(ctxOpts.turnDurationMin);
     const turnMin = activeSplit
       ? activeSplit.turnDurationMin
-      : (isFiniteNum(ctxOpts.turnDurationMin) && ctxOpts.turnDurationMin > 0 ? ctxOpts.turnDurationMin : DEFAULT_TURN_DURATION_MIN);
+      : (Number.isFinite(ctxTurnMin) && ctxTurnMin > 0 ? ctxTurnMin : DEFAULT_TURN_DURATION_MIN);
     const activeOffsetMin = activeSplit ? activeSplit.totalMinutes : 0;
     const emittedNonEndTurns = new Set(
       activeSplit ? activeSplit.boundaries.filter((b) => !b.atRouteEnd).map((b) => b.turn) : []
@@ -1289,7 +1290,11 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
     for (let idx = 0; idx < queuedRoutes.length; idx++) {
       const item = queuedRoutes[idx];
-      const linkStartMin = tCursor;
+      const waitTurns = item.waitTurns || 0;
+      const snappedMin = (hasActive || idx > 0)
+        ? Math.max(0, Math.ceil(tCursor / turnMin - 1e-9)) * turnMin
+        : tCursor;
+      const linkStartMin = snappedMin + waitTurns * turnMin;
       const routeObj = item.maneuverRoute ? { points: item.points, maneuverRoute: item.maneuverRoute } : { points: item.points };
       const linkOpts = {
         turnDurationMin: turnMin,
@@ -1308,6 +1313,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
         joints.push({
           queueIndex: idx,
           stageNumber: hasActive ? idx + 2 : idx + 1,
+          waitTurns,
+          startMin: linkStartMin,
           lat: jointPt.lat,
           lon: jointPt.lon,
           mgrs: jointPt.mgrs,
@@ -1352,9 +1359,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
           allBoundaries.push(b);
           continue;
         }
-        if (bt < linkStartMin - 1e-9 || bt > endMin + 1e-9) continue;
+        if (bt < linkStartMin - 1e-9 || bt >= endMin - 1e-9) continue;
         if (emittedNonEndTurns.has(k)) continue;
-        if (isLastLink && bt >= endMin - 1e-9) continue;
         const p = withMgrs(pointAtTime(Math.min(endMin, Math.max(linkStartMin, bt))));
         const b = { turn: k, label: "Х" + k, lat: p.lat, lon: p.lon, mgrs: p.mgrs, atRouteEnd: false, queueIndex: idx };
         emittedNonEndTurns.add(k);
@@ -1365,6 +1371,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
       routesOut.push({
         queueIndex: idx,
         labelRu: item.labelRu || null,
+        waitTurns,
         startMin: linkStartMin,
         endMin,
         durationMin: built.totalMinutes,
@@ -1826,12 +1833,15 @@ export function createMgrsMapLayer(canvas, options = {}) {
       const norm = normalizeRoutePoints(rawPts);
       if (!norm || norm.length < 2) continue;
       const etaRaw = item.etaMinutes ?? item.etaMin;
+      const waitRaw = Number(item.waitTurns);
+      const waitTurns = Number.isFinite(waitRaw) && waitRaw > 0 ? waitRaw : 0;
       next.push({
         points: norm,
         maneuverRoute: item.maneuverRoute && typeof item.maneuverRoute === "object" ? item.maneuverRoute : null,
         maneuverMode: typeof item.maneuverMode === "string" ? item.maneuverMode : (item.maneuverRoute && item.maneuverRoute.mode) || null,
         labelRu: typeof item.labelRu === "string" ? item.labelRu : null,
         etaMinutes: Number.isFinite(Number(etaRaw)) && Number(etaRaw) > 0 ? Number(etaRaw) : undefined,
+        waitTurns,
         side: sideFromSource(item),
       });
     }

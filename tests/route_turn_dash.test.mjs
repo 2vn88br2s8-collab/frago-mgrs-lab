@@ -309,7 +309,146 @@ test("Очередь без активного маршрута: рисуетс�
   layer.destroy();
 });
 
-// ---------------------------------------------------------------- 5. Гигиена
+
+// ---------------------------------------------------------------- 5. Привязка звеньев очереди к границе хода и отсутствие дублей Хn на стыке
+test("Очередь: привязка старта каждого звена к Math.ceil(tCursor / turnMin) * turnMin, Хn на стыке без дублей", () => {
+  const { layer, ops } = makeLayer({ zoom: 13.5 });
+  const P0 = { lat: 50.6025, lon: 30.1895 };
+  const P1 = { lat: 50.6085, lon: 30.1975 };
+  const P2 = { lat: 50.6145, lon: 30.2055 };
+  const P3 = { lat: 50.6205, lon: 30.2135 };
+
+  // Активный маршрут 12.5 мин (ход = 10 мин): Х1 на 10 мин, финиш на 12.5 мин.
+  // Звено 0 (14 мин): должно стартовать на границе 20 мин (ход 3), Х2 на стыке, финиш на 34 мин (Х3 на 30 мин).
+  // Звено 1 (8 мин): должно стартовать на границе 40 мин (ход 5), Х4 на стыке, финиш на 48 мин.
+  layer.setActiveRoute([P0, P1], {
+    side: "zsu",
+    turnContext: { turnDurationMin: 10, etaMinutes: 12.5 },
+  });
+  layer.setQueuedRoutes([
+    { points: [P1, P2], etaMinutes: 14, labelRu: "Звено 1" },
+    { points: [P2, P3], etaMinutes: 8, labelRu: "Звено 2" },
+  ]);
+
+  ops.length = 0;
+  layer.render({ units: [] });
+
+  const q = layer.getQueuedRouteSplit();
+  assertEqual(q.routes[0].startMin, 20, "звено 0 стартует на 20 мин (ceil(12.5/10)*10)");
+  assertEqual(q.routes[0].endMin, 34, "звено 0 заканчивается на 34 мин");
+  assertEqual(q.routes[0].turns[0].turn, 3, "звено 0 начинается с хода 3");
+  assertEqual(q.routes[1].startMin, 40, "звено 1 стартует на 40 мин (ceil(34/10)*10)");
+  assertEqual(q.routes[1].endMin, 48, "звено 1 заканчивается на 48 мин");
+  assertEqual(q.routes[1].turns[0].turn, 5, "звено 1 начинается с хода 5");
+  assertEqual(q.totalTurns, 5, "всего 5 ходов");
+
+  // Метки Х2 и Х4 сидят на стыках P1 и P2, и ни одна метка Хn не дублируется на Canvas.
+  const b2 = q.boundaries.find((b) => b.label === "Х2" && !b.atRouteEnd);
+  const b4 = q.boundaries.find((b) => b.label === "Х4" && !b.atRouteEnd);
+  assert(b2 && Math.abs(b2.lat - P1.lat) < 1e-5 && Math.abs(b2.lon - P1.lon) < 1e-5, "Х2 сидит на стыке P1");
+  assert(b4 && Math.abs(b4.lat - P2.lat) < 1e-5 && Math.abs(b4.lon - P2.lon) < 1e-5, "Х4 сидит на стыке P2");
+
+  const t = texts(ops).filter((s) => /^Х\d+$/.test(s));
+  for (const lbl of ["Х1", "Х2", "Х3", "Х4"]) {
+    assertEqual(t.filter((x) => x === lbl).length, 1, "метка " + lbl + " нарисована ровно 1 раз: " + t.join("|"));
+  }
+
+  // Точное окончание активного маршрута на границе хода (10.0 мин): звено 0 стартует на 10 мин, Х1 ровно 1 раз.
+  layer.setActiveRoute([P0, P1], { side: "zsu", turnContext: { turnDurationMin: 10, etaMinutes: 10 } });
+  layer.setQueuedRoutes([{ points: [P1, P2], etaMinutes: 12 }]);
+  ops.length = 0;
+  layer.render({ units: [] });
+  const qExact = layer.getQueuedRouteSplit();
+  assertEqual(qExact.routes[0].startMin, 10, "при точном окончании на 10 мин звено 0 стартует на 10 мин");
+  const tExact = texts(ops).filter((s) => /^Х\d+$/.test(s));
+  assertEqual(tExact.filter((x) => x === "Х1").length, 1, "Х1 на стыке ровно 1 раз: " + tExact.join("|"));
+  assertEqual(tExact.filter((x) => x === "Х2").length, 1, "Х2 внутри звена ровно 1 раз: " + tExact.join("|"));
+
+  layer.destroy();
+});
+
+// ---------------------------------------------------------------- 6. waitTurns (ожидание немаршрутных приказов) и невалидные значения
+test("Очередь: waitTurns сдвигает старт звена на waitTurns * turnMin; отрицательные/невалидные → 0; без дублей на стыке", () => {
+  const { layer, ops } = makeLayer({ zoom: 13.5 });
+  const P0 = { lat: 50.6025, lon: 30.1895 };
+  const P1 = { lat: 50.6085, lon: 30.1975 };
+  const P2 = { lat: 50.6145, lon: 30.2055 };
+  const P3 = { lat: 50.6205, lon: 30.2135 };
+
+  // Активный: 12.5 мин → граница 20 мин. Звено 0 с waitTurns=2 → старт 40 мин, длительность 10 мин → финиш 50 мин.
+  // Звено 1 с waitTurns=2 → старт 50 + 20 = 70 мин (на стыке только Х7, без Х5).
+  layer.setActiveRoute([P0, P1], { side: "zsu", turnContext: { turnDurationMin: 10, etaMinutes: 12.5 } });
+  layer.setQueuedRoutes([
+    { points: [P1, P2], etaMinutes: 10, waitTurns: 2 },
+    { points: [P2, P3], etaMinutes: 6, waitTurns: 2 },
+  ]);
+  ops.length = 0;
+  layer.render({ units: [] });
+
+  const q = layer.getQueuedRouteSplit();
+  assertEqual(q.routes[0].waitTurns, 2, "waitTurns сохранён в routes[0]");
+  assertEqual(q.routes[0].startMin, 40, "звено 0 стартует на 40 мин (20 + 2*10)");
+  assertEqual(q.routes[1].startMin, 70, "звено 1 стартует на 70 мин (50 + 2*10)");
+  assertEqual(q.joints[0].waitTurns, 2, "waitTurns в joints[0]");
+  const t = texts(ops).filter((s) => /^Х\d+$/.test(s));
+  assert(t.includes("Х1") && t.includes("Х4") && t.includes("Х7"), "метки Х1, Х4, Х7: " + t.join("|"));
+  assert(!t.includes("Х5"), "на стыке звено0→звено1 нет дублирующей метки Х5 под Х7: " + t.join("|"));
+
+  // Отрицательные и невалидные waitTurns трактуются как 0.
+  layer.setQueuedRoutes([
+    { points: [P1, P2], etaMinutes: 8, waitTurns: -3 },
+    { points: [P2, P3], etaMinutes: 8, waitTurns: "bad" },
+  ]);
+  const qBad = layer.getQueuedRouteSplit();
+  assertEqual(qBad.routes[0].waitTurns, 0, "отрицательный waitTurns → 0");
+  assertEqual(qBad.routes[1].waitTurns, 0, "невалидный waitTurns → 0");
+  assertEqual(qBad.routes[0].startMin, 20, "старт звена 0 без сдвига (20 мин)");
+  assertEqual(qBad.routes[1].startMin, 30, "старт звена 1 на ближайшей границе (30 мин)");
+
+  // Без активного маршрута: waitTurns на первом элементе сдвигает всю очередь.
+  layer.setActiveRoute(null, { side: "zsu", turnContext: { turnDurationMin: 10 } });
+  layer.setQueuedRoutes([{ points: [P0, P1], etaMinutes: 12, waitTurns: 2 }]);
+  ops.length = 0;
+  layer.render({ units: [] });
+  const qWaitOnly = layer.getQueuedRouteSplit();
+  assertEqual(qWaitOnly.routes[0].startMin, 20, "без активного waitTurns=2 → старт на 20 мин (ход 3)");
+  assert(qWaitOnly.turns.every((seg) => seg.turn >= 3 && seg.dashed && !seg.solid), "все участки пунктирные начиная с хода 3");
+  const tWait = texts(ops).filter((s) => /^Х\d+$/.test(s));
+  assert(tWait.includes("Х2") && tWait.includes("Х3"), "метки Х2 и Х3: " + tWait.join("|"));
+
+  layer.destroy();
+});
+
+// ---------------------------------------------------------------- 7. Без активного маршрута: setActiveRoute(null, { side, turnContext })
+test("Без активного маршрута: setActiveRoute(null, { side, turnContext }) передаёт turnDurationMin, groundState и цвет стороны в очередь", () => {
+  const { layer, ops } = makeLayer({ zoom: 13.5 });
+  const P0 = { lat: 50.6025, lon: 30.1895 };
+  const P1 = { lat: 50.6145, lon: 30.2055 }; // ~1700 м
+  const RED = Layer.ROUTE_SIDE_COLORS.rf;
+
+  layer.setActiveRoute(null, { side: "rf", turnContext: { turnDurationMin: 15, groundState: "dry" } });
+  layer.setQueuedRoutes([{ points: [P0, P1], maneuverMode: "contact" }]);
+  const drySplit = layer.getQueuedRouteSplit();
+  assertEqual(drySplit.turnDurationMin, 15, "turnDurationMin=15 из setActiveRoute(null, ...)");
+
+  layer.setActiveRoute(null, { side: "rf", turnContext: { turnDurationMin: 15, groundState: "mud" } });
+  ops.length = 0;
+  layer.render({ units: [] });
+  const mudSplit = layer.getQueuedRouteSplit();
+  assertEqual(mudSplit.turnDurationMin, 15, "turnDurationMin=15 сохранён");
+  assert(mudSplit.totalMinutes > drySplit.totalMinutes * 1.5, "groundState=mud замедляет очередь: " + mudSplit.totalMinutes + " vs " + drySplit.totalMinutes);
+
+  const paths = strokedPaths(ops);
+  const redStrokes = paths.filter((p) => p.strokeStyle === RED && p.lineWidth === 2.8);
+  const blueStrokes = paths.filter((p) => p.strokeStyle === BLUE && p.lineWidth === 2.8);
+  assert(redStrokes.length >= 2, "очередь рисуется красным цветом стороны rf");
+  assertEqual(blueStrokes.length, 0, "нет голубой линии при side=rf");
+  assertUnderlaysMatchColored(paths, RED, "очередь rf без активного");
+
+  layer.destroy();
+});
+
+// ---------------------------------------------------------------- 8. Гигиена
 test("Гигиена ui/mgrs_map_layer.js и теста: без Math.random, без запрещённой аббревиатуры, без WebGL и внешних URL", () => {
   const layerSrc = fs.readFileSync(path.join(ROOT, "ui/mgrs_map_layer.js"), "utf8");
   const testFile = fs.readFileSync(fileURLToPath(import.meta.url), "utf8");
