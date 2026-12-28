@@ -3342,13 +3342,15 @@ export function initMgrsHud() {
     if (kind === "compact") {
       const peek = sheetEl?.querySelector?.(".tt-peek");
       if (!peek) return null;
-      let host = peek.querySelector('[data-combat-status-host="compact"]');
+      const sheetRoot = peek.closest(".tt-unit-sheet") || peek;
+      let host = sheetRoot.querySelector('[data-combat-status-host="compact"]');
       if (!host) {
         host = document.createElement("div");
         host.className = "chu-card-status-host chu-card-status-peek";
         host.setAttribute("data-combat-status-host", "compact");
-        peek.appendChild(host);
       }
+      // В строке ручки свёрнутой карточки, а не отдельной строкой под шкалами.
+      if (host.parentElement !== sheetRoot) sheetRoot.insertBefore(host, sheetRoot.firstChild);
       return host;
     }
     const details = q("details");

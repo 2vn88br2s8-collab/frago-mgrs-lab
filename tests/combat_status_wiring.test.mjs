@@ -141,6 +141,32 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     await ev(`window.__MGRS_APP__.selectUnit(${JSON.stringify(own)})`);
     await sleep(200);
     assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="compact"]'); return Boolean(h && !h.hidden && h.querySelector('.chu-status-compact')); })()`), "компактный блок в свёрнутой карточке");
+    const collapsedFit = async (label) => {
+      const info = await ev(`(() => {
+        const sheet = document.querySelector('[data-tt="sheet"]');
+        const host = document.querySelector('[data-combat-status-host="compact"]');
+        const status = host && host.querySelector('.chu-status-compact');
+        const sr = sheet.getBoundingClientRect();
+        const hr = host ? host.getBoundingClientRect() : null;
+        const visible = Boolean(host && status && !host.hidden && getComputedStyle(host).display !== "none" && getComputedStyle(status).visibility !== "hidden" && hr.width > 0 && hr.height > 0 && hr.bottom > sr.top && hr.top < sr.bottom);
+        const march = host && host.querySelector('[data-march-reaction]');
+        const mr = march ? march.getBoundingClientRect() : null;
+        return {
+          height: Math.round(sr.height),
+          visible,
+          text: host ? host.innerText : "",
+          marchVisible: Boolean(march && mr && mr.width > 0 && mr.height > 0 && getComputedStyle(march).visibility !== "hidden"),
+          marchText: march ? march.textContent : "",
+          inSheet: Boolean(host && sheet.contains(host)),
+        };
+      })()`);
+      assert(info.inSheet && info.visible && info.text.trim(), label + ": компактный статус виден в свёрнутой карточке: " + JSON.stringify(info));
+      assert(info.height <= 96, label + ": высота свёрнутой карточки не больше 96: " + JSON.stringify(info));
+      return info;
+    };
+    await ev(`window.__MGRS_APP__.toggleSheetExpanded(false)`);
+    await sleep(150);
+    await collapsedFit("статус");
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(true)`);
     await sleep(200);
     assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="expanded"]'); return Boolean(h && !h.hidden && h.querySelector('[data-combat-status="expanded"]')); })()`), "развёрнутый блок в раскрытой карточке");
@@ -158,6 +184,16 @@ await test("Интерфейс 390×844: стили, значки, карточ�
 
     await ev(`window.__MGRS_APP__.selectUnit(${JSON.stringify(own)})`);
     await ev(`window.__MGRS_APP__.setManeuverMode(${JSON.stringify(own)}, "fast")`);
+    await ev(`window.__MGRS_APP__.toggleSheetExpanded(false)`);
+    await sleep(150);
+    const marchFit = await collapsedFit("марш");
+    assert(marchFit.marchVisible && marchFit.marchText.includes("При контакте:"), "компактная реакция марша видна: " + JSON.stringify(marchFit));
+    await ev(`(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)}); u.haltedBySop = "контакт с противником"; app.toggleSheetExpanded(false); app.renderAll(); })()`);
+    await sleep(150);
+    const haltedFit = await collapsedFit("остановка");
+    assert(haltedFit.text.includes("остановлен"), "компактный статус остановки виден: " + JSON.stringify(haltedFit));
+    assert(haltedFit.marchVisible && haltedFit.marchText.includes("При контакте:"), "реакция марша видна вместе со статусом остановки: " + JSON.stringify(haltedFit));
+
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(true)`);
     await sleep(200);
     assert(await ev(`document.querySelectorAll('[data-combat-status-host="expanded"] button[data-march-reaction-set]').length === 2`), "выбор реакции в развёрнутой карточке");
@@ -359,14 +395,6 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     assert(otherBadge, "значок другого подразделения найден");
     const beforeRadial = await ev(`({ open: window.__MGRS_APP__.radial.isOpen(), sel: window.__MGRS_APP__.state.selectedUnitId })`);
     assert(beforeRadial.open && beforeRadial.sel === own, "радиальное меню открыто у первого подразделения: " + JSON.stringify(beforeRadial));
-    const backdrop = await ev(`(() => {
-      const b = document.getElementById("radialMenuBackdrop");
-      if (!b) return null;
-      const cs = getComputedStyle(b);
-      const top = document.elementFromPoint(${otherBadge ? otherBadge.x : 0}, ${otherBadge ? otherBadge.y : 0});
-      return { hidden: b.hidden, display: cs.display, pointerEvents: cs.pointerEvents, top: top ? (top.id || top.className || top.tagName) : null, hitsBackdrop: Boolean(top && (top === b || b.contains(top))) };
-    })()`);
-    console.log("      backdrop over badge: " + JSON.stringify(backdrop));
     await ev(`(() => {
       const canvas = document.getElementById("map");
       const opts = { bubbles: true, clientX: ${otherBadge ? otherBadge.x : 0}, clientY: ${otherBadge ? otherBadge.y : 0}, pointerId: 1, pointerType: "mouse", button: 0, isPrimary: true };

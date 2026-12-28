@@ -145,7 +145,41 @@
 /* Подключение статуса в карточке отряда */
 .chu-card-status-host { max-width: 100%; min-width: 0; }
 .chu-card-status-host:empty { display: none; }
-.chu-card-status-peek { grid-column: 1 / -1; width: 100%; margin-top: 2px; }
+.chu-card-status-peek { width: auto; max-width: 100%; margin: 0; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+  z-index: 1;
+}
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr);
+  grid-template-rows: 9px 9px;
+  align-items: center;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  gap: 0;
+  font-size: 8px;
+  line-height: 1;
+}
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(1) { grid-row: 1; grid-column: 1; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(2) { grid-row: 1; grid-column: 3; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(3) { grid-row: 2; grid-column: 1; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(4) { grid-row: 2; grid-column: 3; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > * {
+  white-space: nowrap;
+  max-width: 100%;
+}
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-badge { padding: 0 3px; }
 .chu-card-status-peek .chu-status { padding: 2px 6px; font-size: 11px; gap: 2px 8px; }
 .chu-card-status-expanded { margin: 6px 0; }
 .chu-turn-summary-host { position: static; width: 100%; max-width: 100%; margin: 0 0 8px; }
