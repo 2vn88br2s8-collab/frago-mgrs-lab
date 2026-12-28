@@ -2479,6 +2479,236 @@ async function verifyViewport(label, width, height) {
       `${label}: layers folder close by outside tap / toggle ${JSON.stringify(folderCheck)}`);
     console.log(`PASS  Chrome ${label}: layers folder ${JSON.stringify(folderCheck.panel)}, pages=2, dots OK, outside/toggle close OK, empty bottom fixed=${folderCheck.emptyDefault.length}/${folderCheck.emptyLayers.length}, .hq-pickbar-float hidden`);
 
+
+    // HQ → ОгВП → PL (Рубеж): шторка закрывается, карта без размытия, одна плашка с «Отмена».
+    {
+      const tapSel = async (selector, desc) => {
+        const pt = await evalJs(`(() => {
+          const el = document.querySelector(${JSON.stringify(selector)});
+          if (!el) return { missing: true };
+          el.scrollIntoView({ block: 'center', inline: 'center' });
+          const r = el.getBoundingClientRect();
+          const cx = r.left + r.width / 2; const cy = r.top + r.height / 2;
+          const top = document.elementFromPoint(cx, cy);
+          return { x: cx, y: cy, w: r.width, h: r.height, topmost: !!top && (top === el || el.contains(top)), topDesc: top ? (top.tagName + '.' + top.className + '#' + top.id) : null };
+        })()`);
+        assert(!pt.missing && pt.w > 0 && pt.h > 0, `${label}: ${desc} not found/visible ${JSON.stringify(pt)}`);
+        assert(pt.topmost, `${label}: ${desc} is covered ${JSON.stringify(pt)}`);
+        if (width <= 768) {
+          await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: pt.x, y: pt.y, radiusX: 6, radiusY: 6, force: 1, id: 1 }] });
+          await sleep(40);
+          await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        } else {
+          await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+          await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+        }
+        await sleep(320);
+        return pt;
+      };
+      const pickState = () => evalJs(`(() => {
+        const vis = (el) => {
+          if (!el || el.hidden) return false;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 1 && r.height > 1;
+        };
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        const map = document.getElementById('map');
+        const before = getComputedStyle(document.body, '::before');
+        const blurEls = [];
+        for (const el of document.querySelectorAll('body *')) {
+          if (!vis(el)) continue;
+          const cs = getComputedStyle(el);
+          const bf = cs.backdropFilter || cs.webkitBackdropFilter || 'none';
+          const fl = cs.filter || 'none';
+          const r = el.getBoundingClientRect();
+          const big = r.width >= innerWidth * 0.85 && r.height >= innerHeight * 0.6;
+          if (big && ((bf && bf !== 'none') || (fl && fl.includes('blur')))) blurEls.push((el.id || el.className) + ':' + bf + '/' + fl);
+        }
+        const beforeBlur = before.content !== 'none' && before.display !== 'none' && ((before.backdropFilter && before.backdropFilter !== 'none') || (before.webkitBackdropFilter && before.webkitBackdropFilter !== 'none'));
+        const scrim = document.querySelector('.tt-scrim');
+        const bars = [];
+        const pill = document.getElementById('radialPromptPill');
+        if (vis(pill) && pill.classList.contains('show')) bars.push({ id: 'radialPromptPill', text: (document.getElementById('radialPromptText')?.textContent || '').trim(), sw: pill.scrollWidth, cw: pill.clientWidth, tsw: document.getElementById('radialPromptText').scrollWidth, tcw: document.getElementById('radialPromptText').clientWidth });
+        for (const sel of ['.hq-pickbar-float', '.tp-hint', '.mci-pickbar']) {
+          for (const el of document.querySelectorAll(sel)) if (vis(el)) bars.push({ id: sel, text: (el.textContent || '').trim(), sw: el.scrollWidth, cw: el.clientWidth });
+        }
+        const cancel = document.getElementById('radialPromptCancel');
+        let cancelClickable = false;
+        if (vis(cancel)) {
+          const r = cancel.getBoundingClientRect();
+          const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          cancelClickable = !!top && (top === cancel || cancel.contains(top)) && getComputedStyle(cancel).pointerEvents !== 'none' && r.right <= innerWidth + 0.5 && r.left >= -0.5;
+        }
+        return {
+          hqHidden: !modal || modal.hidden || modal.dataset.kind !== 'reserves',
+          mapFilter: getComputedStyle(map).filter,
+          blurEls, beforeBlur,
+          scrimVisible: vis(scrim),
+          bars, cancelClickable,
+          bodyClass: document.body.className,
+        };
+      })()`);
+      // Предыдущие проверки оставляют синтетический pointerdown на карте — перезагружаем страницу для чистого сценария.
+      await send("Page.navigate", { url: baseUrl });
+      for (let i = 0; i < 40; i++) {
+        await sleep(150);
+        if (await evalJs("Boolean(window.__MGRS_APP__)")) break;
+      }
+      await sleep(300);
+      await sleep(150);
+      await tapSel('#ttHqEdgeTab', 'HQ edge tab');
+      await tapSel('[data-hq-tab="fire"]', 'HQ fire tab');
+      await tapSel('[data-hq-page="fire"] [data-mci-tool="PL"]', 'PL tool');
+      await sleep(250);
+      const s1 = await pickState();
+      assert(s1.hqHidden, `${label}: HQ drawer did not auto-close on PL pick ${JSON.stringify(s1)}`);
+      assert(s1.mapFilter === 'none', `${label}: #map filter is ${s1.mapFilter}`);
+      assert(!s1.beforeBlur && s1.blurEls.length === 0 && !s1.scrimVisible, `${label}: map still blurred/scrimmed ${JSON.stringify(s1)}`);
+      assert(s1.bars.length === 1 && s1.bars[0].id === 'radialPromptPill', `${label}: expected exactly one prompt bar ${JSON.stringify(s1.bars)}`);
+      assert(/PL \(Рубеж\): точка 1\/2/.test(s1.bars[0].text), `${label}: prompt text ${s1.bars[0].text}`);
+      assert(s1.bars[0].sw <= s1.bars[0].cw + 1 && s1.bars[0].tsw <= s1.bars[0].tcw + 1, `${label}: prompt clipped ${JSON.stringify(s1.bars[0])}`);
+      assert(s1.cancelClickable, `${label}: Отмена not visible/clickable ${JSON.stringify(s1)}`);
+
+      const mapPt = await evalJs(`(() => { const c = document.getElementById('map'); const r = c.getBoundingClientRect(); const x = r.left + r.width * 0.35, y = r.top + r.height * 0.42; const t = document.elementFromPoint(x, y); return { x, y, top: t ? t.tagName + '#' + t.id + '.' + t.className : null, rect: [r.left, r.top, r.width, r.height] }; })()`);
+      if (width <= 768) {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: mapPt.x, y: mapPt.y, radiusX: 6, radiusY: 6, force: 1, id: 1 }] });
+        await sleep(40);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x: mapPt.x, y: mapPt.y, button: "left", clickCount: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: mapPt.x, y: mapPt.y, button: "left", clickCount: 1 });
+      }
+      await sleep(350);
+      const s2 = await pickState();
+      assert(s2.hqHidden && s2.mapFilter === 'none' && !s2.beforeBlur && s2.blurEls.length === 0, `${label}: blur after point 1 ${JSON.stringify(s2)}`);
+      assert(s2.bars.length === 1 && /точка 2\/2/.test(s2.bars[0].text), `${label}: prompt did not advance to 2/2 ${JSON.stringify(s2.bars)}`);
+      assert(s2.bars[0].sw <= s2.bars[0].cw + 1 && s2.bars[0].tsw <= s2.bars[0].tcw + 1, `${label}: prompt 2/2 clipped ${JSON.stringify(s2.bars[0])}`);
+      assert(s2.cancelClickable, `${label}: Отмена missing after point 1`);
+
+      await tapSel('#radialPromptCancel', 'prompt cancel');
+      await sleep(250);
+      const s3 = await pickState();
+      assert(s3.bars.length === 0, `${label}: prompt bar still visible after Отмена ${JSON.stringify(s3.bars)}`);
+      assert(s3.hqHidden && !s3.beforeBlur && s3.blurEls.length === 0, `${label}: blur/HQ after cancel ${JSON.stringify(s3)}`);
+      console.log(`PASS  Chrome ${label}: HQ pick PL auto-close, 0 blur, single prompt, 1/2→2/2, Отмена exits`);
+    }
+
+    // zsu_1sq: строго 3 шкалы, без «Топливо», в свёрнутой и развёрнутой карточке.
+    {
+      const fuel = await evalJs(`(async () => {
+        const app = window.__MGRS_APP__;
+        app.selectUnit('zsu_1sq');
+        await new Promise((r) => setTimeout(r, 120));
+        const sheet = document.querySelector('.tt-unit-sheet');
+        const visBars = () => [...document.querySelectorAll('.tt-peek .tt-bars .tt-bar')].filter((b) => getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().height > 0);
+        const collapsed = visBars().map((b) => (b.querySelector('.tt-bar-label')?.textContent || '').trim());
+        const collapsedFuelText = /Топливо/.test([...document.querySelectorAll('.tt-peek .tt-bars .tt-bar')].filter((b) => getComputedStyle(b).display !== 'none').map((b) => b.textContent).join(' '));
+        if (!sheet.classList.contains('expanded')) document.querySelector('[data-tt="more"]')?.click();
+        await new Promise((r) => setTimeout(r, 160));
+        const expandedBars = visBars().map((b) => (b.querySelector('.tt-bar-label')?.textContent || '').trim());
+        const expandedFuelVisible = [...sheet.querySelectorAll('*')].some((el) => /Топливо/.test(el.childNodes.length && [...el.childNodes].some((n) => n.nodeType === 3 && /Топливо/.test(n.textContent)) ? el.textContent : '') && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().height > 0);
+        const unit = app.state.units.find((u) => u.id === 'zsu_1sq');
+        return { collapsed, expandedBars, collapsedFuelText, expandedFuelVisible, fuelPct: unit?.fuelPct, expanded: sheet.classList.contains('expanded') };
+      })()`);
+      assert(fuel.collapsed.length === 3 && !fuel.collapsed.includes('Топливо') && !fuel.collapsedFuelText, `${label}: collapsed zsu_1sq bars ${JSON.stringify(fuel)}`);
+      assert(fuel.expanded && fuel.expandedBars.length === 3 && !fuel.expandedBars.includes('Топливо') && !fuel.expandedFuelVisible, `${label}: expanded zsu_1sq fuel ${JSON.stringify(fuel)}`);
+      console.log(`PASS  Chrome ${label}: zsu_1sq fuel hidden collapsed+expanded (${fuel.collapsed.join(', ')}) fuelPct=${fuel.fuelPct}`);
+    }
+
+    // Вкладки развёрнутой карточки не sticky и не прыгают при прокрутке содержимого.
+    if (width <= 768) {
+      const tabs = await evalJs(`(async () => {
+        const app = window.__MGRS_APP__;
+        app.selectUnit('zsu_1sq');
+        const sheet = document.querySelector('.tt-unit-sheet');
+        if (!sheet.classList.contains('expanded')) document.querySelector('[data-tt="more"]')?.click();
+        await new Promise((r) => setTimeout(r, 180));
+        const med = sheet.querySelector('[data-sheet-tab="med"]');
+        med?.click();
+        await new Promise((r) => setTimeout(r, 320));
+        const bar = sheet.querySelector('.tt-sheet-tabs');
+        const page = sheet.querySelector('.tt-sheet-page[data-sheet-page="med"]');
+        const pos = getComputedStyle(bar).position;
+        const top0 = bar.getBoundingClientRect().top;
+        let scroller = page;
+        if (page.scrollHeight <= page.clientHeight + 1) {
+          scroller = [...page.querySelectorAll('*')].find((el) => el.scrollHeight > el.clientHeight + 1 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)) || page;
+        }
+        scroller.scrollTop = 80;
+        await new Promise((r) => setTimeout(r, 80));
+        const top1 = bar.getBoundingClientRect().top;
+        const visible = getComputedStyle(bar).display !== 'none' && bar.getBoundingClientRect().height > 0;
+        return { pos, top0, top1, scrollTop: scroller.scrollTop, scroller: scroller.className, visible, sheetScroll: sheet.scrollTop };
+      })()`);
+      assert(tabs.pos !== 'sticky', `${label}: tab bar is sticky ${JSON.stringify(tabs)}`);
+      assert(tabs.scrollTop > 0, `${label}: tab content did not scroll ${JSON.stringify(tabs)}`);
+      assert(Math.abs(tabs.top1 - tabs.top0) <= 0.5 && tabs.visible, `${label}: tab bar moved while scrolling ${JSON.stringify(tabs)}`);
+      console.log(`PASS  Chrome ${label}: expanded card tabs stationary (${Math.round(tabs.top0)}px), content scrollTop=${tabs.scrollTop}, position=${tabs.pos}`);
+    }
+
+
+    // Язычок #ttHqEdgeTab: вертикальный drag двигает его, не открывает HQ и сохраняет позицию.
+    {
+      await send("Page.navigate", { url: baseUrl });
+      for (let i = 0; i < 40; i++) {
+        await sleep(150);
+        if (await evalJs("Boolean(window.__MGRS_APP__)")) break;
+      }
+      await sleep(250);
+      const before = await evalJs(`(() => {
+        const tab = document.getElementById('ttHqEdgeTab');
+        const r = tab.getBoundingClientRect();
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        return { top: r.top, x: r.left + r.width / 2, y: r.top + r.height / 2, touch: getComputedStyle(tab).touchAction, hqOpen: !!modal && !modal.hidden && modal.dataset.kind === 'reserves' };
+      })()`);
+      const dy = 140;
+      if (width <= 768) {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: before.x, y: before.y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        for (let i = 1; i <= 7; i++) {
+          await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: before.x, y: before.y + (dy * i) / 7, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+          await sleep(20);
+        }
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x: before.x, y: before.y, button: "left", clickCount: 1 });
+        for (let i = 1; i <= 7; i++) {
+          await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y + (dy * i) / 7, button: "left" });
+          await sleep(20);
+        }
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: before.x, y: before.y + dy, button: "left", clickCount: 1 });
+      }
+      await sleep(250);
+      const after = await evalJs(`(() => {
+        const tab = document.getElementById('ttHqEdgeTab');
+        const r = tab.getBoundingClientRect();
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        let stored = null;
+        try { stored = localStorage.getItem('mgrs.hqEdgeTabTopPct'); } catch {}
+        return { top: r.top, hqOpen: !!modal && !modal.hidden && modal.dataset.kind === 'reserves', stored };
+      })()`);
+      assert(before.touch === 'none', `${label}: HQ tab touch-action ${before.touch}`);
+      assert(after.top - before.top >= 60, `${label}: HQ tab did not move down ${JSON.stringify({ before, after })}`);
+      assert(!after.hqOpen, `${label}: vertical drag opened HQ ${JSON.stringify(after)}`);
+      assert(after.stored != null && Math.abs(Number(after.stored) - (after.top / height) * 100) < 1.5, `${label}: HQ tab position not persisted ${JSON.stringify(after)} h=${height}`);
+      // Короткий тап по-прежнему открывает шторку.
+      const pt = await evalJs(`(() => { const r = document.getElementById('ttHqEdgeTab').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      if (width <= 768) {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: pt.x, y: pt.y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(40);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        await send("Input.dispatchMouseEvent", { type: "mousePressed", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+        await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: pt.x, y: pt.y, button: "left", clickCount: 1 });
+      }
+      await sleep(300);
+      const opened = await evalJs(`(() => { const modal = document.querySelector('.tp-modal[data-tp="modal"]'); return !!modal && !modal.hidden && modal.dataset.kind === 'reserves'; })()`);
+      assert(opened, `${label}: short tap on HQ tab did not open HQ`);
+      await evalJs(`document.querySelector('.tp-modal [data-tp="modalClose"]')?.click()`);
+      console.log(`PASS  Chrome ${label}: HQ edge tab drag ${Math.round(before.top)}→${Math.round(after.top)}, no accidental open, stored=${after.stored}%, tap opens`);
+    }
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 

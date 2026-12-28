@@ -3576,6 +3576,7 @@ body.ux-overlay-open #ttLayersDrawer.tt-drawer-layers {
 /* 6. Правый краевой язычок шторки «Штаб · HQ» (только левый шеврон, без текстовой подписи) */
 .tt-hq-edge-tab {
   position: fixed;
+  touch-action: none;
   right: 0;
   top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, env(safe-area-inset-top, 0px)) + 16px);
   z-index: 33;
@@ -3660,3 +3661,85 @@ body.tp-replay-active .tt-hq-edge-tab {
   from { transform: translateX(100%); }
   to { transform: translateX(0); }
 }
+
+/* Режим указания точки после закрытия «Штаб · HQ»:
+   полноэкранное размытие body.mci-open::before оставалось видимым, когда шторка HQ скрыта,
+   потому что исключение действовало только пока .tp-modal[data-kind="reserves"] открыта. */
+body.hq-map-pick.mci-open::before,
+body.mci-open.hq-map-pick::before {
+  display: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+body.hq-map-pick .hq-pickbar-float {
+  display: none !important;
+}
+body.tactical-tablet-ui #radialPromptPill,
+body.tactical-tablet-ui #radialPromptPill.show {
+  max-width: calc(100vw - 24px) !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  pointer-events: auto;
+}
+body.tactical-tablet-ui #radialPromptText {
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  overflow-wrap: anywhere;
+}
+body.tactical-tablet-ui #radialPromptCancel {
+  pointer-events: auto;
+  flex-shrink: 0;
+}
+.tp-hint {
+  white-space: normal;
+  max-width: calc(100vw - 24px);
+  overflow: visible;
+  flex-wrap: wrap;
+}
+.tp-hint span { white-space: normal; overflow-wrap: anywhere; }
+
+/* Развёрнутая карточка: шапка и вкладки не прокручиваются; прокручивается только содержимое активной вкладки. */
+@media (max-width: 768px) {
+.tt-unit-sheet.expanded {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden !important;
+}
+.tt-unit-sheet.expanded .tt-handle,
+.tt-unit-sheet.expanded .tt-sym,
+.tt-unit-sheet.expanded .tt-head {
+  position: static !important;
+  top: auto !important;
+}
+.tt-unit-sheet.expanded .tt-handle,
+.tt-unit-sheet.expanded .tt-peek {
+  flex: 0 0 auto;
+}
+.tt-unit-sheet.expanded .tt-details,
+.tt-unit-sheet.expanded .tt-details:has(> .tt-sheet-pages) {
+  display: flex !important;
+  flex-direction: column;
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  max-height: none;
+  overflow: hidden !important;
+}
+.tt-unit-sheet.expanded .tt-sheet-tabs {
+  position: static !important;
+  flex: 0 0 auto;
+}
+.tt-unit-sheet.expanded .tt-sheet-pages {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.tt-unit-sheet.expanded .tt-sheet-page {
+  overflow-y: auto;
+  min-height: 0;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
+}
+
+#ttHqEdgeTab.tt-hq-edge-tab { touch-action: none !important; }

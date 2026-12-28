@@ -387,7 +387,22 @@ export function renderUnitCardSummary(unit, state) {
     const fs = unit.vehicles.map((v) => num(v?.fuelPct)).filter((v) => v != null);
     if (fs.length) fuelPct = fs.reduce((a, b) => a + b, 0) / fs.length;
   }
-  const hasFuel = fuelPct != null;
+  const hasFuelTank = Boolean(
+    unit.vehicle
+    || (Array.isArray(unit.vehicles) && unit.vehicles.length)
+    || Number(unit.fuelMax) > 0
+    || Number(unit.maxFuel) > 0
+    || Number(unit.fuelCapacity) > 0
+    || Number(unit.fuelCapacityLiters) > 0
+    || unit.kind === "vehicle"
+    || unit.isVehicle
+    || unit.vehicleProfileId
+    || unit.vehicleType
+    || unit.vehicleClass
+  );
+  // Пехота без техники и бака: fuelPct может быть 0 (не null) — шкалу «Топливо» не показываем.
+  let hasFuel = fuelPct != null;
+  if (!hasFuelTank && !(Number(fuelPct) > 0)) hasFuel = false;
   if (hasFuel) fuelPct = clampPct(fuelPct);
 
   // Статус приказа вместо сухого «ГОТОВ»: название приказа либо «Без приказа»; потери — «РАН. N».

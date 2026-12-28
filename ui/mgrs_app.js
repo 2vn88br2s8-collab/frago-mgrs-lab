@@ -1408,6 +1408,40 @@ export function initMgrsHud() {
     if (infoEl) infoEl.style.display = "none";
   }
 
+
+  const COA_PICK_LABELS = {
+    PL: "PL (Рубеж)",
+    OBJ: "OBJ (Объект)",
+    Axis: "Axis (Ось)",
+    CFL: "CFL (Согл. огонь)",
+    FSCL: "FSCL (Коорд. огня)",
+    RFL: "RFL (Огран. огня)",
+    NFA: "NFA (Запрет огня)",
+  };
+  function coaIstarPickPrompt(source, kind, collected, needed) {
+    if (source === "istar") return `ISTAR ${kind || ""}: центр зоны — коснитесь карты`.replace("  ", " ");
+    const n = Math.max(1, Number(needed) || 1);
+    const i = Math.min((Number(collected) || 0) + 1, n);
+    const label = COA_PICK_LABELS[kind] || String(kind || "COA");
+    return `${label}: точка ${i}/${n} — коснитесь карты`;
+  }
+
+
+  function unitHasFuelTank(unit) {
+    if (!unit) return false;
+    if (unit.vehicle) return true;
+    if (Array.isArray(unit.vehicles) && unit.vehicles.length) return true;
+    if (Number(unit.fuelMax) > 0 || Number(unit.maxFuel) > 0 || Number(unit.fuelCapacity) > 0 || Number(unit.fuelCapacityLiters) > 0) return true;
+    if (unit.kind === "vehicle" || unit.isVehicle) return true;
+    if (unit.vehicleProfileId || unit.vehicleType || unit.vehicleClass) return true;
+    return false;
+  }
+  function summaryFuelShown(unit) {
+    if (!unit || unit.fuelPct == null) return false;
+    if (unitHasFuelTank(unit)) return true;
+    return Number(unit.fuelPct) > 0;
+  }
+
   function setPrompt(text) {
     if (!promptPill || !promptText) return;
     if (text) {
@@ -1632,7 +1666,7 @@ export function initMgrsHud() {
         + (ammo != null ? " · БК <b>" + esc(String(ammo)) + (mag != null ? "/" + esc(String(mag)) : "") + "</b>" : "") + "</div>";
     }).join("");
     ammoBox.innerHTML = "<h4>Вооружение и боекомплект</h4>"
-      + "<div class=\"mgrs-meta-line\">БК отряда: <b>" + pct(unit?.ammoPct) + "</b>" + (unit?.fuelPct == null ? "" : " · Топливо: <b>" + pct(unit.fuelPct) + "</b>") + "</div>"
+      + "<div class=\"mgrs-meta-line\">БК отряда: <b>" + pct(unit?.ammoPct) + "</b>" + (summaryFuelShown(unit) ? " · Топливо: <b>" + pct(unit.fuelPct) + "</b>" : "") + "</div>"
       + (rows || "<div class=\"muted\">Нет данных о вооружении</div>");
     pAmmo.appendChild(ammoBox);
     grid.remove();
@@ -2511,7 +2545,7 @@ export function initMgrsHud() {
         if (res && res.done) setPrompt(null);
         else if (coaIstarUi.isPicking()) {
           const pp = coaIstarUi.getPendingPick();
-          if (pp) setPrompt(`COA / FSCM: точка ${pp.points.length + 1} из ${pp.needed} — коснитесь карты`);
+          if (pp) setPrompt(coaIstarPickPrompt(pp.source, pp.source === "istar" ? null : pp.toolId, pp.points.length, pp.needed));
         }
         return;
       }
@@ -2845,7 +2879,6 @@ export function initMgrsHud() {
   burgerMenu.innerHTML = `
     <button type="button" role="menuitem" class="tt-burger-item mci-launch tt-menu-entry" data-tt="mainMenuBtn" data-mmd-launch="1">Меню</button>
     <button type="button" role="menuitem" class="tt-burger-item tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">Быстрый бой</button>
-    <button type="button" role="menuitem" class="tt-burger-item mci-launch" data-tt="coaIstarBtn" data-mci-launch="1">COA / ISTAR</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="ovt">ОВТ</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="save">Сохранить бой</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="replay">Повтор боя</button>
@@ -2908,6 +2941,123 @@ export function initMgrsHud() {
     if (openDrawer) setDrawer(null);
     tacticalPanels?.openOob();
   });
+  // Язычок «HQ» можно двигать по вертикали вдоль правого края; короткий тап / свайп влево открывает шторку.
+  (() => {
+    const tab = q("hqEdgeTab");
+    if (!tab) return;
+    const KEY = "mgrs.hqEdgeTabTopPct";
+    let savedPct = null;
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (raw != null && Number.isFinite(Number(raw))) savedPct = Number(raw);
+    } catch { /* хранилище недоступно */ }
+    const bounds = () => {
+      const h = tab.offsetHeight || 56;
+      const topbar = document.querySelector(".tt-topbar");
+      const minTop = (topbar ? topbar.getBoundingClientRect().bottom : 64) + 8;
+      let maxBottom = window.innerHeight - 8 - (Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--tt-safe-bot")) || 0);
+      const sheet = document.querySelector(".tt-unit-sheet");
+      if (sheet && !sheet.hidden) {
+        const sr = sheet.getBoundingClientRect();
+        if (sr.height > 0 && sr.top > minTop + h) maxBottom = Math.min(maxBottom, sr.top - 8);
+      }
+      const cycler = document.getElementById("ttUnitCycler");
+      if (cycler && !cycler.hidden && getComputedStyle(cycler).display !== "none") {
+        const cr = cycler.getBoundingClientRect();
+        if (cr.height > 0 && cr.top > minTop + h && cr.right > window.innerWidth - 40) maxBottom = Math.min(maxBottom, cr.top - 8);
+      }
+      return { minTop, maxTop: Math.max(minTop, maxBottom - h) };
+    };
+    const applyTop = (top) => {
+      const b = bounds();
+      const y = Math.min(b.maxTop, Math.max(b.minTop, top));
+      tab.style.top = Math.round(y) + "px";
+      return y;
+    };
+    const restore = () => {
+      if (savedPct == null) return;
+      applyTop((savedPct / 100) * window.innerHeight);
+    };
+    const persist = () => {
+      const r = tab.getBoundingClientRect();
+      savedPct = Math.round((r.top / Math.max(1, window.innerHeight)) * 1000) / 10;
+      try { localStorage.setItem(KEY, String(savedPct)); } catch { /* хранилище недоступно */ }
+    };
+    restore();
+    window.addEventListener("resize", restore);
+
+    let drag = null;
+    let suppressClick = false;
+    const openFromTab = () => {
+      closeCyclerList();
+      setBurgerMenu(false);
+      if (openDrawer) setDrawer(null);
+      tacticalPanels?.openReserves();
+    };
+    const start = (x, y, id) => {
+      drag = { x, y, id, top: tab.getBoundingClientRect().top, moved: false };
+      suppressClick = false;
+    };
+    const move = (x, y) => {
+      if (!drag) return;
+      const dy = y - drag.y;
+      if (!drag.moved && Math.abs(dy) >= 10) drag.moved = true;
+      if (drag.moved) applyTop(drag.top + dy);
+    };
+    const end = (x, y) => {
+      if (!drag) return;
+      const dx = x - drag.x;
+      const dy = y - drag.y;
+      const moved = drag.moved || Math.abs(dy) >= 10;
+      drag = null;
+      if (moved) {
+        suppressClick = true;
+        persist();
+        return;
+      }
+      if (dx <= -10 && Math.abs(dy) < 10) {
+        suppressClick = true;
+        openFromTab();
+      }
+    };
+    if (typeof PointerEvent === "function") {
+      tab.addEventListener("pointerdown", (ev) => {
+        if (ev.button != null && ev.button !== 0) return;
+        start(ev.clientX, ev.clientY, ev.pointerId);
+        try { tab.setPointerCapture(ev.pointerId); } catch { /* нет захвата */ }
+      });
+      tab.addEventListener("pointermove", (ev) => {
+        if (!drag) return;
+        move(ev.clientX, ev.clientY);
+        if (drag?.moved) ev.preventDefault();
+      });
+      const finish = (ev) => end(ev.clientX, ev.clientY);
+      tab.addEventListener("pointerup", finish);
+      tab.addEventListener("pointercancel", () => { if (drag?.moved) persist(); drag = null; });
+    } else {
+      tab.addEventListener("touchstart", (ev) => {
+        const t = ev.touches && ev.touches[0];
+        if (t) start(t.clientX, t.clientY, t.identifier);
+      }, { passive: true });
+      tab.addEventListener("touchmove", (ev) => {
+        const t = ev.touches && ev.touches[0];
+        if (!t) return;
+        move(t.clientX, t.clientY);
+        if (drag?.moved && ev.cancelable) ev.preventDefault();
+      }, { passive: false });
+      tab.addEventListener("touchend", (ev) => {
+        const t = ev.changedTouches && ev.changedTouches[0];
+        if (t) end(t.clientX, t.clientY);
+      });
+    }
+    tab.addEventListener("click", (ev) => {
+      if (!suppressClick) return;
+      suppressClick = false;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
+  })();
+
   q("hqEdgeTab")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     closeCyclerList();
@@ -3603,10 +3753,7 @@ export function initMgrsHud() {
       if (detail?.action === "fly") flyToMgrs(detail.target?.mgrs);
     },
     onRequestMapPick: (req) => {
-      const label = req.source === "istar"
-        ? `ISTAR: укажите центр зоны ${req.kind} на карте`
-        : `COA / FSCM: укажите точки элемента ${req.kind} на карте`;
-      setPrompt(label);
+      setPrompt(coaIstarPickPrompt(req.source, req.kind, (req.collected || []).length, req.needed));
     },
     onOverlayToggle: (isOpen) => {
       document.body.classList.toggle("mci-open", !!isOpen);
@@ -4098,18 +4245,21 @@ export function initMgrsHud() {
       if (istar && istarPane && istarPane.parentElement !== istar) istar.appendChild(istarPane);
       if (!panel.classList.contains("hq-embedded")) panel.classList.add("hq-embedded");
     }
+    let hqSuspendedForPick = false;
     function syncPick() {
       const picking = !!coaIstarUi.isPicking();
       const hqOpen = modal.dataset.kind === "reserves" && !modal.hidden;
-      modal.classList.toggle("hq-picking", picking && hqOpen);
-      if (picking && pickBar) {
-        if (pickBar.parentElement !== pickHost) pickHost.appendChild(pickBar);
-        if (pickHost.hidden) pickHost.hidden = false;
-      } else {
-        if (pickBar && pickBar.parentElement === pickHost) panel.appendChild(pickBar);
-        // Не перезаписывать hidden=true повторно: это порождает мутацию и бесконечный цикл наблюдателей.
-        if (!pickHost.hidden) pickHost.hidden = true;
+      document.body.classList.toggle("hq-map-pick", picking);
+      // Режим указания точки: шторка «Штаб» закрывается сама, карта остаётся свободной.
+      if (picking && hqOpen) {
+        hqSuspendedForPick = true;
+        tacticalPanels?.closeModal?.();
       }
+      if (!picking) hqSuspendedForPick = false;
+      modal.classList.remove("hq-picking");
+      // Единственная плашка режима — #radialPromptPill с кнопкой «Отмена».
+      if (pickBar && pickBar.parentElement === pickHost) panel.appendChild(pickBar);
+      if (!pickHost.hidden) pickHost.hidden = true;
     }
     function openHq(tab) {
       hqTab = tab || "reserve";
@@ -4150,6 +4300,7 @@ export function initMgrsHud() {
     // если панель COA открыли программно
     const panelObs = new MutationObserver(() => {
       if (!panel.hidden && (modal.hidden || modal.dataset.kind !== "reserves")) {
+        if (coaIstarUi.isPicking() || hqSuspendedForPick) return;
         openHq(coaIstarUi.getTab() === "istar" ? "istar" : "fire");
       }
     });

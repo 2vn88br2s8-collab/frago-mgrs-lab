@@ -561,7 +561,8 @@ export function mountTacticalPanels(deps) {
   (root || doc.body).appendChild(hint);
   function setHint(text, clearable) {
     if (!text) { hint.hidden = true; hint.innerHTML = ""; return; }
-    hint.innerHTML = `<span>${escHtml(text)}</span>` + (clearable ? `<button type="button" data-tp="hintClear">Сбросить</button>` : "");
+    const clearLabel = hqPick ? "Отмена" : "Сбросить";
+    hint.innerHTML = `<span>${escHtml(text)}</span>` + (clearable ? `<button type="button" data-tp="hintClear">${clearLabel}</button>` : "");
     hint.hidden = false;
     hint.querySelector('[data-tp="hintClear"]')?.addEventListener("click", () => {
       ruler = { a: null, b: null };
@@ -572,7 +573,7 @@ export function mountTacticalPanels(deps) {
     });
   }
   function updateHint() {
-    if (hqPick) return setHint("Укажите точку на карте для " + (hqPick.kind === "reserve" ? "ввода резерва" : hqPick.kind === "salvo" ? "залпа" : "доразведки"), true);
+    if (hqPick) return setHint(hqPick.kind === "reserve" ? "Резерв: укажите точку — коснитесь карты" : hqPick.kind === "salvo" ? "ОгВП: точка залпа — коснитесь карты" : "ISTAR: точка доразведки — коснитесь карты", true);
     if (losPickMode) return setHint("LOS: кликните точку наблюдателя на карте", true);
     if (flags.ruler) return setHint(formatRulerLabel(ruler), !!(ruler.a));
     setHint(null);
