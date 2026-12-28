@@ -187,7 +187,7 @@ export function enqueueChainMove(state, unitId, actionId, target, opts = {}) {
   if (!wps.length) return fail("Целевая точка маршрута не задана.");
   const payload = { ...spec.payload, waypoints: wps.map((p) => ({ lat: p.lat, lon: p.lon, mgrs: p.mgrs })) };
   const labelRu = typeof opts?.labelRu === "string" && opts.labelRu ? opts.labelRu : spec.labelRu;
-  const res = enqueueChainedOrder(state, unitId, payload, { labelRu, planned: true });
+  const res = enqueueChainedOrder(state, unitId, payload, { labelRu });
   if (!res || !res.ok) return fail(res?.reason || "Звено не поставлено в цепочку.");
   invalidateQueuedRoutesCache(unitId);
   return { ok: true, entry: res.entry, reason: null };
@@ -213,7 +213,7 @@ export function enqueueChainAction(state, unitId, actionId, extra = {}) {
   if (typeof ex.holdFire === "boolean") payload.holdFire = ex.holdFire;
   if (typeof ex.fireIntensity === "string" && ex.fireIntensity) payload.fireIntensity = ex.fireIntensity;
   const labelRu = typeof ex.labelRu === "string" && ex.labelRu ? ex.labelRu : spec.labelRu;
-  const res = enqueueChainedOrder(state, unitId, payload, { labelRu, planned: true });
+  const res = enqueueChainedOrder(state, unitId, payload, { labelRu });
   if (!res || !res.ok) return fail(res?.reason || "Звено не поставлено в цепочку.");
   invalidateQueuedRoutesCache(unitId);
   return { ok: true, entry: res.entry, reason: null };

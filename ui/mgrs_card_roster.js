@@ -213,8 +213,26 @@ export function unitHasActiveOrder(unit) {
 }
 
 /** Понятное русское название активного приказа или null, если приказа нет. */
+const MANEUVER_ORDER_SHORT_RU = Object.freeze({
+  fast: "Быстро",
+  stealth: "Скрытно",
+  contact: "Контакт",
+  assault: "Штурм",
+  withdraw: "Отход",
+});
+
+/** Подпись приказа-манёвра, если приказ помечен флагом maneuverOrder (сохраняется вместе с unit.order). */
+export function maneuverOrderLabel(unit) {
+  const o = unit?.order && typeof unit.order === "object" ? unit.order : null;
+  if (!o || o.maneuverOrder !== true) return null;
+  const mode = o.maneuverMode || unit.maneuverMode || unit.route?.maneuverMode || "contact";
+  return "Манёвр (" + (MANEUVER_ORDER_SHORT_RU[mode] || String(mode)) + ")";
+}
+
 export function unitOrderLabel(unit) {
   if (!unit) return null;
+  const maneuver = maneuverOrderLabel(unit);
+  if (maneuver) return maneuver;
   const key = actionKeyOf(unit);
   if (key) return ORDER_LABELS_RU[key] || String(unit.tacticalActionLabel || unit.actionLabel || key);
   if (hasRouteOrder(unit)) return "Маршрут";

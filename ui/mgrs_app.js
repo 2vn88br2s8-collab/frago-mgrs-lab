@@ -3,6 +3,17 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
+import {
+  chainSpecForRadialAction,
+  enqueueChainMove,
+  enqueueChainAction,
+  buildQueuedRoutesForLayer,
+  invalidateQueuedRoutesCache,
+  formatManeuverPrompt,
+  hasCurrentOrder,
+  createOrderChainControls,
+  buildChainListModel,
+} from "./order_chain_ui.js";
 import * as cardRoster from "./mgrs_card_roster.js";
 import { createMgrsMapLayer } from "./mgrs_map_layer.js";
 import * as symbolsLayer from "./mgrs_symbols_layer.js";
@@ -39,6 +50,9 @@ import {
   ensureCasevacState,
   setCasevacStaging,
   submitCasevacRequest,
+  enqueueChainedOrder,
+  cancelLastChainOrder,
+  clearUnitChain,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -1498,18 +1512,316 @@ export function initMgrsHud() {
     drawer.style.bottom = "";
   }
 
+
+  // ------------------------------------------------------------------ Цепочка приказов («следующий приказ»)
+  let radialQueueMode = false;
+  let chainControls = null;
+  let chainHintEl = null;
+  let chainControlsRaf = 0;
+
+  function scheduleChainControlsUpdate() {
+    if (typeof requestAnimationFrame !== "function") { updateOrderChainControls(); return; }
+    if (chainControlsRaf) return;
+    chainControlsRaf = requestAnimationFrame(() => { chainControlsRaf = 0; updateOrderChainControls(); });
+  }
+
+  function setRadialQueueMode(on) {
+    radialQueueMode = !!on;
+    document.body.classList.toggle("order-chain-queue-mode", radialQueueMode);
+    updateQueueHint();
+  }
+
+  function updateQueueHint() {
+    if (!chainHintEl) {
+      chainHintEl = document.createElement("div");
+      chainHintEl.className = "order-chain-queue-hint";
+      chainHintEl.setAttribute("data-chain-queue-hint", "");
+      chainHintEl.setAttribute("role", "status");
+      chainHintEl.textContent = "Следующий приказ";
+      chainHintEl.hidden = true;
+      document.body.appendChild(chainHintEl);
+    }
+    const show = radialQueueMode && !!(radial && radial.isOpen());
+    chainHintEl.hidden = !show;
+  }
+
+  function clearChainForNewOrder(unitId) {
+    const res = clearUnitChain(state, unitId);
+    invalidateQueuedRoutesCache(unitId);
+    return res;
+  }
+
+  /** Помечает приказ как манёвр, чтобы карточка показывала «Манёвр (Контакт)», а не тактическое действие. */
+  function markManeuverOrder(unit, actionId, mode) {
+    if (!unit) return;
+    if (!unit.order || typeof unit.order !== "object") {
+      unit.order = {
+        maneuverMode: mode || unit.maneuverMode || "contact",
+        tacticalAction: unit.tacticalAction ?? null,
+        fireTargetId: unit.fireTargetId ?? null,
+        halt: false,
+        issuedTurn: state.turn,
+        source: "player",
+      };
+    }
+    unit.order.maneuverOrder = true;
+    unit.order.maneuverMode = mode || unit.maneuverMode || "contact";
+    if (actionId) unit.order.radialActionId = actionId;
+  }
+
+  /** Звено цепочки типа move, исполненное движком, тоже помечается как манёвр (по entry.orderId). */
+  function stampManeuverFlagsFromChain() {
+    const orders = Array.isArray(state.orderQueue?.orders) ? state.orderQueue.orders : [];
+    if (!orders.length) return;
+    for (const u of state.units || []) {
+      const o = u && u.order;
+      if (!o || typeof o !== "object" || o.maneuverOrder || !o.orderId) continue;
+      const e = orders.find((x) => x && x.id === o.orderId);
+      const pl = e ? (e.order ?? e.payload) : null;
+      if (pl && pl.type === "move") {
+        o.maneuverOrder = true;
+        o.maneuverMode = pl.maneuverMode || o.maneuverMode || u.maneuverMode || "contact";
+      }
+    }
+  }
+
+  function handleQueuedRadialChoice(unit, actionId, item) {
+    const spec = chainSpecForRadialAction(actionId);
+    if (spec.kind === "unsupported") {
+      const msg = "«" + (item?.label || spec.labelRu || actionId) + "»: этот пункт нельзя поставить в цепочку приказов.";
+      showFlash(msg);
+      addLog("приказ", unit.name + ": " + msg);
+      return;
+    }
+    if (!checkCommsForOrder(unit).ok) return;
+    if (spec.kind === "move") {
+      state.pendingAction = { type: "move", queued: true, actionId, maneuverMode: spec.maneuverMode, label: item?.label || "Манёвр", unitId: unit.id };
+      setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[spec.maneuverMode], { queued: true }));
+      renderAll();
+      return;
+    }
+    if (spec.kind === "fire_target") {
+      selectUnit(unit.id);
+      toggleSheetExpanded(false);
+      state.pendingAction = { type: "fire_target", queued: true, unitId: unit.id };
+      setPrompt("Следующий приказ: " + (unit.shortName || unit.name) + " — выберите цель огня (тап по отряду РФ)");
+      renderAll();
+      return;
+    }
+    const res = enqueueChainAction(state, unit.id, actionId, {});
+    if (res.ok) {
+      addLog("приказ", unit.name + ": следующий приказ в цепочке — " + (res.entry?.labelRu || spec.labelRu) + ".");
+      showFlash("Следующий приказ добавлен в цепочку");
+    } else {
+      showFlash(res.reason || "Не удалось поставить следующий приказ");
+    }
+    syncActiveRouteForUnit(selectedUnit());
+    renderAll();
+  }
+
+  function queuedChainCount(unitId) {
+    const orders = Array.isArray(state.orderQueue?.orders) ? state.orderQueue.orders : [];
+    return orders.filter((o) => o && o.unitId === unitId && o.status === "queued" && (o.chain === true || o.trigger?.chain === true)).length;
+  }
+
+  function hqPanelOpen() {
+    const m = document.querySelector('.tp-modal[data-kind="reserves"]');
+    return !!(m && !m.hidden);
+  }
+
+  function chainUnitScreenBounds(unit, vp) {
+    const pt = vp.worldToScreen(unit.position.lat, unit.position.lon);
+    const rect = canvas && typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+    const zoom = Number(vp.zoom) || 15;
+    const size = Math.max(34, Math.min(46, Math.round(36 + (zoom - 13) * 2)));
+    const cx = pt.x + (rect.left || 0);
+    const cy = pt.y + (rect.top || 0);
+    const unitBox = { left: cx - size / 2, top: cy - size / 2, right: cx + size / 2, bottom: cy + size / 2 };
+    const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : [];
+    const alive = soldiers.filter((x) => x && x.alive !== false).length;
+    const baseName = unit.shortName || unit.name || unit.id || "";
+    const text = soldiers.length ? baseName + " (" + alive + "/" + soldiers.length + ")" : String(baseName);
+    let tw = text.length * 6.6;
+    try {
+      const ctx = canvas.getContext && canvas.getContext("2d");
+      if (ctx && typeof ctx.measureText === "function") {
+        ctx.save();
+        ctx.font = "600 11px system-ui, sans-serif";
+        tw = ctx.measureText(text).width;
+        ctx.restore();
+      }
+    } catch { /* оценка по длине */ }
+    const labelTop = cy + size * 0.46;
+    const labelBox = { left: cx - tw / 2 - 6, top: labelTop - 1, right: cx + tw / 2 + 6, bottom: labelTop + 17 };
+    return { x: cx, y: cy, unitBox, labelBox };
+  }
+
+  function ensureChainControls() {
+    if (chainControls || typeof document === "undefined") return chainControls;
+    chainControls = createOrderChainControls({
+      doc: document,
+      host: document.body,
+      onAdd: () => {
+        const unit = selectedUnit();
+        if (!unit || !checkControllable(unit)) return;
+        setRadialQueueMode(true);
+        const vp = mapLayer.getViewport();
+        const b = chainUnitScreenBounds(unit, vp);
+        if (!openRadialForUnit(unit.id, { x: b.x, y: b.y })) setRadialQueueMode(false);
+      },
+      onRemove: () => {
+        const unit = selectedUnit();
+        if (!unit || !checkControllable(unit)) return;
+        const res = cancelLastChainOrder(state, unit.id);
+        invalidateQueuedRoutesCache(unit.id);
+        if (res && res.ok) {
+          if (res.removed === "queued") addLog("приказ", unit.name + ": отменён последний приказ цепочки.");
+          else if (res.removed === "current") addLog("приказ", unit.name + ": текущий приказ отменён.");
+        } else if (res && res.reason) {
+          showFlash(res.reason);
+        }
+        if (state.selectedUnitId !== unit.id) state.selectedUnitId = unit.id;
+        syncActiveRouteForUnit(unit);
+        renderAll();
+      },
+    });
+    chainControls.el.style.position = "fixed";
+    return chainControls;
+  }
+
+  function updateOrderChainControls() {
+    const ctl = ensureChainControls();
+    if (!ctl) return;
+    updateQueueHint();
+    const unit = selectedUnit();
+    const picking = !!(state.pendingAction || casevacPickKind || (coaIstarUi && coaIstarUi.isPicking && coaIstarUi.isPicking()) || tacticalPanels?.isMapPickActive?.());
+    const menuOpen = !!(menuMdmpUi && menuMdmpUi.isOpen && menuMdmpUi.isOpen());
+    if (!unit || !checkControllable(unit) || !unit.position || picking || state.sheetExpanded || hqPanelOpen() || menuOpen) {
+      ctl.hide();
+      return;
+    }
+    const vp = mapLayer.getViewport();
+    const b = chainUnitScreenBounds(unit, vp);
+    const rect = canvas.getBoundingClientRect();
+    ctl.update({
+      x: b.x,
+      y: b.y,
+      visible: true,
+      canRemove: hasCurrentOrder(unit) || queuedChainCount(unit.id) > 0,
+      unitBox: b.unitBox,
+      labelBox: b.labelBox,
+      viewport: { left: rect.left, top: rect.top, width: rect.width || window.innerWidth, height: rect.height || window.innerHeight },
+    });
+  }
+
+  function enqueueBuilderMove(unit, target, trigger) {
+    if (!checkCommsForOrder(unit).ok) return;
+    const tr = trigger && typeof trigger === "object" ? trigger : { type: trigger || "on_turn" };
+    if (tr.type === "after_previous") {
+      const res = enqueueChainedOrder(state, unit.id, { type: "move", waypoints: [target], maneuverMode: unit.maneuverMode || "contact" }, { labelRu: "Маршрут" });
+      invalidateQueuedRoutesCache(unit.id);
+      if (res.ok) addLog("приказ", unit.name + ": маршрут к новой точке поставлен в цепочку (после предыдущего).");
+      else showFlash(res.reason || "Приказ не поставлен в очередь");
+      return;
+    }
+    const q = ensureStateOrderQueue(state);
+    const triggerObj = { ...tr };
+    if (triggerObj.type === "on_turn" && !Number.isInteger(triggerObj.turn)) triggerObj.turn = (Number.isInteger(state.turn) ? state.turn : 0) + 1;
+    const res = enqueueOrder(q, { unitId: unit.id, side: unit.side ?? null, order: { type: "move", waypoints: [{ lat: target.lat, lon: target.lon, mgrs: target.mgrs }], maneuverMode: unit.maneuverMode || "contact" }, trigger: triggerObj, labelRu: "Маршрут" }, { turn: state.turn, state, unit });
+    if (res.ok) addLog("приказ", res.reason || (unit.name + ": маршрут к новой точке поставлен в очередь."));
+    else showFlash(res.reason || "Приказ не поставлен в очередь");
+  }
+
+  function renderChainListSection(unit) {
+    const host = q("details");
+    if (!host) return;
+    host.querySelector('[data-ux="orderChain"]')?.remove();
+    if (!unit || !checkControllable(unit)) return;
+    const items = buildChainListModel(state, unit.id);
+    const sec = document.createElement("section");
+    sec.className = "order-chain-list";
+    sec.setAttribute("data-ux", "orderChain");
+    const title = document.createElement("h4");
+    title.className = "order-chain-list-title";
+    title.textContent = "Цепочка приказов";
+    sec.appendChild(title);
+    const ol = document.createElement("ol");
+    ol.className = "order-chain-list-items";
+    ol.setAttribute("data-chain-list", "");
+    if (!items.length) {
+      const li = document.createElement("li");
+      li.className = "order-chain-list-empty";
+      li.textContent = "Приказов нет";
+      ol.appendChild(li);
+    }
+    for (const it of items) {
+      const li = document.createElement("li");
+      li.className = "order-chain-list-item" + (it.current ? " is-current" : "");
+      li.setAttribute("data-chain-stage", String(it.stage));
+      const stage = document.createElement("span");
+      stage.className = "order-chain-list-stage";
+      stage.textContent = String(it.stage);
+      const txt = document.createElement("span");
+      txt.className = "order-chain-list-txt";
+      const strong = document.createElement("strong");
+      strong.textContent = (it.current ? "Сейчас: " : "") + it.labelRu;
+      const small = document.createElement("small");
+      const parts = [];
+      if (it.endMgrs) parts.push(it.endMgrs);
+      if (Number.isFinite(it.etaMinutes)) parts.push("ETA ≈ " + Math.round(it.etaMinutes) + " мин" + (Number.isFinite(it.etaTurns) ? " (" + it.etaTurns + " ход.)" : ""));
+      small.textContent = parts.join(" · ");
+      txt.appendChild(strong);
+      if (parts.length) txt.appendChild(small);
+      li.appendChild(stage);
+      li.appendChild(txt);
+      ol.appendChild(li);
+    }
+    sec.appendChild(ol);
+    const page = host.querySelector('[data-sheet-page="orders"]');
+    if (page) page.prepend(sec);
+    else host.appendChild(sec);
+  }
+
+  function queuedRoutesForSelection(unit) {
+    if (!unit || !checkControllable(unit)) return [];
+    try { return buildQueuedRoutesForLayer(state, unit.id); } catch { return []; }
+  }
+
+  function syncQueuedRoutesForUnit(unit) {
+    if (typeof mapLayer.setQueuedRoutes !== "function") return [];
+    const queued = queuedRoutesForSelection(unit);
+    mapLayer.setQueuedRoutes(queued);
+    return queued;
+  }
+
   function syncActiveRouteForUnit(unit) {
     if (!unit) {
       state.routePreview = null;
       mapLayer.setActiveRoute(null);
+      syncQueuedRoutesForUnit(null);
+      scheduleChainControlsUpdate();
       return;
     }
     const pts = routePointsOf(unit.route);
     if (!pts || pts.length < 2) {
       state.routePreview = null;
-      mapLayer.setActiveRoute(null);
+      const queued = syncQueuedRoutesForUnit(unit);
+      if (queued.length) {
+        mapLayer.setActiveRoute(null, {
+          side: unit.side,
+          turnContext: {
+            turnDurationMin: Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : 10,
+            maneuverMode: unit.maneuverMode || "contact",
+            groundState: state.groundState || state.ground || undefined,
+          },
+        });
+      } else {
+        mapLayer.setActiveRoute(null);
+      }
+      scheduleChainControlsUpdate();
       return;
     }
+    syncQueuedRoutesForUnit(unit);
     state.routePreview = { points: pts, endpoint: pts[pts.length - 1] };
     const modeShort = MANEUVER_MODE_SHORT_RU[unit.maneuverMode || "contact"] || "Контакт";
     const etaMin = Number.isFinite(Number(unit.etaMin)) ? Number(unit.etaMin) : (unit.route?.etaMin ?? null);
@@ -1531,6 +1843,7 @@ export function initMgrsHud() {
         groundState: state.groundState || state.ground || undefined,
       },
     });
+    scheduleChainControlsUpdate();
   }
 
 
@@ -1712,6 +2025,7 @@ export function initMgrsHud() {
     sheetEl.dataset.side = unit.side;
     sheetEl.classList.toggle("expanded", !!state.sheetExpanded);
 
+    stampManeuverFlagsFromChain();
     const summary = cardRoster.renderUnitCardSummary(unit, state);
     q("sym").innerHTML = summary.symbolHtml;
     q("name").textContent = summary.name;
@@ -1808,6 +2122,7 @@ export function initMgrsHud() {
       renderOrderQueueSection(unit);
       renderCasevacShuttleStatus(unit);
       layoutSheetPages(unit);
+      renderChainListSection(unit);
       // Единая «Готовн.»: шкала «Готовность» в «5 шкал» показывает то же значение, что и полоса карточки.
       const readyVal = summary && summary.metrics ? summary.metrics.readinessPct : null;
       const ueReady = q("details")?.querySelector('[data-ue-scale="readiness"]');
@@ -1898,7 +2213,20 @@ export function initMgrsHud() {
       const trigger = orderQueueUi.trigger === "on_turn"
         ? { type: "on_turn", turn: Number.isInteger(turnVal) ? turnVal : nextTurn }
         : { type: orderQueueUi.trigger };
-      const res = enqueueTacticalOrderForUnit(state, unit.id, { type: orderQueueUi.type, trigger });
+      if (orderQueueUi.type === "move") {
+        toggleSheetExpanded(false);
+        state.pendingAction = { type: "move", queueBuilder: true, unitId: unit.id, trigger };
+        setPrompt((unit.shortName || unit.name) + ": Маршрут в очередь — коснитесь новой точки на карте");
+        renderAll();
+        return;
+      }
+      let res;
+      if (trigger.type === "after_previous") {
+        res = enqueueChainedOrder(state, unit.id, queuePayloadFor(unit, orderQueueUi.type), { labelRu: TACTICAL_QUEUE_ORDER_TYPES.find((o) => o.id === orderQueueUi.type)?.labelRu || orderQueueUi.type });
+        invalidateQueuedRoutesCache(unit.id);
+      } else {
+        res = enqueueTacticalOrderForUnit(state, unit.id, { type: orderQueueUi.type, trigger });
+      }
       if (res.ok) addLog("приказ", res.reason || (unit.name + ": приказ поставлен в очередь."));
       else showFlash(res.reason || "Приказ не поставлен в очередь");
       renderAll();
@@ -2145,6 +2473,7 @@ export function initMgrsHud() {
   function toggleSheetExpanded(force) {
     state.sheetExpanded = typeof force === "boolean" ? force : !state.sheetExpanded;
     renderUnitSheet();
+    scheduleChainControlsUpdate();
   }
 
   function defaultBearingForUnit(unit) {
@@ -2242,6 +2571,9 @@ export function initMgrsHud() {
     if (!unit || !checkControllable(unit)) return null;
     if (action !== null && !TACTICAL_ACTIONS.includes(action)) return null;
     unit.tacticalAction = action;
+    if (unit.order && typeof unit.order === "object" && unit.order.maneuverOrder) {
+      unit.order.maneuverOrder = false;
+    }
     if (action === null) {
       if (unit.order && typeof unit.order === "object") unit.order.tacticalAction = null;
       if (!unit.route && !unit.fireTargetId) unit.order = null;
@@ -2372,9 +2704,15 @@ export function initMgrsHud() {
     onAction(item, u) {
       const actionId = typeof item === "string" ? item : (item?.id || "");
       const unit = u || selectedUnit();
+      const queued = radialQueueMode;
+      setRadialQueueMode(false);
       if (!unit) return;
       if (!checkControllable(unit)) {
         showFlash("Управление отрядами РФ запрещено");
+        return;
+      }
+      if (queued) {
+        handleQueuedRadialChoice(unit, actionId, item);
         return;
       }
       if (WAVE_C_PENDING_ACTIONS[actionId]) {
@@ -2388,6 +2726,8 @@ export function initMgrsHud() {
         return;
       }
       if (actionId === "unit_cancel") {
+        clearUnitChain(state, unit.id);
+        invalidateQueuedRoutesCache(unit.id);
         unit.tacticalAction = null;
         unit.route = null;
         unit.etaMin = null;
@@ -2405,10 +2745,12 @@ export function initMgrsHud() {
         return;
       }
       if (actionId === "unit_front") {
+        clearChainForNewOrder(unit.id);
         beginObservationOrientation(unit.id);
         return;
       }
       if (actionId === "fire_jfs" || actionId === "fire_smoke" || actionId === "def_dig" || actionId === "def_mines" || actionId === "def_breach") {
+        clearChainForNewOrder(unit.id);
         handleWaveCAction(unit.id, actionId);
         return;
       }
@@ -2424,17 +2766,20 @@ export function initMgrsHud() {
         const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
         if (tactical) setUnitTacticalAction(unit.id, tactical);
         state.pendingAction = { type: "move", actionId, maneuverMode: modeFromRadial, label: item?.label || "Манёвр", unitId: unit.id };
-        setPrompt(`${item?.prompt || "Выберите точку маршрута"} (${MANEUVER_MODE_SHORT_RU[modeFromRadial]}) — коснитесь карты`);
+        markManeuverOrder(unit, actionId, modeFromRadial);
+        setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[modeFromRadial], { queued: false }));
         renderAll();
         return;
       }
       const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
       if (tactical === "ambush") {
+        clearChainForNewOrder(unit.id);
         setUnitTacticalAction(unit.id, "ambush", { promptOrient: true });
         addLog("приказ", `${unit.name}: ${item?.label || actionId} → Засада (выберите направление на карте).`);
         return;
       }
       if (tactical) {
+        clearChainForNewOrder(unit.id);
         setUnitTacticalAction(unit.id, tactical);
         addLog("приказ", `${unit.name}: ${item?.label || actionId} → ${TACTICAL_ACTION_LABELS_RU[tactical]}`);
         renderAll();
@@ -2442,7 +2787,7 @@ export function initMgrsHud() {
       }
       addLog("приказ", `${unit.name}: ${item?.label || actionId}`);
     },
-    onClose() {},
+    onClose() { setRadialQueueMode(false); },
   });
 
   // Следим за перерисовкой внешнего кольца радиального меню для пометки пунктов Волны C.
@@ -2544,6 +2889,8 @@ export function initMgrsHud() {
     lastRadialOpenPos = { x: pt.x, y: pt.y };
     radial.open(unit, pt.x, pt.y);
     annotateWaveCRadialItems();
+    updateQueueHint();
+    scheduleChainControlsUpdate();
     return true;
   }
 
@@ -2572,7 +2919,22 @@ export function initMgrsHud() {
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
         const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         const enemyHit = hitUnits.find((h) => h.unit && !checkControllable(h.unit));
+        if (shooter && enemyHit && state.pendingAction.queued) {
+          if (checkCommsForOrder(shooter).ok) {
+            const res = enqueueChainAction(state, shooter.id, "fire_target", { fireTargetId: enemyHit.unit.id });
+            if (res.ok) {
+              addLog("приказ", `${shooter.name}: следующий приказ в цепочке — огонь по ${enemyHit.unit.shortName || enemyHit.unit.name}.`);
+              showFlash("Следующий приказ добавлен в цепочку");
+            } else showFlash(res.reason || "Не удалось поставить следующий приказ");
+          }
+          state.pendingAction = null;
+          setPrompt(null);
+          syncActiveRouteForUnit(selectedUnit());
+          renderAll();
+          return;
+        }
         if (shooter && enemyHit) {
+          clearChainForNewOrder(shooter.id);
           const res = setFireTarget(shooter.id, enemyHit.unit.id);
           if (res.ok) showFlash(`Цель огня: ${enemyHit.unit.shortName || enemyHit.unit.name}`);
           else showFlash(res.error || "Не удалось назначить цель");
@@ -2632,16 +2994,48 @@ export function initMgrsHud() {
       }
 
       if (state.pendingAction && state.pendingAction.type === "move") {
-        const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
-        const mode = state.pendingAction.maneuverMode || unit?.maneuverMode || "contact";
+        const pending = state.pendingAction;
+        const unit = state.units.find((u) => u.id === pending.unitId) || selectedUnit();
+        const mode = pending.maneuverMode || unit?.maneuverMode || "contact";
+        const target = { lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs };
+        if (pending.queued && unit) {
+          if (checkCommsForOrder(unit).ok) {
+            const res = enqueueChainMove(state, unit.id, pending.actionId, target);
+            if (res.ok) {
+              addLog("приказ", `${unit.name}: следующий приказ в цепочке — ${res.entry?.labelRu || "маршрут"}.`);
+              showFlash("Следующий приказ добавлен в цепочку");
+            } else {
+              showFlash(res.reason || "Не удалось поставить следующий приказ");
+            }
+          }
+          state.pendingAction = null;
+          setPrompt(null);
+          syncActiveRouteForUnit(selectedUnit());
+          renderAll();
+          return;
+        }
+        if (pending.queueBuilder && unit) {
+          enqueueBuilderMove(unit, target, pending.trigger);
+          state.pendingAction = null;
+          setPrompt(null);
+          syncActiveRouteForUnit(selectedUnit());
+          renderAll();
+          return;
+        }
         if (unit) {
-          const ok = setUnitRoute(unit.id, [{ lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs }], { maneuverMode: mode });
+          const ok = setUnitRoute(unit.id, [target], { maneuverMode: mode });
+          if (ok) {
+            clearChainForNewOrder(unit.id);
+            markManeuverOrder(unit, pending.actionId || null, mode);
+          }
           if (ok && unit.etaMin != null) {
             showFlash(`Маршрут (${MANEUVER_MODE_SHORT_RU[mode]}): ETA ≈ ${Math.round(unit.etaMin)} мин`);
           }
         }
         state.pendingAction = null;
         setPrompt(null);
+        syncActiveRouteForUnit(selectedUnit());
+        renderAll();
         return;
       }
 
@@ -2705,6 +3099,7 @@ export function initMgrsHud() {
     },
     onViewportChange(vp) {
       tacticalPanels?.onViewportChanged();
+      scheduleChainControlsUpdate();
       if (zoomValEl) zoomValEl.textContent = formatZoomLabel(vp.zoom);
       cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
     },
@@ -2774,6 +3169,7 @@ export function initMgrsHud() {
     syncRound2MapOverlays();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
+    scheduleChainControlsUpdate();
   }
 
   // Предходовая сводка (Pre-turn summary)
