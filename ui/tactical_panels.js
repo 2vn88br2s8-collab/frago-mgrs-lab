@@ -313,13 +313,26 @@ export function buildOobInput(state = {}) {
   }));
   const contacts = [];
   const seen = new Set();
+  const TECH_CONTACT_ID_RE = /(?:^|\b)C-(?:zsu|rf|blue|red)-\d+|contact[_-]\d+/i;
+  const formatContactLabel = (c, real, idx) => {
+    const level = c.contactLevel ?? "detected";
+    if (level === "identified" && (real?.shortName || real?.name)) return real.shortName || real.name;
+    const rawLabel = typeof c.labelRu === "string" ? c.labelRu.trim() : "";
+    if (rawLabel && !TECH_CONTACT_ID_RE.test(rawLabel)) return rawLabel;
+    if (level === "classified") {
+      return c.unitClassRu ? `${c.unitClassRu} #${idx + 1}` : `Контакт #${idx + 1} (класс.)`;
+    }
+    if (level === "suspected") return `Подозр. контакт #${idx + 1}`;
+    return `Контакт #${idx + 1}`;
+  };
   for (const c of state.intelView?.enemyContacts || []) {
     if (!c || c.stale) continue;
     const id = String(c.unitId || c.contactId || c.id || "");
     const position = c.estimatedPosition || c.position;
     if (!position) continue;
     const real = units.find((u) => u.id === (c.unitId || c.id));
-    contacts.push({ id: id || "contact_" + contacts.length, labelRu: real?.shortName || real?.name || c.labelRu || ("Контакт " + id), side: "red", position, contactLevel: c.contactLevel ?? "detected" });
+    const labelRu = formatContactLabel(c, real, contacts.length);
+    contacts.push({ id: id || "contact_" + contacts.length, labelRu, side: "red", position, contactLevel: c.contactLevel ?? "detected" });
     if (c.unitId) seen.add(c.unitId);
   }
   if (!state.fowEnabled) {
@@ -594,12 +607,14 @@ export function mountTacticalPanels(deps) {
     const data = { ...buildTacticalOverlayGeometry(state, { replay: !!replay }), ruler: flags.ruler ? ruler : null };
     try {
       if (flags.elevation) {
-        const b = viewportBoundsUtm();
-        const g = b ? awaitlessElevation(b) : null;
-        // цвет ячейки передаётся в слой карты под именем tint
-        data.elevationGrid = g ? { ...g, cells: g.cells.map((c) => ({ x: c.x, y: c.y, tint: c.colorHex })) } : null;
-      } else data.elevationGrid = null;
-    } catch { data.elevationGrid = null; }
+        const b = viewportBoundsUtm(0);
+        data.elevationGrid = null;
+        data.elevationBounds = b;
+      } else {
+        data.elevationGrid = null;
+        data.elevationBounds = null;
+      }
+    } catch { data.elevationGrid = null; data.elevationBounds = null; }
     try {
       if (flags.losField) {
         const o = currentLosObserver();
@@ -607,6 +622,42 @@ export function mountTacticalPanels(deps) {
       } else data.losField = null;
     } catch { data.losField = null; }
     mapLayer.setTacticalOverlayData(data);
+    updateElevationLegend();
+  }
+
+  function updateElevationLegend() {
+    const leg = doc.getElementById("ttElevLegend");
+    if (!leg) return;
+    if (!flags.elevation) {
+      leg.hidden = true;
+      return;
+    }
+    let stats = typeof mapLayer.getElevationStats === "function" ? mapLayer.getElevationStats() : null;
+    if (!stats) {
+      const b = viewportBoundsUtm(0);
+      if (b) {
+        try {
+          const f = sampleElevationField({ minEasting: b.minX, maxEasting: b.maxX, minNorthing: b.minY, maxNorthing: b.maxY, zone: 36 }, { cols: 24, rows: 24 });
+          stats = { minM: f.minM, maxM: f.maxM };
+        } catch { stats = null; }
+      }
+    }
+    const bar = leg.querySelector('[data-tt="elevBar"]');
+    if (bar && !bar.dataset.stopsReady) {
+      const stops = HYPSOMETRY_LEGEND_STOPS.map((s) => `${s.css} ${Math.round(s.t * 100)}%`).join(", ");
+      bar.style.background = `linear-gradient(90deg, ${stops})`;
+      bar.dataset.stopsReady = "1";
+    }
+    const minEl = leg.querySelector('[data-tt="elevMin"]');
+    const maxEl = leg.querySelector('[data-tt="elevMax"]');
+    if (stats && Number.isFinite(stats.minM) && Number.isFinite(stats.maxM)) {
+      if (minEl) minEl.textContent = `${Math.round(stats.minM)} м`;
+      if (maxEl) maxEl.textContent = `${Math.round(stats.maxM)} м`;
+    } else {
+      if (minEl) minEl.textContent = "— м";
+      if (maxEl) maxEl.textContent = "— м";
+    }
+    leg.hidden = false;
   }
 
   // импорты вычислений — лениво через уже импортированный модуль
@@ -1166,7 +1217,7 @@ export function mountTacticalPanels(deps) {
   function openReserves() {
     const hq = ensureHigherHqState(state);
     const m = buildReservePanelModel(hq);
-    const body = showModal("reserves", "Резерв и штаб", `
+    const body = showModal("reserves", "Штаб · HQ", `
       <div class="tp-res" data-tp="reserves">
         <div class="tp-section-title">Резерв батальона <small>связь КП батальона: ${m.battalionCommsOk ? "есть" : "нет"}</small></div>
         <div class="tp-res-list">
@@ -1273,3 +1324,4 @@ export function mountTacticalPanels(deps) {
 }
 
 import * as overlaysMod from "../src/tactical_overlays.js";
+import { HYPSOMETRY_LEGEND_STOPS, sampleElevationField } from "../src/hypsometry_relief.js";

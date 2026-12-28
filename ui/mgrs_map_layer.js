@@ -21,6 +21,7 @@ import { getEngineeringView } from "../src/engineering.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
 import { drawCasevacOverlay } from "./mgrs_casevac_overlay.js";
 import { drawCoaFscmOverlay, drawIstarOverlay } from "./mgrs_coa_istar_overlay.js";
+import { sampleElevationField, renderSwissReliefPixels, extractContours } from "../src/hypsometry_relief.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -2086,18 +2087,166 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return s && Number.isFinite(s.x) && Number.isFinite(s.y) ? s : null;
   }
 
+  const reliefCache = {
+    key: null,
+    bounds: null,
+    field: null,
+    surface: null,
+    contours: null,
+  };
+
+  function currentViewportUtmBounds() {
+    if (width <= 0 || height <= 0) return null;
+    const corners = [
+      screenToWorld(0, 0),
+      screenToWorld(width, 0),
+      screenToWorld(width, height),
+      screenToWorld(0, height),
+    ];
+    const es = [];
+    const ns = [];
+    for (const c of corners) {
+      if (!c) continue;
+      const e = c.eastingM ?? c.utm?.eastingM;
+      const n = c.northingM ?? c.utm?.northingM;
+      if (Number.isFinite(e) && Number.isFinite(n)) { es.push(e); ns.push(n); }
+    }
+    if (!es.length || !ns.length) return null;
+    return {
+      minEasting: Math.min(...es),
+      maxEasting: Math.max(...es),
+      minNorthing: Math.min(...ns),
+      maxNorthing: Math.max(...ns),
+      zone: 36,
+    };
+  }
+
+  function makeOffscreenSurface(rw, rh, rgba) {
+    let surf = null;
+    if (typeof OffscreenCanvas !== "undefined") {
+      try { surf = new OffscreenCanvas(rw, rh); } catch { surf = null; }
+    }
+    if (!surf && typeof document !== "undefined" && typeof document.createElement === "function") {
+      surf = document.createElement("canvas");
+      surf.width = rw;
+      surf.height = rh;
+    }
+    if (!surf || typeof surf.getContext !== "function") return null;
+    const octx = surf.getContext("2d");
+    if (!octx || typeof octx.createImageData !== "function") return null;
+    const img = octx.createImageData(rw, rh);
+    img.data.set(rgba);
+    octx.putImageData(img, 0, 0);
+    return surf;
+  }
+
+  function ensureSwissReliefCache() {
+    const b = currentViewportUtmBounds();
+    if (!b) return null;
+    const rw = Math.min(240, Math.max(96, Math.round(width / 3)));
+    const rh = Math.min(240, Math.max(96, Math.round(height / 3)));
+    const q = (v) => Math.round(v / 10) * 10;
+    const zKey = Math.round(zoom * 4) / 4;
+    const key = [q(b.minEasting), q(b.maxEasting), q(b.minNorthing), q(b.maxNorthing), zKey, rw, rh].join(":");
+    if (reliefCache.key === key && reliefCache.field) return reliefCache;
+    const field = sampleElevationField(b, { cols: 64, rows: 64 });
+    const rgba = renderSwissReliefPixels(field, { width: rw, height: rh, alpha: 148 });
+    const surface = makeOffscreenSurface(rw, rh, rgba);
+    const contours = extractContours(field, { zoom });
+    reliefCache.key = key;
+    reliefCache.bounds = field.bounds;
+    reliefCache.field = field;
+    reliefCache.surface = surface;
+    reliefCache.contours = contours;
+    return reliefCache;
+  }
+
   function drawElevationLayer() {
-    const g = tacticalData.elevationGrid;
-    if (!tacticalFlags.elevation || !g || !Array.isArray(g.cells)) return;
-    const size = Math.max(1, g.stepM * pxPerMeter()) + 0.6;
+    if (!tacticalFlags.elevation) return;
+    const cached = ensureSwissReliefCache();
+    if (!cached || !cached.bounds) return;
+    const b = cached.bounds;
+    const tl = utmToScreen(b.minEasting, b.maxNorthing);
+    const tr = utmToScreen(b.maxEasting, b.maxNorthing);
+    const br = utmToScreen(b.maxEasting, b.minNorthing);
+    const bl = utmToScreen(b.minEasting, b.minNorthing);
+    if (!Number.isFinite(tl.x) || !Number.isFinite(br.x)) return;
+
     ctx.save();
-    ctx.globalAlpha = 0.38;
-    for (const c of g.cells) {
-      const s = utmToScreen(c.x, c.y);
-      if (!Number.isFinite(s.x)) continue;
-      if (s.x < -size || s.y < -size || s.x > width + size || s.y > height + size) continue;
-      ctx.fillStyle = c.tint || "#66a83e";
-      ctx.fillRect(s.x - size / 2, s.y - size / 2, size, size);
+    if (cached.surface && typeof ctx.drawImage === "function") {
+      const prevSmooth = ctx.imageSmoothingEnabled;
+      ctx.imageSmoothingEnabled = true;
+      const dx = Math.min(tl.x, bl.x);
+      const dy = Math.min(tl.y, tr.y);
+      const dw = Math.max(tr.x, br.x) - dx;
+      const dh = Math.max(bl.y, br.y) - dy;
+      if (dw > 1 && dh > 1) {
+        ctx.drawImage(cached.surface, dx, dy, dw, dh);
+      }
+      ctx.imageSmoothingEnabled = prevSmooth;
+    }
+
+    // Билинейная проекция нормализованных (u, v) в координаты экрана по углам кэша
+    const uvToScreen = (u, v) => {
+      const topX = tl.x + (tr.x - tl.x) * u;
+      const topY = tl.y + (tr.y - tl.y) * u;
+      const botX = bl.x + (br.x - bl.x) * u;
+      const botY = bl.y + (br.y - bl.y) * u;
+      return { x: topX + (botX - topX) * v, y: topY + (botY - topY) * v };
+    };
+
+    const contourSet = cached.contours?.contours;
+    if (Array.isArray(contourSet) && contourSet.length) {
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      // Тонкие обычные горизонтали
+      ctx.beginPath();
+      for (const c of contourSet) {
+        if (c.isMajor) continue;
+        for (const seg of c.segments) {
+          const p1 = uvToScreen(seg[0], seg[1]);
+          const p2 = uvToScreen(seg[2], seg[3]);
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+        }
+      }
+      ctx.strokeStyle = "rgba(42, 30, 18, 0.34)";
+      ctx.lineWidth = 0.8;
+      ctx.stroke();
+
+      // Жирные индексные горизонтали
+      ctx.beginPath();
+      for (const c of contourSet) {
+        if (!c.isMajor) continue;
+        for (const seg of c.segments) {
+          const p1 = uvToScreen(seg[0], seg[1]);
+          const p2 = uvToScreen(seg[2], seg[3]);
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+        }
+      }
+      ctx.strokeStyle = "rgba(30, 20, 10, 0.65)";
+      ctx.lineWidth = 1.45;
+      ctx.stroke();
+
+      // Читаемые подписи индексных горизонталей в метрах
+      if (typeof ctx.fillText === "function") {
+        ctx.font = "700 10.5px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (const c of contourSet) {
+          if (!c.isMajor || !Array.isArray(c.labels)) continue;
+          for (const lbl of c.labels) {
+            const pt = uvToScreen(lbl.u, lbl.v);
+            if (pt.x < 20 || pt.y < 20 || pt.x > width - 20 || pt.y > height - 20) continue;
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = "rgba(248, 250, 252, 0.85)";
+            ctx.strokeText(lbl.text, pt.x, pt.y);
+            ctx.fillStyle = "rgba(24, 18, 12, 0.94)";
+            ctx.fillText(lbl.text, pt.x, pt.y);
+          }
+        }
+      }
     }
     ctx.restore();
   }
@@ -2798,6 +2947,17 @@ export function createMgrsMapLayer(canvas, options = {}) {
     getFloatingBadgeRects() { return floatingBadgeRects.map((r) => ({ ...r })); },
     getRound2DrawStats() { return { coa: round2DrawStats.coa, istar: round2DrawStats.istar, casevac: round2DrawStats.casevac }; },
     getViewport,
+    getElevationStats() {
+      const cached = tacticalFlags.elevation ? ensureSwissReliefCache() : reliefCache;
+      if (!cached || !cached.field) return null;
+      return {
+        minM: cached.field.minM,
+        maxM: cached.field.maxM,
+        spanM: cached.field.spanM,
+        minorStepM: cached.contours?.minorStepM ?? null,
+        majorStepM: cached.contours?.majorStepM ?? null,
+      };
+    },
     getVisibleUnits() { return visibleUnitsOf(lastState); },
     distanceBetween(a, b) { return distanceMeters(a, b); },
     destroy() {

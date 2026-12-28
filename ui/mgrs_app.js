@@ -1185,7 +1185,10 @@ export function initMgrsHud() {
     flashEl.style.display = "block";
     if (flashTimer) clearTimeout(flashTimer);
     flashTimer = setTimeout(() => {
-      if (flashEl) flashEl.style.display = "none";
+      if (flashEl) {
+        flashEl.textContent = "";
+        flashEl.style.display = "none";
+      }
     }, 2600);
   }
 
@@ -1629,7 +1632,7 @@ export function initMgrsHud() {
         + (ammo != null ? " · БК <b>" + esc(String(ammo)) + (mag != null ? "/" + esc(String(mag)) : "") + "</b>" : "") + "</div>";
     }).join("");
     ammoBox.innerHTML = "<h4>Вооружение и боекомплект</h4>"
-      + "<div class=\"mgrs-meta-line\">БК отряда: <b>" + pct(unit?.ammoPct) + "</b> · Топливо: <b>" + (unit?.fuelPct == null ? "н/д" : pct(unit.fuelPct)) + "</b></div>"
+      + "<div class=\"mgrs-meta-line\">БК отряда: <b>" + pct(unit?.ammoPct) + "</b>" + (unit?.fuelPct == null ? "" : " · Топливо: <b>" + pct(unit.fuelPct) + "</b>") + "</div>"
       + (rows || "<div class=\"muted\">Нет данных о вооружении</div>");
     pAmmo.appendChild(ammoBox);
     grid.remove();
@@ -2843,8 +2846,6 @@ export function initMgrsHud() {
     <button type="button" role="menuitem" class="tt-burger-item mci-launch tt-menu-entry" data-tt="mainMenuBtn" data-mmd-launch="1">Меню</button>
     <button type="button" role="menuitem" class="tt-burger-item tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">Быстрый бой</button>
     <button type="button" role="menuitem" class="tt-burger-item mci-launch" data-tt="coaIstarBtn" data-mci-launch="1">COA / ISTAR</button>
-    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="reserves">Штаб</button>
-    <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="oob">Состав сил (OOB)</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="ovt">ОВТ</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="save">Сохранить бой</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="replay">Повтор боя</button>
@@ -2900,6 +2901,20 @@ export function initMgrsHud() {
 
   q("cyclePrev")?.addEventListener("click", () => { closeCyclerList(); cycleFriendlyUnit(-1); });
   q("cycleNext")?.addEventListener("click", () => { closeCyclerList(); cycleFriendlyUnit(1); });
+  q("cyclerOob")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeCyclerList();
+    setBurgerMenu(false);
+    if (openDrawer) setDrawer(null);
+    tacticalPanels?.openOob();
+  });
+  q("hqEdgeTab")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    closeCyclerList();
+    setBurgerMenu(false);
+    if (openDrawer) setDrawer(null);
+    tacticalPanels?.openReserves();
+  });
   q("cycleLabel")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleCyclerList(); });
   document.addEventListener("pointerdown", (ev) => {
     if (!cyclerListOpen) return;
@@ -3967,7 +3982,7 @@ export function initMgrsHud() {
     function buildHq() {
       if (modal.dataset.kind !== "reserves" || modal.hidden) return;
       const hqTitle = modal.querySelector('[data-tp="modalTitle"]');
-      if (hqTitle && hqTitle.textContent !== "Штаб") hqTitle.textContent = "Штаб";
+      if (hqTitle && hqTitle.textContent !== "Штаб · HQ") hqTitle.textContent = "Штаб · HQ";
       if (body.querySelector(":scope > .hq-swipe")) { placePanes(); syncPick(); return; }
       const res = body.querySelector('[data-tp="reserves"]');
       if (!res) return;
@@ -4139,6 +4154,35 @@ export function initMgrsHud() {
       }
     });
     panelObs.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
+
+    // Свайп от правого края экрана открывает шторку «Штаб · HQ»; свайп вправо закрывает её.
+    let edgeSwipe = null;
+    document.addEventListener("touchstart", (ev) => {
+      if (!ev.touches || ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const hqOpen = modal.dataset.kind === "reserves" && !modal.hidden;
+      if (!hqOpen && t.clientX >= window.innerWidth - 26 && modal.hidden) {
+        edgeSwipe = { mode: "open", x: t.clientX, y: t.clientY };
+      } else if (hqOpen && modal.contains(ev.target)) {
+        const pages = body.querySelector(".hq-pages");
+        const inHead = !!ev.target.closest?.(".tt-drawer-head");
+        if (inHead || !pages || pages.scrollLeft <= 2) {
+          edgeSwipe = { mode: "close", x: t.clientX, y: t.clientY };
+        }
+      }
+    }, { passive: true });
+    document.addEventListener("touchend", (ev) => {
+      if (!edgeSwipe || !ev.changedTouches || !ev.changedTouches.length) { edgeSwipe = null; return; }
+      const t = ev.changedTouches[0];
+      const dx = t.clientX - edgeSwipe.x;
+      const dy = Math.abs(t.clientY - edgeSwipe.y);
+      if (edgeSwipe.mode === "open" && dx <= -42 && Math.abs(dx) > dy * 1.3) {
+        openHq(hqTab || "reserve");
+      } else if (edgeSwipe.mode === "close" && dx >= 60 && Math.abs(dx) > dy * 1.4) {
+        tacticalPanels?.closeModal?.();
+      }
+      edgeSwipe = null;
+    }, { passive: true });
   })();
 
   window.__MGRS_APP__ = api;
