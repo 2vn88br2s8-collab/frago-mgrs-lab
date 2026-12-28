@@ -15,7 +15,7 @@ export const ORDER_CHAIN_UI_VERSION = "1.0.0";
 export const CHAIN_RADIAL_TO_TACTICAL_ACTION = Object.freeze({
   maneuver_assault: "assault",
   maneuver_withdraw: "withdraw",
-  maneuver_contact: "recon",
+  maneuver_contact: "advance_to_contact",
   fire_target: "attack_by_fire",
   fire_prep: "support_by_fire",
   fire_jfs: "suppress",
@@ -51,6 +51,7 @@ const TACTICAL_LABELS_RU = Object.freeze({
   suppress: "Подавление",
   recon: "Разведка",
   withdraw: "Отход",
+  advance_to_contact: "Движение к контакту",
 });
 
 const MOVE_LABELS_RU = Object.freeze({
