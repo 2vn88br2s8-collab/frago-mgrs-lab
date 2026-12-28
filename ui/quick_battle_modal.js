@@ -16,6 +16,19 @@ import {
   WEATHER_PRESETS,
   TIME_OF_DAY_PRESETS,
 } from "../src/quick_battle.js";
+import {
+  SANDBOX_LAYOUTS,
+  SANDBOX_START_DISTANCES,
+  SANDBOX_TASKS,
+  SANDBOX_SIDE_PROFILES,
+  createDefaultSandboxSetup,
+  validateSandboxSetup,
+  serializeSandboxSetup,
+  deserializeSandboxSetup,
+  buildSandboxScenario,
+  listSandboxStructures,
+  summarizeStructure,
+} from "../src/quick_battle.js";
 import { hashSeed } from "../src/rng.js";
 
 export const QB_MAP_WIDTH = 640;
@@ -590,6 +603,345 @@ export function createQuickBattleModal(opts = {}) {
     selectSector: (id) => { selectNamedSector(ui, id); if (isOpen()) refreshDynamic(); },
     selectClick: (lat, lon) => { selectClickPoint(ui, lat, lon); if (isOpen()) refreshDynamic(); },
     randomSector: () => { selectRandomSector(ui); if (isOpen()) refreshDynamic(); },
+    launch,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Полигон: экран настройки батальон на батальон (обе стороны ЗСУ)
+// ---------------------------------------------------------------------------
+
+
+
+export function createPoligonUiState(seed) {
+  const setup = createDefaultSandboxSetup(Number.isFinite(seed) ? { seed } : {});
+  return { setup, message: "" };
+}
+
+export function poligonSetupFromUi(ui) {
+  return JSON.parse(JSON.stringify(ui.setup));
+}
+
+export function exportPoligonSetupJson(ui) {
+  return serializeSandboxSetup(ui.setup);
+}
+
+export function importPoligonSetupJson(ui, json) {
+  ui.setup = deserializeSandboxSetup(json);
+  return ui;
+}
+
+function structureOptions(current, setup) {
+  return listSandboxStructures(setup).map((s) => `<option value="${esc(s.id)}"${s.id === current ? " selected" : ""}>${esc(s.name)}${s.custom ? " (свой)" : ""} · ${s.personnel} чел.</option>`).join("");
+}
+
+function sideBlock(ui, side) {
+  const s = ui.setup.sides[side];
+  const prof = SANDBOX_SIDE_PROFILES[side];
+  const sum = summarizeStructure(s.structureId, ui.setup);
+  const tone = prof.symbolTone === "dark_blue" ? "#1e3a8a" : "#3b82f6";
+  const taskBtns = Object.values(SANDBOX_TASKS).map((t) => `<button type="button" class="tt-btn qb-opt${s.task.type === t.id ? " is-active" : ""}" data-pg-task="${side}" data-value="${t.id}" aria-pressed="${s.task.type === t.id}">${esc(t.labelRu)}</button>`).join("");
+  const ctrl = (id, label) => `<button type="button" class="tt-btn qb-opt${s.control === id ? " is-active" : ""}" data-pg-control="${side}" data-value="${id}" aria-pressed="${s.control === id}">${label}</button>`;
+  const dep = (id, label) => `<button type="button" class="tt-btn qb-opt${s.deploySide === id ? " is-active" : ""}" data-pg-deploy="${side}" data-value="${id}" aria-pressed="${s.deploySide === id}">${label}</button>`;
+  return `
+    <div class="qb-section-title"><span style="display:inline-block;width:12px;height:12px;background:${tone};border:1px solid #93c5fd;margin-right:6px;vertical-align:middle"></span>${esc(prof.labelRu)}</div>
+    <div class="qb-label">Штатная структура</div>
+    <select class="qb-select" data-pg="structure" data-side="${side}">${structureOptions(s.structureId, ui.setup)}</select>
+    <div class="qb-enemy-why">Отрядов: ${sum.units}, личного состава: ${sum.personnel} чел.</div>
+    <div class="qb-label">Задача</div>
+    <div>${taskBtns}</div>
+    <div class="qb-label">Управление</div>
+    <div>${ctrl("human", "Человек")}${ctrl("ai", "ИИ")}</div>
+    <div class="qb-label">Сторона размещения</div>
+    <div>${dep("left", "Слева от оси")}${dep("right", "Справа от оси")}</div>`;
+}
+
+function victoryBlock(ui) {
+  const v = ui.setup.victory;
+  const labels = { hold_area: "Удержание района", losses: "Потери", reach_line: "Выход на рубеж" };
+  const rows = v.conditions.map((c, i) => {
+    const prof = SANDBOX_SIDE_PROFILES[c.side] || { labelRu: c.side };
+    let detail = "";
+    if (c.type === "hold_area") detail = c.untilEnd ? "район «" + esc(c.areaId) + "» не отдан противнику к сроку" : "удерживать район «" + esc(c.areaId) + "» " + (c.holdTurns || 1) + " хода";
+    else if (c.type === "losses") detail = "потери " + (c.target === "own" ? "своих" : "противника") + " ≥ " + Math.round((c.maxLossFraction || 0) * 100) + "%";
+    else if (c.type === "reach_line") detail = "выход на рубеж «" + esc(c.lineId) + "»";
+    return `<div class="qb-enemy-reinf">${esc(prof.labelRu)}: ${esc(labels[c.type] || c.type)} — ${detail} <button type="button" class="tt-btn" data-pg-delcond="${i}" aria-label="Удалить условие">✕</button></div>`;
+  }).join("");
+  return `
+    <div class="qb-label">Срок боя, ходов</div>
+    <input type="number" min="1" class="qb-select" data-pg="maxTurns" value="${esc(v.maxTurns)}">
+    <div>${rows || "<div class=\"qb-enemy-why\">Условия не заданы.</div>"}</div>
+    <div class="qb-label">Добавить условие</div>
+    <select class="qb-select" data-pg="newCondSide"><option value="zsu">${esc(SANDBOX_SIDE_PROFILES.zsu.labelRu)}</option><option value="rf">${esc(SANDBOX_SIDE_PROFILES.rf.labelRu)}</option></select>
+    <select class="qb-select" data-pg="newCondType"><option value="hold_area">Удержание района</option><option value="losses">Потери</option><option value="reach_line">Выход на рубеж</option></select>
+    <button type="button" class="tt-btn" data-pg="addCond">Добавить</button>`;
+}
+
+function budgetOk(st) {
+  for (const side of ["zsu", "rf"]) {
+    const pts = summarizeStructure(st.sides[side].structureId, st).personnel;
+    const lim = st.budget.mode === "equal" ? st.budget.equalPoints : st.budget.points?.[side];
+    if (Number.isFinite(lim) && pts > lim) return false;
+  }
+  return true;
+}
+
+function poligonMapUi(ui) {
+  const base = createQuickBattleUiState();
+  const loc = ui.setup.location;
+  if (loc.mode === "sector") selectNamedSector(base, loc.sectorId);
+  return base;
+}
+
+export function buildPoligonScreenHtml(ui) {
+  const st = ui.setup;
+  const loc = st.location;
+  const layoutOpts = SANDBOX_LAYOUTS.map((l) => `<option value="${esc(l.id)}"${loc.mode === "layout" && loc.layoutId === l.id ? " selected" : ""}>Расстановка: ${esc(l.nameRu)}</option>`).join("");
+  const sectorOpts = FLOT_SECTORS.map((s) => `<option value="sector:${esc(s.id)}"${loc.mode === "sector" && loc.sectorId === s.id ? " selected" : ""}>Участок ЛБС: ${esc(s.nameRu)}</option>`).join("");
+  const pointOpt = loc.mode === "point" ? `<option value="__point__" selected>Точка на карте</option>` : "";
+  const distBtns = Object.values(SANDBOX_START_DISTANCES).map((d) => `<button type="button" class="tt-btn qb-opt${st.startDistance === d.id ? " is-active" : ""}" data-pg-dist="${d.id}" aria-pressed="${st.startDistance === d.id}">${esc(d.labelRu)}</button>`).join("");
+  const weatherBtns = Object.values(WEATHER_PRESETS).map((w) => `<button type="button" class="tt-btn qb-opt${st.weather.preset === w.id ? " is-active" : ""}" data-pg-weather="${w.id}">${esc(w.labelRu)}</button>`).join("");
+  const todBtns = Object.values(TIME_OF_DAY_PRESETS).map((w) => `<button type="button" class="tt-btn qb-opt${st.time.timeOfDay === w.id ? " is-active" : ""}" data-pg-tod="${w.id}">${esc(w.labelRu)}</button>`).join("");
+  const check = validateSandboxSetup(st);
+  const budgetMode = (id, label) => `<button type="button" class="tt-btn qb-opt${st.budget.mode === id ? " is-active" : ""}" data-pg-budget="${id}">${label}</button>`;
+  const overBudget = !budgetOk(st);
+  return `
+    <div class="tt-qb-card" data-pg-screen="poligon">
+      <div class="tt-drawer-head qb-head">
+        <span>Полигон · батальон на батальон</span>
+        <button class="tt-drawer-close" type="button" data-pg="close" aria-label="Закрыть">✕</button>
+      </div>
+      <div class="tt-qb-body">
+        <div class="qb-col qb-col-map">
+          <div class="qb-section-title">Место боя</div>
+          <div class="qb-map-wrap" data-pg="mapWrap">${buildFlotMapSvg(poligonMapUi(ui))}</div>
+          <div class="qb-enemy-why">Клик по карте задаёт точку боя без привязки к ЛБС.</div>
+          <select class="qb-select" data-pg="location">${pointOpt}${layoutOpts}${sectorOpts}</select>
+          <div class="qb-label">Ось расстановки, ° (пусто — по умолчанию)</div>
+          <input type="number" class="qb-select" data-pg="axis" value="${loc.axisBearingDeg ?? ""}">
+          <div class="qb-label">Дистанция начала</div>
+          <div>${distBtns}</div>
+          <div class="qb-label">Погода</div>
+          <div>${weatherBtns}</div>
+          <div class="qb-label">Время суток</div>
+          <div>${todBtns}</div>
+          <div class="qb-label">Время начала (ЧЧ:ММ, пусто — по времени суток)</div>
+          <input type="text" class="qb-select" data-pg="clock" value="${esc(st.time.startClock ?? "")}">
+          <div class="qb-label">Seed</div>
+          <input type="number" class="qb-select" data-pg="seed" value="${esc(st.seed)}">
+        </div>
+        <div class="qb-col qb-col-setup">
+          ${sideBlock(ui, "zsu")}
+          ${sideBlock(ui, "rf")}
+          <div class="qb-section-title">Бюджет сил</div>
+          <div>${budgetMode("equal", "Равный")}${budgetMode("arbitrary", "Произвольный")}</div>
+          ${st.budget.mode === "equal"
+            ? `<div class="qb-label">Общий лимит очков</div><input type="number" class="qb-select" data-pg="equalPoints" value="${esc(st.budget.equalPoints)}">`
+            : `<div class="qb-label">Лимит ${esc(SANDBOX_SIDE_PROFILES.zsu.labelRu)}</div><input type="number" class="qb-select" data-pg="points" data-side="zsu" value="${esc(st.budget.points.zsu)}">
+               <div class="qb-label">Лимит ${esc(SANDBOX_SIDE_PROFILES.rf.labelRu)}</div><input type="number" class="qb-select" data-pg="points" data-side="rf" value="${esc(st.budget.points.rf)}">`}
+          <div class="qb-enemy-why">Очки равны численности личного состава структуры.${overBudget ? " Бюджет сил превышен." : ""}</div>
+          <div class="qb-section-title">Условия победы</div>
+          ${victoryBlock(ui)}
+          <div class="qb-section-title">Настройка (JSON)</div>
+          <textarea class="qb-select" rows="6" data-pg="json" spellcheck="false"></textarea>
+          <button type="button" class="tt-btn" data-pg="exportJson">Сохранить настройку (JSON)</button>
+          <button type="button" class="tt-btn" data-pg="importJson">Загрузить настройку (JSON)</button>
+          <div class="qb-enemy-why" data-pg="message">${esc(ui.message || "")}</div>
+          <div class="qb-enemy-why" data-pg="errors">${check.ok ? "" : esc(check.errors.join(" "))}</div>
+        </div>
+      </div>
+      <div class="tt-qb-actions">
+        <button type="button" class="tt-btn" data-pg="cancel">Отмена</button>
+        <button type="button" class="tt-btn primary" data-pg="start"${check.ok && !overBudget ? "" : " disabled"}>Начать бой</button>
+      </div>
+    </div>`;
+}
+
+/**
+ * Экран «Полигон». opts: { mount, seed, personnelFactory, onLaunch }.
+ * personnelFactory передаётся в buildSandboxScenario (генератор личного состава PERSONNEL).
+ */
+export function createPoligonModal(opts = {}) {
+  const mount = opts.mount || document.body;
+  let rootEl = null;
+  let ui = createPoligonUiState(opts.seed);
+  let lastFocus = null;
+
+  function ensureRoot() {
+    if (rootEl && rootEl.isConnected) return rootEl;
+    rootEl = document.createElement("section");
+    rootEl.id = "ttPoligonModal";
+    rootEl.className = "tt-qb-modal";
+    rootEl.setAttribute("role", "dialog");
+    rootEl.setAttribute("aria-modal", "true");
+    rootEl.setAttribute("aria-label", "Полигон");
+    rootEl.hidden = true;
+    mount.appendChild(rootEl);
+    rootEl.addEventListener("click", onClick);
+    rootEl.addEventListener("change", onChange);
+    return rootEl;
+  }
+
+  function render() {
+    const prev = rootEl ? rootEl.querySelector('[data-pg="json"]') : null;
+    const json = prev ? prev.value : "";
+    ensureRoot().innerHTML = buildPoligonScreenHtml(ui);
+    const ta = rootEl.querySelector('[data-pg="json"]');
+    if (ta && json) ta.value = json;
+  }
+
+  function setMsg(text) {
+    ui.message = text;
+    const el = rootEl && rootEl.querySelector('[data-pg="message"]');
+    if (el) el.textContent = text;
+  }
+
+  function onClick(ev) {
+    const t = ev.target;
+    if (t === rootEl) { close(); return; }
+    const svg = t.closest ? t.closest("svg.qb-flot-svg") : null;
+    if (svg) {
+      const rect = svg.getBoundingClientRect();
+      const scale = Math.min(rect.width / QB_MAP_WIDTH, rect.height / QB_MAP_HEIGHT) || 1;
+      const offX = (rect.width - QB_MAP_WIDTH * scale) / 2;
+      const offY = (rect.height - QB_MAP_HEIGHT * scale) / 2;
+      const ll = unprojectSvg((ev.clientX - rect.left - offX) / scale, (ev.clientY - rect.top - offY) / scale, computeFlotBounds());
+      ui.setup.location.mode = "point";
+      ui.setup.location.point = { lat: Math.round(ll.lat * 1e6) / 1e6, lon: Math.round(ll.lon * 1e6) / 1e6 };
+      ui.setup.location.layoutId = null;
+      ui.setup.location.sectorId = null;
+      render();
+      return;
+    }
+    const btn = t.closest ? t.closest("button") : null;
+    if (!btn) return;
+    const st = ui.setup;
+    const a = btn.getAttribute("data-pg");
+    if (a === "close" || a === "cancel") { close(); return; }
+    if (a === "start") { launch(); return; }
+    if (a === "exportJson") {
+      try {
+        rootEl.querySelector('[data-pg="json"]').value = exportPoligonSetupJson(ui);
+        setMsg("Настройка сохранена в JSON.");
+      } catch (e) { setMsg(e.message); }
+      return;
+    }
+    if (a === "importJson") {
+      try {
+        importPoligonSetupJson(ui, rootEl.querySelector('[data-pg="json"]').value);
+        ui.message = "Настройка загружена.";
+      } catch (e) { ui.message = "Ошибка загрузки: " + e.message; }
+      render();
+      return;
+    }
+    if (a === "addCond") {
+      const side = rootEl.querySelector('[data-pg="newCondSide"]').value;
+      const type = rootEl.querySelector('[data-pg="newCondType"]').value;
+      const id = "v" + (st.victory.conditions.length + 1) + "_" + side + "_" + type;
+      const c = { id, side, type };
+      if (type === "hold_area") { c.areaId = (st.areas[0] && st.areas[0].id) || "obj_main"; c.holdTurns = 2; }
+      if (type === "losses") { c.target = "enemy"; c.maxLossFraction = 0.4; }
+      if (type === "reach_line") {
+        if (!st.lines.length) {
+          st.lines.push({ id: "line_main", nameRu: "Рубеж", points: [{ alongM: -1500, acrossM: 0 }, { alongM: 1500, acrossM: 0 }] });
+        }
+        c.lineId = st.lines[0].id;
+        c.minFraction = 0.5;
+      }
+      st.victory.conditions.push(c);
+      render();
+      return;
+    }
+    const del = btn.getAttribute("data-pg-delcond");
+    if (del !== null) { st.victory.conditions.splice(Number(del), 1); render(); return; }
+    const task = btn.getAttribute("data-pg-task");
+    if (task) { st.sides[task].task.type = btn.dataset.value; render(); return; }
+    const ctrl = btn.getAttribute("data-pg-control");
+    if (ctrl) { st.sides[ctrl].control = btn.dataset.value; render(); return; }
+    const dep = btn.getAttribute("data-pg-deploy");
+    if (dep) {
+      st.sides[dep].deploySide = btn.dataset.value;
+      const other = dep === "zsu" ? "rf" : "zsu";
+      st.sides[other].deploySide = btn.dataset.value === "left" ? "right" : "left";
+      render();
+      return;
+    }
+    const dist = btn.getAttribute("data-pg-dist");
+    if (dist) { st.startDistance = dist; render(); return; }
+    const w = btn.getAttribute("data-pg-weather");
+    if (w) { st.weather.preset = w; render(); return; }
+    const tod = btn.getAttribute("data-pg-tod");
+    if (tod) { st.time.timeOfDay = tod; render(); return; }
+    const bm = btn.getAttribute("data-pg-budget");
+    if (bm) { st.budget.mode = bm; render(); }
+  }
+
+  function onChange(ev) {
+    const t = ev.target;
+    if (!t || !t.getAttribute) return;
+    const a = t.getAttribute("data-pg");
+    const st = ui.setup;
+    if (a === "structure") { st.sides[t.getAttribute("data-side")].structureId = t.value; render(); return; }
+    if (a === "location") {
+      const v = t.value;
+      if (v === "__point__") return;
+      if (v.startsWith("sector:")) {
+        st.location.mode = "sector";
+        st.location.sectorId = v.slice(7);
+        st.location.layoutId = null;
+        st.location.point = null;
+      } else {
+        st.location.mode = "layout";
+        st.location.layoutId = v;
+        st.location.sectorId = null;
+        st.location.point = null;
+      }
+      render();
+      return;
+    }
+    if (a === "axis") { st.location.axisBearingDeg = t.value === "" ? null : Number(t.value); render(); return; }
+    if (a === "clock") { st.time.startClock = t.value.trim() === "" ? null : t.value.trim(); render(); return; }
+    if (a === "seed") { st.seed = Math.floor(Number(t.value)) || 0; render(); return; }
+    if (a === "maxTurns") { st.victory.maxTurns = Math.floor(Number(t.value)); render(); return; }
+    if (a === "equalPoints") { st.budget.equalPoints = Number(t.value); render(); return; }
+    if (a === "points") { st.budget.points[t.getAttribute("data-side")] = Number(t.value); render(); }
+  }
+
+  function launch() {
+    const setup = poligonSetupFromUi(ui);
+    const check = validateSandboxSetup(setup);
+    if (!check.ok || !budgetOk(setup)) {
+      setMsg(check.ok ? "Бюджет сил превышен." : check.errors.join(" "));
+      return null;
+    }
+    const scenario = buildSandboxScenario(setup, opts.personnelFactory ? { personnelFactory: opts.personnelFactory } : {});
+    if (typeof opts.onLaunch === "function") opts.onLaunch(scenario, setup);
+    close();
+    return scenario;
+  }
+
+  function open() {
+    const el = ensureRoot();
+    lastFocus = typeof document !== "undefined" ? document.activeElement : null;
+    render();
+    el.hidden = false;
+  }
+
+  function close() {
+    if (rootEl) rootEl.hidden = true;
+    if (lastFocus && typeof lastFocus.focus === "function") {
+      try { lastFocus.focus({ preventScroll: true }); } catch {}
+    }
+  }
+
+  return {
+    open,
+    close,
+    isOpen: () => !!rootEl && !rootEl.hidden,
+    getUiState: () => ui,
+    getSetup: () => poligonSetupFromUi(ui),
+    exportJson: () => exportPoligonSetupJson(ui),
+    importJson: (json) => { importPoligonSetupJson(ui, json); if (rootEl) render(); return ui; },
     launch,
   };
 }
