@@ -106,7 +106,7 @@ console.log("\n[Цепочка приказов на карте — order_chain_
 
 test("1. chainSpecForRadialAction: манёвры, огонь по цели, мгновенные, недоступные; совпадение с таблицами приложения", () => {
   const moves = { maneuver_fast: "fast", maneuver_stealth: "stealth", maneuver_contact: "contact", maneuver_assault: "assault", maneuver_withdraw: "withdraw" };
-  const tactical = { maneuver_assault: "assault", maneuver_withdraw: "withdraw", maneuver_contact: "recon" };
+  const tactical = { maneuver_assault: "assault", maneuver_withdraw: "withdraw", maneuver_contact: "advance_to_contact" };
   for (const [id, mode] of Object.entries(moves)) {
     const s = chainSpecForRadialAction(id);
     assert.equal(s.kind, "move", id);
@@ -157,7 +157,7 @@ test("2. enqueueChainMove: проверка маршрута и постанов
   assert.equal(r.entry.labelRu, "Манёвр (Контакт)");
   assert.equal(r.entry.order.type, "move");
   assert.equal(r.entry.order.maneuverMode, "contact");
-  assert.equal(r.entry.order.tacticalAction, "recon");
+  assert.equal(r.entry.order.tacticalAction, "advance_to_contact");
   assert.equal(r.entry.order.waypoints.length, 1);
   const plan = TE.planChainedRoute(state, "z1", offsetMeters(p1, 0, 300), "fast");
   assert.equal(plan.found, true);

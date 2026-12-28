@@ -165,6 +165,7 @@ export const TACTICAL_ACTIONS = Object.freeze([
   "suppress",
   "recon",
   "withdraw",
+  "advance_to_contact",
 ]);
 
 export const TACTICAL_ACTION_LABELS_RU = Object.freeze({
@@ -177,6 +178,7 @@ export const TACTICAL_ACTION_LABELS_RU = Object.freeze({
   suppress: "Подавление",
   recon: "Разведка",
   withdraw: "Отход",
+  advance_to_contact: "Движение к контакту",
 });
 
 export const MANEUVER_MODE_SHORT_RU = Object.freeze({
@@ -196,7 +198,7 @@ export const WAVE_C_PENDING_ACTIONS = Object.freeze({
 const RADIAL_TO_TACTICAL_ACTION = Object.freeze({
   maneuver_assault: "assault",
   maneuver_withdraw: "withdraw",
-  maneuver_contact: "recon",
+  maneuver_contact: "advance_to_contact",
   fire_target: "attack_by_fire",
   fire_prep: "support_by_fire",
   fire_jfs: "suppress",
@@ -384,7 +386,7 @@ function buildInitialState() {
     { id: "hq_rf", side: "rf", position: { lat: rfAnchor.lat + 0.010, lon: rfAnchor.lon + 0.014 }, radioId: "azart_r187p1" },
   ];
 
-  gameState.fireSupport = createFireSupportState({ turn: 1 });
+  gameState.fireSupport = createFireSupportState({ turn: Math.max(0, (gameState.turn || 1) - 1), turnMinutes: gameState.turnDurationMin || 10 });
   addBattery(gameState.fireSupport, {
     id: "zsu_bty_1",
     side: "zsu",
@@ -651,11 +653,14 @@ export function initMgrsHud() {
     return { ok: true, unitId, status: norm };
   }
 
-  function refreshIntelAndSensors() {
+  function refreshIntelAndSensors(opts = {}) {
     if (!state.intel) state.intel = createIntelState();
-    const smokeClouds = state.fireSupport?.smokeClouds || [];
-    updateFogOfWar(state, state.turn, { smokeClouds });
-    const view = buildIntelViewForSide(state, "zsu", { turn: state.turn });
+    const smokeClouds = state.fireSupport?.smokeScreens || state.fireSupport?.smokeClouds || [];
+    const intelTurn = Number.isFinite(opts.turn) ? opts.turn : state.turn;
+    if (!opts.skipFowUpdate) {
+      updateFogOfWar(state, intelTurn, { smokeClouds });
+    }
+    const view = buildIntelViewForSide(state, "zsu", { turn: intelTurn });
     state.intelView = view;
 
     const visibleIds = [];
@@ -3742,9 +3747,27 @@ export function initMgrsHud() {
     state.selectedUnitId = sel ? sel.id : null;
     if (sel && checkControllable(sel)) state.lastFriendlyUnitId = sel.id;
     if (!state.causalityLog) state.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+    const expectedFsTurn = Math.max(0, (state.turn || 1) - 1);
+    const expectedTurnMin = Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : 10;
     if (!state.fireSupport) {
-      state.fireSupport = createFireSupportState({ turn: state.turn || 1 });
+      state.fireSupport = createFireSupportState({ turn: expectedFsTurn, turnMinutes: expectedTurnMin });
       addBattery(state.fireSupport, { id: "zsu_bty_1", side: "zsu", asset: "mortar_120", position: { lat: 50.598, lon: 30.182 }, ammo: { he: 24, smoke: 12, illum: 4 } });
+    } else {
+      state.fireSupport.turn = expectedFsTurn;
+      state.fireSupport.turnMinutes = expectedTurnMin;
+    }
+    for (const u of state.units || []) {
+      if (!u) continue;
+      if (u.order && typeof u.order === "object" && u.order.maneuverOrder === true) {
+        if (u.tacticalAction === "recon") u.tacticalAction = "advance_to_contact";
+        if (u.order.tacticalAction === "recon") u.order.tacticalAction = "advance_to_contact";
+      }
+    }
+    for (const e of state.orderQueue?.orders || []) {
+      const pl = e?.order ?? e?.payload;
+      if (pl && pl.type === "move" && pl.maneuverMode === "contact" && pl.tacticalAction === "recon") {
+        pl.tacticalAction = "advance_to_contact";
+      }
     }
     if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn || 1 });
     refreshIntelAndSensors();
@@ -3967,56 +3990,13 @@ export function initMgrsHud() {
    * Реальное разрешение хода Волны A через src/turn_engine.js (включая фазу 6 TCCC) + src/victory.js.
    */
   function advanceTurn(options = {}) {
-    // 1. ИИ противника (RF AI) планирует и применяет приказы строго по честной проекции buildIntelViewForSide("rf")
-    let aiPlan = null;
-    let aiApplied = null;
-    try {
-      const rfIntelView = buildIntelViewForSide(state, "rf", { turn: state.turn });
-      aiPlan = planAiTurn(state, "rf", { view: rfIntelView });
-      aiApplied = applyAiOrders(state, aiPlan, { side: "rf" });
-    } catch {
-      aiPlan = null;
-      aiApplied = null;
-    }
-
-    // 2. Разрешение хода движком turn_engine (фаза 6 сама продвигает TCCC 1× за ход)
+    // Единый проход симуляции внутри resolveTurn (связь → приказы/ИИ/SOP → движение/инженерка → обнаружение/FOW → огонь/ОВгП → TCCC/мораль/победа).
     const report = engineResolveTurn(state, { returnFire: true, ...options });
     normalizeEngineLogEntries();
-
-    // 3. ОВгП (артиллерия, дымы) и Инженерка (окапывание, мины, разминирование)
-    let fireSupportReport = null;
-    let engineeringReport = null;
-    try {
-      if (state.fireSupport) {
-        fireSupportReport = advanceFireSupportTurn(state.fireSupport, state.units, { turn: state.turn });
-        for (const le of fireSupportReport?.logEntries || []) {
-          addLog("овгп", le.text || String(le));
-        }
-      }
-    } catch {}
-    try {
-      if (state.engineering) {
-        engineeringReport = stepEngineeringTurn(state.engineering, { units: state.units, turn: state.turn });
-        for (const le of engineeringReport?.logEntries || []) {
-          addLog("инженерка", le.text || String(le));
-        }
-      }
-    } catch {}
-
-    // 4. Связь/РЭБ и Мораль
-    try {
-      const overrides = new Map();
-      for (const u of state.units || []) {
-        if (u?.comms?.manualOverride) overrides.set(u.id, u.comms.status);
-      }
-      const commsState = evaluateStateComms(state);
-      applyCommsToState(state, commsState);
-      for (const [uid, stStatus] of overrides.entries()) {
-        const u = state.units.find((x) => x.id === uid);
-        if (u) u.comms = { ...(u.comms || {}), status: stStatus, linked: stStatus !== "lost", manualOverride: true };
-      }
-      updateMorale(state, { turn: state.turn, commsState });
-    } catch {}
+    const aiPlan = report?.aiPlan ?? null;
+    const aiApplied = report?.aiApplied ?? null;
+    const fireSupportReport = report?.fireSupportReport ?? null;
+    const engineeringReport = report?.engineeringReport ?? null;
 
     // 5. Запись причинных событий для AAR
     try {
@@ -4041,8 +4021,8 @@ export function initMgrsHud() {
       }
     } catch {}
 
-    // 6. Обновление Тумана войны и Слияния сенсоров
-    refreshIntelAndSensors();
+    // 6. Синхронизация UI-проекции разведки и слияния сенсоров (без повторного старения контактов FOW)
+    refreshIntelAndSensors({ skipFowUpdate: true, turn: report?.turn });
 
     // Обновляем грунт/MGRS для всех отрядов после реального движения.
     for (const u of state.units || []) {
@@ -4059,11 +4039,10 @@ export function initMgrsHud() {
     syncActiveRouteForUnit(sel);
     if (!sel?.fireTargetId) mapLayer.setLosRay(null);
 
-    // Оценка доктринальной победы/поражения.
+    // Итог доктринальной победы/поражения берётся из единого прохода resolveTurn.
     try {
       if (state.doctrineConfig) {
-        updateDoctrineState(state, state.doctrineConfig);
-        state.victoryStatus = evaluateDoctrinalVictory(state, state.doctrineConfig, state.initialUnitsSnapshot || []);
+        state.victoryStatus = report?.victory ?? state.victory ?? null;
         if (state.victoryStatus?.status === "finished" && state.victoryStatus.result) {
           const w = state.victoryStatus.result.winner === "zsu" ? "ЗСУ" : state.victoryStatus.result.winner === "rf" ? "РФ" : "Ничья";
           addLog("ход", `Итог боя: ${w} — ${state.victoryStatus.result.reasonRu || state.victoryStatus.result.labelRu || "условие выполнено"}.`);
@@ -4167,7 +4146,7 @@ export function initMgrsHud() {
       { id: "hq_rf", side: "rf", position: { ...rfA }, radioId: "azart_r187p1" },
     ];
 
-    gs.fireSupport = createFireSupportState({ turn: 1 });
+    gs.fireSupport = createFireSupportState({ turn: Math.max(0, (gs.turn || 1) - 1), turnMinutes: gs.turnDurationMin || 10 });
     addBattery(gs.fireSupport, {
       id: "zsu_bty_1", side: "zsu", asset: "mortar_120", nameRu: "Миномётная батарея 120 мм (ЗСУ)",
       position: { ...zsuA }, ammo: { he: 24, smoke: 12, illum: 4 },
