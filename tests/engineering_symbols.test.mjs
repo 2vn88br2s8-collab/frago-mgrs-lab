@@ -90,13 +90,24 @@ test("Расчёт укрытия findFortificationCoverForPoint не измен
   assert.deepEqual(V.FORTIFICATION_PROTECTION_PCT, { none: 0, hasty: 30, standing_trench: 58, overhead_cover: 70 });
 });
 
-test("Ячейка для стрельбы лёжа: пунктирная линия и скобы, открытые в тыл", () => {
+test("Ячейка для стрельбы лёжа: отдельные скобы без соединительной линии, строящиеся — пунктиром", () => {
   const svg = V.renderEngineeringSvg("hasty", { side: "zsu" });
   assert.ok(svgRoles(svg).includes("foxhole"));
   const { spec, ops } = draw({ fortifications: [{ side: "zsu", stage: "hasty", line: line(), facingDeg: 0, progress: 100 }] });
   assert.equal(spec.items[0].type, "hasty");
   assert.equal(spec.items[0].inProgress, false);
-  assert.ok(ops.some((o) => o.op === "stroke" && o.dash.length === 2), "пунктир линии ячеек");
+  assert.ok(!ops.some((o) => o.op === "stroke" && o.dash.length === 2), "готовая позиция — сплошные скобы без пунктирной линии");
+  // каждая скоба — отдельная ломаная: число beginPath равно числу скоб
+  const paths = ops.filter((o) => o.op === "beginPath").length;
+  assert.ok(paths >= 2, "несколько отдельных ячеек: " + paths);
+  const building = draw({ fortifications: [{ side: "zsu", stage: "hasty", line: line(), facingDeg: 0, progress: 40 }] });
+  assert.equal(building.spec.items[0].inProgress, true);
+  assert.ok(building.ops.some((o) => o.op === "stroke" && o.dash.length === 2), "строящиеся ячейки пунктиром");
+  // скоба шире, чем выше
+  const fp = svgPoints(svg, "foxhole")[0];
+  const fw = Math.max(...fp.map((q) => q[0])) - Math.min(...fp.map((q) => q[0]));
+  const fh = Math.max(...fp.map((q) => q[1])) - Math.min(...fp.map((q) => q[1]));
+  assert.ok(fw > fh, "скоба шире, чем выше");
   // facingDeg=0: раскрытие скобы смотрит на юг (больший y), передняя стенка — на север
   const ys = ops.filter((o) => o.op === "lineTo" || o.op === "moveTo").map((o) => o.y);
   assert.ok(Math.max(...ys) > 0 && Math.min(...ys) < 0, "скобы по обе стороны линии");
@@ -314,6 +325,122 @@ test("Цвета сторон: ЗСУ синий, РФ красный, без с
   assert.ok(V.renderEngineeringSvg("wire", { side: "zsu" }).includes("#1D6FD8"));
   assert.ok(V.renderEngineeringSvg("wire", { side: "rf" }).includes("#D63636"));
   assert.ok(V.renderEngineeringSvg("wire", {}).includes("#1E8E3E"));
+});
+
+function subpaths(ops) {
+  const res = []; let cur = null; let dash = [];
+  for (const o of ops) {
+    if (o.op === "beginPath") { cur = []; dash = o.dash; }
+    if ((o.op === "moveTo" || o.op === "lineTo") && cur) cur.push(o);
+    if ((o.op === "stroke" || o.op === "fill") && cur) { res.push({ pts: cur, dash: o.dash, op: o.op, fillStyle: o.fillStyle }); cur = null; }
+  }
+  return res;
+}
+
+test("Окоп полного профиля — отдельные короткие кремальерные участки, траншея — сплошная кремальера; без штрихов бруствера", () => {
+  const st = draw({ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 100 }] });
+  const tl = draw([{ type: "trench_line", side: "zsu", points: line(), facingDeg: 0 }]);
+  const stPaths = subpaths(st.ops).filter((p) => p.pts.length >= 4);
+  const tlPaths = subpaths(tl.ops).filter((p) => p.pts.length >= 4);
+  assert.ok(stPaths.length >= 2, "окоп полного профиля из отдельных участков: " + stPaths.length);
+  assert.equal(tlPaths.length, 1, "траншея — одна непрерывная кремальера");
+  // нет отдельных штрихов бруствера (двухточечных отрезков)
+  assert.equal(subpaths(st.ops).filter((p) => p.pts.length === 2).length, 0, "штрихов бруствера нет");
+});
+
+test("Блиндаж — один на позицию в середине линии; перекрытых щелей не больше двух; черта перекрытия на корпусе", () => {
+  const fills = (ops) => subpaths(ops).filter((p) => p.op === "fill" && p.pts.length >= 4);
+  const dug = draw({ fortifications: [{ side: "zsu", type: "dugout", stage: "overhead_cover", line: line(), facingDeg: 0, progress: 100 }] });
+  const df = fills(dug.ops);
+  assert.equal(df.length, 1, "один блиндаж");
+  const cx = df[0].pts.reduce((a, q) => a + q.x, 0) / df[0].pts.length;
+  assert.ok(Math.abs(cx - 50) < 2, "блиндаж в середине линии: " + cx);
+  const slot = draw({ fortifications: [{ side: "zsu", stage: "overhead_cover", line: line(), facingDeg: 0, progress: 100 }] });
+  const sf = fills(slot.ops);
+  assert.ok(sf.length >= 1 && sf.length <= 2, "щелей 1–2: " + sf.length);
+  const svg = V.renderEngineeringSvg({ type: "covered_slot" }, { side: "zsu" });
+  const body = svgPoints(svg, "covered-slot")[0];
+  const roof = svgPoints(svg, "slot-roof")[0];
+  const top = Math.min(...body.map((q) => q[1]));
+  assert.ok(roof.every((q) => Math.abs(q[1] - top) < 0.01), "черта перекрытия лежит на передней стороне корпуса");
+  assert.ok(Math.min(...roof.map((q) => q[0])) < Math.min(...body.map((q) => q[0])), "черта выступает за корпус");
+});
+
+test("Надолбы — отдельные треугольники с промежутками; ПТ ров — сплошной ряд, острия от противника", () => {
+  const teeth = draw([{ type: "dragons_teeth", side: "zsu", points: line(), facingDeg: 0 }]);
+  const tris = subpaths(teeth.ops).filter((p) => p.pts.length >= 3);
+  assert.ok(tris.length >= 2);
+  const ranges = tris.map((p) => [Math.min(...p.pts.map((q) => q.x)), Math.max(...p.pts.map((q) => q.x))]).sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < ranges.length; i++) {
+    const gap = ranges[i][0] - ranges[i - 1][1];
+    const w = ranges[i - 1][1] - ranges[i - 1][0];
+    assert.ok(gap > w * 0.6, "промежуток между надолбами: " + gap + " при ширине " + w);
+  }
+  assert.ok(tris.every((p) => Math.min(...p.pts.map((q) => q.y)) < -3), "надолбы вершиной к противнику (север)");
+  const ditch = draw([{ type: "at_ditch", side: "zsu", points: line(), facingDeg: 0 }]);
+  const dt = subpaths(ditch.ops).filter((p) => p.pts.length >= 3);
+  const dr = dt.map((p) => [Math.min(...p.pts.map((q) => q.x)), Math.max(...p.pts.map((q) => q.x))]).sort((a, b) => a[0] - b[0]);
+  for (let i = 1; i < dr.length; i++) assert.ok(dr[i][0] - dr[i - 1][1] < 0.5, "треугольники рва стоят вплотную");
+  assert.ok(dt.every((p) => Math.max(...p.pts.map((q) => q.y)) > 3 && Math.min(...p.pts.map((q) => q.y)) >= -0.01), "острия рва от противника (на юг)");
+});
+
+test("Завал — перекрещенные пары штрихов с полками, без замкнутых петель", () => {
+  const svg = V.renderEngineeringSvg("abatis", { side: "zsu" });
+  const parts = svgPoints(svg, "abatis");
+  assert.ok(parts.length >= 4 && parts.length % 2 === 0, "пары");
+  assert.ok(parts.some((p) => p.length >= 6), "ломаная с изломом и полками");
+  assert.ok(parts.some((p) => p.length === 2), "перекрещивающее бревно");
+  assert.ok(!svg.includes("<polygon"), "без замкнутых фигур");
+});
+
+test("Проход: знаки мин по обе стороны прохода, концы прохода выходят за рамку", () => {
+  const input = {
+    minefields: [{ id: "m1", mineType: "at", side: "zsu", shape: "strip", start: { x: 0, y: 0 }, end: { x: 100, y: 0 }, widthM: 20 }],
+    breaches: [{ id: "b1", minefieldId: "m1", start: { x: 50, y: -10 }, end: { x: 50, y: 10 }, widthM: 4, cleared: true }],
+  };
+  const { ops } = draw(input);
+  const circles = ops.filter((o) => o.op === "arc" && Math.abs(o.a1 - o.a0) > 6);
+  const mines = circles.filter((o) => o.r > 2 && o.r < 8 && Math.abs(o.y) < 3);
+  assert.ok(mines.some((o) => o.x < 45) && mines.some((o) => o.x > 55), "мины слева и справа от прохода: " + mines.map((o) => o.x).join(","));
+  assert.ok(mines.every((o) => Math.abs(o.x - 50) > o.r + 2), "мины не перекрывают проход");
+  const ys = [];
+  let prev = null;
+  for (const o of ops) {
+    if (o.op === "moveTo") prev = o;
+    if (o.op === "lineTo" && prev && Math.abs(o.x - 50) < 0.5 && Math.abs(prev.x - 50) < 0.5) ys.push(o.y, prev.y);
+    if (o.op === "lineTo") prev = o;
+  }
+  assert.ok(Math.max(...ys) > 10.5 && Math.min(...ys) < -10.5, "концы прохода за рамкой: " + Math.min(...ys) + ".." + Math.max(...ys));
+});
+
+test("Проволока: крестики расставлены реже и сами не пунктирные при строительстве", () => {
+  const svg = V.renderEngineeringSvg("wire", { side: "zsu", progress: 50 });
+  const xs = svgPoints(svg, "wire-x");
+  assert.ok(xs.length >= 2);
+  assert.ok(!/data-role="wire-x"[^>]*stroke-dasharray/.test(svg), "крестики сплошные");
+  assert.ok(/data-role="wire"[^>]*stroke-dasharray/.test(svg), "линия пунктирная");
+  const centers = xs.map((p) => (p[0][0] + p[1][0]) / 2).sort((a, b) => a - b);
+  const uniq = [...new Set(centers.map((v) => Math.round(v)))];
+  if (uniq.length >= 2) assert.ok(uniq[1] - uniq[0] >= 18, "шаг крестиков " + (uniq[1] - uniq[0]));
+});
+
+test("progress === 1 у объектов со шкалой 0..100 — это 1%, объект строится; normalizeProgress не изменён", () => {
+  const f = V.buildEngineeringOverlaySpec({ fortifications: [{ side: "zsu", stage: "none", active: true, line: line(), facingDeg: 0, progress: 1 }] }, OPTS);
+  assert.equal(f.items[0].inProgress, true);
+  assert.equal(f.items[0].progress, 0.01);
+  const w = V.buildEngineeringOverlaySpec({ obstacles: [{ obstacleType: "wire", side: "zsu", line: line(), ready: false, progress: 1 }] }, OPTS);
+  assert.equal(w.items[0].inProgress, true);
+  assert.equal(V.normalizeProgress({ progress: 1 }), 1, "экспортируемая функция не изменена");
+  const done = V.buildEngineeringOverlaySpec({ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 100 }] }, OPTS);
+  assert.equal(done.items[0].inProgress, false);
+});
+
+test("Кольцо прогресса минного поля стоит за краем рамки", () => {
+  const { spec, ops } = draw({ minefields: [{ mineType: "at", side: "zsu", shape: "strip", start: { x: 0, y: 0 }, end: { x: 100, y: 0 }, widthM: 20, armed: false, progress: 35 }] });
+  const maxX = Math.max(...spec.items[0].boundary.map((p) => p.x));
+  const rings = ops.filter((o) => o.op === "arc" && Math.abs(o.r - 4) < 0.01);
+  assert.ok(rings.length >= 1, "кольцо есть");
+  assert.ok(rings.every((o) => o.x - o.r >= maxX - 0.01), "кольцо за краем рамки");
 });
 
 test("Гигиена: без Math.random, без запрещённой аббревиатуры, без внешних источников", () => {
