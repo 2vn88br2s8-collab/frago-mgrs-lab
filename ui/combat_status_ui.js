@@ -140,9 +140,12 @@ export function renderUnitCombatStatusHtml(model, view = "expanded") {
   const p = [];
   p.push('<div class="chu-status' + (compact ? " chu-status-compact" : "") + '" data-combat-status="' + (compact ? "compact" : "expanded") + '"'
     + (m.status ? ' data-status="' + escapeHtml(m.status) + '"' : "") + ">");
-  if (m.statusRu) p.push('<span class="chu-status-badge" data-status="' + escapeHtml(m.status || "") + '">' + escapeHtml(m.statusRu) + "</span>");
+  // Движок кладёт причину остановки в statusRu — на бейдже короткая подпись, причина ниже отдельной строкой.
+  const badgeRu = m.status === "halted" && m.statusRu && m.statusRu === m.haltReasonRu ? UNIT_STATUS_RU.halted : m.statusRu;
+  if (badgeRu) p.push('<span class="chu-status-badge" data-status="' + escapeHtml(m.status || "") + '">' + escapeHtml(badgeRu) + "</span>");
   p.push('<span class="chu-status-line" data-fire-mode="' + escapeHtml(m.fireMode || "") + '">Огонь: <b>' + escapeHtml(m.fireModeRu) + "</b></span>");
-  const fireText = m.canFire !== true ? fireReasonTextRu(m) : null;
+  // «нет обнаруженной цели» движок не считает статусом — в карточке это не отказ от огня.
+  const fireText = m.canFire !== true && m.fireReason !== "no_target" ? fireReasonTextRu(m) : null;
   if (fireText) p.push('<span class="chu-status-line" data-fire-reason="' + escapeHtml(m.fireReason || "") + '">Не ведёт огонь: ' + escapeHtml(fireText) + "</span>");
   if (m.halted || m.haltReasonRu) p.push('<span class="chu-status-line" data-halt="' + (m.halted ? "1" : "0") + '">Остановка: ' + escapeHtml(m.haltReasonRu || "причина не указана") + "</span>");
   if (!compact && m.suppression !== null) {
@@ -265,6 +268,15 @@ export function buildTurnSummaryModel(summary) {
   };
 }
 
+/** Если строка движка начинается с имени, возвращает остаток строки (после имени), иначе null. */
+function engineLineRest(textRu, nameRu) {
+  if (!textRu || !nameRu) return null;
+  if (!textRu.startsWith(nameRu)) return null;
+  const rest = textRu.slice(nameRu.length);
+  if (rest && !/^[\s:;,.—-]/.test(rest)) return null;
+  return rest;
+}
+
 export function renderTurnSummaryHtml(model, opts = {}) {
   const m = model || { turn: null, own: [], enemy: [] };
   const open = opts.open === true;
@@ -275,6 +287,12 @@ export function renderTurnSummaryHtml(model, opts = {}) {
   p.push('<div class="chu-turn-group">Свои подразделения</div>');
   if (!m.own.length) p.push('<div class="chu-turn-empty">Нет данных</div>');
   for (const r of m.own) {
+    const inline = engineLineRest(r.textRu, r.nameRu);
+    if (inline !== null) {
+      // Строка движка уже содержит имя и все факты: имя жирным, остальное следом, без повторов.
+      p.push('<div class="chu-turn-row" data-turn-unit="' + escapeHtml(r.unitId ?? "") + '" data-turn-engine-line="1"><strong>' + escapeHtml(r.nameRu) + "</strong>" + escapeHtml(inline) + "</div>");
+      continue;
+    }
     p.push('<div class="chu-turn-row" data-turn-unit="' + escapeHtml(r.unitId ?? "") + '"><strong>' + escapeHtml(r.nameRu) + "</strong>");
     if (r.textRu) p.push("<div>" + escapeHtml(r.textRu) + "</div>");
     if (r.haltReasonRu) p.push('<div class="chu-turn-meta">Остановка: ' + escapeHtml(r.haltReasonRu) + "</div>");
@@ -285,6 +303,13 @@ export function renderTurnSummaryHtml(model, opts = {}) {
   p.push('<div class="chu-turn-group">Противник (по данным разведки)</div>');
   if (!m.enemy.length) p.push('<div class="chu-turn-empty">Контактов нет</div>');
   for (const r of m.enemy) {
+    const inline = engineLineRest(r.textRu, r.labelRu);
+    if (inline !== null) {
+      p.push('<div class="chu-turn-row" data-turn-contact="' + escapeHtml(r.contactId ?? "") + '" data-turn-engine-line="1"><strong>' + escapeHtml(r.labelRu) + "</strong>" + escapeHtml(inline));
+      if (r.bdaRu && !r.textRu.includes(r.bdaRu)) p.push('<div class="chu-turn-meta">Оценка поражений: ' + escapeHtml(r.bdaRu) + "</div>");
+      p.push("</div>");
+      continue;
+    }
     p.push('<div class="chu-turn-row" data-turn-contact="' + escapeHtml(r.contactId ?? "") + '"><strong>' + escapeHtml(r.labelRu) + "</strong>");
     if (r.textRu) p.push("<div>" + escapeHtml(r.textRu) + "</div>");
     if (r.bdaRu) p.push('<div class="chu-turn-meta">Оценка поражений: ' + escapeHtml(r.bdaRu) + "</div>");
