@@ -603,6 +603,19 @@ test("зоны считают пропускную способность по �
   assert(s.fireSupport.turn === fsTurn, "fs.turn не менялся");
 });
 
+
+test("отказ зоны возвращает и FSCM с согласованием, и доктрину с подтверждением", () => {
+  const s = game();
+  s.coaPlan = { side: "zsu", graphics: [], fscmZones: [{ id: "rfa_far", kind: "RFA", shape: "circle", center: at(500, 500), radiusM: 80, side: "both", active: true }] };
+  const verts = [at(10, 10), at(500, 500), at(500, 10)];
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: verts, batteryIds: ["zsu_bty_1"] });
+  assert(!z.ok, "зона отклонена");
+  assert(z.fscm && z.fscm.requiresClearance === true, "FSCM требует согласования: " + JSON.stringify(z.fscm));
+  assert(z.doctrine && z.doctrine.requiresConfirmation === true, "доктрина требует подтверждения: " + JSON.stringify(z.doctrine));
+  const danger = z.reasons.filter((r) => String(r).includes("безопасного удаления"));
+  assert(danger.length <= 1, "одно сообщение об опасной близости: " + JSON.stringify(z.reasons));
+});
+
 const sum = summarize();
 for (const x of sum.results) console.log((x.ok ? "PASS " : "FAIL ") + x.suite + " :: " + x.name + (x.ok ? "" : "\n  " + x.error));
 console.log("Итого: " + sum.passed + "/" + sum.total);
