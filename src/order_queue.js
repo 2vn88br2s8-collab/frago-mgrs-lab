@@ -58,6 +58,7 @@ function normalizeTrigger(raw, order) {
   if (type === "after_previous") {
     out.afterId = t.afterId ?? t.dependsOn ?? null;
     out.delayTurns = isInt(t.delayTurns) && t.delayTurns >= 0 ? t.delayTurns : 0;
+    if (t.chain === true || order?.chain === true) out.chain = true;
   }
   if (type === "on_contact" && typeof t.withinM === "number") out.withinM = t.withinM;
   if (isInt(t.notBeforeTurn)) out.notBeforeTurn = t.notBeforeTurn;
@@ -155,6 +156,7 @@ export function enqueueOrder(queue, order = {}, opts = {}) {
     labelRu: label,
     order: payload,
     trigger,
+    ...(trigger.chain === true ? { chain: true } : {}),
     planned,
     status: "queued",
     enqueuedTurn: turn,
@@ -246,8 +248,21 @@ function commsRestored(q, entry, ctx, statusNow) {
   return prev === "lost" && statusNow !== null && statusNow !== "lost";
 }
 
+function isChainEntry(entry) {
+  return Boolean(entry && (entry.chain === true || entry.trigger?.chain === true));
+}
+
+function unitFor(entry, ctx) {
+  const units = Array.isArray(ctx.units) ? ctx.units : (Array.isArray(ctx.state?.units) ? ctx.state.units : null);
+  if (!units) return null;
+  return units.find((x) => x && x.id === entry.unitId) ?? null;
+}
+
 function previousOf(q, entry) {
-  if (entry.trigger.afterId) return q.orders.find((o) => o.id === entry.trigger.afterId) ?? null;
+  if (entry.trigger.afterId) {
+    const target = q.orders.find((o) => o.id === entry.trigger.afterId) ?? null;
+    if (!isChainEntry(entry) || !target || target.status !== "cancelled") return target;
+  }
   const earlier = q.orders.filter((o) => o.unitId === entry.unitId && o.seq < entry.seq && o.status !== "cancelled");
   return earlier.length ? earlier[earlier.length - 1] : null;
 }
@@ -274,12 +289,15 @@ export function popDueOrders(queue, turn = null, context = {}) {
   let progress = true;
   let guard = 0;
   const fired = new Set();
+  const chainFiredUnits = new Set();
   while (progress && guard < 64) {
     progress = false;
     guard += 1;
     for (const e of pending) {
       if (fired.has(e.id)) continue;
       const tr = e.trigger || { type: "on_turn", turn: null };
+      const chain = isChainEntry(e);
+      if (chain && chainFiredUnits.has(e.unitId)) continue;
       if (isInt(tr.notBeforeTurn) && t < tr.notBeforeTurn) continue;
       let ok = false;
       switch (tr.type) {
@@ -297,11 +315,29 @@ export function popDueOrders(queue, turn = null, context = {}) {
           break;
         case "after_previous": {
           const prev = previousOf(q, e);
-          if (!prev) ok = true;
-          else if (prev.status === "executed") {
-            const doneTurn = isInt(prev.executedTurn) ? prev.executedTurn : t;
-            ok = t >= doneTurn + (tr.delayTurns || 0) && (tr.delayTurns ? true : true);
-            if (ok && !tr.delayTurns && executedNow.has(prev.id)) ok = ctx.chainSameTurn !== false;
+          if (chain) {
+            const u = unitFor(e, ctx);
+            // Пока текущий маршрут подразделения не завершён (unit.route не снят по прибытии),
+            // следующее звено цепочки не запускается.
+            if (u && u.route) {
+              ok = false;
+            } else if (!prev) {
+              // Нет предыдущего звена в очереди: если в этот же ход уже выдан текущий немаршрутный приказ,
+              // даём ему отработать минимум один ход.
+              const currentIssuedThisTurn = Boolean(u?.order && isInt(u.order.issuedTurn) && u.order.issuedTurn >= t);
+              ok = !currentIssuedThisTurn;
+            } else if (prev.status === "executed" && !executedNow.has(prev.id)) {
+              const doneTurn = isInt(prev.executedTurn) ? prev.executedTurn : t;
+              const minDelay = Math.max(1, tr.delayTurns || 0);
+              ok = t >= doneTurn + minDelay;
+            }
+          } else {
+            if (!prev) ok = true;
+            else if (prev.status === "executed") {
+              const doneTurn = isInt(prev.executedTurn) ? prev.executedTurn : t;
+              ok = t >= doneTurn + (tr.delayTurns || 0) && (tr.delayTurns ? true : true);
+              if (ok && !tr.delayTurns && executedNow.has(prev.id)) ok = ctx.chainSameTurn !== false;
+            }
           }
           break;
         }
@@ -311,6 +347,7 @@ export function popDueOrders(queue, turn = null, context = {}) {
       if (!ok) continue;
       fired.add(e.id);
       executedNow.add(e.id);
+      if (chain) chainFiredUnits.add(e.unitId);
       e.status = "executed";
       e.executedTurn = t;
       progress = true;

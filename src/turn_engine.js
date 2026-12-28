@@ -54,7 +54,7 @@ import { stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.j
 import { resolveEffectiveDoctrine, canEngageByRoe, evaluateEmcon } from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
 import { planAiTurn, applyAiOrders } from "./ai_commander.js";
-import { createOrderQueue, popDueOrders } from "./order_queue.js";
+import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import {
   createEngineeringState,
@@ -1183,10 +1183,10 @@ function sceneForPath(state) {
  * Строит маршрут через единую модель src/maneuver_modes.js (planManeuverRoute) по цепочке точек.
  * Возвращает объект маршрута модели (points, distanceM, etaSec, fuelLiters, fatigueDelta, soilFactor...).
  */
-function buildManeuverRoute(state, unit, waypointPositions, mode) {
+function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = null) {
   const env = maneuverEnv(state);
   const legs = [];
-  let cur = unit.position;
+  let cur = startPos ? (posOf(startPos) ?? unit.position) : unit.position;
   for (const wp of waypointPositions) {
     const plan = planManeuverRoute({ ...unit, position: cur }, wp, mode, env);
     if (!plan.found || !plan.points?.length) return { found: false, reason: plan.reason ?? "маршрут не найден" };
@@ -1281,21 +1281,7 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
   if (!built.found) return { ok: false, unitId, error: "Маршрут невозможен: " + built.reason };
   if (mode) u.maneuverMode = mode;
   const mr = built.route;
-  u.route = {
-    waypoints: wps.map((p) => ({ lat: p.lat, lon: p.lon, mgrs: p.mgrs })),
-    waypointsReached: 0,
-    points: mr.points,
-    nextIndex: 0,
-    maneuverMode: u.maneuverMode,
-    maneuverRoute: mr,
-    totalM: r1(mr.distanceM),
-    remainingM: 0,
-    etaMin: 0,
-    etaTurns: 0,
-    plannedSpeedMps: mr.effectiveSpeedMps ?? null,
-    soilFactor: mr.soilFactor ?? null,
-    assignedTurn: state.turn,
-  };
+  u.route = makeUnitRouteObject(state, u, wps, mr);
   recomputeEta(state, u);
   addLog(state, "command", {
     unitId: u.id, side: u.side, category: "маршрут",
@@ -1303,6 +1289,240 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
     details: { totalM: u.route.totalM, etaMin: u.etaMin, etaTurns: u.etaTurns, maneuverMode: u.maneuverMode },
   });
   return { ok: true, unitId, route: deepClone(u.route), etaMin: u.etaMin, etaTurns: u.etaTurns };
+}
+
+function makeUnitRouteObject(state, unit, wps, mr, modeOverride = null) {
+  const etaMin = Number.isFinite(mr.etaMinutes) ? mr.etaMinutes : (mr.etaSec ?? 0) / 60;
+  const turnMin = Number.isFinite(state?.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : DEFAULT_TURN_MIN;
+  return {
+    waypoints: wps.map((p) => ({ lat: p.lat, lon: p.lon, mgrs: p.mgrs })),
+    waypointsReached: 0,
+    points: mr.points,
+    nextIndex: 0,
+    maneuverMode: modeOverride ?? unit.maneuverMode ?? "contact",
+    maneuverRoute: mr,
+    totalM: r1(mr.distanceM),
+    remainingM: r1(mr.distanceM ?? 0),
+    etaMin: r1(etaMin),
+    etaTurns: Math.ceil(etaMin / turnMin - 1e-9),
+    plannedSpeedMps: mr.effectiveSpeedMps ?? null,
+    soilFactor: mr.soilFactor ?? null,
+    assignedTurn: state?.turn ?? 0,
+  };
+}
+
+const CHAIN_FORBIDDEN_ORDER_RE = /deploy|teleport|reposition|placement|spawn|warp|расстанов|телепорт|перестанов/i;
+const CHAIN_TACTICAL_ORDER_TYPES = Object.freeze(new Set([
+  "move", "fire", "dig_in", "defend", "ambush", "hold", "recon", "withdraw",
+  "attack", "observe", "smoke", "fire_support",
+  ...TACTICAL_ACTIONS,
+]));
+
+function isChainLinkEntry(entry) {
+  return Boolean(entry && (entry.chain === true || entry.trigger?.chain === true));
+}
+
+function normalizeWaypointsList(raw) {
+  const list = (Array.isArray(raw) ? raw : [raw]).filter(Boolean);
+  const wps = [];
+  for (const w of list) {
+    const p = posOf(w?.position ?? w);
+    if (!p) return { ok: false, waypoints: [], error: "Некорректная точка маршрута: " + JSON.stringify(w) };
+    wps.push(p);
+  }
+  return { ok: true, waypoints: wps };
+}
+
+/**
+ * Конечная точка цепочки приказов подразделения:
+ * последняя точка последнего запланированного маршрута в цепочке,
+ * иначе конец текущего unit.route, иначе unit.position.
+ */
+export function getUnitChainEnd(state, unitId) {
+  const u = findUnit(state, unitId);
+  if (!u) return null;
+  const orders = Array.isArray(state?.orderQueue?.orders) ? state.orderQueue.orders : [];
+  const queuedChain = orders
+    .filter((o) => o && o.unitId === unitId && o.status === "queued" && isChainLinkEntry(o))
+    .sort((a, b) => a.seq - b.seq);
+  for (let i = queuedChain.length - 1; i >= 0; i -= 1) {
+    const pl = queuedChain[i].order ?? queuedChain[i].payload ?? null;
+    const wps = Array.isArray(pl?.waypoints) ? pl.waypoints : null;
+    if (wps && wps.length > 0) {
+      const p = posOf(wps[wps.length - 1]?.position ?? wps[wps.length - 1]);
+      if (p) return p;
+    }
+  }
+  if (u.route) {
+    if (Array.isArray(u.route.waypoints) && u.route.waypoints.length > 0) {
+      const last = u.route.waypoints[u.route.waypoints.length - 1];
+      const p = posOf(last?.position ?? last);
+      if (p) return p;
+    }
+    if (Array.isArray(u.route.points) && u.route.points.length > 0) {
+      const last = u.route.points[u.route.points.length - 1];
+      const p = posOf(last?.position ?? last);
+      if (p) return p;
+    }
+  }
+  return posOf(u.position);
+}
+
+/**
+ * Строит план маршрута от getUnitChainEnd(state, unitId) до target тем же планировщиком,
+ * что и setUnitRoute, не мутируя состояние.
+ * Возвращает { found, route, reason }.
+ */
+export function planChainedRoute(state, unitId, target, maneuverMode = null) {
+  const u = findUnit(state, unitId);
+  if (!u) return { found: false, route: null, reason: "Подразделение «" + unitId + "» не найдено." };
+  const start = getUnitChainEnd(state, unitId);
+  if (!start) return { found: false, route: null, reason: "Не удалось определить начальную точку цепочки." };
+  const norm = normalizeWaypointsList(target);
+  if (!norm.ok || !norm.waypoints.length) {
+    return { found: false, route: null, reason: norm.error ?? "Целевая точка маршрута не задана." };
+  }
+  const mode = maneuverMode ?? u.maneuverMode ?? "contact";
+  if (!MANEUVER_MODES[mode]) {
+    return { found: false, route: null, reason: "Неизвестный режим манёвра: " + mode };
+  }
+  const built = buildManeuverRoute(state, u, norm.waypoints, mode, start);
+  if (!built.found) {
+    return { found: false, route: null, reason: built.reason ?? "Маршрут не найден." };
+  }
+  const route = makeUnitRouteObject(state, u, norm.waypoints, built.route, mode);
+  return { found: true, route: deepClone(route), reason: null };
+}
+
+/**
+ * Ставит тактический приказ в цепочку state.orderQueue с триггером after_previous и признаком chain: true,
+ * привязывая его к последнему звену цепочки подразделения.
+ * Возвращает { ok, entry, reason }.
+ */
+export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
+  const g = guardPlayer(state, unitId);
+  if (!g.ok) return { ok: false, entry: null, reason: g.error };
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { ok: false, entry: null, reason: "Некорректный формат приказа для цепочки." };
+  }
+  const rawType = typeof payload.type === "string" ? payload.type.trim() : "";
+  if (!rawType || CHAIN_FORBIDDEN_ORDER_RE.test(rawType) || !CHAIN_TACTICAL_ORDER_TYPES.has(rawType)) {
+    return {
+      ok: false,
+      entry: null,
+      reason: "В цепочку допускаются только тактические приказы (отклонён тип «" + (rawType || String(payload.type)) + "»).",
+    };
+  }
+  if (payload.maneuverMode !== undefined && payload.maneuverMode !== null && !MANEUVER_MODES[payload.maneuverMode]) {
+    return { ok: false, entry: null, reason: "Неизвестный режим манёвра: " + payload.maneuverMode };
+  }
+  if (payload.tacticalAction !== undefined && payload.tacticalAction !== null && !TACTICAL_ACTIONS.includes(payload.tacticalAction)) {
+    return { ok: false, entry: null, reason: "Неизвестное тактическое действие: " + payload.tacticalAction };
+  }
+
+  const cleanPayload = { type: rawType };
+  if (payload.maneuverMode !== undefined) cleanPayload.maneuverMode = payload.maneuverMode;
+  if (payload.tacticalAction !== undefined) cleanPayload.tacticalAction = payload.tacticalAction;
+  if (payload.fireTargetId !== undefined) cleanPayload.fireTargetId = payload.fireTargetId;
+  if (payload.holdFire !== undefined) cleanPayload.holdFire = Boolean(payload.holdFire);
+  if (payload.fireIntensity !== undefined) cleanPayload.fireIntensity = payload.fireIntensity;
+  if (payload.digIn !== undefined) cleanPayload.digIn = Boolean(payload.digIn);
+
+  if (payload.waypoints !== undefined && payload.waypoints !== null) {
+    const norm = normalizeWaypointsList(payload.waypoints);
+    if (!norm.ok) return { ok: false, entry: null, reason: norm.error };
+    if (norm.waypoints.length > 0) {
+      cleanPayload.waypoints = norm.waypoints.map((p) => ({ lat: p.lat, lon: p.lon, mgrs: p.mgrs }));
+    }
+  }
+  if (rawType === "move" && (!Array.isArray(cleanPayload.waypoints) || cleanPayload.waypoints.length === 0)) {
+    return { ok: false, entry: null, reason: "Для приказа «маршрут» необходимо указать хотя бы одну точку waypoints." };
+  }
+
+  if (!state.orderQueue || typeof state.orderQueue !== "object") {
+    state.orderQueue = createOrderQueue({ meta: { seed: state.seed } });
+  }
+  const existingChain = (state.orderQueue.orders || [])
+    .filter((o) => o && o.unitId === unitId && o.status !== "cancelled" && isChainLinkEntry(o))
+    .sort((a, b) => a.seq - b.seq);
+  const lastLink = existingChain.length ? existingChain[existingChain.length - 1] : null;
+
+  const trigger = {
+    type: "after_previous",
+    afterId: lastLink ? lastLink.id : null,
+    delayTurns: Number.isInteger(opts?.delayTurns) && opts.delayTurns >= 0 ? opts.delayTurns : 0,
+    chain: true,
+  };
+  if (Number.isInteger(opts?.notBeforeTurn)) trigger.notBeforeTurn = opts.notBeforeTurn;
+
+  const planned = opts?.planned === true || opts?.bypassComms === true;
+  const res = enqueueOrder(
+    state.orderQueue,
+    {
+      unitId,
+      side: g.unit.side,
+      labelRu: opts?.labelRu,
+      planned,
+      chain: true,
+      trigger,
+      order: cleanPayload,
+    },
+    {
+      turn: state.turn,
+      state,
+      unit: g.unit,
+      commsState: opts?.bypassComms === true ? null : state.commsNetwork,
+      planned,
+    },
+  );
+  if (!res.ok) return { ok: false, entry: null, reason: res.reason };
+  for (const l of res.logEntries || []) {
+    addLog(state, "command", { unitId: l.unitId ?? unitId, side: l.side ?? g.unit.side, category: "цепочка приказов", text: l.text, details: l.details });
+  }
+  return { ok: true, entry: res.entry, reason: res.reason };
+}
+
+/**
+ * Отменяет последнее запланированное звено цепочки подразделения.
+ * Если запланированных звеньев нет — снимает текущий приказ подразделения (маршрут и связанное тактическое действие),
+ * подразделение остаётся на месте.
+ * Возвращает { ok, removed: "queued" | "current" | null, entry? }.
+ */
+export function cancelLastChainOrder(state, unitId) {
+  const g = guardPlayer(state, unitId);
+  if (!g.ok) return { ok: false, removed: null, reason: g.error };
+  const u = g.unit;
+  const queuedChain = (state.orderQueue?.orders || [])
+    .filter((o) => o && o.unitId === unitId && o.status === "queued" && isChainLinkEntry(o))
+    .sort((a, b) => a.seq - b.seq);
+  if (queuedChain.length > 0) {
+    const last = queuedChain[queuedChain.length - 1];
+    const res = cancelQueuedOrder(state.orderQueue, last.id, {
+      turn: state.turn,
+      reason: "отменено последнее звено цепочки",
+    });
+    if (!res.ok) return { ok: false, removed: null, reason: res.reason };
+    for (const l of res.logEntries || []) {
+      addLog(state, "command", { unitId: u.id, side: u.side, category: "цепочка приказов", text: l.text });
+    }
+    return { ok: true, removed: "queued", entry: res.entry };
+  }
+  const hasCurrent = Boolean(u.route || u.tacticalAction || u.order);
+  if (hasCurrent) {
+    u.route = null;
+    u.etaMin = 0;
+    u.etaTurns = 0;
+    u.tacticalAction = null;
+    u.order = null;
+    addLog(state, "command", {
+      unitId: u.id,
+      side: u.side,
+      category: "цепочка приказов",
+      text: (u.name ?? u.id) + ": текущий приказ и маршрут отменены, подразделение остаётся на месте.",
+    });
+    return { ok: true, removed: "current" };
+  }
+  return { ok: true, removed: null };
 }
 
 // ------------------------------------------------------------------ фазы хода
@@ -1849,19 +2069,39 @@ function applyQueuedPayload(state, entry, sink) {
     if (unit.route) replanRemaining(state, unit);
   }
   if (payload.tacticalAction !== undefined) unit.tacticalAction = payload.tacticalAction;
+  else if (typeof payload.type === "string" && TACTICAL_ACTIONS.includes(payload.type)) unit.tacticalAction = payload.type;
+  else if (Array.isArray(payload.waypoints) && payload.waypoints.length && unit.tacticalAction && HOLD_ACTIONS.has(unit.tacticalAction)) {
+    unit.tacticalAction = null;
+  }
   if (payload.fireTargetId !== undefined) unit.fireTargetId = payload.fireTargetId;
   if (payload.holdFire !== undefined) unit.holdFire = Boolean(payload.holdFire);
   if (typeof payload.fireIntensity === "string" && payload.fireIntensity) unit.fireIntensity = payload.fireIntensity;
   if (Array.isArray(payload.waypoints) && payload.waypoints.length) {
-    const built = buildManeuverRoute(state, unit, payload.waypoints, unit.maneuverMode ?? "contact");
-    if (built.found) {
-      unit.route = { waypoints: built.waypoints, maneuverRoute: built.route, maneuverMode: unit.maneuverMode, waypointsReached: 0, totalM: built.totalM, remainingM: built.totalM };
-      recomputeEta(state, unit);
+    const norm = normalizeWaypointsList(payload.waypoints);
+    if (norm.ok && norm.waypoints.length) {
+      const built = buildManeuverRoute(state, unit, norm.waypoints, unit.maneuverMode ?? "contact");
+      if (built.found) {
+        unit.route = makeUnitRouteObject(state, unit, norm.waypoints, built.route);
+        recomputeEta(state, unit);
+      }
     }
+  } else if (payload.type === "hold") {
+    unit.route = null;
+    unit.etaMin = 0;
+    unit.etaTurns = 0;
   }
-  if (payload.digIn === true || payload.action === "dig_in") {
+  if (payload.digIn === true || payload.action === "dig_in" || payload.type === "dig_in") {
     try { startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit); } catch { /* ignore */ }
   }
+  unit.order = {
+    maneuverMode: unit.maneuverMode,
+    tacticalAction: unit.tacticalAction ?? null,
+    fireTargetId: unit.fireTargetId ?? null,
+    halt: payload.type === "hold",
+    issuedTurn: state.turn,
+    source: "queue",
+    orderId: entry.id,
+  };
   recordAar(state, {
     type: "order_issued",
     side: unit.side,
