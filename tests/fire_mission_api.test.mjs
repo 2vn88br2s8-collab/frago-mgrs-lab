@@ -494,6 +494,82 @@ test("техника распознаётся по vehicleType и vehicles", () 
 });
 
 
+
+suite("last review fixes");
+
+test("отчёт по событиям advanceFireSupportTurn определяет сторону стрельбы", () => {
+  const s = game();
+  const own = api.submitFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(300, 300), fireMode: "planned", salvos: 1 });
+  const enemy = api.submitFireMission(s, { side: "rf", batteryId: "rf_bty_1", target: at(80, 40), fireMode: "planned", salvos: 1 });
+  assert(own.ok && enemy.ok, (own.reason || "") + (enemy.reason || ""));
+  const events = [];
+  for (let i = 0; i < 3; i++) events.push(...fs.advanceFireSupportTurn(s.fireSupport, s.units, {}).events);
+  const salvos = events.filter((e) => e.type === "salvo");
+  assert(salvos.length >= 2, "есть залпы обеих сторон: " + events.map((e) => e.type).join(","));
+  assert(salvos.every((e) => e.side === undefined), "события залпа без side");
+  const zsu = api.getFireSupportKnownReport(s, "zsu", events);
+  const rf = api.getFireSupportKnownReport(s, "rf", events);
+  const ownId = own.missionIds[0];
+  const enemyId = enemy.missionIds[0];
+  assert(zsu.some((e) => e.missionId === ownId && Array.isArray(e.impacts)), "свой залп и его разрывы видны ЗСУ");
+  assert(!zsu.some((e) => e.missionId === enemyId || e.zoneId === enemyId), "id заявки противника не раскрыт ЗСУ");
+  assert(rf.some((e) => e.missionId === enemyId && Array.isArray(e.impacts)), "свой залп виден rf");
+  assert(!rf.some((e) => e.missionId === ownId), "id заявки ЗСУ не раскрыт rf");
+  const leaked = zsu.filter((e) => e.type === "salvo" && e.missionId !== ownId);
+  assert(leaked.every((e) => e.missionId === undefined && e.impacts === undefined), "чужой залп без идентификаторов и разрывов");
+});
+
+test("profileId пехоты не делает подразделение техникой", () => {
+  const seen = [];
+  const units = [
+    { id: "inf", side: "rf", position: at(300, 300), profileId: "soldier", soldiers: [] },
+    { id: "inf2", side: "rf", position: at(302, 300), profileId: "infantry", soldiers: [] },
+  ];
+  const g = fs.toGrid({ frame: null }, at(300, 300));
+  fs.applyIndirectFireImpacts(units, [{ easting: g.e, northing: g.n, roundIndex: 0 }], { ammoType: "he", fragRadiusM: 40 }, createRng(1), {
+    gridState: { frame: null },
+    onVehicleImpact: (u) => { seen.push(u.id); return null; },
+  });
+  assert(seen.length === 0, "пехота не техника: " + seen.join(","));
+});
+
+test("повторное разрешение зон за тот же ход ничего не делает", () => {
+  const s = game();
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: square, batteryIds: ["zsu_bty_1"], triggerMode: "manual" });
+  assert(z.ok, z.reason);
+  api.triggerFireZone(s, z.zoneId, { side: "zsu" });
+  const first = api.resolveFireZonesTurn(s, { turn: 1 });
+  assert(first.applied.length > 0, "первый вызов стреляет");
+  const ammo = fs.getBattery(s.fireSupport, "zsu_bty_1").ammo.he;
+  const second = api.resolveFireZonesTurn(s, { turn: 1 });
+  assert(second.skipped === true && second.applied.length === 0, "повтор — пустой");
+  assert(fs.getBattery(s.fireSupport, "zsu_bty_1").ammo.he === ammo, "БК не списан повторно");
+});
+
+test("manualTriggers не открывает зону другой стороны", () => {
+  const s = game();
+  const rfSquare = [at(-80, -80), at(80, -80), at(80, 80), at(-80, 80)];
+  const rfZone = api.planFireZone(s, { side: "rf", type: "zso", vertices: rfSquare, batteryIds: ["rf_bty_1"], triggerMode: "manual" });
+  assert(rfZone.ok, rfZone.reason);
+  const zsuZone = api.planFireZone(s, { side: "zsu", type: "zso", vertices: [at(1400, 1400), at(1600, 1400), at(1600, 1600), at(1400, 1600)], batteryIds: ["zsu_bty_1"], triggerMode: "manual" });
+  assert(zsuZone.ok, zsuZone.reason);
+  api.resolveFireZonesTurn(s, { turn: 1, manualTriggers: [rfZone.zoneId] });
+  assert(s.fireZones.zones[rfZone.zoneId].status !== "cancelled", "статус зоны rf восстановлен");
+  const rfFired = (s.fireZones.appliedLog || []).some((a) => a.zoneId === rfZone.zoneId);
+  assert(rfFired, "ручной пуск своей зоны стороны rf срабатывает");
+});
+
+test("повторный applyHigherHqSalvos не стирает сохранённые отчёты", () => {
+  const { state, step } = hqScenario();
+  const first = api.applyHigherHqSalvos(state, step, null);
+  assert(first.applied.length === 1);
+  const before = JSON.stringify(state.higherHqKnownReports);
+  assert(state.higherHqKnownReports.zsu.length + state.higherHqKnownReports.rf.length > 0);
+  api.applyHigherHqSalvos(state, step, null);
+  assert(JSON.stringify(state.higherHqKnownReports) === before, "пустой повтор не стирает отчёты");
+  assert(JSON.stringify(state.higherHqState.higherHq.knownReports) === before);
+});
+
 const sum = summarize();
 for (const x of sum.results) console.log((x.ok ? "PASS " : "FAIL ") + x.suite + " :: " + x.name + (x.ok ? "" : "\n  " + x.error));
 console.log("Итого: " + sum.passed + "/" + sum.total);

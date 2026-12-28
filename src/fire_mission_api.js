@@ -656,6 +656,28 @@ export function submitFireMission(state, request = {}) {
  * Свои подразделения показываются полностью; подразделения противника — только опознанные (identified)
  * контакты стороны; остальные сводятся к счётчику без id и позиций.
  */
+function resolveEventSide(state, ev) {
+  const direct = normalizeFireSide(ev?.side ?? null);
+  if (direct === "zsu" || direct === "rf") return direct;
+  const fs = fsOf(state);
+  if (ev?.missionId !== undefined && ev.missionId !== null) {
+    const m = (fs?.missions || []).find((x) => x && String(x.id) === String(ev.missionId));
+    const ms = normalizeFireSide(m?.side ?? null);
+    if (ms === "zsu" || ms === "rf") return ms;
+  }
+  if (ev?.batteryId !== undefined && ev.batteryId !== null && fs) {
+    const b = getBattery(fs, ev.batteryId);
+    const bs = normalizeFireSide(b?.side ?? null);
+    if (bs === "zsu" || bs === "rf") return bs;
+  }
+  if (ev?.zoneId !== undefined && ev.zoneId !== null) {
+    const z = state?.fireZones?.zones?.[ev.zoneId];
+    const zs = normalizeFireSide(z?.side ?? null);
+    if (zs === "zsu" || zs === "rf") return zs;
+  }
+  return null;
+}
+
 export function getFireSupportKnownReport(state, side, events = []) {
   const s = normalizeFireSide(side);
   const known = knownUnitIds(state, s);
@@ -668,13 +690,19 @@ export function getFireSupportKnownReport(state, side, events = []) {
     if (ev.requestId !== undefined) e.requestId = ev.requestId;
     if (ev.ammoType !== undefined) e.ammoType = ev.ammoType;
     if (ev.rounds !== undefined) e.rounds = ev.rounds;
-    const firingSide = normalizeFireSide(ev.side ?? null);
+    const firingSide = resolveEventSide(state, ev);
     const units = Array.isArray(ev.units) ? ev.units : Array.isArray(ev.appliedUnits) ? ev.appliedUnits : [];
     const hitOwn = units.some((u) => u && normalizeFireSide(u.side) === s);
-    const enemyFired = firingSide && firingSide !== s;
-    if (enemyFired && !hitOwn && ev.observed !== true) continue;
-    if (ev.impacts && firingSide === s) e.impacts = clone(ev.impacts);
-    if (ev.impactCenter && (firingSide === s || ev.observed === true || hitOwn)) e.impactCenter = clone(ev.impactCenter);
+    const ownFired = firingSide === s;
+    const enemyFired = Boolean(firingSide && firingSide !== s);
+    if (!ownFired && !hitOwn && ev.observed !== true) continue;
+    if (enemyFired || !firingSide) {
+      delete e.missionId;
+      delete e.zoneId;
+      delete e.requestId;
+    }
+    if (ev.impacts && ownFired) e.impacts = clone(ev.impacts);
+    if (ev.impactCenter && (ownFired || ev.observed === true || hitOwn)) e.impactCenter = clone(ev.impactCenter);
     const shown = [];
     for (const u of units) {
       const us = normalizeFireSide(u.side);
@@ -777,8 +805,13 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
     zsu: getFireSupportKnownReport(state, "zsu", events),
     rf: getFireSupportKnownReport(state, "rf", events),
   };
-  state.higherHqKnownReports = clone(knownReports);
-  if (hs?.higherHq) hs.higherHq.knownReports = clone(knownReports);
+  const stored = state.higherHqKnownReports && typeof state.higherHqKnownReports === "object" ? state.higherHqKnownReports : { zsu: [], rf: [] };
+  for (const side of ["zsu", "rf"]) {
+    if (!Array.isArray(stored[side])) stored[side] = [];
+    if (knownReports[side].length) stored[side].push(...clone(knownReports[side]));
+  }
+  state.higherHqKnownReports = stored;
+  if (hs?.higherHq) hs.higherHq.knownReports = clone(stored);
   return { applied, knownReports };
 }
 
@@ -1002,6 +1035,9 @@ export function resolveFireZonesTurn(state, opts = {}) {
   const fs = fsOf(state);
   if (!fz || !fz.zones || !fs) return { turn: opts.turn ?? state?.turn ?? null, zoneReports: [], events: [], applied: [] };
   const turn = isNum(opts.turn) ? opts.turn : (state.turn ?? fz.turn + 1);
+  if (isNum(fz.lastResolvedTurn) && turn <= fz.lastResolvedTurn) {
+    return { turn, zoneReports: [], events: [], applied: [], targetEffects: [], skipped: true, reason: "already_resolved" };
+  }
   const handle = rngHandle(state, opts.rng);
   const rng = handle.rng.fork ? handle.rng.fork("fire_zones|" + String(turn)) : handle.rng;
   const tdm = turnDurationMinOf(state, fs);
@@ -1062,15 +1098,22 @@ export function resolveFireZonesTurn(state, opts = {}) {
       saved[z.id] = z.status;
       if (z.status !== "completed" && z.status !== "cancelled") z.status = "cancelled";
     }
-    const stepSide = stepFireZonesTurn(fz, {
-      turn,
-      turnDurationSec: tdm * 60,
-      enemies: contactsByObserver[side],
-      rng,
-      roe: opts.roe,
-      manualTriggers: opts.manualTriggers,
-    });
-    for (const [id, st] of Object.entries(saved)) fz.zones[id].status = st;
+    const manual = Array.isArray(opts.manualTriggers)
+      ? opts.manualTriggers.filter((id) => ids.includes(typeof id === "object" ? id?.zoneId ?? id?.id : id))
+      : opts.manualTriggers;
+    let stepSide;
+    try {
+      stepSide = stepFireZonesTurn(fz, {
+        turn,
+        turnDurationSec: tdm * 60,
+        enemies: contactsByObserver[side],
+        rng,
+        roe: opts.roe,
+        manualTriggers: manual,
+      });
+    } finally {
+      for (const [id, st] of Object.entries(saved)) if (fz.zones[id]) fz.zones[id].status = st;
+    }
     for (const zr of stepSide.zoneReports || []) if (ids.includes(zr.zoneId)) zoneReports.push(zr);
     if (Array.isArray(stepSide.targetEffects)) targetEffects.push(...stepSide.targetEffects);
   }
@@ -1154,6 +1197,7 @@ export function resolveFireZonesTurn(state, opts = {}) {
   }
   if (!Array.isArray(fz.appliedLog)) fz.appliedLog = [];
   for (const a of applied) fz.appliedLog.push(clone(a));
+  fz.lastResolvedTurn = turn;
   handle.save();
   return { turn, zoneReports: step.zoneReports, events, applied, targetEffects: step.targetEffects };
 }

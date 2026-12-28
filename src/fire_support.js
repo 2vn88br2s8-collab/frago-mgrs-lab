@@ -847,7 +847,7 @@ function isVehicleUnit(u) {
   if (vehicleProfileOf(u)) return true;
   if (Array.isArray(u.vehicles) && u.vehicles.length > 0) return true;
   if (u.vehicle && typeof u.vehicle === "object" && vehicleProfileOf(u.vehicle)) return true;
-  return Boolean(u.vehicle || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId || u.vehicleType || u.vehicleClass || u.profileId || u.damageState);
+  return Boolean(u.vehicle || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId || u.vehicleType || u.vehicleClass || u.damageState);
 }
 
 function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
