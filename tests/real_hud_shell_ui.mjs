@@ -1703,12 +1703,16 @@ async function verifyViewport(label, width, height) {
       await shortTap(302);
       const shortTapSelectedOpens = infoShown();
       closeInfo();
-      // c) long-press при выбранном подразделении — попап НЕ открывается
+      // c) long-press при выбранном подразделении — попап открывается
       app.selectUnit(zsu.id);
       await sleep(60);
       await longPress(303);
       const longPressSelectedOpens = infoShown();
       const selectedAfterLongPress = app.state.selectedUnitId;
+      const cyclerSel = document.getElementById('ttUnitCycler');
+      const cyclerVisibleSelected = !!cyclerSel && !cyclerSel.hidden && getComputedStyle(cyclerSel).display !== 'none' && cyclerSel.getBoundingClientRect().height > 0;
+      const infoCyclerOverlapSelected = longPressSelectedOpens && cyclerVisibleSelected ? ov(rect(info), rect(cyclerSel)) : -1;
+      const infoAboveCyclerSelected = longPressSelectedOpens && cyclerVisibleSelected ? rect(info).b <= rect(cyclerSel).t + 0.5 : false;
       closeInfo();
       // d) long-press по пустой местности без выбранного подразделения — попап открывается
       app.selectUnit(null);
@@ -1738,6 +1742,7 @@ async function verifyViewport(label, width, height) {
         layerBtnCount: layerBtns.length, layerStyles, pillHiddenWithLayers, pillShown, pillTextCancelOverlap, pillDisplay,
         infoVisible, utmLine, hasNaN: /NaN/.test(infoText), cyclerVisible, infoCyclerOverlap, infoAboveCycler, zoomText, zoomNow,
         emptyPointFound: ex !== null, shortTapNoSelectionOpens, shortTapSelectedOpens, longPressSelectedOpens, selectedAfterLongPress, infoRectDbg, cyclerRectDbg,
+        cyclerVisibleSelected, infoCyclerOverlapSelected, infoAboveCyclerSelected,
       };
     })()`);
     assert(!uxAdd.moreVisible, `${label}: «Подробнее/Свернуть» button still visible ${JSON.stringify(uxAdd.moreVisible)}`);
@@ -1751,11 +1756,11 @@ async function verifyViewport(label, width, height) {
     assert(uxAdd.pillShown && uxAdd.pillTextCancelOverlap === 0, `${label}: #radialPromptPill text overlaps «Отмена» ${JSON.stringify({ pillShown: uxAdd.pillShown, ov: uxAdd.pillTextCancelOverlap, d: uxAdd.pillDisplay })}`);
     assert(uxAdd.emptyPointFound, `${label}: no empty map point found for popover trigger test`);
     assert(!uxAdd.shortTapNoSelectionOpens && !uxAdd.shortTapSelectedOpens, `${label}: short tap on empty map opened «Точка AO · MGRS» ${JSON.stringify(uxAdd)}`);
-    assert(!uxAdd.longPressSelectedOpens, `${label}: long-press with a selected unit opened «Точка AO · MGRS» ${JSON.stringify(uxAdd)}`);
+    assert(uxAdd.longPressSelectedOpens && uxAdd.selectedAfterLongPress, `${label}: long-press with a selected unit did not open «Точка AO · MGRS» or lost selection ${JSON.stringify(uxAdd)}`);
     assert(uxAdd.infoVisible && !uxAdd.hasNaN && /UTM:/.test(uxAdd.utmLine) && /\d+E\s*\/\s*\d+N/.test(uxAdd.utmLine),
       `${label}: map point popover UTM invalid ${JSON.stringify({ infoVisible: uxAdd.infoVisible, utm: uxAdd.utmLine, hasNaN: uxAdd.hasNaN })}`);
     if (width <= 768) {
-      assert(uxAdd.cyclerVisible && uxAdd.infoCyclerOverlap === 0 && uxAdd.infoAboveCycler,
+      assert(uxAdd.cyclerVisibleSelected && uxAdd.infoCyclerOverlapSelected === 0 && uxAdd.infoAboveCyclerSelected,
         `${label}: map point popover overlaps unit cycler ${JSON.stringify({ ov: uxAdd.infoCyclerOverlap, above: uxAdd.infoAboveCycler })}`);
     }
     assert(/^z\d+$/.test(uxAdd.zoomText) && uxAdd.zoomText === 'z' + Math.round(uxAdd.zoomNow),
@@ -2901,6 +2906,324 @@ async function verifyViewport(label, width, height) {
       assert(opened, `${label}: short tap on HQ tab did not open HQ`);
       await evalJs(`document.querySelector('.tp-modal [data-tp="modalClose"]')?.click()`);
       console.log(`PASS  Chrome ${label}: HQ edge tab drag ${Math.round(before.top)}→${Math.round(after.top)}, no accidental open, stored=${after.stored}%, tap opens`);
+    }
+
+
+    if (width === 390) {
+      // HQ → ISTAR: выбор в <select> «Наблюдатель / БпЛА» не закрывает шторку.
+      const selCheck = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        if (!modal.hidden) modal.querySelector('[data-tp="modalClose"]')?.click();
+        await sleep(120);
+        document.getElementById('ttHqEdgeTab').click();
+        await sleep(250);
+        [...modal.querySelectorAll('.hq-tab')].find((b) => b.dataset.hqTab === 'istar')?.click();
+        await sleep(650);
+        const sel = modal.querySelector('[data-mci="zoneObserver"]');
+        if (!sel) return { missing: true, hidden: modal.hidden };
+        const opt = [...sel.options].find((o) => /Отряд: 2-е отд\./.test(o.textContent || ''));
+        sel.focus();
+        sel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        sel.value = opt ? opt.value : '';
+        sel.dispatchEvent(new Event('input', { bubbles: true }));
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(250);
+        const again = modal.querySelector('[data-mci="zoneObserver"]');
+        return {
+          hidden: modal.hidden,
+          kind: modal.dataset.kind,
+          tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(','),
+          value: again ? again.value : null,
+          text: again && again.selectedIndex >= 0 ? again.options[again.selectedIndex].textContent : null,
+          wanted: opt ? opt.value : null,
+          font: again ? getComputedStyle(again).fontSize : null,
+        };
+      })()`);
+      assert(!selCheck.missing && selCheck.hidden === false && selCheck.kind === 'reserves' && selCheck.tab === 'istar' && selCheck.wanted && selCheck.value === selCheck.wanted && /2-е отд/.test(selCheck.text || ''),
+        label + ': HQ select closed the drawer or lost the value ' + JSON.stringify(selCheck));
+      assert(parseFloat(selCheck.font) >= 16, label + ': HQ select font-size below 16px ' + JSON.stringify(selCheck));
+
+      // Click по фону сразу после change, без нажатия на фон, не закрывает HQ.
+      const ghost = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        const sel = modal.querySelector('[data-mci="zoneObserver"]');
+        sel.focus();
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        modal.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await sleep(120);
+        const focusedStillOpen = !modal.hidden;
+        sel.blur();
+        await sleep(40);
+        modal.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await sleep(120);
+        return { focusedStillOpen, afterBlurOpen: !modal.hidden, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(','), value: modal.querySelector('[data-mci="zoneObserver"]')?.value };
+      })()`);
+      assert(ghost.focusedStillOpen && ghost.afterBlurOpen && ghost.tab === 'istar' && ghost.value === selCheck.wanted,
+        label + ': backdrop click after select change closed HQ ' + JSON.stringify(ghost));
+
+      // Следующий осознанный тап по вкладке HQ срабатывает с первого раза.
+      const tabRect = await evalJs(`(() => { const b = [...document.querySelectorAll('.tp-modal .hq-tab')].find((x) => x.dataset.hqTab === 'fire'); const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: tabRect.x, y: tabRect.y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+      await sleep(40);
+      await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await sleep(700);
+      const afterTab = await evalJs(`(() => { const m = document.querySelector('.tp-modal[data-tp="modal"]'); return { hidden: m.hidden, tab: [...m.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(',') }; })()`);
+      assert(afterTab.hidden === false && afterTab.tab === 'fire', label + ': next deliberate HQ tab tap did not switch on first try ' + JSON.stringify(afterTab));
+
+      // ОгВП: выбор средства залпа сохраняет значение и не закрывает HQ; перерисовка тела сохраняет вкладку и значение.
+      const fireSel = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        const sel = modal.querySelector('[data-tp="salvoAsset"]');
+        if (!sel || sel.options.length < 2) return { missing: true };
+        sel.focus();
+        sel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        sel.value = sel.options[1].value;
+        sel.dispatchEvent(new Event('input', { bubbles: true }));
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(150);
+        modal.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await sleep(120);
+        const wanted = sel.options[1].value;
+        const before = { hidden: modal.hidden, value: modal.querySelector('[data-tp="salvoAsset"]').value, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(','), font: getComputedStyle(modal.querySelector('[data-tp="salvoAsset"]')).fontSize };
+        window.__MGRS_APP__ && document.querySelector('.tp-modal [data-tp="reqSalvo"]');
+        // перерисовка тела HQ через повторное открытие
+        document.getElementById('ttHqEdgeTab').click();
+        await sleep(300);
+        const after = { hidden: modal.hidden, value: modal.querySelector('[data-tp="salvoAsset"]')?.value, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(',') };
+        return { wanted, before, after };
+      })()`);
+      assert(!fireSel.missing && fireSel.before.hidden === false && fireSel.before.value === fireSel.wanted && fireSel.before.tab === 'fire' && parseFloat(fireSel.before.font) >= 16,
+        label + ': ОгВП select changed HQ state ' + JSON.stringify(fireSel));
+      assert(fireSel.after.hidden === false && fireSel.after.value === fireSel.wanted && fireSel.after.tab === 'fire',
+        label + ': HQ re-render lost tab or select value ' + JSON.stringify(fireSel));
+
+      // Привязка наблюдателя существующей зоны внутри HQ доходит до обработчика change.
+      const bind = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        [...modal.querySelectorAll('.hq-tab')].find((b) => b.dataset.hqTab === 'istar')?.click();
+        await sleep(650);
+        const mgrs = modal.querySelector('[data-mci="zoneMgrs"]');
+        mgrs.value = '36U UB 12345 67890';
+        mgrs.dispatchEvent(new Event('input', { bubbles: true }));
+        modal.querySelector('[data-mci="addZone"]').click();
+        await sleep(350);
+        const zs = modal.querySelector('select.mci-zone-observer');
+        if (!zs) return { missing: true };
+        zs.value = 'zsu_2sq';
+        zs.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(300);
+        const zones = window.__MGRS_APP__.state.istarUi?.zones || [];
+        const z = zones[zones.length - 1];
+        const again = modal.querySelector('select.mci-zone-observer');
+        return { hidden: modal.hidden, observer: z ? (z.observerId || (z.watchers && z.watchers[0]) || null) : null, value: again?.value || null, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(',') };
+      })()`);
+      assert(!bind.missing && bind.hidden === false && bind.observer === 'zsu_2sq' && bind.value === 'zsu_2sq' && bind.tab === 'istar',
+        label + ': zone observer binding inside HQ did not apply ' + JSON.stringify(bind));
+
+      // Осознанный тап по фону сразу после выбора, пока <select> ещё в фокусе, закрывает HQ с первого раза.
+      const focusedTap = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        if (modal.hidden) document.getElementById('ttHqEdgeTab').click();
+        await sleep(250);
+        [...modal.querySelectorAll('.hq-tab')].find((b) => b.dataset.hqTab === 'istar')?.click();
+        await sleep(600);
+        const sel = modal.querySelector('[data-mci="zoneObserver"]');
+        sel.focus();
+        sel.value = 'zsu_2sq';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(80);
+        return { open: !modal.hidden, focused: document.activeElement === sel };
+      })()`);
+      const backPt2 = await evalJs(`(() => { const m = document.querySelector('.tp-modal[data-tp="modal"]'); const c = m.querySelector('.tp-card').getBoundingClientRect(); return { x: Math.max(4, c.left / 2), y: Math.round(window.innerHeight / 2) }; })()`);
+      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: backPt2.x, y: backPt2.y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+      await sleep(40);
+      await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await sleep(300);
+      const closedFocused = await evalJs(`document.querySelector('.tp-modal[data-tp="modal"]').hidden === true`);
+      assert(focusedTap.open && closedFocused, label + ': deliberate backdrop tap right after select choice did not close HQ ' + JSON.stringify({ focusedTap, closedFocused }));
+
+      // Обычный тап по фону по-прежнему закрывает HQ (после окна защиты).
+      await evalJs(`(() => { const m = document.querySelector('.tp-modal[data-tp="modal"]'); if (m.hidden) document.getElementById('ttHqEdgeTab').click(); })()`);
+      await sleep(600);
+      await evalJs(`(() => { const s = document.querySelector('.tp-modal select'); s?.blur(); })()`);
+      await sleep(500);
+      const backPt = await evalJs(`(() => { const m = document.querySelector('.tp-modal[data-tp="modal"]'); const c = m.querySelector('.tp-card').getBoundingClientRect(); return { x: Math.max(4, c.left / 2), y: Math.round(window.innerHeight / 2), open: !m.hidden }; })()`);
+      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: backPt.x, y: backPt.y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+      await sleep(40);
+      await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await sleep(300);
+      const closedByTap = await evalJs(`document.querySelector('.tp-modal[data-tp="modal"]').hidden === true`);
+      assert(backPt.open && closedByTap, label + ': normal backdrop tap did not close HQ ' + JSON.stringify({ backPt, closedByTap }));
+      console.log('PASS  Chrome ' + label + ': HQ selects keep drawer/tab/value, ghost backdrop click ignored, next tab tap works, zone observer binds, backdrop tap closes');
+
+      // Лимит 2/2: «По точке на карте» сообщает о перегрузке и не закрывает HQ.
+      const limitCheck = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+        const flash = document.getElementById('flash');
+        if (modal.hidden || modal.dataset.kind !== 'reserves') document.getElementById('ttHqEdgeTab').click();
+        await sleep(200);
+        [...modal.querySelectorAll('.hq-tab')].find((b) => b.dataset.hqTab === 'istar')?.click();
+        await sleep(600);
+        for (let i = 0; i < 2; i++) {
+          modal.querySelector('[data-tp="reqRecon"]')?.click();
+          await sleep(180);
+        }
+        const hq = window.__MGRS_APP__.state.higherHqState?.higherHq;
+        const active = (hq?.requests || []).filter((r) => r && (r.status === 'approved' || r.status === 'executing')).length;
+        if (flash) { flash.textContent = ''; flash.style.display = 'none'; }
+        modal.querySelector('[data-tp="reqReconPick"]')?.click();
+        await sleep(200);
+        const pill = document.getElementById('radialPromptPill');
+        const recon = {
+          active,
+          hidden: modal.hidden,
+          flash: flash ? flash.textContent : '',
+          pick: document.body.classList.contains('hq-map-pick'),
+          pill: !!pill && pill.classList.contains('show'),
+          hintHidden: document.querySelector('.tp-hint')?.hidden !== false,
+        };
+        [...modal.querySelectorAll('.hq-tab')].find((b) => b.dataset.hqTab === 'fire')?.click();
+        await sleep(600);
+        if (flash) { flash.textContent = ''; flash.style.display = 'none'; }
+        modal.querySelector('[data-tp="reqSalvoPick"]')?.click();
+        await sleep(200);
+        const salvo = {
+          hidden: modal.hidden,
+          flash: flash ? flash.textContent : '',
+          pick: document.body.classList.contains('hq-map-pick'),
+          pill: !!pill && pill.classList.contains('show'),
+          hintHidden: document.querySelector('.tp-hint')?.hidden !== false,
+          tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(','),
+        };
+        modal.querySelector('[data-tp="modalClose"]')?.click();
+        await sleep(120);
+        return { recon, salvo };
+      })()`);
+      const overload = 'Средства старшего начальника перегружены (активных задач: 2/2)';
+      assert(limitCheck.recon.active >= 2 && limitCheck.recon.hidden === false && limitCheck.recon.flash === overload && limitCheck.recon.pick === false && limitCheck.recon.pill === false && limitCheck.recon.hintHidden,
+        label + ': ISTAR map pick at 2/2 ' + JSON.stringify(limitCheck.recon));
+      assert(limitCheck.salvo.hidden === false && limitCheck.salvo.flash === overload && limitCheck.salvo.pick === false && limitCheck.salvo.pill === false && limitCheck.salvo.hintHidden,
+        label + ': ОгВП map pick at 2/2 ' + JSON.stringify(limitCheck.salvo));
+      console.log('PASS  Chrome ' + label + ': senior HQ 2/2 blocks map pick immediately and keeps HQ open');
+
+      const bars = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const app = window.__MGRS_APP__;
+        app.selectUnit('zsu_1sq');
+        await sleep(120);
+        const sheet = document.querySelector('.tt-unit-sheet');
+        if (!sheet.classList.contains('expanded')) document.querySelector('[data-tt="more"]')?.click();
+        await sleep(200);
+        [...document.querySelectorAll('.tt-sheet-tab')].find((b) => /Состояние/.test(b.textContent || ''))?.click();
+        await sleep(450);
+        const tracks = [...document.querySelectorAll('.mgrs-ue-track')].map((t) => { const r = t.getBoundingClientRect(); return { left: Math.round(r.left * 10) / 10, right: Math.round(r.right * 10) / 10 }; });
+        const labels = [...document.querySelectorAll('.mgrs-ue-label')].map((l) => ({ t: (l.textContent || '').trim(), fits: l.scrollWidth <= l.clientWidth + 1 }));
+        const page = document.querySelector('.tt-sheet-page[data-sheet-page="state"]');
+        const bodyText = page ? page.textContent || '' : '';
+        const headerText = document.querySelector('.tt-unit-sheet')?.textContent || '';
+        return {
+          tracks,
+          labels,
+          heading: page?.querySelector('h4')?.textContent || '',
+          bodyMgrs: /MGRS\s*:/.test(bodyText),
+          soil: /Грунт/.test(bodyText) && /Подавление/.test(bodyText),
+          headerMgrs: /36U/.test(headerText),
+        };
+      })()`);
+      const sameLeft = bars.tracks.length === 5 && bars.tracks.every((t) => Math.abs(t.left - bars.tracks[0].left) <= 1);
+      const sameRight = bars.tracks.length === 5 && bars.tracks.every((t) => Math.abs(t.right - bars.tracks[0].right) <= 1);
+      assert(sameLeft && sameRight, label + ': status bars are not aligned ' + JSON.stringify(bars.tracks));
+      assert(bars.labels.length === 5 && bars.labels.every((l) => l.fits), label + ': status bar label clipped ' + JSON.stringify(bars.labels));
+      assert(!bars.bodyMgrs && bars.soil && bars.headerMgrs && bars.heading !== 'Координаты и приказы', label + ': duplicate MGRS or heading ' + JSON.stringify(bars));
+      console.log('PASS  Chrome ' + label + ': 5 status bars aligned, labels fit, no duplicate MGRS in «Состояние»');
+    }
+
+    if (width === 390) {
+      const mapGestures = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const app = window.__MGRS_APP__;
+        if (app.radial.isOpen()) app.radial.close();
+        document.querySelector('.tp-modal [data-tp="modalClose"]')?.click();
+        const sheet0 = document.querySelector('.tt-unit-sheet');
+        if (sheet0 && sheet0.classList.contains('expanded')) document.querySelector('[data-tt="more"]')?.click();
+        await sleep(150);
+        const canvas = document.getElementById('map');
+        const cvs = canvas.getBoundingClientRect();
+        let ex = null; let ey = null;
+        outer: for (let fy = 0.22; fy <= 0.55; fy += 0.04) {
+          for (let fx = 0.18; fx <= 0.8; fx += 0.05) {
+            const sx = cvs.width * fx; const sy = cvs.height * fy;
+            const near = app.state.units.some((u) => u.position && Math.hypot(app.mapLayer.worldToScreen(u.position.lat, u.position.lon).x - sx, app.mapLayer.worldToScreen(u.position.lat, u.position.lon).y - sy) < 70);
+            if (!near) { ex = cvs.left + sx; ey = cvs.top + sy; break outer; }
+          }
+        }
+        return { ex, ey };
+      })()`);
+      const touchTap = async (x, y) => {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(50);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(220);
+      };
+      const touchLong = async (x, y) => {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(700);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(250);
+      };
+      assert(mapGestures.ex != null, label + ': no empty map point for deselection test');
+      await evalJs(`window.__MGRS_APP__.selectUnit('zsu_1sq')`);
+      await sleep(150);
+      // open radial by selecting then tapping the unit if needed; selection itself is enough for card/cycler
+      const beforeTap = await evalJs(`(() => { const c = document.getElementById('ttUnitCycler'); const s = document.querySelector('.tt-unit-sheet'); return { sel: window.__MGRS_APP__.state.selectedUnitId, cycler: !!c && !c.hidden && getComputedStyle(c).display !== 'none', sheet: !!s && !s.hidden }; })()`);
+      await touchTap(mapGestures.ex, mapGestures.ey);
+      const afterTap = await evalJs(`(() => { const c = document.getElementById('ttUnitCycler'); const s = document.querySelector('.tt-unit-sheet'); const app = window.__MGRS_APP__; return { sel: app.state.selectedUnitId, radial: app.radial.isOpen(), cyclerHidden: !c || c.hidden || getComputedStyle(c).display === 'none', sheetHidden: !s || s.hidden, info: getComputedStyle(document.getElementById('info')).display !== 'none' }; })()`);
+      assert(beforeTap.sel === 'zsu_1sq' && beforeTap.cycler && beforeTap.sheet && afterTap.sel == null && !afterTap.radial && afterTap.cyclerHidden && afterTap.sheetHidden && !afterTap.info,
+        label + ': short tap on empty map did not deselect/hide card and cycler ' + JSON.stringify({ beforeTap, afterTap }));
+
+
+      // Радиальное меню открыто: тап по его фону на пустой карте закрывает меню и снимает выделение.
+      await evalJs(`(() => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); app.openRadialForUnit('zsu_1sq'); })()`);
+      await sleep(600);
+      const radialBefore = await evalJs(`(() => { const app = window.__MGRS_APP__; const bd = document.getElementById('radialMenuBackdrop'); return { open: app.radial.isOpen(), sel: app.state.selectedUnitId, backdrop: !!bd && getComputedStyle(bd).display !== 'none' }; })()`);
+      assert(radialBefore.open && radialBefore.sel === 'zsu_1sq', label + ': radial did not open for backdrop test ' + JSON.stringify(radialBefore));
+      await touchTap(mapGestures.ex, mapGestures.ey);
+      const radialAfter = await evalJs(`(() => { const app = window.__MGRS_APP__; const c = document.getElementById('ttUnitCycler'); const sh = document.querySelector('.tt-unit-sheet'); return { open: app.radial.isOpen(), sel: app.state.selectedUnitId, cyclerHidden: !c || c.hidden || getComputedStyle(c).display === 'none', sheetHidden: !sh || sh.hidden }; })()`);
+      assert(!radialAfter.open && radialAfter.sel == null && radialAfter.cyclerHidden && radialAfter.sheetHidden,
+        label + ': tap on radial backdrop did not close radial and deselect ' + JSON.stringify({ radialBefore, radialAfter }));
+      await evalJs(`window.__MGRS_APP__.selectUnit('zsu_1sq')`);
+      await sleep(120);
+      await touchLong(mapGestures.ex, mapGestures.ey);
+      const afterLong = await evalJs(`(() => { const info = document.getElementById('info'); return { sel: window.__MGRS_APP__.state.selectedUnitId, info: getComputedStyle(info).display !== 'none' && info.getBoundingClientRect().height > 0, text: (info.textContent || '').slice(0, 80) }; })()`);
+      assert(afterLong.info && afterLong.sel === 'zsu_1sq', label + ': long press with selection did not keep area card open ' + JSON.stringify(afterLong));
+      await evalJs(`(() => { const info = document.getElementById('info'); info.querySelector('#infoClose')?.click(); info.style.display = 'none'; })()`);
+
+      const dragBefore = await evalJs(`(() => { const vp = window.__MGRS_APP__.mapLayer.getViewport(); return { sel: window.__MGRS_APP__.state.selectedUnitId, lat: vp.centerLat, lon: vp.centerLon }; })()`);
+      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: mapGestures.ex, y: mapGestures.ey, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+      for (let i = 1; i <= 6; i++) {
+        await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: mapGestures.ex - i * 12, y: mapGestures.ey - i * 6, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(20);
+      }
+      await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await sleep(300);
+      const dragAfter = await evalJs(`(() => { const vp = window.__MGRS_APP__.mapLayer.getViewport(); return { sel: window.__MGRS_APP__.state.selectedUnitId, lat: vp.centerLat, lon: vp.centerLon, info: getComputedStyle(document.getElementById('info')).display !== 'none' }; })()`);
+      const dragMoved = Math.hypot((dragAfter.lat - dragBefore.lat) || 0, (dragAfter.lon - dragBefore.lon) || 0) > 1e-7;
+      assert(dragBefore.sel === 'zsu_1sq' && dragAfter.sel === 'zsu_1sq' && !dragAfter.info && dragMoved, label + ': map drag changed selection or did not move viewport ' + JSON.stringify({ dragBefore, dragAfter, dragMoved }));
+
+      await evalJs(`(() => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); app.state.pendingAction = { type: 'move', unitId: 'zsu_1sq', maneuverMode: 'contact' }; })()`);
+      await sleep(80);
+      const routeBefore = await evalJs(`JSON.stringify(window.__MGRS_APP__.state.units.find((u) => u.id === 'zsu_1sq')?.route || null)`);
+      await touchTap(mapGestures.ex, mapGestures.ey);
+      const pickAfter = await evalJs(`(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === 'zsu_1sq'); return { sel: app.state.selectedUnitId, pending: app.state.pendingAction, route: JSON.stringify(u?.route || null) }; })()`);
+      assert(pickAfter.sel === 'zsu_1sq' && !pickAfter.pending && pickAfter.route !== routeBefore,
+        label + ': tap in move pick mode deselected or did not place point ' + JSON.stringify({ routeBefore, pickAfter }));
+      console.log('PASS  Chrome ' + label + ': empty-map tap deselects, long press opens area card, drag keeps selection, move pick places point');
     }
 
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);

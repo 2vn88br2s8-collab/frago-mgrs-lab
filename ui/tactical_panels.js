@@ -521,16 +521,75 @@ export function mountTacticalPanels(deps) {
   modal.hidden = true;
   modal.setAttribute("data-tp", "modal");
   (root || doc.body).appendChild(modal);
+  let hqSelectGuardUntil = 0;
+  let hqSelectFocused = false;
+  function hqBackdropClickSuppressed() {
+    return hqSelectFocused || Date.now() < hqSelectGuardUntil;
+  }
+  function isHqSelect(t) {
+    return !!t && t.tagName === "SELECT" && !!t.closest && !!t.closest('.tp-modal[data-kind="reserves"]');
+  }
+  document.addEventListener("focusin", (ev) => { if (isHqSelect(ev.target)) hqSelectFocused = true; }, true);
+  document.addEventListener("pointerdown", () => {
+    if (hqSelectFocused && !isHqSelect(document.activeElement)) {
+      hqSelectFocused = false;
+      hqSelectGuardUntil = Date.now() + 450;
+    }
+  }, true);
+  document.addEventListener("focusout", (ev) => {
+    if (!isHqSelect(ev.target)) return;
+    hqSelectFocused = false;
+    hqSelectGuardUntil = Date.now() + 450;
+  }, true);
+  document.addEventListener("change", (ev) => {
+    if (!isHqSelect(ev.target)) return;
+    hqSelectGuardUntil = Date.now() + 450;
+  }, true);
+
   const modalTitle = modal.querySelector('[data-tp="modalTitle"]');
   const modalBody = modal.querySelector('[data-tp="modalBody"]');
   modal.querySelector('[data-tp="modalClose"]').addEventListener("click", () => closeModal());
-  modal.addEventListener("click", (ev) => { if (ev.target === modal) closeModal(); });
+  // Фон закрывает окно, только если нажатие тоже началось на фоне: «призрачный» click,
+  // пришедший на фон после закрытия системного списка <select>, нажатия на фоне не имеет.
+  let modalPressTarget = null;
+  modal.addEventListener("pointerdown", (ev) => { modalPressTarget = ev.target; }, true);
+  modal.addEventListener("mousedown", (ev) => { if (modalPressTarget == null) modalPressTarget = ev.target; }, true);
+  modal.addEventListener("click", (ev) => {
+    const pressed = modalPressTarget;
+    modalPressTarget = null;
+    if (ev.target !== modal) return;
+    if (pressed !== null && pressed !== modal) return;
+    // Осознанный тап начинается нажатием на фон и закрывает HQ с первого раза,
+    // даже если <select> ещё в фокусе. Без нажатия на фон click считается «призрачным».
+    if (pressed !== modal && modal.dataset.kind === "reserves" && hqBackdropClickSuppressed()) return;
+    closeModal();
+  });
 
   function showModal(kind, title, html) {
+    const previousKind = openModal;
     openModal = kind;
     modal.dataset.kind = kind;
     modalTitle.textContent = title;
+    const keepSelects = [];
+    if (kind === "reserves" && previousKind === "reserves" && !modal.hidden) {
+      modalBody.querySelectorAll("select").forEach((sel) => {
+        const key = sel.dataset.tp || sel.dataset.mci || (sel.dataset.mciBindZone !== undefined ? "bind:" + sel.dataset.mciBindZone : "");
+        if (key) keepSelects.push([key, sel.value]);
+      });
+    }
     modalBody.innerHTML = html;
+    if (keepSelects.length) {
+      const restore = () => {
+        for (const [key, value] of keepSelects) {
+          let sel = null;
+          if (key.startsWith("bind:")) sel = modalBody.querySelector(`select[data-mci-bind-zone="${CSS.escape(key.slice(5))}"]`);
+          else sel = modalBody.querySelector(`select[data-tp="${key}"], select[data-mci="${key}"]`);
+          if (sel && Array.from(sel.options).some((o) => o.value === value)) sel.value = value;
+        }
+      };
+      restore();
+      if (typeof requestAnimationFrame === "function") requestAnimationFrame(restore);
+    }
     modal.hidden = false;
     return modalBody;
   }
@@ -1253,8 +1312,22 @@ export function mountTacticalPanels(deps) {
     body.querySelectorAll("[data-tp-commit-pick]").forEach((b) => b.addEventListener("click", () => { hqPick = { kind: "reserve", id: b.dataset.tpCommitPick }; closeModal(); updateHint(); }));
     body.querySelector('[data-tp="reqSalvo"]').addEventListener("click", () => requestHq("higher_fire_salvo", null, salvoAsset()));
     body.querySelector('[data-tp="reqRecon"]').addEventListener("click", () => requestHq("higher_recon", null, reconAsset()));
-    body.querySelector('[data-tp="reqSalvoPick"]').addEventListener("click", () => { hqPick = { kind: "salvo", assetId: salvoAsset() }; closeModal(); updateHint(); });
-    body.querySelector('[data-tp="reqReconPick"]').addEventListener("click", () => { hqPick = { kind: "recon", assetId: reconAsset() }; closeModal(); updateHint(); });
+    const seniorHqOverloaded = () => {
+      const hqNow = ensureHigherHqState(state).higherHq;
+      const activeCount = (hqNow.requests || []).filter((r) => r && (r.status === "approved" || r.status === "executing")).length;
+      const maxActive = Number(hqNow.maxConcurrentRequests) || 2;
+      if (activeCount < maxActive) return false;
+      showFlash(`Средства старшего начальника перегружены (активных задач: ${activeCount}/${maxActive})`);
+      return true;
+    };
+    body.querySelector('[data-tp="reqSalvoPick"]').addEventListener("click", () => {
+      if (seniorHqOverloaded()) return;
+      hqPick = { kind: "salvo", assetId: salvoAsset() }; closeModal(); updateHint();
+    });
+    body.querySelector('[data-tp="reqReconPick"]').addEventListener("click", () => {
+      if (seniorHqOverloaded()) return;
+      hqPick = { kind: "recon", assetId: reconAsset() }; closeModal(); updateHint();
+    });
     return m;
   }
 
@@ -1304,6 +1377,7 @@ export function mountTacticalPanels(deps) {
     onViewportChanged() { if (!replay && (flags.elevation || flags.losField)) syncOverlays(); },
     isReplaying: () => !!replay,
     getLayerFlags: () => ({ ...flags }),
+    isMapPickActive: () => !!hqPick || !!losPickMode || !!flags.ruler,
     setLayer,
     openOob,
     openOvt,
