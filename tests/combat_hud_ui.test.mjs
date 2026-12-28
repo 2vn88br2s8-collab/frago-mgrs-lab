@@ -483,5 +483,76 @@ test("Стили: поля 16px и индикатор итога хода", () =
   assert(css.includes(".chu-turn-summary > summary::before"), "индикатор раскрытия");
 });
 
+
+test("Карта: подсказка маршрута марша показывает реакцию на контакт", () => {
+  const route = { waypoints: [{ lat: 50.6025, lon: 30.1895 }, { lat: 50.606, lon: 30.194 }] };
+  const unit = { id: "u1", side: "zsu", position: { lat: 50.6025, lon: 30.1895 }, route };
+  const state = { playerSide: "zsu", selectedUnitId: "u1", units: [unit] };
+  const pts = route.waypoints;
+  const { canvas, ops } = createMockCanvas();
+  const layer = Layer.createMgrsMapLayer(canvas, { width: 640, height: 480 });
+  layer.render(state);
+  layer.setActiveRoute(pts, { side: "zsu", modeLabel: "Быстро", etaLabel: "ETA 4 мин", turnContext: { route, maneuverMode: "fast" } });
+  const before = texts(ops).slice();
+  assert(!before.some((x) => x.startsWith("При контакте:")), "без статусов строки нет");
+
+  ops.length = 0;
+  layer.setCombatStatuses({ u1: { unitId: "u1", marchContactReaction: "engage" } });
+  assert(texts(ops).includes("При контакте: Вступить в бой"), "реакция в подсказке: " + JSON.stringify(texts(ops).filter((x) => x.includes("При") || x.includes("Маршрут") || x.includes("Быстро"))));
+  assert(texts(ops).some((x) => x.startsWith("Маршрут:")), "строка маршрута сохранена");
+
+  ops.length = 0;
+  layer.setCombatStatuses({ u1: { unitId: "u1", marchContactReaction: "breakthrough" } });
+  assert(texts(ops).includes("При контакте: Прорываться"), "прорыв");
+
+  ops.length = 0;
+  layer.setCombatStatuses({ u1: { unitId: "u1", marchContactReaction: null } });
+  const after = texts(ops);
+  assert(!after.some((x) => x.startsWith("При контакте:")), "null — прежний вывод");
+  assertEqual(JSON.stringify(after.filter((x) => x.startsWith("Маршрут:") || x.startsWith("Быстро"))), JSON.stringify(before.filter((x) => x.startsWith("Маршрут:") || x.startsWith("Быстро"))), "прежние строки бейджа");
+  layer.destroy();
+});
+
+test("Карта: реакция на контакт только у своего подразделения маршрута", () => {
+  const route = { waypoints: [{ lat: 50.6052, lon: 30.1948 }, { lat: 50.606, lon: 30.196 }] };
+  const enemy = { id: "e1", side: "rf", position: { lat: 50.6052, lon: 30.1948 }, route };
+  const other = { id: "u1", side: "zsu", position: { lat: 50.6025, lon: 30.1895 }, route: { waypoints: [] } };
+  const { canvas, ops } = createMockCanvas();
+  const layer = Layer.createMgrsMapLayer(canvas, { width: 640, height: 480 });
+  layer.render({ playerSide: "zsu", selectedUnitId: "u1", units: [other, enemy] });
+  layer.setCombatStatuses({ e1: { unitId: "e1", marchContactReaction: "engage" }, u1: { unitId: "u1", marchContactReaction: "breakthrough" } });
+  layer.setActiveRoute(route.waypoints, { side: "rf", turnContext: { route, maneuverMode: "fast" } });
+  assert(!texts(ops).some((x) => x.startsWith("При контакте:")), "чужой маршрут и выбранный с другим маршрутом: " + JSON.stringify(texts(ops).filter((x) => x.startsWith("При"))));
+  layer.destroy();
+});
+
+
+test("Карта: реакция на контакт не теряется при трёх строках бейджа маршрута", () => {
+  const { canvas, ops } = createMockCanvas();
+  const layer = Layer.createMgrsMapLayer(canvas, { width: 640, height: 480, zoom: 15 });
+  const route = { maneuverMode: "fast" };
+  const veh = layer.planRoute({
+    start: { lat: 50.6025, lon: 30.1895 },
+    goal: { lat: 50.6025, lon: 30.1938 },
+    profileId: "bmp2",
+    preferCover: true,
+    turnContext: { route, maneuverMode: "fast" },
+  });
+  assert(veh && veh.found, "маршрут найден");
+  const unit = { id: "u1", side: "zsu", position: { lat: 50.6025, lon: 30.1895 }, route };
+  layer.render({ playerSide: "zsu", selectedUnitId: "u1", units: [unit] });
+  const base = texts(ops);
+  const badgeLines = base.filter((s) => /^(Маршрут:|Топливо:|Усталость:|набор |укрытие )/.test(s) || s.includes("укрытие "));
+  assert(badgeLines.some((s) => s.includes("укрытие")), "третья строка бейджа нарисована: " + JSON.stringify(badgeLines));
+  ops.length = 0;
+  layer.setCombatStatuses(new Map([["u1", { unitId: "u1", marchContactReaction: "engage" }]]));
+  const t = texts(ops);
+  assert(t.includes("При контакте: Вступить в бой"), "строка реакции есть при полном бейдже: " + JSON.stringify(t.filter((s) => /Маршрут|Топливо|Усталость|укрытие|набор|При контакте/.test(s))) + " base=" + JSON.stringify(badgeLines));
+  for (const s of base.filter((s) => s.startsWith("Маршрут:") || s.startsWith("Топливо:") || s.startsWith("Усталость:"))) {
+    assert(t.includes(s), "прежняя строка сохранена: " + s);
+  }
+  layer.destroy();
+});
+
 console.log("[combat_hud_ui] " + passed + "/" + (passed + failed) + " PASS, " + failed + " FAIL");
 if (failed) process.exitCode = 1;

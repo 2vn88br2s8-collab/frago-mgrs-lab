@@ -1057,6 +1057,52 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return out;
   }
 
+  function combatStatusForUnit(unitId) {
+    const src = combatStatuses;
+    if (!src || unitId == null) return null;
+    if (typeof src.get === "function") return src.get(unitId) || null;
+    if (typeof src === "object") return src[unitId] || null;
+    return null;
+  }
+
+  function isFriendlyRouteUnit(unit) {
+    if (!unit) return false;
+    const playerSide = combatStatusPlayerSide || lastState?.playerSide || "zsu";
+    const side = typeof unit.side === "string" ? unit.side.trim().toLowerCase() : "";
+    const p = String(playerSide).trim().toLowerCase();
+    if (side) {
+      if (side === p) return true;
+      if (p === "zsu" && ["friendly", "ua", "blue"].includes(side)) return true;
+      if (p === "rf" && ["hostile", "red"].includes(side)) return true;
+      return false;
+    }
+    const aff = typeof unit.affiliation === "string" ? unit.affiliation.trim().toLowerCase() : "";
+    if (aff) return aff === "friendly" && p === "zsu";
+    return p === "zsu";
+  }
+
+  /** Подразделение активного маршрута: units[].route === routeTurnContext.route; иначе выбранное, если его маршрут тот же объект. */
+  function activeRouteOwnerUnit() {
+    const route = routeTurnContext && typeof routeTurnContext === "object" ? routeTurnContext.route : null;
+    if (!route || typeof route !== "object" || !lastState || !Array.isArray(lastState.units)) return null;
+    const owner = lastState.units.find((u) => u && u.route === route);
+    if (owner) return owner;
+    const selId = lastState.selectedUnitId;
+    const sel = selId != null ? lastState.units.find((u) => u && u.id === selId) : null;
+    return sel && sel.route === route ? sel : null;
+  }
+
+  /** Строка подсказки маршрута «При контакте: …» для марша своего подразделения, иначе null. */
+  function marchContactRouteHintLine() {
+    const unit = activeRouteOwnerUnit();
+    if (!unit || !isFriendlyRouteUnit(unit)) return null;
+    const st = combatStatusForUnit(unit.id);
+    const reaction = st && typeof st === "object" ? st.marchContactReaction : null;
+    if (reaction === "breakthrough") return "При контакте: Прорываться";
+    if (reaction === "engage") return "При контакте: Вступить в бой";
+    return null;
+  }
+
   function routeBadgeLines() {
     const lines = [];
     if (routeResult && routeResult.found === false) {
@@ -1715,7 +1761,12 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     ctx.restore();
 
-    pendingFloatingBadges.push({ lines: routeBadgeLines().slice(0, 3), accent: color, kind: "route" });
+    {
+      const lines = routeBadgeLines().slice(0, 3);
+      const marchLine = marchContactRouteHintLine();
+      if (marchLine) lines.push(marchLine);
+      pendingFloatingBadges.push({ lines, accent: color, kind: "route" });
+    }
   }
 
   /**

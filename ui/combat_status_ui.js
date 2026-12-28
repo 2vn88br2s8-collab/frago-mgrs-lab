@@ -92,11 +92,17 @@ export function formatMarchRouteHint(baseText, reaction) {
 }
 
 /** Подсказка маршрута для подразделения: берёт marchContactReaction из getUnitCombatStatus. */
-export function marchRouteHintForUnit(deps = {}, state, unitId, baseText = "") {
-  if (typeof deps.getUnitCombatStatus !== "function" || !unitId) return formatMarchRouteHint(baseText, null);
-  let status = null;
-  try { status = deps.getUnitCombatStatus(state, unitId); } catch { status = null; }
-  return formatMarchRouteHint(baseText, status && typeof status === "object" ? status.marchContactReaction : null);
+export function marchRouteHintForUnit(deps = {}, state, unitId, baseText = "", options = {}) {
+  let reaction = null;
+  if (typeof deps.getUnitCombatStatus === "function" && unitId) {
+    let status = null;
+    try { status = deps.getUnitCombatStatus(state, unitId); } catch { status = null; }
+    reaction = status && typeof status === "object" ? status.marchContactReaction : null;
+  }
+  // Подсказка манёвра показывается до появления маршрута, когда статус ещё не даёт реакцию:
+  // для марша (fast) действует значение контракта по умолчанию — breakthrough.
+  if (reaction !== "breakthrough" && reaction !== "engage" && options && options.maneuverMode === "fast") reaction = "breakthrough";
+  return formatMarchRouteHint(baseText, reaction);
 }
 
 function renderMarchReactionHtml(m, compact) {

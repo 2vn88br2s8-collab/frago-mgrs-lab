@@ -275,5 +275,25 @@ test("Марш: подсказка маршрута показывает выб�
   assertEqual(hint2, "Маршрут", "null не добавляет реакцию");
 });
 
+
+test("Марш: подсказка до маршрута берёт breakthrough по умолчанию для fast", () => {
+  const base = "Манёвр (Быстро) — коснитесь карты";
+  const none = { getUnitCombatStatus: () => status({ marchContactReaction: null }) };
+  assertEqual(CS.marchRouteHintForUnit(none, {}, "u1", base, { maneuverMode: "fast" }), base + " · при контакте: Прорываться", "fast без реакции — прорыв");
+  assertEqual(CS.marchRouteHintForUnit(none, {}, "u1", base, { maneuverMode: "contact" }), base, "не fast — без добавления");
+  assertEqual(CS.marchRouteHintForUnit(none, {}, "u1", base), base, "без режима — без добавления");
+  const engage = { getUnitCombatStatus: () => status({ marchContactReaction: "engage" }) };
+  assertEqual(CS.marchRouteHintForUnit(engage, {}, "u1", base, { maneuverMode: "fast" }), base + " · при контакте: Вступить в бой", "заданная реакция важнее значения по умолчанию");
+});
+
+test("Стили: переменные кнопок заданы для блока статуса и итога хода", () => {
+  const css = fs.readFileSync(path.join(ROOT, "ui/combat_hud.css"), "utf8");
+  const m = /\.chu-status,\s*\.chu-turn-summary\s*\{([^}]*)\}/.exec(css);
+  assert(m, "общий блок переменных");
+  for (const v of ["--chu-surface", "--chu-border-strong", "--chu-text", "--chu-accent", "--chu-muted"]) {
+    assert(m[1].includes(v + ":"), "переменная " + v);
+  }
+});
+
 console.log("[combat_status_ui] " + passed + "/" + (passed + failed) + " PASS, " + failed + " FAIL");
 if (failed) process.exitCode = 1;

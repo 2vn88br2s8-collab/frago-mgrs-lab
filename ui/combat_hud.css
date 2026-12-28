@@ -104,6 +104,18 @@
 .chu-zone-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
 /* Статус отряда в карточке */
+.chu-status, .chu-turn-summary {
+  --chu-bg: #12161c;
+  --chu-surface: #1c232d;
+  --chu-border: #2a3340;
+  --chu-border-strong: #3a4656;
+  --chu-text: #e6edf3;
+  --chu-muted: #9aa7b5;
+  --chu-accent: #38bdf8;
+  --chu-warn: #f5b942;
+  --chu-danger: #f0524f;
+  --chu-ok: #3ecf8e;
+}
 .chu-status { display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border: 1px solid #2a3340; border-radius: 8px; background: #1c232d; color: #e6edf3; font-size: 12px; overflow-wrap: anywhere; }
 .chu-status-compact { flex-direction: row; flex-wrap: wrap; gap: 4px 10px; padding: 4px 6px; }
 .chu-status-line b { font-weight: 700; }
