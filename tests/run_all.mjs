@@ -72,6 +72,7 @@ const specialists = [
   { name: "hypsometry_relief", file: "./hypsometry_relief.test.mjs" },
   { name: "order_chain", file: "./order_chain.test.mjs" },
   { name: "route_turn_dash", file: "./route_turn_dash.test.mjs" },
+  { name: "order_chain_ui", file: "./order_chain_ui.test.mjs" },
 ];
 
 function parseCounts(text) {
