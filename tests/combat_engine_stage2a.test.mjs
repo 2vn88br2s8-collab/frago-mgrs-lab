@@ -7,7 +7,9 @@ import { offsetMeters, distanceMeters, describePosition } from "../src/mgrs.js";
 import { createFireSupportState, addBattery } from "../src/fire_support.js";
 import { createFireZonesState, createFireZone } from "../src/concentrated_fire.js";
 import { createDoctrineNode } from "../src/doctrine_roe_wra.js";
-import { SOP_ACTIONS } from "../src/sop_engine.js";
+import { SOP_ACTIONS, SOP_ACTION_LIST, createSopConfig } from "../src/sop_engine.js";
+import { resolveSquadVolley } from "../src/squad_combat.js";
+import sopParams from "../data/sop_params.json" with { type: "json" };
 
 const ANCHOR = { lat: 50.6025, lon: 30.1895 };
 
@@ -216,7 +218,7 @@ test("1c. Opportunity target mode, target priority ranking и WRA в бою и �
     seed: 2104,
     aiEnabled: false,
     units: [
-      { id: "z1", name: "ЗСУ-1", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 6, "z1") },
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 6, "z1") },
       { id: "r1", name: "РФ-1", side: "rf", position: posInf, soldiers: makeSquad("rf", posInf, 7, "r1"), holdFire: true },
     ],
   });
@@ -237,7 +239,7 @@ test("1c. Opportunity target mode, target priority ranking и WRA в бою и �
     seed: 2105,
     aiEnabled: false,
     units: [
-      { id: "z1", name: "ЗСУ-1", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 8, "z1", 10, "rpg7") },
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 8, "z1", 10, "rpg7") },
       { id: "r_inf", name: "РФ-Пех", side: "rf", position: posInf, soldiers: makeSquad("rf", posInf, 9, "ri"), holdFire: true },
       { id: "r_tank", name: "РФ-Танк", side: "rf", role: "tank", position: posTank, soldiers: makeSquad("rf", posTank, 10, "rt"), holdFire: true },
     ],
@@ -296,15 +298,15 @@ test("2. Мораль: pinned замедляет движение, routed бло
 // 3. ВСЕ 11 SOP-ДЕЙСТВИЙ (включая pop_smoke и request_fire_support)
 // =========================================================================
 
-test("3. Все 11 SOP-действий исполняются корректно (pop_smoke через spawnLocalSmokeScreen, request_fire_support через submitFireMission)", () => {
-  const allActions = Object.keys(SOP_ACTIONS);
-  assert.equal(allActions.length, 11, "ровно 11 канонических SOP-действий");
+test("3. Все 11 SOP-действий (lowercase через sopConfig) реально срабатывают и дают проверяемый эффект", () => {
+  assert.equal(SOP_ACTION_LIST.length, 11, "ровно 11 канонических lowercase SOP-действий");
+  assert.equal(SOP_ACTION_LIST.every((a) => a === a.toLowerCase()), true);
 
   const posZ = { ...ANCHOR };
-  const posR = offsetMeters(ANCHOR, 250, 0);
+  const posR = offsetMeters(ANCHOR, 220, 0);
   const btyPos = offsetMeters(ANCHOR, -1500, 0);
 
-  for (const act of allActions) {
+  for (const act of SOP_ACTION_LIST) {
     const fs = createFireSupportState();
     addBattery(fs, makeBattery("bty_z", "zsu", btyPos));
     const st = TE.createGameState({
@@ -318,36 +320,110 @@ test("3. Все 11 SOP-действий исполняются корректн�
           side: "zsu",
           position: { ...posZ },
           soldiers: makeSquad("zsu", posZ, 15, "z1"),
-          sop: { rules: [{ id: "r_" + act, trigger: "always", action: act, priority: 100 }] },
+          fireTargetId: act === "hold_fire_ambush" || act === "break_contact" ? "r1" : null,
+          fireManualOverride: act === "hold_fire_ambush" || act === "break_contact",
+          haltedBySop: act === "continue_last_order" || act === "execute_current_order" ? "тестовая остановка" : null,
+          sopConfig: createSopConfig("standard", {
+            rules: [{ id: "r_" + act, priority: 1, enabled: true, condition: { type: "always" }, action: act, params: act === "open_fire_in_sector" ? { intensity: "high", sector: { azimuthDeg: 90, widthDeg: 60 } } : {} }],
+          }),
         },
         { id: "r1", name: "РФ-1", side: "rf", position: { ...posR }, soldiers: makeSquad("rf", posR, 16, "r1"), holdFire: true },
       ],
     });
-    // Для request_fire_support заранее дадим свежий контакт в intelViews
     if (act === "request_fire_support") {
-      st.intelViews = { zsu: { enemyContacts: [{ unitId: "r1", contactLevel: "identified", position: posR, stale: false }] } };
+      st.intelViews = { zsu: { turn: 1, enemyContacts: [{ contactId: "C-zsu-1", unitId: "r1", contactLevel: "identified", position: posR, stale: false }] } };
     }
     TE.resolveTurn(st);
     const u = st.units[0];
+    assert.equal(u.lastSopAction, act, "движок реально исполнил SOP-действие " + act);
     if (act === "pop_smoke") {
       assert.ok((st.fireSupport.smokeScreens || []).length >= 1, "pop_smoke создал дымовую завесу через spawnLocalSmokeScreen");
     } else if (act === "request_fire_support") {
       assert.ok((st.fireSupport.missions || []).length >= 1, "request_fire_support подал заявку через submitFireMission");
     } else if (act === "hold_fire_ambush") {
       assert.equal(u.holdFire, true);
+      assert.equal(u.fireTargetId, null);
+      assert.equal(u.fireManualOverride, false);
+      assert.ok(u.haltedBySop, "hold_fire_ambush останавливает движение в засаде");
     } else if (act === "cease_harassing_fire") {
       assert.equal(u.fireIntensity, "economical");
-    } else if (act === "withdraw_to_cover" || act === "break_contact") {
+    } else if (act === "withdraw_to_cover") {
       assert.equal(u.maneuverMode, "withdraw");
+      assert.ok(u.soldiers.every((s) => s.stance === "prone" || s.statuses?.stance === "prone"));
+    } else if (act === "break_contact") {
+      assert.equal(u.maneuverMode, "withdraw");
+      assert.equal(u.fireTargetId, null);
+      assert.equal(u.fireManualOverride, false);
     } else if (act === "switch_to_stealth") {
       assert.equal(u.maneuverMode, "stealth");
       assert.equal(u.holdFire, true);
     } else if (act === "dig_in") {
       assert.ok(u.soldiers.every((s) => s.stance === "prone" || s.statuses?.stance === "prone"));
+      assert.ok((st.engineering?.fortifications || []).length >= 1 || Object.keys(st.engineering?.fortificationsByUnit || {}).length >= 1, "dig_in запустил окапывание");
     } else if (act === "open_fire_in_sector") {
       assert.equal(u.sopFireInSector, true);
+      assert.equal(u.fireIntensity, "high");
+      assert.ok(u.fireSector);
+    } else if (act === "continue_last_order" || act === "execute_current_order") {
+      assert.equal(u.haltedBySop, null, act + " снимает остановку и продолжает приказ");
     }
   }
+});
+
+test("3b. SOP request_fire_support не спамит каждый ход: дедупликация по контакту и интервалу из data/sop_params.json", () => {
+  assert.equal(sopParams.tag, "допущение");
+  const interval = sopParams.requestFireSupportRepeatIntervalTurns;
+  assert.ok(Number.isInteger(interval) && interval >= 2);
+
+  const posZ = { ...ANCHOR };
+  const posR1 = offsetMeters(ANCHOR, 240, 0);
+  const posR2 = offsetMeters(ANCHOR, 260, 40);
+  const btyPos = offsetMeters(ANCHOR, -1500, 0);
+  const fs = createFireSupportState();
+  addBattery(fs, makeBattery("bty_z", "zsu", btyPos));
+
+  const st = TE.createGameState({
+    seed: 2305,
+    aiEnabled: false,
+    fireSupport: fs,
+    units: [
+      {
+        id: "z1",
+        name: "ЗСУ-ОВгП",
+        side: "zsu",
+        position: { ...posZ },
+        soldiers: makeSquad("zsu", posZ, 41, "z1"),
+        holdFire: true,
+        sopConfig: createSopConfig("standard", {
+          rules: [{ id: "r_fs", priority: 1, enabled: true, condition: { type: "always" }, action: "request_fire_support" }],
+        }),
+      },
+      { id: "r1", name: "РФ-1", side: "rf", position: { ...posR1 }, soldiers: makeSquad("rf", posR1, 42, "r1"), holdFire: true },
+    ],
+  });
+
+  // Ход 1: контакт C-1 в intelViews -> 1 заявка
+  st.intelViews = { zsu: { turn: 1, enemyContacts: [{ contactId: "C-1", contactLevel: "identified", position: posR1, stale: false }] } };
+  TE.resolveTurn(st);
+  const mAfter1 = st.fireSupport.missions.filter((m) => m.requesterUnitId === "z1").length;
+  assert.equal(mAfter1, 1, "на ходе 1 подана ровно 1 заявка");
+
+  // Ходы 2 и 3: тот же контакт C-1, интервал не истёк -> новых заявок нет
+  for (let k = 1; k < interval; k++) {
+    st.intelViews = { zsu: { turn: st.turn, enemyContacts: [{ contactId: "C-1", contactLevel: "identified", position: posR1, stale: false }] } };
+    TE.resolveTurn(st);
+  }
+  assert.equal(st.fireSupport.missions.filter((m) => m.requesterUnitId === "z1").length, 1, "в пределах интервала повторный запрос по C-1 подавлен");
+
+  // Ход 1 + interval: интервал истёк -> разрешается повторный запрос по C-1
+  st.intelViews = { zsu: { turn: st.turn, enemyContacts: [{ contactId: "C-1", contactLevel: "identified", position: posR1, stale: false }] } };
+  TE.resolveTurn(st);
+  assert.equal(st.fireSupport.missions.filter((m) => m.requesterUnitId === "z1").length, 2, "после истечения интервала повторный запрос по C-1 прошёл");
+
+  // Сразу на следующем ходе сменился контакт на C-2 -> запрос проходит немедленно
+  st.intelViews = { zsu: { turn: st.turn, enemyContacts: [{ contactId: "C-2", contactLevel: "identified", position: posR2, stale: false }] } };
+  TE.resolveTurn(st);
+  assert.equal(st.fireSupport.missions.filter((m) => m.requesterUnitId === "z1").length, 3, "при смене контакта на C-2 запрос прошёл сразу");
 });
 
 // =========================================================================
@@ -621,4 +697,99 @@ test("6. previewFireOrder: контракт, цель только из Known (�
   const prevId = TE.previewFireOrder(stId, "z1", "r1");
   assert.equal(prevId.ok, true, "для identified-контакта previewFireOrder принимает unitId");
   assert.equal(prevId.targetId, "r1");
+});
+
+// =========================================================================
+// 7. РЕВЬЮ-ФИКСЫ: fireManualOverride lifecycle, ответный огонь мораль, Known-only класс и укрытие
+// =========================================================================
+
+test("7a. fireManualOverride привязан к назначенной цели и сбрасывается при её гибели или снятии цели", () => {
+  const posZ = { ...ANCHOR };
+  const posR1 = offsetMeters(ANCHOR, 180, 0);
+  const posR2 = offsetMeters(ANCHOR, 200, 30);
+  const st = TE.createGameState({
+    seed: 2701,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 50, "z1") },
+      { id: "r1", name: "РФ-1", side: "rf", position: posR1, soldiers: makeSquad("rf", posR1, 51, "r1"), holdFire: true },
+      { id: "r2", name: "РФ-2", side: "rf", position: posR2, soldiers: makeSquad("rf", posR2, 52, "r2"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(st, "zsu", { roe: "weapons_hold" });
+  TE.setUnitFireTarget(st, "z1", "r1", { fireManualOverride: true });
+  assert.equal(st.units[0].fireManualOverride, true);
+
+  // Уничтожаем r1: на следующем ходе fireTargetId и fireManualOverride должны сброситься, и по r2 огонь при weapons_hold НЕ открывается
+  for (const s of st.units[1].soldiers) { s.alive = false; if (s.statuses) s.statuses.alive = false; if (s.medical) s.medical.status = "kia"; }
+  const rep = TE.resolveTurn(st);
+  assert.equal(st.units[0].fireTargetId, null, "после гибели r1 fireTargetId сброшен");
+  assert.equal(st.units[0].fireManualOverride, false, "после гибели r1 fireManualOverride сброшен");
+  assert.equal(rep.engagements.filter((e) => e.attackerId === "z1" && e.targetId === "r2").length, 0, "при weapons_hold огонь по другой цели r2 не открывается");
+
+  // Проверка сброса через setUnitOrder(fireTargetId: null) и cancelLastChainOrder
+  TE.setUnitFireTarget(st, "z1", "r2", { fireManualOverride: true });
+  assert.equal(st.units[0].fireManualOverride, true);
+  TE.setUnitOrder(st, "z1", { fireTargetId: null });
+  assert.equal(st.units[0].fireManualOverride, false, "setUnitOrder({ fireTargetId: null }) сбрасывает fireManualOverride");
+
+  TE.setUnitFireTarget(st, "z1", "r2", { fireManualOverride: true });
+  TE.cancelLastChainOrder(st, "z1");
+  assert.equal(st.units[0].fireManualOverride, false, "cancelLastChainOrder сбрасывает fireManualOverride");
+});
+
+test("7b. Ответный огонь использует множитель морали обороняющегося, а не атакующего", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 200, 0);
+  const mkA = () => ({ id: "z1", name: "ЗСУ", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 60, "z1") });
+  const mkB = () => ({ id: "r1", name: "РФ", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 61, "r1") });
+
+  const vDefHigh = resolveSquadVolley(mkA(), mkB(), {
+    seed: 9001,
+    returnFire: true,
+    moraleAccuracyMult: 0.3,
+    defenderMoraleAccuracyMult: 1.0,
+  });
+  const vDefLow = resolveSquadVolley(mkA(), mkB(), {
+    seed: 9001,
+    returnFire: true,
+    moraleAccuracyMult: 0.3,
+    defenderMoraleAccuracyMult: 0.2,
+  });
+
+  const avgPHit = (shots) => shots.reduce((s, x) => s + (x.pHit || 0), 0) / Math.max(1, shots.length);
+  assert.ok(vDefHigh.returnFire.shots.length > 0 && vDefLow.returnFire.shots.length > 0, "ответный огонь произведён");
+  const retHigh = avgPHit(vDefHigh.returnFire.shots);
+  const retLow = avgPHit(vDefLow.returnFire.shots);
+  assert.ok(retHigh > retLow * 2.5, "pHit ответного огня масштабируется по defenderMoraleAccuracyMult (" + retHigh + " vs " + retLow + "), а не по moraleAccuracyMult атакующего");
+});
+
+test("7c. Неопознанный (detected) контакт: previewFireOrder не раскрывает Actual cover, а WRA и ранжирование не подглядывают класс из Actual", () => {
+  const posZ = { ...ANCHOR };
+  const posTankHidden = offsetMeters(ANCHOR, 120, 0);
+  const st = TE.createGameState({
+    seed: 2703,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "naked_eye", position: posZ, soldiers: makeSquad("zsu", posZ, 70, "z1"), holdFire: true },
+      // В Actual это окопанный танк с cover=0.8, но на 250 м с naked_eye он будет только detected!
+      { id: "r_tank", name: "РФ-Танк", side: "rf", role: "tank", dugIn: true, cover: 0.8, position: posTankHidden, soldiers: makeSquad("rf", posTankHidden, 71, "rt"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(st, "zsu", { roe: "weapons_free", targetingPriority: "armor" });
+  TE.resolveTurn(st);
+
+  const rec = st.intel?.contacts?.zsu?.r_tank;
+  assert.ok(rec && rec.level !== "identified", "цель не опознана (" + rec?.level + ")");
+  const cid = rec.contactId;
+
+  // 1) previewFireOrder НЕ раскрывает Actual cover/dugIn и НЕ блокирует small_arms по WRA из Actual role='tank'
+  const prev = TE.previewFireOrder(st, "z1", cid);
+  assert.equal(prev.ok, true, "для detected-контакта при weapons_free WRA не подглядывает Actual role='tank'");
+  assert.equal(prev.factors.some((f) => f.id === "cover"), false, "для detected-контакта previewFireOrder не раскрывает Actual cover");
+
+  // 2) getUnitCombatStatus согласован с previewFireOrder
+  st.units[0].holdFire = false;
+  const status = TE.getUnitCombatStatus(st, "z1");
+  assert.equal(status.fire.canFire, true, "getUnitCombatStatus согласован с previewFireOrder для detected-контакта");
 });

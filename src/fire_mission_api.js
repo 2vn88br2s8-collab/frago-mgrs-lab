@@ -897,8 +897,14 @@ function zoneCheckPoints(zone) {
  * planFireZone(state, request) — создать зону ЗСО/НЗО/ПЗО и назначить батареи.
  * request: { side, type: "zso"|"nzo"|"pzo", vertices | lines | line, depthM?, triggerMode: "manual"|"tot"|"enemy_entry",
  *   totTurn?, totSec?, batteryIds: [...], regime?, intensity?, durationTurns?, intervalTurns?, ammoNormRounds?,
- *   roe?, priority?, taiId?, requesterUnitId?, nameRu?, shiftVectorM?, pzoAutoShiftTurns?, clearance? }
+ *   roe?, priority?, taiId?, requesterUnitId?, nameRu?, shiftVectorM?, pzoAutoShiftTurns?, clearance?,
+ *   dangerCloseApproved? }
  * Возвращает { ok, zoneId, reason?, reasons, fscm, batteryChecks }.
+ * При отказе по проверкам FSCM/доктрины дополнительно возвращает doctrine — худший результат доктрины
+ * по всем точкам проверки зоны (центр и вершины), в той же форме, что previewFireMission.doctrine:
+ * { allowed, requiresConfirmation, zoneStatus, reasonRu }. Худший результат: жёсткий запрет важнее
+ * запроса подтверждения, запрос подтверждения важнее разрешения. Причина отказа согласована с этим
+ * результатом: если худшая доктрина сама запрещает огонь или требует подтверждения, reason берётся из неё.
  */
 export function planFireZone(state, request = {}) {
   const fs = fsOf(state);
@@ -951,15 +957,37 @@ export function planFireZone(state, request = {}) {
   });
   // FSCM и доктрина по центру и вершинам
   const units = gameUnits(state);
+  let worstCheck = null;
   let fscmWorst = null;
+  let doctrineWorst = null;
+  const doctrineRank = (d) => {
+    if (!d || d.allowed !== false) return 0;
+    return d.requiresConfirmation ? 1 : 2;
+  };
+  const fscmRank = (f) => {
+    if (!f) return 0;
+    if (f.allowed === false || f.status === "blocked") return 2;
+    if (f.requiresClearance) return 1;
+    return 0;
+  };
+  const fscmReasons = [];
   for (const p of zoneCheckPoints(zone)) {
     const chk = evaluateFireChecks(state, fs, side, p, request, FIRE_SUPPORT_ASSETS[getBattery(fs, batteryIds[0]).assetId], units, getBattery(fs, batteryIds[0]));
-    if (!fscmWorst || chk.blocked || (chk.needsClearance && !fscmWorst.blocked)) fscmWorst = chk;
-    if (chk.blocked || chk.needsClearance) break;
+    if (!worstCheck || (chk.blocked && !worstCheck.blocked) || (chk.needsClearance && !worstCheck.blocked && !worstCheck.needsClearance)) worstCheck = chk;
+    if (chk.fscm && (!fscmWorst || fscmRank(chk.fscm) > fscmRank(fscmWorst))) fscmWorst = chk.fscm;
+    if (chk.doctrine && (!doctrineWorst || doctrineRank(chk.doctrine) > doctrineRank(doctrineWorst))) doctrineWorst = chk.doctrine;
+    if (fscmRank(chk.fscm) > 0 && chk.fscm.reason && !fscmReasons.includes(chk.fscm.reason)) fscmReasons.push(chk.fscm.reason);
   }
-  if (fscmWorst && (fscmWorst.blocked || fscmWorst.needsClearance)) {
+  if (worstCheck && (worstCheck.blocked || worstCheck.needsClearance)) {
     delete fz.zones[zone.id];
-    return { ok: false, zoneId: null, reason: fscmWorst.reasons[0] ?? "Огонь по зоне не разрешён.", reasons: fscmWorst.reasons, fscm: fscmWorst.fscm, batteryChecks };
+    let reason = worstCheck.reasons[0] ?? "Огонь по зоне не разрешён.";
+    const doctrineRefuses = doctrineWorst && doctrineWorst.allowed === false && doctrineWorst.reasonRu;
+    const fscmBlocks = fscmRank(fscmWorst) === 2;
+    if (doctrineRefuses && !(fscmBlocks && doctrineRank(doctrineWorst) < 2)) reason = doctrineWorst.reasonRu;
+    const reasonsOut = fscmReasons.slice();
+    if (doctrineRefuses && doctrineWorst.reasonRu && !reasonsOut.includes(doctrineWorst.reasonRu)) reasonsOut.push(doctrineWorst.reasonRu);
+    if (!reasonsOut.length) reasonsOut.push(...(worstCheck.reasons || []));
+    return { ok: false, zoneId: null, reason, reasons: reasonsOut, fscm: fscmWorst, doctrine: doctrineWorst, batteryChecks };
   }
   const descriptors = batteryIds.map((id) => {
     const b = getBattery(fs, id);
@@ -982,7 +1010,7 @@ export function planFireZone(state, request = {}) {
     pzoAutoShiftTurns: request.pzoAutoShiftTurns,
     ammoType: request.ammoType ?? "he",
   });
-  zone.fscm = fscmWorst?.fscm ?? null;
+  zone.fscm = fscmWorst ?? null;
   fz.links[zone.id] = { batteryIds: batteryIds.slice(), requesterUnitId: request.requesterUnitId ?? null, taiId: request.taiId ?? null, plannedTurn: state.turn ?? fz.turn };
   return { ok: true, zoneId: zone.id, reasons, fscm: zone.fscm, batteryChecks, schedule: zone.lastTotSchedule ?? null, zone: clone(zone) };
 }
@@ -1050,7 +1078,7 @@ export function resolveFireZonesTurn(state, opts = {}) {
       const b = getBattery(fs, au.unitId);
       if (!b) { au.ammoRemaining = 0; continue; }
       if (budget[b.id] === undefined) {
-        const tp = batteryThroughput(b, { state: fs, turn: fs.turn, turnDurationMin: tdm });
+        const tp = batteryThroughput(b, { state: fs, turn, turnDurationMin: tdm });
         const cap = tp.status === "displacing" ? 0 : tp.roundsRemainingThisTurn;
         budget[b.id] = Math.max(0, Math.min(b.ammo?.[zone.mission?.ammoType ?? "he"] ?? 0, cap));
       }
@@ -1189,7 +1217,7 @@ export function resolveFireZonesTurn(state, opts = {}) {
   for (const [bid, n] of Object.entries(firedByBattery)) {
     const b = getBattery(fs, bid);
     if (b) {
-      const bucket = b.throughput && b.throughput.turn === fs.turn ? b.throughput : { turn: fs.turn, roundsUsed: 0, missions: 0 };
+      const bucket = b.throughput && b.throughput.turn === turn ? b.throughput : { turn, roundsUsed: 0, missions: 0 };
       bucket.roundsUsed += n;
       bucket.missions += 1;
       b.throughput = bucket;

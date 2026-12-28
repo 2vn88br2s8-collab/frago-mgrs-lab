@@ -914,6 +914,8 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
   const result = resolveOneWayVolley(attackerUnit, targetUnit, context);
   if (!context.returnFire) return result;
   const retCtx = { ...context, returnFire: false };
+  if (typeof context.defenderMoraleAccuracyMult === "number") retCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
+  else delete retCtx.moraleAccuracyMult;
   if (context.rng) retCtx.rng = context.rng;
   else retCtx.rng = createRng(`${context.seed ?? 1337}:return`);
   const ret = resolveOneWayVolley(targetUnit, attackerUnit, retCtx, { returnFire: true });
@@ -1344,6 +1346,8 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
   const rng = context.rng || createRng(context.seed ?? 1337);
   const aCtx = { ...context, returnFire: false, rng, fireIntensity: context.attackerFireIntensity ?? context.fireIntensity };
   const bCtx = { ...context, returnFire: false, rng, fireIntensity: context.defenderFireIntensity ?? context.fireIntensity };
+  if (typeof context.defenderMoraleAccuracyMult === "number") bCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
+  else delete bCtx.moraleAccuracyMult;
   if (context.defenderAllowedShooterIds) delete aCtx.allowedShooterIds;
   if (context.defenderAllowedShooterIds) bCtx.allowedShooterIds = context.defenderAllowedShooterIds;
   // Инициатива первого залпа по циклу OODA — только по явному запросу useOodaInitiative: true.

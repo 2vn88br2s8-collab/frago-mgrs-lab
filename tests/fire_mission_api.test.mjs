@@ -570,6 +570,52 @@ test("повторный applyHigherHqSalvos не стирает сохранё�
   assert(JSON.stringify(state.higherHqState.higherHq.knownReports) === before);
 });
 
+
+suite("follow-up fire support 2");
+
+test("отказ зоны как danger close возвращает doctrine.requiresConfirmation", () => {
+  const s = game();
+  const near = [at(-40, -40), at(40, -40), at(40, 40), at(-40, 40)];
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: near, batteryIds: ["zsu_bty_1"] });
+  assert(!z.ok, "зона рядом со своим подразделением отклонена");
+  assert(z.doctrine && z.doctrine.requiresConfirmation === true, JSON.stringify(z.doctrine));
+  assert(z.doctrine.allowed === false && z.doctrine.zoneStatus === "danger_close", JSON.stringify(z.doctrine));
+  assert(typeof z.doctrine.reasonRu === "string" && z.reason === z.doctrine.reasonRu, "причина согласована с доктриной: " + z.reason);
+  const again = api.planFireZone(s, { side: "zsu", type: "zso", vertices: near, batteryIds: ["zsu_bty_1"], dangerCloseApproved: true });
+  assert(again.ok, again.reason);
+});
+
+test("зоны считают пропускную способность по разрешаемому ходу", () => {
+  const s = game();
+  const fsTurn = s.fireSupport.turn;
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: square, batteryIds: ["zsu_bty_1"], triggerMode: "manual", durationTurns: 5 });
+  assert(z.ok, z.reason);
+  assert(api.triggerFireZone(s, z.zoneId, { side: "zsu" }).ok);
+  const fired = [];
+  for (const turn of [1, 2, 3]) {
+    const res = api.resolveFireZonesTurn(s, { turn });
+    const rounds = res.applied.reduce((a, x) => a + x.rounds, 0);
+    fired.push(rounds);
+    const b = fs.getBattery(s.fireSupport, "zsu_bty_1");
+    if (rounds > 0) assert(b.throughput && b.throughput.turn === turn, "bucket.turn " + (b.throughput && b.throughput.turn) + " ожидался " + turn);
+  }
+  assert(fired[0] > 0 && fired[1] > 0 && fired[2] > 0, "зона продолжает стрелять: " + fired.join(","));
+  assert(s.fireSupport.turn === fsTurn, "fs.turn не менялся");
+});
+
+
+test("отказ зоны возвращает и FSCM с согласованием, и доктрину с подтверждением", () => {
+  const s = game();
+  s.coaPlan = { side: "zsu", graphics: [], fscmZones: [{ id: "rfa_far", kind: "RFA", shape: "circle", center: at(500, 500), radiusM: 80, side: "both", active: true }] };
+  const verts = [at(10, 10), at(500, 500), at(500, 10)];
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: verts, batteryIds: ["zsu_bty_1"] });
+  assert(!z.ok, "зона отклонена");
+  assert(z.fscm && z.fscm.requiresClearance === true, "FSCM требует согласования: " + JSON.stringify(z.fscm));
+  assert(z.doctrine && z.doctrine.requiresConfirmation === true, "доктрина требует подтверждения: " + JSON.stringify(z.doctrine));
+  const danger = z.reasons.filter((r) => String(r).includes("безопасного удаления"));
+  assert(danger.length <= 1, "одно сообщение об опасной близости: " + JSON.stringify(z.reasons));
+});
+
 const sum = summarize();
 for (const x of sum.results) console.log((x.ok ? "PASS " : "FAIL ") + x.suite + " :: " + x.name + (x.ok ? "" : "\n  " + x.error));
 console.log("Итого: " + sum.passed + "/" + sum.total);
