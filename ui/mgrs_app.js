@@ -4295,6 +4295,8 @@ export function initMgrsHud() {
   if (loadedSave.ok && loadedSave.store) {
     historyStore = loadedSave.store;
     applySnapshotState(rewindToTurn(historyStore, historyStore.currentTurn));
+    // Раскрытая карточка — состояние экрана, а не партии: после перезагрузки карточка свёрнута, как и раньше.
+    if (state.sheetExpanded) { state.sheetExpanded = false; renderAll(); }
   } else {
     refreshIntelAndSensors();
     historyStore = createHistoryStore(snapshotPayload(), { seed: 20220224, summary: "Старт партии" });
