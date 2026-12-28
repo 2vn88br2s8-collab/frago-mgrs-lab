@@ -1,0 +1,13 @@
+{
+  "schema": "frago-ai-task-rules-v1",
+  "version": "1.0.0",
+  "slotSpacingM": 45,
+  "slotRadiusFraction": 0.7,
+  "arriveSlotM": 35,
+  "reuseRouteGoalM": 40,
+  "attackAdvanceMode": "fast",
+  "attackContactMode": "contact",
+  "defenseMoveMode": "contact",
+  "defenseCounterAttackShare": 0,
+  "tag": "допущение"
+}
