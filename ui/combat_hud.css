@@ -1,0 +1,122 @@
+/* ui/combat_hud.css — разделы доктрины, заявки ОВгП, зон огня, статуса отряда и итога хода.
+   Тёмный тактический стиль в палитре планшета; цели касания не меньше 44 px;
+   без горизонтальной прокрутки внутри вкладок штаба. */
+
+.chu-panel {
+  --chu-bg: #12161c;
+  --chu-surface: #1c232d;
+  --chu-border: #2a3340;
+  --chu-border-strong: #3a4656;
+  --chu-text: #e6edf3;
+  --chu-muted: #9aa7b5;
+  --chu-accent: #38bdf8;
+  --chu-warn: #f5b942;
+  --chu-danger: #f0524f;
+  --chu-ok: #3ecf8e;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+  padding: 10px;
+  border: 1px solid var(--chu-border);
+  border-radius: 10px;
+  background: var(--chu-bg);
+  color: var(--chu-text);
+  font-size: 13px;
+  line-height: 1.35;
+}
+.chu-panel *, .chu-panel *::before, .chu-panel *::after { box-sizing: border-box; }
+.chu-title { margin: 0 0 8px; font-size: 14px; font-weight: 700; }
+.chu-title small { color: var(--chu-muted); font-weight: 500; }
+.chu-subtitle { margin: 10px 0 6px; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--chu-muted); }
+.chu-label { margin: 6px 0 4px; font-size: 12px; color: var(--chu-muted); overflow-wrap: anywhere; }
+.chu-hint, .chu-empty { font-size: 12px; color: var(--chu-muted); padding: 4px 0; }
+.chu-row { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; border-bottom: 1px solid var(--chu-border); }
+.chu-row-inline { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chu-row-inline .chu-label { margin: 0; flex: 1 1 auto; min-width: 0; }
+.chu-seg { display: flex; flex-wrap: wrap; gap: 6px; max-width: 100%; }
+.chu-seg-btn, .chu-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--chu-border-strong);
+  border-radius: 8px;
+  background: var(--chu-surface);
+  color: var(--chu-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.chu-seg-btn { flex: 1 1 auto; }
+.chu-seg-btn.is-active, .chu-btn.is-active, .chu-battery.is-active { border-color: var(--chu-accent); background: rgba(56, 189, 248, 0.16); }
+.chu-btn.is-denied { border-color: var(--chu-danger); color: #fecaca; }
+.chu-btn.chu-primary { background: #0e3a52; border-color: var(--chu-accent); }
+.chu-btn:disabled, .chu-seg-btn:disabled { opacity: 0.45; cursor: default; }
+.chu-btn.chu-inherit { font-weight: 500; color: var(--chu-muted); }
+.chu-source { font-size: 11px; color: var(--chu-muted); }
+.chu-input {
+  min-height: 44px;
+  width: 96px;
+  padding: 4px 8px;
+  border: 1px solid var(--chu-border-strong);
+  border-radius: 8px;
+  background: #0b0e12;
+  color: var(--chu-text);
+  font-size: 13px;
+}
+.chu-num { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 44px; font-size: 12px; color: var(--chu-muted); }
+.chu-wra-details { display: flex; flex-direction: column; gap: 4px; padding: 4px 0 6px 8px; }
+.chu-battery-list { display: flex; flex-direction: column; gap: 6px; }
+.chu-battery {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--chu-border-strong);
+  border-radius: 8px;
+  background: var(--chu-surface);
+  color: var(--chu-text);
+  text-align: left;
+  cursor: pointer;
+}
+.chu-battery-name { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; }
+.chu-battery-meta, .chu-battery-reason { font-size: 11.5px; color: var(--chu-muted); overflow-wrap: anywhere; }
+.chu-battery.is-unavailable { opacity: 0.6; }
+.chu-battery-reason { color: var(--chu-warn); }
+.chu-stepper { display: flex; align-items: center; gap: 6px; }
+.chu-stepper-val { min-width: 28px; text-align: center; font-weight: 700; }
+.chu-preview { margin-top: 6px; font-size: 12px; color: var(--chu-muted); }
+.chu-msg { margin-top: 6px; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--chu-border); background: var(--chu-surface); overflow-wrap: anywhere; }
+.chu-msg.is-error { border-color: var(--chu-danger); color: #fecaca; }
+.chu-msg.is-warn { border-color: var(--chu-warn); color: #fde68a; }
+.chu-reasons { margin: 6px 0 0; padding-left: 18px; font-size: 12px; color: var(--chu-muted); }
+.chu-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.chu-actions .chu-btn { flex: 1 1 auto; }
+.chu-zone-list { display: flex; flex-direction: column; gap: 6px; }
+.chu-zone-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid var(--chu-border); border-radius: 8px; background: var(--chu-surface); }
+.chu-zone-info { flex: 1 1 160px; min-width: 0; display: flex; flex-direction: column; }
+.chu-zone-info small { color: var(--chu-muted); overflow-wrap: anywhere; }
+.chu-zone-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Статус отряда в карточке */
+.chu-status { display: flex; flex-direction: column; gap: 3px; padding: 6px 8px; border: 1px solid #2a3340; border-radius: 8px; background: #1c232d; color: #e6edf3; font-size: 12px; overflow-wrap: anywhere; }
+.chu-status-compact { flex-direction: row; flex-wrap: wrap; gap: 4px 10px; padding: 4px 6px; }
+.chu-status-line b { font-weight: 700; }
+.chu-status-badge { display: inline-block; padding: 1px 6px; border-radius: 6px; border: 1px solid #3a4656; font-weight: 700; }
+.chu-status-badge[data-status="no_comms"], .chu-status-badge[data-status="no_ammo"] { border-color: #f0524f; color: #fecaca; }
+.chu-status-badge[data-status="halted"], .chu-status-badge[data-status="no_fire"] { border-color: #f5b942; color: #fde68a; }
+
+/* Итог хода */
+.chu-turn-summary { border: 1px solid #2a3340; border-radius: 10px; background: #12161c; color: #e6edf3; max-width: 100%; overflow-x: hidden; }
+.chu-turn-summary > summary { min-height: 44px; display: flex; align-items: center; padding: 6px 10px; cursor: pointer; font-weight: 700; font-size: 13px; }
+.chu-turn-summary-body { padding: 0 10px 8px; }
+.chu-turn-group { margin: 6px 0 4px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #9aa7b5; }
+.chu-turn-row { padding: 5px 0; border-top: 1px solid #2a3340; font-size: 12px; overflow-wrap: anywhere; }
+.chu-turn-row strong { display: block; }
+.chu-turn-meta { color: #9aa7b5; font-size: 11.5px; }
+.chu-turn-empty { color: #9aa7b5; font-size: 12px; padding: 4px 0; }

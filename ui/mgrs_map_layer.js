@@ -2298,15 +2298,25 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const mpp = metersPerPixelAt(centerLat, zoom);
     const fs = st.fireSupport || null;
     if (fs) {
-      // Дымовые завесы
-      for (const cloud of fs.smokeClouds || []) {
-        if (!cloud || (isFiniteNum(cloud.turnsRemaining) && cloud.turnsRemaining <= 0)) continue;
-        const pt = projectSensorPoint(cloud.center || cloud.position);
+      // Дымовые завесы: канонический источник — smokeScreens движка огневой поддержки,
+      // smokeClouds — запасной вариант для старых записей.
+      const smokeList = Array.isArray(fs.smokeScreens) && fs.smokeScreens.length
+        ? fs.smokeScreens
+        : (Array.isArray(fs.smokeClouds) ? fs.smokeClouds : (Array.isArray(fs.smokeScreens) ? fs.smokeScreens : []));
+      for (const cloud of smokeList) {
+        if (!cloud) continue;
+        const left = isFiniteNum(cloud.remainingTurns) ? cloud.remainingTurns
+          : (isFiniteNum(cloud.turnsRemaining) ? cloud.turnsRemaining : null);
+        if (left !== null && left <= 0) continue;
+        const pt = projectSensorPoint(cloud.center || cloud.position || cloud.centerMgrs);
         if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
         const rPx = Math.max(18, Math.min(180, (cloud.radiusM || 150) / Math.max(0.05, mpp)));
+        const density = isFiniteNum(cloud.density) ? Math.max(0, Math.min(1, cloud.density)) : 0.85;
+        const fillA = (0.10 + 0.30 * density).toFixed(3);
+        const strokeA = (0.35 + 0.45 * density).toFixed(3);
         ctx.save();
-        ctx.fillStyle = "rgba(203, 213, 225, 0.34)";
-        ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+        ctx.fillStyle = "rgba(203, 213, 225, " + fillA + ")";
+        ctx.strokeStyle = "rgba(226, 232, 240, " + strokeA + ")";
         ctx.lineWidth = 1.6;
         if (typeof ctx.setLineDash === "function") ctx.setLineDash([6, 4]);
         ctx.beginPath();
@@ -2318,7 +2328,34 @@ export function createMgrsMapLayer(canvas, options = {}) {
           ctx.font = "700 10px system-ui, sans-serif";
           ctx.textAlign = "center";
           ctx.fillStyle = "#f1f5f9";
-          ctx.fillText("ДЫМ", pt.x, pt.y + 3);
+          ctx.fillText(left !== null ? "ДЫМ · " + Math.round(left) + " х." : "ДЫМ", pt.x, pt.y + 3);
+        }
+        ctx.restore();
+      }
+      // Осветительные зоны (осветительные снаряды ОВгП)
+      for (const zone of Array.isArray(fs.illuminationZones) ? fs.illuminationZones : []) {
+        if (!zone) continue;
+        const left = isFiniteNum(zone.remainingTurns) ? zone.remainingTurns
+          : (isFiniteNum(zone.turnsRemaining) ? zone.turnsRemaining : null);
+        if (left !== null && left <= 0) continue;
+        const pt = projectSensorPoint(zone.center || zone.position || zone.centerMgrs);
+        if (!isFiniteNum(pt.x) || !isFiniteNum(pt.y)) continue;
+        const rPx = Math.max(18, Math.min(260, (zone.radiusM || 300) / Math.max(0.05, mpp)));
+        ctx.save();
+        ctx.fillStyle = "rgba(253, 224, 71, 0.12)";
+        ctx.strokeStyle = "rgba(253, 224, 71, 0.70)";
+        ctx.lineWidth = 1.4;
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([3, 5]);
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, rPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+        if (typeof ctx.fillText === "function") {
+          ctx.font = "700 10px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = "#fef9c3";
+          ctx.fillText(left !== null ? "ОСВЕЩЕНИЕ · " + Math.round(left) + " х." : "ОСВЕЩЕНИЕ", pt.x, pt.y - rPx + 12);
         }
         ctx.restore();
       }
