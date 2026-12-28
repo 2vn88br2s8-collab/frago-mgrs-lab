@@ -9,7 +9,7 @@
 import { readFileSync } from "node:fs";
 import { createRng, hashSeed } from "./rng.js";
 import { describePosition, offsetMeters } from "./mgrs.js";
-import { createSoldier, setPrimaryWeapon, normalizeServiceType } from "./soldier_model.js";
+import { createSoldier, setPrimaryWeapon, recomputeSoldierMass, normalizeServiceType, trainingRankGroup } from "./soldier_model.js";
 
 const RANKS = JSON.parse(readFileSync(new URL("../data/ranks_roles.json", import.meta.url), "utf8"));
 const SYMBOLS = JSON.parse(readFileSync(new URL("../data/nato_weapon_symbols.json", import.meta.url), "utf8"));
@@ -144,8 +144,9 @@ export const ROLE_ECHELON_BILLETS = Object.freeze({
 
   "armor@fireteam": TANK_CREW,
   "armor@squad": TANK_CREW,
-  "armor@platoon": ["platoon_leader", ...repeat(TANK_CREW, 3)],
-  "armor@company": ["company_leader", "vehicle_commander_bmp", "gunner_operator", ...repeat(TANK_CREW, 9)],
+  // Танковые экипажи — тройки: командир танка, наводчик, механик-водитель.
+  "armor@platoon": repeat(TANK_CREW, 3),
+  "armor@company": repeat(TANK_CREW, 10),
   "armor@*": TANK_CREW,
 
   "engineer@*": ["platoon_leader", "platoon_sergeant", ...repeat(SUPPORT_SQUAD, 2)],
@@ -161,27 +162,82 @@ export const ROLE_ECHELON_BILLETS = Object.freeze({
   "ugv@*": ["platoon_leader", "platoon_sergeant", "driver_mechanic", "gunner_operator", ...repeat(UAV_TEAM, 2)],
 });
 
-/** Базовая раскладка должностей для роли и эшелона (копия массива). */
-export function billetsForRoleEchelon(role, echelon) {
+/**
+ * Базовая раскладка должностей для роли и эшелона (копия массива).
+ * parentEchelon уточняет hq@section: "company" → управление роты; "battalion" / "task_force" → управление батальона.
+ */
+export function billetsForRoleEchelon(role, echelon, parentEchelon) {
   const r = normalizeSandboxRole(role);
   const e = normalizeSandboxEchelon(echelon);
+  const pe = normalizeSandboxEchelon(parentEchelon);
+  if (r === "hq" && (e === "section" || e === null) && pe) {
+    if (pe === "company") return [...COMPANY_HQ];
+    if (pe === "battalion" || pe === "task_force") return [...BATTALION_HQ];
+  }
   const exact = e ? ROLE_ECHELON_BILLETS[r + "@" + e] : undefined;
   const base = exact ?? ROLE_ECHELON_BILLETS[r + "@*"] ?? ROLE_ECHELON_BILLETS["mechanized@*"];
   return [...base];
 }
 
-const FILLER_BY_ROLE = Object.freeze({
-  recon: "scout", mortar: "mortar_ammo_bearer", antitank: "atgm_assistant", air_defense: "manpads_assistant",
-  medical: "platoon_medic", armor: "driver_mechanic",
-});
+const LEADER_BILLETS = new Set([
+  "squad_leader", "recon_squad_leader", "atgm_squad_leader", "manpads_squad_leader", "mortar_crew_leader", "atgm_crew_leader",
+]);
 
-/** Ровно count должностей: раскладка обрезается или дополняется рядовыми должности роли. */
+/**
+ * Ровно count должностей: раскладка обрезается или дополняется повторением отделений с командирами
+ * (последнее отделение раскладки, начиная с его командира), чтобы крупные подразделения не заполнялись одними рядовыми.
+ */
 export function fitBillets(base, count, role) {
   if (base.length >= count) return base.slice(0, count);
   const out = [...base];
-  const filler = FILLER_BY_ROLE[normalizeSandboxRole(role)] ?? "rifleman";
-  while (out.length < count) out.push(filler);
+  const r = normalizeSandboxRole(role);
+  let block;
+  if (r === "armor") block = [...TANK_CREW];
+  else {
+    let start = -1;
+    for (let i = 0; i < base.length; i++) if (LEADER_BILLETS.has(base[i])) start = i;
+    block = start >= 0 ? base.slice(start) : [...base];
+  }
+  if (!block.length) block = ["rifleman"];
+  let i = 0;
+  while (out.length < count) out.push(block[i++ % block.length]);
   return out;
+}
+
+// ---------- названия должностей из штатных структур Полигона ----------
+
+/**
+ * Названия должностей personnel.roles[].title → должность ЗСУ из data/ranks_roles.json.
+ * Сопоставление по нормализованному тексту (нижний регистр, без скобок).
+ */
+export const TITLE_BILLET_RULES = Object.freeze([
+  { match: "командир батальйону", billetId: "company_leader" },
+  { match: "командир батальона", billetId: "company_leader" },
+  { match: "заступники кб", billetId: "platoon_leader" },
+  { match: "заступник кб", billetId: "platoon_leader" },
+  { match: "заступник командира баталь", billetId: "platoon_leader" },
+  { match: "офіцери рао", billetId: "platoon_leader" },
+  { match: "офицеры рао", billetId: "platoon_leader" },
+  { match: "головний сержант батальйону", billetId: "battalion_sergeant_major" },
+  { match: "головний сержант батальону", billetId: "battalion_sergeant_major" },
+  { match: "главный сержант батальона", billetId: "battalion_sergeant_major" },
+  { match: "начальник штабу", billetId: "company_leader" },
+  { match: "начальник штаба", billetId: "company_leader" },
+  { match: "офіцери штабу", billetId: "platoon_leader" },
+  { match: "офицеры штаба", billetId: "platoon_leader" },
+  { match: "штаб-сержант", billetId: "battalion_sergeant_major" },
+]);
+
+function normalizeTitle(t) {
+  return String(t ?? "").toLowerCase().replace(/[’'`]/g, "").replace(/\s+/g, " ").trim();
+}
+
+/** Должность по названию из структуры или null, если название неизвестно. */
+export function billetForTitle(title) {
+  const t = normalizeTitle(title);
+  if (!t) return null;
+  for (const rule of TITLE_BILLET_RULES) if (t.includes(rule.match)) return rule.billetId;
+  return null;
 }
 
 function billetIdOf(b) {
@@ -190,26 +246,45 @@ function billetIdOf(b) {
   return null;
 }
 
-/** Явные должности: массив id / { billetId, count } / { billetId }, либо объект { billetId: count }. */
+/**
+ * Явные должности → [{ billetId|null, title|null, weaponId|null }].
+ * Форматы: массив id | массив { billetId, count } | массив { title, count, weaponId } (штатные структуры Полигона)
+ * | объект { billetId: count }. Неизвестное название даёт billetId = null (должность берётся из раскладки роли).
+ * Неизвестный явный billetId → RangeError.
+ */
 export function expandBillets(billets) {
   const out = [];
-  const push = (id, count) => {
-    if (!id || !RANKS.billets[id]) throw new RangeError("Unknown billetId: " + JSON.stringify(id));
-    const n = count === undefined ? 1 : count;
-    if (!Number.isInteger(n) || n < 0) throw new RangeError("Invalid billet count for " + id + ": " + JSON.stringify(count));
-    for (let i = 0; i < n; i++) out.push(id);
+  const checkCount = (n, label) => {
+    const c = n === undefined || n === null ? 1 : n;
+    if (!Number.isInteger(c) || c < 0) throw new RangeError("Invalid billet count for " + label + ": " + JSON.stringify(n));
+    return c;
   };
-  if (Array.isArray(billets)) {
-    for (const b of billets) {
-      if (typeof b === "string") push(b);
-      else if (b && typeof b === "object") push(billetIdOf(b), b.count);
-      else throw new RangeError("Invalid billet entry: " + JSON.stringify(b));
+  const pushId = (id, count) => {
+    if (!id || !RANKS.billets[id]) throw new RangeError("Unknown billetId: " + JSON.stringify(id));
+    const n = checkCount(count, id);
+    for (let i = 0; i < n; i++) out.push({ billetId: id, title: null, weaponId: null });
+  };
+  const pushEntry = (b) => {
+    if (typeof b === "string") { pushId(b); return; }
+    if (!b || typeof b !== "object") throw new RangeError("Invalid billet entry: " + JSON.stringify(b));
+    const id = billetIdOf(b);
+    if (id) {
+      const before = out.length;
+      pushId(id, b.count);
+      for (let i = before; i < out.length; i++) { out[i].title = b.title ?? null; out[i].weaponId = b.weaponId ?? null; }
+      return;
     }
-  } else if (billets && typeof billets === "object") {
-    for (const [id, n] of Object.entries(billets)) push(id, n);
-  } else {
-    throw new TypeError("billets must be an array or an object");
-  }
+    if (b.title !== undefined && b.title !== null) {
+      const mapped = billetForTitle(b.title);
+      const n = checkCount(b.count, b.title);
+      for (let i = 0; i < n; i++) out.push({ billetId: mapped, title: String(b.title), weaponId: b.weaponId ?? null });
+      return;
+    }
+    throw new RangeError("Invalid billet entry: " + JSON.stringify(b));
+  };
+  if (Array.isArray(billets)) billets.forEach(pushEntry);
+  else if (billets && typeof billets === "object") for (const [id, n] of Object.entries(billets)) pushId(id, n);
+  else throw new TypeError("billets must be an array or an object");
   return out;
 }
 
@@ -250,17 +325,26 @@ function weaponIdOf(w) {
   return null;
 }
 
+/** Роли записей вооружения, которые не являются личным оружием бойцов. */
+export const NON_PERSONAL_WEAPON_ROLES = Object.freeze(["uav", "ugv"]);
+const RIFLE_WEAPONS = new Set(["ak74", "ak74m", "aks74u"]);
+const PISTOL_WEAPONS = new Set(["pm_pistol"]);
+
 /**
  * Разворачивает weapons в список личного оружия: [{ weaponId, sourceWeaponId, secondary }].
- * Форматы: массив id | массив { id|weaponId, count, role } | объект { weaponId: count }.
+ * Форматы: массив id | массив { id|weaponId, count, role, requiresEquipment } | объект { weaponId: count }.
+ * Пропускаются записи с requiresEquipment (вооружение машины), роли uav / ugv и NON_PERSONAL_WEAPONS.
  * Неизвестные id → RangeError.
  */
 export function expandWeapons(weapons) {
   const entries = [];
   if (Array.isArray(weapons)) {
-    for (const w of weapons) entries.push(typeof w === "string" ? { id: w, count: 1 } : { id: weaponIdOf(w), count: w?.count ?? 1, role: w?.role });
+    for (const w of weapons) {
+      if (typeof w === "string") entries.push({ id: w, count: 1 });
+      else entries.push({ id: weaponIdOf(w), count: w?.count ?? 1, role: w?.role, requiresEquipment: w?.requiresEquipment });
+    }
   } else if (weapons && typeof weapons === "object") {
-    for (const [id, n] of Object.entries(weapons)) entries.push(typeof n === "object" && n !== null ? { id, count: n.count ?? 1, role: n.role } : { id, count: n });
+    for (const [id, n] of Object.entries(weapons)) entries.push(typeof n === "object" && n !== null ? { id, count: n.count ?? 1, role: n.role, requiresEquipment: n.requiresEquipment } : { id, count: n });
   } else {
     throw new TypeError("weapons must be an array or an object");
   }
@@ -268,6 +352,8 @@ export function expandWeapons(weapons) {
   for (const e of entries) {
     if (!e.id) throw new RangeError("Invalid weapon entry");
     if (!Number.isInteger(e.count) || e.count < 0) throw new RangeError("Invalid weapon count for " + e.id);
+    if (e.requiresEquipment) continue;
+    if (typeof e.role === "string" && NON_PERSONAL_WEAPON_ROLES.includes(e.role)) continue;
     if (NON_PERSONAL_WEAPONS.includes(e.id)) continue;
     const mapped = SYMBOLS.weapons[e.id] ? e.id : WEAPON_ALIASES[e.id];
     if (!mapped || !SYMBOLS.weapons[mapped]) throw new RangeError("Unknown weaponId: " + e.id);
@@ -281,40 +367,158 @@ function weaponEntry(weaponId) {
   return { weaponId, labelRu: w.labelRu, weaponClass: w.weaponClass, massKg: w.massKg, ammoMassKg: w.ammoMassKg };
 }
 
-function assignWeapons(soldiers, weapons) {
+function rankGroupOf(s) { return trainingRankGroup(s); }
+
+function clearSoldierWeapons(s) {
+  setPrimaryWeapon(s, null);
+  s.equipment.secondaryWeapon = null;
+  s.equipment.extraWeapons = [];
+  s.assignedWeapons = [];
+  recomputeSoldierMassSafe(s);
+}
+function recomputeSoldierMassSafe(s) {
+  try { recomputeSoldierMass(s); } catch { /* масса не критична для распределения */ }
+}
+
+function givePrimary(s, w) {
+  setPrimaryWeapon(s, w.weaponId);
+  s.assignedWeaponId = w.sourceWeaponId;
+  s.assignedWeapons.push({ weaponId: w.sourceWeaponId, slot: "primary" });
+}
+function giveSecondary(s, w) {
+  s.equipment.secondaryWeapon = weaponEntry(w.weaponId);
+  s.assignedWeapons.push({ weaponId: w.sourceWeaponId, slot: "secondary" });
+}
+function giveExtra(s, w) {
+  s.equipment.extraWeapons.push(weaponEntry(w.weaponId));
+  s.assignedWeapons.push({ weaponId: w.sourceWeaponId, slot: "extra" });
+}
+
+/**
+ * Распределение оружия из структуры. Штатное оружие должности сбрасывается, выдаётся ровно список.
+ * 1) специальное оружие — подходящим должностям; 2) автоматы; 3) прочее; пистолет — основное,
+ *    только если автоматов и прочего не хватило на всех, иначе дополнительное.
+ * Если оружия больше, чем бойцов: остаток идёт дополнительным оружием тем, у кого его нет;
+ * если и этих мест нет — в equipment.extraWeapons (ничего не теряется и не дублируется).
+ * weaponHints[i] — weaponId из billets[i]: такой боец получает это оружие в первую очередь.
+ */
+function assignWeapons(soldiers, weapons, weaponHints = []) {
   const list = expandWeapons(weapons);
-  const taken = new Set();
-  const secondary = list.filter((w) => w.secondary);
-  const primary = list.filter((w) => !w.secondary);
-  const place = (w) => {
-    const prefs = WEAPON_PREFERRED_BILLETS[w.weaponId] ?? [];
+  if (!list.length || !soldiers.length) return; // только вооружение машин/БпАК → штатное оружие должности остаётся
+  for (const s of soldiers) clearSoldierWeapons(s);
+  const n = soldiers.length;
+  const hasPrimary = soldiers.map(() => false);
+  const hasSecondary = soldiers.map(() => false);
+
+  const special = [];
+  const rifles = [];
+  const pistols = [];
+  const hinted = [];
+  const hintUsed = new Set();
+  // подсказки из billets[].weaponId: резервируем по одному экземпляру на бойца
+  weaponHints.forEach((hint, i) => {
+    if (!hint || i >= n) return;
+    const idx = list.findIndex((w, k) => !hintUsed.has(k) && (w.sourceWeaponId === hint || w.weaponId === hint));
+    if (idx < 0) return;
+    hintUsed.add(idx);
+    hinted.push({ soldier: i, w: list[idx] });
+  });
+  list.forEach((w, k) => {
+    if (hintUsed.has(k)) return;
+    if (PISTOL_WEAPONS.has(w.weaponId)) pistols.push(w);
+    else if (RIFLE_WEAPONS.has(w.weaponId)) rifles.push(w);
+    else special.push(w);
+  });
+
+  const freePrimary = () => hasPrimary.findIndex((x) => !x);
+  const prefsOf = (w) => WEAPON_PREFERRED_BILLETS[w.weaponId] ?? WEAPON_PREFERRED_BILLETS[WEAPON_ALIASES[w.weaponId]] ?? [];
+  const placeSpecial = (w) => {
+    const prefs = prefsOf(w);
     for (const b of prefs) {
-      const idx = soldiers.findIndex((s, i) => !taken.has(i) && s.billetId === b);
+      const idx = soldiers.findIndex((s, i) => !hasPrimary[i] && s.billetId === b);
       if (idx >= 0) return idx;
     }
     return -1;
   };
-  const pending = [];
-  for (const w of primary) {
-    const idx = place(w);
-    if (idx >= 0) { taken.add(idx); setPrimaryWeapon(soldiers[idx], w.weaponId); soldiers[idx].assignedWeaponId = w.sourceWeaponId; }
-    else pending.push(w);
+  const overflow = [];
+  const reserved = new Set(hinted.map((h) => h.soldier));
+
+  // специальные образцы, помеченные в структуре как secondary (например, СВД отделения), при избытке оружия
+  // сразу считаются дополнительными: основное место остаётся автомату.
+  const secondaryTagged = [];
+  const specialPrimary = [];
+  for (const w of special) (w.secondary && list.length > n ? secondaryTagged : specialPrimary).push(w);
+
+  for (const w of specialPrimary) {
+    let idx = placeSpecial(w);
+    if (idx >= 0 && reserved.has(idx)) {
+      const prefs = prefsOf(w);
+      const alt = soldiers.findIndex((s, i) => !hasPrimary[i] && !reserved.has(i) && prefs.includes(s.billetId));
+      if (alt >= 0) idx = alt;
+    }
+    if (idx < 0) {
+      idx = soldiers.findIndex((s, i) => !hasPrimary[i] && !reserved.has(i));
+      if (idx < 0) idx = freePrimary();
+    }
+    if (idx < 0) { overflow.push(w); continue; }
+    hasPrimary[idx] = true;
+    givePrimary(soldiers[idx], w);
   }
-  for (const w of pending) {
-    // свободный боец, чьё штатное оружие не является специальным; иначе любой свободный
-    let idx = soldiers.findIndex((s, i) => !taken.has(i) && !Object.values(WEAPON_PREFERRED_BILLETS).some((p) => p.includes(s.billetId) && RANKS.billets[s.billetId].primaryWeapon !== "ak74"));
-    if (idx < 0) idx = soldiers.findIndex((s, i) => !taken.has(i));
-    if (idx < 0) break;
-    taken.add(idx);
-    setPrimaryWeapon(soldiers[idx], w.weaponId);
-    soldiers[idx].assignedWeaponId = w.sourceWeaponId;
+  for (const h of hinted) {
+    if (!hasPrimary[h.soldier]) { hasPrimary[h.soldier] = true; givePrimary(soldiers[h.soldier], h.w); }
+    else overflow.push(h.w);
   }
-  for (const w of secondary) {
-    let idx = soldiers.findIndex((s) => s.rankId && ["lieutenant", "senior_lieutenant", "captain"].includes(s.rankId) && s.equipment.secondaryWeapon?.weaponId !== w.weaponId);
-    if (idx < 0) idx = soldiers.findIndex((s) => !s.equipment.secondaryWeapon && s.equipment.primaryWeapon?.weaponId !== w.weaponId);
-    if (idx < 0) break;
-    soldiers[idx].equipment.secondaryWeapon = weaponEntry(w.weaponId);
+  const fillPrimary = (arr) => {
+    for (const w of arr) {
+      const idx = freePrimary();
+      if (idx < 0) { overflow.push(w); continue; }
+      hasPrimary[idx] = true;
+      givePrimary(soldiers[idx], w);
+    }
+  };
+  // если без пистолетов оружия не хватает на всех, пистолеты становятся основным оружием офицеров и старших сержантов
+  const nonPistol = specialPrimary.length + rifles.length + hinted.length;
+  const pistolsAsPrimary = [];
+  if (pistols.length && nonPistol < n) {
+    for (const w of pistols) {
+      const idx = soldiers.findIndex((s, i) => !hasPrimary[i] && !reserved.has(i) && ["officer", "senior_nco"].includes(rankGroupOf(s)));
+      if (idx < 0) break;
+      hasPrimary[idx] = true;
+      givePrimary(soldiers[idx], w);
+      pistolsAsPrimary.push(w);
+    }
   }
+  const pistolsLeft = pistols.slice(pistolsAsPrimary.length);
+  fillPrimary(rifles);
+  // пистолет как основное — только бойцам без оружия; сначала офицеры и старший сержантский состав
+  for (const w of pistolsLeft) {
+    let idx = soldiers.findIndex((s, i) => !hasPrimary[i] && ["officer", "senior_nco"].includes(rankGroupOf(s)));
+    if (idx < 0) idx = freePrimary();
+    if (idx < 0) { overflow.push(w); continue; }
+    hasPrimary[idx] = true;
+    givePrimary(soldiers[idx], w);
+  }
+
+  const rest = [...overflow, ...secondaryTagged];
+  const leftover = [];
+  for (const w of rest) {
+    // дополнительное оружие: сначала подходящая должность, затем любой без дополнительного
+    const prefs = prefsOf(w);
+    let idx = -1;
+    for (const b of prefs) {
+      idx = soldiers.findIndex((s, i) => !hasSecondary[i] && s.billetId === b);
+      if (idx >= 0) break;
+    }
+    if (idx < 0 && PISTOL_WEAPONS.has(w.weaponId)) {
+      idx = soldiers.findIndex((s, i) => !hasSecondary[i] && ["lieutenant", "senior_lieutenant", "captain"].includes(s.rankId));
+    }
+    if (idx < 0) idx = hasSecondary.findIndex((x) => !x);
+    if (idx < 0) { leftover.push(w); continue; }
+    hasSecondary[idx] = true;
+    giveSecondary(soldiers[idx], w);
+  }
+  leftover.forEach((w, i) => giveExtra(soldiers[i % n], w));
+  for (const s of soldiers) recomputeSoldierMassSafe(s);
 }
 
 // ---------- позиции ----------
@@ -356,14 +560,27 @@ function placeSoldier(soldier, described) {
  * Штатные места подразделения: slotId = unitId + "#" + (i + 1). Та же раскладка, что у generateUnitPersonnel.
  * Чистая функция: не зависит от seed и не создаёт личностей.
  */
-export function buildBilletSlots({ unitId, role, echelon, count, billets } = {}) {
+export function buildBilletSlots({ unitId, role, echelon, parentEchelon, count, billets } = {}) {
   if (unitId === undefined || unitId === null || String(unitId) === "") throw new RangeError("unitId is required");
   if (!Number.isInteger(count) || count < 0) throw new RangeError("count must be a non-negative integer, got " + JSON.stringify(count));
   const uid = String(unitId);
-  const list = billets !== undefined && billets !== null
-    ? fitBillets(expandBillets(billets), count, role)
-    : fitBillets(billetsForRoleEchelon(role, echelon), count, role);
-  return list.map((billetId, i) => ({ slotId: uid + "#" + (i + 1), billetId }));
+  const layout = fitBillets(billetsForRoleEchelon(role, echelon, parentEchelon), count, role);
+  let list;
+  if (billets !== undefined && billets !== null) {
+    const explicit = expandBillets(billets);
+    list = [];
+    for (let i = 0; i < count; i++) {
+      if (i < explicit.length) {
+        const e = explicit[i];
+        list.push({ billetId: e.billetId ?? layout[i], title: e.title, weaponId: e.weaponId });
+      } else {
+        list.push({ billetId: layout[i], title: null, weaponId: null });
+      }
+    }
+  } else {
+    list = layout.map((billetId) => ({ billetId, title: null, weaponId: null }));
+  }
+  return list.map((x, i) => ({ slotId: uid + "#" + (i + 1), billetId: x.billetId, ...(x.title ? { title: x.title } : {}), ...(x.weaponId ? { weaponId: x.weaponId } : {}) }));
 }
 
 function resolvePosition(position, index) {
@@ -422,12 +639,12 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
   const reservedCount = usedIds.size;
 
   function generateUnitPersonnel(spec = {}) {
-    const { unitId, role, echelon, count, billets, weapons, position } = spec;
+    const { unitId, role, echelon, parentEchelon, count, billets, weapons, position } = spec;
     if (unitId === undefined || unitId === null || String(unitId) === "") throw new RangeError("unitId is required");
     const uid = String(unitId);
     if (!Number.isInteger(count) || count < 0) throw new RangeError("count must be a non-negative integer, got " + JSON.stringify(count));
 
-    const slots = buildBilletSlots({ unitId: uid, role, echelon, count, billets });
+    const slots = buildBilletSlots({ unitId: uid, role, echelon, parentEchelon, count, billets });
     const billetList = slots.map((x) => x.billetId);
 
     const callIndex = unitCalls.get(uid) ?? 0;
@@ -458,13 +675,17 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
       soldier.faction = PERSONNEL_FACTION;
       soldier.unitId = uid;
       soldier.slotId = slots[i].slotId;
+      if (slots[i].title) soldier.billetTitleRu = slots[i].title;
       soldier.physics.id = "phys_" + id;
       placeSoldier(soldier, placed);
       soldiers.push(soldier);
       generated++;
     }
 
-    if (weapons !== undefined && weapons !== null) assignWeapons(soldiers, weapons);
+    const hints = slots.map((x) => x.weaponId ?? null);
+    if (weapons !== undefined && weapons !== null) assignWeapons(soldiers, weapons, hints);
+    else if (hints.some(Boolean)) assignWeapons(soldiers, hints.filter(Boolean).map((id) => ({ id, count: 1 })), hints);
+    else for (const s of soldiers) s.assignedWeapons = s.equipment.primaryWeapon ? [{ weaponId: s.equipment.primaryWeapon.weaponId, slot: "primary" }] : [];
     return soldiers;
   }
 
