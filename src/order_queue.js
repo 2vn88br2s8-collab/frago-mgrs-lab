@@ -259,10 +259,17 @@ function unitFor(entry, ctx) {
 }
 
 function previousOf(q, entry) {
-  if (entry.trigger.afterId) {
-    const target = q.orders.find((o) => o.id === entry.trigger.afterId) ?? null;
-    if (!isChainEntry(entry) || !target || target.status !== "cancelled") return target;
+  const chain = isChainEntry(entry);
+  if (chain) {
+    if (entry.trigger.afterId === null) return null;
+    if (entry.trigger.afterId) {
+      const target = q.orders.find((o) => o.id === entry.trigger.afterId) ?? null;
+      if (target && target.status !== "cancelled") return target;
+    }
+    const earlier = q.orders.filter((o) => o.unitId === entry.unitId && o.seq < entry.seq && o.status !== "cancelled" && isChainEntry(o));
+    return earlier.length ? earlier[earlier.length - 1] : null;
   }
+  if (entry.trigger.afterId) return q.orders.find((o) => o.id === entry.trigger.afterId) ?? null;
   const earlier = q.orders.filter((o) => o.unitId === entry.unitId && o.seq < entry.seq && o.status !== "cancelled");
   return earlier.length ? earlier[earlier.length - 1] : null;
 }
@@ -317,15 +324,13 @@ export function popDueOrders(queue, turn = null, context = {}) {
           const prev = previousOf(q, e);
           if (chain) {
             const u = unitFor(e, ctx);
-            // Пока текущий маршрут подразделения не завершён (unit.route не снят по прибытии),
-            // следующее звено цепочки не запускается.
-            if (u && u.route) {
+            // Пока текущий маршрут подразделения не завершён (unit.route не снят по прибытии)
+            // или на этом же ходу выдан текущий немаршрутный приказ, следующее звено цепочки ждёт.
+            const currentIssuedThisTurn = Boolean(u?.order && isInt(u.order.issuedTurn) && u.order.issuedTurn >= t);
+            if ((u && u.route) || currentIssuedThisTurn) {
               ok = false;
             } else if (!prev) {
-              // Нет предыдущего звена в очереди: если в этот же ход уже выдан текущий немаршрутный приказ,
-              // даём ему отработать минимум один ход.
-              const currentIssuedThisTurn = Boolean(u?.order && isInt(u.order.issuedTurn) && u.order.issuedTurn >= t);
-              ok = !currentIssuedThisTurn;
+              ok = true;
             } else if (prev.status === "executed" && !executedNow.has(prev.id)) {
               const doneTurn = isInt(prev.executedTurn) ? prev.executedTurn : t;
               const minDelay = Math.max(1, tr.delayTurns || 0);

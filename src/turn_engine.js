@@ -1395,6 +1395,57 @@ export function planChainedRoute(state, unitId, target, maneuverMode = null) {
 }
 
 /**
+ * Возвращает массив запланированных (queued) звеньев цепочки подразделения в порядке исполнения:
+ * [{ entry, route }].
+ * Для звена с waypoints строится route той же формы, что у planChainedRoute, от конца предыдущего
+ * маршрута (первое звено стартует от конца текущего unit.route или от unit.position).
+ * Для немаршрутного звена route: null, бегущая конечная точка не сдвигается.
+ * Состояние не мутируется; возвращаются глубокие копии.
+ */
+export function getUnitChainPlan(state, unitId) {
+  const u = findUnit(state, unitId);
+  if (!u) return [];
+  const orders = Array.isArray(state?.orderQueue?.orders) ? state.orderQueue.orders : [];
+  const queuedChain = orders
+    .filter((o) => o && o.unitId === unitId && o.status === "queued" && isChainLinkEntry(o))
+    .sort((a, b) => a.seq - b.seq);
+  if (!queuedChain.length) return [];
+
+  let cursor = null;
+  if (u.route) {
+    if (Array.isArray(u.route.waypoints) && u.route.waypoints.length > 0) {
+      const last = u.route.waypoints[u.route.waypoints.length - 1];
+      cursor = posOf(last?.position ?? last);
+    }
+    if (!cursor && Array.isArray(u.route.points) && u.route.points.length > 0) {
+      const last = u.route.points[u.route.points.length - 1];
+      cursor = posOf(last?.position ?? last);
+    }
+  }
+  if (!cursor) cursor = posOf(u.position);
+
+  let curMode = u.maneuverMode ?? "contact";
+  const result = [];
+  for (const e of queuedChain) {
+    const pl = e.order ?? e.payload ?? {};
+    if (pl.maneuverMode && MANEUVER_MODES[pl.maneuverMode]) curMode = pl.maneuverMode;
+    let route = null;
+    if (Array.isArray(pl.waypoints) && pl.waypoints.length > 0 && cursor) {
+      const norm = normalizeWaypointsList(pl.waypoints);
+      if (norm.ok && norm.waypoints.length > 0) {
+        const built = buildManeuverRoute(state, u, norm.waypoints, curMode, cursor);
+        if (built.found) {
+          route = deepClone(makeUnitRouteObject(state, u, norm.waypoints, built.route, curMode));
+        }
+        cursor = norm.waypoints[norm.waypoints.length - 1];
+      }
+    }
+    result.push({ entry: deepClone(e), route });
+  }
+  return result;
+}
+
+/**
  * Ставит тактический приказ в цепочку state.orderQueue с триггером after_previous и признаком chain: true,
  * привязывая его к последнему звену цепочки подразделения.
  * Возвращает { ok, entry, reason }.
@@ -1507,13 +1558,15 @@ export function cancelLastChainOrder(state, unitId) {
     }
     return { ok: true, removed: "queued", entry: res.entry };
   }
-  const hasCurrent = Boolean(u.route || u.tacticalAction || u.order);
+  const hasCurrent = Boolean(u.route || u.tacticalAction || u.order || u.fireTargetId);
   if (hasCurrent) {
     u.route = null;
     u.etaMin = 0;
     u.etaTurns = 0;
     u.tacticalAction = null;
     u.order = null;
+    u.fireTargetId = null;
+    u.fireTargetSource = null;
     addLog(state, "command", {
       unitId: u.id,
       side: u.side,
@@ -1523,6 +1576,38 @@ export function cancelLastChainOrder(state, unitId) {
     return { ok: true, removed: "current" };
   }
   return { ok: true, removed: null };
+}
+
+/**
+ * Отменяет все запланированные (queued) звенья цепочки подразделения.
+ * Текущий приказ подразделения и нецепочечные записи очереди не затрагиваются.
+ * Возвращает { ok, cancelled, reason? }.
+ */
+export function clearUnitChain(state, unitId) {
+  const g = guardPlayer(state, unitId);
+  if (!g.ok) return { ok: false, cancelled: 0, reason: g.error };
+  const u = g.unit;
+  const queuedChain = (state.orderQueue?.orders || [])
+    .filter((o) => o && o.unitId === unitId && o.status === "queued" && isChainLinkEntry(o))
+    .sort((a, b) => a.seq - b.seq);
+  let cancelled = 0;
+  for (const link of queuedChain) {
+    const res = cancelQueuedOrder(state.orderQueue, link.id, {
+      turn: state.turn,
+      reason: "цепочка приказов очищена",
+    });
+    if (res.ok) cancelled += 1;
+  }
+  if (cancelled > 0) {
+    addLog(state, "command", {
+      unitId: u.id,
+      side: u.side,
+      category: "цепочка приказов",
+      text: (u.name ?? u.id) + ": очищена цепочка запланированных приказов (отменено звеньев: " + cancelled + ").",
+      details: { cancelled },
+    });
+  }
+  return { ok: true, cancelled };
 }
 
 // ------------------------------------------------------------------ фазы хода
@@ -2056,7 +2141,7 @@ function applyQueuedPayload(state, entry, sink) {
   const unit = findUnit(state, entry.unitId);
   if (!unit || !unitAlive(unit)) return { ok: false, reason: "Подразделение отсутствует или небоеспособно." };
   const payload = entry.order ?? entry.payload ?? {};
-  const isPlanned = entry.planned === true;
+  const isPlanned = entry.planned === true || isChainLinkEntry(entry);
   if (!isPlanned && state.commsNetwork) {
     const chk = issueOrderWithCommsCheck(state, unit.id, payload, state.commsNetwork);
     if (!chk.allowed) {
