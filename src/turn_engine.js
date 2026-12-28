@@ -1719,7 +1719,15 @@ function applyDoctrinePatch(node, patch) {
     } else if (k === "wra" && v && typeof v === "object" && !Array.isArray(v)) {
       for (const [wk, wv] of Object.entries(v)) {
         if (wv && typeof wv === "object" && !Array.isArray(wv)) {
-          for (const [tk, tv] of Object.entries(wv)) cur = setDoctrineOverride(cur, "wra." + wk + "." + tk, tv);
+          for (const [tk, tv] of Object.entries(wv)) {
+            if (tv && typeof tv === "object" && !Array.isArray(tv)) {
+              for (const [pk, pv] of Object.entries(tv)) {
+                cur = setDoctrineOverride(cur, "wra." + wk + "." + tk + "." + pk, pv);
+              }
+            } else {
+              cur = setDoctrineOverride(cur, "wra." + wk + "." + tk, tv);
+            }
+          }
         }
       }
     } else {
@@ -2114,15 +2122,20 @@ function knownContactForTarget(state, observerSide, targetUnit) {
     }
   }
   const rec = state?.intel?.contacts?.[g]?.[tid] ?? null;
-  if (rec) {
+  if (rec && !rec.expired) {
     const lvl = rec.level ?? rec.contactLevel ?? "suspected";
     return { contactLevel: lvl, confirmedHostile: lvl === "identified", affiliation: lvl === "identified" ? "hostile" : "unknown", raw: rec };
   }
-  // Если система FOW уже вела контакты для стороны, но цели среди них нет — контакт не подтверждён.
-  if (state?.fowEnabled !== false && state?.intel?.contacts?.[g] && Object.keys(state.intel.contacts[g]).length > 0) {
+  // Если FOW уже выполнялся (обновлялся intel или построена intelView стороны), но цели среди контактов нет — контакт не подтверждён.
+  const fowRanForSide = state?.fowEnabled !== false && (
+    Boolean(state?.intelViews?.[g]) ||
+    (typeof state?.intel?.turn === "number" && state.intel.turn > 0) ||
+    Boolean(state?.intel?.contacts?.[g] && Object.keys(state.intel.contacts[g]).length > 0)
+  );
+  if (fowRanForSide) {
     return { contactLevel: "suspected", confirmedHostile: false, affiliation: "unknown", raw: null };
   }
-  // Fallback для изолированных тестов без FOW.
+  // Fallback только для изолированных состояний, где FOW никогда не запускался.
   return { contactLevel: "identified", confirmedHostile: true, affiliation: "hostile", raw: null };
 }
 
@@ -4615,23 +4628,17 @@ export function previewFireOrder(state, unitId, targetId) {
   }
   const gSide = sideGroup(u.side);
   const view = buildIntelViewForSide(state, gSide, { turn: state.turn });
-  let knownContact = (view?.enemyContacts || []).find((c) => c && (c.targetId === targetId || c.unitId === targetId || c.contactId === targetId || c.id === targetId)) || null;
-  let resolvedTargetUnitId = knownContact?.targetId ?? knownContact?.unitId ?? null;
-  if (!knownContact && state?.intel?.contacts?.[gSide]) {
-    const rawRec = state.intel.contacts[gSide][targetId] || Object.values(state.intel.contacts[gSide]).find((r) => r && (r.contactId === targetId || r.targetId === targetId));
-    if (rawRec && !rawRec.expired) {
-      knownContact = rawRec;
-      resolvedTargetUnitId = rawRec.targetId ?? targetId;
-    }
-  } else if (knownContact && !resolvedTargetUnitId && state?.intel?.contacts?.[gSide]) {
-    const rawRec = Object.values(state.intel.contacts[gSide]).find((r) => r && r.contactId === (knownContact.contactId ?? knownContact.id));
-    if (rawRec) resolvedTargetUnitId = rawRec.targetId ?? null;
-  }
+  const knownContact = (view?.enemyContacts || []).find((c) => c && (c.contactId === targetId || c.id === targetId || c.unitId === targetId)) || null;
   if (!knownContact) {
     return { ok: false, reason: "no_target", reasonRu: "цель отсутствует в разведданных (Known)", targetId: targetId ?? null, distanceM: null, chance: null, factors: [] };
   }
+  let resolvedTargetUnitId = knownContact.unitId ?? null;
+  if (!resolvedTargetUnitId && state?.intel?.contacts?.[gSide]) {
+    const rawRec = Object.values(state.intel.contacts[gSide]).find((r) => r && !r.expired && r.contactId === knownContact.contactId);
+    if (rawRec) resolvedTargetUnitId = rawRec.targetId ?? null;
+  }
 
-  const targetUnit = findUnit(state, resolvedTargetUnitId ?? targetId);
+  const targetUnit = resolvedTargetUnitId ? findUnit(state, resolvedTargetUnitId) : null;
   const targetPos = knownContact.estimatedPosition ?? knownContact.position ?? targetUnit?.position ?? null;
   const distanceM = u.position && targetPos ? r1(distanceMeters(u.position, targetPos)) : null;
 

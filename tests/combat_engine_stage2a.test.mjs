@@ -71,6 +71,32 @@ test("1a. Doctrine API: setSideDoctrine / setUnitDoctrine / clearUnitDoctrine('e
   assert.equal(eff.effective.roe, "weapons_free", "roe остался на уровне подразделения");
 });
 
+test("1a-wra. Два последовательных однополевых WRA-патча сохраняют оба свойства без затирания остальных", () => {
+  const posZ = { ...ANCHOR };
+  const st = TE.createGameState({
+    seed: 2109,
+    aiEnabled: false,
+    units: [{ id: "z1", name: "ЗСУ-1", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 1, "z1") }],
+  });
+
+  // Имитируем ui/doctrine_ui.js: два последовательных патча по одному полю
+  TE.setSideDoctrine(st, "zsu", { wra: { atgm: { tank: { allowed: false } } } });
+  TE.setSideDoctrine(st, "zsu", { wra: { atgm: { tank: { maxEngageRangeM: 1200 } } } });
+  let rule = TE.getEffectiveUnitDoctrine(st, "z1").effective.wra.atgm.tank;
+  assert.equal(rule.allowed, false, "первый патч (allowed) сохранился после второго");
+  assert.equal(rule.maxEngageRangeM, 1200, "второй патч (maxEngageRangeM) применился");
+  assert.equal(rule.maxSalvoPerTarget, 2, "неизменённое свойство maxSalvoPerTarget не затёрто");
+  assert.equal(rule.selfDefenceRangeM, 300, "неизменённое свойство selfDefenceRangeM не затёрто");
+
+  // То же на уровне подразделения
+  TE.setUnitDoctrine(st, "z1", { wra: { atgm: { tank: { allowed: true } } } });
+  TE.setUnitDoctrine(st, "z1", { wra: { atgm: { tank: { maxSalvoPerTarget: 1 } } } });
+  rule = TE.getEffectiveUnitDoctrine(st, "z1").effective.wra.atgm.tank;
+  assert.equal(rule.allowed, true, "unit-патч allowed сохранился");
+  assert.equal(rule.maxSalvoPerTarget, 1, "unit-патч maxSalvoPerTarget сохранился");
+  assert.equal(rule.maxEngageRangeM, 1200, "наследованное от стороны maxEngageRangeM сохранилось");
+});
+
 test("1b. ROE использует уровень контакта из Known + fireManualOverride как явный приказ игрока", () => {
   const posZ = { ...ANCHOR };
   const posR = offsetMeters(ANCHOR, 220, 0);
@@ -110,6 +136,61 @@ test("1b. ROE использует уровень контакта из Known + 
   assert.equal(st.units[0].fireManualOverride, true);
   const statusOverride = TE.getUnitCombatStatus(st, "z1");
   assert.equal(statusOverride.fire.canFire, true, "fireManualOverride разрешает огонь при weapons_hold");
+});
+
+test("1b-fow. Реальный FOW (resolveTurn): detected блокирует weapons_tight, identified разрешает, пустой FOW не даёт identified", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 250, 0);
+
+  // Реальный detected контакт (naked_eye на 250 м) -> weapons_tight запрещает самостоятельный огонь
+  const stDet = TE.createGameState({
+    seed: 2110,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "naked_eye", position: posZ, soldiers: makeSquad("zsu", posZ, 30, "z1") },
+      { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 31, "r1"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(stDet, "zsu", { roe: "weapons_tight" });
+  const repDet = TE.resolveTurn(stDet);
+  assert.equal(stDet.intel?.contacts?.zsu?.r1?.level, "detected", "реальный FOW дал уровень detected");
+  assert.equal(repDet.engagements.filter((e) => e.attackerId === "z1").length, 0, "weapons_tight заблокировал огонь по реальному detected контакту");
+  assert.equal(TE.getUnitCombatStatus(stDet, "z1").fire.reason, "roe");
+
+  // Реальный identified контакт (binoculars на 160 м) -> weapons_tight разрешает огонь
+  const posRClose = offsetMeters(ANCHOR, 160, 0);
+  const stId = TE.createGameState({
+    seed: 2111,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 32, "z1") },
+      { id: "r1", name: "РФ-1", side: "rf", position: posRClose, soldiers: makeSquad("rf", posRClose, 33, "r1"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(stId, "zsu", { roe: "weapons_tight" });
+  const repId = TE.resolveTurn(stId);
+  assert.equal(stId.intel?.contacts?.zsu?.r1?.level, "identified", "реальный FOW дал уровень identified");
+  assert.ok(repId.engagements.some((e) => e.attackerId === "z1"), "weapons_tight разрешил огонь по реальному identified контакту");
+
+  // FOW запускался, но контактов у стороны 0 -> отсутствующая в intel цель считается неподтверждённой
+  const posRFar = offsetMeters(ANCHOR, 3000, 0);
+  const stEmptyFow = TE.createGameState({
+    seed: 2112,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 34, "z1") },
+      { id: "r1", name: "РФ-1", side: "rf", position: posRFar, soldiers: makeSquad("rf", posRFar, 35, "r1"), holdFire: true },
+    ],
+  });
+  TE.setSideDoctrine(stEmptyFow, "zsu", { roe: "weapons_tight" });
+  TE.resolveTurn(stEmptyFow);
+  assert.equal(Object.keys(stEmptyFow.intel?.contacts?.zsu || {}).length, 0, "контактов FOW у стороны zsu нет");
+  // Искусственно подсовываем r1 в detectedEnemyIds на близкой дистанции без записи в intel: ROE должен считать его неподтверждённым
+  stEmptyFow.units[1].position = offsetMeters(ANCHOR, 200, 0);
+  stEmptyFow.units[0].detectedEnemyIds = ["r1"];
+  const stEmptyStatus = TE.getUnitCombatStatus(stEmptyFow, "z1");
+  assert.equal(stEmptyStatus.fire.canFire, false, "после прогона FOW с 0 контактов неизвестная цель не считается identified");
+  assert.equal(stEmptyStatus.fire.reason, "roe");
 });
 
 test("1c. Opportunity target mode, target priority ranking и WRA в бою и статусе", () => {
@@ -464,14 +545,14 @@ test("5. Единый дым сохраняет blocksThermal; ночь и ос�
 // 6. previewFireOrder: контракт, только Known, без мутации и без расхода RNG
 // =========================================================================
 
-test("6. previewFireOrder: контракт, цель только из Known, сортировка факторов, без мутации и без расхода state.rng", () => {
+test("6. previewFireOrder: контракт, цель только из Known (без утечки unitId для detected), без мутации и без расхода state.rng", () => {
   const posZ = { ...ANCHOR };
-  const posR = offsetMeters(ANCHOR, 220, 0);
+  const posR = offsetMeters(ANCHOR, 250, 0);
   const st = TE.createGameState({
     seed: 2601,
     aiEnabled: false,
     units: [
-      { id: "z1", name: "ЗСУ-1", side: "zsu", morale: 60, position: posZ, soldiers: makeSquad("zsu", posZ, 26, "z1"), holdFire: true },
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "naked_eye", morale: 60, position: posZ, soldiers: makeSquad("zsu", posZ, 26, "z1"), holdFire: true },
       { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 27, "r1"), holdFire: true },
     ],
   });
@@ -482,8 +563,16 @@ test("6. previewFireOrder: контракт, цель только из Known, �
   assert.equal(prevUnknown.reason, "no_target");
   assert.equal(prevUnknown.chance, null);
 
-  // Проводим ход, чтобы цель попала в Known
+  // Проводим ход: на 250 м с naked_eye цель попадает в Known на уровне detected (view НЕ раскрывает unitId "r1")
   TE.resolveTurn(st);
+  const cid = st.intel?.contacts?.zsu?.r1?.contactId;
+  assert.equal(st.intel?.contacts?.zsu?.r1?.level, "detected");
+  assert.ok(cid, "у detected-контакта есть обезличенный contactId");
+
+  // Запрос по сырому unitId "r1" для неопознанного контакта должен отклоняться (не раскрывать unitId)
+  const prevLeakedId = TE.previewFireOrder(st, "z1", "r1");
+  assert.equal(prevLeakedId.ok, false, "previewFireOrder не раскрывает unitId неопознанного (detected) контакта");
+  assert.equal(prevLeakedId.reason, "no_target");
 
   // Фиксируем снапшот состояния и состояние RNG (через контрольный клон того же seed/шагов)
   const snapBefore = JSON.stringify({ ...st, rng: undefined });
@@ -492,16 +581,17 @@ test("6. previewFireOrder: контракт, цель только из Known, �
     seed: 2601,
     aiEnabled: false,
     units: [
-      { id: "z1", name: "ЗСУ-1", side: "zsu", morale: 60, position: posZ, soldiers: makeSquad("zsu", posZ, 26, "z1"), holdFire: true },
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "naked_eye", morale: 60, position: posZ, soldiers: makeSquad("zsu", posZ, 26, "z1"), holdFire: true },
       { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 27, "r1"), holdFire: true },
     ],
   });
   TE.resolveTurn(stCopy);
 
-  const prev = TE.previewFireOrder(st, "z1", "r1");
+  // Запрос по contactId из view работает
+  const prev = TE.previewFireOrder(st, "z1", cid);
   assert.equal(prev.ok, true);
-  assert.equal(prev.targetId, "r1");
-  assert.ok(typeof prev.distanceM === "number" && prev.distanceM > 150 && prev.distanceM < 300);
+  assert.equal(prev.targetId, cid);
+  assert.ok(typeof prev.distanceM === "number" && prev.distanceM > 150 && prev.distanceM < 320);
   assert.ok(["low", "medium", "high"].includes(prev.chance));
   assert.ok(Array.isArray(prev.factors) && prev.factors.length >= 1);
   for (let i = 1; i < prev.factors.length; i++) {
@@ -515,4 +605,20 @@ test("6. previewFireOrder: контракт, цель только из Known, �
   assert.equal(snapAfter, snapBefore, "previewFireOrder не мутирует state");
   assert.equal(st.rng.next(), stCopy.rng.next(), "previewFireOrder не расходует state.rng");
   if (rngBefore !== null) assert.equal(rngBefore, stCopy.rng.state ?? stCopy.rng._s ?? rngBefore);
+
+  // Для опознанного (identified) контакта view раскрывает unitId, поэтому previewFireOrder принимает и "r1"
+  const posRClose = offsetMeters(ANCHOR, 160, 0);
+  const stId = TE.createGameState({
+    seed: 2602,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", optic: "binoculars", position: posZ, soldiers: makeSquad("zsu", posZ, 28, "z1"), holdFire: true },
+      { id: "r1", name: "РФ-1", side: "rf", position: posRClose, soldiers: makeSquad("rf", posRClose, 29, "r1"), holdFire: true },
+    ],
+  });
+  TE.resolveTurn(stId);
+  assert.equal(stId.intel?.contacts?.zsu?.r1?.level, "identified");
+  const prevId = TE.previewFireOrder(stId, "z1", "r1");
+  assert.equal(prevId.ok, true, "для identified-контакта previewFireOrder принимает unitId");
+  assert.equal(prevId.targetId, "r1");
 });
