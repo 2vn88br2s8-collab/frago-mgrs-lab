@@ -243,18 +243,47 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     assert(fastPrompt.includes("при контакте: Вступить в бой"), "подсказка марша показывает выбранную реакцию: " + fastPrompt);
     const contactPrompt = await promptOf("maneuver_contact");
     assert(contactPrompt && !contactPrompt.includes("при контакте") && contactPrompt !== "нет пункта", "другие режимы без изменений: " + contactPrompt);
-    // Сохранённая реакция марша в подсказке, когда подразделение сейчас не в марше.
-    const storedPrompt = await ev(`(() => {
+    // Сохранённая реакция: очередь через «+» цепочки приказов не меняет режим подразделения.
+    await ev(`(() => {
       const app = window.__MGRS_APP__;
       const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)});
+      app.state.pendingAction = null;
+      if (app.radial.isOpen()) app.radial.close();
       u.maneuverMode = "contact";
       u.marchContactReaction = "engage";
+      if (u.route) u.route.marchContactReaction = "engage";
+      if (u.order) u.order.marchContactReaction = "engage";
       app.selectUnit(${JSON.stringify(own)});
-      return u.maneuverMode;
+      app.toggleSheetExpanded(false);
+      app.renderAll();
     })()`);
-    void storedPrompt;
-    const fastStored = await promptOf("maneuver_fast");
-    assert(fastStored.includes("при контакте: Вступить в бой"), "подсказка берёт сохранённую реакцию: " + fastStored);
+    await sleep(400);
+    const queuedStored = await ev(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const app = window.__MGRS_APP__;
+      const add = document.querySelector("[data-chain-add]");
+      if (!add || add.offsetParent === null && getComputedStyle(add).display === "none") return { error: "нет кнопки +", mode: null };
+      add.click();
+      await sleep(300);
+      const center = (id) => { const g = document.querySelector('#radialMenuHost [data-radial-id="' + id + '"]'); if (!g) return null; const r = g.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+      if (!document.querySelector('#radialMenuHost [data-radial-id="maneuver_fast"]')) {
+        const p = center("maneuver");
+        if (p) { const el = document.elementFromPoint(p.x, p.y); (el || document.body).dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: p.x, clientY: p.y })); await sleep(200); }
+      }
+      const c = center("maneuver_fast");
+      if (!c) return { error: "нет пункта марша", open: app.radial.isOpen() };
+      const el = document.elementFromPoint(c.x, c.y);
+      (el || document.body).dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: c.x, clientY: c.y }));
+      await sleep(250);
+      const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)});
+      const text = document.getElementById("radialPromptText")?.textContent || "";
+      const pending = app.state.pendingAction;
+      app.state.pendingAction = null;
+      if (app.radial.isOpen()) app.radial.close();
+      return { text, mode: u.maneuverMode, queued: pending?.queued === true, maneuverMode: pending?.maneuverMode || null };
+    })()`);
+    assert(queuedStored && queuedStored.queued && queuedStored.mode === "contact", "очередь марша не меняет режим: " + JSON.stringify(queuedStored));
+    assert(String(queuedStored.text).includes("при контакте: Вступить в бой"), "подсказка очереди берёт сохранённую реакцию: " + JSON.stringify(queuedStored));
 
 
     await ev(`(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)}); u.haltedBySop = "контакт с противником"; app.selectUnit(null); app.renderAll(); })()`);

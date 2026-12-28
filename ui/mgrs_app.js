@@ -2989,7 +2989,8 @@ export function initMgrsHud() {
             : badge.status === "no_fire" ? badge.fireReasonRu
             : badge.statusRu;
           const head = badge.labelRu || "";
-          const label = head && reason && reason !== head ? head + ": " + reason : (reason || head);
+          const sameText = head && reason && head.toLocaleLowerCase("ru-RU") === String(reason).toLocaleLowerCase("ru-RU");
+          const label = head && reason && !sameText ? head + ": " + reason : (reason || head);
           if (state.selectedUnitId !== badge.unitId) selectUnit(badge.unitId);
           hideMapInfo();
           if (label) showFlash(label);
@@ -3246,23 +3247,65 @@ export function initMgrsHud() {
   // Причины берутся только из движка (getUnitCombatStatus / buildTurnSummary).
   // -------------------------------------------------------------------------
   let combatStatusMap = {};
+  let combatStatusFingerprint = null;
+  let combatStatusCacheValid = false;
   let turnSummaryCtl = null;
   let turnSummaryHost = null;
   const cardStatusCtls = { compact: null, expanded: null };
 
+  function invalidateCombatStatusCache() {
+    combatStatusCacheValid = false;
+    combatStatusFingerprint = null;
+  }
+
+  /** Дешёвый отпечаток входов getUnitCombatStatus. При ошибке — null, статус считается заново. */
+  function combatStatusInputsFingerprint() {
+    try {
+      const fp = JSON.stringify([
+        state.units,
+        state.turn,
+        state.turnDurationMin,
+        state.playerSide || "zsu",
+        state.useTerrainDem,
+        state.doctrine,
+        state.doctrines,
+        state.doctrineConfig,
+        state.doctrineState,
+        state.fireSupport?.smokeScreens,
+        state.scene?.obstacles,
+        state.scene?.losObstacles,
+        state.scene?.buildings,
+        state.scene?.forests,
+        state.scene?.trenches,
+        state.engineering,
+        state.coverBySoldierId,
+        state.losByPair,
+        state.terrain,
+      ]);
+      return fp;
+    } catch {
+      return null;
+    }
+  }
+
   function refreshCombatStatuses() {
     const playerSide = state.playerSide || "zsu";
-    const next = {};
-    for (const u of state.units || []) {
-      if (!u || u.id == null || !checkControllable(u)) continue;
-      try {
-        const st = getUnitCombatStatus(state, u.id);
-        if (st) next[u.id] = st;
-      } catch { /* статус необязателен для отрисовки */ }
+    const fp = combatStatusInputsFingerprint();
+    if (!(fp !== null && combatStatusCacheValid && fp === combatStatusFingerprint)) {
+      const next = {};
+      for (const u of state.units || []) {
+        if (!u || u.id == null || !checkControllable(u)) continue;
+        try {
+          const st = getUnitCombatStatus(state, u.id);
+          if (st) next[u.id] = st;
+        } catch { /* статус необязателен для отрисовки */ }
+      }
+      combatStatusMap = next;
+      combatStatusFingerprint = fp;
+      combatStatusCacheValid = fp !== null;
     }
-    combatStatusMap = next;
     if (mapLayer && typeof mapLayer.setCombatStatuses === "function") {
-      mapLayer.setCombatStatuses(next, { playerSide, state, redraw: false });
+      mapLayer.setCombatStatuses(combatStatusMap, { playerSide, state, redraw: false });
     }
   }
 
@@ -3394,12 +3437,19 @@ export function initMgrsHud() {
 
   function marchPromptFor(unit, text, mode) {
     if (!unit) return text;
-    const hint = combatStatusUi.marchRouteHintForUnit({ getUnitCombatStatus }, state, unit.id, text, { maneuverMode: mode });
-    if (mode !== "fast" || hint !== text) return hint;
-    // Подразделение сейчас в другом режиме, но сохранённая реакция марша будет использована новым маршрутом.
-    const stored = [unit.route?.marchContactReaction, unit.marchContactReaction, unit.order?.marchContactReaction]
-      .find((v) => v === "breakthrough" || v === "engage");
-    return stored ? combatStatusUi.formatMarchRouteHint(text, stored) : hint;
+    // Для марша статус даёт реакцию только когда подразделение уже в марше.
+    // Иначе новый маршрут возьмёт сохранённую реакцию — тот же порядок, что у движка.
+    const deps = {
+      getUnitCombatStatus: (st, unitId) => {
+        const status = getUnitCombatStatus(st, unitId);
+        if (mode !== "fast" || !status || typeof status !== "object") return status;
+        if (status.marchContactReaction === "breakthrough" || status.marchContactReaction === "engage") return status;
+        const stored = [unit.route?.marchContactReaction, unit.marchContactReaction, unit.order?.marchContactReaction]
+          .find((v) => v === "breakthrough" || v === "engage");
+        return stored ? { ...status, marchContactReaction: stored } : status;
+      },
+    };
+    return combatStatusUi.marchRouteHintForUnit(deps, state, unit.id, text, { maneuverMode: mode });
   }
 
   function renderAll() {
@@ -3969,6 +4019,7 @@ export function initMgrsHud() {
     syncActiveRouteForUnit(sel);
     mapLayer.setLosRay(null);
     clearTurnSummary();
+    invalidateCombatStatusCache();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
   }
@@ -4391,6 +4442,7 @@ export function initMgrsHud() {
     syncActiveRouteForUnit(selectedUnit());
     mapLayer.setLosRay(null);
     clearTurnSummary();
+    invalidateCombatStatusCache();
     const center = scenario.sector && Number.isFinite(scenario.sector.lat)
       ? scenario.sector
       : scenario.flot?.center;
