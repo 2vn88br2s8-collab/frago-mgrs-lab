@@ -3968,12 +3968,9 @@ export function getUnitCombatStatus(state, unitId) {
           reasonRu: roe.reasonRu || ("ROE «" + (roe.roeLabelRu ?? roe.roeMode) + "»"),
         };
       } else {
-        const terrainEnv = getTerrainEnv(state, {});
-        const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
-          center: s.center, radiusM: s.radiusM, density: s.density,
-        }));
         const uClone = deepClone(u);
         const targetClone = deepClone(target);
+        ensureStatusSoldierPositions(uClone, targetClone);
         const ctx = {
           turn: state.turn,
           turnDurationMin: state.turnDurationMin,
@@ -3981,26 +3978,7 @@ export function getUnitCombatStatus(state, unitId) {
           losObstacles: state.scene?.losObstacles,
           scene: state.scene,
           terrain: state.terrain ?? undefined,
-          coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
-          losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
         };
-        const hasCustomObstacles = Boolean(
-          (Array.isArray(state.scene?.obstacles) && state.scene.obstacles.length > 0) ||
-          (Array.isArray(state.scene?.losObstacles) && state.scene.losObstacles.length > 0)
-        );
-        if (terrainEnv) {
-          try {
-            const demEnv = buildCombatEnvironmentForSquads(uClone, targetClone, terrainEnv, state.engineering, {
-              smokeClouds,
-              includeReturnFire: true,
-            });
-            const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
-            if (Object.keys(mergedCover).length > 0) ctx.coverBySoldierId = mergedCover;
-            if (!hasCustomObstacles && demEnv.losByPair) {
-              ctx.losByPair = { ...demEnv.losByPair, ...(state.losByPair || {}) };
-            }
-          } catch { /* ignore */ }
-        }
         const chk = canSquadEngage(uClone, targetClone, ctx);
         if (chk.ok) {
           fire = { mode, canFire: true, reason: null, reasonRu: null };
@@ -4162,4 +4140,60 @@ export function buildTurnSummary(state, report, side) {
   }
 
   return { turn, own, enemy };
+}
+
+
+function hasLatLon(p) {
+  return Boolean(p && typeof p === "object" && typeof p.lat === "number" && Number.isFinite(p.lat) && typeof p.lon === "number" && Number.isFinite(p.lon));
+}
+
+function normalizeSoldierWorldPos(s) {
+  const p = s?.combatPosition ?? s?.position;
+  if (!p || typeof p !== "object") return false;
+  if (hasLatLon(p)) {
+    if (!hasLatLon(s.position)) s.position = { ...(s.position || {}), lat: p.lat, lon: p.lon };
+    return true;
+  }
+  try {
+    const d = describePosition(p);
+    if (d && Number.isFinite(d.lat) && Number.isFinite(d.lon)) {
+      const wp = { lat: d.lat, lon: d.lon };
+      s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
+      if (s.combatPosition && typeof s.combatPosition === "object") s.combatPosition = { ...s.combatPosition, ...wp };
+      return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
+
+function ensureUnitFormationForStatus(unit, bearingDeg, defaultFormation) {
+  const living = (unit?.soldiers || []).filter((s) => s && !soldierDead(s));
+  if (!living.length) return;
+  let allHave = true;
+  for (const s of living) {
+    if (!normalizeSoldierWorldPos(s)) allHave = false;
+  }
+  if (allHave) return;
+  try {
+    updateSoldiersWorldPositions(unit, bearingDeg, unit?.formation ?? defaultFormation);
+  } catch { /* ignore */ }
+  const anchor = posOf(unit?.position);
+  for (const s of living) {
+    if (!normalizeSoldierWorldPos(s) && anchor) {
+      s.position = { lat: anchor.lat, lon: anchor.lon };
+    }
+  }
+}
+
+function ensureStatusSoldierPositions(attacker, defender) {
+  const aPos = posOf(attacker?.position);
+  const bPos = posOf(defender?.position);
+  let brgAD = 0;
+  if (aPos && bPos) {
+    const de = (bPos.eastingM ?? 0) - (aPos.eastingM ?? 0);
+    const dn = (bPos.northingM ?? 0) - (aPos.northingM ?? 0);
+    if (de !== 0 || dn !== 0) brgAD = ((Math.atan2(de, dn) * 180) / Math.PI + 360) % 360;
+  }
+  ensureUnitFormationForStatus(attacker, brgAD, "offense");
+  ensureUnitFormationForStatus(defender, (brgAD + 180) % 360, "defense");
 }
