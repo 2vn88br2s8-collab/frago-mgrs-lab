@@ -830,10 +830,100 @@ function drawSuppressionIndicator(ctx, x, y, width, suppressionRaw) {
   ctx.save();
   ctx.fillStyle = "rgba(11, 17, 26, 0.85)";
   ctx.fillRect(bx - 1, by - 1, width + 2, h + 2);
-  ctx.fillStyle = ratio >= 0.65 ? "#EF4444" : "#F59E0B";
+  ctx.fillStyle = ratio >= SUPPRESSION_MARK_RATIO ? "#EF4444" : "#F59E0B";
   ctx.fillRect(bx, by, Math.max(2, width * ratio), h);
+  // Отметка порога подавления (70 %): тонкая светлая риска поперёк полоски.
+  const markX = bx + width * SUPPRESSION_MARK_RATIO;
+  ctx.fillStyle = "rgba(241, 245, 249, 0.9)";
+  ctx.fillRect(markX - 0.5, by - 2, 1, h + 4);
   ctx.restore();
 }
+
+/** Порог подавления для отметки на полоске и красного цвета (доля 0..1). */
+export const SUPPRESSION_MARK_RATIO = 0.7;
+
+const COMBAT_ICON_STATUS_RU = Object.freeze({
+  no_comms: "НЕТ СВЯЗИ",
+  no_ammo: "НЕТ БК",
+  halted: "СТОП",
+  no_fire: "НЕ ВЕДЁТ ОГОНЬ",
+});
+const COMBAT_ICON_STATUS_SHORT = Object.freeze({
+  no_comms: "СВ",
+  no_ammo: "БК",
+  halted: "СТОП",
+  no_fire: "ОГ−",
+});
+const drawnCombatStatuses = new Map();
+
+function isFriendlyForStatus(unit, options) {
+  const playerSide = options && typeof options.playerSide === "string" ? options.playerSide : "zsu";
+  const side = unit?.side;
+  if (typeof side === "string" && side) {
+    const a = side.trim().toLowerCase();
+    const p = playerSide.trim().toLowerCase();
+    if (a === p) return true;
+    if ((p === "zsu" && ["friendly", "ua", "blue"].includes(a)) || (p === "rf" && ["hostile", "red"].includes(a))) return true;
+    return false;
+  }
+  return affiliationOf(unit) === "friendly" && playerSide === "zsu";
+}
+
+function combatStatusOf(unit, options) {
+  const src = options ? options.combatStatusByUnitId : null;
+  if (!src || unit?.id == null) return null;
+  if (typeof src.get === "function") return src.get(unit.id) || null;
+  if (typeof src === "object") return src[unit.id] || null;
+  return null;
+}
+
+/**
+ * Данные статуса для значка своего подразделения (или null).
+ * status берётся из getUnitCombatStatus движка: поле status задаёт, какой один значок рисовать.
+ */
+export function buildUnitCombatIconStatus(unit, status, options = {}) {
+  if (!unit || !status || typeof status !== "object") return null;
+  if (!isFriendlyForStatus(unit, options)) return null;
+  const key = typeof status.status === "string" ? status.status : null;
+  if (!key || !COMBAT_ICON_STATUS_RU[key]) return null;
+  return {
+    unitId: unit.id ?? null,
+    status: key,
+    labelRu: COMBAT_ICON_STATUS_RU[key],
+    shortRu: COMBAT_ICON_STATUS_SHORT[key],
+    statusRu: typeof status.statusRu === "string" ? status.statusRu : COMBAT_ICON_STATUS_RU[key],
+    haltReasonRu: typeof status.haltReasonRu === "string" ? status.haltReasonRu : null,
+    fireReasonRu: typeof status.fire?.reasonRu === "string" ? status.fire.reasonRu : null,
+    fireReason: typeof status.fire?.reason === "string" ? status.fire.reason : null,
+  };
+}
+
+function drawCombatIconStatus(ctx, x, y, size, info) {
+  if (!info || typeof ctx.fillText !== "function") return;
+  const text = info.shortRu;
+  ctx.save();
+  ctx.font = "700 9px system-ui, sans-serif";
+  const w = Math.max(16, (typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 6) + 8);
+  const h = 13;
+  const bx = x - size * 0.5 - w + 4;
+  const by = y + size * 0.18;
+  ctx.fillStyle = "rgba(11, 17, 26, 0.9)";
+  ctx.fillRect(bx, by, w, h);
+  ctx.strokeStyle = info.status === "no_comms" || info.status === "no_ammo" ? "#F0524F" : "#F5B942";
+  ctx.lineWidth = 1;
+  if (typeof ctx.strokeRect === "function") ctx.strokeRect(bx, by, w, h);
+  ctx.fillStyle = "#F1F5F9";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, bx + w / 2, by + h / 2 + 0.5);
+  ctx.restore();
+}
+
+/** Статус, нарисованный у значка подразделения при последней отрисовке (для подсказки), либо null. */
+export function getDrawnUnitCombatStatus(unitId) {
+  return drawnCombatStatuses.get(unitId) || null;
+}
+
 
 function drawUnitWoundSummaryBadge(ctx, x, y, woundedCount, hasMedic) {
   if (woundedCount > 0) {
@@ -1334,6 +1424,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
   const logicalSoldierSize = 22;
   const pixelSoldierSize = Math.round(logicalSoldierSize * dpr);
 
+  drawnCombatStatuses.clear();
   for (const unit of units || []) {
     if (!unit || !unit.position) continue;
     const pt = viewport.worldToScreen(unit.position.lat, unit.position.lon);
@@ -1381,6 +1472,15 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
     // 5. Индикатор подавления и сводка ранений/медика
     if (finiteNum(unit.suppression, 0) > 0) {
       drawSuppressionIndicator(ctx, pt.x, pt.y - logicalUnitSize * 0.56, logicalUnitSize * 0.78, unit.suppression);
+    }
+    // 5a. Один статус своего подразделения (остановлен / не ведёт огонь / нет БК / нет связи)
+    {
+      const info = buildUnitCombatIconStatus(unit, combatStatusOf(unit, options), options);
+      if (unit.id != null) {
+        if (info) drawnCombatStatuses.set(unit.id, info);
+        else drawnCombatStatuses.delete(unit.id);
+      }
+      if (info) drawCombatIconStatus(ctx, pt.x, pt.y, logicalUnitSize, info);
     }
     const woundedCount = Number.isFinite(unit.woundedCount)
       ? unit.woundedCount

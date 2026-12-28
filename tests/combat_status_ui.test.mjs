@@ -1,0 +1,147 @@
+// Тесты статуса отряда: значок на карте, блок в карточке, итог хода.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as Sym from "../ui/mgrs_symbols_layer.js";
+import * as CS from "../ui/combat_status_ui.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+let passed = 0;
+let failed = 0;
+function test(name, fn) {
+  try { fn(); passed += 1; console.log("PASS  " + name); }
+  catch (e) { failed += 1; console.log("FAIL  " + name + "\n      " + (e && e.stack ? e.stack : e)); }
+}
+function assert(c, msg) { if (!c) throw new Error("ASSERT: " + msg); }
+function assertEqual(a, b, msg) { if (a !== b) throw new Error("ASSERT: " + msg + " (got " + JSON.stringify(a) + ", expected " + JSON.stringify(b) + ")"); }
+
+function createMockCtx() {
+  const ops = [];
+  const state = { fillStyle: null, strokeStyle: null };
+  const ctx = new Proxy({}, {
+    get(t, k) {
+      if (k === "fillStyle") return state.fillStyle;
+      if (k === "strokeStyle") return state.strokeStyle;
+      if (k === "measureText") return (s) => ({ width: String(s).length * 6 });
+      if (k === "createLinearGradient") return () => ({ addColorStop() {} });
+      return (...a) => { ops.push({ op: k, args: a, fillStyle: state.fillStyle, strokeStyle: state.strokeStyle }); };
+    },
+    set(t, k, v) { if (k === "fillStyle" || k === "strokeStyle") state[k] = v; return true; },
+  });
+  return { ctx, ops };
+}
+const vp = { zoom: 14, dpr: 1, width: 800, height: 600, worldToScreen: (lat, lon) => ({ x: 400 + (lon - 30.2) * 5000, y: 300 - (lat - 50.6) * 8000 }) };
+const texts = (ops) => ops.filter((o) => o.op === "fillText").map((o) => String(o.args[0]));
+
+const status = (over = {}) => ({
+  unitId: "u1", suppression: 30, suppressionThreshold: 70, halted: false, haltReasonRu: null,
+  fire: { mode: "auto", canFire: true, reason: null, reasonRu: null },
+  noAmmo: false, noComms: false, status: null, statusRu: null, ...over,
+});
+
+test("Полоска подавления: отметка порога 70 и красный цвет от 70", () => {
+  assertEqual(Sym.SUPPRESSION_MARK_RATIO, 0.7, "порог 0.7");
+  const a = createMockCtx();
+  Sym.renderSymbols(a.ctx, [{ id: "u1", side: "zsu", position: { lat: 50.6, lon: 30.2 }, suppression: 67 }], vp, {});
+  const bars = a.ops.filter((o) => o.op === "fillRect" && (o.fillStyle === "#EF4444" || o.fillStyle === "#F59E0B"));
+  assert(bars.length >= 1, "полоска нарисована");
+  assertEqual(bars[0].fillStyle, "#F59E0B", "67 % — ещё не красный");
+  assert(a.ops.some((o) => o.op === "fillRect" && o.fillStyle === "rgba(241, 245, 249, 0.9)"), "риска порога");
+  const b = createMockCtx();
+  Sym.renderSymbols(b.ctx, [{ id: "u1", side: "zsu", position: { lat: 50.6, lon: 30.2 }, suppression: 72 }], vp, {});
+  const bars2 = b.ops.filter((o) => o.op === "fillRect" && (o.fillStyle === "#EF4444" || o.fillStyle === "#F59E0B"));
+  assertEqual(bars2[0].fillStyle, "#EF4444", "72 % — красный");
+});
+
+test("Значок статуса: один статус у своего подразделения, причина доступна", () => {
+  const m = createMockCtx();
+  const units = [
+    { id: "u1", side: "zsu", position: { lat: 50.6, lon: 30.2 } },
+    { id: "e1", side: "rf", position: { lat: 50.604, lon: 30.204 } },
+  ];
+  const combatStatusByUnitId = {
+    u1: status({ halted: true, haltReasonRu: "контакт с противником", status: "halted", statusRu: "остановлен" }),
+    e1: status({ unitId: "e1", status: "no_ammo", noAmmo: true }),
+  };
+  Sym.renderSymbols(m.ctx, units, vp, { combatStatusByUnitId });
+  const t = texts(m.ops);
+  assert(t.includes("СТОП"), "значок остановки: " + JSON.stringify(t));
+  assert(!t.includes("БК"), "статус противника не рисуется");
+  const info = Sym.getDrawnUnitCombatStatus("u1");
+  assert(info && info.status === "halted", "статус доступен");
+  assertEqual(info.haltReasonRu, "контакт с противником", "причина остановки у значка");
+  assertEqual(Sym.getDrawnUnitCombatStatus("e1"), null, "у противника нет данных статуса");
+});
+
+test("Значок статуса: без статуса ничего не рисуется, Map поддерживается", () => {
+  const m = createMockCtx();
+  Sym.renderSymbols(m.ctx, [{ id: "u1", side: "zsu", position: { lat: 50.6, lon: 30.2 } }], vp, { combatStatusByUnitId: new Map([["u1", status()]]) });
+  assertEqual(Sym.getDrawnUnitCombatStatus("u1"), null, "status null — значка нет");
+  const m2 = createMockCtx();
+  Sym.renderSymbols(m2.ctx, [{ id: "u2", side: "zsu", position: { lat: 50.6, lon: 30.2 } }], vp, { combatStatusByUnitId: new Map([["u2", status({ status: "no_comms", noComms: true })]]) });
+  assert(texts(m2.ops).includes("СВ"), "нет связи");
+  Sym.renderSymbols(m2.ctx, [], vp, {});
+  assertEqual(Sym.getDrawnUnitCombatStatus("u2"), null, "после перерисовки без подразделения данные очищены");
+});
+
+test("Карточка: два вида, режим огня, причина ROE и причина остановки", () => {
+  const s = status({
+    halted: true, haltReasonRu: "подавлено огнём — залегло в укрытие",
+    fire: { mode: "off", canFire: false, reason: "roe", reasonRu: "ROE «Огонь запрещён»" },
+    status: "halted", statusRu: "остановлен",
+  });
+  const model = CS.buildUnitCombatStatusModel(s);
+  const compact = CS.renderUnitCombatStatusHtml(model, "compact");
+  const expanded = CS.renderUnitCombatStatusHtml(model, "expanded");
+  for (const html of [compact, expanded]) {
+    assert(html.includes("Огонь: <b>выключен</b>"), "режим огня");
+    assert(html.includes("ROE «Огонь запрещён»"), "причина ROE");
+    assert(html.includes("подавлено огнём"), "причина остановки");
+    assert(html.includes('data-fire-reason="roe"'), "код причины");
+  }
+  assert(compact.includes('data-combat-status="compact"') && !compact.includes("Подавление:"), "свёрнутый вид компактный");
+  assert(expanded.includes('data-combat-status="expanded"') && expanded.includes("порог 70"), "развёрнутый вид");
+  assertEqual(CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(null)), "", "без данных пусто");
+  const auto = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status()), "compact");
+  assert(auto.includes("Огонь: <b>авто</b>") && !auto.includes("Не ведёт огонь"), "авто без причины");
+});
+
+test("Карточка: обёртка вызывает getUnitCombatStatus и экранирует", () => {
+  const calls = [];
+  const html = CS.renderUnitCombatStatusForCard({ getUnitCombatStatus: (s, id) => { calls.push(id); return status({ fire: { mode: "off", canFire: false, reason: "wra", reasonRu: "<b>WRA</b>" } }); } }, {}, "u1", "expanded");
+  assertEqual(calls[0], "u1", "вызов");
+  assert(html.includes("&lt;b&gt;WRA&lt;/b&gt;") && !html.includes("<b>WRA"), "экранирование");
+});
+
+test("Итог хода: строки своих и противника только из enemy", () => {
+  const summary = {
+    turn: 4,
+    own: [{ unitId: "u1", nameRu: "1-е отделение", haltReasonRu: "контакт", fireReasonRu: null, movedM: 120, ammoSpent: 30, wounded: 1, kia: 0, suppression: 45, textRu: "Вышло к рубежу" }],
+    enemy: [{ contactId: "c1", labelRu: "БМП", contactLevel: "classified", bdaRu: "обездвижена", textRu: "Наблюдается" }],
+    actualEnemy: [{ unitId: "rf_secret", nameRu: "скрытый" }],
+  };
+  const html = CS.renderTurnSummaryHtml(CS.buildTurnSummaryModel(summary));
+  assert(html.includes("<details") && html.includes("Итог хода 4"), "сворачиваемая панель");
+  assert(html.includes('data-turn-unit="u1"') && html.includes("пройдено 120 м"), "строка своего");
+  assert(html.includes('data-turn-contact="c1"') && html.includes("обездвижена"), "строка контакта");
+  assert(!html.includes("rf_secret"), "Actual противника не показывается");
+
+  const c = { innerHTML: "", querySelector: () => null };
+  const calls = [];
+  const ctl = CS.mountTurnSummary(c, { buildTurnSummary: (s, r, side) => { calls.push([r, side]); return summary; } }, { state: { playerSide: "zsu" } });
+  ctl.update({ turn: 4 });
+  assertEqual(calls[0][1], "zsu", "сторона");
+  assert(c.innerHTML.includes("1-е отделение"), "панель обновлена");
+});
+
+test("Статика: ограничения модулей статуса", () => {
+  for (const f of ["ui/combat_status_ui.js", "ui/combat_hud.css", "tests/combat_status_ui.test.mjs"]) {
+    const src = fs.readFileSync(path.join(ROOT, f), "utf8");
+    assert(!src.includes("Math." + "random("), f + ": без недетерминированного RNG");
+    assert(!src.includes(String.fromCharCode(0x411, 0x420, 0x41e)), f + ": запрещённая аббревиатура");
+    assert(!/https?:\/\//.test(src), f + ": без внешних адресов");
+  }
+});
+
+console.log("[combat_status_ui] " + passed + "/" + (passed + failed) + " PASS, " + failed + " FAIL");
+if (failed) process.exitCode = 1;
