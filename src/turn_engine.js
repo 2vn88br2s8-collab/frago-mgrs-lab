@@ -26,6 +26,9 @@ import {
   canSquadEngage,
   checkShooterLos,
   vehicleProfileOf,
+  weaponProfile,
+  VEHICLE_ARMAMENT,
+  shooterInability,
   SUPPRESSION_FIRE_THRESHOLD,
   MORALE_BREAK_THRESHOLD,
 } from "./squad_combat.js";
@@ -51,7 +54,7 @@ import {
   flushOfflineIntel,
 } from "./comms_ew.js";
 import { stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
-import { resolveEffectiveDoctrine, canEngageByRoe, evaluateEmcon } from "./doctrine_roe_wra.js";
+import { resolveEffectiveDoctrine, canEngageByRoe, evaluateEmcon, ROE_MODES } from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
 import { planAiTurn, applyAiOrders } from "./ai_commander.js";
 import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
@@ -3628,7 +3631,7 @@ function phaseTccc(state, sink, options = {}) {
     try {
       const prevZones = deepClone(state.doctrineState?.zoneHold ?? {});
       updateDoctrineState(state, state.doctrineConfig);
-      state.victory = evaluateDoctrinalVictory(state, state.doctrineConfig, state.initialUnits);
+      state.victory = evaluateDoctrinalVictory(state, state.doctrineConfig, state.initialUnitsSnapshot || state.initialUnits);
       const curZones = state.doctrineState?.zoneHold ?? {};
       for (const [zid, zh] of Object.entries(curZones)) {
         if (zh?.capturedBy && prevZones[zid]?.capturedBy !== zh.capturedBy) {
@@ -3823,20 +3826,90 @@ function classifyEngageFailure(reasonText) {
   return { reason: "no_shooters", reasonRu: s || "нет боеспособных стрелков" };
 }
 
-function unitHasAnyAmmo(unit) {
-  if (unitAmmoTotal(unit) > 0) return true;
-  if (unit?.vehicleAmmo && typeof unit.vehicleAmmo === "object") {
-    for (const v of Object.values(unit.vehicleAmmo)) if (typeof v === "number" && v > 0) return true;
-  }
-  if (unit?.ammo && typeof unit.ammo === "object") {
-    for (const v of Object.values(unit.ammo)) if (typeof v === "number" && v > 0) return true;
-  }
-  if (typeof unit?.ammo === "number" && unit.ammo > 0) return true;
-  return false;
+function primaryWeaponIdReadOnly(s) {
+  return s?.weaponId ?? s?.loadout?.primaryWeaponId ?? s?.primaryWeaponId ?? s?.equipment?.primaryWeapon?.weaponId ?? "ak74";
+}
+
+function secondaryWeaponIdReadOnly(s) {
+  return s?.secondaryWeaponId ?? s?.loadout?.secondaryWeaponId ?? s?.equipment?.secondaryWeapon?.weaponId ?? null;
+}
+
+function soldierWeaponsReadOnly(s) {
+  const out = [];
+  const p = primaryWeaponIdReadOnly(s);
+  if (p) out.push(p);
+  const sec = secondaryWeaponIdReadOnly(s);
+  if (sec && sec !== p) out.push(sec);
+  return out;
+}
+
+function soldierAmmoReadOnly(s, weaponId) {
+  if (!s) return 0;
+  if (typeof s.ammo === "number" && weaponId === primaryWeaponIdReadOnly(s)) return s.ammo;
+  if (s.ammo && typeof s.ammo === "object" && typeof s.ammo[weaponId] === "number") return s.ammo[weaponId];
+  const store = s.combat && typeof s.combat === "object" ? s.combat.ammo : null;
+  if (store && typeof store === "object" && typeof store[weaponId] === "number") return store[weaponId];
+  return weaponProfile(weaponId).ammo;
+}
+
+function vehicleAmmoReadOnly(unit, weaponId) {
+  const store = unit?.combat && typeof unit.combat === "object" ? unit.combat.ammoByWeapon : null;
+  if (store && typeof store === "object" && typeof store[weaponId] === "number") return store[weaponId];
+  return weaponProfile(weaponId).ammo;
 }
 
 /**
- * Единый боевой статус подразделения из движка (без изменения расчётов боя).
+ * Немутирующая проверка стрелков подразделения, эквивалентная buildShooters + staticSkip в squad_combat.js.
+ */
+function inspectUnitShootersReadOnly(unit) {
+  const soldiers = (unit?.soldiers || []).filter(Boolean);
+  const profile = vehicleProfileOf(unit);
+  const shooters = [];
+  if (profile) {
+    const arm = VEHICLE_ARMAMENT[profile];
+    const capable = soldiers.filter((s) => shooterInability(s) === null);
+    const destroyed = unit.destroyed === true || unit.combat?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0);
+    const gunner = capable.find((s) => /gunner/.test(s.billetId || "")) ?? capable[0] ?? null;
+    const commander = capable.find((s) => s !== gunner && /commander/.test(s.billetId || "")) ?? capable.find((s) => s !== gunner) ?? null;
+    if (arm?.main) shooters.push({ soldier: gunner, weaponId: arm.main, vehicle: true, destroyed, noCrew: !gunner });
+    if (arm?.coax && commander) shooters.push({ soldier: commander, weaponId: arm.coax, vehicle: true, destroyed, noCrew: false });
+    if (!arm?.main && !arm?.coax) {
+      for (const s of soldiers) for (const w of soldierWeaponsReadOnly(s)) shooters.push({ soldier: s, weaponId: w, vehicle: false });
+    }
+  } else {
+    for (const s of soldiers) for (const w of soldierWeaponsReadOnly(s)) shooters.push({ soldier: s, weaponId: w, vehicle: false });
+  }
+
+  let hasCapable = false;
+  let hasUnsuppressed = false;
+  let hasMoraleOk = false;
+  let hasAnyAmmo = false;
+  let hasReady = false;
+
+  for (const sh of shooters) {
+    if (sh.destroyed || (sh.vehicle && sh.noCrew)) continue;
+    if (shooterInability(sh.soldier) !== null) continue;
+    const w = weaponProfile(sh.weaponId);
+    if (w.kind === "aa") continue;
+    hasCapable = true;
+    const ammo = sh.vehicle ? vehicleAmmoReadOnly(unit, sh.weaponId) : soldierAmmoReadOnly(sh.soldier, sh.weaponId);
+    if (ammo > 0) hasAnyAmmo = true;
+    const m = sh.soldier?.statuses || sh.soldier?.medical || {};
+    const sup = Math.max(typeof m.suppression === "number" ? m.suppression : 0, typeof unit?.suppression === "number" ? unit.suppression : 0);
+    const mor = typeof m.morale === "number" ? m.morale : 100;
+    if (sup < SUPPRESSION_FIRE_THRESHOLD) {
+      hasUnsuppressed = true;
+      if (mor > MORALE_BREAK_THRESHOLD) {
+        hasMoraleOk = true;
+        if (ammo > 0) hasReady = true;
+      }
+    }
+  }
+  return { hasCapable, hasUnsuppressed, hasMoraleOk, hasAnyAmmo, hasReady };
+}
+
+/**
+ * Единый боевой статус подразделения из движка (без мутации состояния и расхода RNG).
  */
 export function getUnitCombatStatus(state, unitId) {
   const u = findUnit(state, unitId);
@@ -3847,7 +3920,8 @@ export function getUnitCombatStatus(state, unitId) {
   const halted = Boolean(u.haltedBySop);
   const haltReasonRu = halted ? String(u.haltedBySop) : null;
   const noComms = u.comms?.status === "lost" && u.comms?.implicit !== true;
-  const noAmmo = !unitHasAnyAmmo(u);
+  const shInfo = inspectUnitShootersReadOnly(u);
+  const noAmmo = shInfo.hasCapable ? !shInfo.hasAnyAmmo : false;
 
   let explicitTarget = null;
   if (u.fireTargetId) {
@@ -3860,13 +3934,13 @@ export function getUnitCombatStatus(state, unitId) {
 
   let fire = { mode, canFire: false, reason: null, reasonRu: null };
 
-  if (!unitAlive(u)) {
+  if (!unitAlive(u) || !shInfo.hasCapable) {
     fire = { mode, canFire: false, reason: "no_shooters", reasonRu: "нет боеспособных стрелков" };
-  } else if (suppression >= suppressionThreshold) {
+  } else if (!shInfo.hasUnsuppressed) {
     fire = { mode, canFire: false, reason: "suppressed", reasonRu: "подразделение подавлено огнём" };
-  } else if (unitMorale(u) <= MORALE_BREAK_THRESHOLD) {
+  } else if (!shInfo.hasMoraleOk) {
     fire = { mode, canFire: false, reason: "morale", reasonRu: "мораль сломлена" };
-  } else if (noAmmo) {
+  } else if (noAmmo || !shInfo.hasReady) {
     fire = { mode, canFire: false, reason: "no_ammo", reasonRu: "нет боеприпасов" };
   } else if (mode === "off") {
     const off = autoFireOffReason(u);
@@ -3875,8 +3949,10 @@ export function getUnitCombatStatus(state, unitId) {
     const target = explicitTarget || (nearestDetectedEnemy(state, u)?.e ?? null);
     if (!target) {
       const doc = effectiveDoctrineFor(state, u);
-      if (doc && doc.roe === "weapons_hold" && mode !== "commanded") {
-        fire = { mode, canFire: false, reason: "roe", reasonRu: "ROE «Держать огонь» — огонь только по прямому приказу" };
+      const roeMode = doc?.effective?.roe ?? doc?.roe ?? null;
+      if (roeMode === "weapons_hold" && mode !== "commanded") {
+        const roeLabel = ROE_MODES.weapons_hold?.labelRu ?? "Держать огонь";
+        fire = { mode, canFire: false, reason: "roe", reasonRu: "ROE «" + roeLabel + "» — огонь только по прямому приказу" };
       } else {
         fire = { mode, canFire: false, reason: "no_target", reasonRu: "нет обнаруженной цели" };
       }
@@ -3895,8 +3971,9 @@ export function getUnitCombatStatus(state, unitId) {
         const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
           center: s.center, radiusM: s.radiusM, density: s.density,
         }));
+        const uClone = deepClone(u);
+        const targetClone = deepClone(target);
         const ctx = {
-          rng: state.rng,
           turn: state.turn,
           turnDurationMin: state.turnDurationMin,
           obstacles: state.scene?.obstacles,
@@ -3912,7 +3989,7 @@ export function getUnitCombatStatus(state, unitId) {
         );
         if (terrainEnv) {
           try {
-            const demEnv = buildCombatEnvironmentForSquads(u, target, terrainEnv, state.engineering, {
+            const demEnv = buildCombatEnvironmentForSquads(uClone, targetClone, terrainEnv, state.engineering, {
               smokeClouds,
               includeReturnFire: true,
             });
@@ -3923,7 +4000,7 @@ export function getUnitCombatStatus(state, unitId) {
             }
           } catch { /* ignore */ }
         }
-        const chk = canSquadEngage(u, target, ctx);
+        const chk = canSquadEngage(uClone, targetClone, ctx);
         if (chk.ok) {
           fire = { mode, canFire: true, reason: null, reasonRu: null };
         } else {
@@ -4065,7 +4142,7 @@ export function buildTurnSummary(state, report, side) {
   for (const c of intelView?.enemyContacts || []) {
     if (!c) continue;
     const contactId = c.contactId ?? c.id ?? c.unitId ?? null;
-    const labelRu = c.labelRu ?? c.reportedName ?? c.reportedClassRu ?? c.reportedClass ?? "Контакт противника";
+    const labelRu = c.name ?? c.labelRu ?? c.reportedClassRu ?? c.reportedClass ?? "Контакт противника";
     const contactLevel = c.contactLevel ?? "suspected";
     const bda = (c.unitId && bdaByTarget.get(c.unitId)) || (contactId && bdaByTarget.get(contactId)) || null;
     let bdaRu = null;

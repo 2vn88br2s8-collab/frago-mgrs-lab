@@ -655,7 +655,14 @@ export function initMgrsHud() {
 
   function refreshIntelAndSensors(opts = {}) {
     if (!state.intel) state.intel = createIntelState();
-    const smokeClouds = state.fireSupport?.smokeScreens || state.fireSupport?.smokeClouds || [];
+    const rawSmoke = Array.isArray(state.fireSupport?.smokeScreens) && state.fireSupport.smokeScreens.length > 0
+      ? state.fireSupport.smokeScreens
+      : (state.fireSupport?.smokeClouds || []);
+    const smokeClouds = rawSmoke.map((s) => ({
+      center: s.center,
+      radiusM: s.radiusM,
+      density: s.density,
+    }));
     const intelTurn = Number.isFinite(opts.turn) ? opts.turn : state.turn;
     if (!opts.skipFowUpdate) {
       updateFogOfWar(state, intelTurn, { smokeClouds });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import * as TE from "../src/turn_engine.js";
 import { generatePlatoon } from "../src/soldier_model.js";
-import { createDoctrineNode } from "../src/doctrine_roe_wra.js";
+import { createDoctrineNode, ROE_MODES } from "../src/doctrine_roe_wra.js";
 import { distanceMeters, offsetMeters, describePosition } from "../src/mgrs.js";
 
 const ANCHOR = { lat: 50.6025, lon: 30.1895 };
@@ -81,7 +81,7 @@ test("1. getUnitCombatStatus: причины отказа огня (mode, hold_f
 
   // Нет БК -> no_ammo (status: "no_ammo")
   st.units[0].suppression = 0;
-  for (const s of st.units[0].soldiers) { s.combat.ammo = { ak74: 0 }; if (s.ammo) s.ammo = 0; }
+  for (const s of st.units[0].soldiers) { s.weaponId = "ak74"; s.secondaryWeaponId = null; if (s.loadout) { s.loadout.primaryWeaponId = "ak74"; s.loadout.secondaryWeaponId = null; } if (s.equipment) { s.equipment.primaryWeapon = { weaponId: "ak74" }; s.equipment.secondaryWeapon = null; } s.combat.ammo = { ak74: 0 }; s.ammo = 0; }
   st.units[0].ammoRemaining = 0;
   cs = TE.getUnitCombatStatus(st, "z1");
   assert.equal(cs.noAmmo, true);
@@ -129,5 +129,96 @@ test("2. buildTurnSummary: учитывает расход БК ответног
     assert.equal("wounded" in e, false, "в сводке противника нет точных wounded");
     assert.equal("kia" in e, false, "в сводке противника нет точных kia");
     assert.ok(typeof e.textRu === "string");
+  }
+});
+
+test("3. Свежее подразделение (без инициализации БК): noAmmo=false, status=null; getUnitCombatStatus не мутирует состояние и не расходует RNG", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 250, 0);
+  const pZ = generatePlatoon({ side: "zsu", templateId: "mechanized_platoon", anchorMgrs: describePosition(posZ).mgrs, seed: 41 });
+  const pR = generatePlatoon({ side: "rf", templateId: "mechanized_platoon", anchorMgrs: describePosition(posR).mgrs, seed: 42 });
+  // Убираем любые заранее заполненные поля БК, чтобы проверить свежих бойцов
+  const freshZ = pZ.soldiers.filter((x) => x.squadId === "sq1").slice(0, 4).map((s) => {
+    const c = { ...s, position: { ...posZ } };
+    delete c.combat;
+    delete c.ammo;
+    return c;
+  });
+  const freshR = pR.soldiers.filter((x) => x.squadId === "sq1").slice(0, 4).map((s) => ({ ...s, position: { ...posR } }));
+  const st = TE.createGameState({
+    seed: 703,
+    aiEnabled: false,
+    units: [
+      { id: "z_fresh", name: "ЗСУ-Свежий", side: "zsu", position: posZ, soldiers: freshZ, maneuverMode: "contact", detectedEnemyIds: ["r1"] },
+      { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: freshR },
+    ],
+  });
+
+  const beforeUnitJson = JSON.stringify(st.units[0]);
+  const beforeRng = st.rng.getState();
+
+  const cs = TE.getUnitCombatStatus(st, "z_fresh");
+  assert.equal(cs.noAmmo, false, "свежее подразделение имеет штатный БК");
+  assert.equal(cs.fire.canFire, true, "свежее подразделение может вести огонь");
+  assert.equal(cs.status, null, "статус не должен быть «Нет БК»");
+
+  assert.equal(JSON.stringify(st.units[0]), beforeUnitJson, "getUnitCombatStatus не мутирует подразделение");
+  assert.deepEqual(st.rng.getState(), beforeRng, "getUnitCombatStatus не расходует state.rng");
+});
+
+test("4. ROE weapons_hold без цели и побойцовая проверка подавления/морали", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 250, 0);
+  const st = TE.createGameState({
+    seed: 704,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 43, "z1"), maneuverMode: "contact", detectedEnemyIds: [] },
+      { id: "r1", name: "РФ-1", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 44, "r1") },
+    ],
+  });
+
+  // weapons_hold без цели: читает doc.effective.roe и возвращает reason: "roe" с русской меткой из ROE_MODES
+  st.doctrine = { zsu: createDoctrineNode({ roe: "weapons_hold" }, "side") };
+  let cs = TE.getUnitCombatStatus(st, "z1");
+  assert.equal(cs.fire.canFire, false);
+  assert.equal(cs.fire.reason, "roe");
+  assert.ok(cs.fire.reasonRu.includes(ROE_MODES.weapons_hold.labelRu), "метка из ROE_MODES: " + cs.fire.reasonRu);
+  st.doctrine = null;
+
+  // Побойцовая проверка подавления и морали: если один боец подавлен/сломлен, а остальные могут стрелять — подразделение может вести огонь
+  st.units[0].detectedEnemyIds = ["r1"];
+  st.units[0].suppression = 0;
+  st.units[0].soldiers[0].statuses = { ...(st.units[0].soldiers[0].statuses || {}), suppression: 90, morale: 5 };
+  for (let i = 1; i < st.units[0].soldiers.length; i++) {
+    st.units[0].soldiers[i].statuses = { ...(st.units[0].soldiers[i].statuses || {}), suppression: 10, morale: 90 };
+  }
+  cs = TE.getUnitCombatStatus(st, "z1");
+  assert.equal(cs.suppression, 90, "шкала подавления показывает максимум");
+  assert.equal(cs.fire.canFire, true, "подразделение может стрелять, пока часть бойцов не подавлена");
+
+  // Если подавлены все бойцы — тогда suppressed
+  for (const s of st.units[0].soldiers) s.statuses = { ...(s.statuses || {}), suppression: 85 };
+  cs = TE.getUnitCombatStatus(st, "z1");
+  assert.equal(cs.fire.canFire, false);
+  assert.equal(cs.fire.reason, "suppressed");
+});
+
+test("5. buildTurnSummary берёт имя контакта из c.name", () => {
+  const posZ = { ...ANCHOR };
+  const posR = offsetMeters(ANCHOR, 200, 0);
+  const st = TE.createGameState({
+    seed: 705,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "ЗСУ-1", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 45, "z1") },
+      { id: "r1", name: "Отделение РФ-Альфа", side: "rf", position: posR, soldiers: makeSquad("rf", posR, 46, "r1"), holdFire: true },
+    ],
+  });
+  const rep = TE.resolveTurn(st);
+  const sum = TE.buildTurnSummary(st, rep, "zsu");
+  const c = sum.enemy.find((e) => e.contactLevel === "identified");
+  if (c) {
+    assert.equal(c.labelRu, "Отделение РФ-Альфа", "имя опознанного контакта взято из c.name");
   }
 });
