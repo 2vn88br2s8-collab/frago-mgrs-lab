@@ -1542,7 +1542,7 @@ export function initMgrsHud() {
       document.body.appendChild(chainHintEl);
     }
     const show = radialQueueMode && !!(radial && radial.isOpen());
-    chainHintEl.hidden = !show;
+    if (chainHintEl.hidden !== !show) chainHintEl.hidden = !show;
   }
 
   function clearChainForNewOrder(unitId) {
@@ -4550,7 +4550,18 @@ export function initMgrsHud() {
     document.body.classList.toggle("ux-overlay-open", anyOverlayOpen());
   }
   if (typeof MutationObserver === "function") {
-    const obs = new MutationObserver(() => { syncOverlayOpenClass(); scheduleChainControlsUpdate(); });
+    const isChainOwnMutation = (rec) => {
+      const t = rec && rec.target;
+      const el = t && t.nodeType === 1 ? t : (t && t.parentElement);
+      if (!el || typeof el.closest !== "function") return false;
+      return !!(el.closest("[data-chain-controls]") || el.closest("[data-chain-queue-hint]"));
+    };
+    const obs = new MutationObserver((records) => {
+      syncOverlayOpenClass();
+      // Собственные изменения кнопок цепочки и подсказки не должны снова запускать обновление.
+      if (Array.isArray(records) && records.length && records.every(isChainOwnMutation)) return;
+      scheduleChainControlsUpdate();
+    });
     obs.observe(document.body, { attributes: true, attributeFilter: ["hidden", "class", "style"], childList: true, subtree: true });
   }
   syncOverlayOpenClass();

@@ -500,10 +500,16 @@ export function createOrderChainControls({ doc, host, onAdd, onRemove } = {}) {
   let visible = false;
   let destroyed = false;
 
+  function setHidden(el, value) {
+    const v = !!value;
+    if (el.hidden !== v) el.hidden = v;
+    if (v && !el.hasAttribute("hidden")) el.setAttribute("hidden", "");
+    if (!v && el.hasAttribute("hidden")) el.removeAttribute("hidden");
+  }
+
   function hide() {
     visible = false;
-    root.hidden = true;
-    root.setAttribute("hidden", "");
+    setHidden(root, true);
   }
 
   function update(opts = {}) {
@@ -519,15 +525,15 @@ export function createOrderChainControls({ doc, host, onAdd, onRemove } = {}) {
       viewport: vp,
       canRemove,
     });
-    root.style.left = Math.round(placed.group.left) + "px";
-    root.style.top = Math.round(placed.group.top) + "px";
-    root.className = "order-chain-controls" + (placed.vertical ? " is-vertical" : " is-horizontal") + (canRemove ? "" : " is-add-only");
-    root.setAttribute("data-chain-placement", placed.placement);
-    removeBtn.hidden = !canRemove;
-    if (canRemove) removeBtn.removeAttribute("hidden");
-    else removeBtn.setAttribute("hidden", "");
-    root.hidden = false;
-    root.removeAttribute("hidden");
+    const left = Math.round(placed.group.left) + "px";
+    const top = Math.round(placed.group.top) + "px";
+    if (root.style.left !== left) root.style.left = left;
+    if (root.style.top !== top) root.style.top = top;
+    const cls = "order-chain-controls" + (placed.vertical ? " is-vertical" : " is-horizontal") + (canRemove ? "" : " is-add-only");
+    if (root.className !== cls) root.className = cls;
+    if (root.getAttribute("data-chain-placement") !== placed.placement) root.setAttribute("data-chain-placement", placed.placement);
+    setHidden(removeBtn, !canRemove);
+    setHidden(root, false);
     visible = true;
     return placed;
   }
