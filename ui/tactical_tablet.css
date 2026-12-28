@@ -3743,3 +3743,33 @@ body.tactical-tablet-ui #radialPromptCancel {
 }
 
 #ttHqEdgeTab.tt-hq-edge-tab { touch-action: none !important; }
+
+/* Вертикальный свайп нижней карточки: свёрнутая карточка целиком и шапка развёрнутой не отдают жест прокрутке страницы. */
+.tt-unit-sheet:not(.expanded),
+.tt-unit-sheet:not(.expanded) .tt-peek,
+.tt-unit-sheet:not(.expanded) .tt-peek *,
+.tt-unit-sheet:not(.expanded) .tt-handle {
+  touch-action: none;
+}
+.tt-unit-sheet.expanded .tt-handle,
+.tt-unit-sheet.expanded .tt-peek,
+.tt-unit-sheet.expanded .tt-peek * {
+  touch-action: none;
+}
+.tt-unit-sheet.expanded .tt-sheet-tabs,
+.tt-unit-sheet.expanded .tt-sheet-tabs * {
+  touch-action: pan-x;
+}
+
+/* «Бойцы / Мед»: список личного состава без вложенной прокрутки и без пустого места снизу. */
+.tt-unit-sheet .mgrs-roster-list {
+  max-height: none;
+  overflow-y: visible;
+}
+/* По горизонтали страница остаётся шириной 100% контейнера (flex-basis 100%, без сжатия), по вертикали растягивается до низа карточки. */
+.tt-unit-sheet.expanded .tt-sheet-page {
+  flex: 1 0 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+}

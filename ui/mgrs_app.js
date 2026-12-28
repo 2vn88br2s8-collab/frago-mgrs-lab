@@ -2807,52 +2807,171 @@ export function initMgrsHud() {
     if (preTurnModal) preTurnModal.hidden = true;
   }
 
-  // UX: свайп/перетаскивание вверх-вниз по верхней ручке карточки (+ тап как запасной переключатель).
-  const sheetHandleGesture = { active: false, startY: 0, dy: 0, pointerId: null, suppressClick: false };
+  // UX: вертикальный свайп нижней карточки отряда.
+  // Свёрнутая карточка: свайп вверх по всей поверхности (ручка + .tt-peek + шкалы) разворачивает.
+  // Развёрнутая: свайп вниз по шапке (ручка / .tt-peek) сворачивает; свайп вниз в содержимом вкладки
+  // сворачивает только если прокрутка содержимого была и осталась в самом верху (scrollTop <= 0).
+  // Поддержаны и touch*, и pointer* (мышь/перо/касание); одно касание обрабатывается один раз.
+  const SHEET_SWIPE_UP_PX = 28;
+  const SHEET_SWIPE_DOWN_PX = 36;
+  const SHEET_TAB_SWIPE_PX = 40;
+  const sheetHandleGesture = { active: false, startY: 0, dy: 0, pointerId: null, suppressClick: false, suppressUntil: 0 };
 
-  function bindSheetHandleSwipe(handle) {
-    if (!handle) return;
-    const start = (y, id) => {
-      sheetHandleGesture.active = true;
-      sheetHandleGesture.startY = y;
-      sheetHandleGesture.dy = 0;
-      sheetHandleGesture.pointerId = id;
+  function bindSheetHandleSwipe(sheet) {
+    if (!sheet) return;
+    const g = {
+      active: false, source: null, startX: 0, startY: 0, x: 0, y: 0,
+      pointerId: null, touchId: null, zone: "collapsed", scrollEl: null,
+      startScrollTop: 0, leftTop: false,
+    };
+
+    const scrollableFrom = (target) => {
+      let el = target instanceof Element ? target : target?.parentElement || null;
+      while (el && sheet.contains(el)) {
+        const cs = getComputedStyle(el);
+        if (/(auto|scroll)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1) return el;
+        if (el === sheet) break;
+        el = el.parentElement;
+      }
+      return null;
+    };
+    const zoneOf = (target) => {
+      if (!sheet.classList.contains("expanded")) return "collapsed";
+      if (target instanceof Element && (target.closest(".tt-handle") || target.closest(".tt-peek"))) return "header";
+      if (target instanceof Element && target.closest(".tt-sheet-tabs")) return "tabs";
+      return "content";
+    };
+    const begin = (x, y, source, target) => {
+      g.active = true;
+      g.source = source;
+      g.startX = g.x = x;
+      g.startY = g.y = y;
+      // Новое касание — прежнее подавление click уже неактуально.
       sheetHandleGesture.suppressClick = false;
+      sheetHandleGesture.suppressUntil = 0;
+      g.zone = zoneOf(target);
+      g.scrollEl = g.zone === "content" ? scrollableFrom(target) : null;
+      g.startScrollTop = g.scrollEl ? g.scrollEl.scrollTop : 0;
+      g.leftTop = g.startScrollTop > 0;
     };
-    const move = (y) => {
-      if (!sheetHandleGesture.active) return;
-      sheetHandleGesture.dy = y - sheetHandleGesture.startY;
+    const track = (x, y) => {
+      if (!g.active) return;
+      g.x = x;
+      g.y = y;
+      if (g.scrollEl && g.scrollEl.scrollTop > 0.5) g.leftTop = true;
     };
-    const end = () => {
-      if (!sheetHandleGesture.active) return;
-      sheetHandleGesture.active = false;
-      const decision = resolveSheetHandleGesture(sheetHandleGesture.dy);
-      if (decision === "expand") {
-        sheetHandleGesture.suppressClick = true;
-        if (!state.sheetExpanded) toggleSheetExpanded(true);
-      } else if (decision === "collapse") {
-        sheetHandleGesture.suppressClick = true;
+    const suppressNextClick = () => {
+      sheetHandleGesture.suppressClick = true;
+      sheetHandleGesture.suppressUntil = Date.now() + 500;
+    };
+    const finish = () => {
+      if (!g.active) return;
+      g.active = false;
+      const dx = g.x - g.startX;
+      const dy = g.y - g.startY;
+      sheetHandleGesture.dy = dy;
+      // Горизонтальный свайп по развёрнутой карточке (тело вкладки, ряд вкладок, шапка):
+      // переключаем вкладку тем же обработчиком, что и нажатие кнопки вкладки.
+      if (sheet.classList.contains("expanded") && Math.abs(dx) >= SHEET_TAB_SWIPE_PX && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        const tabs = [...sheet.querySelectorAll(".tt-sheet-tab[data-sheet-tab]")];
+        if (tabs.length) {
+          let idx = tabs.findIndex((b) => b.classList.contains("active"));
+          if (idx < 0) idx = 0;
+          const next = dx < 0 ? idx + 1 : idx - 1;
+          if (next >= 0 && next < tabs.length) {
+            tabs[next].click();
+            suppressNextClick();
+          }
+        }
+        return;
+      }
+      if (!(Math.abs(dy) > Math.abs(dx))) return; // прочие горизонтальные жесты не трогаем
+      const expanded = sheet.classList.contains("expanded");
+      if (!expanded) {
+        if (dy <= -SHEET_SWIPE_UP_PX) {
+          suppressNextClick();
+          if (!state.sheetExpanded) toggleSheetExpanded(true);
+        }
+        return;
+      }
+      if (dy < SHEET_SWIPE_DOWN_PX) return;
+      if (g.zone === "header" || g.zone === "tabs") {
+        suppressNextClick();
         if (state.sheetExpanded) toggleSheetExpanded(false);
+        return;
+      }
+      if (g.zone === "content") {
+        const topNow = g.scrollEl ? g.scrollEl.scrollTop : 0;
+        if (g.startScrollTop <= 0.5 && !g.leftTop && topNow <= 0.5) {
+          suppressNextClick();
+          if (state.sheetExpanded) toggleSheetExpanded(false);
+        }
       }
     };
-    const cancel = () => { sheetHandleGesture.active = false; };
-    if (typeof window !== "undefined" && "PointerEvent" in window) {
-      handle.addEventListener("pointerdown", (ev) => {
-        start(ev.clientY, ev.pointerId);
-        try { handle.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
-      });
-      handle.addEventListener("pointermove", (ev) => { if (sheetHandleGesture.pointerId === ev.pointerId) move(ev.clientY); });
-      handle.addEventListener("pointerup", (ev) => { if (sheetHandleGesture.pointerId === ev.pointerId) end(); });
-      handle.addEventListener("pointercancel", cancel);
-    } else {
-      handle.addEventListener("touchstart", (ev) => { const t = ev.touches && ev.touches[0]; if (t) start(t.clientY, t.identifier); }, { passive: true });
-      handle.addEventListener("touchmove", (ev) => { const t = ev.touches && ev.touches[0]; if (t) move(t.clientY); }, { passive: true });
-      handle.addEventListener("touchend", () => end());
-      handle.addEventListener("touchcancel", cancel);
-      handle.addEventListener("mousedown", (ev) => start(ev.clientY, null));
-      handle.addEventListener("mousemove", (ev) => move(ev.clientY));
-      handle.addEventListener("mouseup", () => end());
-    }
+
+    // pointer*: основной путь для мыши/пера и синтетических событий; для касания уступает touch*.
+    sheet.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType === "mouse" && ev.button !== 0) return;
+      if (ev.isPrimary === false) return;
+      if (g.active && g.source === "touch") return;
+      g.pointerId = ev.pointerId;
+      begin(ev.clientX, ev.clientY, "pointer", ev.target);
+      try { sheet.setPointerCapture(ev.pointerId); } catch { /* захват недоступен */ }
+    });
+    sheet.addEventListener("pointermove", (ev) => {
+      if (!g.active || g.source !== "pointer" || ev.pointerId !== g.pointerId) return;
+      track(ev.clientX, ev.clientY);
+    });
+    sheet.addEventListener("pointerup", (ev) => {
+      if (!g.active || g.source !== "pointer" || ev.pointerId !== g.pointerId) return;
+      track(ev.clientX, ev.clientY);
+      finish();
+    });
+    sheet.addEventListener("pointercancel", (ev) => {
+      // Если касание уже перехвачено браузером, touch* продолжит жест.
+      if (!g.active || g.source !== "pointer" || ev.pointerId !== g.pointerId) return;
+      g.active = false;
+    });
+
+    // touch*: надёжный путь для касаний; при получении touchstart того же жеста забирает его у pointer*.
+    sheet.addEventListener("touchstart", (ev) => {
+      if (!ev.touches || ev.touches.length !== 1) { if (g.active) g.active = false; return; }
+      const t = ev.touches[0];
+      g.touchId = t.identifier;
+      if (g.active && g.source === "pointer") { g.source = "touch"; return; }
+      begin(t.clientX, t.clientY, "touch", ev.target);
+    }, { passive: true });
+    sheet.addEventListener("touchmove", (ev) => {
+      if (!g.active || g.source !== "touch") return;
+      const list = [...(ev.touches || [])];
+      const t = list.find((x) => x.identifier === g.touchId) || list[0];
+      if (!t) return;
+      track(t.clientX, t.clientY);
+      const dx = g.x - g.startX;
+      const dy = g.y - g.startY;
+      if (!(Math.abs(dy) > Math.abs(dx)) || !ev.cancelable) return;
+      if (g.zone === "collapsed" || g.zone === "header" || g.zone === "tabs") ev.preventDefault();
+      else if (g.zone === "content" && g.startScrollTop <= 0.5 && dy > 0 && !g.leftTop) ev.preventDefault();
+    }, { passive: false });
+    sheet.addEventListener("touchend", (ev) => {
+      if (!g.active || g.source !== "touch") return;
+      const t = [...(ev.changedTouches || [])].find((x) => x.identifier === g.touchId);
+      if (t) track(t.clientX, t.clientY);
+      finish();
+    });
+    sheet.addEventListener("touchcancel", () => {
+      if (g.active && g.source === "touch") g.active = false;
+    });
+
+    // После свайпа гасим последующий click, чтобы ручка/кнопка не переключила карточку обратно.
+    sheet.addEventListener("click", (ev) => {
+      const pending = sheetHandleGesture.suppressClick || sheetHandleGesture.suppressUntil > Date.now();
+      if (!pending) return;
+      sheetHandleGesture.suppressClick = false;
+      sheetHandleGesture.suppressUntil = 0;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }, true);
   }
 
   // Привязка кнопок HUD
@@ -2865,7 +2984,7 @@ export function initMgrsHud() {
     if (sheetHandleGesture.suppressClick) { sheetHandleGesture.suppressClick = false; ev.preventDefault(); return; }
     toggleSheetExpanded();
   });
-  bindSheetHandleSwipe(q("handle"));
+  bindSheetHandleSwipe(sheetEl);
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
   q("menu")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleBurgerMenu(); });
 
