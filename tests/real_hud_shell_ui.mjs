@@ -1703,12 +1703,16 @@ async function verifyViewport(label, width, height) {
       await shortTap(302);
       const shortTapSelectedOpens = infoShown();
       closeInfo();
-      // c) long-press при выбранном подразделении — попап НЕ открывается
+      // c) long-press при выбранном подразделении — попап открывается
       app.selectUnit(zsu.id);
       await sleep(60);
       await longPress(303);
       const longPressSelectedOpens = infoShown();
       const selectedAfterLongPress = app.state.selectedUnitId;
+      const cyclerSel = document.getElementById('ttUnitCycler');
+      const cyclerVisibleSelected = !!cyclerSel && !cyclerSel.hidden && getComputedStyle(cyclerSel).display !== 'none' && cyclerSel.getBoundingClientRect().height > 0;
+      const infoCyclerOverlapSelected = longPressSelectedOpens && cyclerVisibleSelected ? ov(rect(info), rect(cyclerSel)) : -1;
+      const infoAboveCyclerSelected = longPressSelectedOpens && cyclerVisibleSelected ? rect(info).b <= rect(cyclerSel).t + 0.5 : false;
       closeInfo();
       // d) long-press по пустой местности без выбранного подразделения — попап открывается
       app.selectUnit(null);
@@ -1738,6 +1742,7 @@ async function verifyViewport(label, width, height) {
         layerBtnCount: layerBtns.length, layerStyles, pillHiddenWithLayers, pillShown, pillTextCancelOverlap, pillDisplay,
         infoVisible, utmLine, hasNaN: /NaN/.test(infoText), cyclerVisible, infoCyclerOverlap, infoAboveCycler, zoomText, zoomNow,
         emptyPointFound: ex !== null, shortTapNoSelectionOpens, shortTapSelectedOpens, longPressSelectedOpens, selectedAfterLongPress, infoRectDbg, cyclerRectDbg,
+        cyclerVisibleSelected, infoCyclerOverlapSelected, infoAboveCyclerSelected,
       };
     })()`);
     assert(!uxAdd.moreVisible, `${label}: «Подробнее/Свернуть» button still visible ${JSON.stringify(uxAdd.moreVisible)}`);
@@ -1751,11 +1756,11 @@ async function verifyViewport(label, width, height) {
     assert(uxAdd.pillShown && uxAdd.pillTextCancelOverlap === 0, `${label}: #radialPromptPill text overlaps «Отмена» ${JSON.stringify({ pillShown: uxAdd.pillShown, ov: uxAdd.pillTextCancelOverlap, d: uxAdd.pillDisplay })}`);
     assert(uxAdd.emptyPointFound, `${label}: no empty map point found for popover trigger test`);
     assert(!uxAdd.shortTapNoSelectionOpens && !uxAdd.shortTapSelectedOpens, `${label}: short tap on empty map opened «Точка AO · MGRS» ${JSON.stringify(uxAdd)}`);
-    assert(!uxAdd.longPressSelectedOpens, `${label}: long-press with a selected unit opened «Точка AO · MGRS» ${JSON.stringify(uxAdd)}`);
+    assert(uxAdd.longPressSelectedOpens && uxAdd.selectedAfterLongPress, `${label}: long-press with a selected unit did not open «Точка AO · MGRS» or lost selection ${JSON.stringify(uxAdd)}`);
     assert(uxAdd.infoVisible && !uxAdd.hasNaN && /UTM:/.test(uxAdd.utmLine) && /\d+E\s*\/\s*\d+N/.test(uxAdd.utmLine),
       `${label}: map point popover UTM invalid ${JSON.stringify({ infoVisible: uxAdd.infoVisible, utm: uxAdd.utmLine, hasNaN: uxAdd.hasNaN })}`);
     if (width <= 768) {
-      assert(uxAdd.cyclerVisible && uxAdd.infoCyclerOverlap === 0 && uxAdd.infoAboveCycler,
+      assert(uxAdd.cyclerVisibleSelected && uxAdd.infoCyclerOverlapSelected === 0 && uxAdd.infoAboveCyclerSelected,
         `${label}: map point popover overlaps unit cycler ${JSON.stringify({ ov: uxAdd.infoCyclerOverlap, above: uxAdd.infoAboveCycler })}`);
     }
     assert(/^z\d+$/.test(uxAdd.zoomText) && uxAdd.zoomText === 'z' + Math.round(uxAdd.zoomNow),
@@ -3137,6 +3142,88 @@ async function verifyViewport(label, width, height) {
       assert(bars.labels.length === 5 && bars.labels.every((l) => l.fits), label + ': status bar label clipped ' + JSON.stringify(bars.labels));
       assert(!bars.bodyMgrs && bars.soil && bars.headerMgrs && bars.heading !== 'Координаты и приказы', label + ': duplicate MGRS or heading ' + JSON.stringify(bars));
       console.log('PASS  Chrome ' + label + ': 5 status bars aligned, labels fit, no duplicate MGRS in «Состояние»');
+    }
+
+    if (width === 390) {
+      const mapGestures = await evalJs(`(async () => {
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const app = window.__MGRS_APP__;
+        if (app.radial.isOpen()) app.radial.close();
+        document.querySelector('.tp-modal [data-tp="modalClose"]')?.click();
+        const sheet0 = document.querySelector('.tt-unit-sheet');
+        if (sheet0 && sheet0.classList.contains('expanded')) document.querySelector('[data-tt="more"]')?.click();
+        await sleep(150);
+        const canvas = document.getElementById('map');
+        const cvs = canvas.getBoundingClientRect();
+        let ex = null; let ey = null;
+        outer: for (let fy = 0.22; fy <= 0.55; fy += 0.04) {
+          for (let fx = 0.18; fx <= 0.8; fx += 0.05) {
+            const sx = cvs.width * fx; const sy = cvs.height * fy;
+            const near = app.state.units.some((u) => u.position && Math.hypot(app.mapLayer.worldToScreen(u.position.lat, u.position.lon).x - sx, app.mapLayer.worldToScreen(u.position.lat, u.position.lon).y - sy) < 70);
+            if (!near) { ex = cvs.left + sx; ey = cvs.top + sy; break outer; }
+          }
+        }
+        return { ex, ey };
+      })()`);
+      const touchTap = async (x, y) => {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(50);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(220);
+      };
+      const touchLong = async (x, y) => {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(700);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(250);
+      };
+      assert(mapGestures.ex != null, label + ': no empty map point for deselection test');
+      await evalJs(`window.__MGRS_APP__.selectUnit('zsu_1sq')`);
+      await sleep(150);
+      // open radial by selecting then tapping the unit if needed; selection itself is enough for card/cycler
+      const beforeTap = await evalJs(`(() => { const c = document.getElementById('ttUnitCycler'); const s = document.querySelector('.tt-unit-sheet'); return { sel: window.__MGRS_APP__.state.selectedUnitId, cycler: !!c && !c.hidden && getComputedStyle(c).display !== 'none', sheet: !!s && !s.hidden }; })()`);
+      await touchTap(mapGestures.ex, mapGestures.ey);
+      const afterTap = await evalJs(`(() => { const c = document.getElementById('ttUnitCycler'); const s = document.querySelector('.tt-unit-sheet'); const app = window.__MGRS_APP__; return { sel: app.state.selectedUnitId, radial: app.radial.isOpen(), cyclerHidden: !c || c.hidden || getComputedStyle(c).display === 'none', sheetHidden: !s || s.hidden, info: getComputedStyle(document.getElementById('info')).display !== 'none' }; })()`);
+      assert(beforeTap.sel === 'zsu_1sq' && beforeTap.cycler && beforeTap.sheet && afterTap.sel == null && !afterTap.radial && afterTap.cyclerHidden && afterTap.sheetHidden && !afterTap.info,
+        label + ': short tap on empty map did not deselect/hide card and cycler ' + JSON.stringify({ beforeTap, afterTap }));
+
+
+      // Радиальное меню открыто: тап по его фону на пустой карте закрывает меню и снимает выделение.
+      await evalJs(`(() => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); app.openRadialForUnit('zsu_1sq'); })()`);
+      await sleep(600);
+      const radialBefore = await evalJs(`(() => { const app = window.__MGRS_APP__; const bd = document.getElementById('radialMenuBackdrop'); return { open: app.radial.isOpen(), sel: app.state.selectedUnitId, backdrop: !!bd && getComputedStyle(bd).display !== 'none' }; })()`);
+      assert(radialBefore.open && radialBefore.sel === 'zsu_1sq', label + ': radial did not open for backdrop test ' + JSON.stringify(radialBefore));
+      await touchTap(mapGestures.ex, mapGestures.ey);
+      const radialAfter = await evalJs(`(() => { const app = window.__MGRS_APP__; const c = document.getElementById('ttUnitCycler'); const sh = document.querySelector('.tt-unit-sheet'); return { open: app.radial.isOpen(), sel: app.state.selectedUnitId, cyclerHidden: !c || c.hidden || getComputedStyle(c).display === 'none', sheetHidden: !sh || sh.hidden }; })()`);
+      assert(!radialAfter.open && radialAfter.sel == null && radialAfter.cyclerHidden && radialAfter.sheetHidden,
+        label + ': tap on radial backdrop did not close radial and deselect ' + JSON.stringify({ radialBefore, radialAfter }));
+      await evalJs(`window.__MGRS_APP__.selectUnit('zsu_1sq')`);
+      await sleep(120);
+      await touchLong(mapGestures.ex, mapGestures.ey);
+      const afterLong = await evalJs(`(() => { const info = document.getElementById('info'); return { sel: window.__MGRS_APP__.state.selectedUnitId, info: getComputedStyle(info).display !== 'none' && info.getBoundingClientRect().height > 0, text: (info.textContent || '').slice(0, 80) }; })()`);
+      assert(afterLong.info && afterLong.sel === 'zsu_1sq', label + ': long press with selection did not keep area card open ' + JSON.stringify(afterLong));
+      await evalJs(`(() => { const info = document.getElementById('info'); info.querySelector('#infoClose')?.click(); info.style.display = 'none'; })()`);
+
+      const dragBefore = await evalJs(`(() => { const vp = window.__MGRS_APP__.mapLayer.getViewport(); return { sel: window.__MGRS_APP__.state.selectedUnitId, lat: vp.centerLat, lon: vp.centerLon }; })()`);
+      await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: mapGestures.ex, y: mapGestures.ey, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+      for (let i = 1; i <= 6; i++) {
+        await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: mapGestures.ex - i * 12, y: mapGestures.ey - i * 6, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(20);
+      }
+      await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await sleep(300);
+      const dragAfter = await evalJs(`(() => { const vp = window.__MGRS_APP__.mapLayer.getViewport(); return { sel: window.__MGRS_APP__.state.selectedUnitId, lat: vp.centerLat, lon: vp.centerLon, info: getComputedStyle(document.getElementById('info')).display !== 'none' }; })()`);
+      const dragMoved = Math.hypot((dragAfter.lat - dragBefore.lat) || 0, (dragAfter.lon - dragBefore.lon) || 0) > 1e-7;
+      assert(dragBefore.sel === 'zsu_1sq' && dragAfter.sel === 'zsu_1sq' && !dragAfter.info && dragMoved, label + ': map drag changed selection or did not move viewport ' + JSON.stringify({ dragBefore, dragAfter, dragMoved }));
+
+      await evalJs(`(() => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); app.state.pendingAction = { type: 'move', unitId: 'zsu_1sq', maneuverMode: 'contact' }; })()`);
+      await sleep(80);
+      const routeBefore = await evalJs(`JSON.stringify(window.__MGRS_APP__.state.units.find((u) => u.id === 'zsu_1sq')?.route || null)`);
+      await touchTap(mapGestures.ex, mapGestures.ey);
+      const pickAfter = await evalJs(`(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === 'zsu_1sq'); return { sel: app.state.selectedUnitId, pending: app.state.pendingAction, route: JSON.stringify(u?.route || null) }; })()`);
+      assert(pickAfter.sel === 'zsu_1sq' && !pickAfter.pending && pickAfter.route !== routeBefore,
+        label + ': tap in move pick mode deselected or did not place point ' + JSON.stringify({ routeBefore, pickAfter }));
+      console.log('PASS  Chrome ' + label + ': empty-map tap deselects, long press opens area card, drag keeps selection, move pick places point');
     }
 
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);

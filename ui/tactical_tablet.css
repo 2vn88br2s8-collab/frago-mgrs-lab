@@ -3797,3 +3797,5 @@ body.tactical-tablet-ui #radialPromptCancel {
     font-size: 16px;
   }
 }
+
+#ttUnitCycler[hidden] { display: none !important; }

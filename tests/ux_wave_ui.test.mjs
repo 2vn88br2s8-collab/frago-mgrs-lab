@@ -305,10 +305,10 @@ test("Addendum: кнопка «Подробнее/Свернуть» скрыт�
 });
 
 
-test("Addendum 2: «Точка AO · MGRS» только по long-press по пустой местности без выбранного подразделения", () => {
+test("Addendum 2: «Точка AO · MGRS» по long-press по пустой местности, в том числе при выбранном подразделении", () => {
   assert(App.shouldOpenMapPointPopover({ selectedUnitId: null, hitCount: 0, longPress: true }) === true, "long-press без выбора открывает");
   assert(App.shouldOpenMapPointPopover({ selectedUnitId: null, hitCount: 0, longPress: false }) === false, "короткий тап не открывает");
-  assert(App.shouldOpenMapPointPopover({ selectedUnitId: "zsu_1", hitCount: 0, longPress: true }) === false, "при выбранном подразделении не открывает");
+  assert(App.shouldOpenMapPointPopover({ selectedUnitId: "zsu_1", hitCount: 0, longPress: true }) === true, "при выбранном подразделении тоже открывает");
   assert(App.shouldOpenMapPointPopover({ selectedUnitId: null, hitCount: 1, longPress: true }) === false, "по подразделению не открывает");
   assert(App.shouldOpenMapPointPopover({ selectedUnitId: null, hitCount: 0, pendingAction: { type: "move" }, longPress: true }) === false, "при ожидающем приказе не открывает");
   const app = fs.readFileSync(path.join(ROOT, "ui/mgrs_app.js"), "utf8");

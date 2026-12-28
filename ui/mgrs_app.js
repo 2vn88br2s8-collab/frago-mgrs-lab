@@ -553,13 +553,13 @@ export function resolveSheetHandleGesture(dy, threshold = SHEET_SWIPE_THRESHOLD_
 
 
 /**
- * Строгое правило показа «Точка AO · MGRS»: только long-press по пустой местности без выбранного подразделения.
+ * «Точка AO · MGRS»: long-press по пустой местности, в том числе когда подразделение выбрано.
  */
 export function shouldOpenMapPointPopover({ selectedUnitId = null, hitCount = 0, pendingAction = null, longPress = true } = {}) {
   if (!longPress) return false;
   if (hitCount > 0) return false;
   if (pendingAction) return false;
-  return !selectedUnitId;
+  return true;
 }
 
 
@@ -1234,6 +1234,8 @@ export function initMgrsHud() {
     }
     const lbl = q("cycleLabel");
     const list = controllableUnits();
+    const cycRoot = document.getElementById("ttUnitCycler");
+    if (cycRoot) cycRoot.hidden = !state.selectedUnitId;
     if (!lbl) return;
     if (!list.length) {
       lbl.textContent = "0/0";
@@ -2490,6 +2492,22 @@ export function initMgrsHud() {
     }
   }, { capture: true });
 
+  // Пока радиальное меню открыто, #radialMenuBackdrop закрывает весь экран, и тап по пустой карте
+  // не доходит до onMapTap. Короткий тап по фону закрывает меню и снимает выделение.
+  document.addEventListener("click", (ev) => {
+    const backdrop = document.getElementById("radialMenuBackdrop");
+    if (!backdrop || ev.target !== backdrop) return;
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    if (now - lastRadialOpenedAt <= RADIAL_SYNTHETIC_CLICK_GUARD_MS) return;
+    if (state.pendingAction) return;
+    if (casevacPickKind || (coaIstarUi && coaIstarUi.isPicking()) || tacticalPanels?.isMapPickActive?.()) return;
+    if (radial.isOpen()) radial.close();
+    if (state.selectedUnitId) {
+      closeCyclerList();
+      selectUnit(null);
+    }
+  }, true);
+
   const MOBILE_RADIAL_MAX_WIDTH = 768;
 
   function isMobileViewport() {
@@ -2661,12 +2679,20 @@ export function initMgrsHud() {
       state.activeSoilLabel = worldPos.soil?.textureRu || worldPos.soil?.usdaClass || "суглинок";
       // Строгое правило: короткий тап по пустой карте НЕ открывает «Точка AO · MGRS» (только long-press).
       hideMapInfo();
+      // Короткий тап по пустому фону карты снимает выделение: радиальное меню, карточка и циклер скрываются.
+      // В режимах указания точки сюда не попадаем — они обработаны и завершены выше.
       cardRoster.renderHeaderTelemetry({ root, state, viewport: mapLayer.getViewport(), cursorWorld: worldPos });
+      if (!state.pendingAction && (state.selectedUnitId || (radial && radial.isOpen()))) {
+        if (radial && radial.isOpen()) radial.close();
+        closeCyclerList();
+        selectUnit(null);
+      }
     },
     onLongPress({ worldPos, screenPos, hitUnits, pointerType }) {
-      // Строгое правило: «Точка AO · MGRS» открывается ТОЛЬКО по long-press (>= 450 мс) по пустой местности,
-      // когда ни одно подразделение не выбрано (!selectedUnitId) и нет ожидающего приказа.
-      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction) {
+      // «Точка AO · MGRS» открывается по long-press (>= 450 мс) по пустой местности,
+      // в том числе при выбранном подразделении, но не во время ожидающего приказа и не в режимах указания точки.
+      const mapPickBusy = !!(casevacPickKind || (coaIstarUi && coaIstarUi.isPicking()) || tacticalPanels?.isMapPickActive?.());
+      if ((!hitUnits || hitUnits.length === 0) && worldPos && !state.pendingAction && !mapPickBusy) {
         if (shouldOpenMapPointPopover({ selectedUnitId: state.selectedUnitId, hitCount: 0, pendingAction: state.pendingAction })) showMapInfo(worldPos);
         else hideMapInfo();
         return;

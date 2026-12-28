@@ -1377,6 +1377,7 @@ export function mountTacticalPanels(deps) {
     onViewportChanged() { if (!replay && (flags.elevation || flags.losField)) syncOverlays(); },
     isReplaying: () => !!replay,
     getLayerFlags: () => ({ ...flags }),
+    isMapPickActive: () => !!hqPick || !!losPickMode || !!flags.ruler,
     setLayer,
     openOob,
     openOvt,
