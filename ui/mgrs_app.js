@@ -3382,6 +3382,30 @@ export function initMgrsHud() {
     group.replaceWith(span);
   }
 
+  /** На ручке свёрнутой карточки — только essentials: слева значок или режим огня, справа реакция или причина. */
+  function fitCompactStatusToHandle(host) {
+    replaceCompactMarchChoice(host);
+    const root = host?.querySelector?.(".chu-status-compact");
+    if (!root) return;
+    const badge = root.querySelector(".chu-status-badge");
+    const fireMode = root.querySelector("[data-fire-mode]");
+    const fireReason = root.querySelector("[data-fire-reason]");
+    const halt = root.querySelector("[data-halt]");
+    const march = root.querySelector("[data-march-reaction]");
+    const status = root.getAttribute("data-status") || "";
+    const left = badge || fireMode;
+    let right = null;
+    if (march) right = march;
+    else if (status === "halted" && halt) right = halt;
+    else if (status === "no_fire" && fireReason) right = fireReason;
+    else if (badge && fireMode) right = fireMode;
+    for (const el of [...root.children]) {
+      if (el !== left && el !== right) el.remove();
+    }
+    if (left) left.setAttribute("data-compact-side", "left");
+    if (right && right !== left) right.setAttribute("data-compact-side", "right");
+  }
+
   function renderCardCombatStatus(unit, own) {
     for (const kind of ["compact", "expanded"]) {
       if (kind === "expanded" && !state.sheetExpanded) continue;
@@ -3403,7 +3427,7 @@ export function initMgrsHud() {
       } else {
         cardStatusCtls[kind].update(unit.id);
       }
-      if (kind === "compact") replaceCompactMarchChoice(host);
+      if (kind === "compact") fitCompactStatusToHandle(host);
     }
     if (!state.sheetExpanded && cardStatusCtls.expanded && !q("details")?.contains?.(cardStatusCtls.expanded.host)) {
       cardStatusCtls.expanded = null;

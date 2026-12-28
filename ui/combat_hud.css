@@ -151,41 +151,47 @@
   top: 0;
   left: 10px;
   right: 10px;
-  height: 18px;
+  height: 44px;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   pointer-events: none;
   z-index: 1;
+}
+@media (max-width: 768px) {
+  .tt-unit-sheet:not(.expanded) .chu-card-status-peek { height: 18px; }
+  body.ux-radial-open .tt-unit-sheet:not(.expanded) .chu-card-status-peek { visibility: hidden; }
 }
 .tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr);
-  grid-template-rows: 9px 9px;
   align-items: center;
   width: 100%;
   border: 0;
   background: transparent;
   padding: 0;
   gap: 0;
-  font-size: 8px;
-  line-height: 1;
+  font-size: 11px;
+  line-height: 1.1;
 }
-.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(1) { grid-row: 1; grid-column: 1; justify-self: start; }
-.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(2) { grid-row: 1; grid-column: 3; justify-self: start; }
-.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(3) { grid-row: 2; grid-column: 1; justify-self: start; }
-.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > :nth-child(4) { grid-row: 2; grid-column: 3; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > [data-compact-side="left"] { grid-column: 1; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > [data-compact-side="right"] { grid-column: 3; justify-self: end; }
 .tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > * {
-  white-space: nowrap;
+  min-width: 0;
   max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-badge { padding: 0 3px; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-badge { padding: 0 4px; }
 .chu-card-status-peek .chu-status { padding: 2px 6px; font-size: 11px; gap: 2px 8px; }
 .chu-card-status-expanded { margin: 6px 0; }
 .chu-turn-summary-host { position: static; width: 100%; max-width: 100%; margin: 0 0 8px; }
 #ttLogDrawer[data-log-tab="history"] .chu-turn-summary-host { display: none; }
 .chu-turn-summary-host:empty { display: none; }
 .chu-turn-summary-host .chu-turn-summary-body { max-height: 40vh; overflow-y: auto; overflow-x: hidden; }
-.chu-card-status-peek[hidden] { display: none; }
+.chu-card-status-peek[hidden],
+.chu-card-status-host:empty,
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek[hidden],
+.tt-unit-sheet:not(.expanded) .chu-card-status-host.chu-card-status-peek:empty { display: none; }
 
 .chu-turn-row[data-turn-engine-line="1"] strong { display: inline; }

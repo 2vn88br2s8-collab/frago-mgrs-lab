@@ -151,6 +151,28 @@ await test("Интерфейс 390×844: стили, значки, карточ�
         const visible = Boolean(host && status && !host.hidden && getComputedStyle(host).display !== "none" && getComputedStyle(status).visibility !== "hidden" && hr.width > 0 && hr.height > 0 && hr.bottom > sr.top && hr.top < sr.bottom);
         const march = host && host.querySelector('[data-march-reaction]');
         const mr = march ? march.getBoundingClientRect() : null;
+        const handle = document.querySelector('.tt-handle');
+        const grip = handle && handle.querySelector('span');
+        const handleR = handle ? handle.getBoundingClientRect() : null;
+        const gripR = grip ? grip.getBoundingClientRect() : null;
+        const name = document.querySelector('.tt-unit-name');
+        const nameR = name ? name.getBoundingClientRect() : null;
+        const items = status ? [...status.children].filter((el) => getComputedStyle(el).display !== "none") : [];
+        const overlaps = (a, b) => a && b && a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        const itemInfo = items.map((el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            text: el.textContent,
+            side: el.getAttribute('data-compact-side'),
+            font: parseFloat(getComputedStyle(el).fontSize),
+            insideHandle: Boolean(handleR && r.top >= handleR.top - 1 && r.bottom <= handleR.bottom + 1 && r.left >= handleR.left - 1 && r.right <= handleR.right + 1),
+            overlapsGrip: overlaps(r, gripR),
+            overlapsName: overlaps(r, nameR),
+            w: +r.width.toFixed(1),
+          };
+        });
+        const badge = host && host.querySelector('.chu-status-badge');
+        const br = badge ? badge.getBoundingClientRect() : null;
         return {
           height: Math.round(sr.height),
           visible,
@@ -158,10 +180,20 @@ await test("Интерфейс 390×844: стили, значки, карточ�
           marchVisible: Boolean(march && mr && mr.width > 0 && mr.height > 0 && getComputedStyle(march).visibility !== "hidden"),
           marchText: march ? march.textContent : "",
           inSheet: Boolean(host && sheet.contains(host)),
+          items: itemInfo,
+          badgeVisible: Boolean(badge && br && br.width > 0 && br.height > 0),
+          hostDisplay: host ? getComputedStyle(host).display : null,
         };
       })()`);
       assert(info.inSheet && info.visible && info.text.trim(), label + ": компактный статус виден в свёрнутой карточке: " + JSON.stringify(info));
       assert(info.height <= 96, label + ": высота свёрнутой карточки не больше 96: " + JSON.stringify(info));
+      assert(info.items.length > 0 && info.items.length <= 2, label + ": на ручке не больше двух коротких пунктов: " + JSON.stringify(info.items));
+      for (const item of info.items) {
+        assert(item.font >= 10, label + ": шрифт компактного статуса не меньше 10px: " + JSON.stringify(item));
+        assert(item.insideHandle, label + ": пункт остаётся в строке ручки: " + JSON.stringify(item));
+        assert(!item.overlapsGrip, label + ": пункт не перекрывает ручку: " + JSON.stringify(item));
+        assert(!item.overlapsName, label + ": пункт не перекрывает название: " + JSON.stringify(item));
+      }
       return info;
     };
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(false)`);
@@ -170,7 +202,7 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(true)`);
     await sleep(200);
     assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="expanded"]'); return Boolean(h && !h.hidden && h.querySelector('[data-combat-status="expanded"]')); })()`), "развёрнутый блок в раскрытой карточке");
-    assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="compact"]'); return !h || h.hidden || getComputedStyle(h).display === "none"; })()`), "компактный блок скрыт в раскрытой карточке");
+    assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="compact"]'); return Boolean(h && h.hidden && getComputedStyle(h).display === "none"); })()`), "скрытый компактный блок имеет display:none");
     assert(await ev(`(() => { const h = document.querySelector('[data-combat-status-host="expanded"]'); const pg = h && h.closest(".tt-sheet-page"); return Boolean(pg && pg === document.querySelector(".tt-sheet-page")); })()`), "развёрнутый блок в начале страницы «Состояние»");
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(false)`);
     await sleep(200);
@@ -192,7 +224,20 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     await sleep(150);
     const haltedFit = await collapsedFit("остановка");
     assert(haltedFit.text.includes("остановлен"), "компактный статус остановки виден: " + JSON.stringify(haltedFit));
+    assert(haltedFit.badgeVisible, "значок остановки виден на ручке: " + JSON.stringify(haltedFit));
     assert(haltedFit.marchVisible && haltedFit.marchText.includes("При контакте:"), "реакция марша видна вместе со статусом остановки: " + JSON.stringify(haltedFit));
+    await ev(`(() => {
+      const app = window.__MGRS_APP__;
+      const u = app.state.units.find((x) => x.id === ${JSON.stringify(own)});
+      u.haltedBySop = "контакт с противником";
+      u.holdFire = true;
+      app.toggleSheetExpanded(false);
+      app.renderAll();
+    })()`);
+    await sleep(150);
+    const bothFit = await collapsedFit("остановка и отказ от огня");
+    assert(bothFit.badgeVisible, "значок виден при остановке и отказе от огня: " + JSON.stringify(bothFit));
+    assert(bothFit.marchVisible && bothFit.marchText.includes("При контакте:"), "реакция марша видна при остановке и отказе от огня: " + JSON.stringify(bothFit));
 
     await ev(`window.__MGRS_APP__.toggleSheetExpanded(true)`);
     await sleep(200);
