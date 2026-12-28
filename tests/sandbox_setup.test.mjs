@@ -7,6 +7,8 @@ import * as Q from "../src/quick_battle.js";
 import { createSoldier } from "../src/soldier_model.js";
 import { createRng } from "../src/rng.js";
 import crypto from "node:crypto";
+import { createGameState } from "../src/turn_engine.js";
+import { requestFireMission, createFireSupportState } from "../src/fire_support.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0;
@@ -442,6 +444,60 @@ test("12. Пользовательские штаты: поставщик, ме�
   } finally {
     Q.setCustomStructureProvider(null);
   }
+});
+
+test("13. Батареи Полигона: список заменяется целиком, у каждой есть assetId, заявка на огонь выполняется", () => {
+  const sc = Q.buildSandboxScenario(Q.createDefaultSandboxSetup(), { personnelFactory: createPersonnelGenerator });
+  const expectedIds = sc.batteries.map((b) => b.id).sort();
+  assert.ok(expectedIds.length >= 2);
+
+  const checkBatteries = (state, label) => {
+    const bs = state.fireSupport.batteries;
+    assert.deepEqual(bs.map((b) => b.id).sort(), expectedIds, label + ": остались только батареи сценария");
+    for (const b of bs) {
+      const src = sc.batteries.find((x) => x.id === b.id);
+      assert.ok(b.assetId, label + ": " + b.id + " без assetId");
+      assert.equal(b.cooldownRemaining, 0, label + ": cooldownRemaining");
+      assert.ok(b.position && Number.isFinite(b.position.easting) && Number.isFinite(b.position.northing), label + ": позиция в сетке");
+      assert.equal(b.faction, "zsu");
+      assert.equal(b.tubes, src.tubes);
+      assert.equal(b.sourceUnitId, src.sourceUnitId);
+      assert.equal(b.sourceWeaponId, src.sourceWeaponId);
+    }
+    for (const side of ["zsu", "rf"]) {
+      const b = bs.find((x) => x.side === side);
+      const target = { lat: b.position.lat + 0.008, lon: b.position.lon };
+      const res = requestFireMission(state.fireSupport, { side, batteryId: b.id, target });
+      assert.equal(res.ok, true, label + ": заявка " + side + " — " + (res.reason || ""));
+    }
+  };
+
+  // Живое состояние с чужой батареей.
+  const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  gs.fireSupport.batteries.push({ id: "foreign_1", side: "zsu", assetId: "mortar_82" });
+  Q.applySandboxScenarioToState(gs, sc);
+  checkBatteries(gs, "живое состояние");
+
+  // Состояние без огневой поддержки и с неполной огневой поддержкой.
+  const bare = { units: JSON.parse(JSON.stringify(sc.units)), seed: 7, turn: 1, turnDurationMin: 5 };
+  Q.applySandboxScenarioToState(bare, sc);
+  assert.equal(bare.fireSupport.kind, "mgrs_fire_support");
+  assert.equal(bare.fireSupport.seed, sc.seed);
+  assert.equal(bare.fireSupport.turnMinutes, 5);
+  checkBatteries(bare, "без огневой поддержки");
+
+  const partial = { units: JSON.parse(JSON.stringify(sc.units)), turn: 1, turnDurationMin: 10, fireSupport: { batteries: [{ id: "foreign_2", side: "rf" }] } };
+  Q.applySandboxScenarioToState(partial, sc);
+  assert.equal(partial.fireSupport.kind, "mgrs_fire_support");
+  checkBatteries(partial, "неполная огневая поддержка");
+
+  // Полная огневая поддержка сохраняется, меняется только список батарей.
+  const full = { units: [], turn: 1, turnDurationMin: 10, fireSupport: createFireSupportState({ seed: 99, turnMinutes: 10 }) };
+  full.fireSupport.wind = { directionDeg: 45, speedMs: 2 };
+  Q.applySandboxScenarioToState(full, sc);
+  assert.equal(full.fireSupport.seed, 99);
+  assert.equal(full.fireSupport.wind.directionDeg, 45);
+  checkBatteries(full, "полная огневая поддержка");
 });
 
 console.log(`sandbox_setup: ${passed} passed, ${failed} failed`);

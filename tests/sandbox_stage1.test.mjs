@@ -16,7 +16,7 @@ import * as AI from "../src/ai_commander.js";
 import { buildIntelViewForSide } from "../src/fow_istar.js";
 import { createSoldier } from "../src/soldier_model.js";
 import { createRng } from "../src/rng.js";
-import { distanceMeters } from "../src/mgrs.js";
+import { distanceMeters, mgrsToLatLon, offsetMeters } from "../src/mgrs.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TURNS = 12;
@@ -80,6 +80,142 @@ function aiAcceptsTask() {
   return /options\??\.task\b/.test(src);
 }
 
+
+// Независимый пересчёт итога по условиям победы из настройки (setup.victory), без evaluateSandboxVictory.
+// Геометрия районов и рубежей берётся из сценария (areas/lines), построенного из той же настройки.
+function indPos(u) {
+  const p = u.position ?? u.mgrs;
+  if (!p) return null;
+  if (typeof p === "string") return mgrsToLatLon(p);
+  if (Number.isFinite(p.lat) && Number.isFinite(p.lon)) return { lat: p.lat, lon: p.lon };
+  if (typeof p.mgrs === "string") return mgrsToLatLon(p.mgrs);
+  return null;
+}
+function indLatLon(p) {
+  if (typeof p === "string") return mgrsToLatLon(p);
+  if (p && typeof p.mgrs === "string" && !Number.isFinite(p.lat)) return mgrsToLatLon(p.mgrs);
+  return { lat: p.lat, lon: p.lon };
+}
+function indAlive(u) { return !!u && u.alive !== false && u.destroyed !== true; }
+function indCapable(u) { return indAlive(u) && u.moraleState !== "incapable" && u.moraleState !== "withdrawing"; }
+function indContests(u) { return indCapable(u) && u.moraleState !== "suppressed" && !(typeof u.suppression === "number" && u.suppression >= 40); }
+function indLiveSoldiers(u) {
+  return (u.soldiers || []).filter((x) => x && x.alive !== false && x.status !== "killed" && !(x.medical && x.medical.deceased)).length;
+}
+function indHeadcount(u, aliveOnly) {
+  if (Array.isArray(u.soldiers) && u.soldiers.length) return aliveOnly ? indLiveSoldiers(u) : u.soldiers.length;
+  return Number.isFinite(u.personnelCount) ? u.personnelCount : 0;
+}
+function indLossFraction(state, side) {
+  const initUnits = (state.initialUnitsSnapshot && state.initialUnitsSnapshot.length) ? state.initialUnitsSnapshot : (state.initialUnits || []);
+  const init = initUnits.filter((u) => u && u.side === side).reduce((a, u) => a + indHeadcount(u, false), 0);
+  if (!(init > 0)) return 0;
+  const cur = (state.units || []).filter((u) => u && u.side === side && indAlive(u)).reduce((a, u) => a + indHeadcount(u, true), 0);
+  return Math.min(1, Math.max(0, (init - cur) / init));
+}
+function indAreaController(area, units) {
+  const c = indLatLon(area.center);
+  let zsu = 0, rf = 0;
+  for (const u of units || []) {
+    if (!indContests(u)) continue;
+    const p = indPos(u);
+    if (!p || distanceMeters(p, c) > area.radiusM + 1e-6) continue;
+    if (u.side === "zsu") zsu++;
+    else if (u.side === "rf") rf++;
+  }
+  if (zsu > 0 && rf === 0) return "zsu";
+  if (rf > 0 && zsu === 0) return "rf";
+  if (zsu > 0 && rf > 0) return "contested";
+  return null;
+}
+// Плоские координаты относительно опорной точки, м.
+function indXY(p, ref) {
+  const north = distanceMeters(ref, { lat: p.lat, lon: ref.lon }) * (p.lat >= ref.lat ? 1 : -1);
+  const east = distanceMeters(ref, { lat: ref.lat, lon: p.lon }) * (p.lon >= ref.lon ? 1 : -1);
+  return { x: east, y: north };
+}
+function indSegDist(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+function indSideOfLine(p, pts) {
+  const a = pts[0], b = pts[pts.length - 1];
+  const cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+  return cross > 0 ? 1 : cross < 0 ? -1 : 0;
+}
+
+export function createIndependentVictoryTracker() {
+  return { lastTurn: null, hold: {} };
+}
+
+/** Итог по условиям из настройки: { status, winner, code }. tracker хранит серии удержания между ходами. */
+export function independentVictoryOutcome(setupVictory, scenario, state, tracker) {
+  const turn = state.turn || 1;
+  const units = state.units || [];
+  const maxTurns = Math.max(1, Number(setupVictory.maxTurns) || 20);
+  const combine = setupVictory.combine === "all" ? "all" : "any";
+  const newTurn = tracker.lastTurn !== turn;
+  const met = [];
+  for (const c of setupVictory.conditions || []) {
+    const side = c.side;
+    const other = side === "zsu" ? "rf" : "zsu";
+    const key = String(c.id ?? (c.side + "_" + c.type));
+    let ok = false;
+    if (c.type === "hold_area") {
+      const area = (scenario.sandboxVictory.areas || []).find((a) => a.id === c.areaId);
+      const ctrl = area ? indAreaController(area, units) : null;
+      const need = Math.max(1, Number(c.holdTurns) || 1);
+      const h = tracker.hold[key] || { streak: 0 };
+      if (newTurn) h.streak = ctrl === side ? h.streak + 1 : 0;
+      tracker.hold[key] = h;
+      ok = c.untilEnd ? (turn >= maxTurns && ctrl !== other && ctrl !== "contested") : h.streak >= need;
+    } else if (c.type === "losses") {
+      const target = c.target === "own" ? side : other;
+      const thr = Number.isFinite(c.maxLossFraction) ? c.maxLossFraction : 0.4;
+      ok = indLossFraction(state, target) + 1e-9 >= thr;
+    } else if (c.type === "reach_line") {
+      const line = (scenario.sandboxVictory.lines || []).find((l) => l.id === c.lineId);
+      const own = units.filter((u) => u && u.side === side && indCapable(u));
+      let reached = 0;
+      if (line && Array.isArray(line.points) && line.points.length >= 2) {
+        const ref = indLatLon(line.points[0]);
+        const pts = line.points.map((q) => indXY(indLatLon(q), ref));
+        const tol = Number.isFinite(c.toleranceM) ? c.toleranceM : 150;
+        const r = line.referencePoint ? indSideOfLine(indXY(indLatLon(line.referencePoint), ref), pts) : null;
+        for (const u of own) {
+          const p0 = indPos(u);
+          if (!p0) continue;
+          const p = indXY(p0, ref);
+          let d = Infinity;
+          for (let i = 0; i < pts.length - 1; i++) d = Math.min(d, indSegDist(p, pts[i], pts[i + 1]));
+          const crossed = r !== null && r !== 0 && indSideOfLine(p, pts) === -r;
+          if (d <= tol || crossed) reached++;
+        }
+      }
+      const need = Number.isFinite(c.minFraction) ? c.minFraction : 0.5;
+      ok = own.length > 0 && reached / own.length + 1e-9 >= need;
+    }
+    met.push({ side, ok });
+  }
+  if (newTurn) tracker.lastTurn = turn;
+  const sideOk = (side) => {
+    const own = met.filter((m) => m.side === side);
+    if (!own.length) return false;
+    return combine === "all" ? own.every((m) => m.ok) : own.some((m) => m.ok);
+  };
+  const z = sideOk("zsu"), f = sideOk("rf");
+  if (z && f) return { status: "finished", winner: "draw", code: "sandbox_both_met" };
+  if (z || f) return { status: "finished", winner: z ? "zsu" : "rf", code: "sandbox_conditions_met" };
+  if (turn >= maxTurns) return { status: "finished", winner: "draw", code: "sandbox_deadline" };
+  return { status: "in_progress", winner: null, code: null };
+}
+function outcomeOfEvaluation(v) {
+  return { status: v.status, winner: v.result ? v.result.winner : null, code: v.result ? v.result.code : null };
+}
+
 const RUNS = matrix();
 
 test("1. Матрица приёмки: 8 настроек, все корректны, обе стороны под управлением ИИ", () => {
@@ -113,6 +249,111 @@ test("3. Воспроизводимость генерации: одинаков
   }
 });
 
+
+// Выполняется всегда, даже пока боевые прогоны PENDING: независимый пересчёт сверяется с evaluateSandboxVictory
+// на искусственных состояниях, где исход известен заранее.
+test("3а. Независимый пересчёт условий победы из настройки на искусственных состояниях", () => {
+  const mk = (victory, extra = {}) => {
+    const setup = Q.createDefaultSandboxSetup({ victory: { maxTurns: 6, ...victory }, ...extra });
+    const sc = Q.buildSandboxScenario(setup, { personnelFactory: createPersonnelGenerator });
+    const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+    Q.applySandboxScenarioToState(gs, sc);
+    return { setup, sc, gs, tracker: createIndependentVictoryTracker() };
+  };
+  const step = (m, turn) => {
+    m.gs.turn = turn;
+    const v = evaluateSandboxVictory(m.gs);
+    const ind = independentVictoryOutcome(m.setup.victory, m.sc, m.gs, m.tracker);
+    assert.deepEqual(outcomeOfEvaluation(v), ind, "ход " + turn);
+    return ind;
+  };
+  const areaCenter = (sc) => mgrsToLatLon(sc.sandboxVictory.areas[0].center);
+  const moveSide = (gs, side, pos) => { for (const u of gs.units) if (u.side === side) u.position = { lat: pos.lat, lon: pos.lon }; };
+  const moveAway = (gs, side) => { for (const u of gs.units) if (u.side === side) u.position = offsetMeters(u.position, 20000, 20000); };
+  const kill = (gs, side, frac) => {
+    const us = gs.units.filter((u) => u.side === side);
+    let need = Math.ceil(us.reduce((a, u) => a + u.soldiers.length, 0) * frac);
+    for (const u of us) for (const x of u.soldiers) { if (need <= 0) return; if (x.alive === false) continue; x.alive = false; need--; }
+  };
+  const holdBoth = [
+    { id: "v_def_hold", side: "zsu", type: "hold_area", areaId: "obj_main", untilEnd: true },
+    { id: "v_atk_hold", side: "rf", type: "hold_area", areaId: "obj_main", holdTurns: 2 },
+  ];
+
+  // Наступающий (rf) удерживает район два хода подряд.
+  {
+    const m = mk({ conditions: holdBoth });
+    const c = areaCenter(m.sc);
+    moveAway(m.gs, "zsu");
+    moveSide(m.gs, "rf", c);
+    assert.equal(step(m, 1).status, "in_progress");
+    step(m, 1); // повторная оценка в том же ходу не должна увеличивать серию
+    const r = step(m, 2);
+    assert.deepEqual(r, { status: "finished", winner: "rf", code: "sandbox_conditions_met" });
+  }
+  // Серия прерывается: один ход в районе, затем выход, затем снова — победы нет.
+  {
+    const m = mk({ conditions: holdBoth });
+    const c = areaCenter(m.sc);
+    moveAway(m.gs, "zsu");
+    moveSide(m.gs, "rf", c);
+    step(m, 1);
+    moveAway(m.gs, "rf");
+    assert.equal(step(m, 2).status, "in_progress");
+    moveSide(m.gs, "rf", c);
+    assert.equal(step(m, 3).status, "in_progress");
+  }
+  // Оборона (untilEnd): к сроку район у противника — оборона не выполнила условие, ничья по сроку.
+  {
+    const m = mk({ conditions: holdBoth });
+    moveAway(m.gs, "zsu");
+    moveSide(m.gs, "rf", areaCenter(m.sc));
+    for (let t = 1; t < 6; t++) step(m, t);
+    // rf выполнит удержание раньше срока; проверяем только оборону отдельным условием ниже.
+  }
+  {
+    const m = mk({ conditions: [holdBoth[0]] });
+    moveAway(m.gs, "zsu");
+    moveSide(m.gs, "rf", areaCenter(m.sc));
+    for (let t = 1; t < 6; t++) assert.equal(step(m, t).status, "in_progress");
+    assert.deepEqual(step(m, 6), { status: "finished", winner: "draw", code: "sandbox_deadline" });
+  }
+  {
+    const m = mk({ conditions: [holdBoth[0]] });
+    moveAway(m.gs, "rf");
+    moveSide(m.gs, "zsu", areaCenter(m.sc));
+    for (let t = 1; t < 6; t++) step(m, t);
+    assert.deepEqual(step(m, 6), { status: "finished", winner: "zsu", code: "sandbox_conditions_met" });
+  }
+  // Потери противника выше порога.
+  {
+    const m = mk({ conditions: [{ id: "v_loss", side: "zsu", type: "losses", target: "enemy", maxLossFraction: 0.4 }] });
+    assert.equal(step(m, 1).status, "in_progress");
+    kill(m.gs, "rf", 0.5);
+    assert.deepEqual(step(m, 2), { status: "finished", winner: "zsu", code: "sandbox_conditions_met" });
+  }
+  // Выход на рубеж.
+  {
+    const line = { id: "ln_1", nameRu: "Рубеж", points: [{ alongM: 0, acrossM: -3000 }, { alongM: 0, acrossM: 3000 }] };
+    const m = mk({ conditions: [{ id: "v_line", side: "rf", type: "reach_line", lineId: "ln_1", minFraction: 0.5 }], }, { lines: [line] });
+    assert.ok(m.sc.sandboxVictory.lines.length === 1, "рубеж построен");
+    assert.equal(step(m, 1).status, "in_progress");
+    const lp = indLatLon(m.sc.sandboxVictory.lines[0].points[0]);
+    moveSide(m.gs, "rf", lp);
+    assert.deepEqual(step(m, 2), { status: "finished", winner: "rf", code: "sandbox_conditions_met" });
+  }
+  // Обе стороны выполнили условия — ничья.
+  {
+    const m = mk({ conditions: [
+      { id: "v_loss_z", side: "zsu", type: "losses", target: "enemy", maxLossFraction: 0.4 },
+      { id: "v_loss_r", side: "rf", type: "losses", target: "enemy", maxLossFraction: 0.4 },
+    ] });
+    kill(m.gs, "rf", 0.5);
+    kill(m.gs, "zsu", 0.5);
+    assert.deepEqual(step(m, 1), { status: "finished", winner: "draw", code: "sandbox_both_met" });
+  }
+});
+
 // Боевые прогоны дороги (замер: ход батальона на батальон — десятки секунд), поэтому по умолчанию
 // они не запускаются. Полная приёмка: SANDBOX_STAGE1_BATTLES=1 node tests/sandbox_stage1.test.mjs.
 // Защита от зависания: если один ход дольше TURN_LIMIT_MS, прогоны прекращаются и помечаются PENDING.
@@ -143,6 +384,8 @@ function runBattle(setup) {
   const aiOrders = [];
   let fireSeen = false;
   let victory = null;
+  const tracker = createIndependentVictoryTracker();
+  let independent = null;
   for (let t = 0; t < TURNS; t++) {
     const t0 = performance.now();
     const rep = resolveTurn(gs, { returnFire: true });
@@ -158,9 +401,10 @@ function runBattle(setup) {
       for (const o of plan.orders || []) aiOrders.push({ side, turn: gs.turn, fireTargetId: o.fireTargetId ?? null, known: o.fireTargetId ? known.has(o.fireTargetId) : true });
     }
     victory = evaluateSandboxVictory(gs);
+    independent = independentVictoryOutcome(setup.victory, sc, gs, tracker);
     if (victory.status === "finished") break;
   }
-  return { gs, sc, startDist, turnMs, aiOrders, fireSeen, victory, area, snapshot: JSON.stringify(serializeGameState(gs)) };
+  return { gs, sc, startDist, turnMs, aiOrders, fireSeen, victory, independent, area, snapshot: JSON.stringify(serializeGameState(gs)) };
 }
 
 if (!depsOk) {
@@ -202,10 +446,9 @@ if (!depsOk) {
   test("7. ИИ стреляет только по контактам своей разведки", () => {
     for (const r of results) for (const o of r.res.aiOrders) assert.ok(o.known, r.id + " цель вне разведданных: " + o.fireTargetId);
   });
-  test("8. Итог боя совпадает с условиями победы из настройки", () => {
+  test("8. Итог боя совпадает с условиями победы из настройки, пересчитанными независимо", () => {
     for (const r of results) {
-      const v = evaluateSandboxVictory(r.res.gs);
-      assert.deepEqual(v.result, r.res.victory.result, r.id);
+      assert.deepEqual(outcomeOfEvaluation(r.res.victory), r.res.independent, r.id);
     }
   });
   const all = results.flatMap((r) => r.res.turnMs).sort((a, b) => a - b);

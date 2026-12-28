@@ -21,6 +21,7 @@ import {
 } from "./soldier_model.js";
 import { createMdmpPlan, MDMP_POSTURES } from "./mdmp_campaign.js";
 import { buildDoctrineBattleConfig, createAoCircle } from "./victory.js";
+import { addBattery, createFireSupportState } from "./fire_support.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
 import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
@@ -2357,12 +2358,33 @@ export function applySandboxScenarioToState(state, scenario) {
     }
   }
 
-  // Батареи обеих сторон из структуры (миномёты).
-  if (!state.fireSupport || typeof state.fireSupport !== "object") state.fireSupport = { batteries: [] };
-  if (!Array.isArray(state.fireSupport.batteries)) state.fireSupport.batteries = [];
-  const ids = new Set((scenario.batteries || []).map((b) => b.id));
-  state.fireSupport.batteries = state.fireSupport.batteries.filter((b) => !ids.has(b.id) && !(b && /^quick_default_/.test(String(b.id))));
-  for (const b of scenario.batteries || []) state.fireSupport.batteries.push(clone(b));
+  // Батареи обеих сторон из структуры (миномёты): список заменяется целиком батареями сценария.
+  // Каждая батарея добавляется через addBattery, чтобы получить assetId, cooldownRemaining и позицию в сетке.
+  const fs = state.fireSupport;
+  const fsComplete = fs && typeof fs === "object" && Array.isArray(fs.batteries) && Array.isArray(fs.missions) && fs.rng !== undefined;
+  if (!fsComplete) {
+    state.fireSupport = createFireSupportState({
+      seed: Number.isFinite(scenario.seed) ? scenario.seed : (Number.isFinite(state.seed) ? state.seed : 1),
+      turn: Math.max(0, (Number.isFinite(state.turn) ? state.turn : 1) - 1),
+      turnMinutes: Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : undefined,
+    });
+  }
+  state.fireSupport.batteries = [];
+  for (const b of scenario.batteries || []) {
+    addBattery(state.fireSupport, {
+      id: b.id,
+      side: b.side,
+      asset: b.asset ?? b.assetId,
+      nameRu: b.nameRu,
+      position: clone(b.position),
+      ...(b.ammo ? { ammo: clone(b.ammo) } : {}),
+    });
+    const added = state.fireSupport.batteries[state.fireSupport.batteries.length - 1];
+    added.faction = b.faction ?? "zsu";
+    if (b.tubes !== undefined) added.tubes = b.tubes;
+    if (b.sourceUnitId !== undefined) added.sourceUnitId = b.sourceUnitId;
+    if (b.sourceWeaponId !== undefined) added.sourceWeaponId = b.sourceWeaponId;
+  }
   state.sandboxBatteries = clone(scenario.batteries || []);
   return state;
 }
