@@ -38,6 +38,7 @@
 <link rel="stylesheet" href="ui/radial_menu.css?v=20261228-r2">
 <link rel="stylesheet" href="ui/tactical_tablet.css?v=20261228-r2">
 <link rel="stylesheet" href="ui/mgrs_coa_istar_ui.css?v=20261228-r2">
+<link rel="stylesheet" href="ui/mgrs_menu_mdmp.css?v=20261228-r2">
 </head>
 <body class="tactical-tablet-ui in-battle">
 <canvas id="map"></canvas>
@@ -121,7 +122,7 @@
 
   <div class="tt-unit-cycler" id="ttUnitCycler" data-tt="cycler" role="group" aria-label="Циклер подразделений ЗСУ">
     <button type="button" class="tt-cycler-btn" data-tt="cyclePrev" aria-label="Предыдущий отряд ЗСУ" title="Предыдущий отряд">‹</button>
-    <span class="tt-cycler-label" data-tt="cycleLabel">1/3 · 1-е отд.</span>
+    <button type="button" class="tt-cycler-label" data-tt="cycleLabel" aria-haspopup="listbox" aria-expanded="false" aria-controls="ttUnitCyclerList" title="Список отрядов">1/3 · 1-е отд.</button>
     <button type="button" class="tt-cycler-btn" data-tt="cycleNext" aria-label="Следующий отряд ЗСУ" title="Следующий отряд">›</button>
   </div>
 
@@ -160,6 +161,8 @@
 
   <div class="tt-empty-hint" data-tt="empty" hidden>Отряд не выбран · коснитесь знака на карте</div>
 </div>
+
+<div id="ttUnitCyclerList" class="tt-cycler-list" role="listbox" aria-label="Список отрядов" hidden></div>
 
 <div id="unitStackPicker" class="unit-stack-picker" hidden role="listbox" aria-label="Выбор отряда"></div>
 

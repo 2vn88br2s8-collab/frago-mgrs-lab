@@ -1770,6 +1770,8 @@ async function verifyViewport(label, width, height) {
       const from = { x: Math.max(10, target.x - 120), y: Math.max(80, target.y - 160) };
       const a = app.mapLayer.screenToWorld(from.x, from.y);
       const b = app.mapLayer.screenToWorld(target.x, target.y);
+      // Плавающие бейджи показываются только для активного выбранного отряда.
+      if (!app.state.selectedUnitId) { const fu = (app.state.units || []).find((u) => u && app.isPlayerControllable(u.id)) || (app.state.units || [])[0]; if (fu) app.selectUnit(fu.id); }
       app.mapLayer.setLosRay({ from: a, to: b, clear: true });
       app.mapLayer.render(app.state);
       await sleep(80);

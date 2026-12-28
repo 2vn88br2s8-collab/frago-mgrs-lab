@@ -19,6 +19,8 @@ import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPA
 import { drawEngineeringOnCanvas, drawEngineeringCoverIndicators } from "../src/engineering_viz.js";
 import { getEngineeringView } from "../src/engineering.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
+import { drawCasevacOverlay } from "./mgrs_casevac_overlay.js";
+import { drawCoaFscmOverlay, drawIstarOverlay } from "./mgrs_coa_istar_overlay.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -437,6 +439,11 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let height = 0;
   let dpr = 1;
   let lastState = { units: [], selectedUnitId: null };
+  // Раунд 2: нативные оверлеи CASEVAC / COA-FSCM / ISTAR (задаются через setCasevacState / setCoaState / setIstarState).
+  let casevacOverlayState = null;
+  let coaOverlayState = null;
+  let istarOverlayState = null;
+  const round2DrawStats = { coa: null, istar: null, casevac: null };
   let topoProvider = normalizeBasemapProvider(opts.topoProvider) || "opentopomap";
   let destroyed = false;
 
@@ -1302,7 +1309,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     if (!layerFlags.routes) return;
     if (routeRequest) drawSceneObstacles(routeRequest);
     if (!Array.isArray(activeRoute) || activeRoute.length === 0) {
-      if (routeResult && routeResult.found === false) drawBadge(routeBadgeLines(), 10, 22, ROUTE_COLORS.obstacle);
+      if (routeResult && routeResult.found === false) pendingFloatingBadges.push({ lines: routeBadgeLines().slice(0, 1), accent: ROUTE_COLORS.obstacle, kind: "route" });
       return;
     }
     const pts = activeRoute.map((p) => worldToScreen(p.lat, p.lon));
@@ -1382,29 +1389,14 @@ export function createMgrsMapLayer(canvas, options = {}) {
     // Стрелки направления поверх линии и маркеров.
     if (pts.length >= 2 && !splitDrawn) drawRouteArrows(pts, sideColor);
     if (pts.length >= 2 && activeRouteMeta && activeRouteMeta.etaLabel) {
-      const sg = pts[pts.length - 1];
       const lbl = activeRouteMeta.modeLabel
         ? activeRouteMeta.modeLabel + " · " + activeRouteMeta.etaLabel
         : activeRouteMeta.etaLabel;
-      ctx.font = "700 11px system-ui, -apple-system, sans-serif";
-      const tw = ctx.measureText(lbl).width;
-      const bx = Math.max(8, Math.min(width - tw - 18, sg.x + 10));
-      const by = Math.max(76, Math.min(height - 30, sg.y - 22));
-      ctx.fillStyle = "rgba(11, 17, 26, 0.92)";
-      ctx.strokeStyle = sideColor;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.rect(bx, by, tw + 12, 20);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = "#e6edf3";
-      ctx.fillText(lbl, bx + 6, by + 14);
+      pendingFloatingBadges.push({ lines: [lbl], accent: sideColor, kind: "speed" });
     }
     ctx.restore();
 
-    const anchorIdx = Math.floor(pts.length / 2);
-    const a = pts[anchorIdx];
-    drawBadge(routeBadgeLines(), a.x + 12, a.y - 40, color);
+    pendingFloatingBadges.push({ lines: routeBadgeLines().slice(0, 3), accent: color, kind: "route" });
   }
 
   /**
@@ -1654,8 +1646,58 @@ export function createMgrsMapLayer(canvas, options = {}) {
       const why = info.forestBlocked ? "лес" : info.blockingType;
       lines.push("видно " + Math.round((info.visibleFraction || 0) * 100) + "% силуэта" + (why ? " · преграда: " + why : ""));
     }
-    const mid = info.clear || !info.block ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : worldToScreen(info.block.lat, info.block.lon);
-    drawBadge(lines, mid.x + 12, mid.y + 10, info.clear ? LOS_COLORS.visible : LOS_COLORS.blocked, true);
+    pendingFloatingBadges.push({ lines: lines.slice(0, 2), accent: info.clear ? LOS_COLORS.visible : LOS_COLORS.blocked, kind: "los" });
+  }
+
+  // Плавающие бейджи маршрута / скорости / LOS: только для активного выбранного отряда,
+  // компактно и стопкой над знаком отряда, без наложений друг на друга и на знак.
+  let pendingFloatingBadges = [];
+  let floatingBadgeRects = [];
+
+  function selectedUnitScreenPoint() {
+    const id = lastState && lastState.selectedUnitId;
+    if (!id || !Array.isArray(lastState.units)) return null;
+    const u = lastState.units.find((x) => x && x.id === id);
+    if (!u || !u.position || !isFiniteNum(u.position.lat) || !isFiniteNum(u.position.lon)) return null;
+    const pt = worldToScreen(u.position.lat, u.position.lon);
+    return pt && Number.isFinite(pt.x) && Number.isFinite(pt.y) ? pt : null;
+  }
+
+  function drawFloatingBadgeStack() {
+    const pending = pendingFloatingBadges;
+    pendingFloatingBadges = [];
+    floatingBadgeRects = [];
+    lastLosBadgeRect = null;
+    if (!pending.length) return;
+    let anchor = selectedUnitScreenPoint();
+    // Без выбранного отряда (например, плановый маршрут инструмента маршрутизации) — стопка у начала маршрута.
+    if (!anchor && Array.isArray(activeRoute) && activeRoute.length) {
+      const s0 = worldToScreen(activeRoute[0].lat, activeRoute[0].lon);
+      if (s0 && Number.isFinite(s0.x) && Number.isFinite(s0.y)) anchor = s0;
+    }
+    if (!anchor) anchor = { x: width / 2, y: height / 2 };
+    const symHalf = clamp(Math.round(36 + (zoom - 13) * 2), 34, 46) * 0.5;
+    const gap = 6;
+    const topLimit = 4;
+    const measured = pending.map((b) => {
+      ctx.save();
+      ctx.font = "600 11px system-ui, -apple-system, sans-serif";
+      let tw = 0;
+      for (const l of b.lines) tw = Math.max(tw, ctx.measureText(l).width);
+      ctx.restore();
+      return { ...b, w: tw + 14, h: b.lines.length * 15 + 8 };
+    });
+    const totalH = measured.reduce((acc, b) => acc + b.h, 0) + gap * (measured.length - 1);
+    let bottom = anchor.y - symHalf - 10; // нижний край стопки выше знака
+    if (bottom - totalH < topLimit) bottom = Math.min(height - 4, anchor.y + symHalf + 10 + totalH); // нет места сверху — под знак
+    for (let i = measured.length - 1; i >= 0; i--) {
+      const b = measured[i];
+      const by = bottom - b.h;
+      const bx = clamp(anchor.x - b.w / 2, 4, Math.max(4, width - b.w - 4));
+      drawBadge(b.lines, bx, by, b.accent, b.kind === "los");
+      floatingBadgeRects.push({ kind: b.kind, x: bx, y: by, w: b.w, h: b.h });
+      bottom = by - gap;
+    }
   }
 
   function drawLosRays() {
@@ -2375,8 +2417,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawBuildings3d(lastState);
     drawSensorOverlays(lastState);
     drawFireSupportAndEngineering(lastState);
+    pendingFloatingBadges = [];
     drawRoute();
     drawLosRays();
+    drawFloatingBadgeStack();
     drawFusedContacts(lastState);
     drawTacticalUnderUnits();
 
@@ -2389,8 +2433,20 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     drawEngineeringCoverLayer(lastState);
     if (layerFlags.units) drawUnitLinkBadges(lastState);
+    drawRound2Overlays(lastState);
     drawRulerLayer();
     ctx.restore();
+  }
+
+  function drawRound2Overlays(st) {
+    const view = getViewport();
+    const coa = coaOverlayState ?? (st && st.coaPlan) ?? null;
+    const istar = istarOverlayState ?? (st && st.istarUi) ?? null;
+    const cv = casevacOverlayState ?? (st && st.casevac) ?? null;
+    round2DrawStats.coa = null; round2DrawStats.istar = null; round2DrawStats.casevac = null;
+    try { if (coa) round2DrawStats.coa = drawCoaFscmOverlay(ctx, view, coa); } catch { /* оверлей не должен ломать карту */ }
+    try { if (istar) round2DrawStats.istar = drawIstarOverlay(ctx, view, istar); } catch { /* оверлей не должен ломать карту */ }
+    try { if (cv) round2DrawStats.casevac = drawCasevacOverlay(ctx, view, cv); } catch { /* оверлей не должен ломать карту */ }
   }
 
   // Блок 3B: бейджи NOCOMM (с причиной) и NOGNSS справа от знака подразделения.
@@ -2733,6 +2789,14 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setLosRays,
     getLosRay() { return losRay; },
     analyzeLosRay,
+    setCasevacState(next) { casevacOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
+    getCasevacState() { return casevacOverlayState; },
+    setCoaState(next) { coaOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
+    getCoaState() { return coaOverlayState; },
+    setIstarState(next) { istarOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
+    getIstarState() { return istarOverlayState; },
+    getFloatingBadgeRects() { return floatingBadgeRects.map((r) => ({ ...r })); },
+    getRound2DrawStats() { return { coa: round2DrawStats.coa, istar: round2DrawStats.istar, casevac: round2DrawStats.casevac }; },
     getViewport,
     getVisibleUnits() { return visibleUnitsOf(lastState); },
     distanceBetween(a, b) { return distanceMeters(a, b); },

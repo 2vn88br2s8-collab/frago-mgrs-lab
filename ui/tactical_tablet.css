@@ -2686,3 +2686,395 @@ body.tactical-tablet-ui.in-battle #info { z-index: 34 !important; }
 .tp-modal .tp-card, .tt-aar-modal .tt-aar-card, .tt-qb-modal .tt-qb-card, #ttLogDrawer {
   min-height: 0;
 }
+
+/* ===== iPhone QA: запрет системного выделения текста (кроме полей ввода) ===== */
+html, body,
+body.tactical-tablet-ui,
+body.tactical-tablet-ui .tt-root,
+body.tactical-tablet-ui .tt-root *,
+#map, canvas,
+.tt-unit-cycler, .unit-stack-picker, .unit-stack-picker *,
+#radialPromptPill, #radialPromptPill *, .tp-hint, .tp-hint *,
+#radialMenuHost, #radialMenuHost *,
+.tt-drawer, .tt-drawer *, .tp-modal, .tp-modal *, .tt-qb-modal, .tt-qb-modal *,
+.tt-aar-modal, .tt-aar-modal *, .tt-preturn-modal, .tt-preturn-modal *,
+.mci-panel, .mci-panel *, .mmd-overlay, .mmd-overlay *,
+button, label, .tt-btn {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+body.tactical-tablet-ui input,
+body.tactical-tablet-ui textarea,
+body.tactical-tablet-ui [contenteditable="true"],
+input, textarea, [contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+/* ===== Верхние плашки строго под шапкой HUD и вырезом iPhone ===== */
+body.tactical-tablet-ui #radialPromptPill,
+body.tactical-tablet-ui .tp-hint,
+#radialPromptPill,
+.tp-hint {
+  top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, env(safe-area-inset-top, 0px)) + 8px) !important;
+}
+
+/* ===== Циклер: зазор >= 8px над свёрнутой карточкой отряда ===== */
+body.tactical-tablet-ui .tt-unit-cycler,
+.tt-unit-cycler {
+  bottom: calc(var(--tt-sheet-h, 0px) + var(--tt-safe-bot, 0px) + 12px);
+}
+
+/* ===== Читаемость: «Очередь запросов» и активные кнопки слоёв ===== */
+.tp-res [data-tp="hqRequests"] .tp-res-row,
+.tp-res-list[data-tp="hqRequests"] .tp-res-row {
+  padding: 10px 12px;
+  line-height: 1.4;
+}
+.tp-res [data-tp="hqRequests"] .tp-res-row small { line-height: 1.4; }
+#ttLayersDrawer button[aria-pressed="true"],
+#ttLayersDrawer .tt-layer-row[aria-pressed="true"],
+#ttLayersDrawer .tp-seg[aria-pressed="true"],
+#ttLayersDrawer .tp-layer-row[aria-pressed="true"] {
+  padding: 10px 12px;
+  line-height: 1.4;
+}
+#ttLayersDrawer .tt-menu-entry { min-height: 48px; }
+
+/* ===== Центрированный циклер отрядов + выпадающий список ===== */
+body.tactical-tablet-ui .tt-unit-cycler,
+.tt-unit-cycler {
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(-50%);
+}
+.tt-unit-cycler.is-sheet-expanded { display: none !important; }
+button.tt-cycler-label {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  min-height: 48px;
+  min-width: 96px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.tt-cycler-list {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  pointer-events: auto;
+  width: min(300px, calc(100vw - 24px));
+  min-height: 0;
+  max-height: 45dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+  background: rgba(11, 17, 26, 0.97);
+  border: 1px solid #3b4758;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  padding: 6px;
+  box-sizing: border-box;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.tt-cycler-list[hidden] { display: none !important; }
+body.ux-overlay-open .tt-cycler-list { display: none !important; }
+.tt-cycler-list-head { font-size: 11px; color: #9aa7b5; padding: 4px 8px; text-transform: uppercase; letter-spacing: 0.04em; }
+.tt-cycler-list-row {
+  -webkit-appearance: none;
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 10px;
+  margin: 2px 0;
+  border-radius: 8px;
+  border: 1px solid #2a3340;
+  background: #162235;
+  color: #f1f5f9;
+  text-align: left;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.tt-cycler-list-row small { color: #cbd5e1; font-size: 11px; line-height: 1.4; }
+.tt-cycler-list-row.is-active { background: #2563eb; border-color: #60a5fa; color: #fff; }
+.tt-cycler-list-row.is-active small { color: #dbeafe; }
+
+/* ===== Спокойная тёмная тактическая палитра кнопок (без ярко-синих активных заливок) ===== */
+#ttLayersDrawer button,
+#ttLayersDrawer .tt-layer-row,
+#ttLayersDrawer .tp-layer-row,
+#ttLayersDrawer .tp-tool-btn,
+#ttLayersDrawer .tp-seg,
+#ttLayersDrawer .tt-qb-entry,
+#ttLayersDrawer .mci-launch,
+.tp-modal button,
+.tp-replay-bar button,
+.tt-log-tab,
+.tt-log-filters .clog-pill,
+.mci-panel button,
+.mmd-overlay .mmd-btn,
+.tt-cycler-list-row {
+  background: #151c27;
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #d7e2f1;
+}
+#ttLayersDrawer button[aria-pressed="true"],
+#ttLayersDrawer .tt-layer-row[aria-pressed="true"],
+#ttLayersDrawer .tp-seg[aria-pressed="true"],
+#ttLayersDrawer .tp-layer-row[aria-pressed="true"],
+.tp-modal button[aria-pressed="true"],
+.tp-replay-bar button[aria-pressed="true"],
+.tp-modal .tp-seg[aria-pressed="true"],
+.tp-modal .tp-rb[aria-pressed="true"],
+.tt-log-tab.is-active,
+.tt-log-filters .clog-pill.active,
+.mci-panel .mci-tab.is-active,
+.mci-panel .mci-seg-btn.is-active,
+.mci-panel button[aria-pressed="true"],
+.mmd-overlay .mmd-btn.is-active,
+.mmd-overlay .mmd-btn[aria-pressed="true"],
+.tt-cycler-list-row.is-active {
+  background: #182940;
+  background-image: linear-gradient(rgba(59, 130, 246, 0.16), rgba(59, 130, 246, 0.16));
+  border-color: #4f8ff7;
+  color: #eef5ff;
+  box-shadow: inset 3px 0 0 #4f8ff7;
+}
+#ttLayersDrawer button[aria-pressed="true"] small,
+.tp-modal button[aria-pressed="true"] small,
+.tt-cycler-list-row.is-active small { color: #dbeafe; }
+/* Аккуратный индикатор состояния активного слоя */
+#ttLayersDrawer [aria-pressed="true"] .tt-toggle { background: #4f8ff7; }
+#ttLayersDrawer [aria-pressed="true"] .tt-toggle::after { background: #eef5ff; }
+
+/* ===== Тёмное матовое стекло ===== */
+.tt-drawer,
+.tp-modal .tp-card,
+.tt-qb-modal .tt-qb-card,
+.tt-aar-modal .tt-aar-card,
+.tt-preturn-modal .tt-preturn-card,
+.mci-panel,
+.mmd-overlay .mmd-shell,
+.tt-cycler-list,
+.unit-stack-picker {
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+.tt-drawer,
+.tp-modal .tp-card,
+.tt-aar-modal .tt-aar-card,
+.tt-cycler-list {
+  background: rgba(15, 20, 28, 0.78);
+}
+.tp-modal, .tt-qb-modal, .tt-aar-modal, .tt-preturn-modal { background: rgba(2, 6, 23, 0.45); }
+
+/* ===== Плавное появление модалок и выпадающего списка отрядов ===== */
+@keyframes ttPopIn {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes ttPopInCentered {
+  from { opacity: 0; transform: translateX(-50%) scale(0.96); }
+  to { opacity: 1; transform: translateX(-50%) scale(1); }
+}
+.tp-modal:not([hidden]) .tp-card,
+.tt-qb-modal:not([hidden]) .tt-qb-card,
+.tt-aar-modal:not([hidden]) .tt-aar-card,
+.tt-preturn-modal:not([hidden]) .tt-preturn-card,
+.mci-panel:not([hidden]),
+.mmd-overlay:not([hidden]) .mmd-shell {
+  animation: ttPopIn 190ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.tt-cycler-list:not([hidden]) {
+  animation: ttPopInCentered 190ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tp-modal .tp-card, .tt-qb-modal .tt-qb-card, .tt-aar-modal .tt-aar-card, .tt-preturn-modal .tt-preturn-card,
+  .mci-panel, .mmd-overlay .mmd-shell, .tt-cycler-list { animation: none; }
+}
+.tp-modal, .tt-qb-modal, .tt-aar-modal, .tt-preturn-modal, .mmd-overlay {
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.tt-cycler-list {
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+
+/* ===== Плавающие окна с полями и размытым затемнённым фоном (эргономика окон) ===== */
+.tt-scrim {
+  background: rgba(7, 11, 18, 0.56);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+.tp-modal, .tt-qb-modal, .tt-aar-modal, .tt-preturn-modal, .mmd-overlay {
+  background: rgba(7, 11, 18, 0.56) !important;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+/* COA / ISTAR: собственный размытый фон позади панели */
+body.mci-open::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 62;
+  pointer-events: none;
+  background: rgba(7, 11, 18, 0.56);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+@media (max-width: 768px) {
+  .tt-drawer,
+  body.ux-overlay-open .tt-drawer,
+  body.ux-overlay-open .tt-drawer-log,
+  body.ux-overlay-open .tt-drawer-layers {
+    left: 18px;
+    right: 18px;
+    top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, 0px) + 18px);
+    bottom: auto;
+    max-height: calc(100dvh - var(--tt-top-h, 64px) - var(--tt-safe-top, 0px) - var(--tt-safe-bot, 0px) - 36px);
+    border-radius: 14px;
+  }
+  .tp-modal, .tt-qb-modal, .tt-aar-modal, .tt-preturn-modal {
+    align-items: center !important;
+    justify-content: center !important;
+    padding: calc(var(--tt-safe-top, 0px) + 18px) 18px calc(var(--tt-safe-bot, 0px) + 18px) !important;
+  }
+  .tp-modal .tp-card,
+  .tt-qb-modal .tt-qb-card,
+  .tt-aar-modal .tt-aar-card,
+  .tt-preturn-modal .tt-preturn-card {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: calc(100dvh - var(--tt-safe-top, 0px) - var(--tt-safe-bot, 0px) - 36px) !important;
+    border-radius: 14px !important;
+    border-bottom: 1px solid var(--tt-border, #334155) !important;
+  }
+  .mmd-overlay {
+    align-items: center;
+    justify-content: center;
+    padding: calc(var(--tt-safe-top, 0px) + 18px) 18px calc(var(--tt-safe-bot, 0px) + 18px);
+  }
+  .mmd-overlay .mmd-shell {
+    flex: 1 1 auto;
+    width: 100%;
+    max-height: 100%;
+    border: 1px solid var(--mmd-border-strong, #3a4656);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  }
+  .mci-panel {
+    left: 18px;
+    right: 18px;
+    top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, 0px) + 18px);
+    bottom: calc(var(--tt-safe-bot, 0px) + 18px);
+    border-radius: 14px;
+  }
+}
+
+/* Обратная анимация закрытия */
+@keyframes ttPopOut {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(0.96); }
+}
+@keyframes ttPopOutCentered {
+  from { opacity: 1; transform: translateX(-50%) scale(1); }
+  to { opacity: 0; transform: translateX(-50%) scale(0.96); }
+}
+.tp-modal.tt-closing .tp-card,
+.tt-qb-modal.tt-closing .tt-qb-card,
+.tt-aar-modal.tt-closing .tt-aar-card,
+.tt-preturn-modal.tt-closing .tt-preturn-card,
+.mci-panel.tt-closing,
+.mmd-overlay.tt-closing .mmd-shell,
+.tt-drawer.tt-closing {
+  animation: ttPopOut 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both !important;
+}
+.tt-cycler-list.tt-closing {
+  animation: ttPopOutCentered 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both !important;
+}
+.tt-closing-ghost { animation: none !important; }
+.tt-closing-ghost.tt-closing, .tt-closing-ghost .tt-closing { animation: ttPopOut 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both !important; }
+
+/* Развёрнутая карточка отряда: 4 горизонтальные страницы */
+.tt-unit-sheet.expanded .tt-details:has(> .tt-sheet-pages) {
+  display: flex; flex-direction: column; overflow: hidden; min-height: 0;
+}
+.tt-sheet-tabs {
+  flex: 0 0 auto; display: flex; gap: 6px; padding: 4px 2px 6px; overflow-x: auto; scrollbar-width: none;
+}
+.tt-sheet-tab, .hq-tab {
+  flex: 1 0 auto; min-height: 36px; padding: 4px 10px; border-radius: 8px;
+  border: 1px solid rgba(255,255,255,0.10); background: rgba(30,36,46,0.72);
+  color: #b8c2cf; font: inherit; font-size: 12px; font-weight: 700; white-space: nowrap; cursor: pointer;
+}
+.tt-sheet-tab.active, .hq-tab.active {
+  background: rgba(59,130,246,0.16); border-color: #4f8ff7; color: #eef4ff;
+}
+.tt-sheet-pages, .hq-pages {
+  flex: 1 1 auto; display: flex; min-height: 0; overflow-x: auto; overflow-y: hidden;
+  scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; scrollbar-width: none;
+  overscroll-behavior-x: contain;
+}
+.tt-sheet-page, .hq-page {
+  flex: 0 0 100%; width: 100%; min-width: 0; scroll-snap-align: start; scroll-snap-stop: always;
+  overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+  padding: 2px 2px 10px; box-sizing: border-box;
+}
+.tt-sheet-page > .tt-detail-block { margin-bottom: 8px; }
+
+/* Единое окно «Штаб»: Резерв · ОгВП · ISTAR */
+.tp-modal[data-kind="reserves"] .tp-card { display: flex; flex-direction: column; }
+.tp-modal[data-kind="reserves"] .tp-body { display: flex; flex-direction: column; overflow: hidden; min-height: 0; flex: 1 1 auto; }
+.hq-swipe { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; height: 100%; }
+.hq-tabs { flex: 0 0 auto; display: flex; gap: 6px; padding: 0 0 8px; }
+.hq-tab { flex: 1 1 0; }
+.hq-page .mci-pane { display: block !important; }
+.hq-page .mci-pane[hidden] { display: block !important; }
+.mci-panel.hq-embedded { display: none !important; }
+.tp-modal.hq-picking { background: transparent !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; pointer-events: none; }
+.tp-modal.hq-picking .tp-card { display: none; }
+.hq-pickbar-float {
+  position: fixed; left: 50%; transform: translateX(-50%); z-index: 95; pointer-events: auto;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-radius: 12px;
+  background: rgba(26,30,38,0.92); border: 1px solid #4f8ff7; color: #eef4ff; max-width: calc(100vw - 32px);
+}
+
+/* Пока открыто окно «Штаб» (внутри .tt-root, z-index 37), полноэкранное размытие body.mci-open::before
+   (z-index 62) ложилось поверх него, и «Резерв и штаб» выглядело пустым. У окна «Штаб» есть свой фон. */
+body.mci-open:has(.tp-modal[data-kind="reserves"]:not([hidden]))::before { display: none; }
+
+/* Всплывающее сообщение (#flash) — читаемая тёмная плашка строго под верхней шапкой,
+   поверх раскрытой карточки отряда (раньше текст CASEVAC накладывался на шапку карточки). */
+body.tactical-tablet-ui.in-battle #flash {
+  top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, env(safe-area-inset-top, 0px)) + 8px) !important;
+  z-index: 58 !important;
+  max-width: calc(100vw - 32px);
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: rgba(15, 20, 28, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  color: #e6edf3;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+}
+
+/* «Быстрый бой» в «Слоях»: название и пояснение на отдельных строках (раньше слипались). */
+#ttLayersDrawer .tt-qb-entry .tt-layer-txt { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; text-align: left; }
+#ttLayersDrawer .tt-qb-entry .tt-layer-txt small { line-height: 1.35; }

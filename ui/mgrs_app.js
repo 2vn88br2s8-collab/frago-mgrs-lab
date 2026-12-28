@@ -10,6 +10,7 @@ import { resolveSquadVolley, weaponProfile } from "../src/squad_combat.js";
 import { createRng } from "../src/rng.js";
 import { latLonToMgrs, mgrsToLatLon, distanceMeters, azimuthDeg } from "../src/mgrs.js";
 import { mountCoaIstarUI } from "./mgrs_coa_istar_ui.js";
+import { mountMenuMdmpUI } from "./mgrs_menu_mdmp.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
 import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
 import { renderActionSvg } from "../src/nato_symbol_renderer.js";
@@ -35,6 +36,9 @@ import {
   isPlayerControllable,
   serializeGameState,
   MANEUVER_MODES as ENGINE_MANEUVER_MODES,
+  ensureCasevacState,
+  setCasevacStaging,
+  submitCasevacRequest,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -1218,6 +1222,13 @@ export function initMgrsHud() {
   }
 
   function renderUnitCycler() {
+    const cycEl = document.getElementById("ttUnitCycler");
+    if (cycEl) {
+      const sheet = q("sheet");
+      const expanded = !!(sheet && !sheet.hidden && state.sheetExpanded);
+      cycEl.classList.toggle("is-sheet-expanded", expanded);
+      if (expanded && cyclerListOpen) closeCyclerList();
+    }
     const lbl = q("cycleLabel");
     const list = controllableUnits();
     if (!lbl) return;
@@ -1237,6 +1248,54 @@ export function initMgrsHud() {
     if (idx < 0) idx = 0;
     const u = list[idx];
     lbl.textContent = `${idx + 1}/${list.length} · ${u.shortName || u.name || u.id}`;
+  }
+
+  // Центрированный циклер: тап по подписи открывает список всех своих отрядов.
+  let cyclerListOpen = false;
+  function cyclerListEl() { return document.getElementById("ttUnitCyclerList"); }
+  function unitListStatusRu(u) {
+    const soldiers = Array.isArray(u.soldiers) ? u.soldiers : [];
+    const alive = soldiers.filter((x) => x && x.alive !== false && !x.evacuated).length;
+    const wounded = soldiers.filter((x) => x && x.alive !== false && ((x.statuses?.woundLevel && x.statuses.woundLevel !== "none") || (Array.isArray(x.wounds) && x.wounds.length))).length;
+    const strength = soldiers.length ? `${alive}/${soldiers.length}` : "—";
+    return `Личный состав ${strength}` + (wounded ? ` · раненых ${wounded}` : "") + (Number.isFinite(u.suppression) && u.suppression > 0 ? ` · подавление ${Math.round(u.suppression)}%` : "");
+  }
+  function closeCyclerList() {
+    cyclerListOpen = false;
+    const el = cyclerListEl();
+    if (el) { el.hidden = true; el.innerHTML = ""; }
+    q("cycleLabel")?.setAttribute("aria-expanded", "false");
+  }
+  function openCyclerList() {
+    const el = cyclerListEl();
+    const cyc = document.getElementById("ttUnitCycler");
+    if (!el || !cyc) return;
+    const list = controllableUnits();
+    el.innerHTML = `<div class="tt-cycler-list-head">Отряды (${list.length})</div>` + list.map((u) => {
+      const active = u.id === state.selectedUnitId;
+      return `<button type="button" class="tt-cycler-list-row${active ? " is-active" : ""}" role="option" aria-selected="${active}" data-cycler-pick="${esc(u.id)}">`
+        + `<span class="tt-cycler-list-name">${esc(unitPickerTitle(u))}</span><small>${esc(unitListStatusRu(u))}</small></button>`;
+    }).join("");
+    el.hidden = false;
+    cyclerListOpen = true;
+    q("cycleLabel")?.setAttribute("aria-expanded", "true");
+    const cr = cyc.getBoundingClientRect();
+    el.style.bottom = Math.round(window.innerHeight - cr.top + 8) + "px";
+    el.querySelectorAll("[data-cycler-pick]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const u = state.units.find((x) => x.id === btn.dataset.cyclerPick);
+        closeCyclerList();
+        if (!u) return;
+        selectUnit(u.id);
+        if (u.position) mapLayer.centerOn(u.position.lat, u.position.lon);
+        renderAll();
+      });
+    });
+  }
+  function toggleCyclerList() {
+    if (cyclerListOpen) closeCyclerList();
+    else openCyclerList();
   }
 
   function cycleFriendlyUnit(delta = 1) {
@@ -1261,6 +1320,23 @@ export function initMgrsHud() {
     }
   }
 
+  const MGRS_TITLE_RE = /^\s*\d{1,2}\s*[C-HJ-NP-X]\s*[A-HJ-NP-Z]{2}\s*\d*\s*$/i;
+  function looksLikeMgrsTitle(v) {
+    return typeof v === "string" && MGRS_TITLE_RE.test(v);
+  }
+  /** Читаемое имя отряда для «Выбор отряда (N)»: никогда не сырая координата MGRS. */
+  function unitPickerTitle(u) {
+    if (!u) return "Отряд";
+    for (const v of [u.name, u.shortName, u.callsign, u.label, u.nameRu, u.labelRu]) {
+      if (typeof v === "string" && v.trim() && !looksLikeMgrsTitle(v)) return v.trim();
+    }
+    const typeRu = [u.typeRu, u.typeLabel, u.kindRu, u.unitTypeRu, u.roleRu].find((v) => typeof v === "string" && v.trim() && !looksLikeMgrsTitle(v));
+    const reserve = u.isReserve || u.reserve || u.fromReserve || /reserve|резерв/i.test(String(u.id || "") + " " + String(u.source || ""));
+    if (reserve) return "Резерв" + (typeRu ? " · " + typeRu.trim() : "");
+    if (typeRu) return typeRu.trim();
+    return u.side === "rf" ? "Подразделение противника" : "Отряд";
+  }
+
   function showStackPicker(hits, screenPos) {
     if (!stackPickerEl) return;
     stackPickerEl.innerHTML = `
@@ -1269,7 +1345,7 @@ export function initMgrsHud() {
         <button type="button" class="usp-row" data-pick-unit="${esc(h.unit.id)}">
           <span class="usp-dot ${h.unit.side}"></span>
           <span class="usp-body">
-            <span class="usp-name">${esc(h.unit.name)}</span>
+            <span class="usp-name">${esc(unitPickerTitle(h.unit))}</span>
             <span class="usp-meta">${esc(h.unit.mgrs)}</span>
           </span>
         </button>
@@ -1381,7 +1457,13 @@ export function initMgrsHud() {
         <span aria-hidden="true">→</span>
       </button>
     `;
-    body.innerHTML = qbEntryHtml + coaEntryHtml + LAYER_META.map((item) => {
+    const menuEntryHtml = `
+      <button type="button" class="mci-launch tt-menu-entry" data-tt="mainMenuBtn" data-mmd-launch="1">
+        <span class="mci-launch-txt"><strong>Меню</strong><small>Главное меню · MDMP · Кампания · Обучение · ОВТ</small></span>
+        <span aria-hidden="true">→</span>
+      </button>
+    `;
+    body.innerHTML = menuEntryHtml + qbEntryHtml + coaEntryHtml + LAYER_META.map((item) => {
       const on = item.key === "fow" ? !!state.fowEnabled : !!flags[item.key];
       return `
         <button type="button" class="tt-layer-row" data-layer-key="${item.key}" aria-pressed="${on}">
@@ -1408,6 +1490,11 @@ export function initMgrsHud() {
     body.querySelector("[data-qb-entry]")?.addEventListener("click", () => {
       setDrawer(null);
       quickBattleModal.open();
+    });
+    body.querySelector("[data-mmd-launch]")?.addEventListener("click", () => {
+      setDrawer(null);
+      menuMdmpUi?.open("main");
+      syncOverlayOpenClassSafe();
     });
     body.querySelector("[data-mci-launch]")?.addEventListener("click", () => {
       setDrawer(null);
@@ -1508,6 +1595,111 @@ export function initMgrsHud() {
         + '<div class="mgrs-enemy-readonly" data-rf-readonly="true">Контакт противника · только наблюдение, управление недоступно</div>'
         + '</div>';
     }
+  }
+
+
+  // Развёрнутая карточка: 4 горизонтальные страницы со scroll-snap и вкладками.
+  const SHEET_PAGES = [
+    ["state", "Состояние"],
+    ["orders", "Приказы"],
+    ["med", "Бойцы / Мед"],
+    ["ammo", "БК и связь"],
+  ];
+  let sheetPageIndex = 0;
+  function layoutSheetPages(unit) {
+    const host = q("details");
+    if (!host || !state.sheetExpanded) return;
+    const grid = host.querySelector(":scope > .tt-detail-grid");
+    if (!grid) return;
+    const blocks = [...grid.children];
+    const left = blocks[0];
+    const right = blocks[1];
+    const tabs = document.createElement("div");
+    tabs.className = "tt-sheet-tabs";
+    tabs.setAttribute("role", "tablist");
+    tabs.setAttribute("aria-label", "Разделы карточки отряда");
+    const pages = document.createElement("div");
+    pages.className = "tt-sheet-pages";
+    pages.setAttribute("data-ux", "sheetPages");
+    const pageEls = SHEET_PAGES.map(([id, label], i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tt-sheet-tab";
+      b.dataset.sheetTab = id;
+      b.setAttribute("role", "tab");
+      b.textContent = label;
+      tabs.appendChild(b);
+      const p = document.createElement("section");
+      p.className = "tt-sheet-page";
+      p.dataset.sheetPage = id;
+      p.setAttribute("role", "tabpanel");
+      p.setAttribute("aria-label", label);
+      pages.appendChild(p);
+      return p;
+    });
+    const [pState, pOrders, pMed, pAmmo] = pageEls;
+    const take = (sel, dest, root) => { const el = (root || left)?.querySelector(sel); if (el) dest.appendChild(el); };
+    // Состояние: сводка, 5 шкал, причины.
+    if (left) {
+      [...left.children].forEach((ch) => {
+        if (ch.matches("h4, .mgrs-meta-line:not(.mgrs-cls-summary), .mgrs-fort-cover-row, .mgrs-eng-status, .mgrs-ue-box, .mgrs-enemy-readonly")) pState.appendChild(ch);
+      });
+    }
+    // Приказы: манёвр, маршрут, действия, секторы, очередь приказов.
+    if (left) {
+      [...left.children].forEach((ch) => {
+        if (ch.matches(".mgrs-status-pills") || ch.matches("[data-link-intel]") || ch.classList.contains("mgrs-link-intel")) return;
+        pOrders.appendChild(ch);
+      });
+    }
+    const oq = host.querySelector(':scope > [data-ux="orderQueue"]');
+    if (oq) pOrders.appendChild(oq);
+    // Бойцы / Мед
+    take(".mgrs-cls-summary", pMed, left);
+    if (right) pMed.appendChild(right);
+    const cv = host.querySelector(':scope > [data-ux="casevacShuttle"]');
+    if (cv) pMed.appendChild(cv);
+    // БК и связь
+    if (left) [...left.children].forEach((ch) => pAmmo.appendChild(ch));
+    const soldiers = Array.isArray(unit?.soldiers) ? unit.soldiers : [];
+    const ammoBox = document.createElement("div");
+    ammoBox.className = "tt-detail-block tt-sheet-ammo";
+    const pct = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) + "%" : "н/д");
+    const rows = soldiers.map((s) => {
+      const w = s.weapon?.labelRu || s.weaponLabelRu || s.weaponId || s.weapon || "штатное оружие";
+      const ammo = s.ammo ?? s.ammoRounds ?? s.ammoCount;
+      const mag = s.ammoMax ?? s.ammoCapacity;
+      return "<div class=\"mgrs-meta-line\">" + esc(s.shortName || s.name || s.callsign || s.id || "боец") + ": <b>" + esc(typeof w === "object" ? (w.labelRu || w.weaponId || "оружие") : String(w)) + "</b>"
+        + (ammo != null ? " · БК <b>" + esc(String(ammo)) + (mag != null ? "/" + esc(String(mag)) : "") + "</b>" : "") + "</div>";
+    }).join("");
+    ammoBox.innerHTML = "<h4>Вооружение и боекомплект</h4>"
+      + "<div class=\"mgrs-meta-line\">БК отряда: <b>" + pct(unit?.ammoPct) + "</b> · Топливо: <b>" + (unit?.fuelPct == null ? "н/д" : pct(unit.fuelPct)) + "</b></div>"
+      + (rows || "<div class=\"muted\">Нет данных о вооружении</div>");
+    pAmmo.appendChild(ammoBox);
+    grid.remove();
+    host.prepend(pages);
+    host.prepend(tabs);
+    const syncTabs = () => {
+      const w = pages.clientWidth || 1;
+      const idx = Math.max(0, Math.min(SHEET_PAGES.length - 1, Math.round(pages.scrollLeft / w)));
+      sheetPageIndex = idx;
+      tabs.querySelectorAll(".tt-sheet-tab").forEach((b, i) => {
+        b.classList.toggle("active", i === idx);
+        b.setAttribute("aria-selected", String(i === idx));
+      });
+    };
+    const go = (i, smooth) => {
+      pages.scrollTo({ left: i * pages.clientWidth, behavior: smooth ? "smooth" : "auto" });
+      sheetPageIndex = i;
+    };
+    tabs.addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-sheet-tab]");
+      if (!b) return;
+      go(SHEET_PAGES.findIndex(([id]) => id === b.dataset.sheetTab), true);
+      setTimeout(syncTabs, 260);
+    });
+    pages.addEventListener("scroll", () => { window.requestAnimationFrame(syncTabs); }, { passive: true });
+    requestAnimationFrame(() => { go(sheetPageIndex, false); syncTabs(); });
   }
 
   function renderUnitSheet() {
@@ -1619,6 +1811,8 @@ export function initMgrsHud() {
         onWaveCAction: (uid, actionId) => handleWaveCAction(uid, actionId),
       });
       renderOrderQueueSection(unit);
+      renderCasevacShuttleStatus(unit);
+      layoutSheetPages(unit);
       // Единая «Готовн.»: шкала «Готовность» в «5 шкал» показывает то же значение, что и полоса карточки.
       const readyVal = summary && summary.metrics ? summary.metrics.readinessPct : null;
       const ueReady = q("details")?.querySelector('[data-ue-scale="readiness"]');
@@ -1636,6 +1830,31 @@ export function initMgrsHud() {
     }
     if (enemyCard) applyEnemyIntelCard(unit, stEl);
     syncCssMetrics();
+  }
+
+  /** Статус челночного CASEVAC в карточке отряда: очередь заявок, этап медмашины, доставлено. */
+  function renderCasevacShuttleStatus(unit) {
+    const host = q("details");
+    if (!host || !unit) return;
+    host.querySelector('[data-ux="casevacShuttle"]')?.remove();
+    if (!checkControllable(unit)) return;
+    const cv = state.casevac;
+    if (!cv) return;
+    const mine = (arr) => (Array.isArray(arr) ? arr : []).filter((r) => r && r.unitId === unit.id);
+    const queued = mine(cv.queue).reduce((n, r) => n + (r.casualties?.length ?? 0), 0);
+    const moving = mine(cv.inProgress).reduce((n, r) => n + (r.casualties?.length ?? 0), 0);
+    const delivered = mine(cv.delivered).length;
+    const veh = Array.isArray(cv.vehicles) ? cv.vehicles[0] : null;
+    const stageRu = veh ? (MEDEVAC_STAGE_RU[veh.stage] || veh.stage || "—") : "нет медмашины";
+    const total = casevacQueueCount();
+    if (!queued && !moving && !delivered && !total) return;
+    const box = document.createElement("div");
+    box.className = "ux-casevac-shuttle";
+    box.setAttribute("data-ux", "casevacShuttle");
+    box.style.cssText = "margin:6px 0;padding:8px 10px;border:1px solid #334155;border-radius:8px;line-height:1.4;font-size:12px;color:#e6edf3;background:rgba(255,255,255,0.03);";
+    box.innerHTML = `<strong>CASEVAC · челночная эвакуация</strong><br>Отряд: в очереди ${queued}, эвакуируется ${moving}, доставлено на стабпункт ${delivered}`
+      + `<br>Медмашина: ${esc(stageRu)} · всего раненых в очереди: ${total}`;
+    host.appendChild(box);
   }
 
   // UX: компактная сворачиваемая очередь тактических приказов в развёрнутой карточке своего подразделения.
@@ -1742,15 +1961,43 @@ export function initMgrsHud() {
       showFlash("Управление подразделениями РФ запрещено");
       return { ok: false, reason: "not_controllable" };
     }
-    const res = bridgeRequestCasevac(unit, soldierId, {
-      turnNumber: state.turn,
-      etaMinutes: opts.etaMinutes,
+    // Реальная заявка в очередь челночной эвакуации (без мгновенного лечения и телепортации).
+    const res = submitCasevacRequest(state, {
+      unitId: unit.id,
+      soldierIds: soldierId ? [soldierId] : null,
+      priority: opts.priority ?? 0,
     });
+    const REASON_RU = {
+      soldier_not_found: "боец не найден",
+      soldier_not_wounded: "боец не ранен",
+      no_soldiers: "нет раненых для эвакуации",
+      no_eligible_casualties: "нет раненых, доступных для эвакуации",
+      already_requested: "заявка уже подана",
+      already_evacuated: "раненый уже эвакуирован",
+      soldier_dead: "боец погиб",
+    };
     if (res.ok) {
-      for (const line of res.logEntries || []) addLog("эвакуация", line);
-      showFlash(`CASEVAC запрошен (ETA ${res.etaMinutes} мин)`);
+      const ids = (res.request?.casualties || []).map((c) => c.soldierId);
+      for (const sid of ids) {
+        const sol = (unit.soldiers || []).find((x) => x && x.id === sid);
+        if (sol && (!sol.tccc || typeof sol.tccc !== "object")) {
+          // Та же структура, что создаёт ensureState в tccc_turn_bridge (таймлайн ещё не создан).
+          sol.tccc = { version: 1, casualty: null, casevac: null, goldenHourWarningLogged: false, goldenHourExpiredLogged: false, partialAssistWasActive: false, lastTurnNumber: null, lastTurnMinutes: null };
+        }
+        if (sol) {
+          const prev = sol.tccc.casevac;
+          if (!prev || prev.status !== "requested") {
+            sol.tccc.casevac = { status: "requested", requestedTurn: state.turn, shuttle: true, requestId: res.requestId ?? null };
+          }
+        }
+      }
+      normalizeEngineLogEntries();
+      const q = casevacQueueCount();
+      showFlash(`CASEVAC: заявка ${res.requestId || ""} в очереди (раненых в очереди: ${q}). Медмашина выедет со следующего хода.`);
     } else {
-      addLog("эвакуация", `CASEVAC отклонён: ${res.reason || "недоступно"}`);
+      const why = REASON_RU[res.reason] || (res.rejected && res.rejected[0] && REASON_RU[res.rejected[0].reason]) || res.reason || "недоступно";
+      addLog("эвакуация", `CASEVAC отклонён: ${why}.`);
+      showFlash(`CASEVAC отклонён: ${why}`);
     }
     renderAll();
     return res;
@@ -2295,6 +2542,10 @@ export function initMgrsHud() {
       lastCursorWorld = worldPos;
       hideStackPicker();
       if (legendTooltip) legendTooltip.hide();
+      if (casevacPickKind && worldPos) {
+        applyCasevacPick(worldPos);
+        return;
+      }
       // COA / ISTAR: выбор точки на карте для элемента замысла или центра зоны.
       if (coaIstarUi && coaIstarUi.isPicking()) {
         const res = coaIstarUi.deliverMapPick(worldPos);
@@ -2400,6 +2651,15 @@ export function initMgrsHud() {
         return;
       }
       if (hitUnits.length > 1) {
+        // Повторный тап по кластеру, где уже выбран свой отряд, открывает радиальное меню этого отряда.
+        const selInCluster = state.selectedUnitId
+          ? hitUnits.find((h) => h.unit && h.unit.id === state.selectedUnitId && checkControllable(h.unit))
+          : null;
+        if (selInCluster && !state.pendingAction) {
+          openRadialForUnit(selInCluster.unit.id, screenPos);
+          hideMapInfo();
+          return;
+        }
         showStackPicker(hitUnits, screenPos);
         return;
       }
@@ -2456,6 +2716,34 @@ export function initMgrsHud() {
     canvas.addEventListener("pointercancel", () => setPreviewPoint(null));
   }
 
+  function casevacQueueCount() {
+    const cv = state.casevac;
+    if (!cv) return 0;
+    const q = Array.isArray(cv.queue) ? cv.queue.reduce((n, r) => n + (r.casualties?.length ?? 0), 0) : 0;
+    const ip = Array.isArray(cv.inProgress) ? cv.inProgress.reduce((n, r) => n + (r.casualties?.length ?? 0), 0) : 0;
+    return q + ip;
+  }
+
+  const MEDEVAC_STAGE_RU = {
+    idle_at_stab: "ожидание у стабпункта",
+    en_route_to_pickup: "в пути к отряду",
+    loading: "погрузка",
+    en_route_to_stab: "эвакуация на стабпункт",
+    unloading: "выгрузка на стабпункте",
+    returning: "возврат",
+    destroyed: "уничтожена",
+    immobilized: "обездвижена",
+  };
+
+  function syncRound2MapOverlays() {
+    try {
+      const cv = ensureCasevacState(state);
+      if (typeof mapLayer.setCasevacState === "function") mapLayer.setCasevacState(cv);
+      if (typeof mapLayer.setCoaState === "function") mapLayer.setCoaState(state.coaPlan || null);
+      if (typeof mapLayer.setIstarState === "function") mapLayer.setIstarState(state.istarUi || null);
+    } catch { /* оверлеи не должны ломать отрисовку HUD */ }
+  }
+
   function renderAll() {
     const vp = mapLayer.getViewport();
     if (zoomValEl) zoomValEl.textContent = formatZoomLabel(vp.zoom);
@@ -2464,6 +2752,7 @@ export function initMgrsHud() {
     cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
     renderUnitSheet();
     renderVictoryBanner();
+    syncRound2MapOverlays();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
   }
@@ -2586,8 +2875,15 @@ export function initMgrsHud() {
   bindSheetHandleSwipe(q("handle"));
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
   q("menu")?.addEventListener("click", () => setDrawer("layers"));
-  q("cyclePrev")?.addEventListener("click", () => cycleFriendlyUnit(-1));
-  q("cycleNext")?.addEventListener("click", () => cycleFriendlyUnit(1));
+  q("cyclePrev")?.addEventListener("click", () => { closeCyclerList(); cycleFriendlyUnit(-1); });
+  q("cycleNext")?.addEventListener("click", () => { closeCyclerList(); cycleFriendlyUnit(1); });
+  q("cycleLabel")?.addEventListener("click", (ev) => { ev.stopPropagation(); toggleCyclerList(); });
+  document.addEventListener("pointerdown", (ev) => {
+    if (!cyclerListOpen) return;
+    const t = ev.target;
+    if (t && typeof t.closest === "function" && (t.closest("#ttUnitCyclerList") || t.closest('[data-tt="cycleLabel"]'))) return;
+    closeCyclerList();
+  }, true);
   q("cancelEndTurn")?.addEventListener("click", () => closePreTurnSummary());
   q("cancelEndTurnBtn")?.addEventListener("click", () => closePreTurnSummary());
   q("confirmEndTurn")?.addEventListener("click", () => {
@@ -3176,6 +3472,7 @@ export function initMgrsHud() {
   });
   promptCancel?.addEventListener("click", () => {
     if (coaIstarUi && coaIstarUi.isPicking()) coaIstarUi.cancelPick();
+    if (casevacPickKind) { cancelCasevacPick(true); return; }
     state.pendingAction = null;
     setPreviewPoint(null);
     setPrompt(null);
@@ -3189,6 +3486,8 @@ export function initMgrsHud() {
       else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
       else if (radial.isOpen()) radial.close();
       else if (coaIstarUi && coaIstarUi.isPicking()) { coaIstarUi.cancelPick(); setPrompt(null); }
+      else if (casevacPickKind) cancelCasevacPick(true);
+      else if (menuMdmpUi && menuMdmpUi.isOpen()) menuMdmpUi.close();
       else if (coaIstarUi && coaIstarUi.isOpen()) coaIstarUi.close();
       else if (openDrawer) setDrawer(null);
       else if (state.pendingAction) { state.pendingAction = null; setPreviewPoint(null); setPrompt(null); }
@@ -3225,8 +3524,11 @@ export function initMgrsHud() {
   };
 
   // COA / ISTAR: состояние замысла и зон разведки хранится в state, панель — отдельный контроллер.
-  if (!state.coaPlan) state.coaPlan = { graphics: [], fscmZones: [], nextSeq: 1 };
-  if (!state.istarUi) state.istarUi = { zones: [] };
+  function ensureCoaIstarState() {
+    if (!state.coaPlan) state.coaPlan = { graphics: [], fscmZones: [], nextSeq: 1 };
+    if (!state.istarUi || !Array.isArray(state.istarUi.zones)) state.istarUi = { zones: [] };
+  }
+  ensureCoaIstarState();
   function flyToMgrs(mgrs) {
     if (!mgrs) return;
     try {
@@ -3236,8 +3538,9 @@ export function initMgrsHud() {
   }
   coaIstarUi = mountCoaIstarUI({
     rootEl: document.body,
-    getCoaState: () => state.coaPlan,
+    getCoaState: () => { ensureCoaIstarState(); return state.coaPlan; },
     getIstarState: () => {
+      ensureCoaIstarState();
       const side = state.playerSide || "zsu";
       return {
         zones: state.istarUi.zones,
@@ -3248,12 +3551,14 @@ export function initMgrsHud() {
     },
     onCoaChange: (coaState, detail) => {
       state.coaPlan = coaState;
+      syncRound2MapOverlays();
       if (detail?.action === "create") addLog("замысел", `COA / FSCM: добавлен элемент «${detail.item?.labelRu || detail.toolId}».`);
       if (detail?.action === "delete") addLog("замысел", `COA / FSCM: удалён элемент «${detail.item?.labelRu || detail.item?.kind}».`);
       if (detail?.action === "focus") flyToMgrs(detail.target?.mgrs);
     },
     onIstarChange: (istarState, detail) => {
       if (istarState && Array.isArray(istarState.zones)) state.istarUi.zones = istarState.zones;
+      syncRound2MapOverlays();
       if (detail?.action === "create") addLog("разведка", `ISTAR: создана зона ${detail.zone?.name} (${detail.zone?.centerMgrs}, R ${detail.zone?.radiusM} м).`);
       if (detail?.action === "delete") addLog("разведка", `ISTAR: удалена зона ${detail.zone?.name || detail.zone?.id}.`);
       if (detail?.action === "fly") flyToMgrs(detail.target?.mgrs);
@@ -3281,10 +3586,116 @@ export function initMgrsHud() {
     onFlyTo: (target) => flyToMgrs(target?.mgrs),
   });
 
+
+  // ---------- Раунд 2: главное меню / MDMP / кампания / обучение + планирование CASEVAC
+  let menuMdmpUi = null;
+  let casevacPickKind = null; // "stabPoint" | "medevac" | null
+
+  function casevacStagingPreview() {
+    const cv = ensureCasevacState(state);
+    const sp = cv?.stabPoints?.[0] || null;
+    const v = cv?.vehicles?.[0] || null;
+    const custom = cv?.staging && cv.staging.defaultPlacement === false;
+    state.casevacStaging = custom ? {
+      stabPoint: sp ? { mgrs: sp.mgrs || null, pos: sp.pos || null } : null,
+      medevac: v ? { mgrs: v.mgrs || null, pos: v.pos || null } : null,
+    } : null;
+    return state.casevacStaging;
+  }
+
+  function pushCasevacToMap() {
+    syncRound2MapOverlays();
+    mapLayer.render(state);
+  }
+
+  function beginCasevacPick(kind) {
+    casevacPickKind = kind === "medevac" ? "medevac" : "stabPoint";
+    if (openDrawer) setDrawer(null);
+    setPrompt(casevacPickKind === "medevac"
+      ? "CASEVAC: укажите позицию медмашины на карте"
+      : "CASEVAC: укажите точку стабпункта на карте");
+  }
+
+  function cancelCasevacPick(reopen = true) {
+    if (!casevacPickKind) return;
+    casevacPickKind = null;
+    setPrompt(null);
+    if (reopen && menuMdmpUi) menuMdmpUi.open("mdmp");
+  }
+
+  function applyCasevacPick(worldPos) {
+    const kind = casevacPickKind;
+    casevacPickKind = null;
+    setPrompt(null);
+    const point = { lat: worldPos.lat, lon: worldPos.lon };
+    const spec = kind === "medevac" ? { medevacVehicle: point } : { stabilizationPoint: point };
+    const res = setCasevacStaging(state, spec);
+    normalizeEngineLogEntries();
+    if (res.ok) {
+      const label = kind === "medevac" ? "Медмашина старшего начальника" : "Стабпункт";
+      addLog("эвакуация", `${label} размещён: ${worldPos.mgrs || ""}.`);
+      showFlash(`${label}: ${worldPos.mgrs || ""}`);
+    } else {
+      const why = {
+        not_planning_phase: "размещение доступно только на этапе планирования",
+        medevac_vehicle_busy: "медмашина на рейсе",
+        stabilization_point_outside_ao: "точка вне района операции",
+        medevac_vehicle_outside_ao: "точка вне района операции",
+      }[res.reason] || res.reason || "отклонено";
+      addLog("эвакуация", `Планирование CASEVAC отклонено: ${why}.`);
+      showFlash(`CASEVAC: ${why}`);
+    }
+    const preview = casevacStagingPreview();
+    pushCasevacToMap();
+    if (menuMdmpUi) {
+      menuMdmpUi.setCasevacPreview(preview);
+      menuMdmpUi.open("mdmp");
+    }
+    renderAll();
+  }
+
+  function resetCasevacStaging() {
+    const cv = ensureCasevacState(state);
+    const busy = (cv.vehicles || []).some((v) => v && v.stage !== "idle_at_stab");
+    if (busy) {
+      showFlash("CASEVAC: медмашина на рейсе — сброс недоступен");
+      return { ok: false, reason: "medevac_vehicle_busy" };
+    }
+    state.casevac = null;
+    ensureCasevacState(state);
+    state.casevacStaging = null;
+    addLog("эвакуация", "Планирование CASEVAC: стабпункт и медмашина возвращены в тыл по умолчанию.");
+    menuMdmpUi?.setCasevacPreview(null);
+    pushCasevacToMap();
+    renderAll();
+    return { ok: true };
+  }
+
+  function startScenarioFromMenu(stageId) {
+    startCleanNewGame();
+    state.scenarioStageId = stageId || "hostomel";
+    casevacStagingPreview();
+    menuMdmpUi?.close();
+    renderAll();
+    showFlash("Сценарий начат: Ход 1");
+  }
+
+  menuMdmpUi = mountMenuMdmpUI({
+    rootEl: document.body,
+    getWorld: () => { casevacStagingPreview(); return state; },
+    onPlayMap: () => { menuMdmpUi?.close(); syncOverlayOpenClassSafe(); },
+    onOpenOvt: () => { if (openDrawer) setDrawer(null); tacticalPanels?.openOvt?.(); syncOverlayOpenClassSafe(); },
+    onOpenQuickBattle: () => { if (openDrawer) setDrawer(null); quickBattleModal.open(); syncOverlayOpenClassSafe(); },
+    onStartScenario: (stageId) => startScenarioFromMenu(stageId),
+    onSetCasevacStaging: (staging) => { if (staging === null || staging === undefined) resetCasevacStaging(); },
+    onBeginPickCasevacPoint: (kind) => beginCasevacPick(kind),
+  });
+
   const api = {
     state,
     mapLayer,
     coaIstarUi,
+    menuMdmpUi,
     radial,
     legendTooltip,
     history: historyApi,
@@ -3305,6 +3716,10 @@ export function initMgrsHud() {
     closePreTurnSummary,
     handleMedicalAction,
     requestCasevac: handleRequestCasevac,
+    submitCasevacRequest: (unitId, soldierIds = null) => handleRequestCasevac(unitId, Array.isArray(soldierIds) ? soldierIds[0] : soldierIds),
+    resetCasevacStaging,
+    beginCasevacPick,
+    syncRound2MapOverlays,
     getUnitTcccStatus: (unitId) => getUnitTcccStatus(state.units.find((u) => u.id === unitId)),
     findClsProvider: (unitId) => findClsProvider(state.units.find((u) => u.id === unitId), state),
     isPlayerControllable: (uOrId) => {
@@ -3388,7 +3803,7 @@ export function initMgrsHud() {
     return !cs || (cs.display !== "none" && cs.visibility !== "hidden");
   }
   function anyOverlayOpen() {
-    const sels = ["#ttLogDrawer", "#ttLayersDrawer", ".tp-modal", "#ttAarModal", ".tt-qb-modal", "#ttPreTurnModal", ".mci-panel"];
+    const sels = ["#ttLogDrawer", "#ttLayersDrawer", ".tp-modal", "#ttAarModal", ".tt-qb-modal", "#ttPreTurnModal", ".mci-panel", ".mmd-overlay"];
     return sels.some((sel) => Array.from(document.querySelectorAll(sel)).some(isOverlayShown));
   }
   function syncOverlayOpenClass() {
@@ -3402,6 +3817,305 @@ export function initMgrsHud() {
   // Синхронно после обработчиков клика/клавиш (MutationObserver срабатывает лишь микрозадачей позже).
   document.addEventListener("click", () => syncOverlayOpenClass(), false);
   document.addEventListener("keyup", () => syncOverlayOpenClass(), false);
+
+  // Тап по затемнённому фону вне карточки закрывает модальные окна и выпадающий список отрядов.
+  document.addEventListener("click", (ev) => {
+    const t = ev.target;
+    if (!t || t.nodeType !== 1) return;
+    if (t.id === "ttAarModal") { closeAar(); return; }
+    if (t.classList.contains("tp-modal")) { tacticalPanels?.closeModal?.(); return; }
+    if (t.classList.contains("tt-qb-modal")) { if (quickBattleModal.isOpen()) quickBattleModal.close(); return; }
+    if (t.classList.contains("mmd-overlay")) { menuMdmpUi?.close(); syncOverlayOpenClassSafe(); return; }
+    if (t.id === "ttPreTurnModal") { closePreTurnSummary(); return; }
+  }, false);
+  // COA / ISTAR: панель без собственного фона — тап по карте вне панели закрывает её (кроме режима выбора точки).
+  document.addEventListener("pointerdown", (ev) => {
+    if (!coaIstarUi || !coaIstarUi.isOpen() || coaIstarUi.isPicking()) return;
+    const t = ev.target;
+    if (!t || typeof t.closest !== "function") return;
+    if (t.closest(".mci-panel") || t.closest("#radialPromptPill")) return;
+    if (t.id === "map" || t.closest(".tt-root") === null) {
+      coaIstarUi.close();
+      setPrompt(null);
+      syncOverlayOpenClassSafe();
+    }
+  }, true);
+
+  // Плавное обратное закрытие окон: hidden выставляется сразу (состояние синхронно), а визуальная
+  // копия окна схлопывается scale(1 -> 0.96) + opacity за 180 мс поверх размытого фона.
+  (() => {
+    if (typeof MutationObserver !== "function" || typeof Element === "undefined") return;
+    const SEL = ".tp-modal, .tt-qb-modal, .tt-aar-modal, .tt-preturn-modal, .mci-panel, .mmd-overlay, .tt-drawer, .tt-cycler-list";
+    const reduce = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduce) return;
+    const rects = new WeakMap();
+    const snapshot = () => {
+      for (const el of document.querySelectorAll(SEL)) {
+        if (el.hidden || el.classList.contains("tt-closing-ghost")) continue;
+        const card = el.matches(".tt-drawer, .mci-panel, .tt-cycler-list") ? el : (el.querySelector(".tp-card, .tt-qb-card, .tt-aar-card, .tt-preturn-card, .mmd-shell") || el);
+        const r = card.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) rects.set(el, { left: r.left, top: r.top, width: r.width, height: r.height });
+      }
+    };
+    setInterval(snapshot, 250);
+    document.addEventListener("pointerdown", snapshot, true);
+    const obs = new MutationObserver((records) => {
+      for (const rec of records) {
+        const el = rec.target;
+        if (!(el instanceof Element) || !el.matches(SEL) || el.classList.contains("tt-closing-ghost")) continue;
+        if (!el.hidden || rec.oldValue !== null) continue; // только переход visible -> hidden
+        const box = rects.get(el);
+        if (!box) continue;
+        try {
+          const ghost = el.cloneNode(true);
+          ghost.removeAttribute("id");
+          ghost.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+          ghost.hidden = false;
+          ghost.removeAttribute("hidden");
+          ghost.classList.add("tt-closing-ghost");
+          ghost.classList.remove("tt-closing");
+          ghost.setAttribute("aria-hidden", "true");
+          ghost.style.position = "fixed";
+          ghost.style.left = box.left + "px";
+          ghost.style.top = box.top + "px";
+          ghost.style.width = box.width + "px";
+          ghost.style.height = box.height + "px";
+          ghost.style.right = "auto";
+          ghost.style.bottom = "auto";
+          ghost.style.margin = "0";
+          ghost.style.transform = "none";
+          ghost.style.pointerEvents = "none";
+          ghost.style.zIndex = "90";
+          if (!el.matches(".tt-drawer, .mci-panel, .tt-cycler-list")) {
+            ghost.style.display = "flex";
+            ghost.style.alignItems = "center";
+            ghost.style.justifyContent = "center";
+            ghost.style.background = "transparent";
+            ghost.style.backdropFilter = "none";
+            const inner = ghost.querySelector(".tp-card, .tt-qb-card, .tt-aar-card, .tt-preturn-card, .mmd-shell");
+            if (inner) { inner.style.width = "100%"; inner.style.height = "100%"; inner.style.maxHeight = "100%"; inner.classList.add("tt-closing"); }
+          } else {
+            ghost.classList.add("tt-closing");
+          }
+          document.body.appendChild(ghost);
+          setTimeout(() => ghost.remove(), 190);
+        } catch { /* анимация не должна мешать закрытию */ }
+      }
+    });
+    obs.observe(document.body, { attributes: true, attributeFilter: ["hidden"], attributeOldValue: true, subtree: true });
+  })();
+
+
+  // Единое плавающее окно «Штаб»: Резерв · ОгВП · ISTAR (горизонтальный scroll-snap + вкладки).
+  (() => {
+    const modal = document.querySelector('.tp-modal[data-tp="modal"]');
+    const panel = coaIstarUi?.element;
+    if (!modal || !panel) return;
+    const body = modal.querySelector('[data-tp="modalBody"]');
+    const HQ_TABS = [["reserve", "Резерв"], ["fire", "ОгВП"], ["istar", "ISTAR"]];
+    let hqTab = "reserve";
+    let syncing = false;
+    const pickHost = document.createElement("div");
+    pickHost.className = "hq-pickbar-float";
+    pickHost.hidden = true;
+    document.body.appendChild(pickHost);
+    const pickBar = panel.querySelector(".mci-pickbar");
+    const hqCoaPane = panel.querySelector('[data-mci-pane="coa"]');
+    const hqIstarPane = panel.querySelector('[data-mci-pane="istar"]');
+    // Панели COA / ISTAR и панель выбора точки переносятся из .mci-panel в окно «Штаб»,
+    // а обработчик кликов COA / ISTAR принимает только кнопки внутри .mci-panel.
+    // Пересылаем клик через скрытую кнопку-прокси внутри .mci-panel с теми же data-атрибутами.
+    const forwardMciClick = (ev) => {
+      const b = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+      if (!b || panel.contains(b) || b.dataset.mciProxy) return;
+      const proxy = document.createElement("button");
+      proxy.type = "button";
+      proxy.dataset.mciProxy = "1";
+      for (const attr of b.attributes) {
+        if (attr.name.startsWith("data-mci")) proxy.setAttribute(attr.name, attr.value);
+      }
+      proxy.hidden = true;
+      panel.appendChild(proxy);
+      try { proxy.click(); } finally { proxy.remove(); }
+    };
+    for (const host of [hqCoaPane, hqIstarPane, pickHost]) host?.addEventListener("click", forwardMciClick);
+
+    function buildHq() {
+      if (modal.dataset.kind !== "reserves" || modal.hidden) return;
+      const hqTitle = modal.querySelector('[data-tp="modalTitle"]');
+      if (hqTitle && hqTitle.textContent !== "Штаб") hqTitle.textContent = "Штаб";
+      if (body.querySelector(":scope > .hq-swipe")) { placePanes(); syncPick(); return; }
+      const res = body.querySelector('[data-tp="reserves"]');
+      if (!res) return;
+      const swipe = document.createElement("div");
+      swipe.className = "hq-swipe";
+      const tabs = document.createElement("div");
+      tabs.className = "hq-tabs";
+      tabs.setAttribute("role", "tablist");
+      const pages = document.createElement("div");
+      pages.className = "hq-pages";
+      const pageEls = {};
+      for (const [id, label] of HQ_TABS) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "hq-tab";
+        b.dataset.hqTab = id;
+        b.setAttribute("role", "tab");
+        b.textContent = label;
+        tabs.appendChild(b);
+        const p = document.createElement("section");
+        p.className = "hq-page";
+        p.dataset.hqPage = id;
+        p.setAttribute("aria-label", label);
+        pages.appendChild(p);
+        pageEls[id] = p;
+      }
+      const kids = [...res.children];
+      let section = "reserve";
+      for (const ch of kids) {
+        if (ch.classList.contains("tp-section-title")) {
+          const t = ch.textContent || "";
+          if (/Запросы старшему/.test(t)) section = "fire";
+          else if (/Очередь запросов/.test(t)) section = "queue";
+          else if (/Резерв батальона/.test(t)) section = "reserve";
+        }
+        if (section === "reserve") pageEls.reserve.appendChild(ch);
+        else if (ch.classList.contains("tp-hq-grid")) {
+          // сетка запросов: залп -> ОгВП, доразведка -> ISTAR
+          const labels = [...ch.children];
+          let mode = "fire";
+          for (const node of labels) {
+            if (node.tagName === "LABEL" && /доразведки/i.test(node.textContent || "")) mode = "istar";
+            else if (node.tagName === "LABEL") mode = "fire";
+            (mode === "istar" ? pageEls.istar : pageEls.fire).appendChild(node);
+          }
+          ch.remove();
+        } else if (section === "fire") pageEls.fire.appendChild(ch);
+        else if (section === "queue" && ch.classList.contains("tp-section-title")) {
+          // исходный заголовок «Очередь запросов» заменяется заголовками разделённых очередей
+          ch.remove();
+        } else if (section === "queue") {
+          // очередь: огневые запросы -> ОгВП, разведка -> ISTAR
+          const fireList = document.createElement("div");
+          fireList.className = "tp-res-list";
+          const reconList = document.createElement("div");
+          reconList.className = "tp-res-list";
+          for (const row of [...ch.children]) {
+            const txt = row.textContent || "";
+            (/развед|БпЛА|БПЛА|доразвед/i.test(txt) && !/залп|огон|артиллер/i.test(txt) ? reconList : fireList).appendChild(row);
+          }
+          if (!fireList.children.length) fireList.innerHTML = '<div class="tp-empty">Огневых запросов нет</div>';
+          if (!reconList.children.length) reconList.innerHTML = '<div class="tp-empty">Запросов на разведку нет</div>';
+          const t1 = ch.cloneNode(false); t1.textContent = "Очередь огневых запросов"; t1.className = "tp-section-title";
+          const t2 = document.createElement("div"); t2.className = "tp-section-title"; t2.textContent = "Очередь запросов разведки";
+          pageEls.fire.append(t1, fireList);
+          pageEls.istar.append(t2, reconList);
+          ch.remove();
+        } else pageEls.fire.appendChild(ch);
+      }
+      res.append(tabs, pages);
+      swipe.appendChild(res);
+      // res already contains content; wrap
+      body.appendChild(swipe);
+      // move res content: res is inside swipe now
+      tabs.addEventListener("click", (ev) => {
+        const b = ev.target.closest("[data-hq-tab]");
+        if (!b) return;
+        const i = HQ_TABS.findIndex(([id]) => id === b.dataset.hqTab);
+        hqTab = b.dataset.hqTab;
+        pages.scrollTo({ left: i * pages.clientWidth, behavior: "smooth" });
+        syncHqTabs(pages);
+      });
+      pages.addEventListener("scroll", () => requestAnimationFrame(() => syncHqTabs(pages)), { passive: true });
+      placePanes();
+      requestAnimationFrame(() => {
+        const i = Math.max(0, HQ_TABS.findIndex(([id]) => id === hqTab));
+        pages.scrollLeft = i * pages.clientWidth;
+        syncHqTabs(pages);
+      });
+      syncPick();
+    }
+    function syncHqTabs(pages) {
+      const w = pages.clientWidth || 1;
+      const idx = Math.max(0, Math.min(2, Math.round(pages.scrollLeft / w)));
+      hqTab = HQ_TABS[idx][0];
+      modal.querySelectorAll(".hq-tab").forEach((b, i) => {
+        b.classList.toggle("active", i === idx);
+        b.setAttribute("aria-selected", String(i === idx));
+      });
+    }
+    function placePanes() {
+      const fire = body.querySelector('[data-hq-page="fire"]');
+      const istar = body.querySelector('[data-hq-page="istar"]');
+      const coaPane = hqCoaPane;
+      const istarPane = hqIstarPane;
+      if (fire && coaPane && coaPane.parentElement !== fire) {
+        const t = document.createElement("div");
+        t.className = "tp-section-title hq-coa-title";
+        t.textContent = "Зоны сосредоточенного и заградительного огня · COA / FSCM";
+        if (!fire.querySelector(".hq-coa-title")) fire.appendChild(t);
+        fire.appendChild(coaPane);
+      }
+      if (istar && istarPane && istarPane.parentElement !== istar) istar.appendChild(istarPane);
+      if (!panel.classList.contains("hq-embedded")) panel.classList.add("hq-embedded");
+    }
+    function syncPick() {
+      const picking = !!coaIstarUi.isPicking();
+      const hqOpen = modal.dataset.kind === "reserves" && !modal.hidden;
+      modal.classList.toggle("hq-picking", picking && hqOpen);
+      if (picking && pickBar) {
+        if (pickBar.parentElement !== pickHost) pickHost.appendChild(pickBar);
+        if (pickHost.hidden) pickHost.hidden = false;
+      } else {
+        if (pickBar && pickBar.parentElement === pickHost) panel.appendChild(pickBar);
+        // Не перезаписывать hidden=true повторно: это порождает мутацию и бесконечный цикл наблюдателей.
+        if (!pickHost.hidden) pickHost.hidden = true;
+      }
+    }
+    function openHq(tab) {
+      hqTab = tab || "reserve";
+      if (modal.hidden || modal.dataset.kind !== "reserves") tacticalPanels?.openReserves?.();
+      buildHq();
+      const pages = body.querySelector(".hq-pages");
+      if (pages) {
+        const i = Math.max(0, HQ_TABS.findIndex(([id]) => id === hqTab));
+        pages.scrollLeft = i * pages.clientWidth;
+        syncHqTabs(pages);
+      }
+    }
+    const obs = new MutationObserver(() => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        const hqOpen = modal.dataset.kind === "reserves" && !modal.hidden;
+        if (hqOpen) buildHq();
+        else if (coaIstarUi.isOpen() && !coaIstarUi.isPicking() && modal.hidden) {
+          // COA закрыт вместе с окном «Штаб»
+        }
+        if (!hqOpen && coaIstarUi.isOpen() && !coaIstarUi.isPicking()) {
+          coaIstarUi.close();
+          setPrompt(null);
+        }
+        if (hqOpen && !coaIstarUi.isOpen()) coaIstarUi.open(hqTab === "istar" ? "istar" : "coa");
+        syncPick();
+      } finally { syncing = false; }
+    });
+    obs.observe(modal, { attributes: true, attributeFilter: ["hidden", "data-kind"] });
+    obs.observe(body, { childList: true });
+    obs.observe(panel, { attributes: true, attributeFilter: ["hidden", "class"] });
+    document.addEventListener("click", (ev) => {
+      const launch = ev.target.closest?.("[data-mci-launch]");
+      if (!launch) return;
+      setTimeout(() => openHq("fire"), 0);
+    }, true);
+    // если панель COA открыли программно
+    const panelObs = new MutationObserver(() => {
+      if (!panel.hidden && (modal.hidden || modal.dataset.kind !== "reserves")) {
+        openHq(coaIstarUi.getTab() === "istar" ? "istar" : "fire");
+      }
+    });
+    panelObs.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
+  })();
 
   window.__MGRS_APP__ = api;
   return api;

@@ -65,6 +65,10 @@ const specialists = [
   { name: "terrain_providers", file: "./terrain_providers.test.mjs" },
   { name: "casevac_shuttle", file: "./casevac_shuttle.test.mjs" },
   { name: "ux_wave_ui", file: "./ux_wave_ui.test.mjs" },
+  { name: "casevac_engine", file: "./casevac_engine.test.mjs" },
+  { name: "mgrs_overlays_canvas", file: "./mgrs_overlays_canvas.test.mjs" },
+  { name: "mgrs_menu_mdmp", file: "./mgrs_menu_mdmp.test.mjs" },
+  { name: "mgrs_coa_istar_ui", file: "./mgrs_coa_istar_ui.test.mjs" },
 ];
 
 function parseCounts(text) {
