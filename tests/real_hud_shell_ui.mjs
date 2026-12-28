@@ -3226,6 +3226,158 @@ async function verifyViewport(label, width, height) {
       console.log('PASS  Chrome ' + label + ': empty-map tap deselects, long press opens area card, drag keeps selection, move pick places point');
     }
 
+
+    if (width === 390) {
+      // Цепочка приказов: кнопки «+» / «−» у выбранного отряда, режим «Следующий приказ», вкладка «Приказы», сохранение.
+      const chainTouchTap = async (x, y) => {
+        await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, radiusX: 4, radiusY: 4, force: 1, id: 1 }] });
+        await sleep(50);
+        await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await sleep(260);
+      };
+      const chainRadialTouch = async (radialId, parentId) => {
+        const pt = await evalJs("(async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms));" +
+          "const center = (id) => { const g = document.querySelector('#radialMenuHost [data-radial-id=\"' + id + '\"]'); if (!g) return null; const r = g.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };" +
+          "const parent = " + JSON.stringify(parentId || null) + ";" +
+          "if (parent && !document.querySelector('#radialMenuHost [data-radial-id=\"" + radialId + "\"]')) { const p = center(parent); if (p) { const el = document.elementFromPoint(p.x, p.y); (el || document.body).dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: p.x, clientY: p.y })); await sleep(150); } }" +
+          "return center(" + JSON.stringify(radialId) + "); })()");
+        assert(pt, label + ": radial sector not found " + radialId);
+        await chainTouchTap(pt.x, pt.y);
+      };
+      const chainBtnCenter = async (sel) => evalJs("(() => { const b = document.querySelector('" + sel + "'); if (!b) return null; const r = b.getBoundingClientRect(); const cs = getComputedStyle(b); return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, shown: cs.display !== 'none' && cs.visibility !== 'hidden' && !b.hidden && r.width > 0 }; })()");
+      const chainState = async () => evalJs("(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === 'zsu_1sq');" +
+        "const q = (app.state.orderQueue?.orders || []).filter((o) => o.unitId === 'zsu_1sq' && o.status === 'queued' && (o.chain === true || o.trigger?.chain === true));" +
+        "return { sel: app.state.selectedUnitId, hasRoute: !!u.route, routeEnd: u.route?.waypoints?.slice(-1)[0] || null, mode: u.maneuverMode, tactical: u.tacticalAction, maneuverFlag: u.order?.maneuverOrder === true," +
+        " queued: q.map((o) => ({ id: o.id, type: o.order?.type, label: o.labelRu, wp: o.order?.waypoints?.slice(-1)[0] || null }))," +
+        " queuedLayer: app.mapLayer.getQueuedRoutes ? app.mapLayer.getQueuedRoutes() : null, pending: app.state.pendingAction," +
+        " prompt: document.getElementById('radialPromptPill')?.textContent || '', status: document.querySelector('[data-tt=\"status\"]')?.textContent || ''," +
+        " radialOpen: app.radial.isOpen(), hint: (() => { const h = document.querySelector('[data-chain-queue-hint]'); return h ? { hidden: h.hidden, text: h.textContent } : null; })() }; })()");
+      const unitScreen = async () => evalJs("(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === 'zsu_1sq'); const p = app.mapLayer.worldToScreen(u.position.lat, u.position.lon); const c = document.getElementById('map').getBoundingClientRect(); return { x: c.left + p.x, y: c.top + p.y }; })()");
+      const emptyNear = async (dx, dy) => evalJs("(() => { const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === 'zsu_1sq'); const p = app.mapLayer.worldToScreen(u.position.lat, u.position.lon); const c = document.getElementById('map').getBoundingClientRect();" +
+        "const sx = p.x + " + dx + "; const sy = p.y + " + dy + "; const near = app.state.units.some((o) => o.position && Math.hypot(app.mapLayer.worldToScreen(o.position.lat, o.position.lon).x - sx, app.mapLayer.worldToScreen(o.position.lat, o.position.lon).y - sy) < 50);" +
+        "return { x: c.left + sx, y: c.top + sy, near, inside: sx > 10 && sy > 110 && sx < c.width - 10 && sy < c.height - 200 }; })()");
+
+      await evalJs("(() => { const app = window.__MGRS_APP__; if (app.radial.isOpen()) app.radial.close(); app.selectUnit(null); app.selectUnit('zsu_1sq'); })()");
+      await sleep(200);
+      let us = await unitScreen();
+      await chainTouchTap(us.x, us.y);
+      let st = await chainState();
+      if (!st.radialOpen) { await chainTouchTap(us.x, us.y); st = await chainState(); }
+      assert(st.radialOpen, label + ": radial menu did not open on selected unit " + JSON.stringify(st));
+      await chainRadialTouch("maneuver_contact", "maneuver");
+      st = await chainState();
+      assert(st.pending && st.pending.type === "move", label + ": contact maneuver did not arm move pick " + JSON.stringify(st));
+      const promptText = st.prompt;
+      assert(/коснитесь карты/.test(promptText) && (promptText.match(/\(/g) || []).length === 1 && /Контакт/.test(promptText),
+        label + ": maneuver prompt repeats mode " + JSON.stringify(promptText));
+      let dest = await emptyNear(0, -120);
+      if (!dest.inside || dest.near) dest = await emptyNear(110, -60);
+      await chainTouchTap(dest.x, dest.y);
+      st = await chainState();
+      assert(st.sel === "zsu_1sq" && st.hasRoute && !st.pending, label + ": route not set via radial maneuver " + JSON.stringify(st));
+      assert(st.status && !/Разведка/.test(st.status) && /(Манёвр \(Контакт\)|Контакт)/.test(st.status),
+        label + ": card status after contact maneuver " + JSON.stringify(st.status));
+
+      const btnInfo = await evalJs("(() => { const root = document.querySelector('[data-chain-controls]'); const add = document.querySelector('[data-chain-add]'); const rem = document.querySelector('[data-chain-remove]');" +
+        "if (!root || !add || !rem) return { missing: true }; const rr = root.getBoundingClientRect(); const a = add.getBoundingClientRect(); const m = rem.getBoundingClientRect();" +
+        "const app = window.__MGRS_APP__; const u = app.state.units.find((x) => x.id === 'zsu_1sq'); const p = app.mapLayer.worldToScreen(u.position.lat, u.position.lon); const c = document.getElementById('map').getBoundingClientRect();" +
+        "const cx = c.left + p.x; const cy = c.top + p.y; const icon = { l: cx - 17, t: cy - 17, r: cx + 17, b: cy + 17 };" +
+        "const hit = (b, o) => b.left < o.r && b.right > o.l && b.top < o.b && b.bottom > o.t;" +
+        "return { shown: !root.hidden && getComputedStyle(root).display !== 'none', rr: { l: rr.left, t: rr.top, r: rr.right, b: rr.bottom }, add: { w: a.width, h: a.height }, rem: { w: m.width, h: m.height }, overlapsIcon: hit(rr, icon)," +
+        " inView: rr.left >= 0 && rr.top >= 0 && rr.right <= innerWidth && rr.bottom <= innerHeight, overflowX: document.documentElement.scrollWidth - innerWidth }; })()");
+      assert(!btnInfo.missing && btnInfo.shown && !btnInfo.overlapsIcon && btnInfo.inView && btnInfo.add.w >= 44 && btnInfo.add.h >= 44 && btnInfo.rem.w >= 44 && btnInfo.rem.h >= 44 && btnInfo.overflowX <= 0,
+        label + ": chain buttons " + JSON.stringify(btnInfo));
+
+      let addC = await chainBtnCenter("[data-chain-add]");
+      await chainTouchTap(addC.x, addC.y);
+      st = await chainState();
+      assert(st.radialOpen && st.sel === "zsu_1sq" && st.hint && !st.hint.hidden && /Следующий приказ/.test(st.hint.text),
+        label + ": «+» did not open radial in queue mode " + JSON.stringify(st));
+      await chainRadialTouch("maneuver_fast", "maneuver");
+      st = await chainState();
+      assert(st.pending && st.pending.queued === true && /Следующий приказ/.test(st.prompt) && (st.prompt.match(/\(/g) || []).length <= 1,
+        label + ": queued maneuver prompt " + JSON.stringify(st));
+      let qdest = null;
+      for (const [dx, dy] of [[0, -200], [110, -120], [-110, -120], [0, 150], [120, 60], [-120, 60], [0, -90]]) {
+        const c = await emptyNear(dx, dy);
+        if (c.inside && !c.near) { qdest = c; break; }
+      }
+      assert(qdest, label + ": no empty map point for queued route");
+      await chainTouchTap(qdest.x, qdest.y);
+      st = await chainState();
+      const layerQ = await evalJs("(() => { const app = window.__MGRS_APP__; return app.mapLayer.getQueuedRouteSplit ? app.mapLayer.getQueuedRouteSplit() : null; })()");
+      assert(st.sel === "zsu_1sq" && st.queued.length === 1 && st.queued[0].type === "move" && st.hasRoute && !st.pending,
+        label + ": queued link not added or selection lost " + JSON.stringify(st));
+      assert(layerQ && Array.isArray(layerQ.routes) && layerQ.routes.length === 1, label + ": queued route not drawn " + JSON.stringify(layerQ));
+      const qStart = layerQ?.routes?.[0]?.turns?.[0]?.points?.[0] || null;
+      const startGapM = qStart && st.routeEnd ? await evalJs("(async () => { const m = await import('/src/mgrs.js'); return m.distanceMeters(" + JSON.stringify({ lat: qStart.lat, lon: qStart.lon }) + ", " + JSON.stringify({ lat: st.routeEnd.lat, lon: st.routeEnd.lon }) + "); })()") : null;
+      assert(startGapM != null && startGapM < 15, label + ": queued route does not start at end of current route " + JSON.stringify({ qStart, routeEnd: st.routeEnd, startGapM }));
+
+      // Вкладка «Приказы»: цепочка видна без раскрытия блока.
+      const chainTab = await evalJs("(async () => { const app = window.__MGRS_APP__; app.toggleSheetExpanded(true); await new Promise((r) => setTimeout(r, 150));" +
+        "document.querySelector('[data-sheet-tab=\"orders\"]')?.click(); await new Promise((r) => setTimeout(r, 300));" +
+        "const list = document.querySelector('[data-ux=\"orderChain\"]'); const items = [...(list?.querySelectorAll('[data-chain-stage]') || [])];" +
+        "const vis = list ? getComputedStyle(list).display !== 'none' && list.getBoundingClientRect().height > 0 : false;" +
+        "const page = document.querySelector('[data-sheet-page=\"orders\"]'); const oq = document.querySelector('[data-ux=\"orderQueue\"]');" +
+        "const first = page ? page.firstElementChild : null;" +
+        "const controls = document.querySelector('[data-chain-controls]');" +
+        "const res = { has: !!list, vis, n: items.length, text: list?.textContent || '', top: first === list, oqCollapsed: !!oq && !oq.querySelector('.ux-oq-body'), controlsHidden: !controls || controls.hidden || getComputedStyle(controls).display === 'none' };" +
+        "app.toggleSheetExpanded(false); return res; })()");
+      assert(chainTab.has && chainTab.vis && chainTab.n >= 2 && chainTab.top && chainTab.oqCollapsed && chainTab.controlsHidden,
+        label + ": chain list in orders tab " + JSON.stringify(chainTab));
+      await sleep(150);
+
+      // Сохранение / загрузка через HUD.
+      const saveCheck = await evalJs("(() => { const app = window.__MGRS_APP__; app.history.recordTurnSnapshot('проверка цепочки'); const json = app.exportSaveJson(); app.importSaveJson(json);" +
+        "const q = (app.state.orderQueue?.orders || []).filter((o) => o.unitId === 'zsu_1sq' && o.status === 'queued' && (o.chain === true || o.trigger?.chain === true));" +
+        "const u = app.state.units.find((x) => x.id === 'zsu_1sq'); return { n: q.length, flag: u.order?.maneuverOrder === true, sel: app.state.selectedUnitId }; })()");
+      assert(saveCheck.n === 1 && saveCheck.flag, label + ": chain or maneuver flag lost after save/load " + JSON.stringify(saveCheck));
+      await evalJs("window.__MGRS_APP__.selectUnit('zsu_1sq')");
+      await sleep(150);
+
+      let remC = await chainBtnCenter("[data-chain-remove]");
+      assert(remC && remC.shown, label + ": «−» not visible " + JSON.stringify(remC));
+      await chainTouchTap(remC.x, remC.y);
+      st = await chainState();
+      assert(st.sel === "zsu_1sq" && st.queued.length === 0 && st.hasRoute, label + ": first «−» should remove queued link " + JSON.stringify(st));
+      remC = await chainBtnCenter("[data-chain-remove]");
+      if (remC && remC.shown) await chainTouchTap(remC.x, remC.y);
+      st = await chainState();
+      assert(st.sel === "zsu_1sq" && !st.hasRoute, label + ": second «−» should remove current order, keeping selection " + JSON.stringify(st));
+
+      // Длинный маршрут + звено, затем ход: текущий ход сплошной, следующие пунктирные.
+      // Отдаляем карту, чтобы дальний тап задавал маршрут длиннее двух ходов.
+      await evalJs("(async () => { const app = window.__MGRS_APP__; app.selectUnit('zsu_1sq'); const vp = app.mapLayer.getViewport(); const z = Math.max(12, Math.round(vp.zoom) - 3); if (typeof app.mapLayer.setView === 'function') app.mapLayer.setView(vp.centerLat, vp.centerLon, z); else if (typeof app.mapLayer.setZoom === 'function') app.mapLayer.setZoom(z); await new Promise((r) => setTimeout(r, 250)); })()");
+      us = await unitScreen();
+      await chainTouchTap(us.x, us.y);
+      st = await chainState();
+      if (!st.radialOpen) { await chainTouchTap(us.x, us.y); }
+      await chainRadialTouch("maneuver_fast", "maneuver");
+      const far = await evalJs("(() => { const c = document.getElementById('map').getBoundingClientRect(); return { x: c.left + c.width * 0.5, y: c.top + 190 }; })()");
+      await chainTouchTap(far.x, far.y);
+      addC = await chainBtnCenter("[data-chain-add]");
+      if (addC && addC.shown) {
+        await chainTouchTap(addC.x, addC.y);
+        await chainRadialTouch("maneuver_stealth", "maneuver");
+        const far2 = await evalJs("(() => { const c = document.getElementById('map').getBoundingClientRect(); return { x: c.left + c.width * 0.85, y: c.top + 330 }; })()");
+        await chainTouchTap(far2.x, far2.y);
+      }
+      // Сценарий начинается во встречном контакте (~480 м до rf_1sq): остановка в точке контакта сняла бы маршрут.
+      // Для проверки пунктира будущих ходов уводим отряды РФ дальше дальности обнаружения.
+      await evalJs("(() => { const app = window.__MGRS_APP__; for (const e of app.state.units.filter((u) => u.side === 'rf')) { e.position = { ...e.position, lat: e.position.lat + 0.08, lon: e.position.lon + 0.08 }; e.detectedBy = []; } for (const u of app.state.units.filter((u) => u.side === 'zsu')) u.detectedEnemyIds = []; })()");
+      await evalJs("window.__MGRS_APP__.advanceTurn()");
+      await sleep(250);
+      await evalJs("window.__MGRS_APP__.selectUnit('zsu_1sq')");
+      await sleep(200);
+      const splits = await evalJs("(() => { const app = window.__MGRS_APP__; const a = app.mapLayer.getRouteTurnSplit(); const q = app.mapLayer.getQueuedRouteSplit();" +
+        "const u = app.state.units.find((x) => x.id === 'zsu_1sq'); return { hasRoute: !!u.route, a: a ? a.turns.map((t) => ({ turn: t.turn, solid: t.solid, dashed: t.dashed })) : null, q: q ? q.turns.map((t) => ({ turn: t.turn, solid: t.solid, dashed: t.dashed })) : null }; })()");
+      assert(splits.a && splits.a.length >= 1 && splits.a[0].solid && splits.a.slice(1).every((t) => t.dashed && !t.solid),
+        label + ": active route turn split " + JSON.stringify(splits));
+      assert(splits.a.length >= 2, label + ": route is not long enough to span turns " + JSON.stringify(splits));
+      if (splits.q) assert(splits.q.every((t) => t.turn === 1 ? t.solid : (t.dashed && !t.solid)), label + ": queued route split " + JSON.stringify(splits));
+      console.log("PASS  Chrome " + label + ": order chain buttons, queue mode, orders tab, save/load, turn dashes " + JSON.stringify({ promptText, status: st.status, saveCheck }));
+    }
+
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);
 
