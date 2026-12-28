@@ -11,6 +11,7 @@
 // Чистый ES-модуль, 100% детерминизм, без DOM, без MALE БпЛА.
 
 import PHYSICAL_PROFILES from "../data/physical_profiles.json" with { type: "json" };
+import OVT_COMBAT_PROFILES from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { getCommsCatalog } from "./comms_ew.js";
 import {
   WEAPON_PROFILES,
@@ -208,6 +209,20 @@ function collectSmallArmsEntries() {
     if (rof !== undefined) {
       specs.combatRofRpm = typeof rof === "object" ? { ...rof } : rof;
     }
+    const combatWep = OVT_COMBAT_PROFILES?.weapons?.[id] || null;
+    if (combatWep) {
+      if (combatWep.caliberMm !== undefined) specs.caliberMm = combatWep.caliberMm;
+      if (combatWep.warheadType !== undefined) specs.warheadType = combatWep.warheadType;
+      if (combatWep.fuzeType !== undefined) specs.fuzeType = combatWep.fuzeType;
+      if (Array.isArray(combatWep.penetrationByRangeM)) {
+        specs.penetrationByRangeM = combatWep.penetrationByRangeM.map((p) => [...p]);
+      }
+      if (combatWep.cepM !== undefined) specs.cepM = combatWep.cepM;
+      if (combatWep.reliability !== undefined) specs.reliability = combatWep.reliability;
+      if (combatWep.guidance !== undefined) specs.guidance = combatWep.guidance;
+      if (combatWep.topAttack !== undefined) specs.topAttack = Boolean(combatWep.topAttack);
+      if (combatWep.tandem !== undefined) specs.tandem = Boolean(combatWep.tandem);
+    }
 
     entries.push(
       makeEntry({
@@ -266,6 +281,22 @@ function collectArmorVehiclesEntries() {
     if (coaxWep) {
       specs.coaxWeaponId = arm.coax;
       specs.coaxWeaponRu = coaxWep.labelRu;
+    }
+    const combatVeh = OVT_COMBAT_PROFILES?.vehicles?.[id] || null;
+    if (combatVeh) {
+      if (combatVeh.armor) {
+        specs.armorByAspect = JSON.parse(JSON.stringify(combatVeh.armor));
+        specs.hasEra = Object.values(combatVeh.armor).some((a) => (a?.eraCeBonusMm || 0) > 0 || (a?.eraKeBonusMm || 0) > 0);
+      }
+      if (combatVeh.defense) {
+        specs.defense = JSON.parse(JSON.stringify(combatVeh.defense));
+        specs.hasSmokeLaunchers = (combatVeh.defense.smokeLaunchers?.charges || 0) > 0;
+        specs.hasKoep = Boolean(combatVeh.defense.koep?.installed);
+        specs.hasHardKillAps = Boolean(combatVeh.defense.hardKillAps?.installed);
+      }
+      if (Array.isArray(combatVeh.optics)) specs.optics = [...combatVeh.optics];
+      if (Array.isArray(combatVeh.crewSlots)) specs.crewSlots = [...combatVeh.crewSlots];
+      if (combatVeh.armament?.atgm) specs.atgmWeaponId = combatVeh.armament.atgm;
     }
 
     const nameRu = armor.labelRu || phys?.labelRu || id;

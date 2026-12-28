@@ -22,6 +22,7 @@ import {
 import { MANEUVER_MODES, getManeuverMode } from "./maneuver_modes.js";
 import { createRng, hashSeed } from "./rng.js";
 import EM_CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
+import { getIlluminationAtPoint } from "./fire_support.js";
 
 export const FOW_ISTAR_CONTRACT_VERSION = "1.0.0";
 export const CONTACT_LEVELS = Object.freeze(["none", "suspected", "detected", "identified"]);
@@ -309,6 +310,92 @@ export const WEATHER_TABLE = Object.freeze({
   fog: Object.freeze({ defaultVisibilityM: 500, precipThermalK: 0.9 }),
 });
 
+/**
+ * Расчёт эффективного светового коэффициента и бонуса/ослепления от осветительных средств
+ * с учётом диапазона оптики наблюдателя (visual / nvg / thermal).
+ * Принимает env.fireSupport (состояние fire_support) либо env.illuminationZones (оборачивается в состояние для getIlluminationAtPoint).
+ */
+export function resolveOpticalIllumination(observerPos, targetPos, opticDevice, env = {}) {
+  const dev = typeof opticDevice === "string"
+    ? (OPTICS_DEVICES[opticIdOf(opticDevice) ?? "naked_eye"] ?? OPTICS_DEVICES.naked_eye)
+    : (opticDevice && opticDevice.band ? opticDevice : OPTICS_DEVICES.naked_eye);
+  const cond = resolveConditions(env);
+  const light = cond.light;
+  const baseLightK = dev.light?.[light] ?? 1;
+
+  let fsState = null;
+  if (env && typeof env === "object") {
+    if (env.fireSupport && typeof env.fireSupport === "object") {
+      fsState = env.fireSupport;
+    } else if (Array.isArray(env.illuminationZones)) {
+      fsState = { illuminationZones: env.illuminationZones, frame: env.fireSupportFrame ?? null };
+    }
+  }
+
+  const tgtIllum = fsState && targetPos
+    ? getIlluminationAtPoint(fsState, targetPos)
+    : { illuminated: false, intensity: 0, visibilityBonusMult: 1, zones: [] };
+  const obsIllum = fsState && observerPos
+    ? getIlluminationAtPoint(fsState, observerPos)
+    : { illuminated: false, intensity: 0, visibilityBonusMult: 1, zones: [] };
+
+  const targetIntensity = Number.isFinite(tgtIllum.intensity) ? tgtIllum.intensity : 0;
+  const observerIntensity = Number.isFinite(obsIllum.intensity) ? obsIllum.intensity : 0;
+  const targetIlluminated = Boolean(tgtIllum.illuminated || env?.illuminated);
+  let observerDazzled = false;
+  let lightK = baseLightK;
+  let rangeBonusMult = 1;
+
+  if (light !== "day") {
+    if (dev.band === "visual") {
+      if (targetIntensity > 0) {
+        const cap = light === "night" ? 0.80 : 0.90;
+        const floor = light === "night" ? 0.25 : 0.55;
+        const lifted = Math.min(cap, floor + 0.55 * targetIntensity);
+        lightK = Math.max(baseLightK, lifted);
+        const bonus = Number.isFinite(tgtIllum.visibilityBonusMult) && tgtIllum.visibilityBonusMult > 1
+          ? tgtIllum.visibilityBonusMult
+          : (1 + 0.35 * targetIntensity);
+        rangeBonusMult = clamp(bonus, 1, 1.35);
+      } else if (env?.illuminated && light === "night") {
+        lightK = Math.max(baseLightK, 0.55);
+      }
+      if (!dev.aerial && observerIntensity > 0.3 && targetIntensity < 0.2) {
+        lightK *= 1 - 0.30 * observerIntensity;
+        observerDazzled = true;
+      }
+    } else if (dev.band === "nvg") {
+      if (targetIntensity > 0) {
+        if (targetIntensity <= 0.5) {
+          lightK = Math.min(0.95, baseLightK + 0.15 * (targetIntensity / 0.5));
+        } else if (targetIntensity <= 0.7) {
+          lightK = Math.min(0.95, baseLightK + 0.15);
+        } else {
+          lightK = Math.min(0.95, baseLightK + 0.15) * 0.90;
+        }
+      }
+      if (observerIntensity > 0.5) {
+        lightK *= clamp(1 - 0.55 * (observerIntensity - 0.4), 0.45, 1);
+        observerDazzled = true;
+      }
+    } else if (dev.band === "thermal") {
+      // Тепловизор не получает усиления от видимого света осветительного снаряда.
+      if (targetIntensity > 0.85) {
+        lightK = baseLightK * 0.96;
+      }
+    }
+  }
+
+  return {
+    lightK: r4(clamp(lightK, 0.01, 1.2)),
+    rangeBonusMult: r4(rangeBonusMult),
+    targetIlluminated,
+    observerDazzled,
+    targetIntensity: r3(targetIntensity),
+    observerIntensity: r3(observerIntensity),
+  };
+}
+
 export function resolveConditions(env = {}) {
   const light = normalizeLight(env.light ?? env.timeOfDay ?? env.illumination);
   const wRaw = typeof env.weather === "object" && env.weather ? (env.weather.kind ?? env.weather.type) : env.weather;
@@ -544,11 +631,20 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
     const forestT = thermal ? Math.pow(los.transmittance, dev.forestExtinctionMult) : los.transmittance;
     const smoke = smokeTransmittanceAlong(oPos, tPos, env.smokeClouds, dev);
     const atmos = Math.exp(-cond.extinctionPerM * distanceM * dev.atmosphereK) * (thermal ? cond.precipThermalK : 1);
+    const hasIllumData = Boolean(env.fireSupport || (Array.isArray(env.illuminationZones) && env.illuminationZones.length > 0));
     let lightK = dev.light[cond.light] ?? 1;
-    if (illum && dev.band === "visual") lightK = Math.max(lightK, 0.55);
+    let illumRangeBonus = 1;
+    let optIllum = null;
+    if (hasIllumData) {
+      optIllum = resolveOpticalIllumination(oPos, tPos, dev, env);
+      lightK = optIllum.lightK;
+      illumRangeBonus = optIllum.rangeBonusMult;
+    } else if (illum && dev.band === "visual") {
+      lightK = Math.max(lightK, 0.55);
+    }
     const perceived = ang.angularHeightMrad * dev.magnification;
     const angularScore = perceived / (perceived + REF_ANGULAR_MRAD);
-    const rangeK = clamp(1 - 0.7 * (distanceM / (dev.maxRangeM * Math.max(0.05, lightK))), 0, 1);
+    const rangeK = clamp(1 - 0.7 * (distanceM / (dev.maxRangeM * Math.max(0.05, lightK) * illumRangeBonus)), 0, 1);
     const areaK = clamp(Math.sqrt(Math.max(ang.frontalAreaM2, 0.01) / REF_FRONTAL_AREA_M2), 0.5, 2.2);
     let sizeK = thermal ? sizeProf.thermalFactor : sizeProf.visualFactor;
     if (thermal && sizeProf.isVehicle && (moving || firing)) sizeK += sizeProf.engineHeatBonus * 0.5;
@@ -581,6 +677,11 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
       perceivedAngularMrad: r4(perceived), smokePathM: r3(smoke.pathInSmokeM), smokeMultispectral: smoke.multispectralCrossed,
       fovDeg: fov.fovDeg, fovInside: fov.inside, fovOffsetDeg: fov.offsetDeg,
       clutterK: r4(clutterK), thermalContrastK: r4(thermalK),
+      ...(optIllum ? {
+        targetIlluminated: optIllum.targetIlluminated,
+        observerDazzled: optIllum.observerDazzled,
+        illumRangeBonusMult: optIllum.rangeBonusMult,
+      } : {}),
     };
     result.perOptic[oid] = entry;
     if (!best || entry.score > best.score + 1e-9) best = entry;

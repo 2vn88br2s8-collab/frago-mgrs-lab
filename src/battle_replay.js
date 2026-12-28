@@ -7,6 +7,7 @@
  */
 
 import { deepClone, isSoldierCombatReady } from "./save_history.js";
+import { getActiveSmokeScreens } from "./smoke_registry.js";
 
 export const BATTLE_RECORDING_SCHEMA = "frago-mgrs-battle-replay";
 export const BATTLE_RECORDING_VERSION = "1.0.0";
@@ -367,17 +368,7 @@ function extractFortifications(state) {
 }
 
 function extractSmoke(state) {
-  const list = [];
-  if (Array.isArray(state?.smoke)) {
-    for (const s of state.smoke) list.push(deepClone(s));
-  }
-  if (Array.isArray(state?.smokeClouds)) {
-    for (const s of state.smokeClouds) list.push(deepClone(s));
-  }
-  if (Array.isArray(state?.fireSupport?.smokeScreens)) {
-    for (const s of state.fireSupport.smokeScreens) list.push(deepClone(s));
-  }
-  return list;
+  return getActiveSmokeScreens(state).map((s) => deepClone(s));
 }
 
 function extractEnvironment(state) {

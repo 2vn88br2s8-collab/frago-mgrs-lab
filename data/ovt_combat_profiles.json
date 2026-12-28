@@ -1,0 +1,1341 @@
+{
+  "schema": "frago-mgrs-ovt-combat-v1",
+  "version": "1.0.0",
+  "notes": "Единый справочник ТТХ оружия, СИБЗ и проекционной брони ОВТ. Расчётные игровые параметры без точного открытого источника помечены tag: \"допущение\".",
+  "personalArmor": {
+    "none": {
+      "labelRu": "Без СИБЗ",
+      "zones": {},
+      "fragResist": 0,
+      "tag": "допущение"
+    },
+    "helmet_only": {
+      "labelRu": "Шлем общевойсковой",
+      "zones": {
+        "head": {
+          "keMm": 4,
+          "fragResist": 0.75,
+          "tag": "допущение"
+        }
+      },
+      "fragResist": 0.15,
+      "tag": "допущение"
+    },
+    "vest_br3": {
+      "labelRu": "Бронежилет Бр3 + шлем",
+      "zones": {
+        "torso": {
+          "keMm": 6,
+          "fragResist": 0.8,
+          "tag": "допущение"
+        },
+        "head": {
+          "keMm": 4,
+          "fragResist": 0.75,
+          "tag": "допущение"
+        }
+      },
+      "fragResist": 0.35,
+      "tag": "допущение"
+    },
+    "vest_br4_helmet": {
+      "labelRu": "Бронежилет Бр4 + шлем",
+      "zones": {
+        "torso": {
+          "keMm": 9,
+          "fragResist": 0.85,
+          "tag": "допущение"
+        },
+        "head": {
+          "keMm": 4,
+          "fragResist": 0.75,
+          "tag": "допущение"
+        },
+        "shoulder": {
+          "keMm": 2,
+          "fragResist": 0.45,
+          "tag": "допущение"
+        }
+      },
+      "fragResist": 0.45,
+      "tag": "допущение"
+    },
+    "vest_br5_full": {
+      "labelRu": "Бронежилет Бр5 + противоосколочный комплект + шлем",
+      "zones": {
+        "torso": {
+          "keMm": 12,
+          "fragResist": 0.9,
+          "tag": "допущение"
+        },
+        "head": {
+          "keMm": 5,
+          "fragResist": 0.8,
+          "tag": "допущение"
+        },
+        "shoulder": {
+          "keMm": 3,
+          "fragResist": 0.65,
+          "tag": "допущение"
+        },
+        "arm": {
+          "keMm": 1,
+          "fragResist": 0.35,
+          "tag": "допущение"
+        },
+        "leg": {
+          "keMm": 1,
+          "fragResist": 0.3,
+          "tag": "допущение"
+        }
+      },
+      "fragResist": 0.6,
+      "tag": "допущение"
+    }
+  },
+  "weapons": {
+    "ak74": {
+      "labelRu": "АК-74",
+      "kind": "small_arms",
+      "caliberMm": 5.45,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 400,
+      "maxRangeM": 600,
+      "rounds": 3,
+      "baseHit": 0.3,
+      "penetrationMm": 6,
+      "penetrationByRangeM": [
+        [
+          50,
+          7
+        ],
+        [
+          100,
+          6
+        ],
+        [
+          300,
+          4
+        ],
+        [
+          600,
+          2
+        ]
+      ],
+      "cepM": 0.4,
+      "reliability": 0.99,
+      "lethality": 1,
+      "suppression": 5,
+      "ammo": 120,
+      "tag": "допущение"
+    },
+    "ak74m": {
+      "labelRu": "АК-74М",
+      "kind": "small_arms",
+      "caliberMm": 5.45,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 400,
+      "maxRangeM": 600,
+      "rounds": 3,
+      "baseHit": 0.3,
+      "penetrationMm": 6,
+      "penetrationByRangeM": [
+        [
+          50,
+          7
+        ],
+        [
+          100,
+          6
+        ],
+        [
+          300,
+          4
+        ],
+        [
+          600,
+          2
+        ]
+      ],
+      "cepM": 0.4,
+      "reliability": 0.99,
+      "lethality": 1,
+      "suppression": 5,
+      "ammo": 120,
+      "tag": "допущение"
+    },
+    "aks74u": {
+      "labelRu": "АКС-74У",
+      "kind": "small_arms",
+      "caliberMm": 5.45,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 200,
+      "maxRangeM": 400,
+      "rounds": 3,
+      "baseHit": 0.26,
+      "penetrationMm": 5,
+      "penetrationByRangeM": [
+        [
+          50,
+          6
+        ],
+        [
+          100,
+          5
+        ],
+        [
+          200,
+          3.5
+        ],
+        [
+          400,
+          1.5
+        ]
+      ],
+      "cepM": 0.6,
+      "reliability": 0.99,
+      "lethality": 0.9,
+      "suppression": 4,
+      "ammo": 120,
+      "tag": "допущение"
+    },
+    "rpk74": {
+      "labelRu": "РПК-74",
+      "kind": "small_arms",
+      "caliberMm": 5.45,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 600,
+      "maxRangeM": 800,
+      "rounds": 6,
+      "baseHit": 0.28,
+      "penetrationMm": 6,
+      "penetrationByRangeM": [
+        [
+          50,
+          7.5
+        ],
+        [
+          100,
+          6
+        ],
+        [
+          400,
+          4
+        ],
+        [
+          800,
+          2
+        ]
+      ],
+      "cepM": 0.5,
+      "reliability": 0.99,
+      "lethality": 1,
+      "suppression": 8,
+      "ammo": 180,
+      "tag": "допущение"
+    },
+    "pkm": {
+      "labelRu": "ПКМ",
+      "kind": "small_arms",
+      "caliberMm": 7.62,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 800,
+      "maxRangeM": 1000,
+      "rounds": 8,
+      "baseHit": 0.3,
+      "penetrationMm": 8,
+      "penetrationByRangeM": [
+        [
+          100,
+          9
+        ],
+        [
+          300,
+          8
+        ],
+        [
+          600,
+          5.5
+        ],
+        [
+          1000,
+          3
+        ]
+      ],
+      "cepM": 0.6,
+      "reliability": 0.99,
+      "lethality": 1.15,
+      "suppression": 10,
+      "ammo": 300,
+      "tag": "допущение"
+    },
+    "nsv": {
+      "labelRu": "НСВ-12,7",
+      "kind": "hmg",
+      "caliberMm": 12.7,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 1000,
+      "maxRangeM": 1500,
+      "rounds": 6,
+      "baseHit": 0.26,
+      "penetrationMm": 20,
+      "penetrationByRangeM": [
+        [
+          100,
+          22
+        ],
+        [
+          500,
+          20
+        ],
+        [
+          1000,
+          14
+        ],
+        [
+          1500,
+          9
+        ]
+      ],
+      "cepM": 0.9,
+      "reliability": 0.98,
+      "lethality": 1.6,
+      "suppression": 12,
+      "ammo": 150,
+      "tag": "допущение"
+    },
+    "svd": {
+      "labelRu": "СВД",
+      "kind": "small_arms",
+      "caliberMm": 7.62,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 800,
+      "maxRangeM": 1200,
+      "rounds": 1,
+      "baseHit": 0.55,
+      "penetrationMm": 8,
+      "penetrationByRangeM": [
+        [
+          100,
+          9
+        ],
+        [
+          400,
+          8
+        ],
+        [
+          800,
+          5.5
+        ],
+        [
+          1200,
+          3
+        ]
+      ],
+      "cepM": 0.2,
+      "reliability": 0.99,
+      "lethality": 1.3,
+      "suppression": 6,
+      "ammo": 40,
+      "tag": "допущение"
+    },
+    "pm_pistol": {
+      "labelRu": "ПМ",
+      "kind": "small_arms",
+      "caliberMm": 9,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 25,
+      "maxRangeM": 50,
+      "rounds": 2,
+      "baseHit": 0.3,
+      "penetrationMm": 2,
+      "penetrationByRangeM": [
+        [
+          10,
+          2.5
+        ],
+        [
+          25,
+          2
+        ],
+        [
+          50,
+          1
+        ]
+      ],
+      "cepM": 0.5,
+      "reliability": 0.99,
+      "lethality": 0.7,
+      "suppression": 2,
+      "ammo": 16,
+      "tag": "допущение"
+    },
+    "rpg7": {
+      "labelRu": "РПГ-7",
+      "kind": "anti_armor",
+      "caliberMm": 85,
+      "warheadType": "HEAT",
+      "fuzeType": "contact",
+      "effectiveRangeM": 300,
+      "maxRangeM": 500,
+      "rounds": 1,
+      "baseHit": 0.45,
+      "penetrationMm": 300,
+      "penetrationByRangeM": [
+        [
+          50,
+          300
+        ],
+        [
+          500,
+          300
+        ]
+      ],
+      "cepM": 2.2,
+      "reliability": 0.94,
+      "guidance": "manual",
+      "topAttack": false,
+      "tandem": false,
+      "speedMps": 140,
+      "lethality": 1.5,
+      "suppression": 12,
+      "ammo": 3,
+      "blast": true,
+      "blastRadiusM": 6,
+      "tag": "допущение"
+    },
+    "rpg7_pg7vl": {
+      "labelRu": "РПГ-7 (ПГ-7ВЛ)",
+      "kind": "anti_armor",
+      "caliberMm": 93,
+      "warheadType": "HEAT",
+      "fuzeType": "contact",
+      "effectiveRangeM": 300,
+      "maxRangeM": 500,
+      "rounds": 1,
+      "baseHit": 0.45,
+      "penetrationMm": 500,
+      "penetrationByRangeM": [
+        [
+          50,
+          500
+        ],
+        [
+          500,
+          500
+        ]
+      ],
+      "cepM": 2.2,
+      "reliability": 0.94,
+      "guidance": "manual",
+      "topAttack": false,
+      "tandem": false,
+      "speedMps": 140,
+      "lethality": 1.5,
+      "suppression": 12,
+      "ammo": 3,
+      "blast": true,
+      "blastRadiusM": 6,
+      "tag": "допущение"
+    },
+    "rpg26": {
+      "labelRu": "РПГ-26",
+      "kind": "anti_armor",
+      "caliberMm": 72.5,
+      "warheadType": "HEAT",
+      "fuzeType": "contact",
+      "effectiveRangeM": 170,
+      "maxRangeM": 250,
+      "rounds": 1,
+      "baseHit": 0.45,
+      "penetrationMm": 440,
+      "penetrationByRangeM": [
+        [
+          30,
+          440
+        ],
+        [
+          250,
+          440
+        ]
+      ],
+      "cepM": 1.8,
+      "reliability": 0.95,
+      "guidance": "manual",
+      "topAttack": false,
+      "tandem": false,
+      "speedMps": 144,
+      "lethality": 1.4,
+      "suppression": 10,
+      "ammo": 1,
+      "blast": true,
+      "blastRadiusM": 5,
+      "tag": "допущение"
+    },
+    "gp25": {
+      "labelRu": "ГП-25",
+      "kind": "frag",
+      "caliberMm": 40,
+      "warheadType": "HE",
+      "fuzeType": "contact",
+      "effectiveRangeM": 300,
+      "maxRangeM": 400,
+      "minRangeM": 30,
+      "rounds": 1,
+      "baseHit": 0.3,
+      "penetrationMm": 0,
+      "penetrationByRangeM": [
+        [
+          30,
+          0
+        ],
+        [
+          400,
+          0
+        ]
+      ],
+      "cepM": 4.5,
+      "reliability": 0.96,
+      "lethality": 1.1,
+      "suppression": 10,
+      "ammo": 10,
+      "blast": true,
+      "blastRadiusM": 8,
+      "tag": "допущение"
+    },
+    "ags17": {
+      "labelRu": "АГС-17",
+      "kind": "frag",
+      "caliberMm": 30,
+      "warheadType": "HE",
+      "fuzeType": "contact",
+      "effectiveRangeM": 800,
+      "maxRangeM": 1700,
+      "rounds": 4,
+      "baseHit": 0.22,
+      "penetrationMm": 0,
+      "penetrationByRangeM": [
+        [
+          100,
+          0
+        ],
+        [
+          1700,
+          0
+        ]
+      ],
+      "cepM": 6,
+      "reliability": 0.97,
+      "lethality": 1.2,
+      "suppression": 12,
+      "ammo": 60,
+      "blast": true,
+      "blastRadiusM": 7,
+      "tag": "допущение"
+    },
+    "fagot": {
+      "labelRu": "ПТРК «Фагот»",
+      "kind": "anti_armor",
+      "caliberMm": 120,
+      "warheadType": "HEAT",
+      "fuzeType": "contact",
+      "effectiveRangeM": 2000,
+      "maxRangeM": 2500,
+      "rounds": 1,
+      "baseHit": 0.7,
+      "penetrationMm": 460,
+      "penetrationByRangeM": [
+        [
+          75,
+          460
+        ],
+        [
+          2500,
+          460
+        ]
+      ],
+      "cepM": 1,
+      "reliability": 0.92,
+      "guided": true,
+      "guidance": "wire",
+      "topAttack": false,
+      "tandem": false,
+      "speedMps": 186,
+      "lethality": 1.5,
+      "suppression": 10,
+      "ammo": 3,
+      "tag": "допущение"
+    },
+    "stugna": {
+      "labelRu": "ПТРК «Стугна-П»",
+      "kind": "anti_armor",
+      "caliberMm": 130,
+      "warheadType": "HEAT",
+      "fuzeType": "contact",
+      "effectiveRangeM": 2500,
+      "maxRangeM": 5000,
+      "rounds": 1,
+      "baseHit": 0.75,
+      "penetrationMm": 800,
+      "penetrationByRangeM": [
+        [
+          100,
+          800
+        ],
+        [
+          5000,
+          800
+        ]
+      ],
+      "cepM": 0.7,
+      "reliability": 0.94,
+      "guided": true,
+      "guidance": "laser",
+      "topAttack": false,
+      "tandem": true,
+      "speedMps": 200,
+      "lethality": 1.5,
+      "suppression": 10,
+      "ammo": 3,
+      "tag": "допущение"
+    },
+    "javelin": {
+      "labelRu": "FGM-148 Javelin",
+      "kind": "anti_armor",
+      "caliberMm": 127,
+      "warheadType": "HEAT",
+      "fuzeType": "contact",
+      "effectiveRangeM": 2500,
+      "maxRangeM": 4000,
+      "rounds": 1,
+      "baseHit": 0.8,
+      "penetrationMm": 750,
+      "penetrationByRangeM": [
+        [
+          150,
+          750
+        ],
+        [
+          4000,
+          750
+        ]
+      ],
+      "cepM": 0.6,
+      "reliability": 0.94,
+      "guided": true,
+      "guidance": "ir_f_and_f",
+      "topAttack": true,
+      "tandem": true,
+      "speedMps": 140,
+      "lethality": 1.5,
+      "suppression": 10,
+      "ammo": 1,
+      "tag": "допущение"
+    },
+    "igla": {
+      "labelRu": "ПЗРК «Игла»",
+      "kind": "aa",
+      "caliberMm": 72,
+      "warheadType": "HE",
+      "fuzeType": "proximity",
+      "effectiveRangeM": 3000,
+      "maxRangeM": 5000,
+      "rounds": 0,
+      "baseHit": 0,
+      "penetrationMm": 0,
+      "penetrationByRangeM": [
+        [
+          500,
+          0
+        ],
+        [
+          5000,
+          0
+        ]
+      ],
+      "cepM": 1.5,
+      "reliability": 0.9,
+      "guided": true,
+      "guidance": "ir",
+      "lethality": 0,
+      "suppression": 0,
+      "ammo": 1,
+      "tag": "допущение"
+    },
+    "stinger": {
+      "labelRu": "FIM-92 Stinger",
+      "kind": "aa",
+      "caliberMm": 70,
+      "warheadType": "HE",
+      "fuzeType": "proximity",
+      "effectiveRangeM": 3000,
+      "maxRangeM": 4800,
+      "rounds": 0,
+      "baseHit": 0,
+      "penetrationMm": 0,
+      "penetrationByRangeM": [
+        [
+          500,
+          0
+        ],
+        [
+          4800,
+          0
+        ]
+      ],
+      "cepM": 1.5,
+      "reliability": 0.92,
+      "guided": true,
+      "guidance": "ir",
+      "lethality": 0,
+      "suppression": 0,
+      "ammo": 1,
+      "tag": "допущение"
+    },
+    "mortar82": {
+      "labelRu": "82-мм миномёт",
+      "kind": "frag",
+      "caliberMm": 82,
+      "warheadType": "HE",
+      "fuzeType": "contact",
+      "effectiveRangeM": 3000,
+      "maxRangeM": 4000,
+      "minRangeM": 85,
+      "rounds": 2,
+      "baseHit": 0.18,
+      "penetrationMm": 0,
+      "penetrationByRangeM": [
+        [
+          85,
+          0
+        ],
+        [
+          4000,
+          0
+        ]
+      ],
+      "cepM": 22,
+      "reliability": 0.97,
+      "lethality": 1.3,
+      "suppression": 14,
+      "ammo": 20,
+      "blast": true,
+      "blastRadiusM": 25,
+      "indirect": true,
+      "tag": "допущение"
+    },
+    "2a46_125mm": {
+      "labelRu": "125-мм пушка 2А46",
+      "kind": "tank_gun",
+      "caliberMm": 125,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 2000,
+      "maxRangeM": 4000,
+      "rounds": 1,
+      "baseHit": 0.55,
+      "penetrationMm": 450,
+      "penetrationByRangeM": [
+        [
+          500,
+          480
+        ],
+        [
+          1000,
+          460
+        ],
+        [
+          2000,
+          450
+        ],
+        [
+          3000,
+          390
+        ],
+        [
+          4000,
+          340
+        ]
+      ],
+      "cepM": 0.8,
+      "reliability": 0.98,
+      "speedMps": 1700,
+      "lethality": 2,
+      "suppression": 18,
+      "ammo": 39,
+      "blast": true,
+      "blastRadiusM": 18,
+      "ammoVariants": {
+        "AP": {
+          "warheadType": "AP",
+          "fuzeType": "contact",
+          "penetrationByRangeM": [
+            [
+              500,
+              480
+            ],
+            [
+              1000,
+              460
+            ],
+            [
+              2000,
+              450
+            ],
+            [
+              3000,
+              390
+            ],
+            [
+              4000,
+              340
+            ]
+          ]
+        },
+        "HEAT": {
+          "warheadType": "HEAT",
+          "fuzeType": "contact",
+          "penetrationByRangeM": [
+            [
+              100,
+              520
+            ],
+            [
+              4000,
+              520
+            ]
+          ]
+        },
+        "HE": {
+          "warheadType": "HE",
+          "fuzeType": "contact",
+          "penetrationByRangeM": [
+            [
+              100,
+              25
+            ],
+            [
+              4000,
+              25
+            ]
+          ]
+        }
+      },
+      "tag": "допущение"
+    },
+    "2a42_30mm": {
+      "labelRu": "30-мм пушка 2А42",
+      "kind": "autocannon",
+      "caliberMm": 30,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 1500,
+      "maxRangeM": 2000,
+      "rounds": 6,
+      "baseHit": 0.32,
+      "penetrationMm": 45,
+      "penetrationByRangeM": [
+        [
+          200,
+          55
+        ],
+        [
+          500,
+          48
+        ],
+        [
+          1000,
+          45
+        ],
+        [
+          1500,
+          35
+        ],
+        [
+          2000,
+          25
+        ]
+      ],
+      "cepM": 1.4,
+      "reliability": 0.97,
+      "speedMps": 960,
+      "lethality": 1.5,
+      "suppression": 14,
+      "ammo": 500,
+      "blast": true,
+      "blastRadiusM": 6,
+      "ammoVariants": {
+        "AP": {
+          "warheadType": "AP",
+          "fuzeType": "contact",
+          "penetrationByRangeM": [
+            [
+              200,
+              55
+            ],
+            [
+              500,
+              48
+            ],
+            [
+              1000,
+              45
+            ],
+            [
+              1500,
+              35
+            ],
+            [
+              2000,
+              25
+            ]
+          ]
+        },
+        "HE": {
+          "warheadType": "HE",
+          "fuzeType": "contact",
+          "penetrationByRangeM": [
+            [
+              100,
+              8
+            ],
+            [
+              2000,
+              8
+            ]
+          ]
+        }
+      },
+      "tag": "допущение"
+    },
+    "kpvt_14_5": {
+      "labelRu": "14,5-мм КПВТ",
+      "kind": "hmg",
+      "caliberMm": 14.5,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 1000,
+      "maxRangeM": 2000,
+      "rounds": 8,
+      "baseHit": 0.28,
+      "penetrationMm": 30,
+      "penetrationByRangeM": [
+        [
+          100,
+          35
+        ],
+        [
+          500,
+          30
+        ],
+        [
+          1000,
+          22
+        ],
+        [
+          2000,
+          12
+        ]
+      ],
+      "cepM": 1.2,
+      "reliability": 0.98,
+      "speedMps": 1000,
+      "lethality": 1.5,
+      "suppression": 12,
+      "ammo": 500,
+      "tag": "допущение"
+    },
+    "pkt_coax": {
+      "labelRu": "7,62-мм спаренный ПКТ",
+      "kind": "small_arms",
+      "caliberMm": 7.62,
+      "warheadType": "AP",
+      "fuzeType": "contact",
+      "effectiveRangeM": 800,
+      "maxRangeM": 1000,
+      "rounds": 10,
+      "baseHit": 0.3,
+      "penetrationMm": 8,
+      "penetrationByRangeM": [
+        [
+          100,
+          9
+        ],
+        [
+          300,
+          8
+        ],
+        [
+          600,
+          5.5
+        ],
+        [
+          1000,
+          3
+        ]
+      ],
+      "cepM": 0.7,
+      "reliability": 0.99,
+      "lethality": 1.1,
+      "suppression": 10,
+      "ammo": 2000,
+      "tag": "допущение"
+    }
+  },
+  "profileAliases": {
+    "t72": "t72b",
+    "t_72": "t72b",
+    "t72b": "t72b",
+    "tank": "t72b",
+    "mbt": "t72b",
+    "bmp": "bmp2",
+    "bmp2": "bmp2",
+    "bmp_2": "bmp2",
+    "ifv": "bmp2",
+    "btr": "btr80",
+    "btr80": "btr80",
+    "btr_80": "btr80",
+    "apc": "btr80",
+    "ural": "ural_4320",
+    "ural_4320": "ural_4320",
+    "ural4320": "ural_4320",
+    "truck": "ural_4320"
+  },
+  "vehicles": {
+    "t72b": {
+      "labelRu": "Т-72Б",
+      "physicalProfileId": "t72b",
+      "integrity": 100,
+      "armorMm": 500,
+      "armor": {
+        "front": {
+          "keMm": 480,
+          "ceMm": 560,
+          "eraCeBonusMm": 280,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "side": {
+          "keMm": 80,
+          "ceMm": 100,
+          "eraCeBonusMm": 180,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "rear": {
+          "keMm": 45,
+          "ceMm": 45,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "top": {
+          "keMm": 35,
+          "ceMm": 40,
+          "eraCeBonusMm": 120,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        }
+      },
+      "armament": {
+        "main": "2a46_125mm",
+        "coax": "pkt_coax",
+        "atgm": null
+      },
+      "defense": {
+        "smokeLaunchers": {
+          "charges": 8,
+          "blocksThermal": false,
+          "radiusM": 40,
+          "durationTurns": 2,
+          "tag": "допущение"
+        },
+        "koep": {
+          "installed": false,
+          "name": null,
+          "charges": null
+        },
+        "hardKillAps": {
+          "installed": false,
+          "name": null,
+          "ammo": 0
+        },
+        "firefighting": {
+          "autoCharges": 2,
+          "manual": true,
+          "tag": "допущение"
+        }
+      },
+      "optics": [
+        "naked_eye",
+        "binoculars",
+        "nvg"
+      ],
+      "crewSlots": [
+        "commander",
+        "gunner",
+        "driver"
+      ],
+      "flammabilityMult": 1.15,
+      "signatures": {
+        "visual": 1,
+        "thermal": 1.25,
+        "acoustic": 1.3,
+        "tag": "допущение"
+      },
+      "tag": "допущение"
+    },
+    "bmp2": {
+      "labelRu": "БМП-2",
+      "physicalProfileId": "bmp2",
+      "integrity": 100,
+      "armorMm": 33,
+      "armor": {
+        "front": {
+          "keMm": 33,
+          "ceMm": 35,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "side": {
+          "keMm": 19,
+          "ceMm": 19,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "rear": {
+          "keMm": 16,
+          "ceMm": 16,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "top": {
+          "keMm": 12,
+          "ceMm": 12,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        }
+      },
+      "armament": {
+        "main": "2a42_30mm",
+        "coax": "pkt_coax",
+        "atgm": "fagot"
+      },
+      "defense": {
+        "smokeLaunchers": {
+          "charges": 6,
+          "blocksThermal": false,
+          "radiusM": 35,
+          "durationTurns": 2,
+          "tag": "допущение"
+        },
+        "koep": {
+          "installed": false,
+          "name": null,
+          "charges": null
+        },
+        "hardKillAps": {
+          "installed": false,
+          "name": null,
+          "ammo": 0
+        },
+        "firefighting": {
+          "autoCharges": 1,
+          "manual": true,
+          "tag": "допущение"
+        }
+      },
+      "optics": [
+        "naked_eye",
+        "binoculars",
+        "nvg"
+      ],
+      "crewSlots": [
+        "commander",
+        "gunner",
+        "driver"
+      ],
+      "flammabilityMult": 1.2,
+      "signatures": {
+        "visual": 0.9,
+        "thermal": 1.05,
+        "acoustic": 1,
+        "tag": "допущение"
+      },
+      "tag": "допущение"
+    },
+    "btr80": {
+      "labelRu": "БТР-80",
+      "physicalProfileId": "btr80",
+      "integrity": 100,
+      "armorMm": 12,
+      "armor": {
+        "front": {
+          "keMm": 12,
+          "ceMm": 12,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "side": {
+          "keMm": 9,
+          "ceMm": 9,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "rear": {
+          "keMm": 7,
+          "ceMm": 7,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "top": {
+          "keMm": 6,
+          "ceMm": 6,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        }
+      },
+      "armament": {
+        "main": "kpvt_14_5",
+        "coax": "pkt_coax",
+        "atgm": null
+      },
+      "defense": {
+        "smokeLaunchers": {
+          "charges": 6,
+          "blocksThermal": false,
+          "radiusM": 35,
+          "durationTurns": 2,
+          "tag": "допущение"
+        },
+        "koep": {
+          "installed": false,
+          "name": null,
+          "charges": null
+        },
+        "hardKillAps": {
+          "installed": false,
+          "name": null,
+          "ammo": 0
+        },
+        "firefighting": {
+          "autoCharges": 1,
+          "manual": true,
+          "tag": "допущение"
+        }
+      },
+      "optics": [
+        "naked_eye",
+        "binoculars",
+        "nvg"
+      ],
+      "crewSlots": [
+        "commander",
+        "gunner",
+        "driver"
+      ],
+      "flammabilityMult": 1.05,
+      "signatures": {
+        "visual": 0.85,
+        "thermal": 0.95,
+        "acoustic": 0.9,
+        "tag": "допущение"
+      },
+      "tag": "допущение"
+    },
+    "ural_4320": {
+      "labelRu": "Урал-4320",
+      "physicalProfileId": "ural_4320",
+      "integrity": 60,
+      "armorMm": 0,
+      "armor": {
+        "front": {
+          "keMm": 0,
+          "ceMm": 0,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "side": {
+          "keMm": 0,
+          "ceMm": 0,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "rear": {
+          "keMm": 0,
+          "ceMm": 0,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        },
+        "top": {
+          "keMm": 0,
+          "ceMm": 0,
+          "eraCeBonusMm": 0,
+          "eraKeBonusMm": 0,
+          "tag": "допущение"
+        }
+      },
+      "armament": {
+        "main": null,
+        "coax": null,
+        "atgm": null
+      },
+      "defense": {
+        "smokeLaunchers": {
+          "charges": 0,
+          "blocksThermal": false,
+          "radiusM": 0,
+          "durationTurns": 0
+        },
+        "koep": {
+          "installed": false,
+          "name": null,
+          "charges": null
+        },
+        "hardKillAps": {
+          "installed": false,
+          "name": null,
+          "ammo": 0
+        },
+        "firefighting": {
+          "autoCharges": 0,
+          "manual": true,
+          "tag": "допущение"
+        }
+      },
+      "optics": [
+        "naked_eye"
+      ],
+      "crewSlots": [
+        "driver"
+      ],
+      "flammabilityMult": 1.35,
+      "signatures": {
+        "visual": 0.9,
+        "thermal": 0.85,
+        "acoustic": 0.85,
+        "tag": "допущение"
+      },
+      "tag": "допущение"
+    }
+  }
+}
