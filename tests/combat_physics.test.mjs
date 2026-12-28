@@ -673,7 +673,7 @@ test("гигиена: 0 Math.random, 0 запрещённой аббревиат
   ];
   for (const rel of srcFiles) {
     const body = readFileSync(new URL("../" + rel, import.meta.url), "utf8");
-    assert.ok(!body.includes("Math." + "random("), `${rel} не должен содержать Math.random(`);
+    assert.ok(!body.includes("Math." + "random("), `${rel} не должен содержать Math.random`);
     assert.ok(!body.includes(forbiddenAbbr), `${rel} не должен содержать запрещённую аббревиатуру`);
     assert.ok(!body.includes("https" + "://"), `${rel} не должен содержать https://`);
     assert.ok(!body.includes("node:fs"), `${rel} не должен импортировать node:fs (браузерная совместимость)`);
