@@ -109,6 +109,11 @@ export function marchRouteHintForUnit(deps = {}, state, unitId, baseText = "", o
 function renderMarchReactionHtml(m, compact) {
   if (!m.marchContactReaction) return "";
   const p = [];
+  if (compact) {
+    // Свёрнутая карточка: только выбранная реакция, без кнопок — выбор делается в развёрнутой.
+    p.push('<span class="chu-status-line chu-march-reaction-compact" data-march-reaction="' + escapeHtml(m.marchContactReaction) + '" data-march-reaction-set="' + escapeHtml(m.marchContactReaction) + '" aria-pressed="true">При контакте: ' + escapeHtml(MARCH_CONTACT_REACTION_RU[m.marchContactReaction]) + "</span>");
+    return p.join("");
+  }
   p.push('<div class="chu-march-reaction' + (compact ? " chu-march-reaction-compact" : "") + '" data-march-reaction="' + escapeHtml(m.marchContactReaction) + '"'
     + (m.unitId != null ? ' data-march-unit="' + escapeHtml(m.unitId) + '"' : "") + ' role="group" aria-label="Реакция на контакт при марше">');
   p.push('<span class="chu-march-reaction-title">При контакте:</span>');

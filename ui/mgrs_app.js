@@ -16,6 +16,7 @@ import {
 } from "./order_chain_ui.js";
 import * as cardRoster from "./mgrs_card_roster.js";
 import { createMgrsMapLayer } from "./mgrs_map_layer.js";
+import * as combatStatusUi from "./combat_status_ui.js";
 import * as symbolsLayer from "./mgrs_symbols_layer.js";
 import { resolveSquadVolley, weaponProfile } from "../src/squad_combat.js";
 import { createRng } from "../src/rng.js";
@@ -53,6 +54,9 @@ import {
   enqueueChainedOrder,
   cancelLastChainOrder,
   clearUnitChain,
+  getUnitCombatStatus,
+  buildTurnSummary,
+  setMarchContactReaction,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -1614,7 +1618,7 @@ export function initMgrsHud() {
     if (!checkCommsForOrder(unit).ok) return;
     if (spec.kind === "move") {
       state.pendingAction = { type: "move", queued: true, actionId, maneuverMode: spec.maneuverMode, label: item?.label || "Манёвр", unitId: unit.id };
-      setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[spec.maneuverMode], { queued: true }));
+      setPrompt(marchPromptFor(unit, formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[spec.maneuverMode], { queued: true }), spec.maneuverMode));
       renderAll();
       return;
     }
@@ -2064,6 +2068,7 @@ export function initMgrsHud() {
     const unit = selectedUnit();
     renderUnitCycler();
     if (!unit) {
+      renderCardCombatStatus(null, false);
       sheetEl.hidden = true;
       // Мобильный UX: без выбранного подразделения нижняя карточка и подсказка скрыты — максимум карты.
       emptyEl.hidden = true;
@@ -2189,6 +2194,7 @@ export function initMgrsHud() {
       }
     }
     if (enemyCard) applyEnemyIntelCard(unit, stEl);
+    renderCardCombatStatus(unit, !enemyCard);
     syncCssMetrics();
   }
 
@@ -2266,7 +2272,7 @@ export function initMgrsHud() {
       if (orderQueueUi.type === "move") {
         toggleSheetExpanded(false);
         state.pendingAction = { type: "move", queueBuilder: true, unitId: unit.id, trigger };
-        setPrompt((unit.shortName || unit.name) + ": Маршрут в очередь — коснитесь новой точки на карте");
+        setPrompt(marchPromptFor(unit, (unit.shortName || unit.name) + ": Маршрут в очередь — коснитесь новой точки на карте", unit.maneuverMode || unit.route?.maneuverMode || "contact"));
         renderAll();
         return;
       }
@@ -2823,7 +2829,7 @@ export function initMgrsHud() {
         const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
         if (tactical) setUnitTacticalAction(unit.id, tactical);
         state.pendingAction = { type: "move", actionId, maneuverMode: modeFromRadial, label: item?.label || "Манёвр", unitId: unit.id };
-        setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[modeFromRadial], { queued: false }));
+        setPrompt(marchPromptFor(unit, formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[modeFromRadial], { queued: false }), modeFromRadial));
         renderAll();
         return;
       }
@@ -2955,6 +2961,19 @@ export function initMgrsHud() {
     onMapTap({ worldPos, screenPos, hitUnits }) {
       lastCursorWorld = worldPos;
       hideStackPicker();
+      if (!state.pendingAction && !casevacPickKind && !(coaIstarUi && coaIstarUi.isPicking()) && screenPos
+        && mapLayer && typeof mapLayer.hitTestCombatStatus === "function") {
+        const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+        const badge = mapLayer.hitTestCombatStatus(screenPos.x - (rect.left || 0), screenPos.y - (rect.top || 0));
+        if (badge && badge.unitId != null) {
+          const reason = badge.haltReasonRu || badge.fireReasonRu || badge.statusRu || badge.labelRu || "";
+          const label = badge.labelRu && reason && reason !== badge.labelRu ? badge.labelRu + ": " + reason : (reason || badge.labelRu || "");
+          if (state.selectedUnitId !== badge.unitId) selectUnit(badge.unitId);
+          hideMapInfo();
+          if (label) showFlash(label);
+          return;
+        }
+      }
       if (legendTooltip) legendTooltip.hide();
       if (casevacPickKind && worldPos) {
         applyCasevacPick(worldPos);
@@ -3215,6 +3234,140 @@ export function initMgrsHud() {
     } catch { /* оверлеи не должны ломать отрисовку HUD */ }
   }
 
+
+  // -------------------------------------------------------------------------
+  // Боевой статус своих подразделений: значки на карте, блок в карточке, итог хода.
+  // Причины берутся только из движка (getUnitCombatStatus / buildTurnSummary).
+  // -------------------------------------------------------------------------
+  let combatStatusMap = {};
+  let turnSummaryCtl = null;
+  let turnSummaryHost = null;
+  const cardStatusCtls = { compact: null, expanded: null };
+
+  function refreshCombatStatuses() {
+    const playerSide = state.playerSide || "zsu";
+    const next = {};
+    for (const u of state.units || []) {
+      if (!u || u.id == null || !checkControllable(u)) continue;
+      try {
+        const st = getUnitCombatStatus(state, u.id);
+        if (st) next[u.id] = st;
+      } catch { /* статус необязателен для отрисовки */ }
+    }
+    combatStatusMap = next;
+    if (mapLayer && typeof mapLayer.setCombatStatuses === "function") {
+      mapLayer.setCombatStatuses(next, { playerSide });
+    }
+  }
+
+  function combatStatusDeps() {
+    return {
+      getState: () => state,
+      getUnitCombatStatus,
+      setMarchContactReaction: (st, unitId, value) => applyMarchContactReaction(unitId, value),
+    };
+  }
+
+  function applyMarchContactReaction(unitId, value) {
+    const unit = (state.units || []).find((u) => u && u.id === unitId);
+    if (!unit || !checkControllable(unit)) return { ok: false, error: "Подразделение недоступно" };
+    const res = setMarchContactReaction(state, unitId, value);
+    if (res && res.ok === false) {
+      showFlash(res.error || res.reasonRu || res.reason || "Реакция на контакт не изменена");
+      return res;
+    }
+    try { persistHistory(); } catch {}
+    syncActiveRouteForUnit(selectedUnit());
+    renderAll();
+    return res;
+  }
+
+  function ensureCardStatusHost(kind) {
+    if (typeof document === "undefined") return null;
+    if (kind === "compact") {
+      const peek = sheetEl?.querySelector?.(".tt-peek");
+      if (!peek) return null;
+      let host = peek.querySelector('[data-combat-status-host="compact"]');
+      if (!host) {
+        host = document.createElement("div");
+        host.className = "chu-card-status-host chu-card-status-peek";
+        host.setAttribute("data-combat-status-host", "compact");
+        peek.appendChild(host);
+      }
+      return host;
+    }
+    const details = q("details");
+    if (!details) return null;
+    let host = details.querySelector('[data-combat-status-host="expanded"]');
+    if (!host) {
+      host = document.createElement("div");
+      host.className = "chu-card-status-host chu-card-status-expanded";
+      host.setAttribute("data-combat-status-host", "expanded");
+      details.insertBefore(host, details.firstChild);
+    }
+    return host;
+  }
+
+  function renderCardCombatStatus(unit, own) {
+    for (const kind of ["compact", "expanded"]) {
+      if (kind === "expanded" && !state.sheetExpanded) continue;
+      const host = own && unit ? ensureCardStatusHost(kind) : (kind === "compact"
+        ? sheetEl?.querySelector?.('[data-combat-status-host="compact"]')
+        : q("details")?.querySelector?.('[data-combat-status-host="expanded"]'));
+      if (!host) continue;
+      if (!own || !unit) {
+        if (cardStatusCtls[kind]) { cardStatusCtls[kind].unmount(); cardStatusCtls[kind] = null; }
+        host.innerHTML = "";
+        host.hidden = true;
+        continue;
+      }
+      host.hidden = false;
+      if (!cardStatusCtls[kind] || cardStatusCtls[kind].host !== host) {
+        cardStatusCtls[kind] = combatStatusUi.mountUnitCombatStatus(host, combatStatusDeps(), { unitId: unit.id, view: kind });
+        cardStatusCtls[kind].host = host;
+      } else {
+        cardStatusCtls[kind].update(unit.id);
+      }
+    }
+    if (!state.sheetExpanded && cardStatusCtls.expanded && !q("details")?.contains?.(cardStatusCtls.expanded.host)) {
+      cardStatusCtls.expanded = null;
+    }
+  }
+
+  function ensureTurnSummaryHost() {
+    if (turnSummaryHost || typeof document === "undefined") return turnSummaryHost;
+    const bar = root?.querySelector?.(".tt-topbar") || document.querySelector(".tt-topbar");
+    if (!bar) return null;
+    turnSummaryHost = document.createElement("div");
+    turnSummaryHost.className = "chu-turn-summary-host";
+    turnSummaryHost.setAttribute("data-turn-summary-host", "1");
+    bar.appendChild(turnSummaryHost);
+    return turnSummaryHost;
+  }
+
+  function showTurnSummary(report) {
+    const host = ensureTurnSummaryHost();
+    if (!host) return;
+    const side = state.playerSide || "zsu";
+    if (!turnSummaryCtl) {
+      turnSummaryCtl = combatStatusUi.mountTurnSummary(host, { getState: () => state, buildTurnSummary, side }, { report, side, open: false });
+    } else {
+      turnSummaryCtl.update(report);
+    }
+    const d = host.querySelector?.("details.chu-turn-summary");
+    if (d) d.open = false;
+  }
+
+  function clearTurnSummary() {
+    if (turnSummaryHost) turnSummaryHost.innerHTML = "";
+    turnSummaryCtl = null;
+  }
+
+  function marchPromptFor(unit, text, mode) {
+    if (!unit) return text;
+    return combatStatusUi.marchRouteHintForUnit({ getUnitCombatStatus }, state, unit.id, text, { maneuverMode: mode });
+  }
+
   function renderAll() {
     const vp = mapLayer.getViewport();
     if (zoomValEl) zoomValEl.textContent = formatZoomLabel(vp.zoom);
@@ -3224,6 +3377,7 @@ export function initMgrsHud() {
     renderUnitSheet();
     renderVictoryBanner();
     syncRound2MapOverlays();
+    refreshCombatStatuses();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
     scheduleChainControlsUpdate();
@@ -3780,6 +3934,7 @@ export function initMgrsHud() {
     refreshIntelAndSensors();
     syncActiveRouteForUnit(sel);
     mapLayer.setLosRay(null);
+    clearTurnSummary();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
   }
@@ -4075,6 +4230,7 @@ export function initMgrsHud() {
     recordTurnSnapshot(historyStore, snapshotPayload(), `Ход ${state.turn} (${state.clock})`);
     persistHistory();
     renderAll();
+    showTurnSummary(report);
     if (openDrawer === "log") renderLogDrawer();
     return { ...report, victoryStatus: state.victoryStatus, aiPlan, aiApplied, fireSupportReport, engineeringReport };
   }
@@ -4200,6 +4356,7 @@ export function initMgrsHud() {
     refreshIntelAndSensors();
     syncActiveRouteForUnit(selectedUnit());
     mapLayer.setLosRay(null);
+    clearTurnSummary();
     const center = scenario.sector && Number.isFinite(scenario.sector.lat)
       ? scenario.sector
       : scenario.flot?.center;
