@@ -1313,8 +1313,8 @@ async function verifyViewport(label, width, height) {
       const flags = window.__MGRS_APP__.mapLayer.getTacticalLayers();
       const flagsOff = Object.values(flags).every((v) => v === false);
       const presets = [...drawer.querySelectorAll('[data-tp-los-preset]')].map((b) => b.textContent.trim()).join('/');
-      const tools = [...drawer.querySelectorAll('[data-tp-open]')].map((b) => b.dataset.tpOpen).join(',');
-      const ovtLabel = drawer.querySelector('[data-tp-open="ovt"]')?.textContent.trim();
+      const tools = [...document.querySelectorAll('#ttBurgerMenu [data-tp-open]')].map((b) => b.dataset.tpOpen).join(',');
+      const ovtLabel = document.querySelector('#ttBurgerMenu [data-tp-open="ovt"]')?.textContent.trim();
       rows.find((b) => b.dataset.tpLayer === 'rangeRings').click();
       const toggled = drawer.querySelector('[data-tp-layer="rangeRings"]').getAttribute('aria-pressed');
       const flagsAfter = window.__MGRS_APP__.mapLayer.getTacticalLayers();
@@ -1332,8 +1332,8 @@ async function verifyViewport(label, width, height) {
       return { drawerOpen: !drawer.hidden, rows: rows.length, allOff, flagsOff, presets, tools, ovtLabel, toggled, ringOn: flagsAfter.rangeRings, losCells: losData?.totalCells ?? 0, losPreset: losData?.targetHeightPreset, elevCells: elev?.totalCells ?? 0, topbarH, overflowX };
     })()`);
     assert(tpOpen.drawerOpen && tpOpen.rows === 8 && tpOpen.allOff && tpOpen.flagsOff, `${label}: tactical layers default OFF ${JSON.stringify(tpOpen)}`);
-    assert(tpOpen.presets === "Пехота/Техника/БпЛА", `${label}: LOS height presets ${JSON.stringify(tpOpen)}`);
-    assert(tpOpen.tools === "oob,reserves,save,replay,ovt" && tpOpen.ovtLabel === "ОВТ", `${label}: tools entries ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.presets === "Пех/Тех/БпЛА", `${label}: LOS height presets ${JSON.stringify(tpOpen)}`);
+    assert(tpOpen.tools === "reserves,oob,ovt,save,replay" && tpOpen.ovtLabel === "ОВТ", `${label}: tools entries ${JSON.stringify(tpOpen)}`);
     assert(tpOpen.toggled === "true" && tpOpen.ringOn === true, `${label}: layer toggle ${JSON.stringify(tpOpen)}`);
     assert(tpOpen.losCells > 0 && tpOpen.losPreset === "uav" && tpOpen.elevCells > 0, `${label}: LOS/elevation data ${JSON.stringify(tpOpen)}`);
     assert(tpOpen.topbarH <= 72 && tpOpen.overflowX <= 0, `${label}: header/overflow with tools ${JSON.stringify(tpOpen)}`);
@@ -1574,7 +1574,7 @@ async function verifyViewport(label, width, height) {
       app.setDrawer(null);
       return {
         hasSection: !!sec, collapsedInitially, types, forbidden, countAfterAdd, stages, countAfterCancel,
-        hasEsri: !!esri && /Спутник \\(Esri\\)/.test(esri.textContent), hasB3d: !!b3d, b3dDefault, esriPressed, b3dOn,
+        hasEsri: !!esri && /Спутник/.test(esri.textContent + ' ' + (esri.getAttribute('aria-label') || '')), hasB3d: !!b3d, b3dDefault, esriPressed, b3dOn,
         overflowX: document.documentElement.scrollWidth - window.innerWidth,
       };
     })()`);
@@ -1813,16 +1813,16 @@ async function verifyViewport(label, width, height) {
       await realTap('[data-tt="layersBtn"]', 'layers button');
       const layersOpen1 = await evalJs(`!document.getElementById('ttLayersDrawer').hidden`);
       assert(layersOpen1, `${label}: layers drawer did not open by real tap`);
-      const beforePressed = await evalJs(`document.querySelector('#ttLayersDrawer [data-layer-key="mgrsGrid"]').getAttribute('aria-pressed')`);
-      await realTap('#ttLayersDrawer [data-layer-key="mgrsGrid"]', 'layers toggle mgrsGrid');
-      const afterPressed = await evalJs(`document.querySelector('#ttLayersDrawer [data-layer-key="mgrsGrid"]')?.getAttribute('aria-pressed')`);
+      const beforePressed = await evalJs(`document.querySelector('#ttLayersDrawer [data-layer-key="losField"]').getAttribute('aria-pressed')`);
+      await realTap('#ttLayersDrawer [data-layer-key="losField"]', 'layers toggle losField');
+      const afterPressed = await evalJs(`document.querySelector('#ttLayersDrawer [data-layer-key="losField"]')?.getAttribute('aria-pressed')`);
       assert(beforePressed !== afterPressed, `${label}: real touch tap on layers toggle did not fire (${beforePressed} -> ${afterPressed})`);
-      await realTap('#ttLayersDrawer [data-layer-key="mgrsGrid"]', 'layers toggle mgrsGrid restore');
+      await realTap('#ttLayersDrawer [data-layer-key="losField"]', 'layers toggle losField restore');
       await realTap('#ttLayersDrawer [data-tt="closeLayers"]', 'layers close');
       const layersClosed = await evalJs(`document.getElementById('ttLayersDrawer').hidden`);
       assert(layersClosed, `${label}: layers drawer did not close by real tap on ×`);
       // 2. Резерв и штаб
-      await realTap('[data-tt="layersBtn"]', 'layers button');
+      await realTap('[data-tt="menu"]', 'burger menu');
       await realTap('[data-tp-open="reserves"]', 'open reserves');
       const reservesOpen = await evalJs(`(() => { const m = document.querySelector('.tp-modal'); return !!m && !m.hidden && m.dataset.kind === 'reserves'; })()`);
       assert(reservesOpen, `${label}: reserves modal did not open by real tap`);
@@ -1836,7 +1836,7 @@ async function verifyViewport(label, width, height) {
       const reservesClosed = await evalJs(`document.querySelector('.tp-modal').hidden`);
       assert(reservesClosed, `${label}: reserves modal did not close by real tap on ×`);
       // 3. Состав сил (OOB)
-      await realTap('[data-tt="layersBtn"]', 'layers button');
+      await realTap('[data-tt="menu"]', 'burger menu');
       await realTap('[data-tp-open="oob"]', 'open oob');
       const oobOpen = await evalJs(`(() => { const m = document.querySelector('.tp-modal'); return !!m && !m.hidden && m.dataset.kind === 'oob'; })()`);
       assert(oobOpen, `${label}: OOB modal did not open by real tap`);
@@ -2165,6 +2165,118 @@ async function verifyViewport(label, width, height) {
       assert(peScroll.scroll.history.overflowY === "auto" && peScroll.scroll.history.minHeight === "0px", label + ": history tab lacks scroll setup " + JSON.stringify(peScroll.scroll.history));
       console.log("PASS  Chrome " + label + ": overlay pointer-events auto " + JSON.stringify(p) + "; scroll " + JSON.stringify(peScroll.scroll));
     }
+
+    // MilChat: компактная папка «Слои» 3×3 внизу + отсутствие пустого синего овала .hq-pickbar-float
+    const folderCheck = await evalJs(`(async () => {
+      const app = window.__MGRS_APP__;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const shown = (el) => {
+        if (!el || el.hidden) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const emptyFixedBottom = () => {
+        const bad = [];
+        for (const el of document.querySelectorAll('body *')) {
+          const cs = getComputedStyle(el);
+          if (cs.position !== 'fixed') continue;
+          if (!shown(el)) continue;
+          const r = el.getBoundingClientRect();
+          if (r.top < window.innerHeight * 0.55) continue;
+          const text = (el.textContent || '').trim();
+          const hasVisualChild = [...el.children].some((c) => shown(c));
+          if (!text && !hasVisualChild && el.tagName !== 'CANVAS') {
+            bad.push((el.id ? '#' + el.id : '') + '.' + String(el.className || '').trim().replace(/\\s+/g, '.') + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+          }
+        }
+        return bad;
+      };
+      if (app.radial.isOpen()) app.radial.close();
+      app.setDrawer(null);
+      app.selectUnit('zsu_1sq');
+      await sleep(150);
+      const pick = document.querySelector('.hq-pickbar-float');
+      const emptyDefault = emptyFixedBottom();
+      const btn = document.querySelector('[data-tt="layersBtn"]');
+      const br = btn.getBoundingClientRect();
+      const zoom = document.getElementById('tacZoomIn').getBoundingClientRect();
+      const inHeader = !!btn.closest('.tt-topbar');
+      btn.click();
+      await sleep(200);
+      const drawer = document.getElementById('ttLayersDrawer');
+      const dr = drawer.getBoundingClientRect();
+      const dcs = getComputedStyle(drawer);
+      const scrim = document.querySelector('.tt-scrim');
+      const pages = drawer.querySelectorAll('.tt-folder-page');
+      const dots = drawer.querySelectorAll('[data-folder-dot]');
+      const page1 = [...pages[0].querySelectorAll('.tt-folder-cap')].map((x) => x.textContent.trim()).join(',');
+      const page2 = [...pages[1].querySelectorAll('.tt-folder-cap')].map((x) => x.textContent.trim()).join(',');
+      const toolsInDrawer = drawer.querySelectorAll('[data-tp-open], [data-qb-entry], [data-mci-launch], [data-mmd-launch]').length;
+      const losRow = drawer.querySelector('.tt-folder-losrow');
+      const losHiddenBefore = !losRow || losRow.hidden || getComputedStyle(losRow).display === 'none';
+      const losTile = drawer.querySelector('[data-tp-layer="losField"]');
+      const losBefore = losTile.getAttribute('aria-pressed');
+      losTile.click();
+      await sleep(80);
+      const losAfter = drawer.querySelector('[data-tp-layer="losField"]').getAttribute('aria-pressed');
+      const losShown = losRow && !losRow.hidden && getComputedStyle(losRow).display !== 'none';
+      const losFlag = !!app.tacticalPanels.getLayerFlags().losField;
+      drawer.querySelector('[data-tp-layer="losField"]').click();
+      await sleep(60);
+      dots[1].click();
+      await sleep(450);
+      const pager = drawer.querySelector('.tt-folder-pages');
+      const page2Visible = pager.scrollLeft > pager.clientWidth * 0.5;
+      const dot1 = dots[1].getAttribute('aria-pressed');
+      const snap = getComputedStyle(pager).scrollSnapType;
+      const emptyLayers = emptyFixedBottom();
+      // тап по открытой карте выше панели закрывает её
+      const map = document.getElementById('map');
+      map.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 77, pointerType: 'touch', clientX: 40, clientY: 140 }));
+      await sleep(80);
+      const closedByOutside = drawer.hidden;
+      btn.click();
+      await sleep(120);
+      const reopened = !drawer.hidden;
+      btn.click();
+      await sleep(120);
+      const closedByToggle = drawer.hidden;
+      const burgerTools = [...document.querySelectorAll('#ttBurgerMenu [data-tp-open]')].map((b) => b.dataset.tpOpen);
+      return {
+        emptyDefault, emptyLayers,
+        pickHidden: !pick || !shown(pick),
+        pickDisplay: pick ? getComputedStyle(pick).display : 'missing',
+        btn: { w: Math.round(br.width), h: Math.round(br.height), radius: getComputedStyle(btn).borderRadius, aboveZoom: br.bottom <= zoom.top + 1, right: br.left > window.innerWidth / 2, inHeader },
+        panel: { w: Math.round(dr.width), h: Math.round(dr.height), top: Math.round(dr.top), bottom: Math.round(dr.bottom), hRatio: dr.height / window.innerHeight, topRatio: dr.top / window.innerHeight },
+        blur: dcs.backdropFilter || dcs.webkitBackdropFilter,
+        scrimHidden: !scrim || scrim.hidden || getComputedStyle(scrim).display === 'none',
+        pages: pages.length, dots: dots.length, page1, page2, toolsInDrawer,
+        losHiddenBefore, losBefore, losAfter, losShown, losFlag,
+        page2Visible, dot1, snap, closedByOutside, reopened, closedByToggle, burgerTools,
+        pointer: dcs.pointerEvents,
+      };
+    })()`);
+    assert(folderCheck.emptyDefault.length === 0 && folderCheck.emptyLayers.length === 0 && folderCheck.pickHidden,
+      `${label}: empty fixed artifact at bottom: ${JSON.stringify(folderCheck)}`);
+    assert(!folderCheck.btn.inHeader && folderCheck.btn.aboveZoom && folderCheck.btn.right && folderCheck.btn.w >= 44 && folderCheck.btn.h >= 44,
+      `${label}: layers button placement ${JSON.stringify(folderCheck.btn)}`);
+    assert(folderCheck.panel.w <= 320 && folderCheck.panel.hRatio <= 0.46 && folderCheck.panel.hRatio >= 0.34 && folderCheck.panel.topRatio >= 0.5,
+      `${label}: layers folder geometry ${JSON.stringify(folderCheck.panel)}`);
+    assert(folderCheck.blur === 'none' && folderCheck.scrimHidden && folderCheck.pointer === 'auto',
+      `${label}: layers folder must not blur/dim the map ${JSON.stringify({ blur: folderCheck.blur, scrimHidden: folderCheck.scrimHidden, pointer: folderCheck.pointer })}`);
+    assert(folderCheck.pages === 2 && folderCheck.dots === 2 && folderCheck.page1 === 'LOS,Высоты,Кольца,Сектора,Огонь,Связь,КБР,Линейка,3D' && folderCheck.page2 === 'Топо,Спутник,OSM,MGRS,Грунты,FOW,Знаки,Маршруты',
+      `${label}: layers folder pages ${JSON.stringify({ p1: folderCheck.page1, p2: folderCheck.page2, pages: folderCheck.pages, dots: folderCheck.dots })}`);
+    assert(folderCheck.toolsInDrawer === 0 && folderCheck.burgerTools.includes('reserves') && folderCheck.burgerTools.includes('oob') && folderCheck.burgerTools.includes('ovt'),
+      `${label}: non-map tools must live outside layers ${JSON.stringify(folderCheck)}`);
+    assert(folderCheck.losHiddenBefore && folderCheck.losBefore !== folderCheck.losAfter && folderCheck.losShown && folderCheck.losFlag,
+      `${label}: live LOS toggle / altitude row ${JSON.stringify(folderCheck)}`);
+    assert(folderCheck.page2Visible && folderCheck.dot1 === 'true' && /mandatory/.test(folderCheck.snap),
+      `${label}: pagination dots / swipe pages ${JSON.stringify(folderCheck)}`);
+    assert(folderCheck.closedByOutside && folderCheck.reopened && folderCheck.closedByToggle,
+      `${label}: layers folder close by outside tap / toggle ${JSON.stringify(folderCheck)}`);
+    console.log(`PASS  Chrome ${label}: MilChat layers folder ${JSON.stringify(folderCheck.panel)}, pages=2, dots OK, outside/toggle close OK, empty bottom fixed=${folderCheck.emptyDefault.length}/${folderCheck.emptyLayers.length}, .hq-pickbar-float hidden`);
 
     assert(pageErrors.length === 0, `${label}: pageErrors: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `${label}: consoleErrors: ${consoleErrors.join(" | ")}`);

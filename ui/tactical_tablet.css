@@ -3078,3 +3078,324 @@ body.tactical-tablet-ui.in-battle #flash {
 /* «Быстрый бой» в «Слоях»: название и пояснение на отдельных строках (раньше слипались). */
 #ttLayersDrawer .tt-qb-entry .tt-layer-txt { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; text-align: left; }
 #ttLayersDrawer .tt-qb-entry .tt-layer-txt small { line-height: 1.35; }
+
+/* ===== MilChat: круглая кнопка «Слои» справа над +/− и компактный поповер-«папка» 3×3 ===== */
+#tacRightControls .tt-layers-fab {
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 50%;
+  background: #222730;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  pointer-events: auto;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+#tacRightControls .tt-layers-fab svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: #ffffff;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+#tacRightControls .tt-layers-fab[aria-expanded="true"] {
+  border-color: #3b82f6;
+}
+
+#ttLayersDrawer.tt-drawer-layers,
+#ttLayersDrawer {
+  position: fixed;
+  left: auto;
+  right: 66px;
+  top: 180px;
+  bottom: auto;
+  width: 296px;
+  max-width: min(310px, calc(100vw - 74px));
+  max-height: min(420px, calc(100dvh - 90px));
+  height: auto;
+  border-radius: 22px;
+  background: rgba(21, 24, 30, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  pointer-events: auto;
+  z-index: 45;
+  overflow: hidden;
+}
+@media (max-width: 768px) {
+  #ttLayersDrawer.tt-drawer-layers,
+  body.ux-overlay-open #ttLayersDrawer.tt-drawer-layers {
+    left: auto;
+    right: 66px;
+    bottom: auto;
+    width: 296px;
+    max-width: min(310px, calc(100vw - 74px));
+    max-height: min(440px, calc(100dvh - 80px));
+    border-radius: 22px;
+  }
+}
+#ttLayersDrawer .tt-folder-head {
+  padding: 2px 4px 2px 14px;
+  min-height: 40px;
+  font-size: 13px;
+}
+#ttLayersDrawer .tt-folder-head .tt-drawer-close {
+  min-width: 36px;
+  min-height: 36px;
+  border: 0;
+  background: transparent;
+}
+#ttLayersDrawer .tt-drawer-body {
+  padding: 8px 10px 6px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  -webkit-overflow-scrolling: touch;
+}
+.tt-folder-pages {
+  display: flex;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x mandatory;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.tt-folder-pages::-webkit-scrollbar { display: none; }
+.tt-folder-page {
+  flex: 0 0 100%;
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+  min-width: 0;
+}
+.tt-folder-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px 4px;
+}
+#ttLayersDrawer .tt-folder-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  min-height: 72px;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: #cbd5e1;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+.tt-folder-icon {
+  width: 50px;
+  height: 50px;
+  border-radius: 12px;
+  background: #222730;
+  border: 1.5px solid rgba(255, 255, 255, 0.12);
+  display: grid;
+  place-items: center;
+  color: #e5e7eb;
+}
+.tt-folder-icon svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.tt-folder-cap {
+  display: block;
+  font-size: 11px;
+  line-height: 1.2;
+  color: #cbd5e1;
+  text-align: center;
+}
+#ttLayersDrawer .tt-folder-tile[aria-pressed="true"] {
+  background: transparent;
+  color: #dbeafe;
+  border-color: transparent;
+  padding: 2px;
+}
+#ttLayersDrawer .tt-folder-tile[aria-pressed="true"] .tt-folder-icon {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 1px #3b82f6;
+  color: #ffffff;
+  background: #1c2838;
+}
+#ttLayersDrawer .tt-folder-tile[aria-pressed="true"] .tt-folder-cap {
+  color: #93c5fd;
+  font-weight: 700;
+}
+.tt-folder-losrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+}
+.tt-folder-losrow[hidden] { display: none !important; }
+.tt-folder-loslabel { font-size: 11px; color: #94a3b8; white-space: nowrap; }
+#ttLayersDrawer .tt-folder-los {
+  flex: 1 1 0;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #222730;
+  color: #e5e7eb;
+  font-size: 12px;
+  -webkit-appearance: none;
+  appearance: none;
+}
+#ttLayersDrawer .tt-folder-los[aria-pressed="true"] {
+  background: #222730;
+  border-color: #3b82f6;
+  color: #93c5fd;
+  padding: 0;
+}
+.tt-folder-dots {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0 2px;
+}
+#ttLayersDrawer .tt-folder-dot {
+  width: 8px;
+  height: 8px;
+  min-width: 8px;
+  min-height: 8px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(255, 255, 255, 0.28);
+  -webkit-appearance: none;
+  appearance: none;
+}
+#ttLayersDrawer .tt-folder-dot[aria-pressed="true"] {
+  background: #e5e7eb;
+  padding: 0;
+}
+
+.tt-burger-menu {
+  position: absolute;
+  top: calc(var(--tt-top-h, 64px) + var(--tt-safe-top, 0px) + 6px);
+  left: 8px;
+  z-index: 46;
+  width: min(240px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 14px;
+  background: rgba(21, 24, 30, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: auto;
+  max-height: calc(100dvh - 90px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.tt-burger-menu[hidden] { display: none !important; }
+.tt-burger-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #222730;
+  color: #f1f5f9;
+  text-align: left;
+  font: inherit;
+  font-weight: 600;
+  -webkit-appearance: none;
+  appearance: none;
+  cursor: pointer;
+}
+
+/* Пустая плавающая плашка выбора точки «Штаб»: display:flex перебивал атрибут hidden — пустой синий овал внизу по центру. */
+.hq-pickbar-float[hidden],
+.hq-pickbar-float:empty {
+  display: none !important;
+}
+
+
+/* Папка «Слои» — внизу экрана, ~40% высоты; карта сверху без размытия и затемнения. */
+
+#ttLayersDrawer,
+#ttLayersDrawer.tt-drawer-layers,
+body.ux-overlay-open #ttLayersDrawer.tt-drawer-layers {
+  position: fixed !important;
+  left: 50% !important;
+  right: auto !important;
+  top: auto !important;
+  bottom: calc(8px + env(safe-area-inset-bottom, 0px)) !important;
+  transform: translateX(-50%);
+  width: 300px !important;
+  max-width: min(310px, calc(100vw - 16px)) !important;
+  height: 40dvh !important;
+  max-height: 42dvh !important;
+  min-height: 0;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  background: rgba(21, 24, 30, 0.94) !important;
+}
+#ttLayersDrawer .tt-drawer-body {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
+
+body.ux-radial-open #tacRightControls .tt-layers-fab { visibility: hidden; pointer-events: none; }
+#ttLayersDrawer .tt-folder-tile,
+#ttLayersDrawer .tt-folder-head .tt-drawer-close,
+#ttLayersDrawer .tt-folder-dot {
+  background: #162235;
+  color: #f1f5f9;
+}
+#ttLayersDrawer .tt-folder-tile .tt-folder-cap { color: #f1f5f9; }
+#ttLayersDrawer .tt-folder-dot[aria-pressed="true"] { background: #162235; box-shadow: inset 0 0 0 3px #e5e7eb; }
+#ttLayersDrawer .tt-folder-tile[aria-pressed="true"] { background: #162235; color: #f1f5f9; }
+@media (max-width: 768px) {
+  #ttLayersDrawer,
+  #ttLayersDrawer.tt-drawer-layers,
+  body.ux-overlay-open #ttLayersDrawer.tt-drawer-layers {
+    left: auto !important;
+    right: 68px !important;
+    transform: none !important;
+    width: min(300px, calc(100vw - 80px)) !important;
+  }
+}
+#ttLayersDrawer .tt-folder-tile,
+#ttLayersDrawer .tt-folder-tile[aria-pressed="true"],
+#ttLayersDrawer .tt-folder-dot,
+#ttLayersDrawer .tt-folder-los {
+  box-shadow: none;
+  border-color: transparent;
+  background-image: none;
+}
+#ttLayersDrawer .tt-folder-tile[aria-pressed="true"] .tt-folder-icon {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 1px #3b82f6;
+}
