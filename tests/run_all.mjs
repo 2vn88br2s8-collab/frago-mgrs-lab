@@ -71,6 +71,7 @@ const specialists = [
   { name: "mgrs_coa_istar_ui", file: "./mgrs_coa_istar_ui.test.mjs" },
   { name: "hypsometry_relief", file: "./hypsometry_relief.test.mjs" },
   { name: "order_chain", file: "./order_chain.test.mjs" },
+  { name: "route_turn_dash", file: "./route_turn_dash.test.mjs" },
 ];
 
 function parseCounts(text) {
