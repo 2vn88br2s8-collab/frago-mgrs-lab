@@ -2752,8 +2752,10 @@ export function initMgrsHud() {
     renderActionIcon(item, u) {
       const actionKey = RADIAL_TO_TACTICAL_ACTION[item?.id];
       if (!actionKey) return null;
+      // У «Контакта» действие advance_to_contact, а значок остаётся прежним значком разведки.
+      const iconKey = actionKey === "advance_to_contact" ? "recon" : actionKey;
       try {
-        return renderActionSvg(actionKey, {
+        return renderActionSvg(iconKey, {
           size: item.isOuter ? 22 : 24,
           side: u?.side || selectedUnit()?.side || "zsu",
           halo: true,
@@ -2991,6 +2993,7 @@ export function initMgrsHud() {
           const head = badge.labelRu || "";
           const sameText = head && reason && head.toLocaleLowerCase("ru-RU") === String(reason).toLocaleLowerCase("ru-RU");
           const label = head && reason && !sameText ? head + ": " + reason : (reason || head);
+          if (radial && radial.isOpen()) radial.close();
           if (state.selectedUnitId !== badge.unitId) selectUnit(badge.unitId);
           hideMapInfo();
           if (label) showFlash(label);

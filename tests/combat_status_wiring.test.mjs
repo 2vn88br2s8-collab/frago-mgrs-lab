@@ -55,6 +55,7 @@ await test("Подключение: стили, обновление значк�
   assert(app.includes("showTurnSummary(report);"), "итог после хода");
   assert((app.match(/clearTurnSummary\(\);/g) || []).length >= 2, "итог очищается при загрузке, откате и быстром бое");
   assert(app.includes("renderCardCombatStatus(unit, !enemyCard);"), "блок статуса в карточке только для своих");
+  assert(app.includes('maneuver_contact: "advance_to_contact"'), "действие сектора «Контакт» остаётся advance_to_contact");
   assert((app.match(/marchPromptFor\(/g) || []).length >= 4, "подсказка марша на всех подсказках манёвра");
   assert(app.includes("persistHistory(); } catch {}\n    syncActiveRouteForUnit(selectedUnit());"), "смена реакции сохраняется как приказ");
 });
@@ -309,6 +310,74 @@ await test("Интерфейс 390×844: стили, значки, карточ�
     const tap = await ev(`({ sel: window.__MGRS_APP__.state.selectedUnitId, flash: document.getElementById("flash").textContent })`);
     assert(tap.sel === own, "тап по значку выбирает это подразделение: " + JSON.stringify(tap));
     assert(tap.flash.includes("контакт с противником"), "тап показывает причину: " + JSON.stringify(tap));
+
+    const contactIcon = await ev(`(async () => {
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const app = window.__MGRS_APP__;
+      app.selectUnit(${JSON.stringify(own)});
+      if (app.radial.isOpen()) app.radial.close();
+      app.openRadialForUnit(${JSON.stringify(own)});
+      await sleep(250);
+      const center = (id) => { const g = document.querySelector('#radialMenuHost [data-radial-id="' + id + '"]'); if (!g) return null; const r = g.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+      if (!document.querySelector('#radialMenuHost [data-radial-id="maneuver_contact"]')) {
+        const p = center("maneuver");
+        if (p) { const el = document.elementFromPoint(p.x, p.y); (el || document.body).dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: p.x, clientY: p.y })); await sleep(250); }
+      }
+      const node = document.querySelector('#radialMenuHost [data-radial-id="maneuver_contact"]');
+      const svg = node && node.querySelector("svg");
+      const info = {
+        open: app.radial.isOpen(),
+        hasSvg: Boolean(svg),
+        action: svg ? svg.getAttribute("data-action") : null,
+      };
+      if (app.radial.isOpen()) app.radial.close();
+      return info;
+    })()`);
+    assert(contactIcon && contactIcon.hasSvg, "сектор «Контакт» имеет SVG-значок: " + JSON.stringify(contactIcon));
+    assert(contactIcon.action === "recon", "значок «Контакта» — прежний значок разведки: " + JSON.stringify(contactIcon));
+
+    const other = ownIds.find((id) => id !== own);
+    await ev(`(() => {
+      const app = window.__MGRS_APP__;
+      const a = app.state.units.find((x) => x.id === ${JSON.stringify(own)});
+      const b = app.state.units.find((x) => x.id === ${JSON.stringify(other)});
+      a.haltedBySop = a.haltedBySop || "контакт с противником";
+      b.haltedBySop = b.haltedBySop || "контакт с противником";
+      app.selectUnit(${JSON.stringify(own)});
+      app.openRadialForUnit(${JSON.stringify(own)});
+    })()`);
+    await sleep(300);
+    const otherBadge = await ev(`(() => {
+      const app = window.__MGRS_APP__;
+      const c = document.getElementById("map").getBoundingClientRect();
+      for (let y = 0; y < c.height; y += 2) for (let x = 0; x < c.width; x += 2) {
+        const h = app.mapLayer.hitTestCombatStatus(x, y);
+        if (h && h.unitId === ${JSON.stringify(other)}) return { x: c.left + x, y: c.top + y, status: h.status };
+      }
+      return null;
+    })()`);
+    assert(otherBadge, "значок другого подразделения найден");
+    const beforeRadial = await ev(`({ open: window.__MGRS_APP__.radial.isOpen(), sel: window.__MGRS_APP__.state.selectedUnitId })`);
+    assert(beforeRadial.open && beforeRadial.sel === own, "радиальное меню открыто у первого подразделения: " + JSON.stringify(beforeRadial));
+    const backdrop = await ev(`(() => {
+      const b = document.getElementById("radialMenuBackdrop");
+      if (!b) return null;
+      const cs = getComputedStyle(b);
+      const top = document.elementFromPoint(${otherBadge ? otherBadge.x : 0}, ${otherBadge ? otherBadge.y : 0});
+      return { hidden: b.hidden, display: cs.display, pointerEvents: cs.pointerEvents, top: top ? (top.id || top.className || top.tagName) : null, hitsBackdrop: Boolean(top && (top === b || b.contains(top))) };
+    })()`);
+    console.log("      backdrop over badge: " + JSON.stringify(backdrop));
+    await ev(`(() => {
+      const canvas = document.getElementById("map");
+      const opts = { bubbles: true, clientX: ${otherBadge ? otherBadge.x : 0}, clientY: ${otherBadge ? otherBadge.y : 0}, pointerId: 1, pointerType: "mouse", button: 0, isPrimary: true };
+      canvas.dispatchEvent(new PointerEvent("pointerdown", opts));
+      canvas.dispatchEvent(new PointerEvent("pointerup", opts));
+    })()`);
+    await sleep(250);
+    const afterBadge = await ev(`({ open: window.__MGRS_APP__.radial.isOpen(), sel: window.__MGRS_APP__.state.selectedUnitId, flash: document.getElementById("flash").textContent })`);
+    assert(!afterBadge.open, "тап по значку закрывает радиальное меню: " + JSON.stringify(afterBadge));
+    assert(afterBadge.sel === other, "тап по значку выбирает подразделение значка: " + JSON.stringify(afterBadge));
+    assert(afterBadge.flash.includes("контакт с противником"), "после закрытия меню причина значка показана: " + JSON.stringify(afterBadge));
   });
 });
 
