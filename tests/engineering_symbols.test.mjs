@@ -100,8 +100,8 @@ test("Ячейка для стрельбы лёжа: отдельные скоб
   // каждая скоба — отдельная ломаная: число beginPath равно числу скоб
   const paths = ops.filter((o) => o.op === "beginPath").length;
   assert.ok(paths >= 2, "несколько отдельных ячеек: " + paths);
-  const building = draw({ fortifications: [{ side: "zsu", stage: "hasty", line: line(), facingDeg: 0, progress: 40 }] });
-  assert.equal(building.spec.items[0].inProgress, true);
+  const building = draw({ fortifications: [{ side: "zsu", stage: "none", active: true, line: line(), facingDeg: 0, progress: 40 }] });
+  assert.equal(building.spec.items[0].underConstruction, true);
   assert.ok(building.ops.some((o) => o.op === "stroke" && o.dash.length === 2), "строящиеся ячейки пунктиром");
   // скоба шире, чем выше
   const fp = svgPoints(svg, "foxhole")[0];
@@ -265,8 +265,9 @@ test("Надолбы, завалы и противотанковые рвы ри
 
 test("Строящиеся объекты: ready: false, progress < 100, мины armed: false", () => {
   const cases = [
-    [{ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 100, ready: false }] }, true],
-    [{ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 70 }] }, true],
+    [{ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 100, ready: false }] }, false],
+    [{ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 70 }] }, false],
+    [{ fortifications: [{ side: "zsu", stage: "none", active: true, line: line(), facingDeg: 0, progress: 10 }] }, true],
     [{ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, progress: 100 }] }, false],
     [{ obstacles: [{ obstacleType: "wire", side: "zsu", line: line(), ready: false, progress: 30 }] }, true],
     [{ obstacles: [{ obstacleType: "wire", side: "zsu", line: line(), ready: true, progress: 100 }] }, true === false],
@@ -275,10 +276,10 @@ test("Строящиеся объекты: ready: false, progress < 100, мин�
   ];
   for (const [input, expected] of cases) {
     const spec = V.buildEngineeringOverlaySpec(input, OPTS);
-    assert.equal(spec.items[0].inProgress, expected, JSON.stringify(input));
+    assert.equal(spec.items[0].underConstruction, expected, JSON.stringify(input));
   }
-  const trench = draw({ fortifications: [{ side: "zsu", stage: "standing_trench", line: line(), facingDeg: 0, ready: false, progress: 100 }] });
-  assert.ok(trench.ops.some((o) => o.dash.length === 2), "строящийся окоп — пунктир");
+  const trench = draw({ fortifications: [{ side: "zsu", stage: "none", active: true, line: line(), facingDeg: 0, progress: 10 }] });
+  assert.ok(trench.ops.some((o) => o.dash.length === 2), "позиция stage none — пунктир");
   const mine = V.renderEngineeringSvg("at_minefield", { side: "zsu", progress: 35 });
   assert.ok(mine.includes("stroke-dasharray"), "строящееся минное поле — пунктирная рамка");
   assert.ok(mine.includes('fill="none"'), "мины контуром");
@@ -441,6 +442,87 @@ test("Кольцо прогресса минного поля стоит за к
   const rings = ops.filter((o) => o.op === "arc" && Math.abs(o.r - 4) < 0.01);
   assert.ok(rings.length >= 1, "кольцо есть");
   assert.ok(rings.every((o) => o.x - o.r >= maxX - 0.01), "кольцо за краем рамки");
+});
+
+test("Фортификации отделения: достигнутая стадия сплошная, stage none — пунктир; кольцо прогресса пока active === true", () => {
+  const dashed = (ops) => ops.some((o) => o.op === "stroke" && o.dash.length === 2);
+  const ring = (ops) => ops.some((o) => o.op === "arc");
+  for (const stage of ["hasty", "standing_trench", "overhead_cover"]) {
+    const r = draw({ fortifications: [{ side: "zsu", stage, active: true, line: line(), facingDeg: 0, progress: 70 }] });
+    assert.equal(r.spec.items[0].underConstruction, false, stage + " построен");
+    assert.ok(!dashed(r.ops), stage + " без пунктира");
+    assert.ok(ring(r.ops), stage + ": кольцо прогресса при active");
+    assert.ok(r.ops.some((o) => o.op === "fillText" && /70%/.test(o.text)), stage + ": процент");
+    const idle = draw({ fortifications: [{ side: "zsu", stage, active: false, line: line(), facingDeg: 0, progress: 70 }] });
+    assert.ok(!ring(idle.ops) && !dashed(idle.ops), stage + ": без active нет кольца и пунктира");
+    const svg = V.renderEngineeringSvg({ stage, active: true, progress: 70 }, { side: "zsu" });
+    assert.ok(svg.includes('data-role="progress"'), stage + " SVG: кольцо при active");
+    assert.ok(!svg.includes("stroke-dasharray"), stage + " SVG: сплошной");
+  }
+  const none = draw({ fortifications: [{ side: "zsu", stage: "none", active: true, line: line(), facingDeg: 0, progress: 10 }] });
+  assert.equal(none.spec.items.length, 1, "активная stage none рисуется");
+  assert.equal(none.spec.items[0].type, "hasty");
+  assert.ok(dashed(none.ops), "stage none — пунктир");
+  assert.ok(ring(none.ops), "stage none active — кольцо");
+  const svgNone = V.renderEngineeringSvg({ stage: "none", active: true, progress: 10 }, { side: "zsu" });
+  assert.ok(svgNone.includes("stroke-dasharray") && svgNone.includes('data-role="progress"'), "SVG stage none пунктир и кольцо");
+  // укрытие не зависит от отрисовки
+  // расчёт укрытия не менялся: активная stage none по-прежнему классифицируется как ячейка
+  const forts = [{ id: "n", stage: "none", active: true, line: line(), progress: 10 }];
+  assert.equal(V.findFortificationCoverForPoint({ x: 10, y: 5 }, forts).stage, "hasty");
+});
+
+test("Шкала 0..100 для объектов со stage или ready: любое значение делится на 100; проходы — шкала 0..1", () => {
+  const f = V.buildEngineeringOverlaySpec({ fortifications: [{ side: "zsu", stage: "hasty", active: true, line: line(), facingDeg: 0, progress: 0.5 }] }, OPTS);
+  assert.equal(f.items[0].progress, 0.005);
+  const f2 = V.buildEngineeringOverlaySpec({ fortifications: [{ side: "zsu", stage: "standing_trench", active: true, line: line(), facingDeg: 0, progress: 45 }] }, OPTS);
+  assert.equal(f2.items[0].progress, 0.45);
+  const w = V.buildEngineeringOverlaySpec({ obstacles: [{ obstacleType: "wire", side: "zsu", line: line(), ready: false, progress: 0.5 }] }, OPTS);
+  assert.equal(w.items[0].progress, 0.005);
+  const m = V.buildEngineeringOverlaySpec({ minefields: [{ mineType: "at", side: "zsu", shape: "circle", center: { x: 0, y: 0 }, radiusM: 30, progress: 0.5 }] }, OPTS);
+  assert.equal(m.items[0].progress, 0.5, "без stage/ready шкала прежняя");
+  const b = V.buildEngineeringOverlaySpec({
+    minefields: [{ id: "m1", mineType: "at", side: "zsu", shape: "circle", center: { x: 0, y: 0 }, radiusM: 30 }],
+    breaches: [{ id: "b", minefieldId: "m1", start: { x: 0, y: -40 }, end: { x: 0, y: 40 }, widthM: 8, progress: 0.5 }],
+  }, OPTS);
+  assert.equal(b.items[0].lanes[0].progress, 0.5, "проход на шкале 0..1");
+  assert.equal(V.normalizeProgress({ progress: 0.5 }), 0.5);
+  const svgHalf = V.renderEngineeringSvg({ stage: "none", active: true, progress: 0.5 }, { side: "zsu" });
+  assert.ok(svgHalf.includes('data-role="progress"') && svgHalf.includes('data-progress="0.01"'), "SVG та же шкала (0,005 округлено до 0.01 в атрибуте)");
+});
+
+test("Проход без геометрии идёт поперёк полосы минного поля", () => {
+  const horiz = V.buildEngineeringOverlaySpec({ minefields: [{ mineType: "at", side: "zsu", shape: "strip", start: { x: 0, y: 0 }, end: { x: 100, y: 0 }, widthM: 20, breached: true }] }, OPTS);
+  const lh = horiz.items[0].lanes[0];
+  assert.ok(Math.abs(lh.start.x - lh.end.x) < 0.01 && Math.abs(lh.start.y - lh.end.y) > 10, "горизонтальная полоса — вертикальный проход");
+  const vert = V.buildEngineeringOverlaySpec({ minefields: [{ mineType: "ap", side: "zsu", shape: "strip", start: { x: 0, y: 0 }, end: { x: 0, y: 100 }, widthM: 20, breached: true }] }, OPTS);
+  const lv = vert.items[0].lanes[0];
+  assert.ok(Math.abs(lv.start.y - lv.end.y) < 0.01 && Math.abs(lv.start.x - lv.end.x) > 10, "вертикальная полоса — горизонтальный проход");
+  const diag = V.buildEngineeringOverlaySpec({ minefields: [{ mineType: "ap", side: "zsu", shape: "strip", start: { x: 0, y: 0 }, end: { x: 100, y: 100 }, widthM: 20, status: "lane" }] }, OPTS);
+  const ld = diag.items[0].lanes[0];
+  const dx = ld.end.x - ld.start.x; const dy = ld.end.y - ld.start.y;
+  assert.ok(Math.abs(dx * 1 + dy * -1) < 0.1 && Math.hypot(dx, dy) > 10, "диагональная полоса — проход перпендикулярен оси");
+});
+
+test("sideTones: сторона с dark_blue рисуется тёмно-синей, сторона сохраняется; без опции цвета прежние", () => {
+  const input = { obstacles: [{ obstacleType: "wire", side: "rf", line: line(), ready: true, progress: 100 }, { obstacleType: "wire", side: "zsu", line: line(30), ready: true, progress: 100 }] };
+  const plain = draw(input);
+  assert.ok(plain.ops.some((o) => o.strokeStyle === "#D63636") && plain.ops.some((o) => o.strokeStyle === "#1D6FD8"));
+  const toned = draw(input, { ...OPTS, sideTones: { rf: "dark_blue" } });
+  assert.ok(toned.ops.some((o) => o.strokeStyle === "#003A8C"), "РФ тёмно-синяя");
+  assert.ok(!toned.ops.some((o) => o.strokeStyle === "#D63636"), "красного нет");
+  assert.ok(toned.ops.some((o) => o.strokeStyle === "#1D6FD8"), "ЗСУ без изменений");
+  assert.deepEqual(toned.spec.items.map((i) => i.side), ["rf", "zsu"], "сторона элемента сохранена");
+  const unknown = draw(input, { ...OPTS, sideTones: { rf: "purple" } });
+  assert.ok(unknown.ops.some((o) => o.strokeStyle === "#D63636"), "неизвестный оттенок — обычный цвет");
+  const mf = draw({ minefields: [{ mineType: "at", side: "rf", shape: "circle", center: { x: 0, y: 0 }, radiusM: 30 }] }, { ...OPTS, sideTones: { rf: "dark_blue" } });
+  assert.ok(mf.ops.some((o) => o.op === "fill" && o.fillStyle === "rgba(0, 58, 140, 0.14)"), "полупрозрачная заливка оттенка");
+  const svg = V.renderEngineeringSvg("wire", { side: "rf", sideTones: { rf: "dark_blue" } });
+  assert.ok(svg.includes("#003A8C") && !svg.includes("#D63636") && svg.includes('data-side="rf"'));
+  assert.ok(V.renderEngineeringSvg("wire", { side: "rf" }).includes("#D63636"));
+  assert.ok(V.renderEngineeringSvg("wire", { side: "rf", sideTones: { rf: "x" } }).includes("#D63636"));
+  const spec = V.buildEngineeringOverlaySpec(input, { ...OPTS, sideTones: { zsu: "dark_blue" } });
+  assert.equal(spec.items.find((i) => i.side === "zsu").color, "#003A8C");
 });
 
 test("Гигиена: без Math.random, без запрещённой аббревиатуры, без внешних источников", () => {

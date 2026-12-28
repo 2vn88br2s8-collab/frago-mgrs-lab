@@ -93,14 +93,39 @@ export function normalizeProgress(obj) {
 }
 
 /**
- * Прогресс для решения «строится»: у объектов со шкалой 0..100 (фортификации со stage,
- * объекты с полем ready) значение progress === 1 означает 1%, а не 100%.
- * Экспортируемая normalizeProgress не меняется.
+ * Прогресс для отрисовки: у объектов со шкалой 0..100 (фортификации со stage,
+ * объекты с полем ready) любое значение 0..100 делится на 100 (0.5 → 0,5%).
+ * Экспортируемая normalizeProgress не меняется. Проходы (breaches) остаются на шкале 0..1.
  */
 function progressForState(obj, progress) {
-  if (progress === null || !obj || obj.progress !== 1) return progress;
-  if (obj.stage !== undefined || obj.ready !== undefined) return 0.01;
-  return progress;
+  if (!obj || typeof obj !== "object") return progress;
+  if (obj.stage === undefined && obj.ready === undefined) return progress;
+  let p = obj.progress;
+  if (!isNum(p) && isNum(obj.progressPct)) p = obj.progressPct;
+  if (!isNum(p) && isNum(obj.completion)) p = obj.completion;
+  if (!isNum(p)) return progress;
+  return clamp(p / 100, 0, 1);
+}
+
+/** Цвета стороны с учётом options.sideTones: { rf: "dark_blue" } — тёмно-синий оттенок вместо обычного цвета. */
+const DARK_BLUE_TONE_INK = "#003A8C";
+const DARK_BLUE_TONE_FILL = "rgba(0, 58, 140, 0.14)";
+function sideColorsFor(side, options) {
+  const base = ENGINEERING_SIDE_COLORS[side];
+  const tones = options && typeof options === "object" ? options.sideTones : null;
+  if (tones && typeof tones === "object" && tones[side] === "dark_blue") return { stroke: DARK_BLUE_TONE_INK, fill: DARK_BLUE_TONE_FILL, label: base.label };
+  return base;
+}
+
+/**
+ * Состояние фортификации отделения (объект со stage):
+ * достигнутая стадия уже построена — рисуется сплошной; пунктир только при stage "none".
+ * Кольцо и процент прогресса показываются, пока active === true.
+ */
+function fortStateOf(obj, progress) {
+  if (!obj || obj.stage === undefined) return null;
+  const none = String(obj.stage ?? "").trim().toLowerCase() === "none";
+  return { underConstruction: none, showProgress: obj.active === true && progress !== null && progress < 1 };
 }
 
 function bearingOf(obj) {
@@ -269,7 +294,7 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
     if (obj.hidden === true || obj.visible === false) continue;
     const meta = ENGINEERING_SYMBOL_CATALOG[type];
     const side = normalizeEngineeringSide(obj.side ?? obj.affiliation ?? obj.owner);
-    const colors = ENGINEERING_SIDE_COLORS[side];
+    const colors = sideColorsFor(side, options);
     const progress = progressForState(obj, normalizeProgress(obj));
     const bearingDeg = bearingOf(obj);
     const isMine = meta.category === "minefields";
@@ -292,6 +317,13 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
       source: obj,
     };
 
+    const fortState = obj.stage !== undefined && hint === "fortification" ? fortStateOf(obj, progress) : (obj.stage !== undefined ? fortStateOf(obj, progress) : null);
+    if (fortState) {
+      item.underConstruction = fortState.underConstruction;
+      item.inProgress = fortState.showProgress;
+    } else {
+      item.underConstruction = item.inProgress;
+    }
     if (type === "overhead_cover") item.shelter = shelterKindOf(obj);
     const isFortStage = type === "hasty" || type === "standing_trench" || type === "overhead_cover";
     if (isFortStage) {
@@ -388,12 +420,15 @@ export function buildEngineeringOverlaySpec(input, options = {}) {
       const st = String(obj.status ?? "").toLowerCase();
       item.breached = obj.breached === true || st === "breached" || st === "lane" || obj.lane === true || lanes.some((l) => l.cleared);
       if (!lanes.length && (item.breached || st === "lane")) {
-        // проход без геометрии — вертикальный коридор через центр
+        // проход без геометрии — коридор через центр поперёк поля (для полосы — перпендикулярно её оси)
         const ext = shape.extentPx;
+        const ax = shape.axis || { x: 1, y: 0 };
+        const px = -ax.y; const py = ax.x;
+        const half = shape.kind === "strip" && isNum(shape.crossPx) ? shape.crossPx / 2 + 6 : ext;
         lanes.push({
           id: null,
-          start: { x: item.center.x, y: r2(item.center.y + ext) },
-          end: { x: item.center.x, y: r2(item.center.y - ext) },
+          start: { x: r2(item.center.x - px * half), y: r2(item.center.y - py * half) },
+          end: { x: r2(item.center.x + px * half), y: r2(item.center.y + py * half) },
           widthM: 8,
           widthPx: r2(Math.max(8, ext * 0.3)),
           cleared: true,
@@ -821,7 +856,7 @@ function forkPrims(end, dirOut, nx, ny, size, role) {
 
 function minefieldPrims(item) {
   const out = [];
-  const under = item.inProgress === true;
+  const under = (item.underConstruction ?? item.inProgress) === true;
   const dash = item.suspected || under ? [6, 4] : null;
   let b = item.boundary;
   if (item.shape === "strip" && item.crossPx !== undefined && item.crossPx < 12 && item.axis) {
@@ -979,8 +1014,9 @@ function labelAnchor(item, forProgress = false) {
 function primsForItem(item, options) {
   const g = item.geometry || ENGINEERING_SYMBOL_CATALOG[item.type].geometry;
   let prims;
-  if (g === "point") prims = pointPrims(item.type, item.center, item.sizePx, item.bearingDeg, item.inProgress, item);
-  else if (g === "line") prims = linePrims(item.type, item.points, item.bearingDeg, item.inProgress, isNum(options.spacingPx) ? options.spacingPx : 18, item);
+  const dashed = item.underConstruction ?? item.inProgress;
+  if (g === "point") prims = pointPrims(item.type, item.center, item.sizePx, item.bearingDeg, dashed, item);
+  else if (g === "line") prims = linePrims(item.type, item.points, item.bearingDeg, dashed, isNum(options.spacingPx) ? options.spacingPx : 18, item);
   else prims = minefieldPrims(item);
   prims = prims.concat(progressPrims(item));
   return prims;
@@ -1107,7 +1143,7 @@ export function renderEngineeringSvg(typeOrObject, options = {}) {
   if (!type) type = "standing_trench";
   const meta = ENGINEERING_SYMBOL_CATALOG[type];
   const side = normalizeEngineeringSide(options.side ?? obj.side ?? obj.affiliation);
-  const colors = ENGINEERING_SIDE_COLORS[side];
+  const colors = sideColorsFor(side, options);
   const size = isNum(options.size) ? options.size : 64;
   const merged = { ...obj };
   for (const k of ["bearingDeg", "progress", "breached", "status", "suspected"]) if (options[k] !== undefined) merged[k] = options[k];
@@ -1115,12 +1151,15 @@ export function renderEngineeringSvg(typeOrObject, options = {}) {
   const bearingDeg = bearingOf(merged);
   let progress = progressForState(merged, normalizeProgress(merged));
   const svgMine = meta.category === "minefields";
-  const inProgress = (merged.ready === false || (progress !== null && progress < 1) || (svgMine && merged.armed === false)) && merged.completed !== true;
+  let inProgress = (merged.ready === false || (progress !== null && progress < 1) || (svgMine && merged.armed === false)) && merged.completed !== true;
+  const svgFort = fortStateOf(merged, progress);
+  let underConstruction = inProgress;
+  if (svgFort) { underConstruction = svgFort.underConstruction; inProgress = svgFort.showProgress; }
 
   // синтетическая геометрия в квадрате size×size
   const item = {
     id: obj.id ?? null, type, category: meta.category, nameRu: meta.nameRu, side,
-    color: colors.stroke, fill: colors.fill, bearingDeg, progress, inProgress,
+    color: colors.stroke, fill: colors.fill, bearingDeg, progress, inProgress, underConstruction,
     label: typeof options.label === "string" ? options.label : null,
   };
   const c = { x: size / 2, y: size / 2 - size * 0.04 };
