@@ -80,6 +80,8 @@ const specialists = [
   { name: "fire_mission_api", file: "./fire_mission_api.test.mjs" },
   { name: "combat_hud_ui", file: "./combat_hud_ui.test.mjs" },
   { name: "combat_status_ui", file: "./combat_status_ui.test.mjs" },
+  { name: "combat_status_perf", file: "./combat_status_perf.test.mjs" },
+  { name: "combat_status_wiring", file: "./combat_status_wiring.test.mjs" },
 ];
 
 function parseCounts(text) {
@@ -87,6 +89,14 @@ function parseCounts(text) {
   if (summary.length) {
     const m = summary[summary.length - 1];
     return { passed: Number(m[1]), total: Number(m[2]), failed: Number(m[3]) };
+  }
+  // node:test: сводка «ℹ pass N» / «ℹ fail N» (spec) или «# pass N» / «# fail N» (TAP).
+  const nodePass = [...text.matchAll(/^\s*(?:ℹ|#)\s*pass\s+(\d+)\s*$/gm)];
+  const nodeFail = [...text.matchAll(/^\s*(?:ℹ|#)\s*fail\s+(\d+)\s*$/gm)];
+  if (nodePass.length && nodeFail.length) {
+    const passedN = Number(nodePass[nodePass.length - 1][1]);
+    const failedN = Number(nodeFail[nodeFail.length - 1][1]);
+    return { passed: passedN, total: passedN + failedN, failed: failedN };
   }
   const passLines = (text.match(/^\s*PASS\b/gm) || []).length;
   const failLines = (text.match(/^\s*FAIL\b/gm) || []).length;
