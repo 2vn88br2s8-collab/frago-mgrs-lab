@@ -22,6 +22,7 @@ import { inflictWound } from "./soldier_model.js";
 import { getFortificationCoverAt } from "./engineering.js";
 import { evaluateGnssJamming } from "./comms_ew.js";
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
+import { vehicleProfileOf } from "./squad_combat.js";
 
 export const FIRE_SUPPORT_CONTRACT_VERSION = "1.0.0";
 export const DEFAULT_TURN_MINUTES = 5;
@@ -432,30 +433,18 @@ export function requestFireMission(state, req = {}, units = null) {
   if (have < need) salvos = Math.floor(have / roundsPerSalvo);
 
   const enforceThroughput = state.throughputEnabled === true || req.enforceThroughput === true;
-  let throughputInfo = null;
-  let postponeTurns = 0;
-  if (enforceThroughput) {
-    const tp = batteryThroughput(battery, { state, fireMode, turn: state.turn });
-    throughputInfo = tp;
-    if (tp.status === "displacing") {
-      postponeTurns = Math.max(1, tp.readyTurn - state.turn);
-    }
-    const perTurn = Math.max(0, tp.roundsCapacity);
-    if (perTurn < roundsPerSalvo) {
-      if (tp.status !== "displacing") return fail("пропускная способность батареи за ход " + perTurn + " сн. меньше залпа " + roundsPerSalvo + " сн.", { throughput: tp });
-    } else {
-      const maxSalvosByThroughput = Math.floor(Math.max(0, tp.roundsRemainingThisTurn) / roundsPerSalvo);
-      if (maxSalvosByThroughput < 1) {
-        if (FIRE_SUPPORT_PARAMS.throughput.whenExhausted === "reject") return fail("батарея " + battery.id + " исчерпала пропускную способность на этот ход", { throughput: tp });
-        postponeTurns = Math.max(postponeTurns, 1);
-      } else if (maxSalvosByThroughput < salvos) {
-        salvos = maxSalvosByThroughput;
-      }
-    }
-  }
   const adjustmentTurns = isNum(req.adjustmentTurns) ? Math.max(0, Math.round(req.adjustmentTurns)) : mode.adjustmentTurns;
   const delayTurns = isNum(req.delayTurns) ? Math.max(0, Math.round(req.delayTurns)) : 0;
   const flightTurns = isNum(req.flightTurns) ? Math.max(0, Math.round(req.flightTurns)) : def.flightTurns;
+  let throughputInfo = null;
+  let postponeTurns = 0;
+  if (enforceThroughput) {
+    const baseFirst = state.turn + delayTurns + adjustmentTurns + flightTurns + 1;
+    const sched = planEnforcedFirstSalvo(state, battery, { fireMode, roundsPerSalvo, baseFirstSalvoTurn: baseFirst });
+    throughputInfo = sched.throughput;
+    postponeTurns = sched.postponeTurns;
+    if (!sched.ok) return fail(sched.reason, { throughput: sched.throughput });
+  }
   const observer = req.observer !== false && req.spotter !== false;
 
   const safety = units ? checkFriendlySafety(state, side, target, units, rangeM ?? 8000) : { dangerClose: false, units: [] };
@@ -479,8 +468,8 @@ export function requestFireMission(state, req = {}, units = null) {
     requestedTurn: state.turn,
     adjustmentTurns,
     adjustmentDone: adjustmentTurns === 0,
-    adjustmentTurn: adjustmentTurns > 0 ? state.turn + delayTurns + 1 : null,
-    firstSalvoTurn: state.turn + delayTurns + adjustmentTurns + flightTurns + 1,
+    adjustmentTurn: adjustmentTurns > 0 ? state.turn + delayTurns + postponeTurns + 1 : null,
+    firstSalvoTurn: state.turn + delayTurns + postponeTurns + adjustmentTurns + flightTurns + 1,
     delayTurns: delayTurns + postponeTurns,
     flightTurns,
     observer,
@@ -506,7 +495,7 @@ export function requestFireMission(state, req = {}, units = null) {
   if (enforceThroughput) {
     mission.throughputEnforced = true;
     if (postponeTurns > 0) mission.postponedTurns = postponeTurns;
-    if (postponeTurns === 0 && mission.delayTurns === 0 && mission.adjustmentTurns === 0) reserveBatteryThroughput(battery, state.turn, mission.salvos * roundsPerSalvo, FIRE_SUPPORT_ASSETS[battery.assetId]);
+    // Пропускная способность учитывается на ходу каждого залпа при исполнении, а не при подаче.
   }
   state.missions.push(mission);
 
@@ -811,7 +800,7 @@ export function applyIndirectFireImpacts(units, impacts, spec = {}, rng, opts = 
       }
     }
     if (supWeight > 0 && supAccum > 0) {
-            const mean = supAccum / supWeight;
+      const mean = supAccum / supWeight;
       const add = Math.round(clamp(60 * mean * modeMult * def.suppressionPower, 0, 90));
       if (add > 0) {
         const prev = isNum(u.suppression) ? u.suppression : 0;
@@ -854,7 +843,11 @@ function impactGrid(ip) {
 }
 
 function isVehicleUnit(u) {
-  return Boolean(u && (u.vehicle || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId || u.damageState));
+  if (!u) return false;
+  if (vehicleProfileOf(u)) return true;
+  if (Array.isArray(u.vehicles) && u.vehicles.length > 0) return true;
+  if (u.vehicle && typeof u.vehicle === "object" && vehicleProfileOf(u.vehicle)) return true;
+  return Boolean(u.vehicle || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId || u.vehicleType || u.vehicleClass || u.profileId || u.damageState);
 }
 
 function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
@@ -1138,9 +1131,21 @@ export function advanceFireSupportTurn(state, units = [], opts = {}) {
         const tb = getBattery(state, m.batteryId);
         if (tb) {
           const tp = batteryThroughput(tb, { state, turn: state.turn, fireMode: m.fireMode, turnDurationMin: opts.turnDurationMin });
-          if (tp.status === "displacing" || tp.roundsRemainingThisTurn < Math.min(m.roundsPerSalvo, Math.max(1, m.roundsReserved - m.roundsFired))) {
+          const need = Math.min(m.roundsPerSalvo, Math.max(1, m.roundsReserved - m.roundsFired));
+          if (tp.status === "displacing" || tp.roundsRemainingThisTurn < need) {
+            const maxPostpone = isNum(FIRE_SUPPORT_PARAMS.throughput?.maxPostponeTurns) ? FIRE_SUPPORT_PARAMS.throughput.maxPostponeTurns : 3;
             m.postponedTurns = (m.postponedTurns || 0) + 1;
+            if (m.postponedTurns > maxPostpone) {
+              const refund = Math.max(0, (m.roundsReserved || 0) - (m.roundsFired || 0));
+              if (refund > 0 && tb.ammo) tb.ammo[m.ammoType] = (tb.ammo[m.ammoType] || 0) + refund;
+              m.roundsReserved = m.roundsFired;
+              m.status = "cancelled";
+              m.completionReason = "max_postpone";
+              events.push({ type: "salvo_cancelled", missionId: m.id, batteryId: tb.id, reason: "max_postpone", refundedRounds: refund });
+              break;
+            }
             m.firstSalvoTurn += 1;
+            if (m.adjustmentTurn !== null && m.adjustmentDone !== true) m.adjustmentTurn += 1;
             events.push({ type: "salvo_postponed", missionId: m.id, batteryId: tb.id, reason: tp.status === "displacing" ? "displacing" : "throughput", nextTurn: m.firstSalvoTurn + m.salvosFired });
             break;
           }
@@ -1483,6 +1488,8 @@ function turnMinutesOf(state, opts = {}) {
   const game = opts.gameState ?? (state && state.kind !== "mgrs_fire_support" ? state : null);
   if (game && isNum(game.turnDurationMin) && game.turnDurationMin > 0) return game.turnDurationMin;
   const fs = state && state.kind === "mgrs_fire_support" ? state : state?.fireSupport;
+  // Длительность хода игры, сохранённая при подаче заявки через API (legacy её не записывает).
+  if (fs && isNum(fs.turnDurationMin) && fs.turnDurationMin > 0) return fs.turnDurationMin;
   if (fs && isNum(fs.turnMinutes) && fs.turnMinutes > 0 && fs.turnMinutes !== DEFAULT_TURN_MINUTES) return fs.turnMinutes;
   return FIRE_SUPPORT_PARAMS.turnDefaults?.turnDurationMin ?? 10;
 }
@@ -1542,6 +1549,50 @@ export function batteryThroughput(battery, opts = {}) {
     readyTurn,
     ammo: { ...(battery.ammo || {}) },
   };
+}
+
+
+function committedRoundsOnTurn(state, batteryId, turn, excludeMissionId = null) {
+  let n = 0;
+  for (const m of state.missions || []) {
+    if (!m || m.throughputEnforced !== true || m.batteryId !== batteryId) continue;
+    if (excludeMissionId && m.id === excludeMissionId) continue;
+    if (m.status === "completed" || m.status === "cancelled") continue;
+    const left = Math.max(0, (m.salvos || 0) - (m.salvosFired || 0));
+    for (let k = 0; k < left; k++) {
+      if (m.firstSalvoTurn + (m.salvosFired || 0) + k === turn) n += m.roundsPerSalvo || 0;
+    }
+  }
+  return n;
+}
+
+/**
+ * planEnforcedFirstSalvo(state, battery, opts) — выбирает ход первого залпа с учётом пропускной способности
+ * на ходу стрельбы и уже поставленных в очередь заявок с контролем пропускной способности.
+ * opts: { fireMode, roundsPerSalvo, baseFirstSalvoTurn, turnDurationMin, excludeMissionId }
+ * Возвращает { ok, postponeTurns, firstSalvoTurn, throughput, reason? }.
+ */
+export function planEnforcedFirstSalvo(state, battery, opts = {}) {
+  const roundsPerSalvo = Math.max(1, Math.round(opts.roundsPerSalvo || 1));
+  const base = opts.baseFirstSalvoTurn;
+  const maxPostpone = isNum(FIRE_SUPPORT_PARAMS.throughput?.maxPostponeTurns) ? FIRE_SUPPORT_PARAMS.throughput.maxPostponeTurns : 3;
+  let lastTp = null;
+  for (let postpone = 0; postpone <= maxPostpone; postpone++) {
+    const turn = base + postpone;
+    const tp = batteryThroughput(battery, { state, turn, fireMode: opts.fireMode, turnDurationMin: opts.turnDurationMin });
+    lastTp = tp;
+    if (tp.status === "displacing") continue;
+    if (tp.roundsCapacity < roundsPerSalvo) {
+      return { ok: false, postponeTurns: postpone, firstSalvoTurn: turn, throughput: tp, reason: "пропускная способность батареи за ход " + tp.roundsCapacity + " сн. меньше залпа " + roundsPerSalvo + " сн." };
+    }
+    const committed = committedRoundsOnTurn(state, battery.id, turn, opts.excludeMissionId ?? null);
+    const free = tp.roundsRemainingThisTurn - committed;
+    if (free >= roundsPerSalvo) return { ok: true, postponeTurns: postpone, firstSalvoTurn: turn, throughput: tp };
+    if (FIRE_SUPPORT_PARAMS.throughput?.whenExhausted === "reject" && postpone === 0) {
+      return { ok: false, postponeTurns: 0, firstSalvoTurn: turn, throughput: tp, reason: "батарея " + battery.id + " исчерпала пропускную способность на ход стрельбы" };
+    }
+  }
+  return { ok: false, postponeTurns: maxPostpone, firstSalvoTurn: base + maxPostpone, throughput: lastTp, reason: "батарея " + battery.id + " не может выполнить залп в пределах " + maxPostpone + " ходов переноса" };
 }
 
 function reserveBatteryThroughput(battery, turn, rounds, def) {

@@ -7,6 +7,7 @@
 
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import { createRng } from "./rng.js";
+import { toUtm } from "./mgrs.js";
 import {
   FIRE_SUPPORT_ASSETS,
   FIRE_MODES,
@@ -20,8 +21,9 @@ import {
   computeSalvoCepM,
   applyIndirectFireImpacts,
   batteryThroughput,
+  planEnforcedFirstSalvo,
 } from "./fire_support.js";
-import { checkFireSupportAgainstFscm } from "./coa_fscm.js";
+import { checkFireSupportAgainstFscm, locateTargetAgainstZone } from "./coa_fscm.js";
 import { canFireSupportEngageZone } from "./doctrine_roe_wra.js";
 import {
   createFireZonesState,
@@ -84,8 +86,14 @@ function gridDist(a, b) { return Math.hypot(a.e - b.e, a.n - b.n); }
 
 function turnDurationMinOf(state, fs) {
   if (isNum(state?.turnDurationMin) && state.turnDurationMin > 0 && state.kind !== "mgrs_fire_support") return state.turnDurationMin;
+  if (fs && isNum(fs.turnDurationMin) && fs.turnDurationMin > 0) return fs.turnDurationMin;
   if (fs && isNum(fs.turnMinutes) && fs.turnMinutes > 0 && fs.turnMinutes !== 5) return fs.turnMinutes;
   return FIRE_SUPPORT_PARAMS.turnDefaults?.turnDurationMin ?? 10;
+}
+
+function rememberTurnDuration(state, fs) {
+  if (!fs || !state || state.kind === "mgrs_fire_support") return;
+  if (isNum(state.turnDurationMin) && state.turnDurationMin > 0) fs.turnDurationMin = state.turnDurationMin;
 }
 
 // ---------------------------------------------------------------------------
@@ -150,28 +158,79 @@ function knownUnitIds(state, side, view = null) {
 // TAI
 // ---------------------------------------------------------------------------
 
+function polygonCentroid(poly) {
+  const pts = [];
+  for (const p of poly || []) {
+    if (p === null || p === undefined) continue;
+    pts.push(p);
+  }
+  if (!pts.length) return null;
+  if (pts.length === 1) return pts[0];
+  // Центроид в локальной метрике, если точки уже метрические; иначе среднее широт/долгот или MGRS через первую точку нельзя.
+  const metric = pts.every((p) => p && typeof p === "object" && (isNum(p.easting) || isNum(p.eastingM) || isNum(p.x)) && (isNum(p.northing) || isNum(p.northingM) || isNum(p.y)));
+  if (metric) {
+    let e = 0, n = 0;
+    for (const p of pts) {
+      e += isNum(p.easting) ? p.easting : isNum(p.eastingM) ? p.eastingM : p.x;
+      n += isNum(p.northing) ? p.northing : isNum(p.northingM) ? p.northingM : p.y;
+    }
+    const c = pts[0];
+    if (isNum(c.easting) || isNum(c.northing)) return { easting: e / pts.length, northing: n / pts.length };
+    if (isNum(c.eastingM)) return { eastingM: e / pts.length, northingM: n / pts.length };
+    return { x: e / pts.length, y: n / pts.length };
+  }
+  const ll = pts.every((p) => p && typeof p === "object" && isNum(p.lat) && isNum(p.lon));
+  if (ll) {
+    let lat = 0, lon = 0;
+    for (const p of pts) { lat += p.lat; lon += p.lon; }
+    return { lat: lat / pts.length, lon: lon / pts.length };
+  }
+  try {
+    let e = 0, n = 0, zone = null, hemisphere = null;
+    for (const p of pts) {
+      const u = toUtm(p);
+      e += u.eastingM;
+      n += u.northingM;
+      zone = u.zone;
+      hemisphere = u.hemisphere;
+    }
+    return { eastingM: e / pts.length, northingM: n / pts.length, zone, hemisphere };
+  } catch {
+    return pts[0];
+  }
+}
+
 function taiCenterOf(z) {
   if (!z) return null;
   if (z.center) return z.center;
   if (z.centerMgrs) return z.centerMgrs;
   if (z.position) return z.position;
-  const poly = z.polygon || z.vertices;
-  if (Array.isArray(poly) && poly.length) return poly[0];
+  const poly = z.polygon || z.vertices || z.points;
+  if (Array.isArray(poly) && poly.length) return polygonCentroid(poly);
   return null;
 }
 
-/** Найти TAI по id среди графики замысла (kind "tai") и зон ISTAR (kind "TAI"). */
-export function findTai(state, taiId) {
+function taiBelongsToSide(g, side) {
+  if (!side) return true;
+  const raw = g.side ?? g.ownerSide ?? g.owner ?? null;
+  if (raw === null || raw === undefined || raw === "" || raw === "both") return true;
+  return normalizeFireSide(raw) === normalizeFireSide(side);
+}
+
+/** Найти TAI по id среди графики замысла, зон ISTAR и state.istarUi.zones. side — сторона запрашивающего. */
+export function findTai(state, taiId, side = null) {
   if (taiId === undefined || taiId === null) return null;
   const id = String(taiId);
   const pools = [];
-  if (Array.isArray(state?.coaPlan?.graphics)) pools.push(state.coaPlan.graphics);
-  if (Array.isArray(state?.intel?.zones)) pools.push(state.intel.zones);
-  if (Array.isArray(state?.istarZones)) pools.push(state.istarZones);
-  for (const pool of pools) {
+  if (Array.isArray(state?.coaPlan?.graphics)) pools.push(["coa", state.coaPlan.graphics]);
+  if (Array.isArray(state?.intel?.zones)) pools.push(["istar", state.intel.zones]);
+  if (Array.isArray(state?.istarZones)) pools.push(["istar", state.istarZones]);
+  if (Array.isArray(state?.istarUi?.zones)) pools.push(["istarUi", state.istarUi.zones]);
+  for (const [source, pool] of pools) {
     for (const g of pool) {
       if (g && String(g.id) === id && String(g.kind ?? "").toLowerCase() === "tai") {
-        return { id, source: pool === state?.coaPlan?.graphics ? "coa" : "istar", center: taiCenterOf(g), radiusM: isNum(g.radiusM) ? g.radiusM : null, raw: g };
+        if (!taiBelongsToSide(g, side)) continue;
+        return { id, source, center: taiCenterOf(g), radiusM: isNum(g.radiusM) ? g.radiusM : null, side: g.side ?? null, raw: g };
       }
     }
   }
@@ -182,11 +241,69 @@ export function findTai(state, taiId) {
 // Проверки FSCM и доктрины
 // ---------------------------------------------------------------------------
 
-function fscmZonesOf(state) {
+function fscmZonesOf(state, side = null) {
   const p = state?.coaPlan;
-  if (p && Array.isArray(p.fscmZones)) return p.fscmZones;
-  if (Array.isArray(state?.fscmZones)) return state.fscmZones;
-  return [];
+  const fromPlan = Boolean(p && Array.isArray(p.fscmZones));
+  const zones = fromPlan ? p.fscmZones : (Array.isArray(state?.fscmZones) ? state.fscmZones : []);
+  if (!fromPlan || !side) return zones;
+  const owner = normalizeFireSide(p.side ?? state?.playerSide ?? "zsu");
+  const requester = normalizeFireSide(side);
+  if (requester === owner) return zones;
+  // Замысел игрока: зоны side "both" действуют только для владельца замысла.
+  return zones.filter((z) => {
+    const zs = z?.side ?? "both";
+    if (zs === "both" || zs === null || zs === undefined) return false;
+    return normalizeFireSide(zs) === requester;
+  });
+}
+
+function inferFriendlySideOfLine(state, fs, side, zone, battery) {
+  const pts = [];
+  for (const u of gameUnits(state)) {
+    if (!u || normalizeFireSide(u.side) !== normalizeFireSide(side) || u.alive === false) continue;
+    const g = unitGridSafe(fs, u);
+    if (g) pts.push(g);
+  }
+  if (!pts.length && battery?.position) {
+    try { pts.push(toGrid(fs, battery.position)); } catch { /* нет позиции */ }
+  }
+  if (!pts.length) return null;
+  let left = 0, right = 0;
+  for (const g of pts) {
+    let loc;
+    try { loc = locateTargetAgainstZone(describeGrid(fs, g), zone, {}); } catch { continue; }
+    if (loc?.sideOfLine === "left") left += 1;
+    else if (loc?.sideOfLine === "right") right += 1;
+  }
+  if (left === right) return null;
+  return left > right ? "left" : "right";
+}
+
+function prepareFscmZones(state, fs, side, targetGrid, battery) {
+  const zones = fscmZonesOf(state, side);
+  const out = [];
+  for (const raw of zones) {
+    if (!raw || String(raw.kind ?? raw.type ?? "").toUpperCase() !== "RFL" || raw.friendlySide === "left" || raw.friendlySide === "right") {
+      out.push(raw);
+      continue;
+    }
+    const z = { ...raw };
+    const inferred = inferFriendlySideOfLine(state, fs, side, z, battery);
+    if (inferred) {
+      z.friendlySide = inferred;
+      out.push(z);
+      continue;
+    }
+    // Сторону своих войск определить нельзя: согласование требуется только на самом рубеже.
+    let onLine = false;
+    try {
+      const loc = locateTargetAgainstZone(describeGrid(fs, targetGrid), z, { blastRadiusM: 0 });
+      onLine = loc?.onLine === true || loc?.hit === true || loc?.sideOfLine === "on";
+    } catch { onLine = false; }
+    if (!onLine) z.fireAcrossApproved = true;
+    out.push(z);
+  }
+  return out;
 }
 
 function doctrineOf(state, side) {
@@ -209,13 +326,13 @@ function unitGridSafe(fs, u) {
   try { return toGrid(fs, p); } catch { return null; }
 }
 
-function evaluateFireChecks(state, fs, side, targetPoint, req, def, units) {
+function evaluateFireChecks(state, fs, side, targetPoint, req, def, units, battery = null) {
   const reasons = [];
   let target;
   try { target = toGrid(fs, targetPoint); } catch { return { ok: false, reasons: ["Не удалось разобрать координаты цели."], fscm: null, doctrine: null, safety: { dangerClose: false, units: [] } }; }
   const clearance = clearanceOf(req);
   const blast = def?.fragRadiusM ?? 0;
-  const fscmRaw = checkFireSupportAgainstFscm(describeGrid(fs, target), fscmZonesOf(state), {
+  const fscmRaw = checkFireSupportAgainstFscm(describeGrid(fs, target), prepareFscmZones(state, fs, side, target, battery), {
     side,
     blastRadiusM: blast,
     clearance: clearance.approved,
@@ -235,7 +352,14 @@ function evaluateFireChecks(state, fs, side, targetPoint, req, def, units) {
   if (!fscm.allowed || fscm.status === "blocked") { blocked = true; reasons.push(fscm.reason); }
   else if (fscm.requiresClearance) { needsClearance = true; reasons.push(fscm.reason); }
 
-  const safetyRaw = checkFriendlySafety(fs, side, target, units, null ?? 8000);
+  let safetyRangeM = 8000;
+  if (battery?.position) {
+    try {
+      const bg = toGrid(fs, battery.position);
+      safetyRangeM = gridDist(bg, target);
+    } catch { safetyRangeM = 8000; }
+  }
+  const safetyRaw = checkFriendlySafety(fs, side, target, units, safetyRangeM);
   const safety = { dangerClose: Boolean(safetyRaw.dangerClose), units: safetyRaw.units ?? [], safeDistProtectedM: safetyRaw.safeDistProtectedM, safeDistOpenM: safetyRaw.safeDistOpenM };
   let nearest = null;
   for (const f of safety.units) if (nearest === null || f.distanceM < nearest) nearest = f.distanceM;
@@ -342,7 +466,7 @@ function normalizeAmmo(a) {
 
 function resolveRequestTarget(state, req) {
   if (req.taiId !== undefined && req.taiId !== null) {
-    const tai = findTai(state, req.taiId);
+    const tai = findTai(state, req.taiId, req.side ?? null);
     if (!tai || !tai.center) return { ok: false, reason: "TAI не найден: " + req.taiId };
     return { ok: true, target: tai.center, tai, planned: true };
   }
@@ -380,7 +504,7 @@ export function previewFireMission(state, request = {}) {
   if (!rt.ok) reasons.push(rt.reason);
   const ammoType = normalizeAmmo(request.ammoType ?? request.ammo);
   if (!ammoType) reasons.push("Неизвестный тип боеприпаса.");
-  const fireMode = rt.planned && !request.fireMode ? "planned" : (FIRE_MODES[request.fireMode] ? request.fireMode : "planned");
+  const fireMode = FIRE_MODES[request.fireMode] ? request.fireMode : (rt.planned ? "planned" : "unplanned");
   const task = FIRE_TASKS[request.task] ? request.task : "suppress";
   if (!battery || !rt.ok || !ammoType) {
     return { ok: false, reasons, side, batteryId: battery?.id ?? null, target: null, plannedTarget: null, fireMode, ammoType, cepM: null, turnsToImpact: null, safety: { dangerClose: false, units: [] }, fscm: null, doctrine: null, batteryChecks: [], roundsPlanned: 0, roundsAllowedThisTurn: 0 };
@@ -397,7 +521,7 @@ export function previewFireMission(state, request = {}) {
     if (!inRange) reasons.push("Цель вне досягаемости батареи " + battery.id + ".");
   }
   const units = gameUnits(state);
-  const checks = tg ? evaluateFireChecks(state, fs, side, rt.target, request, def, units) : { ok: false, reasons: [], fscm: null, doctrine: null, safety: { dangerClose: false, units: [] } };
+  const checks = tg ? evaluateFireChecks(state, fs, side, rt.target, request, def, units, battery) : { ok: false, reasons: [], fscm: null, doctrine: null, safety: { dangerClose: false, units: [] } };
   for (const r of checks.reasons) reasons.push(r);
 
   const roundsPerSalvo = isNum(request.roundsPerSalvo) ? Math.max(1, Math.round(request.roundsPerSalvo)) : def.roundsPerSalvo;
@@ -412,10 +536,11 @@ export function previewFireMission(state, request = {}) {
   const delayTurns = isNum(request.delayTurns) ? Math.max(0, Math.round(request.delayTurns)) : 0;
   const flightTurns = isNum(request.flightTurns) ? Math.max(0, Math.round(request.flightTurns)) : def.flightTurns;
   const tdm = turnDurationMinOf(state, fs);
-  const tp = batteryThroughput(battery, { state: fs, gameState: state?.kind === "mgrs_fire_support" ? null : state, turn: fs.turn, turnDurationMin: tdm, fireMode });
-  let postpone = 0;
-  if (tp.status === "displacing") postpone = Math.max(1, tp.readyTurn - fs.turn);
-  else if (Math.floor(tp.roundsRemainingThisTurn / roundsPerSalvo) < 1 && FIRE_SUPPORT_PARAMS.throughput.whenExhausted !== "reject") postpone = 1;
+  const baseFirst = fs.turn + delayTurns + adjustmentTurns + flightTurns + 1;
+  const sched = planEnforcedFirstSalvo(fs, battery, { fireMode, roundsPerSalvo, baseFirstSalvoTurn: baseFirst, turnDurationMin: tdm });
+  const tp = sched.throughput ?? batteryThroughput(battery, { state: fs, gameState: state?.kind === "mgrs_fire_support" ? null : state, turn: fs.turn, turnDurationMin: tdm, fireMode });
+  const postpone = sched.postponeTurns || 0;
+  if (!sched.ok && sched.reason) reasons.push(sched.reason);
   const turnsToImpact = delayTurns + postpone + adjustmentTurns + flightTurns + 1;
   const roundsAllowedThisTurn = Math.min(have, tp.roundsRemainingThisTurn);
 
@@ -451,10 +576,33 @@ export function previewFireMission(state, request = {}) {
 
 function previewZoneTrigger(state, request) {
   const zone = state?.fireZones?.zones?.[request.zoneId];
-  if (!zone) return { ok: false, reasons: ["Зона огня не найдена: " + request.zoneId], cepM: null, turnsToImpact: null, safety: { dangerClose: false, units: [] } };
+  const emptySafety = { dangerClose: false, units: [] };
+  if (!zone) return { ok: false, reasons: ["Зона огня не найдена: " + request.zoneId], cepM: null, turnsToImpact: null, safety: emptySafety };
   const reasons = [];
   if (zone.status !== "armed") reasons.push("Зона " + zone.id + " не в готовности: " + zone.status);
-  return { ok: reasons.length === 0, reasons, zoneId: zone.id, side: zone.side, cepM: null, turnsToImpact: 1, safety: { dangerClose: false, units: [] }, fscm: zone.fscm ?? null };
+  const fs = fsOf(state);
+  const side = normalizeFireSide(request.side ?? zone.side);
+  const link = state.fireZones?.links?.[zone.id];
+  const batteryId = (link?.batteryIds && link.batteryIds[0]) || zone.assignedUnits?.[0]?.unitId || null;
+  const battery = batteryId && fs ? getBattery(fs, batteryId) : null;
+  const def = battery ? FIRE_SUPPORT_ASSETS[battery.assetId] : FIRE_SUPPORT_ASSETS.mortar_120;
+  const ammoType = zone.mission?.ammoType ?? "he";
+  let target = null;
+  try {
+    const c = zone.centroid;
+    target = toGrid(fs, c.mgrs ? c.mgrs : { eastingM: c.eastingM ?? c.easting ?? c.x, northingM: c.northingM ?? c.northing ?? c.y, zone: c.zone, hemisphere: c.hemisphere });
+  } catch { target = null; }
+  let rangeM = null;
+  if (target && battery?.position) {
+    try { rangeM = r1(gridDist(toGrid(fs, battery.position), target)); } catch { rangeM = null; }
+  }
+  const cepM = def ? r1(computeSalvoCepM(def, { fireMode: "planned", rangeM, ammoType: ammoType === "he" ? "he" : ammoType })) : null;
+  let safety = emptySafety;
+  if (target && fs) {
+    const raw = checkFriendlySafety(fs, side, target, gameUnits(state), rangeM ?? 8000);
+    safety = { dangerClose: Boolean(raw.dangerClose), units: raw.units ?? [], safeDistProtectedM: raw.safeDistProtectedM, safeDistOpenM: raw.safeDistOpenM };
+  }
+  return { ok: reasons.length === 0, reasons, zoneId: zone.id, side: zone.side, batteryId, cepM, dispersionRadiusM: cepM, turnsToImpact: 1, safety, fscm: zone.fscm ?? null };
 }
 
 /**
@@ -468,6 +616,7 @@ export function submitFireMission(state, request = {}) {
     const t = triggerFireZone(state, request.zoneId, { side: request.side });
     return { ok: t.ok, missionIds: [], zoneId: request.zoneId, reason: t.reason ?? null, reasons: t.ok ? [] : [t.reason] };
   }
+  rememberTurnDuration(state, fsOf(state));
   const preview = previewFireMission(state, request);
   if (!preview.ok) {
     return { ok: false, missionIds: [], reason: preview.reasons[0] ?? "Заявка отклонена.", reasons: preview.reasons, fscm: preview.fscm ?? null, preview };
@@ -520,18 +669,18 @@ export function getFireSupportKnownReport(state, side, events = []) {
     if (ev.ammoType !== undefined) e.ammoType = ev.ammoType;
     if (ev.rounds !== undefined) e.rounds = ev.rounds;
     const firingSide = normalizeFireSide(ev.side ?? null);
-    if (ev.impacts && firingSide === s) e.impacts = clone(ev.impacts);
-    if (ev.impactCenter && (firingSide === s || ev.observed !== false)) e.impactCenter = clone(ev.impactCenter);
     const units = Array.isArray(ev.units) ? ev.units : Array.isArray(ev.appliedUnits) ? ev.appliedUnits : [];
+    const hitOwn = units.some((u) => u && normalizeFireSide(u.side) === s);
+    const enemyFired = firingSide && firingSide !== s;
+    if (enemyFired && !hitOwn && ev.observed !== true) continue;
+    if (ev.impacts && firingSide === s) e.impacts = clone(ev.impacts);
+    if (ev.impactCenter && (firingSide === s || ev.observed === true || hitOwn)) e.impactCenter = clone(ev.impactCenter);
     const shown = [];
-    let hidden = 0;
     for (const u of units) {
       const us = normalizeFireSide(u.side);
       if (us === s || (u.unitId !== null && u.unitId !== undefined && known.has(String(u.unitId)))) shown.push(clone(u));
-      else hidden += 1;
     }
     e.units = shown;
-    e.unknownAffectedCount = hidden;
     out.push(e);
   }
   return out;
@@ -624,13 +773,13 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
   }
   handle.save();
   const events = applied.map((a) => ({ type: "higher_hq_salvo", turn: a.turn, requestId: a.requestId, side: a.side, rounds: a.roundsFired, impactCenter: a.impactCenter, units: a.appliedUnits }));
-  return {
-    applied,
-    knownReports: {
-      zsu: getFireSupportKnownReport(state, "zsu", events),
-      rf: getFireSupportKnownReport(state, "rf", events),
-    },
+  const knownReports = {
+    zsu: getFireSupportKnownReport(state, "zsu", events),
+    rf: getFireSupportKnownReport(state, "rf", events),
   };
+  state.higherHqKnownReports = clone(knownReports);
+  if (hs?.higherHq) hs.higherHq.knownReports = clone(knownReports);
+  return { applied, knownReports };
 }
 
 // ---------------------------------------------------------------------------
@@ -638,36 +787,69 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
 // ---------------------------------------------------------------------------
 
 function ensureFireZones(state) {
+  const fs = fsOf(state);
+  const frame = fs?.frame && fs.frame.kind === "utm" ? fs.frame : null;
   if (!state.fireZones || typeof state.fireZones !== "object" || !state.fireZones.zones) {
-    state.fireZones = createFireZonesState({ seed: state.seed ?? 9701, turn: Math.max(0, (state.turn ?? 1) - 1) });
+    state.fireZones = createFireZonesState({ seed: state.seed ?? 9701, turn: Math.max(0, (state.turn ?? 1) - 1), frame: frame ? clone(frame) : null });
+  }
+  if (frame && (!state.fireZones.frame || state.fireZones.frame.zone !== frame.zone || state.fireZones.frame.hemisphere !== frame.hemisphere)) {
+    if (!Object.keys(state.fireZones.zones || {}).length) state.fireZones.frame = clone(frame);
+    else if (!state.fireZones.frame) state.fireZones.frame = clone(frame);
   }
   if (!state.fireZones.links || typeof state.fireZones.links !== "object") state.fireZones.links = {};
   return state.fireZones;
 }
 
-function linePolygon(a, b, depthM) {
+function toZonePoint(fs, p) {
+  const g = toGrid(fs, p);
+  const f = fs?.frame && fs.frame.kind === "utm" ? fs.frame : null;
+  if (f) return { eastingM: g.e, northingM: g.n, zone: f.zone, hemisphere: f.hemisphere };
+  return { eastingM: g.e, northingM: g.n };
+}
+
+function zonePointFromGrid(fs, g) {
+  const f = fs?.frame && fs.frame.kind === "utm" ? fs.frame : null;
+  if (f) return { eastingM: g.e, northingM: g.n, zone: f.zone, hemisphere: f.hemisphere };
+  return { eastingM: g.e, northingM: g.n };
+}
+
+function linePolygon(fs, a, b, depthM) {
   const dx = b.e - a.e;
   const dy = b.n - a.n;
   const len = Math.hypot(dx, dy) || 1;
   const nx = (-dy / len) * depthM / 2;
   const ny = (dx / len) * depthM / 2;
   return [
-    { easting: a.e + nx, northing: a.n + ny },
-    { easting: b.e + nx, northing: b.n + ny },
-    { easting: b.e - nx, northing: b.n - ny },
-    { easting: a.e - nx, northing: a.n - ny },
+    zonePointFromGrid(fs, { e: a.e + nx, n: a.n + ny }),
+    zonePointFromGrid(fs, { e: b.e + nx, n: b.n + ny }),
+    zonePointFromGrid(fs, { e: b.e - nx, n: b.n - ny }),
+    zonePointFromGrid(fs, { e: a.e - nx, n: a.n - ny }),
   ];
 }
 
+function expandTwoPointLine(fs, line, depthM) {
+  const a = toGrid(fs, line[0]);
+  const b = toGrid(fs, line[line.length - 1]);
+  return linePolygon(fs, a, b, depthM);
+}
+
 function zoneVerticesFromRequest(fs, req) {
-  if (Array.isArray(req.vertices) && req.vertices.length >= 3) return { vertices: req.vertices, lines: Array.isArray(req.lines) ? req.lines : null };
-  if (Array.isArray(req.lines) && req.lines.length && Array.isArray(req.lines[0]) && req.lines[0].length >= 3) return { vertices: req.lines[0], lines: req.lines };
-  const line = Array.isArray(req.line) ? req.line : (Array.isArray(req.lines) && req.lines.length && req.lines[0]?.length === 2 ? req.lines[0] : null);
+  const depth = isNum(req.depthM) ? req.depthM : (FIRE_SUPPORT_PARAMS.zones?.lineDepthM ?? 100);
+  if (Array.isArray(req.lines) && req.lines.length && Array.isArray(req.lines[0]) && req.lines[0].length === 2) {
+    const polys = req.lines.filter((ln) => Array.isArray(ln) && ln.length >= 2).map((ln) => expandTwoPointLine(fs, ln, depth));
+    if (!polys.length) return null;
+    return { vertices: polys[0], lines: polys };
+  }
+  if (Array.isArray(req.vertices) && req.vertices.length >= 3) {
+    return { vertices: req.vertices.map((v) => toZonePoint(fs, v)), lines: Array.isArray(req.lines) ? req.lines.map((ln) => ln.map((v) => toZonePoint(fs, v))) : null };
+  }
+  if (Array.isArray(req.lines) && req.lines.length && Array.isArray(req.lines[0]) && req.lines[0].length >= 3) {
+    const lines = req.lines.map((ln) => ln.map((v) => toZonePoint(fs, v)));
+    return { vertices: lines[0], lines };
+  }
+  const line = Array.isArray(req.line) ? req.line : null;
   if (line && line.length >= 2) {
-    const depth = isNum(req.depthM) ? req.depthM : (FIRE_SUPPORT_PARAMS.zones?.lineDepthM ?? 100);
-    const a = toGrid(fs, line[0]);
-    const b = toGrid(fs, line[line.length - 1]);
-    return { vertices: linePolygon(a, b, depth), lines: null };
+    return { vertices: expandTwoPointLine(fs, line, depth), lines: null };
   }
   return null;
 }
@@ -695,6 +877,10 @@ export function planFireZone(state, request = {}) {
   if (!TRIGGER_MODES[triggerMode]) return { ok: false, zoneId: null, reason: "Неизвестный режим срабатывания: " + triggerMode, reasons: [] };
   const batteryIds = Array.isArray(request.batteryIds) ? request.batteryIds : (request.batteryId ? [request.batteryId] : []);
   if (!batteryIds.length) return { ok: false, zoneId: null, reason: "Не назначены батареи.", reasons: ["Не назначены батареи."] };
+  const zoneAmmo = String(request.ammoType ?? "he").toLowerCase();
+  if (!["he", "frag", "оф"].includes(zoneAmmo)) {
+    return { ok: false, zoneId: null, reason: "Зоны огня поддерживают только осколочно-фугасный боеприпас.", reasons: ["Зоны огня поддерживают только осколочно-фугасный боеприпас."] };
+  }
   const reasons = [];
   const batteryChecks = [];
   for (const id of batteryIds) {
@@ -705,11 +891,11 @@ export function planFireZone(state, request = {}) {
   let geom = null;
   try { geom = zoneVerticesFromRequest(fs, request); } catch { geom = null; }
   if (!geom && request.taiId) {
-    const tai = findTai(state, request.taiId);
+    const tai = findTai(state, request.taiId, request.side ?? null);
     if (tai?.center) {
       const c = toGrid(fs, tai.center);
       const rr = tai.radiusM ?? 150;
-      geom = { vertices: [0, 1, 2, 3, 4, 5].map((k) => ({ easting: c.e + rr * Math.cos(k * Math.PI / 3), northing: c.n + rr * Math.sin(k * Math.PI / 3) })), lines: null };
+      geom = { vertices: [0, 1, 2, 3, 4, 5].map((k) => zonePointFromGrid(fs, { e: c.e + rr * Math.cos(k * Math.PI / 3), n: c.n + rr * Math.sin(k * Math.PI / 3) })), lines: null };
     }
   }
   if (!geom) return { ok: false, zoneId: null, reason: "Не задана геометрия зоны.", reasons: ["Не задана геометрия зоны."] };
@@ -734,7 +920,7 @@ export function planFireZone(state, request = {}) {
   const units = gameUnits(state);
   let fscmWorst = null;
   for (const p of zoneCheckPoints(zone)) {
-    const chk = evaluateFireChecks(state, fs, side, p, request, FIRE_SUPPORT_ASSETS[getBattery(fs, batteryIds[0]).assetId], units);
+    const chk = evaluateFireChecks(state, fs, side, p, request, FIRE_SUPPORT_ASSETS[getBattery(fs, batteryIds[0]).assetId], units, getBattery(fs, batteryIds[0]));
     if (!fscmWorst || chk.blocked || (chk.needsClearance && !fscmWorst.blocked)) fscmWorst = chk;
     if (chk.blocked || chk.needsClearance) break;
   }
@@ -744,7 +930,7 @@ export function planFireZone(state, request = {}) {
   }
   const descriptors = batteryIds.map((id) => {
     const b = getBattery(fs, id);
-    return { id: b.id, assetId: b.assetId, position: b.position ? { easting: b.position.easting, northing: b.position.northing } : undefined, ammoRemaining: b.ammo?.he ?? 0 };
+    return { id: b.id, assetId: b.assetId, position: b.position ? toZonePoint(fs, b.position) : undefined, ammoRemaining: b.ammo?.he ?? 0 };
   });
   assignUnitsToFireZone(fz, zone.id, descriptors);
   for (const d of descriptors) {
@@ -837,18 +1023,20 @@ export function resolveFireZonesTurn(state, opts = {}) {
     }
   }
 
-  // Known-контакты для автоспуска.
-  const enemies = [];
+  // Known-контакты для автоспуска, отдельно по стороне наблюдателя.
+  const contactsByObserver = { zsu: [], rf: [] };
   for (const side of ["zsu", "rf"]) {
     const provided = opts.knownContactsBySide?.[side];
     const list = Array.isArray(provided)
       ? provided.filter((c) => ["detected", "identified"].includes(contactLevelOf(c)) && contactPosOf(c)).map((c) => ({ contactId: c.contactId ?? c.id, unitId: contactLevelOf(c) === "identified" ? (c.unitId ?? null) : null, level: contactLevelOf(c), position: contactPosOf(c) }))
       : knownContactsForSide(state, side, opts.views?.[side] ?? null);
     for (const c of list) {
-      enemies.push({
+      let position = c.position;
+      try { position = toZonePoint(fs, c.position); } catch { position = c.position; }
+      contactsByObserver[side].push({
         id: c.contactId,
         side: otherSide(side),
-        position: c.position,
+        position,
         confirmed: true,
         identified: c.level === "identified",
         hostile: true,
@@ -860,33 +1048,70 @@ export function resolveFireZonesTurn(state, opts = {}) {
   const before = {};
   for (const z of Object.values(fz.zones)) for (const au of z.assignedUnits || []) before[z.id + "|" + au.unitId] = au.roundsFired || 0;
 
-  const step = stepFireZonesTurn(fz, {
-    turn,
-    turnDurationSec: tdm * 60,
-    enemies,
-    rng,
-    roe: opts.roe,
-    manualTriggers: opts.manualTriggers,
-  });
+  // Зоны каждой стороны видят только контакты своей стороны. Шаг выполняется по сторонам,
+  // чтобы чужая разведкартина не запускала enemy_entry.
+  const zoneReports = [];
+  const eventsStep = [];
+  const targetEffects = [];
+  for (const side of ["zsu", "rf"]) {
+    const ids = Object.values(fz.zones).filter((z) => normalizeFireSide(z.side) === side).map((z) => z.id);
+    if (!ids.length) continue;
+    const saved = {};
+    for (const z of Object.values(fz.zones)) {
+      if (normalizeFireSide(z.side) === side) continue;
+      saved[z.id] = z.status;
+      if (z.status !== "completed" && z.status !== "cancelled") z.status = "cancelled";
+    }
+    const stepSide = stepFireZonesTurn(fz, {
+      turn,
+      turnDurationSec: tdm * 60,
+      enemies: contactsByObserver[side],
+      rng,
+      roe: opts.roe,
+      manualTriggers: opts.manualTriggers,
+    });
+    for (const [id, st] of Object.entries(saved)) fz.zones[id].status = st;
+    for (const zr of stepSide.zoneReports || []) if (ids.includes(zr.zoneId)) zoneReports.push(zr);
+    if (Array.isArray(stepSide.targetEffects)) targetEffects.push(...stepSide.targetEffects);
+  }
+  const step = { zoneReports, targetEffects };
 
   const applied = [];
   const events = [];
   const firedByBattery = {};
-  for (const zr of step.zoneReports || []) {
+  const remainingBudget = { ...budget };
+  const orderedReports = (step.zoneReports || []).slice().sort((a, b) => {
+    const za = fz.zones[a.zoneId];
+    const zb = fz.zones[b.zoneId];
+    return ((zb?.priority ?? 0) - (za?.priority ?? 0)) || String(a.zoneId).localeCompare(String(b.zoneId));
+  });
+  for (const zr of orderedReports) {
     const zone = fz.zones[zr.zoneId];
     if (!zone || !(zr.roundsFiredThisTurn > 0)) continue;
     const ammoType = zone.mission?.ammoType ?? "he";
     const zoneApplied = [];
+    let zoneActual = 0;
     for (const au of zone.assignedUnits || []) {
       const delta = (au.roundsFired || 0) - (before[zone.id + "|" + au.unitId] || 0);
       if (delta <= 0) continue;
       const b = getBattery(fs, au.unitId);
       if (!b) continue;
       const avail = b.ammo?.[ammoType] ?? 0;
-      const rounds = Math.max(0, Math.min(delta, avail));
+      const cap = remainingBudget[b.id] ?? avail;
+      const rounds = Math.max(0, Math.min(delta, avail, cap));
+      if (rounds < delta) {
+        const cut = delta - rounds;
+        au.roundsFired = Math.max(0, (au.roundsFired || 0) - cut);
+        if (zone.stats) zone.stats.roundsFiredTotal = Math.max(0, (zone.stats.roundsFiredTotal || 0) - cut);
+        if (zone.mission && isNum(zone.mission.roundsFiredTotal)) zone.mission.roundsFiredTotal = Math.max(0, zone.mission.roundsFiredTotal - cut);
+        if (zone.mission && isNum(zone.mission.ammoRemainingInNorm)) zone.mission.ammoRemainingInNorm += cut;
+      }
+      remainingBudget[b.id] = Math.max(0, cap - rounds);
       b.ammo[ammoType] = avail - rounds;
+      zoneActual += rounds;
       firedByBattery[b.id] = (firedByBattery[b.id] || 0) + rounds;
       if (rounds <= 0) continue;
+      if (ammoType !== "he") continue;
       const impacts = [];
       for (let i = 0; i < rounds; i++) {
         const p = randomPointInZone(zone, rng);
@@ -914,7 +1139,9 @@ export function resolveFireZonesTurn(state, opts = {}) {
       zoneApplied.push(rec);
       applied.push(rec);
     }
-    events.push({ type: "fire_zone_burst", zoneId: zone.id, side: normalizeFireSide(zone.side), turn, rounds: zr.roundsFiredThisTurn, units: zoneApplied.flatMap((x) => x.units) });
+    zr.roundsFiredThisTurn = zoneActual;
+    if (ammoType !== "he") continue;
+    events.push({ type: "fire_zone_burst", zoneId: zone.id, side: normalizeFireSide(zone.side), turn, rounds: zoneActual, units: zoneApplied.flatMap((x) => x.units) });
   }
   for (const [bid, n] of Object.entries(firedByBattery)) {
     const b = getBattery(fs, bid);

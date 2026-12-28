@@ -1244,6 +1244,8 @@ export function planAiFireSupport(state, side = "rf", options = {}) {
   const skipped = [];
   const view = options && options.view && typeof options.view === "object" ? options.view : null;
   if (!view) return { side: g, requests, skipped: [{ contactId: null, reason: "no_view" }], reason: "Разведкартина не передана — артиллерия не вызывается." };
+  const viewSide = normalizeFireSide(view.side ?? view.observerSide ?? null);
+  if (viewSide && viewSide !== g) return { side: g, requests, skipped: [{ contactId: null, reason: "view_side_mismatch" }], reason: "Разведкартина принадлежит другой стороне." };
   const fs = state?.fireSupport;
   if (!fs || !Array.isArray(fs.batteries)) return { side: g, requests, skipped, reason: "Нет батарей." };
   const params = options.params ?? FIRE_SUPPORT_PARAMS.ai ?? {};
@@ -1276,10 +1278,21 @@ export function planAiFireSupport(state, side = "rf", options = {}) {
     for (const b of batteries) {
       if (used.has(b.id)) continue;
       if ((b.ammo?.he ?? 0) <= 0) continue;
-      const prev = previewFireMission(state, { side: g, batteryId: b.id, target: c.position, ammoType: "he", fireMode: c.level === "identified" ? "planned" : "unplanned", task: "suppress", confirmed: c.level === "identified", uncertaintyRadiusM: c.uncertaintyRadiusM ?? 0, directOrder: true });
+      const doctrineSet = Boolean(state?.doctrines?.[g] ?? state?.doctrine?.[g]);
+      const allowDetected = doctrineSet ? false : (params.fireOnDetectedUnidentified === true);
+      const prev = previewFireMission(state, {
+        side: g,
+        batteryId: b.id,
+        target: c.position,
+        ammoType: "he",
+        fireMode: c.level === "identified" ? "planned" : "unplanned",
+        task: "suppress",
+        confirmed: c.level === "identified" || (c.level === "detected" && allowDetected),
+        uncertaintyRadiusM: c.level === "identified" || allowDetected ? (allowDetected && c.level !== "identified" ? 0 : (c.uncertaintyRadiusM ?? 0)) : (c.uncertaintyRadiusM ?? 0),
+      });
       if (!prev.ok) continue;
-      chosen = { b, prev };
-      break;
+      const score = (prev.roundsAllowedThisTurn ?? 0) * 1000 + (b.ammo?.he ?? 0) - (prev.rangeM ?? 0) / 1000;
+      if (!chosen || score > chosen.score) chosen = { b, prev, score };
     }
     if (!chosen) { skipped.push({ contactId: c.contactId, reason: "no_battery" }); continue; }
     used.add(chosen.b.id);
@@ -1292,9 +1305,8 @@ export function planAiFireSupport(state, side = "rf", options = {}) {
       fireMode: c.level === "identified" ? "planned" : "unplanned",
       task: "suppress",
       taiId: null,
-      confirmed: c.level === "identified",
+      confirmed: c.level === "identified" || (c.level === "detected" && (Boolean(state?.doctrines?.[g] ?? state?.doctrine?.[g]) ? false : params.fireOnDetectedUnidentified === true)),
       uncertaintyRadiusM: c.uncertaintyRadiusM ?? 0,
-      directOrder: true,
       reason: "Контакт " + c.contactId + " (" + c.level + ") — огонь батареи " + chosen.b.id + ".",
     });
   }

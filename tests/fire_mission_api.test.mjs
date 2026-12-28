@@ -151,7 +151,7 @@ test("отчёт стороне только по Known", () => {
   const ids = zrep.units.map((u) => u.unitId);
   assert(ids.includes("zsu_1") && ids.includes("rf_1"), "свои и опознанный противник видны");
   assert(!ids.includes("rf_hidden"), "необнаруженный противник скрыт");
-  assert(zrep.unknownAffectedCount >= 1);
+  assert(zrep.unknownAffectedCount === undefined, "счётчик скрытых поражений не раскрывается");
 });
 test("детерминизм применения залпа", () => {
   const a = hqScenario(); const b = hqScenario();
@@ -187,7 +187,7 @@ test("submitFireMission ограничивает число залпов про�
   assert(r1.ok, r1.reason);
   const m = s.fireSupport.missions.find((x) => x.id === r1.missionIds[0]);
   assert(m.throughputEnforced === true);
-  assert(m.roundsReserved < 60 * 4, "залпы урезаны: " + m.salvos);
+  assert(m.salvos === 60, "последующие залпы многоходовой заявки не отбрасываются: " + m.salvos);
 });
 test("смена позиции по времени блокирует огонь до readyTurn", () => {
   const s = game();
@@ -339,7 +339,7 @@ test("ИИ выбирает цель только из переданной ра
   const s = game();
   const empty = planAiFireSupport(s, "rf", { view: { detectedEnemies: [] } });
   assert(empty.requests.length === 0, "скрытые подразделения z1 не цель");
-  const view = { detectedEnemies: [{ contactId: "C-rf-1", id: "C-rf-1", contactLevel: "detected", position: at(0, 0), uncertaintyRadiusM: 60 }] };
+  const view = { detectedEnemies: [{ contactId: "C-rf-1", id: "C-rf-1", contactLevel: "identified", position: at(0, 0), uncertaintyRadiusM: 30 }] };
   const p = planAiFireSupport(s, "rf", { view });
   assert(p.requests.length === 1 && p.requests[0].batteryId === "rf_bty_1");
   const a = applyAiFireSupport(s, p);
@@ -356,6 +356,143 @@ test("план ИИ детерминирован", () => {
   const view = { detectedEnemies: [{ contactId: "C-rf-1", contactLevel: "detected", position: at(0, 0), uncertaintyRadiusM: 60 }] };
   assert(JSON.stringify(planAiFireSupport(game(), "rf", { view })) === JSON.stringify(planAiFireSupport(game(), "rf", { view })));
 });
+
+// ------------------------------------------------------------------ регрессии ревью
+suite("regressions");
+
+test("линейная и TAI-зона остаются в зоне UTM 36", () => {
+  const s = game();
+  const line = api.planFireZone(s, { side: "zsu", type: "nzo", line: [at(250, 300), at(350, 300)], batteryIds: ["zsu_bty_1"] });
+  assert(line.ok, line.reason);
+  const zl = s.fireZones.zones[line.zoneId];
+  assert(s.fireZones.frame && s.fireZones.frame.zone === 36, "frame зон " + JSON.stringify(s.fireZones.frame));
+  assert(String(zl.centroid.mgrs || "").startsWith("36U"), "центроид линии " + zl.centroid.mgrs);
+  s.istarUi = { zones: [{ id: "tai_hud", kind: "TAI", centerMgrs: at(300, 300), radiusM: 120, side: "zsu" }] };
+  const tai = api.planFireZone(s, { side: "zsu", type: "zso", taiId: "tai_hud", batteryIds: ["zsu_bty_1"] });
+  assert(tai.ok, tai.reason);
+  const zt = s.fireZones.zones[tai.zoneId];
+  assert(String(zt.centroid.mgrs || "").startsWith("36U"), "центроид TAI " + zt.centroid.mgrs);
+  s.coaPlan = { side: "zsu", graphics: [], fscmZones: [{ id: "nfa_line", kind: "NFA", shape: "circle", center: at(300, 300), radiusM: 180, side: "both", active: true }] };
+  const blocked = api.planFireZone(s, { side: "zsu", type: "nzo", line: [at(250, 300), at(350, 300)], batteryIds: ["zsu_bty_1"] });
+  assert(!blocked.ok, "NFA на линии должна блокировать");
+});
+
+test("enemy_entry по геоконтакту своей стороны в линейной зоне", () => {
+  const s = game();
+  const z = api.planFireZone(s, { side: "zsu", type: "nzo", line: [at(220, 300), at(380, 300)], depthM: 120, batteryIds: ["zsu_bty_1"], triggerMode: "enemy_entry" });
+  assert(z.ok, z.reason);
+  s.intel = { contacts: { zsu: { r1: { contactId: "C-zsu-1", targetId: "r1", level: "identified", estimatedPosition: at(300, 300) } }, rf: {} } };
+  const res = api.resolveFireZonesTurn(s, { turn: 1 });
+  assert(res.applied.length > 0, "геоконтакт в линейной зоне запускает огонь");
+});
+
+test("TAI из istarUi только своей стороны, полигон — центроид", () => {
+  const s = game();
+  s.istarUi = { zones: [
+    { id: "tai_own", kind: "TAI", centerMgrs: at(300, 300), radiusM: 100, side: "zsu" },
+    { id: "tai_enemy", kind: "TAI", centerMgrs: at(300, 300), radiusM: 100, side: "rf" },
+    { id: "tai_poly", kind: "TAI", side: "zsu", vertices: [at(200, 200), at(400, 200), at(400, 400), at(200, 400)] },
+  ] };
+  const own = api.findTai(s, "tai_own", "zsu");
+  assert(own && own.center, "свой TAI найден");
+  assert(api.findTai(s, "tai_enemy", "zsu") === null, "чужой TAI не используется");
+  const poly = api.findTai(s, "tai_poly", "zsu");
+  assert(poly && poly.center, "полигональный TAI");
+  const c = fs.toGrid(s.fireSupport, poly.center);
+  const a = fs.toGrid(s.fireSupport, at(300, 300));
+  assert(Math.hypot(c.e - a.e, c.n - a.n) < 5, "центр полигона, а не первая вершина");
+  const pv = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", taiId: "tai_own" });
+  assert(pv.ok && pv.fireMode === "planned", JSON.stringify(pv.reasons));
+});
+
+test("RFL без friendlySide не блокирует цель в стороне от рубежа; NFA игрока не связывает противника", () => {
+  const s = game();
+  s.playerSide = "zsu";
+  s.coaPlan = { side: "zsu", graphics: [], fscmZones: [
+    { id: "rfl_hud", kind: "RFL", shape: "polyline", points: [at(-400, 800), at(800, 800)], side: "both", friendlySide: null, active: true, toleranceM: 25 },
+    { id: "nfa_player", kind: "NFA", shape: "circle", center: at(0, 0), radiusM: 250, side: "both", active: true },
+  ] };
+  const far = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(300, 300), fireMode: "planned" });
+  assert(far.ok, "RFL далеко от цели не требует согласования: " + JSON.stringify(far.reasons));
+  const enemy = api.previewFireMission(s, { side: "rf", batteryId: "rf_bty_1", target: at(0, 0), fireMode: "planned" });
+  assert(enemy.fscm && enemy.fscm.status !== "blocked", "NFA игрока не запрещает огонь противника: " + JSON.stringify(enemy.fscm));
+  const own = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(0, 0), fireMode: "planned" });
+  assert(!own.ok && own.fscm && own.fscm.status === "blocked", "NFA игрока действует для игрока");
+});
+
+test("новая точечная цель по умолчанию unplanned", () => {
+  const s = game();
+  const pv = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(300, 300) });
+  assert(pv.fireMode === "unplanned", pv.fireMode);
+  const ex = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(300, 300), fireMode: "planned" });
+  assert(ex.fireMode === "planned");
+});
+
+test("пропускная способность считается на ходу стрельбы и не режет залпы", () => {
+  const s = game();
+  s.turnDurationMin = 10;
+  const b = fs.getBattery(s.fireSupport, "zsu_bty_1");
+  b.ammo.he = 400;
+  const a = api.submitFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(300, 300), salvos: 8, fireMode: "planned" });
+  assert(a.ok, a.reason);
+  const m = s.fireSupport.missions.find((x) => x.id === a.missionIds[0]);
+  assert(m.salvos === 8, "залпы сохранены " + m.salvos);
+  assert(s.fireSupport.turnDurationMin === 10, "длительность хода сохранена");
+  const pv = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(320, 280), salvos: 2, fireMode: "planned" });
+  assert(pv.firstSalvoTurn === m.firstSalvoTurn + pv.postponedTurns || pv.postponedTurns >= 0);
+  assert(pv.turnsToImpact === pv.firstSalvoTurn - s.fireSupport.turn, "предпросмотр согласован с ходом первого залпа");
+});
+
+test("ПЗО сохраняет все двухточечные рубежи", () => {
+  const s = game();
+  const z = api.planFireZone(s, {
+    side: "zsu", type: "pzo", batteryIds: ["zsu_bty_1"], depthM: 80,
+    lines: [[at(200, 200), at(400, 200)], [at(200, 320), at(400, 320)], [at(200, 440), at(400, 440)]],
+  });
+  assert(z.ok, z.reason);
+  const zone = s.fireZones.zones[z.zoneId];
+  assert(Array.isArray(zone.lines) && zone.lines.length === 3, "рубежей " + (zone.lines && zone.lines.length));
+});
+
+test("зоны не принимают дым как осколочное поражение", () => {
+  const s = game();
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: square, batteryIds: ["zsu_bty_1"], ammoType: "smoke" });
+  assert(!z.ok, "дым для зоны отклонён");
+});
+
+test("предпросмотр открытия зоны заполняет cepM и safety", () => {
+  const s = game();
+  const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: square, batteryIds: ["zsu_bty_1"] });
+  assert(z.ok, z.reason);
+  const pv = api.previewFireMission(s, { side: "zsu", zoneId: z.zoneId });
+  assert(typeof pv.cepM === "number" && pv.cepM > 0, "cepM " + pv.cepM);
+  assert(pv.safety && typeof pv.safety.dangerClose === "boolean" && Array.isArray(pv.safety.units));
+});
+
+test("ИИ не стреляет по обнаруженному контакту без доктрины и отвергает чужую картину", () => {
+  const s = game();
+  const detected = { detectedEnemies: [{ contactId: "C-rf-1", contactLevel: "detected", position: at(0, 0), uncertaintyRadiusM: 60 }] };
+  const p = planAiFireSupport(s, "rf", { view: detected });
+  assert(p.requests.length === 0, "по умолчанию обнаруженный контакт не цель");
+  const foreign = planAiFireSupport(s, "rf", { view: { side: "zsu", detectedEnemies: [{ contactId: "C", contactLevel: "identified", position: at(0, 0), uncertaintyRadiusM: 20 }] } });
+  assert(foreign.requests.length === 0 && foreign.skipped[0].reason === "view_side_mismatch");
+  assert(params.ai.fireOnDetectedUnidentified === false);
+});
+
+test("техника распознаётся по vehicleType и vehicles", () => {
+  const seen = [];
+  const units = [
+    { id: "v1", side: "rf", position: at(300, 300), vehicleType: "btr80", soldiers: [] },
+    { id: "v2", side: "rf", position: at(305, 300), vehicles: [{ id: "x" }], soldiers: [] },
+  ];
+  const g = fs.toGrid({ frame: null }, at(300, 300));
+  fs.applyIndirectFireImpacts(units, [{ easting: g.e, northing: g.n, roundIndex: 0 }], { ammoType: "he", fragRadiusM: 40 }, createRng(1), {
+    gridState: { frame: null },
+    onVehicleImpact: (u) => { seen.push(u.id); return null; },
+  });
+  assert(seen.includes("v1") && seen.includes("v2"), "техника передана: " + seen.join(","));
+});
+
 
 const sum = summarize();
 for (const x of sum.results) console.log((x.ok ? "PASS " : "FAIL ") + x.suite + " :: " + x.name + (x.ok ? "" : "\n  " + x.error));

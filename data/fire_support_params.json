@@ -1,7 +1,10 @@
 {
   "schema": "frago-fire-support-params-v1",
   "version": "1.0.0",
-  "turnDefaults": { "turnDurationMin": 10, "tag": "допущение" },
+  "turnDefaults": {
+    "turnDurationMin": 10,
+    "tag": "допущение"
+  },
   "throughput": {
     "carryOverUnused": false,
     "whenExhausted": "postpone",
@@ -13,32 +16,64 @@
       "tubes": 4,
       "maxRateRpmPerTube": 15,
       "sustainedRateRpmPerTube": 8,
-      "reactionMin": { "planned": 1, "unplanned": 3, "adjusted": 2 },
-      "displacementMin": { "displace": 3, "march": 2, "emplace": 3 },
+      "reactionMin": {
+        "planned": 1,
+        "unplanned": 3,
+        "adjusted": 2
+      },
+      "displacementMin": {
+        "displace": 3,
+        "march": 2,
+        "emplace": 3
+      },
       "tag": "допущение"
     },
     "mortar_120": {
       "tubes": 4,
       "maxRateRpmPerTube": 9,
       "sustainedRateRpmPerTube": 5,
-      "reactionMin": { "planned": 1, "unplanned": 4, "adjusted": 3 },
-      "displacementMin": { "displace": 4, "march": 3, "emplace": 4 },
+      "reactionMin": {
+        "planned": 1,
+        "unplanned": 4,
+        "adjusted": 3
+      },
+      "displacementMin": {
+        "displace": 4,
+        "march": 3,
+        "emplace": 4
+      },
       "tag": "допущение"
     },
     "howitzer_122": {
       "tubes": 6,
       "maxRateRpmPerTube": 5,
       "sustainedRateRpmPerTube": 3,
-      "reactionMin": { "planned": 2, "unplanned": 6, "adjusted": 4 },
-      "displacementMin": { "displace": 6, "march": 5, "emplace": 8 },
+      "reactionMin": {
+        "planned": 2,
+        "unplanned": 6,
+        "adjusted": 4
+      },
+      "displacementMin": {
+        "displace": 6,
+        "march": 5,
+        "emplace": 8
+      },
       "tag": "допущение"
     },
     "howitzer_152": {
       "tubes": 6,
       "maxRateRpmPerTube": 4,
       "sustainedRateRpmPerTube": 2,
-      "reactionMin": { "planned": 2, "unplanned": 7, "adjusted": 5 },
-      "displacementMin": { "displace": 8, "march": 6, "emplace": 10 },
+      "reactionMin": {
+        "planned": 2,
+        "unplanned": 7,
+        "adjusted": 5
+      },
+      "displacementMin": {
+        "displace": 8,
+        "march": 6,
+        "emplace": 10
+      },
       "tag": "допущение"
     }
   },
@@ -69,9 +104,18 @@
     "maxUncertaintyM": 150,
     "maxAgeTurns": 2,
     "minFriendlyDistanceM": 300,
-    "classWeight": { "armored": 3, "vehicle": 2.5, "afv": 2.5, "infantry": 1.5, "static": 1, "unknown": 1 },
+    "classWeight": {
+      "armored": 3,
+      "vehicle": 2.5,
+      "afv": 2.5,
+      "infantry": 1.5,
+      "static": 1,
+      "unknown": 1
+    },
     "maxRequestsPerTurn": 1,
     "staleAllowed": false,
-    "tag": "допущение"
+    "tag": "допущение",
+    "fireOnDetectedUnidentified": false,
+    "fireOnDetectedUnidentifiedNote": "Если у стороны нет доктрины, ИИ не открывает огонь по обнаруженному, но не опознанному контакту."
   }
 }
