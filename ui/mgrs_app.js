@@ -1548,7 +1548,13 @@ export function initMgrsHud() {
   function clearChainForNewOrder(unitId) {
     const res = clearUnitChain(state, unitId);
     invalidateQueuedRoutesCache(unitId);
+    refreshQueuedRoutesLayer();
     return res;
+  }
+
+  /** Перерисовывает будущие маршруты выбранного отряда после любого изменения цепочки. */
+  function refreshQueuedRoutesLayer() {
+    syncActiveRouteForUnit(selectedUnit());
   }
 
   /** Помечает приказ как манёвр, чтобы карточка показывала «Манёвр (Контакт)», а не тактическое действие. */
@@ -1575,7 +1581,7 @@ export function initMgrsHud() {
     if (!orders.length) return;
     for (const u of state.units || []) {
       const o = u && u.order;
-      if (!o || typeof o !== "object" || o.maneuverOrder || !o.orderId) continue;
+      if (!o || typeof o !== "object" || typeof o.maneuverOrder === "boolean" || !o.orderId) continue;
       const e = orders.find((x) => x && x.id === o.orderId);
       const pl = e ? (e.order ?? e.payload) : null;
       if (pl && pl.type === "move") {
@@ -2229,15 +2235,20 @@ export function initMgrsHud() {
       }
       if (res.ok) addLog("приказ", res.reason || (unit.name + ": приказ поставлен в очередь."));
       else showFlash(res.reason || "Приказ не поставлен в очередь");
+      refreshQueuedRoutesLayer();
       renderAll();
     });
     sec.querySelectorAll("[data-oq-cancel]").forEach((b) => b.addEventListener("click", () => {
       const res = cancelTacticalQueuedOrder(state, b.dataset.oqCancel);
+      invalidateQueuedRoutesCache(unit.id);
       if (res.ok) addLog("приказ", res.reason);
+      refreshQueuedRoutesLayer();
       renderAll();
     }));
     sec.querySelector("[data-oq-clear]")?.addEventListener("click", () => {
       const res = clearUnitOrderQueue(state, unit.id);
+      invalidateQueuedRoutesCache(unit.id);
+      refreshQueuedRoutesLayer();
       addLog("приказ", unit.name + ": очередь приказов очищена (" + res.cancelled + ").");
       renderAll();
     });
@@ -2728,6 +2739,7 @@ export function initMgrsHud() {
       if (actionId === "unit_cancel") {
         clearUnitChain(state, unit.id);
         invalidateQueuedRoutesCache(unit.id);
+        if (typeof mapLayer.setQueuedRoutes === "function") mapLayer.setQueuedRoutes([]);
         unit.tacticalAction = null;
         unit.route = null;
         unit.etaMin = null;
@@ -2741,6 +2753,7 @@ export function initMgrsHud() {
         mapLayer.setActiveRoute(null);
         mapLayer.setLosRay(null);
         addLog("приказ", `${unit.name}: сброс активного приказа, маршрута и цели огня.`);
+        refreshQueuedRoutesLayer();
         renderAll();
         return;
       }
@@ -2766,7 +2779,6 @@ export function initMgrsHud() {
         const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
         if (tactical) setUnitTacticalAction(unit.id, tactical);
         state.pendingAction = { type: "move", actionId, maneuverMode: modeFromRadial, label: item?.label || "Манёвр", unitId: unit.id };
-        markManeuverOrder(unit, actionId, modeFromRadial);
         setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[modeFromRadial], { queued: false }));
         renderAll();
         return;
@@ -2936,6 +2948,7 @@ export function initMgrsHud() {
         if (shooter && enemyHit) {
           clearChainForNewOrder(shooter.id);
           const res = setFireTarget(shooter.id, enemyHit.unit.id);
+          refreshQueuedRoutesLayer();
           if (res.ok) showFlash(`Цель огня: ${enemyHit.unit.shortName || enemyHit.unit.name}`);
           else showFlash(res.error || "Не удалось назначить цель");
           return;
@@ -4537,7 +4550,7 @@ export function initMgrsHud() {
     document.body.classList.toggle("ux-overlay-open", anyOverlayOpen());
   }
   if (typeof MutationObserver === "function") {
-    const obs = new MutationObserver(() => syncOverlayOpenClass());
+    const obs = new MutationObserver(() => { syncOverlayOpenClass(); scheduleChainControlsUpdate(); });
     obs.observe(document.body, { attributes: true, attributeFilter: ["hidden", "class", "style"], childList: true, subtree: true });
   }
   syncOverlayOpenClass();
@@ -4872,6 +4885,7 @@ export function initMgrsHud() {
     });
     obs.observe(modal, { attributes: true, attributeFilter: ["hidden", "data-kind"] });
     obs.observe(body, { childList: true });
+    new MutationObserver(() => scheduleChainControlsUpdate()).observe(modal, { attributes: true, attributeFilter: ["hidden", "data-kind"] });
     obs.observe(panel, { attributes: true, attributeFilter: ["hidden", "class"] });
     document.addEventListener("click", (ev) => {
       const launch = ev.target.closest?.("[data-mci-launch]");
