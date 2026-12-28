@@ -11,6 +11,28 @@ export const SOIL_DATA = DATA;
 const SEASONS = ["dry", "wet_rasputitsa", "frozen"];
 const MOVERS = ["infantry", "wheeled", "tracked"];
 
+function computeLonLatBounds(pts) {
+  let minLon = Infinity, maxLon = -Infinity, minLat = Infinity, maxLat = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const lon = pts[i][0], lat = pts[i][1];
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
+    if (lat < minLat) minLat = lat;
+    if (lat > maxLat) maxLat = lat;
+  }
+  return { minLon, maxLon, minLat, maxLat };
+}
+
+const REGION_BOUNDS = DATA.regions.map((r) => computeLonLatBounds(r.polygon));
+const OVERLAY_BOUNDS = DATA.overlays.map((o) => computeLonLatBounds(o.polygon));
+const RIVER_BOUNDS = DATA.rivers.map((r) => {
+  const b = computeLonLatBounds(r.line);
+  // Консервативный запас в градусах для быстрого отсечения по AABB
+  const padLat = (r.bufferKm || 0) / 100 + 0.05;
+  const padLon = (r.bufferKm || 0) / 50 + 0.08;
+  return { minLon: b.minLon - padLon, maxLon: b.maxLon + padLon, minLat: b.minLat - padLat, maxLat: b.maxLat + padLat };
+});
+
 export function pointInPolygon(lon, lat, polygon) {
   let inside = false;
   for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
@@ -62,14 +84,22 @@ function nearestRegion(lat, lon, candidates) {
 }
 
 export function regionAt(lat, lon) {
-  const hits = DATA.regions.filter((r) => pointInPolygon(lon, lat, r.polygon));
+  const hits = [];
+  for (let i = 0; i < DATA.regions.length; i++) {
+    const b = REGION_BOUNDS[i];
+    if (lon < b.minLon || lon > b.maxLon || lat < b.minLat || lat > b.maxLat) continue;
+    if (pointInPolygon(lon, lat, DATA.regions[i].polygon)) hits.push(DATA.regions[i]);
+  }
   if (hits.length === 1) return { region: hits[0], method: "polygon" };
   if (hits.length > 1) return { region: nearestRegion(lat, lon, hits).region, method: "polygon_overlap_nearest_anchor" };
   return { region: nearestRegion(lat, lon, DATA.regions).region, method: "nearest_anchor" };
 }
 
 function overlayAt(lat, lon) {
-  for (const o of DATA.overlays) {
+  for (let i = 0; i < DATA.overlays.length; i++) {
+    const b = OVERLAY_BOUNDS[i];
+    if (lon < b.minLon || lon > b.maxLon || lat < b.minLat || lat > b.maxLat) continue;
+    const o = DATA.overlays[i];
     if (pointInPolygon(lon, lat, o.polygon)) return o;
   }
   return null;
@@ -78,7 +108,10 @@ function overlayAt(lat, lon) {
 function riverAt(lat, lon) {
   let best = null;
   let bestD = Infinity;
-  for (const river of DATA.rivers) {
+  for (let rIdx = 0; rIdx < DATA.rivers.length; rIdx++) {
+    const b = RIVER_BOUNDS[rIdx];
+    if (lon < b.minLon || lon > b.maxLon || lat < b.minLat || lat > b.maxLat) continue;
+    const river = DATA.rivers[rIdx];
     for (let i = 1; i < river.line.length; i++) {
       const d = distToSegmentKm(lat, lon, river.line[i - 1], river.line[i]);
       if (d < bestD) {
@@ -163,11 +196,29 @@ function mgrsBundle(lat, lon) {
   };
 }
 
+// Ограниченный кэш офлайн-запросов грунта по точным (lat, lon).
+// Возвращает копию объекта и клонированную таблицу проходимости, чтобы вызывающий код не мог повредить кэш.
+const SOIL_CACHE_MAX = 4096;
+const soilCache = new Map();
+
+export function clearSoilCache() {
+  soilCache.clear();
+}
+
+export function getSoilCacheStats() {
+  return { size: soilCache.size, maxSize: SOIL_CACHE_MAX };
+}
+
 /**
  * Грунт и сезонная проходимость в точке. Непрерывные координаты, без гексов.
  */
 export function getSoilAtLatLon(lat, lon) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new TypeError("lat/lon must be finite numbers");
+  const key = lat + "," + lon;
+  const cached = soilCache.get(key);
+  if (cached) {
+    return { ...cached, trafficability: cloneTrafficability(cached.soilClass) };
+  }
   const { region, method } = regionAt(lat, lon);
   const overlay = overlayAt(lat, lon);
   const river = overlay ? null : riverAt(lat, lon);
@@ -186,7 +237,7 @@ export function getSoilAtLatLon(lat, lon) {
   const cls = DATA.soilClasses[soilClass];
   const tex = interpolateTexture(lat, lon);
   const mgrs = mgrsBundle(lat, lon);
-  return {
+  const base = Object.freeze({
     lat, lon,
     inTheater: inTheater(lat, lon),
     mgrs: mgrs.m1,
@@ -211,11 +262,16 @@ export function getSoilAtLatLon(lat, lon) {
     textureMethod: tex.method,
     nearestSampleId: tex.nearestSampleId,
     nearestSampleKm: tex.nearestSampleKm,
-    trafficability: cloneTrafficability(soilClass),
     mobilityNote: cls.mobilityNote,
     color: cls.color,
     dataset: "offline_regional",
-  };
+  });
+  if (soilCache.size >= SOIL_CACHE_MAX) {
+    const firstKey = soilCache.keys().next().value;
+    soilCache.delete(firstKey);
+  }
+  soilCache.set(key, base);
+  return { ...base, trafficability: cloneTrafficability(soilClass) };
 }
 
 export function getSoilAtMgrs(mgrsStr) {
