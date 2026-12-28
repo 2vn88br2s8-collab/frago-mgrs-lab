@@ -1,0 +1,115 @@
+/* ui/order_chain_ui.css — кнопки «+» / «−» цепочки приказов у выбранного отряда.
+   Тёмная тактическая тема, mobile-first. Палитра совпадает с тёмным тактическим HUD. */
+
+.order-chain-controls {
+  --oc-bg: rgba(18, 22, 28, 0.92);
+  --oc-raised: #1c232d;
+  --oc-border: #2a3340;
+  --oc-border-strong: #3a4656;
+  --oc-text: #e6edf3;
+  --oc-cyan: #38bdf8;
+  --oc-amber: #f5b942;
+  --oc-red: #f0524f;
+  position: absolute;
+  z-index: 35;
+  display: flex;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+  pointer-events: auto;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  max-width: 100%;
+}
+
+.order-chain-controls.is-vertical { flex-direction: column; }
+.order-chain-controls.is-horizontal { flex-direction: row; }
+
+.order-chain-controls[hidden],
+.order-chain-controls [hidden] {
+  display: none !important;
+}
+
+/* Пока открыто радиальное меню, кнопки цепочки скрыты. */
+body.ux-radial-open .order-chain-controls {
+  display: none !important;
+}
+
+.order-chain-btn {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  position: relative;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--oc-text);
+  font: 600 20px/1 system-ui, sans-serif;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Видимая часть кнопки около 31 px внутри зоны нажатия 44×44. */
+.order-chain-glyph {
+  box-sizing: border-box;
+  width: 31px;
+  height: 31px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--oc-bg);
+  border: 1px solid var(--oc-border-strong);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  color: var(--oc-text);
+  pointer-events: none;
+}
+
+.order-chain-add .order-chain-glyph {
+  border-color: var(--oc-cyan);
+  color: var(--oc-cyan);
+}
+
+.order-chain-remove .order-chain-glyph {
+  border-color: var(--oc-amber);
+  color: var(--oc-amber);
+}
+
+.order-chain-btn:active .order-chain-glyph,
+.order-chain-btn:focus-visible .order-chain-glyph {
+  background: var(--oc-raised);
+}
+
+.order-chain-btn:focus-visible {
+  outline: 2px solid var(--oc-cyan);
+  outline-offset: -4px;
+}
+
+.order-chain-btn:disabled .order-chain-glyph {
+  opacity: 0.45;
+}
+
+@media (max-width: 420px) {
+  .order-chain-controls { gap: 2px; }
+  .order-chain-glyph { width: 31px; height: 31px; }
+}
+
+@media (min-width: 760px) {
+  .order-chain-glyph { width: 32px; height: 32px; border-radius: 9px; }
+  .order-chain-btn:hover .order-chain-glyph { background: var(--oc-raised); }
+}
