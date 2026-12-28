@@ -16,6 +16,7 @@ export const FSCM_KINDS = Object.freeze({
   FFA: "FFA",
   FSCL: "FSCL",
   CFL: "CFL",
+  RFL: "RFL",
   KILL_BOX: "kill_box",
 });
 
@@ -25,10 +26,11 @@ export const FSCM_KIND_LABEL_RU = Object.freeze({
   FFA: "Зона свободного огня (FFA)",
   FSCL: "Рубеж координации огневой поддержки (FSCL)",
   CFL: "Рубеж согласованного огня (CFL)",
+  RFL: "Рубеж ограничения огня (RFL)",
   kill_box: "Зона поражения (kill box)",
 });
 
-export const FSCM_LINE_KINDS = Object.freeze(["FSCL", "CFL"]);
+export const FSCM_LINE_KINDS = Object.freeze(["FSCL", "CFL", "RFL"]);
 export const DEFAULT_LINE_TOLERANCE_M = 25;
 
 export const COA_GRAPHIC_KINDS = Object.freeze({
@@ -142,7 +144,7 @@ export function normalizeFscmKind(kind) {
   if (typeof kind !== "string") return null;
   const k = kind.trim();
   const up = k.toUpperCase();
-  if (up === "NFA" || up === "RFA" || up === "FFA" || up === "FSCL" || up === "CFL") return up;
+  if (up === "NFA" || up === "RFA" || up === "FFA" || up === "FSCL" || up === "CFL" || up === "RFL") return up;
   if (k.toLowerCase().replace(/[-\s]/g, "_") === "kill_box" || up === "KILLBOX") return "kill_box";
   return null;
 }
@@ -196,6 +198,7 @@ export function createFscmZone(spec = {}) {
     zone.status = st === "closed" || st === "inactive" ? "closed" : "active";
   }
   if (kind === "RFA") zone.coordinationApproved = spec.coordinationApproved === true;
+  if (kind === "RFL") zone.fireAcrossApproved = spec.fireAcrossApproved === true || spec.coordinationApproved === true;
   return zone;
 }
 
@@ -266,7 +269,7 @@ export function locateTargetAgainstZone(targetPos, zone, opts = {}) {
   return { hit: inside || byBlast, inside, distanceM: d, byBlastRadius: byBlast, geometry: geom.polygon ? "polygon" : "circle" };
 }
 
-const PRECEDENCE = Object.freeze({ NFA: 0, RFA: 1, kill_box: 2, FFA: 3, FSCL: 4, CFL: 5 });
+const PRECEDENCE = Object.freeze({ NFA: 0, RFA: 1, kill_box: 2, FFA: 3, FSCL: 4, CFL: 5, RFL: 6 });
 
 /**
  * checkFireSupportAgainstFscm(targetPos, fscmZones, opts)
@@ -346,6 +349,25 @@ export function checkFireSupportAgainstFscm(targetPos, fscmZones, opts = {}) {
     return { ...res, matchedZones, warnings, notes, requiresClearance: Boolean(res.requiresClearance), logEntries };
   };
 
+  // RFL: огонь через рубеж ограничения огня (по сторону, противоположную своим войскам) требует разрешения.
+  let rflWarning = null;
+  for (const m of matched) {
+    if (m.kind !== "RFL") continue;
+    const z = m.zone;
+    const approved = z.fireAcrossApproved === true || clearance || clearedIds.has(m.id);
+    if (approved) {
+      notes.push(zoneLabel(z) + ": огонь через рубеж разрешён.");
+      continue;
+    }
+    if (!z.friendlySide) {
+      rflWarning = rflWarning || { m, text: "Цель в " + m.distanceM + " м от " + zoneLabel(z) + ": сторона своих войск для рубежа не задана — огонь через рубеж ограничения огня требует разрешения." };
+    } else if (m.sideOfLine !== z.friendlySide) {
+      rflWarning = rflWarning || { m, text: "Цель за " + zoneLabel(z) + " (" + m.distanceM + " м): огонь через рубеж ограничения огня требует разрешения установившего рубеж начальника." };
+    } else {
+      notes.push(zoneLabel(z) + ": цель по свою сторону рубежа (" + m.distanceM + " м).");
+    }
+  }
+
   const nfa = matched.find((m) => m.kind === "NFA");
   if (nfa) {
     if (opts.overrideNfa === true) {
@@ -355,6 +377,11 @@ export function checkFireSupportAgainstFscm(targetPos, fscmZones, opts = {}) {
     }
     const reason = "Огонь заблокирован: цель в " + zoneLabel(nfa) + (nfa.zone.reasonRu ? " — " + nfa.zone.reasonRu : "") + ". Ведение огня в запретной зоне не допускается.";
     return finish({ allowed: false, status: "blocked", reason, requiresClearance: false, decidingZoneId: nfa.id });
+  }
+
+  if (rflWarning) {
+    warnings.push(rflWarning.text);
+    return finish({ allowed: true, status: "warning", reason: "Предупреждение: " + rflWarning.text, requiresClearance: true, decidingZoneId: rflWarning.m.id });
   }
 
   const rfas = matched.filter((m) => m.kind === "RFA");

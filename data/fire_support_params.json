@@ -1,0 +1,77 @@
+{
+  "schema": "frago-fire-support-params-v1",
+  "version": "1.0.0",
+  "turnDefaults": { "turnDurationMin": 10, "tag": "допущение" },
+  "throughput": {
+    "carryOverUnused": false,
+    "whenExhausted": "postpone",
+    "maxPostponeTurns": 3,
+    "tag": "допущение"
+  },
+  "assets": {
+    "mortar_82": {
+      "tubes": 4,
+      "maxRateRpmPerTube": 15,
+      "sustainedRateRpmPerTube": 8,
+      "reactionMin": { "planned": 1, "unplanned": 3, "adjusted": 2 },
+      "displacementMin": { "displace": 3, "march": 2, "emplace": 3 },
+      "tag": "допущение"
+    },
+    "mortar_120": {
+      "tubes": 4,
+      "maxRateRpmPerTube": 9,
+      "sustainedRateRpmPerTube": 5,
+      "reactionMin": { "planned": 1, "unplanned": 4, "adjusted": 3 },
+      "displacementMin": { "displace": 4, "march": 3, "emplace": 4 },
+      "tag": "допущение"
+    },
+    "howitzer_122": {
+      "tubes": 6,
+      "maxRateRpmPerTube": 5,
+      "sustainedRateRpmPerTube": 3,
+      "reactionMin": { "planned": 2, "unplanned": 6, "adjusted": 4 },
+      "displacementMin": { "displace": 6, "march": 5, "emplace": 8 },
+      "tag": "допущение"
+    },
+    "howitzer_152": {
+      "tubes": 6,
+      "maxRateRpmPerTube": 4,
+      "sustainedRateRpmPerTube": 2,
+      "reactionMin": { "planned": 2, "unplanned": 7, "adjusted": 5 },
+      "displacementMin": { "displace": 8, "march": 6, "emplace": 10 },
+      "tag": "допущение"
+    }
+  },
+  "higherHqSalvos": {
+    "brigade_155_battery": {
+      "assetId": "howitzer_152",
+      "lethalRadiusM": 16,
+      "fragRadiusM": 60,
+      "lethality": 1.25,
+      "suppressionPower": 1.2,
+      "tag": "допущение"
+    },
+    "brigade_mlrs_section": {
+      "assetId": "howitzer_152",
+      "lethalRadiusM": 20,
+      "fragRadiusM": 70,
+      "lethality": 1.3,
+      "suppressionPower": 1.3,
+      "tag": "допущение"
+    }
+  },
+  "zones": {
+    "lineDepthM": 100,
+    "burstSpreadSigmaFactor": 0.5,
+    "tag": "допущение"
+  },
+  "ai": {
+    "maxUncertaintyM": 150,
+    "maxAgeTurns": 2,
+    "minFriendlyDistanceM": 300,
+    "classWeight": { "armored": 3, "vehicle": 2.5, "afv": 2.5, "infantry": 1.5, "static": 1, "unknown": 1 },
+    "maxRequestsPerTurn": 1,
+    "staleAllowed": false,
+    "tag": "допущение"
+  }
+}

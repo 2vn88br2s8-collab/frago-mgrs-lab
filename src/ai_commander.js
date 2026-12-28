@@ -35,6 +35,8 @@ import {
   normalizeZone,
 } from "./victory.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
+import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
+import { submitFireMission, previewFireMission, knownContactsForSide, normalizeFireSide } from "./fire_mission_api.js";
 
 export const AI_COMMANDER_VERSION = "1.0.0";
 
@@ -1226,4 +1228,90 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
     applied.push({ unitId: unit.id, tacticalAction: unit.tacticalAction ?? null, maneuverMode: unit.maneuverMode, fireTargetId: unit.fireTargetId ?? null, role: o.role ?? null, reason });
   }
   return { ok: true, side, applied, skipped };
+}
+
+// ------------------------------------------------------------------ артиллерия ИИ (только по Known)
+
+/**
+ * planAiFireSupport(state, side, { view, params }) — план огневой поддержки стороны side.
+ * view — только разведкартина стороны (buildIntelViewForSide). Без view огонь не планируется.
+ * Цели — контакты detected/identified из view; батареи — свои батареи стороны.
+ * Возвращает { side, requests: [{ batteryId, target, targetContactId, ammoType, fireMode, task, taiId, reason }], skipped: [{ contactId, reason }] }.
+ */
+export function planAiFireSupport(state, side = "rf", options = {}) {
+  const g = normalizeFireSide(side) ?? "rf";
+  const requests = [];
+  const skipped = [];
+  const view = options && options.view && typeof options.view === "object" ? options.view : null;
+  if (!view) return { side: g, requests, skipped: [{ contactId: null, reason: "no_view" }], reason: "Разведкартина не передана — артиллерия не вызывается." };
+  const fs = state?.fireSupport;
+  if (!fs || !Array.isArray(fs.batteries)) return { side: g, requests, skipped, reason: "Нет батарей." };
+  const params = options.params ?? FIRE_SUPPORT_PARAMS.ai ?? {};
+  const contacts = knownContactsForSide(state, g, view);
+  const own = Array.isArray(view.ownUnits) ? view.ownUnits : Array.isArray(view.friendlyUnits) ? view.friendlyUnits : [];
+  const batteries = fs.batteries.filter((b) => b && normalizeFireSide(b.side) === g).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const scored = [];
+  for (const c of contacts) {
+    if (c.stale && params.staleAllowed !== true) { skipped.push({ contactId: c.contactId, reason: "stale" }); continue; }
+    if (Number.isFinite(c.ageTurns) && c.ageTurns > (params.maxAgeTurns ?? 2)) { skipped.push({ contactId: c.contactId, reason: "too_old" }); continue; }
+    if (Number.isFinite(c.uncertaintyRadiusM) && c.uncertaintyRadiusM > (params.maxUncertaintyM ?? 150)) { skipped.push({ contactId: c.contactId, reason: "uncertain" }); continue; }
+    let nearOwn = Infinity;
+    for (const o of own) {
+      const p = o?.position ?? o?.worldPosition;
+      if (!p) continue;
+      try { nearOwn = Math.min(nearOwn, distanceMeters(p, c.position)); } catch { /* позиция не разбирается */ }
+    }
+    if (nearOwn < (params.minFriendlyDistanceM ?? 300)) { skipped.push({ contactId: c.contactId, reason: "friendly_near" }); continue; }
+    const cls = String(c.reportedClass ?? "unknown").toLowerCase();
+    const w = params.classWeight?.[cls] ?? params.classWeight?.unknown ?? 1;
+    const score = w * (c.level === "identified" ? 1.2 : 1) / (1 + (c.ageTurns || 0));
+    scored.push({ c, score });
+  }
+  scored.sort((a, b) => (b.score - a.score) || String(a.c.contactId).localeCompare(String(b.c.contactId)));
+  const maxReq = params.maxRequestsPerTurn ?? 1;
+  const used = new Set();
+  for (const { c } of scored) {
+    if (requests.length >= maxReq) break;
+    let chosen = null;
+    for (const b of batteries) {
+      if (used.has(b.id)) continue;
+      if ((b.ammo?.he ?? 0) <= 0) continue;
+      const prev = previewFireMission(state, { side: g, batteryId: b.id, target: c.position, ammoType: "he", fireMode: c.level === "identified" ? "planned" : "unplanned", task: "suppress", confirmed: c.level === "identified", uncertaintyRadiusM: c.uncertaintyRadiusM ?? 0, directOrder: true });
+      if (!prev.ok) continue;
+      chosen = { b, prev };
+      break;
+    }
+    if (!chosen) { skipped.push({ contactId: c.contactId, reason: "no_battery" }); continue; }
+    used.add(chosen.b.id);
+    requests.push({
+      side: g,
+      batteryId: chosen.b.id,
+      target: deepClone(c.position),
+      targetContactId: c.contactId,
+      ammoType: "he",
+      fireMode: c.level === "identified" ? "planned" : "unplanned",
+      task: "suppress",
+      taiId: null,
+      confirmed: c.level === "identified",
+      uncertaintyRadiusM: c.uncertaintyRadiusM ?? 0,
+      directOrder: true,
+      reason: "Контакт " + c.contactId + " (" + c.level + ") — огонь батареи " + chosen.b.id + ".",
+    });
+  }
+  return { side: g, requests, skipped };
+}
+
+/**
+ * applyAiFireSupport(state, plan) — подаёт заявки плана через submitFireMission (те же проверки, что у игрока).
+ */
+export function applyAiFireSupport(state, plan) {
+  const applied = [];
+  const rejected = [];
+  const side = normalizeFireSide(plan?.side ?? "rf");
+  for (const req of Array.isArray(plan?.requests) ? plan.requests : []) {
+    const res = submitFireMission(state, { ...req, side });
+    if (res.ok) applied.push({ batteryId: req.batteryId, targetContactId: req.targetContactId, missionIds: res.missionIds });
+    else rejected.push({ batteryId: req.batteryId, targetContactId: req.targetContactId, reason: res.reason });
+  }
+  return { ok: true, side, applied, rejected };
 }

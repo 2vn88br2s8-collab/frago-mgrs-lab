@@ -21,6 +21,7 @@ import {
 import { inflictWound } from "./soldier_model.js";
 import { getFortificationCoverAt } from "./engineering.js";
 import { evaluateGnssJamming } from "./comms_ew.js";
+import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 
 export const FIRE_SUPPORT_CONTRACT_VERSION = "1.0.0";
 export const DEFAULT_TURN_MINUTES = 5;
@@ -430,6 +431,28 @@ export function requestFireMission(state, req = {}, units = null) {
   if (have < roundsPerSalvo) return fail("недостаточно боеприпасов («" + AMMO_TYPES[ammoType].nameRu + "»): требуется " + roundsPerSalvo + ", есть " + have, { noAmmo: true });
   if (have < need) salvos = Math.floor(have / roundsPerSalvo);
 
+  const enforceThroughput = state.throughputEnabled === true || req.enforceThroughput === true;
+  let throughputInfo = null;
+  let postponeTurns = 0;
+  if (enforceThroughput) {
+    const tp = batteryThroughput(battery, { state, fireMode, turn: state.turn });
+    throughputInfo = tp;
+    if (tp.status === "displacing") {
+      postponeTurns = Math.max(1, tp.readyTurn - state.turn);
+    }
+    const perTurn = Math.max(0, tp.roundsCapacity);
+    if (perTurn < roundsPerSalvo) {
+      if (tp.status !== "displacing") return fail("пропускная способность батареи за ход " + perTurn + " сн. меньше залпа " + roundsPerSalvo + " сн.", { throughput: tp });
+    } else {
+      const maxSalvosByThroughput = Math.floor(Math.max(0, tp.roundsRemainingThisTurn) / roundsPerSalvo);
+      if (maxSalvosByThroughput < 1) {
+        if (FIRE_SUPPORT_PARAMS.throughput.whenExhausted === "reject") return fail("батарея " + battery.id + " исчерпала пропускную способность на этот ход", { throughput: tp });
+        postponeTurns = Math.max(postponeTurns, 1);
+      } else if (maxSalvosByThroughput < salvos) {
+        salvos = maxSalvosByThroughput;
+      }
+    }
+  }
   const adjustmentTurns = isNum(req.adjustmentTurns) ? Math.max(0, Math.round(req.adjustmentTurns)) : mode.adjustmentTurns;
   const delayTurns = isNum(req.delayTurns) ? Math.max(0, Math.round(req.delayTurns)) : 0;
   const flightTurns = isNum(req.flightTurns) ? Math.max(0, Math.round(req.flightTurns)) : def.flightTurns;
@@ -458,7 +481,7 @@ export function requestFireMission(state, req = {}, units = null) {
     adjustmentDone: adjustmentTurns === 0,
     adjustmentTurn: adjustmentTurns > 0 ? state.turn + delayTurns + 1 : null,
     firstSalvoTurn: state.turn + delayTurns + adjustmentTurns + flightTurns + 1,
-    delayTurns,
+    delayTurns: delayTurns + postponeTurns,
     flightTurns,
     observer,
     adjustmentErrorM: null,
@@ -480,6 +503,11 @@ export function requestFireMission(state, req = {}, units = null) {
   if (req.nognss !== undefined) mission.nognss = req.nognss === true;
   if (req.gnssJamming !== undefined) mission.gnssJamming = clone(req.gnssJamming);
   battery.ammo[ammoType] = have - mission.roundsReserved;
+  if (enforceThroughput) {
+    mission.throughputEnforced = true;
+    if (postponeTurns > 0) mission.postponedTurns = postponeTurns;
+    if (postponeTurns === 0 && mission.delayTurns === 0 && mission.adjustmentTurns === 0) reserveBatteryThroughput(battery, state.turn, mission.salvos * roundsPerSalvo, FIRE_SUPPORT_ASSETS[battery.assetId]);
+  }
   state.missions.push(mission);
 
   const tdesc = fmtPoint(mission.target);
@@ -493,7 +521,7 @@ export function requestFireMission(state, req = {}, units = null) {
     const acc = evaluateMunitionGnssAccuracy(gnssMunReq, mission.target, missionGnssOptions(mission, req));
     return { ok: true, mission: clone(mission), safety, gnssGuided: true, cepM: acc.cepM, baseCepM: acc.baseCepM, nognss: acc.nognss, tag: acc.tag, guidanceMode: acc.guidanceMode };
   }
-  return { ok: true, mission: clone(mission), safety };
+  return { ok: true, mission: clone(mission), safety, ...(throughputInfo ? { throughput: throughputInfo, postponedTurns: postponeTurns } : {}) };
 }
 
 /** Отмена заявки: неизрасходованный резерв возвращается батарее. */
@@ -664,11 +692,33 @@ function fortAt(engineering, state, unit, g) {
   } catch { return null; }
 }
 
-function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
-  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
-  const taskMult = FIRE_TASKS[mission.task]?.lethalityMult ?? 1;
+/**
+ * applyIndirectFireImpacts(units, impacts, spec, rng, opts) — общая модель поражения непрямым огнём.
+ * impacts: [{ easting, northing, roundIndex }] в той же сетке, что и позиции подразделений
+ *   (для геопривязанных позиций — метры UTM; opts.frame = { kind: "utm", zone, hemisphere }).
+ * spec: { sourceKind, sourceId, side, assetId, ammoType, lethality, suppressionPower, lethalRadiusM,
+ *         fragRadiusM, caliberMm, taskMult, modeMult }.
+ * opts: { engineering, frame, gridState, onVehicleImpact, markArtillery }.
+ * Возвращает { units: [...отчёт по подразделениям...], vehicleImpacts: [...], logEntries: [] }.
+ * Порядок расхода ГПСЧ совпадает с прежним resolveHeSalvo.
+ */
+export function applyIndirectFireImpacts(units, impacts, spec = {}, rng, opts = {}) {
+  const state = opts.gridState ?? { frame: opts.frame ?? null };
+  const def = {
+    lethality: isNum(spec.lethality) ? spec.lethality : 1,
+    suppressionPower: isNum(spec.suppressionPower) ? spec.suppressionPower : 1,
+    lethalRadiusM: isNum(spec.lethalRadiusM) ? spec.lethalRadiusM : 10,
+    fragRadiusM: isNum(spec.fragRadiusM) ? spec.fragRadiusM : 40,
+  };
+  const taskMult = isNum(spec.taskMult) ? spec.taskMult : 1;
+  const modeMult = isNum(spec.modeMult) ? spec.modeMult : 1;
+  const side = spec.side ?? null;
   const engineering = opts.engineering || null;
+  const normImpacts = (impacts || []).map((ip, i) => ({ g: impactGrid(ip), roundIndex: isNum(ip?.roundIndex) ? ip.roundIndex : i })).filter((ip) => ip.g);
+  const vehicleImpacts = [];
+  const markArtillery = opts.markArtillery !== false;
   const report = [];
+  const logEntries = [];
   for (const u of units || []) {
     if (!u || u.alive === false) continue;
     const ug = unitGrid(state, u);
@@ -676,7 +726,7 @@ function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
     const soldiers = listUnitSoldiers(u);
     const fort = fortAt(engineering, state, u, ug);
     const res = {
-      unitId: u.id ?? null, side: u.side ?? null, friendly: u.side === mission.side,
+      unitId: u.id ?? null, side: u.side ?? null, friendly: side !== null && u.side === side,
       wounded: { light: 0, moderate: 0, severe: 0 }, kia: 0, hits: 0,
       suppressionAdded: 0, moraleDrop: 0, soldiers: [], minDistanceM: Infinity,
     };
@@ -684,7 +734,7 @@ function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
     let supWeight = 0;
     const evalPoint = (g, soldier) => {
       let best = null;
-      for (const ip of impacts) {
+      for (const ip of normImpacts) {
         const d = dist(g, ip.g);
         if (!best || d < best.d) best = { d, ip };
       }
@@ -701,7 +751,7 @@ function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
         // плотность осколков от всех разрывов залпа
         let frag = 0;
         let blast = 0;
-        for (const ip of impacts) {
+        for (const ip of normImpacts) {
           const d = dist(sg, ip.g);
           if (d <= def.fragRadiusM) frag += Math.exp(-2.2 * d / def.fragRadiusM);
           if (d <= def.lethalRadiusM * 1.5) blast += Math.max(0, 1 - d / (def.lethalRadiusM * 1.5));
@@ -741,16 +791,27 @@ function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
       const near = evalPoint(ug, null);
       if (near) res.minDistanceM = near.d;
       let frag = 0;
-      for (const ip of impacts) {
+      for (const ip of normImpacts) {
         const d = dist(ug, ip.g);
         if (d <= def.fragRadiusM * 1.5) frag += Math.exp(-2.2 * d / (def.fragRadiusM * 1.5));
       }
       supAccum = clamp(frag, 0, 1) * (unitIsProtected(u) ? 0.5 : 1);
       supWeight = 1;
     }
+    if (typeof opts.onVehicleImpact === "function" && isVehicleUnit(u) && normImpacts.length) {
+      let nearest = null;
+      for (const ip of normImpacts) {
+        const d = dist(ug, ip.g);
+        if (!nearest || d < nearest.d) nearest = { d, ip };
+      }
+      if (nearest && nearest.d <= def.fragRadiusM) {
+        const vr = opts.onVehicleImpact(u, { easting: nearest.ip.g.e, northing: nearest.ip.g.n, roundIndex: nearest.ip.roundIndex, distanceM: r1(nearest.d) }, spec, rng);
+        vehicleImpacts.push({ unitId: u.id ?? null, roundIndex: nearest.ip.roundIndex, distanceM: r1(nearest.d), result: vr === undefined ? null : vr });
+        if (markArtillery) u.underArtilleryThisTurn = true;
+      }
+    }
     if (supWeight > 0 && supAccum > 0) {
-      const modeMult = FIRE_MODES[mission.fireMode].suppressionMult;
-      const mean = supAccum / supWeight;
+            const mean = supAccum / supWeight;
       const add = Math.round(clamp(60 * mean * modeMult * def.suppressionPower, 0, 90));
       if (add > 0) {
         const prev = isNum(u.suppression) ? u.suppression : 0;
@@ -760,6 +821,7 @@ function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
         u.morale = clamp((isNum(u.morale) ? u.morale : 100) - mDrop, 0, 100);
         res.moraleDrop = mDrop;
         u.underFireThisTurn = true;
+        if (markArtillery) u.underArtilleryThisTurn = true;
         if (u.suppression >= 40 && u.moraleState === "steady") u.moraleState = "suppressed";
         for (const s of soldiers) {
           if (soldierOut(s) || !s.statuses) continue;
@@ -772,16 +834,58 @@ function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
       report.push(res);
       const w = res.wounded;
       const total = w.light + w.moderate + w.severe;
-      log(state, state.turn, "fire_effect",
-        "ОВгП: налёт " + mission.id + " по подразделению " + (u.id ?? "—") + " (" + sideRu(u.side) + "): ранено " + total
+      logEntries.push({ type: "fire_effect", unitId: res.unitId, text:
+        "ОВгП: налёт " + (spec.missionId ?? spec.sourceId ?? "—") + " по подразделению " + (u.id ?? "—") + " (" + sideRu(u.side) + "): ранено " + total
         + " (лёгких " + w.light + ", средних " + w.moderate + ", тяжёлых " + w.severe + "), погибло " + res.kia
         + ", подавление +" + res.suppressionAdded + "." + (res.friendly ? " Поражение своих подразделений." : ""),
-        { missionId: mission.id, unitId: res.unitId });
+        });
     }
   }
-  void turnLogs;
-  return report;
+  return { units: report, vehicleImpacts, logEntries };
 }
+
+function impactGrid(ip) {
+  if (!ip || typeof ip !== "object") return null;
+  if (ip.g && isNum(ip.g.e) && isNum(ip.g.n)) return { e: ip.g.e, n: ip.g.n };
+  if (isNum(ip.easting) && isNum(ip.northing)) return { e: ip.easting, n: ip.northing };
+  if (isNum(ip.eastingM) && isNum(ip.northingM)) return { e: ip.eastingM, n: ip.northingM };
+  if (isNum(ip.e) && isNum(ip.n)) return { e: ip.e, n: ip.n };
+  return null;
+}
+
+function isVehicleUnit(u) {
+  return Boolean(u && (u.vehicle || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId || u.damageState));
+}
+
+function resolveHeSalvo(state, mission, impacts, units, rng, opts, turnLogs) {
+  const def = FIRE_SUPPORT_ASSETS[mission.assetId];
+  const spec = {
+    sourceKind: "battery",
+    sourceId: mission.batteryId,
+    missionId: mission.id,
+    side: mission.side,
+    assetId: mission.assetId,
+    ammoType: mission.ammoType,
+    caliberMm: def.caliberMm,
+    lethality: def.lethality,
+    suppressionPower: def.suppressionPower,
+    lethalRadiusM: def.lethalRadiusM,
+    fragRadiusM: def.fragRadiusM,
+    taskMult: FIRE_TASKS[mission.task]?.lethalityMult ?? 1,
+    modeMult: FIRE_MODES[mission.fireMode].suppressionMult,
+  };
+  const out = applyIndirectFireImpacts(units, impacts, spec, rng, {
+    engineering: opts.engineering || null,
+    gridState: state,
+    onVehicleImpact: typeof opts.onVehicleImpact === "function" ? opts.onVehicleImpact : undefined,
+  });
+  for (const le of out.logEntries) {
+    log(state, state.turn, "fire_effect", le.text, { missionId: mission.id, unitId: le.unitId });
+  }
+  void turnLogs;
+  return out.units;
+}
+
 
 function windVector(wind, turnMinutes) {
   // Дрейф за ход: скорость ветра × доля длительности хода (завеса смещается медленнее свободного потока).
@@ -858,6 +962,19 @@ function trackCounterBattery(state, mission) {
   return { risk, consecutiveTurns: consecutive };
 }
 
+/**
+ * computeSalvoCepM(def, { fireMode, rangeM, ammoType }) — КВО залпа до поправок GNSS и пристрелки:
+ * КВО средства / множитель точности режима, рост с дальностью, ×1.1 для дымовых и осветительных.
+ * def — запись FIRE_SUPPORT_ASSETS или { cepM, maxRangeM }.
+ */
+export function computeSalvoCepM(def, { fireMode = "planned", rangeM = null, ammoType = "he" } = {}) {
+  const mode = FIRE_MODES[fireMode] ?? FIRE_MODES.planned;
+  let cep = def.cepM / mode.accuracyMult;
+  if (rangeM) cep *= 1 + rangeM / (def.maxRangeM * 2);
+  if (ammoType !== "he") cep *= 1.1;
+  return cep;
+}
+
 function fireSalvo(state, mission, units, rng, opts) {
   const def = FIRE_SUPPORT_ASSETS[mission.assetId];
   const mode = FIRE_MODES[mission.fireMode];
@@ -866,9 +983,7 @@ function fireSalvo(state, mission, units, rng, opts) {
   let aim = { e: mission.aimpoint.easting, n: mission.aimpoint.northing };
   const rounds = Math.min(mission.roundsPerSalvo, Math.max(0, mission.roundsReserved - mission.roundsFired)) || mission.roundsPerSalvo;
   // КВО: CEP = 1.1774 σ для кругового нормального рассеивания.
-  let cep = def.cepM / mode.accuracyMult;
-  if (mission.rangeM) cep *= 1 + mission.rangeM / (def.maxRangeM * 2);
-  if (mission.ammoType !== "he") cep *= 1.1;
+  let cep = computeSalvoCepM(def, { fireMode: mission.fireMode, rangeM: mission.rangeM, ammoType: mission.ammoType });
   let gnssEval = null;
   const gnssMun = missionGnssMunition(mission);
   if (gnssMun) {
@@ -1019,6 +1134,19 @@ export function advanceFireSupportTurn(state, units = [], opts = {}) {
       doAdjustment(state, m, rng);
     }
     while (m.salvosFired < m.salvos && state.turn >= m.firstSalvoTurn + m.salvosFired) {
+      if (m.throughputEnforced === true) {
+        const tb = getBattery(state, m.batteryId);
+        if (tb) {
+          const tp = batteryThroughput(tb, { state, turn: state.turn, fireMode: m.fireMode, turnDurationMin: opts.turnDurationMin });
+          if (tp.status === "displacing" || tp.roundsRemainingThisTurn < Math.min(m.roundsPerSalvo, Math.max(1, m.roundsReserved - m.roundsFired))) {
+            m.postponedTurns = (m.postponedTurns || 0) + 1;
+            m.firstSalvoTurn += 1;
+            events.push({ type: "salvo_postponed", missionId: m.id, batteryId: tb.id, reason: tp.status === "displacing" ? "displacing" : "throughput", nextTurn: m.firstSalvoTurn + m.salvosFired });
+            break;
+          }
+          reserveBatteryThroughput(tb, state.turn, Math.min(m.roundsPerSalvo, Math.max(0, m.roundsReserved - m.roundsFired)), null);
+        }
+      }
       const salvo = fireSalvo(state, m, units, rng, opts);
       m.status = "firing";
       events.push({ type: "salvo", ...salvo });
@@ -1337,6 +1465,126 @@ export function stepFireAdjustment(state, salvo = {}) {
   if (salvo.aimPoint) st.aimPoint = clone(salvo.aimPoint);
   st.lastTurn = turn;
   return st;
+}
+
+// ---------------------------------------------------------------------------
+// Пропускная способность батареи и смена позиции по времени
+// ---------------------------------------------------------------------------
+
+export const FIRE_SUPPORT_PARAMS_DATA = FIRE_SUPPORT_PARAMS;
+
+function assetThroughputParams(assetId) {
+  const a = FIRE_SUPPORT_PARAMS.assets?.[assetId];
+  return a || null;
+}
+
+function turnMinutesOf(state, opts = {}) {
+  if (isNum(opts.turnDurationMin) && opts.turnDurationMin > 0) return opts.turnDurationMin;
+  const game = opts.gameState ?? (state && state.kind !== "mgrs_fire_support" ? state : null);
+  if (game && isNum(game.turnDurationMin) && game.turnDurationMin > 0) return game.turnDurationMin;
+  const fs = state && state.kind === "mgrs_fire_support" ? state : state?.fireSupport;
+  if (fs && isNum(fs.turnMinutes) && fs.turnMinutes > 0 && fs.turnMinutes !== DEFAULT_TURN_MINUTES) return fs.turnMinutes;
+  return FIRE_SUPPORT_PARAMS.turnDefaults?.turnDurationMin ?? 10;
+}
+
+function throughputBucket(battery, turn) {
+  if (!battery.throughput || battery.throughput.turn !== turn) {
+    battery.throughput = { turn, roundsUsed: 0, missions: 0 };
+  }
+  return battery.throughput;
+}
+
+/**
+ * batteryThroughput(battery, opts) — сколько снарядов батарея может выпустить за ход.
+ * opts: { state (состояние ОВгП или игры), turn, turnDurationMin, fireMode, params }.
+ * availableMin = turnDurationMin − время реакции (только для первой заявки батареи в ходу) − время смены позиции в этом ходу.
+ * roundsCapacity = floor(tubes × sustainedRateRpmPerTube × availableMin).
+ * Возвращает { batteryId, tubes, turnDurationMin, availableMin, roundsCapacity, roundsUsedThisTurn,
+ *   roundsRemainingThisTurn, status: "ready"|"busy"|"displacing", readyTurn, ammo }.
+ */
+export function batteryThroughput(battery, opts = {}) {
+  if (!battery) return null;
+  const state = opts.state ?? null;
+  const params = opts.params ?? FIRE_SUPPORT_PARAMS;
+  const ap = params.assets?.[battery.assetId] ?? assetThroughputParams(battery.assetId) ?? {};
+  const turn = isNum(opts.turn) ? opts.turn : (state && isNum(state.turn) ? state.turn : 0);
+  const turnDurationMin = isNum(opts.turnDurationMin) && opts.turnDurationMin > 0 ? opts.turnDurationMin : turnMinutesOf(state, opts);
+  const tubes = isNum(battery.tubes) && battery.tubes > 0 ? Math.floor(battery.tubes) : (isNum(ap.tubes) ? ap.tubes : 1);
+  const rate = isNum(ap.sustainedRateRpmPerTube) ? ap.sustainedRateRpmPerTube : 0;
+  const fireMode = FIRE_MODES[opts.fireMode] ? opts.fireMode : "planned";
+  const bucket = battery.throughput && battery.throughput.turn === turn ? battery.throughput : { turn, roundsUsed: 0, missions: 0 };
+  const reactionMin = bucket.missions > 0 ? 0 : (isNum(ap.reactionMin?.[fireMode]) ? ap.reactionMin[fireMode] : 0);
+  let displacementLossMin = 0;
+  let displacing = false;
+  let readyTurn = turn;
+  const dsp = battery.displacement;
+  if (dsp && isNum(dsp.untilTurn) && turn < dsp.untilTurn) {
+    displacing = true;
+    readyTurn = dsp.untilTurn;
+    displacementLossMin = turnDurationMin;
+  } else if (dsp && dsp.untilTurn === turn && isNum(dsp.minutesInReadyTurn)) {
+    displacementLossMin = dsp.minutesInReadyTurn;
+  }
+  const availableMin = Math.max(0, turnDurationMin - reactionMin - displacementLossMin);
+  const roundsCapacity = Math.floor(tubes * rate * availableMin);
+  const used = Math.max(0, bucket.roundsUsed || 0);
+  const remaining = Math.max(0, roundsCapacity - used);
+  return {
+    batteryId: battery.id,
+    tubes,
+    turnDurationMin,
+    reactionMin,
+    availableMin: r1(availableMin),
+    roundsCapacity,
+    roundsUsedThisTurn: used,
+    roundsRemainingThisTurn: remaining,
+    status: displacing ? "displacing" : (remaining <= 0 ? "busy" : "ready"),
+    readyTurn,
+    ammo: { ...(battery.ammo || {}) },
+  };
+}
+
+function reserveBatteryThroughput(battery, turn, rounds, def) {
+  const b = throughputBucket(battery, turn);
+  b.roundsUsed += Math.max(0, rounds);
+  b.missions += 1;
+  void def;
+}
+
+/**
+ * requestBatteryDisplacement(state, batteryId, newPosition, opts)
+ * state — состояние ОВгП или состояние игры (state.fireSupport).
+ * opts: { side, turn, turnDurationMin }.
+ * Батарея снимается с позиции, перемещается и развёртывается; до readyTurn она не ведёт огонь.
+ * Новая позиция занимается сразу (как в displaceBattery), риск контрбатарейного огня сбрасывается.
+ */
+export function requestBatteryDisplacement(state, batteryId, newPosition = null, opts = {}) {
+  const fs = state && state.kind === "mgrs_fire_support" ? state : state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const b = getBattery(fs, batteryId);
+  if (!b) return { ok: false, reason: "Батарея не найдена: " + batteryId };
+  if (opts.side && b.side !== opts.side) return { ok: false, reason: "Батарея " + batteryId + " принадлежит другой стороне." };
+  const turn = isNum(opts.turn) ? opts.turn : fs.turn;
+  const ap = assetThroughputParams(b.assetId) ?? {};
+  const dm = ap.displacementMin ?? {};
+  const totalMin = (dm.displace ?? 0) + (dm.march ?? 0) + (dm.emplace ?? 0);
+  const turnMin = turnMinutesOf(fs, { ...opts, state: fs });
+  const fullTurns = Math.floor(totalMin / turnMin);
+  const rest = totalMin - fullTurns * turnMin;
+  const untilTurn = turn + fullTurns + (rest > 0 ? 1 : 0);
+  const from = b.position ? clone(b.position) : null;
+  const res = displaceBattery(fs, batteryId, newPosition);
+  if (!res.ok) return res;
+  b.displacement = {
+    startedTurn: turn,
+    untilTurn: Math.max(untilTurn, turn + 1),
+    minutesInReadyTurn: rest > 0 ? r1(rest) : 0,
+    totalMin: r1(totalMin),
+    from,
+    target: b.position ? clone(b.position) : null,
+  };
+  log(fs, turn, "battery_displacement_started", "ОВгП: " + b.nameRu + " (" + b.id + ") меняет огневую позицию, готовность к огню — ход " + b.displacement.untilTurn + ".", { batteryId });
+  return { ok: true, batteryId, readyTurn: b.displacement.untilTurn, lostMinutes: r1(totalMin), battery: clone(b) };
 }
 
 export { describePosition };

@@ -1250,7 +1250,8 @@ export function stepFireZonesTurn(state, context = {}) {
     : DEFAULT_TURN_DURATION_SEC;
   state.turn = turn;
 
-  const rng = createRng(
+  const externalRng = context.rng && typeof context.rng.next === "function" ? context.rng : null;
+  const rng = externalRng ?? createRng(
     state.rngState ? state.rngState.seed : state.seed,
     state.rngState ? state.rngState.state : undefined,
     state.rngState ? state.rngState.calls : 0
@@ -1655,7 +1656,7 @@ export function stepFireZonesTurn(state, context = {}) {
     });
   }
 
-  state.rngState = rng.getState();
+  if (!externalRng) state.rngState = rng.getState();
 
   return {
     turn,

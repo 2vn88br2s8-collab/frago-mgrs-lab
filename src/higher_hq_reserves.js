@@ -690,6 +690,37 @@ function executeFireSalvo(state, req, turn, enemyUnits, rng) {
     }
   }
 
+  // Точки разрывов отдельных снарядов: дочерний поток ГПСЧ, основной поток заявки не сдвигается.
+  const burstRng = rng.fork("hq_salvo_bursts|" + String(req.id) + "|" + String(turn));
+  const burstSigma = preset.cepM / 1.1774;
+  const rounds = [];
+  for (let i = 0; i < preset.roundsPerSalvo; i++) {
+    let u1 = burstRng.next();
+    if (u1 <= 1e-12) u1 = 1e-12;
+    const u2 = burstRng.next();
+    const mag = Math.sqrt(-2 * Math.log(u1)) * burstSigma;
+    const ang = 2 * Math.PI * u2;
+    const pt = normalizePoint(
+      {
+        eastingM: impactCenter.eastingM + Math.cos(ang) * mag,
+        northingM: impactCenter.northingM + Math.sin(ang) * mag,
+        zone: impactCenter.zone,
+        hemisphere: impactCenter.hemisphere,
+      },
+      state.frame,
+    );
+    rounds.push({
+      roundIndex: i,
+      easting: pt.eastingM,
+      northing: pt.northingM,
+      eastingM: pt.eastingM,
+      northingM: pt.northingM,
+      lat: pt.lat,
+      lon: pt.lon,
+      mgrs: pt.mgrs,
+    });
+  }
+
   const report = {
     turn,
     requestId: req.id,
@@ -700,6 +731,7 @@ function executeFireSalvo(state, req, turn, enemyUnits, rng) {
     impactCenter,
     radiusM: req.radiusM,
     roundsFired: preset.roundsPerSalvo,
+    rounds,
     cepM: preset.cepM,
     scatterDistM,
     baseSuppression: preset.suppressionPower,
