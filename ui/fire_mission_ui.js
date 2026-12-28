@@ -55,7 +55,8 @@ export function classifyFscm(fscm) {
   if (fscm.status === "blocked" || (fscm.allowed === false && fscm.requiresClearance !== true)) {
     return { kind: "blocked", reasonRu: reasonRu || "Цель в запретной зоне огня (NFA)", zones };
   }
-  if (fscm.requiresClearance === true || fscm.status === "warning") {
+  // Согласование требуется только при явном requiresClearance: warning без него — например, перекрытая NFA.
+  if (fscm.requiresClearance === true) {
     return { kind: "clearance", reasonRu: reasonRu || "Требуется согласование огня (RFA)", zones };
   }
   return { kind: "none", reasonRu: "", zones };
@@ -135,6 +136,7 @@ export function buildFireMissionPanelModel(input = {}) {
     refused: Boolean(refused),
     needsClearance: Boolean(needsClearance),
     reasons: [...new Set([...submitReasons, ...previewReasons])],
+    batteryAvailable: Boolean(selected && !selected.unavailable),
     canSubmit: Boolean(selected && !selected.unavailable && !refused && !needsClearance),
     message: input.message ? String(input.message) : "",
     ammoNames: AMMO_TYPES,
@@ -180,7 +182,7 @@ export function renderFireMissionPanelHtml(model) {
   if (m.reasons.length) p.push('<ul class="chu-reasons" data-fm="reasons">' + m.reasons.map((r) => "<li>" + escapeHtml(r) + "</li>").join("") + "</ul>");
   if (m.message) p.push('<div class="chu-msg" role="status" data-fm="message">' + escapeHtml(m.message) + "</div>");
   p.push('<div class="chu-actions">');
-  if (m.needsClearance) p.push('<button type="button" class="chu-btn chu-primary" data-fm-action="confirmClearance">Согласовать и запросить</button>');
+  if (m.needsClearance && m.batteryAvailable) p.push('<button type="button" class="chu-btn chu-primary" data-fm-action="confirmClearance">Согласовать и запросить</button>');
   p.push('<button type="button" class="chu-btn chu-primary" data-fm-action="submit"' + (m.canSubmit ? "" : " disabled") + ">Запросить</button>");
   p.push('<button type="button" class="chu-btn" data-fm-action="cancel">Отмена</button>');
   p.push("</div></section>");
@@ -199,7 +201,16 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   if (!container) throw new TypeError("mountFireMissionPanel: нужен контейнер");
   const st = { draft: { ...DEFAULT_FIRE_MISSION_DRAFT, ...(options.draft || {}) }, target: options.target ?? null, batteries: [], preview: null, submitResult: null, message: "" };
   const stateOf = () => (typeof deps.getState === "function" ? deps.getState() : (options.state ?? deps.state));
-  const side = () => options.side ?? deps.side ?? stateOf()?.playerSide ?? "zsu";
+  const side = () => {
+    if (options.side ?? deps.side) return options.side ?? deps.side;
+    const state = stateOf();
+    const requester = options.requesterUnitId ? (state?.units || []).find((u) => u && u.id === options.requesterUnitId) : null;
+    return requester?.side ?? state?.playerSide ?? "zsu";
+  };
+
+  function currentModel() {
+    return buildFireMissionPanelModel({ batteries: st.batteries, draft: st.draft, preview: st.preview, submitResult: st.submitResult, target: st.target, targetText: options.targetText, message: st.message });
+  }
 
   function request(extra = {}) {
     const d = st.draft;
@@ -232,15 +243,19 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   }
 
   function render() {
-    const model = buildFireMissionPanelModel({ batteries: st.batteries, draft: st.draft, preview: st.preview, submitResult: st.submitResult, target: st.target, targetText: options.targetText, message: st.message });
+    const model = currentModel();
     container.innerHTML = renderFireMissionPanelHtml(model);
     return model;
   }
 
   function update(next = {}) {
+    const targetChanged = "target" in next && JSON.stringify(next.target ?? null) !== JSON.stringify(st.target ?? null);
     if ("target" in next) st.target = next.target;
     if ("targetText" in next) options.targetText = next.targetText;
+    if ("requesterUnitId" in next) options.requesterUnitId = next.requesterUnitId;
     if (next.draft) st.draft = { ...st.draft, ...next.draft };
+    // Согласование действует только для той цели и тех параметров, для которых оно дано.
+    if (targetChanged || next.draft) st.draft.clearance = undefined;
     st.submitResult = null;
     refreshBatteries();
     refreshPreview();
@@ -248,11 +263,26 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   }
 
   function submit(withClearance = false) {
+    const before = currentModel();
+    if (!before.batteryAvailable) {
+      st.message = "Батарея не выбрана или недоступна";
+      render();
+      return { ok: false, reason: st.message };
+    }
+    if (withClearance && !before.needsClearance) withClearance = false;
+    if (!withClearance && !before.canSubmit) {
+      st.message = before.needsClearance ? "Требуется согласование огня" : (before.reasons[0] || (before.fscm.kind === "blocked" ? before.fscm.reasonRu : "Заявка не может быть отправлена"));
+      render();
+      return { ok: false, reason: st.message, refused: true };
+    }
     if (withClearance) st.draft.clearance = { ...(st.draft.clearance || {}), approved: true };
     const res = callSafe(deps.submitFireMission, stateOf(), request());
     st.submitResult = res;
     const f = classifyFscm(res?.fscm);
-    if (res && res.ok) st.message = "Заявка ОВгП принята";
+    if (res && res.ok) {
+      st.message = "Заявка ОВгП принята";
+      st.draft.clearance = undefined;
+    }
     else if (f.kind === "clearance") st.message = "";
     else st.message = reasonsOf(res)[0] || (f.kind === "blocked" ? f.reasonRu : "Заявка отклонена");
     if (res && res.ok) options.onSubmitted?.(res);
@@ -336,8 +366,10 @@ export function buildFireZoneSectionModel(input = {}) {
   const plan = input.planResult || null;
   const fscm = classifyFscm(plan?.fscm);
   const minVertices = 3;
-  const vertexCount = draft.type === "pzo" && Array.isArray(draft.lines) && draft.lines.length
-    ? (draft.lines[0]?.length ?? 0)
+  const pzoUsesLines = draft.type === "pzo" && Array.isArray(draft.lines) && draft.lines.length > 0;
+  const firstLine = pzoUsesLines ? draft.lines[0] : null;
+  const vertexCount = pzoUsesLines
+    ? (Array.isArray(firstLine) ? firstLine.length : (Array.isArray(firstLine?.vertices) ? firstLine.vertices.length : 0))
     : (draft.vertices || []).length;
   return {
     zones,
@@ -349,8 +381,10 @@ export function buildFireZoneSectionModel(input = {}) {
     intensities: Object.keys(ARTILLERY_INTENSITY_MODES).map((k) => ({ id: k, labelRu: ARTILLERY_INTENSITY_MODES[k].labelRu, active: draft.intensity === k })),
     batteries,
     vertexCount,
-    geometryReady: vertexCount >= minVertices || (draft.type === "pzo" && (draft.lines || []).length > 0),
+    // Полигон зоны (в том числе первый рубеж ПЗО) требует не меньше трёх вершин.
+    geometryReady: vertexCount >= minVertices,
     showTot: draft.triggerMode === "tot",
+    totReady: draft.triggerMode !== "tot" || isNum(draft.totTurn),
     fscm,
     fscmZonesRu: fscm.zones.map(zoneLabel).filter(Boolean),
     needsClearance: fscm.kind === "clearance" && !(draft.clearance?.approved === true),
@@ -404,8 +438,9 @@ export function renderFireZoneSectionHtml(model) {
   }
   if (m.message) p.push('<div class="chu-msg" role="status" data-fz="message">' + escapeHtml(m.message) + "</div>");
   p.push('<div class="chu-actions">');
-  if (m.needsClearance) p.push('<button type="button" class="chu-btn chu-primary" data-fz-action="confirmClearance">Согласовать и создать</button>');
-  p.push('<button type="button" class="chu-btn chu-primary" data-fz-action="plan"' + (m.geometryReady && m.fscm.kind !== "blocked" && !m.needsClearance ? "" : " disabled") + ">Создать зону</button>");
+  if (m.needsClearance && m.geometryReady && m.totReady) p.push('<button type="button" class="chu-btn chu-primary" data-fz-action="confirmClearance">Согласовать и создать</button>');
+  if (m.showTot && !m.totReady) p.push('<div class="chu-msg is-warn" data-fz="totMissing">Укажите ход TOT</div>');
+  p.push('<button type="button" class="chu-btn chu-primary" data-fz-action="plan"' + (m.geometryReady && m.totReady && m.fscm.kind !== "blocked" && !m.needsClearance ? "" : " disabled") + ">Создать зону</button>");
   p.push("</div></section>");
   return p.join("");
 }
@@ -449,10 +484,17 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
   }
 
   function plan(withClearance = false) {
+    const m = buildFireZoneSectionModel({ fireZones: stateOf()?.fireZones, side: side(), batteries: st.batteries, draft: st.draft, planResult: st.planResult });
+    if (!m.geometryReady || !m.totReady) {
+      st.message = !m.geometryReady ? "Нужно не меньше трёх вершин контура" : "Укажите ход TOT";
+      render();
+      return { ok: false, reason: st.message };
+    }
     if (withClearance) st.draft.clearance = { ...(st.draft.clearance || {}), approved: true };
     const res = callSafe(deps.planFireZone, stateOf(), spec(withClearance));
     st.planResult = res;
     if (res && res.ok) {
+      st.draft.clearance = undefined;
       st.message = "Зона огня создана" + (res.zoneId ? ": " + res.zoneId : "");
       st.draft = { ...DEFAULT_FIRE_ZONE_DRAFT, type: st.draft.type };
     } else {
@@ -465,13 +507,20 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
     return res;
   }
 
+  function draftChanged() {
+    st.draft.clearance = undefined;
+    st.planResult = null;
+    st.message = "";
+  }
+
   function onClick(ev) {
     const t = ev?.target;
     const btn = t && typeof t.closest === "function" ? t.closest("button") : null;
     if (!btn || (typeof container.contains === "function" && !container.contains(btn))) return;
     const d = btn.dataset || {};
-    if (d.fzType) { st.draft.type = d.fzType; st.planResult = null; return render(); }
-    if (d.fzTriggerMode) { st.draft.triggerMode = d.fzTriggerMode; st.planResult = null; return render(); }
+    if (d.fzType || d.fzTriggerMode || d.fzRegime || d.fzIntensity || d.fzBattery) draftChanged();
+    if (d.fzType) { st.draft.type = d.fzType; return render(); }
+    if (d.fzTriggerMode) { st.draft.triggerMode = d.fzTriggerMode; return render(); }
     if (d.fzRegime) { st.draft.regime = st.draft.regime === d.fzRegime ? null : d.fzRegime; return render(); }
     if (d.fzIntensity) { st.draft.intensity = d.fzIntensity; return render(); }
     if (d.fzBattery) {
@@ -492,6 +541,7 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
     if (!el?.dataset || el.dataset.fzTot === undefined) return;
     const n = Number(el.value);
     st.draft.totTurn = String(el.value ?? "").trim() !== "" && Number.isFinite(n) ? Math.max(0, Math.round(n)) : null;
+    draftChanged();
     render();
   }
 
@@ -506,6 +556,7 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
     setGeometry(geom = {}) {
       if (Array.isArray(geom.vertices)) st.draft.vertices = geom.vertices;
       if (Array.isArray(geom.lines)) st.draft.lines = geom.lines;
+      st.draft.clearance = undefined;
       st.planResult = null;
       return render();
     },

@@ -2969,6 +2969,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
         selectedUnitId: lastState.selectedUnitId || null,
         showLabels: true,
         showIndividualSoldiers: zoom >= 16,
+        combatStatusByUnitId: combatStatuses,
+        playerSide: combatStatusPlayerSide || lastState?.playerSide || "zsu",
+        linkBadgeState: lastState,
       });
     }
     drawEngineeringCoverLayer(lastState);
@@ -2990,6 +2993,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
   }
 
   // Блок 3B: бейджи NOCOMM (с причиной) и NOGNSS справа от знака подразделения.
+  // Статусы своих подразделений для значков (getUnitCombatStatus движка), задаются через setCombatStatuses.
+  let combatStatuses = null;
+  let combatStatusPlayerSide = null;
+
   function drawUnitLinkBadges(st) {
     const units = visibleUnitsOf(st);
     if (!units.length) return;
@@ -3334,6 +3341,20 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setCasevacState(next) { casevacOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
     getCasevacState() { return casevacOverlayState; },
     setCoaState(next) { coaOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
+    /** Статусы подразделений для значков: объект или Map unitId → getUnitCombatStatus(...), либо null для сброса. */
+    setCombatStatuses(next, opts = {}) {
+      combatStatuses = next && (typeof next === "object") ? next : null;
+      combatStatusPlayerSide = typeof opts?.playerSide === "string" ? opts.playerSide : null;
+      render(lastState);
+    },
+    getCombatStatuses() { return combatStatuses; },
+    /** Хит-тест значка статуса по экранным координатам: данные статуса с причиной остановки или null. */
+    hitTestCombatStatus(x, y) {
+      return typeof symbolsLayer?.hitTestCombatStatus === "function" ? symbolsLayer.hitTestCombatStatus(x, y) : null;
+    },
+    getUnitCombatStatusBadge(unitId) {
+      return typeof symbolsLayer?.getDrawnUnitCombatStatus === "function" ? symbolsLayer.getDrawnUnitCombatStatus(unitId) : null;
+    },
     getCoaState() { return coaOverlayState; },
     setIstarState(next) { istarOverlayState = next && typeof next === "object" ? next : null; render(lastState); },
     getIstarState() { return istarOverlayState; },

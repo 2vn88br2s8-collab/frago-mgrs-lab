@@ -56,7 +56,70 @@ export function buildUnitCombatStatusModel(status) {
     statusRu: str(status.statusRu) || (st ? UNIT_STATUS_RU[st] : null),
     suppression: isNum(status.suppression) ? status.suppression : null,
     suppressionThreshold: isNum(status.suppressionThreshold) ? status.suppressionThreshold : null,
+    // Реакция на контакт есть только у марша (fast); null — подразделение не на марше.
+    marchContactReaction: status.marchContactReaction === "breakthrough" || status.marchContactReaction === "engage"
+      ? status.marchContactReaction
+      : null,
   };
+}
+
+export const MARCH_CONTACT_REACTION_RU = Object.freeze({
+  breakthrough: "Прорываться",
+  engage: "Вступить в бой",
+});
+
+function marchReactionOf(value) {
+  return value === "breakthrough" || value === "engage" ? value : null;
+}
+
+/** Подпись выбранной реакции на контакт для марша или null, если подразделение не на марше. */
+export function marchContactReactionLabelRu(value) {
+  const v = marchReactionOf(value);
+  return v ? MARCH_CONTACT_REACTION_RU[v] : null;
+}
+
+/**
+ * Текст подсказки маршрута марша с выбранной реакцией на контакт.
+ * baseText — текущий текст подсказки (например, из formatManeuverPrompt); reaction — marchContactReaction статуса.
+ * Если реакция null (не марш), возвращается исходный текст без добавления.
+ */
+export function formatMarchRouteHint(baseText, reaction) {
+  const base = typeof baseText === "string" ? baseText.trim() : "";
+  const label = marchContactReactionLabelRu(reaction);
+  if (!label) return base;
+  const tail = "при контакте: " + label;
+  return base ? base + " · " + tail : tail.charAt(0).toUpperCase() + tail.slice(1);
+}
+
+/** Подсказка маршрута для подразделения: берёт marchContactReaction из getUnitCombatStatus. */
+export function marchRouteHintForUnit(deps = {}, state, unitId, baseText = "") {
+  if (typeof deps.getUnitCombatStatus !== "function" || !unitId) return formatMarchRouteHint(baseText, null);
+  let status = null;
+  try { status = deps.getUnitCombatStatus(state, unitId); } catch { status = null; }
+  return formatMarchRouteHint(baseText, status && typeof status === "object" ? status.marchContactReaction : null);
+}
+
+function renderMarchReactionHtml(m, compact) {
+  if (!m.marchContactReaction) return "";
+  const p = [];
+  p.push('<div class="chu-march-reaction' + (compact ? " chu-march-reaction-compact" : "") + '" data-march-reaction="' + escapeHtml(m.marchContactReaction) + '"'
+    + (m.unitId != null ? ' data-march-unit="' + escapeHtml(m.unitId) + '"' : "") + ' role="group" aria-label="Реакция на контакт при марше">');
+  p.push('<span class="chu-march-reaction-title">При контакте:</span>');
+  for (const value of ["breakthrough", "engage"]) {
+    const on = m.marchContactReaction === value;
+    p.push('<button type="button" class="chu-btn chu-march-reaction-btn' + (on ? " is-active" : "") + '" data-march-reaction-set="' + value + '"'
+      + (m.unitId != null ? ' data-march-unit="' + escapeHtml(m.unitId) + '"' : "")
+      + ' aria-pressed="' + (on ? "true" : "false") + '">' + escapeHtml(MARCH_CONTACT_REACTION_RU[value]) + "</button>");
+  }
+  p.push("</div>");
+  return p.join("");
+}
+
+function fireReasonTextRu(m) {
+  const text = m.fireReasonRu;
+  if (!text) return null;
+  if (m.fireReason === "roe" && !/roe|правил[ао]?\s+(открытия|ведения)\s+огня/i.test(text)) return "ROE: " + text;
+  return text;
 }
 
 /**
@@ -72,14 +135,82 @@ export function renderUnitCombatStatusHtml(model, view = "expanded") {
     + (m.status ? ' data-status="' + escapeHtml(m.status) + '"' : "") + ">");
   if (m.statusRu) p.push('<span class="chu-status-badge" data-status="' + escapeHtml(m.status || "") + '">' + escapeHtml(m.statusRu) + "</span>");
   p.push('<span class="chu-status-line" data-fire-mode="' + escapeHtml(m.fireMode || "") + '">Огонь: <b>' + escapeHtml(m.fireModeRu) + "</b></span>");
-  if (m.fireReasonRu) p.push('<span class="chu-status-line" data-fire-reason="' + escapeHtml(m.fireReason || "") + '">Не ведёт огонь: ' + escapeHtml(m.fireReasonRu) + "</span>");
+  const fireText = m.canFire !== true ? fireReasonTextRu(m) : null;
+  if (fireText) p.push('<span class="chu-status-line" data-fire-reason="' + escapeHtml(m.fireReason || "") + '">Не ведёт огонь: ' + escapeHtml(fireText) + "</span>");
   if (m.halted || m.haltReasonRu) p.push('<span class="chu-status-line" data-halt="' + (m.halted ? "1" : "0") + '">Остановка: ' + escapeHtml(m.haltReasonRu || "причина не указана") + "</span>");
   if (!compact && m.suppression !== null) {
     p.push('<span class="chu-status-line" data-suppression="' + escapeHtml(m.suppression) + '">Подавление: ' + Math.round(m.suppression)
       + (m.suppressionThreshold !== null ? " (порог " + Math.round(m.suppressionThreshold) + ")" : "") + "</span>");
   }
+  p.push(renderMarchReactionHtml(m, compact));
   p.push("</div>");
   return p.join("");
+}
+
+/**
+ * Обработчик выбора реакции на контакт внутри контейнера карточки.
+ * Делегирует клики по [data-march-reaction-set]. Возвращает функцию отключения.
+ * deps.setMarchContactReaction(state, unitId, value); deps.getState() или options.state.
+ * После успешной смены вызывается options.onChange(result, value, unitId).
+ */
+export function bindMarchContactReaction(container, deps = {}, options = {}) {
+  if (!container || typeof container.addEventListener !== "function") throw new TypeError("bindMarchContactReaction: нужен контейнер");
+  const stateOf = () => (typeof deps.getState === "function" ? deps.getState() : (options.state ?? deps.state));
+  const onClick = (event) => {
+    const btn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-march-reaction-set]") : null;
+    if (!btn || (typeof container.contains === "function" && !container.contains(btn))) return;
+    const value = marchReactionOf(btn.getAttribute("data-march-reaction-set"));
+    if (!value) return;
+    const holder = btn.getAttribute("data-march-unit") != null ? btn : btn.closest("[data-march-unit]");
+    const unitId = options.unitId ?? (holder ? holder.getAttribute("data-march-unit") : null);
+    if (!unitId || typeof deps.setMarchContactReaction !== "function") return;
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    let result = null;
+    try { result = deps.setMarchContactReaction(stateOf(), unitId, value); } catch (err) { result = { ok: false, error: String(err && err.message || err) }; }
+    if (typeof options.onChange === "function") options.onChange(result, value, unitId);
+  };
+  container.addEventListener("click", onClick);
+  return () => container.removeEventListener?.("click", onClick);
+}
+
+/**
+ * Монтирует блок статуса (с выбором реакции на контакт для марша) в контейнер карточки.
+ * update(unitId?) перерисовывает из getUnitCombatStatus. Возвращает { update, getModel, unmount }.
+ */
+export function mountUnitCombatStatus(container, deps = {}, options = {}) {
+  if (!container) throw new TypeError("mountUnitCombatStatus: нужен контейнер");
+  const stateOf = () => (typeof deps.getState === "function" ? deps.getState() : (options.state ?? deps.state));
+  let unitId = options.unitId ?? null;
+  let model = buildUnitCombatStatusModel(null);
+  const view = options.view === "compact" ? "compact" : "expanded";
+
+  function update(nextUnitId = unitId) {
+    unitId = nextUnitId ?? null;
+    let status = null;
+    if (unitId && typeof deps.getUnitCombatStatus === "function") {
+      try { status = deps.getUnitCombatStatus(stateOf(), unitId); } catch { status = null; }
+    }
+    model = buildUnitCombatStatusModel(status);
+    if (model.available && model.unitId == null && unitId) model.unitId = unitId;
+    container.innerHTML = renderUnitCombatStatusHtml(model, view);
+    return model;
+  }
+
+  const unbind = bindMarchContactReaction(container, deps, {
+    get state() { return stateOf(); },
+    get unitId() { return unitId; },
+    onChange(result, value, id) {
+      update(id);
+      if (typeof options.onChange === "function") options.onChange(result, value, id);
+    },
+  });
+  update(unitId);
+  return {
+    update,
+    getModel: () => model,
+    unmount() { unbind(); container.innerHTML = ""; },
+  };
 }
 
 /** Удобная обёртка: вызывает getUnitCombatStatus и возвращает HTML для вида карточки. */

@@ -2,6 +2,7 @@
 // Контракт: SYMBOLS_LAYER_CONTRACT_VERSION = "1.0.0" (renderSymbols, hitTestSymbols).
 
 import * as natoRenderer from "../src/nato_symbol_renderer.js";
+import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
 
 export const SYMBOLS_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -848,13 +849,23 @@ const COMBAT_ICON_STATUS_RU = Object.freeze({
   halted: "СТОП",
   no_fire: "НЕ ВЕДЁТ ОГОНЬ",
 });
+// Подписи на значке — полные и читаемые, в компактном размере шрифта.
 const COMBAT_ICON_STATUS_SHORT = Object.freeze({
-  no_comms: "СВ",
-  no_ammo: "БК",
+  no_comms: "НЕТ СВЯЗИ",
+  no_ammo: "НЕТ БК",
   halted: "СТОП",
-  no_fire: "ОГ−",
+  no_fire: "НЕ СТРЕЛЯЕТ",
 });
 const drawnCombatStatuses = new Map();
+const drawnCombatStatusRects = [];
+
+function linkBadgeShowsNocomm(unit, options) {
+  try {
+    return describeUnitStatusBadges(unit, options?.linkBadgeState ?? null).some((b) => b && b.kind === "nocomm");
+  } catch {
+    return false;
+  }
+}
 
 function isFriendlyForStatus(unit, options) {
   const playerSide = options && typeof options.playerSide === "string" ? options.playerSide : "zsu";
@@ -895,14 +906,15 @@ export function buildUnitCombatIconStatus(unit, status, options = {}) {
     haltReasonRu: typeof status.haltReasonRu === "string" ? status.haltReasonRu : null,
     fireReasonRu: typeof status.fire?.reasonRu === "string" ? status.fire.reasonRu : null,
     fireReason: typeof status.fire?.reason === "string" ? status.fire.reason : null,
+    marchContactReaction: status.marchContactReaction === "breakthrough" || status.marchContactReaction === "engage" ? status.marchContactReaction : null,
   };
 }
 
-function drawCombatIconStatus(ctx, x, y, size, info) {
-  if (!info || typeof ctx.fillText !== "function") return;
+function drawCombatIconStatus(ctx, x, y, size, info, opts = {}) {
+  if (!info || typeof ctx.fillText !== "function") return null;
   const text = info.shortRu;
   ctx.save();
-  ctx.font = "700 9px system-ui, sans-serif";
+  ctx.font = "700 8px system-ui, sans-serif";
   const w = Math.max(16, (typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 6) + 8);
   const h = 13;
   const bx = x - size * 0.5 - w + 4;
@@ -916,12 +928,40 @@ function drawCombatIconStatus(ctx, x, y, size, info) {
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(text, bx + w / 2, by + h / 2 + 0.5);
+  // У выбранного подразделения рядом со значком — причина остановки или отказа от огня.
+  const reason = opts.showReason ? (info.haltReasonRu || info.fireReasonRu) : null;
+  if (reason) {
+    ctx.font = "600 9px system-ui, sans-serif";
+    const rw = (typeof ctx.measureText === "function" ? ctx.measureText(reason).width : reason.length * 5.5) + 8;
+    const rx = bx - rw - 3;
+    ctx.fillStyle = "rgba(11, 17, 26, 0.9)";
+    ctx.fillRect(rx, by, rw, h);
+    ctx.fillStyle = "#E2E8F0";
+    ctx.fillText(reason, rx + rw / 2, by + h / 2 + 0.5);
+  }
   ctx.restore();
+  return { x: bx, y: by, w, h };
 }
 
 /** Статус, нарисованный у значка подразделения при последней отрисовке (для подсказки), либо null. */
 export function getDrawnUnitCombatStatus(unitId) {
   return drawnCombatStatuses.get(unitId) || null;
+}
+
+/**
+ * Хит-тест значков статуса по экранным координатам последней отрисовки.
+ * Возвращает { unitId, status, labelRu, statusRu, haltReasonRu, fireReasonRu, fireReason, rect } или null.
+ */
+export function hitTestCombatStatus(x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  for (let i = drawnCombatStatusRects.length - 1; i >= 0; i -= 1) {
+    const r = drawnCombatStatusRects[i];
+    if (x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 4 && y <= r.y + r.h + 4) {
+      const info = drawnCombatStatuses.get(r.unitId) || {};
+      return { ...info, unitId: r.unitId, rect: { x: r.x, y: r.y, w: r.w, h: r.h } };
+    }
+  }
+  return null;
 }
 
 
@@ -1425,6 +1465,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
   const pixelSoldierSize = Math.round(logicalSoldierSize * dpr);
 
   drawnCombatStatuses.clear();
+  drawnCombatStatusRects.length = 0;
   for (const unit of units || []) {
     if (!unit || !unit.position) continue;
     const pt = viewport.worldToScreen(unit.position.lat, unit.position.lon);
@@ -1480,7 +1521,12 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
         if (info) drawnCombatStatuses.set(unit.id, info);
         else drawnCombatStatuses.delete(unit.id);
       }
-      if (info) drawCombatIconStatus(ctx, pt.x, pt.y, logicalUnitSize, info);
+      // Бейдж NOCOMM связи уже рисуется справа от знака — второй раз «нет связи» не показываем.
+      const duplicateNocomm = info && info.status === "no_comms" && linkBadgeShowsNocomm(unit, options);
+      if (info && !duplicateNocomm) {
+        const rect = drawCombatIconStatus(ctx, pt.x, pt.y, logicalUnitSize, info, { showReason: selected });
+        if (rect && unit.id != null) drawnCombatStatusRects.push({ unitId: unit.id, ...rect });
+      }
     }
     const woundedCount = Number.isFinite(unit.woundedCount)
       ? unit.woundedCount

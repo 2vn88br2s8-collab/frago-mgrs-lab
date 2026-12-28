@@ -350,5 +350,138 @@ test("Статика: ограничения новых модулей и сло
   assert(/min-height:\s*44px/.test(css), "цели касания 44 px");
 });
 
+
+test("Доктрина: числовое поле WRA идёт через атрибут с префиксом wra.", () => {
+  const view = resolveEffectiveDoctrine({
+    side: createDoctrineNode({}, "side"),
+    unit: createDoctrineNode({}, "unit"),
+  });
+  const c = fakeContainer();
+  const calls = [];
+  Doc.mountUnitDoctrineSection(c, {
+    getEffectiveUnitDoctrine: () => view,
+    setUnitDoctrine: (s, id, patch) => { calls.push(["set", patch]); return { ok: true }; },
+    clearUnitDoctrine: (s, id, field) => { calls.push(["clear", field]); return { ok: true }; },
+  }, { state: {}, unitId: "u1" });
+  c.click({ docWraOpen: "atgm.tank" });
+  const m = /data-doc-wra-num="([^"]+)"/.exec(c.innerHTML);
+  assert(m, "поле отрисовано: " + c.innerHTML.slice(0, 200));
+  assert(m[1].startsWith("wra."), "префикс wra.: " + m[1]);
+  c.change({ docWraNum: m[1] }, "3");
+  const set = calls.find((x) => x[0] === "set");
+  assert(set && set[1].wra && set[1].wra.atgm && set[1].wra.atgm.tank, "patch с wra: " + JSON.stringify(calls));
+  c.change({ docWraNum: m[1] }, "");
+  const cleared = calls.find((x) => x[0] === "clear");
+  assert(cleared && String(cleared[1]).startsWith("wra."), "очистка с префиксом wra.: " + JSON.stringify(calls));
+});
+
+test("Доктрина отряда: Наследовать у WRA, если переопределено любое свойство ячейки", () => {
+  const view = resolveEffectiveDoctrine({
+    side: createDoctrineNode({}, "side"),
+    unit: createDoctrineNode({ wra: { atgm: { tank: { maxSalvoPerTarget: 2 } } } }, "unit"),
+  });
+  const model = Doc.buildUnitDoctrineModel(view);
+  const cell = model.wra.classes.find((c) => c.targetClass === "tank");
+  assert(cell && cell.overridden, "ячейка переопределена числовым свойством");
+  const html = Doc.renderUnitDoctrineHtml(model);
+  assert(html.includes('data-doc-clear="wra.atgm.tank"'), "кнопка наследования ячейки");
+});
+
+test("Доктрина стороны: без getSideDoctrine читается state.doctrines", () => {
+  const state = { doctrines: { zsu: createDoctrineNode({ roe: "weapons_hold" }, "side") } };
+  const c = fakeContainer();
+  Doc.mountSideDoctrineSection(c, {
+    setSideDoctrine: (s, side, patch) => { s.doctrines[side] = createDoctrineNode({ ...s.doctrines[side], ...patch }, "side"); return { ok: true }; },
+  }, { state, side: "zsu" });
+  assert(c.innerHTML.includes('data-doc-roe="weapons_hold"') && /data-doc-roe="weapons_hold"[^>]*aria-checked="true"|is-active[^>]*data-doc-roe="weapons_hold"/.test(c.innerHTML) || c.innerHTML.includes("weapons_hold"), "начальное ROE");
+  c.click({ docRoe: "weapons_free" });
+  assertEqual(state.doctrines.zsu.roe, "weapons_free", "состояние изменено");
+  assert(/data-doc-roe="weapons_free"[^>]*(is-active|aria-checked="true")|is-active[^>]*data-doc-roe="weapons_free"/.test(c.innerHTML), "изменение видно: " + c.innerHTML.match(/data-doc-roe="[^"]+"[^>]*/g));
+});
+
+test("ОВгП: warning без requiresClearance не требует согласования", () => {
+  const c = FM.classifyFscm({ status: "warning", allowed: true, requiresClearance: false, reason: "NFA перекрыта" });
+  assertEqual(c.kind, "none", "без согласования");
+  const r = FM.classifyFscm({ status: "warning", allowed: false, requiresClearance: true });
+  assertEqual(r.kind, "clearance", "с requiresClearance");
+});
+
+test("ОВгП: согласование сбрасывается при смене цели и после отправки", () => {
+  const submits = [];
+  let clearanceNeeded = true;
+  const deps = {
+    listFireSupportBatteries: () => batteries,
+    previewFireMission: (s, req) => (clearanceNeeded && !req.clearance?.approved
+      ? { ok: false, reasons: [], fscm: { status: "warning", allowed: false, requiresClearance: true, reason: "RFA" } }
+      : { ok: true, reasons: [], fscm: { status: "ok", allowed: true } }),
+    submitFireMission: (s, req) => { submits.push(req); return { ok: true, missionIds: ["fm"] }; },
+  };
+  const c = fakeContainer();
+  const ctl = FM.mountFireMissionPanel(c, deps, { state: {}, side: "zsu", target: { lat: 50.6, lon: 30.19 } });
+  c.click({ fmAction: "confirmClearance" });
+  assertEqual(submits.length, 1, "согласованная отправка");
+  assert(!ctl.getDraft().clearance, "после успеха согласование снято");
+  ctl.update({ target: { lat: 50.61, lon: 30.2 } });
+  assert(!ctl.getDraft().clearance, "смена цели снимает согласование");
+  assert(c.innerHTML.includes('data-fm-action="confirmClearance"'), "новая цель снова требует согласования");
+});
+
+test("ОВгП: недоступная батарея не согласуется и не отправляется", () => {
+  let submits = 0;
+  const deps = {
+    listFireSupportBatteries: () => batteries,
+    previewFireMission: () => ({ ok: false, reasons: [], fscm: { status: "warning", allowed: false, requiresClearance: true, reason: "RFA" } }),
+    submitFireMission: () => { submits += 1; return { ok: true }; },
+  };
+  const c = fakeContainer();
+  const ctl = FM.mountFireMissionPanel(c, deps, { state: {}, side: "zsu", target: { lat: 50.6, lon: 30.19 } });
+  c.click({ fmBattery: "b2" });
+  assert(!c.innerHTML.includes('data-fm-action="confirmClearance"'), "кнопка согласования скрыта");
+  const res = ctl.submit(true);
+  assert(res && res.ok === false, "submit отказан");
+  assertEqual(submits, 0, "движок не вызван");
+});
+
+test("ОВгП: сторона берётся у заявителя", () => {
+  const sides = [];
+  const state = { playerSide: "zsu", units: [{ id: "rf1", side: "rf" }] };
+  FM.mountFireMissionPanel(fakeContainer(), {
+    listFireSupportBatteries: (s, side) => { sides.push(side); return batteries; },
+    previewFireMission: () => ({ ok: true, reasons: [], fscm: { status: "ok" } }),
+  }, { state, requesterUnitId: "rf1", target: { lat: 50.6, lon: 30.19 } });
+  assertEqual(sides[0], "rf", "сторона заявителя");
+});
+
+test("Зоны огня: ПЗО требует три вершины и ход TOT", () => {
+  const short = FM.buildFireZoneSectionModel({ draft: { type: "pzo", lines: [[{ lat: 1, lon: 1 }, { lat: 2, lon: 2 }]], triggerMode: "manual" } });
+  assert(!short.geometryReady, "две вершины недостаточно");
+  const ok = FM.buildFireZoneSectionModel({ draft: { type: "pzo", lines: [[{ lat: 1, lon: 1 }, { lat: 2, lon: 2 }, { lat: 3, lon: 3 }]], triggerMode: "tot", totTurn: null } });
+  assert(ok.geometryReady, "три вершины");
+  assert(!ok.totReady, "TOT без хода");
+  const html = FM.renderFireZoneSectionHtml(ok);
+  assert(html.includes("Укажите ход TOT"), "подсказка TOT");
+  assert(/data-fz-action="plan" disabled/.test(html), "создание недоступно");
+});
+
+test("Карта: setCombatStatuses передаёт статусы в значки", () => {
+  const { canvas, ops } = createMockCanvas();
+  const layer = Layer.createMgrsMapLayer(canvas, { width: 640, height: 480 });
+  const state = { playerSide: "zsu", units: [{ id: "u1", side: "zsu", position: { lat: 50.6025, lon: 30.1895 } }] };
+  layer.render(state);
+  assert(!texts(ops).includes("СТОП"), "без статусов значка нет");
+  layer.setCombatStatuses({ u1: { unitId: "u1", status: "halted", halted: true, haltReasonRu: "контакт", fire: { mode: "auto", canFire: true } } });
+  assert(texts(ops).includes("СТОП"), "статус передан: " + JSON.stringify(texts(ops)));
+  assert(typeof layer.hitTestCombatStatus === "function", "хит-тест доступен на слое");
+  layer.setCombatStatuses(null);
+  layer.destroy();
+});
+
+test("Стили: поля 16px и индикатор итога хода", () => {
+  const css = fs.readFileSync(path.join(ROOT, "ui/combat_hud.css"), "utf8");
+  const block = css.slice(css.indexOf(".chu-input {"), css.indexOf(".chu-input {") + 280);
+  assert(/font-size:\s*16px/.test(block) && !/font-size:\s*13px/.test(block), "поля 16px: " + block);
+  assert(css.includes(".chu-turn-summary > summary::before"), "индикатор раскрытия");
+});
+
 console.log("[combat_hud_ui] " + passed + "/" + (passed + failed) + " PASS, " + failed + " FAIL");
 if (failed) process.exitCode = 1;

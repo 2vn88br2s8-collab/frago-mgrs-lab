@@ -8,6 +8,8 @@
 // Модуль не зависит от основного приложения.
 
 import {
+  resolveEffectiveDoctrine,
+  WRA_RULE_FIELDS,
   ROE_MODES,
   OPPORTUNITY_TARGET_MODES,
   TARGET_CLASSES,
@@ -111,7 +113,9 @@ export function buildDoctrineModel(scope, view, ui = {}) {
   const wraWeapon = weapons.some((w) => w.id === ui.wraWeapon) ? ui.wraWeapon : weapons[0].id;
   const classes = entries(TARGET_CLASSES).map((tc) => {
     const rule = effective.wra?.[wraWeapon]?.[tc.id] || {};
-    const level = sourceLevel.wra?.[wraWeapon]?.[tc.id]?.allowed ?? "default";
+    const cellLevels = sourceLevel.wra?.[wraWeapon]?.[tc.id] || {};
+    const level = cellLevels.allowed ?? "default";
+    const anyUnitOverride = WRA_RULE_FIELDS.some((prop) => cellLevels[prop] === "unit");
     const openKey = wraWeapon + "." + tc.id;
     return {
       targetClass: tc.id,
@@ -122,7 +126,7 @@ export function buildDoctrineModel(scope, view, ui = {}) {
       selfDefenceRangeM: Number.isFinite(rule.selfDefenceRangeM) ? rule.selfDefenceRangeM : null,
       sourceLevel: level,
       sourceRu: levelRu(level),
-      overridden: isUnit && level === "unit",
+      overridden: isUnit && anyUnitOverride,
       open: ui.wraOpen === openKey,
       openKey,
     };
@@ -198,7 +202,7 @@ export function renderDoctrineHtml(model) {
       parts.push('<div class="chu-wra-details">');
       for (const f of WRA_NUM_FIELDS) {
         const val = c[f.key];
-        parts.push('<label class="chu-num"><span>' + escapeHtml(f.labelRu) + '</span><input class="chu-input" type="number" min="0" step="1" inputmode="numeric" value="' + (val === null ? "" : escapeHtml(val)) + '" data-doc-wra-num="' + base + "." + f.key + '"></label>');
+        parts.push('<label class="chu-num"><span>' + escapeHtml(f.labelRu) + '</span><input class="chu-input" type="number" min="0" step="1" inputmode="numeric" value="' + (val === null ? "" : escapeHtml(val)) + '" data-doc-wra-num="wra.' + base + "." + f.key + '"></label>');
       }
       parts.push("</div>");
     }
@@ -237,7 +241,11 @@ export function mountDoctrineSection(container, deps = {}, options = {}) {
       }
       if (typeof deps.getSideDoctrine === "function") return deps.getSideDoctrine(state, options.side);
       if (typeof options.getView === "function") return options.getView();
-      return options.view ?? null;
+      if (options.view != null) return options.view;
+      // Без внешней функции чтения: эффективная доктрина стороны из state.doctrines,
+      // чтобы изменение было видно сразу после setSideDoctrine.
+      const node = state?.doctrines?.[options.side];
+      return resolveEffectiveDoctrine(node && typeof node === "object" ? { side: node } : {});
     } catch (e) {
       ui.message = "Доктрина недоступна: " + (e?.message || e);
       ui.error = true;

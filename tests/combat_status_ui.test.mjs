@@ -79,7 +79,7 @@ test("Значок статуса: без статуса ничего не ри�
   assertEqual(Sym.getDrawnUnitCombatStatus("u1"), null, "status null — значка нет");
   const m2 = createMockCtx();
   Sym.renderSymbols(m2.ctx, [{ id: "u2", side: "zsu", position: { lat: 50.6, lon: 30.2 } }], vp, { combatStatusByUnitId: new Map([["u2", status({ status: "no_comms", noComms: true })]]) });
-  assert(texts(m2.ops).includes("СВ"), "нет связи");
+  assert(texts(m2.ops).includes("НЕТ СВЯЗИ"), "нет связи");
   Sym.renderSymbols(m2.ctx, [], vp, {});
   assertEqual(Sym.getDrawnUnitCombatStatus("u2"), null, "после перерисовки без подразделения данные очищены");
 });
@@ -141,6 +141,138 @@ test("Статика: ограничения модулей статуса", () 
     assert(!src.includes(String.fromCharCode(0x411, 0x420, 0x41e)), f + ": запрещённая аббревиатура");
     assert(!/https?:\/\//.test(src), f + ": без внешних адресов");
   }
+});
+
+
+// --- review fixes and march contact reaction ---
+
+function fakeBox() {
+  const listeners = {};
+  return {
+    innerHTML: "",
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter((f) => f !== fn); },
+    contains() { return true; },
+    clickTarget(el) { for (const fn of listeners.click || []) fn({ target: el, preventDefault() {}, stopPropagation() {} }); },
+    listenerCount() { return Object.values(listeners).reduce((a, l) => a + l.length, 0); },
+  };
+}
+
+test("Значок статуса: читаемые подписи, хит-тест и причина у выбранного", () => {
+  const m = createMockCtx();
+  const units = [{ id: "u1", side: "zsu", position: { lat: 50.6, lon: 30.2 } }];
+  Sym.renderSymbols(m.ctx, units, vp, {
+    selectedUnitId: "u1",
+    combatStatusByUnitId: { u1: status({ halted: true, haltReasonRu: "контакт с противником", status: "halted", statusRu: "остановлен" }) },
+  });
+  const t = texts(m.ops);
+  assert(t.includes("СТОП"), "подпись остановки");
+  assert(t.includes("контакт с противником"), "причина у выбранного: " + JSON.stringify(t));
+
+  let hit = null;
+  for (let x = 250; x <= 450 && !hit; x += 2) {
+    for (let y = 250; y <= 360 && !hit; y += 2) {
+      const h = Sym.hitTestCombatStatus(x, y);
+      if (h) hit = h;
+    }
+  }
+  assert(hit && hit.unitId === "u1" && hit.status === "halted", "хит-тест находит значок");
+  assertEqual(hit.haltReasonRu, "контакт с противником", "причина в хит-тесте");
+  assertEqual(Sym.hitTestCombatStatus(-50, -50), null, "мимо значка");
+
+  const m2 = createMockCtx();
+  Sym.renderSymbols(m2.ctx, units, vp, { combatStatusByUnitId: { u1: status({ status: "no_fire", fire: { mode: "off", canFire: false, reason: "roe", reasonRu: "запрет" } }) } });
+  const t2 = texts(m2.ops);
+  assert(t2.includes("НЕ СТРЕЛЯЕТ"), "читаемая подпись отказа от огня: " + JSON.stringify(t2));
+  assert(!t2.includes("ОГ−"), "старая короткая подпись не используется");
+  assert(!t2.includes("запрет"), "без выбора причина у значка не рисуется");
+
+  const m3 = createMockCtx();
+  Sym.renderSymbols(m3.ctx, units, vp, { combatStatusByUnitId: { u1: status({ status: "no_ammo", noAmmo: true }) } });
+  assert(texts(m3.ops).includes("НЕТ БК"), "читаемая подпись нет БК");
+});
+
+test("Значок статуса: нет связи не дублируется с бейджем NOCOMM", () => {
+  const m = createMockCtx();
+  Sym.renderSymbols(m.ctx, [{ id: "u2", side: "zsu", position: { lat: 50.6, lon: 30.2 }, comms: { nocomm: true } }], vp, {
+    combatStatusByUnitId: { u2: status({ unitId: "u2", status: "no_comms", noComms: true }) },
+  });
+  assert(!texts(m.ops).includes("НЕТ СВЯЗИ"), "дубль нет связи не рисуется");
+  assert(Sym.getDrawnUnitCombatStatus("u2")?.status === "no_comms", "данные статуса сохранены");
+
+  const m2 = createMockCtx();
+  Sym.renderSymbols(m2.ctx, [{ id: "u3", side: "zsu", position: { lat: 50.6, lon: 30.2 } }], vp, {
+    combatStatusByUnitId: { u3: status({ unitId: "u3", status: "no_comms", noComms: true }) },
+  });
+  assert(texts(m2.ops).includes("НЕТ СВЯЗИ"), "без бейджа связи статус показывается");
+});
+
+test("Карточка: причина огня только если огонь не ведётся, ROE подписан", () => {
+  const firing = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    fire: { mode: "auto", canFire: true, reason: "roe", reasonRu: "можно" },
+  })), "expanded");
+  assert(!firing.includes("Не ведёт огонь"), "при canFire причина не показывается");
+
+  const roe = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    fire: { mode: "off", canFire: false, reason: "roe", reasonRu: "огонь запрещён приказом" },
+  })), "expanded");
+  assert(roe.includes("Не ведёт огонь: ROE: огонь запрещён приказом"), "ROE подписан: " + roe);
+
+  const already = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    fire: { mode: "off", canFire: false, reason: "roe", reasonRu: "ROE «Огонь запрещён»" },
+  })), "compact");
+  assert(already.includes("Не ведёт огонь: ROE «Огонь запрещён»") && !already.includes("ROE: ROE"), "повторной подписи нет");
+});
+
+test("Марш: выбор реакции на контакт только когда статус её возвращает", () => {
+  const march = CS.buildUnitCombatStatusModel(status({ marchContactReaction: "breakthrough" }));
+  assertEqual(march.marchContactReaction, "breakthrough", "значение из статуса");
+  const html = CS.renderUnitCombatStatusHtml(march, "expanded");
+  assert(html.includes("Прорываться") && html.includes("Вступить в бой"), "оба варианта");
+  assert(html.includes('data-march-reaction-set="breakthrough"') && html.includes('aria-pressed="true"'), "выбран прорыв");
+  assert(html.includes('data-march-reaction="breakthrough"'), "текущее значение");
+
+  const engage = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({ marchContactReaction: "engage" })), "compact");
+  assert(/data-march-reaction-set="engage"[^>]*aria-pressed="true"/.test(engage), "выбран бой");
+
+  const none = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({ marchContactReaction: null })), "expanded");
+  assert(!none.includes("data-march-reaction"), "не марш — выбора нет");
+  const missing = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status()), "expanded");
+  assert(!missing.includes("Прорываться"), "без поля выбора нет");
+});
+
+test("Марш: подключение карточки передаёт выбор в setMarchContactReaction", () => {
+  const state = { units: [{ id: "u1", route: { marchContactReaction: "breakthrough" } }] };
+  const calls = [];
+  const deps = {
+    getState: () => state,
+    getUnitCombatStatus: (s, id) => status({ unitId: id, marchContactReaction: s.units[0].route.marchContactReaction }),
+    setMarchContactReaction: (s, id, value) => { calls.push([id, value]); s.units[0].route.marchContactReaction = value; return { ok: true }; },
+  };
+  const c = fakeBox();
+  const ctl = CS.mountUnitCombatStatus(c, deps, { unitId: "u1", view: "expanded" });
+  assert(c.innerHTML.includes("Прорываться"), "выбор отрисован");
+  const btn = {
+    getAttribute(name) { return name === "data-march-reaction-set" ? "engage" : (name === "data-march-unit" ? "u1" : null); },
+    closest(sel) { return sel === "[data-march-reaction-set]" || sel === "[data-march-unit]" ? btn : null; },
+  };
+  c.clickTarget(btn);
+  assertEqual(calls.length, 1, "один вызов");
+  assertEqual(calls[0][0], "u1", "подразделение");
+  assertEqual(calls[0][1], "engage", "значение");
+  assert(c.innerHTML.includes('data-march-reaction="engage"'), "после смены показан бой");
+  ctl.unmount();
+  assertEqual(c.listenerCount(), 0, "слушатель снят");
+});
+
+test("Марш: подсказка маршрута показывает выбранную реакцию", () => {
+  assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "breakthrough"), "Манёвр (Быстро) — коснитесь карты · при контакте: Прорываться", "прорыв");
+  assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "engage"), "Манёвр (Быстро) — коснитесь карты · при контакте: Вступить в бой", "бой");
+  assertEqual(CS.formatMarchRouteHint("Манёвр (Штурм) — коснитесь карты", null), "Манёвр (Штурм) — коснитесь карты", "не марш — текст без изменений");
+  const hint = CS.marchRouteHintForUnit({ getUnitCombatStatus: () => status({ marchContactReaction: "engage" }) }, {}, "u1", "Маршрут");
+  assertEqual(hint, "Маршрут · при контакте: Вступить в бой", "подсказка из статуса");
+  const hint2 = CS.marchRouteHintForUnit({ getUnitCombatStatus: () => status({ marchContactReaction: null }) }, {}, "u1", "Маршрут");
+  assertEqual(hint2, "Маршрут", "null не добавляет реакцию");
 });
 
 console.log("[combat_status_ui] " + passed + "/" + (passed + failed) + " PASS, " + failed + " FAIL");
