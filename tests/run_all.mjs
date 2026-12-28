@@ -73,6 +73,13 @@ const specialists = [
   { name: "order_chain", file: "./order_chain.test.mjs" },
   { name: "route_turn_dash", file: "./route_turn_dash.test.mjs" },
   { name: "order_chain_ui", file: "./order_chain_ui.test.mjs" },
+  { name: "combat_loop_integrity", file: "./combat_loop_integrity.test.mjs" },
+  { name: "combat_status", file: "./combat_status.test.mjs" },
+  { name: "contact_halt_modes", file: "./contact_halt_modes.test.mjs" },
+  { name: "combat_physics", file: "./combat_physics.test.mjs" },
+  { name: "fire_mission_api", file: "./fire_mission_api.test.mjs" },
+  { name: "combat_hud_ui", file: "./combat_hud_ui.test.mjs" },
+  { name: "combat_status_ui", file: "./combat_status_ui.test.mjs" },
 ];
 
 function parseCounts(text) {

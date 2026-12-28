@@ -280,7 +280,7 @@ async function verifyViewport(label, width, height) {
     assert(new Set(orgCheck.colors).size === 1 && /^#93c5fd$/i.test(orgCheck.colors[0]), `${label}: unified friendly color ${JSON.stringify(orgCheck.colors)}`);
     assert(orgCheck.medicUnits.length === 1 && orgCheck.medicUnits[0] === 'zsu_1sq', `${label}: medic placement ${JSON.stringify(orgCheck.medicUnits)}`);
     assert(orgCheck.badRejected && orgCheck.after === 'ambush', `${label}: setUnitTacticalAction ${JSON.stringify(orgCheck)}`);
-    assert(orgCheck.actionsList.length === 9, `${label}: tacticalActions list`);
+    assert(orgCheck.actionsList.length === 10, `${label}: tacticalActions list`);
 
     // 7. Радиальное меню задаёт tacticalAction
     const radialAction = await evalJs(`(() => {
