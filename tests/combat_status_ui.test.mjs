@@ -284,6 +284,7 @@ test("Марш: подсказка до маршрута берёт breakthrough
   assertEqual(CS.marchRouteHintForUnit(none, {}, "u1", base), base, "без режима — без добавления");
   const engage = { getUnitCombatStatus: () => status({ marchContactReaction: "engage" }) };
   assertEqual(CS.marchRouteHintForUnit(engage, {}, "u1", base, { maneuverMode: "fast" }), base + " · при контакте: Вступить в бой", "заданная реакция важнее значения по умолчанию");
+  assertEqual(CS.marchRouteHintForUnit(engage, {}, "u1", base, { maneuverMode: "contact" }), base, "другой режим не показывает реакцию марша");
 });
 
 test("Стили: переменные кнопок заданы для блока статуса и итога хода", () => {

@@ -93,6 +93,7 @@ export function formatMarchRouteHint(baseText, reaction) {
 
 /** Подсказка маршрута для подразделения: берёт marchContactReaction из getUnitCombatStatus. */
 export function marchRouteHintForUnit(deps = {}, state, unitId, baseText = "", options = {}) {
+  if (options && typeof options.maneuverMode === "string" && options.maneuverMode !== "fast") return formatMarchRouteHint(baseText, null);
   let reaction = null;
   if (typeof deps.getUnitCombatStatus === "function" && unitId) {
     let status = null;
