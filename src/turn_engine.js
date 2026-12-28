@@ -55,9 +55,23 @@ import {
   flushOfflineIntel,
 } from "./comms_ew.js";
 import { stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
-import { resolveEffectiveDoctrine, canEngageByRoe, evaluateEmcon, ROE_MODES } from "./doctrine_roe_wra.js";
+import {
+  createDoctrineNode,
+  setDoctrineOverride,
+  clearDoctrineOverride,
+  resolveEffectiveDoctrine,
+  canEngageByRoe,
+  evaluateEmcon,
+  shouldEngageOpportunityTarget,
+  evaluateWra,
+  rankTargetsByPriority,
+  ROE_MODES,
+} from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
-import { planAiTurn, applyAiOrders } from "./ai_commander.js";
+import { applyIndirectImpactToVehicle } from "./combat_ballistics_bridge.js";
+import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
+import { submitFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
+import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from "./ai_commander.js";
 import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import {
@@ -76,6 +90,8 @@ import {
   updateFogOfWar,
   buildIntelViewForSide,
   evaluateIstarZones,
+  resolveOpticalIllumination,
+  smokeTransmittanceAlong,
 } from "./fow_istar.js";
 import {
   createIstarTasksState,
@@ -96,7 +112,7 @@ import {
   getBattery,
   advanceFireSupportTurn,
 } from "./fire_support.js";
-import { updateMorale } from "./morale.js";
+import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns } from "./logistics_economy.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
@@ -616,6 +632,8 @@ export function createGameState(options = {}) {
     contactTracker: options.contactTracker ? deepClone(options.contactTracker) : createContactTracker({ turn }),
     cbrRadars: Array.isArray(options.cbrRadars) ? deepClone(options.cbrRadars) : [],
     fireSupport: options.fireSupport ? deepClone(options.fireSupport) : createFireSupportState({ seed, turn: Math.max(0, turn - 1), turnMinutes: turnDurationMin }),
+    fireZones: options.fireZones ? deepClone(options.fireZones) : null,
+    doctrines: options.doctrines ? deepClone(options.doctrines) : {},
     logistics: options.logistics ? deepClone(options.logistics) : createLogisticsState({ seed }),
     doctrineConfig: options.doctrineConfig ? deepClone(options.doctrineConfig) : null,
     doctrineState: options.doctrineState ? deepClone(options.doctrineState) : (options.doctrineConfig ? createDoctrineState(options.doctrineConfig) : null),
@@ -1158,6 +1176,7 @@ export function setUnitFireTarget(state, unitId, targetUnitId, options = {}) {
   if (targetUnitId === null || targetUnitId === undefined) {
     u.fireTargetId = null;
     u.fireTargetSource = null;
+    u.fireManualOverride = false;
     return { ok: true, unitId, fireTargetId: null };
   }
   const t = findUnit(state, targetUnitId);
@@ -1168,6 +1187,7 @@ export function setUnitFireTarget(state, unitId, targetUnitId, options = {}) {
   if (!unitAlive(t)) return { ok: false, unitId, error: "Цель «" + (t.name ?? t.id) + "» уже выведена из строя." };
   u.fireTargetId = t.id;
   u.fireTargetSource = "player";
+  u.fireManualOverride = Boolean(options?.fireManualOverride || options?.manualOverride);
   addLog(state, "command", {
     unitId: u.id, side: u.side, category: "приказ",
     text: (u.name ?? u.id) + ": назначена цель огня — " + (t.name ?? t.id) + ".",
@@ -1515,6 +1535,9 @@ export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
   if (payload.holdFire !== undefined) cleanPayload.holdFire = Boolean(payload.holdFire);
   if (payload.fireIntensity !== undefined) cleanPayload.fireIntensity = payload.fireIntensity;
   if (payload.digIn !== undefined) cleanPayload.digIn = Boolean(payload.digIn);
+  for (const k of ["target", "batteryId", "ammoType", "fireMode", "task", "taiId", "zoneId", "sector", "minefieldId", "clearance", "salvos", "roundsPerSalvo", "delayTurns"]) {
+    if (payload[k] !== undefined) cleanPayload[k] = deepClone(payload[k]);
+  }
   if (payload.marchContactReaction !== undefined && payload.marchContactReaction !== null) {
     if (payload.marchContactReaction !== "breakthrough" && payload.marchContactReaction !== "engage") {
       return { ok: false, entry: null, reason: "Некорректная реакция марша на контакт: " + payload.marchContactReaction };
@@ -1685,6 +1708,63 @@ function doctrineHierarchyFor(state, unit) {
   if (unit?.echelonDoctrine && typeof unit.echelonDoctrine === "object") { h.echelon = unit.echelonDoctrine; any = true; }
   if (unit?.doctrine && typeof unit.doctrine === "object") { h.unit = unit.doctrine; any = true; }
   return any ? h : null;
+}
+
+function applyDoctrinePatch(node, patch) {
+  let cur = createDoctrineNode(node, node?.level ?? "unit");
+  if (!patch || typeof patch !== "object") return cur;
+  for (const [k, v] of Object.entries(patch)) {
+    if (k === "emcon" && v && typeof v === "object" && !Array.isArray(v)) {
+      for (const [ek, ev] of Object.entries(v)) cur = setDoctrineOverride(cur, "emcon." + ek, ev);
+    } else if (k === "wra" && v && typeof v === "object" && !Array.isArray(v)) {
+      for (const [wk, wv] of Object.entries(v)) {
+        if (wv && typeof wv === "object" && !Array.isArray(wv)) {
+          for (const [tk, tv] of Object.entries(wv)) cur = setDoctrineOverride(cur, "wra." + wk + "." + tk, tv);
+        }
+      }
+    } else {
+      cur = setDoctrineOverride(cur, k, v);
+    }
+  }
+  return cur;
+}
+
+export function setSideDoctrine(state, side, patch = {}) {
+  const g = sideGroup(side);
+  if (!state || !g) return { ok: false, error: "Некорректная сторона для доктрины." };
+  if (!state.doctrines || typeof state.doctrines !== "object") state.doctrines = {};
+  const existing = state.doctrines[g] ?? state.doctrine?.[g] ?? createDoctrineNode({}, "side");
+  const next = applyDoctrinePatch({ ...existing, level: "side" }, patch);
+  state.doctrines[g] = next;
+  const resolved = resolveEffectiveDoctrine({ side: next });
+  return { ok: true, side: g, doctrine: deepClone(next), effective: resolved.effective, sourceLevel: resolved.sourceLevel };
+}
+
+export function setUnitDoctrine(state, unitId, patch = {}) {
+  const u = findUnit(state, unitId);
+  if (!u) return { ok: false, unitId, error: "Подразделение «" + unitId + "» не найдено." };
+  const existing = u.doctrine ?? createDoctrineNode({}, "unit");
+  u.doctrine = applyDoctrinePatch({ ...existing, level: "unit" }, patch);
+  const eff = getEffectiveUnitDoctrine(state, unitId);
+  return { ok: true, unitId, doctrine: deepClone(u.doctrine), ...eff };
+}
+
+export function clearUnitDoctrine(state, unitId, field) {
+  const u = findUnit(state, unitId);
+  if (!u) return { ok: false, unitId, error: "Подразделение «" + unitId + "» не найдено." };
+  if (u.doctrine && typeof u.doctrine === "object") {
+    u.doctrine = clearDoctrineOverride(u.doctrine, field);
+  }
+  const eff = getEffectiveUnitDoctrine(state, unitId);
+  return { ok: true, unitId, field, doctrine: u.doctrine ? deepClone(u.doctrine) : null, ...eff };
+}
+
+export function getEffectiveUnitDoctrine(state, unitId) {
+  const u = findUnit(state, unitId);
+  if (!u) return null;
+  const h = doctrineHierarchyFor(state, u) || {};
+  const resolved = resolveEffectiveDoctrine(h);
+  return { effective: resolved.effective, sourceLevel: resolved.sourceLevel };
 }
 
 function effectiveDoctrineFor(state, unit) {
@@ -2021,16 +2101,135 @@ function oodaRequestedFor(state, options, a, b) {
   return options?.useOodaInitiative === true || state?.useOodaInitiative === true || a?.useOodaInitiative === true || b?.useOodaInitiative === true;
 }
 
-/** Блок 4: проверка ROE перед огнём. Возвращает null, если доктрина не задана. */
+function knownContactForTarget(state, observerSide, targetUnit) {
+  const g = sideGroup(observerSide);
+  if (!g || !targetUnit) return null;
+  const tid = targetUnit.id;
+  const view = state?.intelViews?.[g] ?? null;
+  if (view && Array.isArray(view.enemyContacts)) {
+    const c = view.enemyContacts.find((x) => x && (x.targetId === tid || x.unitId === tid || x.contactId === tid || x.id === tid));
+    if (c) {
+      const lvl = c.contactLevel ?? c.level ?? "suspected";
+      return { contactLevel: lvl, confirmedHostile: lvl === "identified", affiliation: lvl === "identified" ? "hostile" : "unknown", raw: c };
+    }
+  }
+  const rec = state?.intel?.contacts?.[g]?.[tid] ?? null;
+  if (rec) {
+    const lvl = rec.level ?? rec.contactLevel ?? "suspected";
+    return { contactLevel: lvl, confirmedHostile: lvl === "identified", affiliation: lvl === "identified" ? "hostile" : "unknown", raw: rec };
+  }
+  // Если система FOW уже вела контакты для стороны, но цели среди них нет — контакт не подтверждён.
+  if (state?.fowEnabled !== false && state?.intel?.contacts?.[g] && Object.keys(state.intel.contacts[g]).length > 0) {
+    return { contactLevel: "suspected", confirmedHostile: false, affiliation: "unknown", raw: null };
+  }
+  // Fallback для изолированных тестов без FOW.
+  return { contactLevel: "identified", confirmedHostile: true, affiliation: "hostile", raw: null };
+}
+
+function classifyTargetClassForWra(targetUnit) {
+  const vp = vehicleProfileOf(targetUnit);
+  if (vp) {
+    if (/tank|t64|t72|t80|t90|leopard|abrams/i.test(vp)) return "tank";
+    if (/bmp|btr|bradley|stryker|ifv|apc|mtlb|m113/i.test(vp)) return "ifv_apc";
+    if (/radar|sam|atgm|spg|mlrs/i.test(vp)) return "radar_atgm";
+    return "truck_soft";
+  }
+  const role = String(targetUnit?.role ?? targetUnit?.type ?? targetUnit?.class ?? "").toLowerCase();
+  if (/tank/.test(role)) return "tank";
+  if (/ifv|apc|bmp|btr/.test(role)) return "ifv_apc";
+  if (/radar|atgm|птрк|рлс/.test(role)) return "radar_atgm";
+  if (/truck|soft|medevac|supply|логист/.test(role)) return "truck_soft";
+  return "infantry_cover";
+}
+
+function mapWeaponToWraType(weaponId) {
+  const id = String(weaponId || "").toLowerCase();
+  if (/javelin|stugna|kornet|konkurs|fagot|tow|nlaw|atgm|птур/.test(id)) return "atgm";
+  if (/rpg|at4|carl|panzerfaust|ршг|рпг/.test(id)) return "rpg";
+  if (/2a42|2a72|bushmaster|autocannon|30mm|25mm|23mm/.test(id)) return "autocannon";
+  if (/mortar|мином/.test(id)) return "mortar";
+  const wp = weaponProfile(weaponId);
+  if (wp?.guided) return "atgm";
+  if (wp?.kind === "anti_armor") return "rpg";
+  if (wp?.kind === "autocannon") return "autocannon";
+  return "small_arms";
+}
+
+function isExplicitPlayerOrder(unit, explicit) {
+  return Boolean((explicit && unit?.fireTargetSource === "player") || unit?.fireManualOverride === true);
+}
+
+/** Проверка ROE перед огнём по Known-уровню контакта. Возвращает null, если доктрина не задана. */
 function roeCheckForFire(state, unit, target, commanded) {
   const doc = effectiveDoctrineFor(state, unit);
   if (!doc) return null;
-  const contact = { affiliation: "hostile", confirmedHostile: true, targetId: target?.id ?? null, trueSide: target?.side ?? null };
+  const kc = knownContactForTarget(state, unit.side, target);
+  const contact = {
+    affiliation: kc?.affiliation ?? "unknown",
+    confirmedHostile: kc?.confirmedHostile === true,
+    contactLevel: kc?.contactLevel ?? "suspected",
+    targetId: target?.id ?? null,
+    trueSide: target?.side ?? null,
+  };
   try {
     return canEngageByRoe(doc, contact, { directOrder: commanded === true, shooterSide: unit.side });
   } catch {
     return null;
   }
+}
+
+function wraCheckForUnitVsTarget(state, unit, target, distM) {
+  const doc = effectiveDoctrineFor(state, unit);
+  if (!doc) return { allowed: true, reasonRu: null };
+  const targetClass = classifyTargetClassForWra(target);
+  const shInfo = inspectUnitShootersReadOnly(unit);
+  if (!shInfo.readyWeapons || shInfo.readyWeapons.length === 0) return { allowed: true, reasonRu: null };
+  let lastReason = null;
+  for (const rw of shInfo.readyWeapons) {
+    const wType = mapWeaponToWraType(rw.weaponId);
+    const wp = weaponProfile(rw.weaponId);
+    try {
+      const res = evaluateWra(doc, { type: wType, maxRangeM: wp.maxRangeM, minRangeM: wp.minRangeM ?? 0 }, targetClass, distM, {
+        ammoAvailable: rw.ammo,
+        weaponMaxRangeM: wp.maxRangeM,
+        weaponMinRangeM: wp.minRangeM ?? 0,
+      });
+      if (res.allowed) return { allowed: true, reasonRu: null, weaponId: rw.weaponId, wra: res };
+      lastReason = res.reasonRu || "Запрет WRA";
+    } catch { /* ignore */ }
+  }
+  return { allowed: false, reasonRu: lastReason || "Ограничение WRA для доступного вооружения" };
+}
+
+function pickAutoFireTarget(state, unit) {
+  const cands = [];
+  for (const id of unit.detectedEnemyIds || []) {
+    const e = findUnit(state, id);
+    if (!e || !unitAlive(e) || sideGroup(e.side) === sideGroup(unit.side)) continue;
+    cands.push({ e, d: distanceMeters(unit.position, e.position) });
+  }
+  if (!cands.length) return null;
+  const doc = effectiveDoctrineFor(state, unit);
+  if (!doc) {
+    cands.sort((a, b) => a.d - b.d);
+    return cands[0];
+  }
+  try {
+    const descriptors = cands.map(({ e, d }) => ({
+      id: e.id,
+      targetClass: classifyTargetClassForWra(e),
+      distanceM: d,
+      unit: e,
+    }));
+    const ranked = rankTargetsByPriority(doc, descriptors, { shooterPos: unit.position });
+    if (Array.isArray(ranked) && ranked.length > 0) {
+      const topId = ranked[0].id ?? ranked[0].target?.id;
+      const hit = cands.find((c) => c.e.id === topId);
+      if (hit) return hit;
+    }
+  } catch { /* fallback */ }
+  cands.sort((a, b) => a.d - b.d);
+  return cands[0];
 }
 
 function hqListFor(state, side) {
@@ -2246,6 +2445,36 @@ function applyQueuedPayload(state, entry, sink) {
   if (payload.digIn === true || payload.action === "dig_in" || payload.type === "dig_in") {
     try { startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit); } catch { /* ignore */ }
   }
+  if (payload.type === "fire_support" || payload.type === "smoke") {
+    try {
+      const req = {
+        side: unit.side,
+        requesterUnitId: unit.id,
+        chainOrderId: entry.id,
+        target: payload.target,
+        batteryId: payload.batteryId,
+        ammoType: payload.type === "smoke" ? (payload.ammoType || "smoke") : (payload.ammoType || "he"),
+        fireMode: payload.fireMode,
+        task: payload.task,
+        taiId: payload.taiId,
+        zoneId: payload.zoneId,
+        clearance: payload.clearance,
+        salvos: payload.salvos,
+        roundsPerSalvo: payload.roundsPerSalvo,
+        delayTurns: payload.delayTurns,
+      };
+      const sub = submitFireMission(state, req);
+      addLog(state, "orders", {
+        unitId: unit.id,
+        side: unit.side,
+        category: "огневая поддержка",
+        text: sub.ok
+          ? (unit.name ?? unit.id) + ": заявка ОВгП из цепочки принята (" + (sub.missionIds?.join(", ") || sub.zoneId || "ok") + ")."
+          : (unit.name ?? unit.id) + ": заявка ОВгП из цепочки отклонена — " + (sub.reason || "не выполнена") + ".",
+        details: { chainOrderId: entry.id, ok: sub.ok, missionIds: sub.missionIds ?? [], reason: sub.reason ?? null },
+      }, sink);
+    } catch { /* ignore */ }
+  }
   unit.order = {
     maneuverMode: unit.maneuverMode,
     tacticalAction: unit.tacticalAction ?? null,
@@ -2311,7 +2540,20 @@ function phaseOrders(state, sink, options = {}) {
         }
         const plan = planAiTurn(state, aiSide, planOpts);
         aiResult = applyAiOrders(state, plan);
-        if (state._turnMeta) { state._turnMeta.aiPlan = plan; state._turnMeta.aiApplied = aiResult; }
+        let aiFsPlan = null;
+        let aiFsApplied = null;
+        if (state.fireSupport && (state.fireSupport.batteries?.length ?? 0) > 0) {
+          try {
+            aiFsPlan = planAiFireSupport(state, aiSide, { view: intelView, rng: state.rng });
+            aiFsApplied = applyAiFireSupport(state, aiFsPlan);
+            for (const sub of aiFsApplied?.submitted || []) {
+              if (sub?.ok) {
+                addLog(state, "orders", { side: aiSide, category: "ИИ", text: "ИИ ОВгП: заявка принята (" + (sub.missionIds?.join(", ") || "ok") + ")." }, sink);
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        if (state._turnMeta) { state._turnMeta.aiPlan = plan; state._turnMeta.aiApplied = aiResult; state._turnMeta.aiFireSupportPlan = aiFsPlan; state._turnMeta.aiFireSupportApplied = aiFsApplied; }
         for (const o of plan?.orders || []) {
           if (o?.reason) {
             addLog(state, "orders", { unitId: o.unitId ?? null, side: aiSide, category: "ИИ", text: o.reason }, sink);
@@ -2360,15 +2602,7 @@ function phaseOrders(state, sink, options = {}) {
         position: u.position,
         effect: sopDec.reason,
       });
-      if (sopDec.action === "dig_in") {
-        try { startDigging(state.engineering, { unitId: u.id, position: u.position, season: soilSeasonFor(state.season) }, u); } catch { /* ignore */ }
-      } else if (sopDec.action === "hold_fire") {
-        u.holdFire = true;
-      } else if (sopDec.action === "withdraw") {
-        u.maneuverMode = "withdraw";
-      } else if (sopDec.action === "take_cover" || sopDec.action === "halt") {
-        u.haltedBySop = sopDec.reason;
-      }
+      executeSopAction(state, u, sopDec, sink);
     }
     if (u.comms?.status === "lost" && u.comms?.implicit === false) {
       addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": связь с КП потеряна — новые команды недоступны, выполняется прежний приказ." }, sink);
@@ -2617,7 +2851,8 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       const u = tr.u;
       const mr = u.route.maneuverRoute;
       const before = posOf(u.position);
-      const step = stepUnitAlongRoute(u, mr, dt, maneuverEnv(state));
+      const morMoveMul = getMoraleCombatModifiers(u).movement;
+      const step = stepUnitAlongRoute(u, mr, dt * morMoveMul, maneuverEnv(state));
       const after = posOf(u.position);
       if (after) {
         u.mgrs = after.mgrs;
@@ -2920,6 +3155,7 @@ function phaseDetection(state, sink, terrainEnv) {
     }
   }
 
+  const activeSmokeScreens = getActiveSmokeScreens(state);
   // 4b. Попарное обнаружение (сохраняет контракт Волны A для phases[3].results)
   for (const obs of units) {
     const prev = new Set(obs.detectedEnemyIds || []);
@@ -2931,7 +3167,24 @@ function phaseDetection(state, sink, terrainEnv) {
       const tMode = modeOf(tgt);
       const moving = tgt.movedThisTurn ? 1.15 : 0.85;
       const obsMul = OBSERVER_RANGE_MUL[obs.tacticalAction] ?? 1;
-      const range = base * tMode.stealth ** -1 * moving * obsMul * (moverClass(obs) === "infantry" ? 1 : 1.2);
+      const obsOptic = obs.optic ?? (Array.isArray(obs.optics) && obs.optics[0]) ?? "naked_eye";
+      let illumMul = 1;
+      try {
+        const il = resolveOpticalIllumination(obs.position, tgt.position, obsOptic, {
+          light: state.light ?? "day",
+          weather: state.weather ?? "clear",
+          fireSupport: state.fireSupport,
+        });
+        if (typeof il?.lightK === "number" && Number.isFinite(il.lightK)) illumMul = il.lightK * (typeof il.rangeBonusMult === "number" && Number.isFinite(il.rangeBonusMult) ? il.rangeBonusMult : 1);
+      } catch { /* fallback 1 */ }
+      let smokeMul = 1;
+      if (activeSmokeScreens.length > 0) {
+        try {
+          const sm = smokeTransmittanceAlong(obs.position, tgt.position, activeSmokeScreens, obsOptic);
+          if (typeof sm?.transmittance === "number" && Number.isFinite(sm.transmittance)) smokeMul = sm.transmittance;
+        } catch { /* fallback 1 */ }
+      }
+      const range = base * tMode.stealth ** -1 * moving * obsMul * (moverClass(obs) === "infantry" ? 1 : 1.2) * illumMul * smokeMul;
       const los = d <= range ? losBetween(state, obs, tgt) : false;
       const detected = d <= range && los;
       if (detected) {
@@ -2982,16 +3235,12 @@ function phaseDetection(state, sink, terrainEnv) {
   let istarTriggers = [];
   try {
     const uavObservers = state.istarTasks ? getUavObservers(state.istarTasks) : [];
-    const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
-      center: s.center,
-      radiusM: s.radiusM,
-      density: s.density,
-    }));
     const fowUnits = uavObservers.length ? [...state.units, ...uavObservers] : state.units;
     updateFogOfWar(state, state.turn, {
       units: fowUnits,
       elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined,
-      smokeClouds,
+      smokeClouds: activeSmokeScreens,
+      fireSupport: state.fireSupport,
       scene: state.scene,
       light: state.light ?? "day",
       weather: state.weather ?? "clear",
@@ -3067,11 +3316,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     (Array.isArray(state.scene?.obstacles) && state.scene.obstacles.length > 0) ||
     (Array.isArray(state.scene?.losObstacles) && state.scene.losObstacles.length > 0)
   );
-  const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
-    center: s.center,
-    radiusM: s.radiusM,
-    density: s.density,
-  }));
+  const smokeClouds = getActiveSmokeScreens(state);
 
   const buildPairCtx = (u, target) => {
     const base = {
@@ -3118,9 +3363,14 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
         u.fireTargetId = null;
       }
     }
+    const morMod = getMoraleCombatModifiers(u);
+    if (!morMod.canFire) {
+      fireRefusals.push({ unitId: u.id, targetId: target?.id ?? null, reason: "morale", reasonRu: "мораль сломлена (" + morMod.stateRu + ") — огонь невозможен" });
+      continue;
+    }
     if (!target && canAutoFire(u)) {
-      const near = nearestDetectedEnemy(state, u);
-      if (near) target = near.e;
+      const picked = pickAutoFireTarget(state, u);
+      if (picked) target = picked.e;
     }
     if (!target) {
       if (!canAutoFire(u)) {
@@ -3129,7 +3379,8 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       }
       continue;
     }
-    const commanded = explicit && u.fireTargetSource === "player";
+    const dTarget = distanceMeters(u.position, target.position);
+    const commanded = isExplicitPlayerOrder(u, explicit);
     const roe = roeCheckForFire(state, u, target, commanded);
     if (roe && roe.allowed === false) {
       const rRu = roe.reasonRu || ("ROE «" + (roe.roeLabelRu ?? roe.roeMode) + "»");
@@ -3138,7 +3389,25 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       fireRefusals.push({ unitId: u.id, targetId: target.id, reason: "roe", reasonRu: rRu });
       continue;
     }
-    const ctx = buildPairCtx(u, target);
+    if (!commanded) {
+      const doc = effectiveDoctrineFor(state, u);
+      if (doc) {
+        const kc = knownContactForTarget(state, u.side, target);
+        const opp = shouldEngageOpportunityTarget(doc, u, { affiliation: kc?.affiliation ?? "hostile", confirmedHostile: kc?.confirmedHostile !== false, distanceM: dTarget, targetId: target.id }, { distanceM: dTarget, shooterSide: u.side });
+        if (!opp.shouldEngage) {
+          addLog(state, "combat", { unitId: u.id, side: u.side, category: "ROE", text: (u.name ?? u.id) + ": " + opp.reasonRu + ".", details: { targetId: target.id, mode: opp.mode } }, sink);
+          fireRefusals.push({ unitId: u.id, targetId: target.id, reason: "roe", reasonRu: opp.reasonRu });
+          continue;
+        }
+      }
+      const wraRes = wraCheckForUnitVsTarget(state, u, target, dTarget);
+      if (!wraRes.allowed) {
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "WRA", text: (u.name ?? u.id) + ": огонь по " + (target.name ?? target.id) + " запрещён WRA — " + wraRes.reasonRu + ".", details: { targetId: target.id } }, sink);
+        fireRefusals.push({ unitId: u.id, targetId: target.id, reason: "wra", reasonRu: wraRes.reasonRu });
+        continue;
+      }
+    }
+    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy };
     const chk = canSquadEngage(u, target, ctx);
     if (!chk.ok) {
       const mapped = classifyEngageFailure(chk.reason);
@@ -3148,7 +3417,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       }
       continue;
     }
-    plans.push({ u, target, explicit, d: distanceMeters(u.position, target.position), ctx });
+    plans.push({ u, target, explicit, d: dTarget, ctx });
   }
   plans.sort((a, b) => (Number(b.explicit) - Number(a.explicit)) || (a.d - b.d) || String(a.u.id).localeCompare(String(b.u.id)));
 
@@ -3161,14 +3430,19 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     const useOoda = oodaRequestedFor(state, options, p.u, p.target);
     let res;
     let ooda = null;
-    // Блок 4: ответный огонь обороняющегося — тоже самостоятельный огонь; weapons_hold без приказа его запрещает.
-    const defenderCommanded = p.target.fireTargetSource === "player" && p.target.fireTargetId === p.u.id;
+    // Блок 4: ответный огонь обороняющегося — тоже самостоятельный огонь; weapons_hold и сломленная мораль его запрещают.
+    const defenderCommanded = (p.target.fireTargetSource === "player" && p.target.fireTargetId === p.u.id) || (p.target.fireManualOverride === true && p.target.fireTargetId === p.u.id);
+    const defenderMorMod = getMoraleCombatModifiers(p.target);
     const defenderRoe = roeCheckForFire(state, p.target, p.u, defenderCommanded);
-    const defenderReturnAllowed = !(defenderRoe && defenderRoe.allowed === false);
+    const defenderReturnAllowed = defenderMorMod.canFire !== false && !(defenderRoe && defenderRoe.allowed === false);
     if (!defenderReturnAllowed) {
-      addLog(state, "combat", { unitId: p.target.id, side: p.target.side, category: "ROE", text: (p.target.name ?? p.target.id) + ": ответный огонь по " + (p.u.name ?? p.u.id) + " не открыт — " + defenderRoe.reasonRu + " (ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»).", details: { attackerId: p.u.id, roeMode: defenderRoe.roeMode } }, sink);
-      roeHolds.push({ unitId: p.target.id, targetId: p.u.id, roeMode: defenderRoe.roeMode, reasonRu: defenderRoe.reasonRu, returnFire: true });
-      fireRefusals.push({ unitId: p.target.id, targetId: p.u.id, reason: "roe", reasonRu: defenderRoe.reasonRu || ("ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»"), returnFire: true });
+      if (defenderMorMod.canFire === false) {
+        fireRefusals.push({ unitId: p.target.id, targetId: p.u.id, reason: "morale", reasonRu: "мораль сломлена (" + defenderMorMod.stateRu + ") — ответный огонь невозможен", returnFire: true });
+      } else if (defenderRoe && defenderRoe.allowed === false) {
+        addLog(state, "combat", { unitId: p.target.id, side: p.target.side, category: "ROE", text: (p.target.name ?? p.target.id) + ": ответный огонь по " + (p.u.name ?? p.u.id) + " не открыт — " + defenderRoe.reasonRu + " (ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»).", details: { attackerId: p.u.id, roeMode: defenderRoe.roeMode } }, sink);
+        roeHolds.push({ unitId: p.target.id, targetId: p.u.id, roeMode: defenderRoe.roeMode, reasonRu: defenderRoe.reasonRu, returnFire: true });
+        fireRefusals.push({ unitId: p.target.id, targetId: p.u.id, reason: "roe", reasonRu: defenderRoe.reasonRu || ("ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»"), returnFire: true });
+      }
     }
     if (useOoda && defenderReturnAllowed) {
       const eng = resolveSquadEngagement(p.u, p.target, {
@@ -3248,12 +3522,41 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     });
   }
 
-  // Огневая поддержка / ОВгП (src/fire_support.js + передача залпов в КБР src/sensor_fusion.js + хук Волны A).
+  // Огневая поддержка / ОВгП (src/fire_support.js + передача залпов в КБР + зоны огня resolveFireZonesTurn + хук Волны A).
   const artilleryResult = runNativeFireSupport(state, underFire, sink, terrainEnv);
+  let fireZonesResult = null;
+  if (state.fireZones?.zones && Object.keys(state.fireZones.zones).length > 0) {
+    try {
+      const views = {
+        zsu: state.intelViews?.zsu ?? buildIntelViewForSide(state, "zsu", { turn: state.turn }),
+        rf: state.intelViews?.rf ?? buildIntelViewForSide(state, "rf", { turn: state.turn }),
+      };
+      fireZonesResult = resolveFireZonesTurn(state, {
+        turn: state.turn,
+        rng: state.rng,
+        views,
+        onVehicleImpact: (unit, impact, spec, rng) => applyIndirectImpactToVehicle(unit, impact, spec, rng || state.rng),
+      });
+      for (const ev of fireZonesResult?.events || []) {
+        for (const hitU of ev?.units || []) {
+          if (!hitU?.unitId) continue;
+          underFire.add(hitU.unitId);
+          const tu = findUnit(state, hitU.unitId);
+          if (tu) tu.underArtilleryThisTurn = true;
+        }
+      }
+      for (const zr of fireZonesResult?.zoneReports || []) {
+        for (const l of zr?.logEntries || []) {
+          addLog(state, "combat", { category: "зона огня", text: typeof l === "string" ? l : (l.textRu ?? l.text ?? String(l)) }, sink);
+        }
+      }
+    } catch { /* ignore */ }
+  }
   const hookResult = runFireSupport(state, options, sink);
   const fireSupport = {
     ...hookResult,
     artilleryEvents: artilleryResult.events,
+    fireZones: fireZonesResult,
     cbrTracks: artilleryResult.cbrTracks,
     smokeScreens: state.fireSupport?.smokeScreens?.length ?? 0,
     illuminationZones: state.fireSupport?.illuminationZones?.length ?? 0,
@@ -3306,6 +3609,7 @@ function runNativeFireSupport(state, underFire, sink, terrainEnv) {
       rng: state.rng,
       turn: state.turn,
       engineering: state.engineering,
+      onVehicleImpact: (unit, impact, spec, rng) => applyIndirectImpactToVehicle(unit, impact, spec, rng || state.rng),
     });
     if (state._turnMeta) state._turnMeta.fireSupportReport = res;
     for (const l of res.logEntries || []) {
@@ -3886,6 +4190,7 @@ function inspectUnitShootersReadOnly(unit) {
   let hasMoraleOk = false;
   let hasAnyAmmo = false;
   let hasReady = false;
+  const readyWeapons = [];
 
   for (const sh of shooters) {
     if (sh.destroyed || (sh.vehicle && sh.noCrew)) continue;
@@ -3902,11 +4207,14 @@ function inspectUnitShootersReadOnly(unit) {
       hasUnsuppressed = true;
       if (mor > MORALE_BREAK_THRESHOLD) {
         hasMoraleOk = true;
-        if (ammo > 0) hasReady = true;
+        if (ammo > 0) {
+          hasReady = true;
+          readyWeapons.push({ weaponId: sh.weaponId, ammo });
+        }
       }
     }
   }
-  return { hasCapable, hasUnsuppressed, hasMoraleOk, hasAnyAmmo, hasReady };
+  return { hasCapable, hasUnsuppressed, hasMoraleOk, hasAnyAmmo, hasReady, readyWeapons };
 }
 
 /**
@@ -3939,15 +4247,16 @@ export function getUnitCombatStatus(state, unitId) {
     fire = { mode, canFire: false, reason: "no_shooters", reasonRu: "нет боеспособных стрелков" };
   } else if (!shInfo.hasUnsuppressed) {
     fire = { mode, canFire: false, reason: "suppressed", reasonRu: "подразделение подавлено огнём" };
-  } else if (!shInfo.hasMoraleOk) {
-    fire = { mode, canFire: false, reason: "morale", reasonRu: "мораль сломлена" };
+  } else if (!shInfo.hasMoraleOk || !getMoraleCombatModifiers(u).canFire) {
+    const mm = getMoraleCombatModifiers(u);
+    fire = { mode, canFire: false, reason: "morale", reasonRu: "мораль сломлена (" + mm.stateRu + ")" };
   } else if (noAmmo || !shInfo.hasReady) {
     fire = { mode, canFire: false, reason: "no_ammo", reasonRu: "нет боеприпасов" };
   } else if (mode === "off") {
     const off = autoFireOffReason(u);
     fire = { mode, canFire: false, reason: off.reason, reasonRu: off.reasonRu };
   } else {
-    const target = explicitTarget || (nearestDetectedEnemy(state, u)?.e ?? null);
+    const target = explicitTarget || (pickAutoFireTarget(state, u)?.e ?? null);
     if (!target) {
       const doc = effectiveDoctrineFor(state, u);
       const roeMode = doc?.effective?.roe ?? doc?.roe ?? null;
@@ -3958,8 +4267,15 @@ export function getUnitCombatStatus(state, unitId) {
         fire = { mode, canFire: false, reason: "no_target", reasonRu: "нет обнаруженной цели" };
       }
     } else {
-      const commanded = Boolean(explicitTarget && u.fireTargetSource === "player");
+      const commanded = isExplicitPlayerOrder(u, Boolean(explicitTarget));
+      const dTarget = distanceMeters(u.position, target.position);
       const roe = roeCheckForFire(state, u, target, commanded);
+      const oppDoc = !commanded ? effectiveDoctrineFor(state, u) : null;
+      const opp = oppDoc ? (() => {
+        const kc = knownContactForTarget(state, u.side, target);
+        return shouldEngageOpportunityTarget(oppDoc, u, { affiliation: kc?.affiliation ?? "hostile", confirmedHostile: kc?.confirmedHostile !== false, distanceM: dTarget, targetId: target.id }, { distanceM: dTarget, shooterSide: u.side });
+      })() : null;
+      const wraRes = !commanded ? wraCheckForUnitVsTarget(state, u, target, dTarget) : { allowed: true };
       if (roe && roe.allowed === false) {
         fire = {
           mode,
@@ -3967,11 +4283,13 @@ export function getUnitCombatStatus(state, unitId) {
           reason: "roe",
           reasonRu: roe.reasonRu || ("ROE «" + (roe.roeLabelRu ?? roe.roeMode) + "»"),
         };
+      } else if (opp && !opp.shouldEngage) {
+        fire = { mode, canFire: false, reason: "roe", reasonRu: opp.reasonRu };
+      } else if (!wraRes.allowed) {
+        fire = { mode, canFire: false, reason: "wra", reasonRu: wraRes.reasonRu };
       } else {
         const terrainEnv = getTerrainEnv(state, {});
-        const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
-          center: s.center, radiusM: s.radiusM, density: s.density,
-        }));
+        const smokeClouds = getActiveSmokeScreens(state);
         const uClone = deepClone(u);
         const targetClone = deepClone(target);
         const ctx = {
@@ -4162,4 +4480,262 @@ export function buildTurnSummary(state, report, side) {
   }
 
   return { turn, own, enemy };
+}
+
+
+// ------------------------------------------------------------------ Исполнитель всех 11 SOP-действий
+
+function executeSopAction(state, u, sopDec, sink) {
+  const act = sopDec?.action;
+  if (!act) return;
+  switch (act) {
+    case "dig_in": {
+      setUnitSoldiersProne(u);
+      try { startDigging(state.engineering, { unitId: u.id, position: u.position, season: soilSeasonFor(state.season) }, u); } catch { /* ignore */ }
+      break;
+    }
+    case "hold_fire_ambush":
+    case "hold_fire": {
+      u.holdFire = true;
+      u.fireTargetId = null;
+      setUnitSoldiersProne(u);
+      if (act === "hold_fire_ambush") u.haltedBySop = sopDec.reason;
+      break;
+    }
+    case "open_fire_in_sector": {
+      if (u.holdFire === true) break;
+      if (sopDec.params?.intensity) u.fireIntensity = sopDec.params.intensity;
+      u.sopFireInSector = true;
+      if (!u.fireTargetId && sopDec.params?.sector) u.fireSector = sopDec.params.sector;
+      break;
+    }
+    case "cease_harassing_fire": {
+      u.fireIntensity = "economical";
+      break;
+    }
+    case "withdraw_to_cover":
+    case "withdraw": {
+      u.maneuverMode = "withdraw";
+      if (!u.route) setUnitSoldiersProne(u);
+      break;
+    }
+    case "break_contact": {
+      u.maneuverMode = "withdraw";
+      u.holdFire = false;
+      u.fireTargetId = null;
+      break;
+    }
+    case "switch_to_stealth": {
+      u.maneuverMode = "stealth";
+      u.holdFire = true;
+      if (u.route) replanRemaining(state, u);
+      break;
+    }
+    case "pop_smoke": {
+      if (state.fireSupport && u.position) {
+        const active = getActiveSmokeScreens(state);
+        const alreadyCovered = active.some((s) => s.side === u.side && s.center && distanceMeters(u.position, s.center) <= (s.radiusM || 35));
+        if (!alreadyCovered) {
+          try {
+            const isVeh = Boolean(vehicleProfileOf(u));
+            const cloud = spawnLocalSmokeScreen(state.fireSupport, {
+              position: u.position,
+              side: u.side,
+              source: isVeh ? "vehicle_launcher" : "hand_grenade",
+              radiusM: isVeh ? 40 : 30,
+              density: 0.85,
+              durationTurns: 2,
+              blocksThermal: isVeh,
+            });
+            addLog(state, "orders", {
+              unitId: u.id, side: u.side, category: "SOP",
+              text: (u.name ?? u.id) + " (SOP): поставлена дымовая завеса (" + cloud.id + ", радиус " + cloud.radiusM + " м).",
+              details: { smokeId: cloud.id, blocksThermal: cloud.blocksThermal },
+            }, sink);
+          } catch { /* ignore */ }
+        }
+      }
+      break;
+    }
+    case "request_fire_support": {
+      if (u.comms?.status === "lost" && u.comms?.implicit !== true) break;
+      if (!state.fireSupport) break;
+      try {
+        const view = state.intelViews?.[sideGroup(u.side)] ?? buildIntelViewForSide(state, u.side, { turn: state.turn });
+        const contacts = (view?.enemyContacts || []).filter((c) => c && !c.stale && c.position && (c.contactLevel === "identified" || c.contactLevel === "detected"));
+        if (!contacts.length) break;
+        const targetContact = contacts.find((c) => /tank|ifv|apc|bmp|btr|armor/i.test(String(c.reportedClass ?? c.class ?? ""))) || contacts[0];
+        const dup = (state.fireSupport.missions || []).some((m) => m && m.status !== "completed" && m.status !== "cancelled" && m.requesterUnitId === u.id);
+        if (dup) break;
+        const sub = submitFireMission(state, {
+          side: u.side,
+          requesterUnitId: u.id,
+          target: targetContact.position,
+          ammoType: "he",
+          fireMode: "unplanned",
+          task: "suppress",
+          confirmed: targetContact.contactLevel === "identified",
+        });
+        addLog(state, "orders", {
+          unitId: u.id, side: u.side, category: "SOP",
+          text: sub.ok
+            ? (u.name ?? u.id) + " (SOP): запрошена огневая поддержка по контакту (" + (sub.missionIds?.join(", ") || "ok") + ")."
+            : (u.name ?? u.id) + " (SOP): запрос огневой поддержки отклонён — " + (sub.reason || "нет доступных батарей") + ".",
+          details: { ok: sub.ok, missionIds: sub.missionIds ?? [], reason: sub.reason ?? null },
+        }, sink);
+      } catch { /* ignore */ }
+      break;
+    }
+    case "continue_last_order":
+    case "execute_current_order": {
+      // Явно продолжаем текущий приказ и маршрут без остановки.
+      break;
+    }
+    case "take_cover":
+    case "halt": {
+      u.haltedBySop = sopDec.reason;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// ------------------------------------------------------------------ Прогноз огневого приказа (без мутации и без RNG)
+
+/**
+ * previewFireOrder(state, unitId, targetId) ->
+ *   { ok, reason, reasonRu, targetId, distanceM, chance: "low"|"medium"|"high"|null, factors: [{ id, labelRu, mult }] }
+ * Не меняет состояние и не расходует state.rng. Цель — только из Known своей стороны.
+ */
+export function previewFireOrder(state, unitId, targetId) {
+  const u = findUnit(state, unitId);
+  if (!u) {
+    return { ok: false, reason: "no_shooters", reasonRu: "подразделение не найдено", targetId: targetId ?? null, distanceM: null, chance: null, factors: [] };
+  }
+  const gSide = sideGroup(u.side);
+  const view = buildIntelViewForSide(state, gSide, { turn: state.turn });
+  let knownContact = (view?.enemyContacts || []).find((c) => c && (c.targetId === targetId || c.unitId === targetId || c.contactId === targetId || c.id === targetId)) || null;
+  let resolvedTargetUnitId = knownContact?.targetId ?? knownContact?.unitId ?? null;
+  if (!knownContact && state?.intel?.contacts?.[gSide]) {
+    const rawRec = state.intel.contacts[gSide][targetId] || Object.values(state.intel.contacts[gSide]).find((r) => r && (r.contactId === targetId || r.targetId === targetId));
+    if (rawRec && !rawRec.expired) {
+      knownContact = rawRec;
+      resolvedTargetUnitId = rawRec.targetId ?? targetId;
+    }
+  } else if (knownContact && !resolvedTargetUnitId && state?.intel?.contacts?.[gSide]) {
+    const rawRec = Object.values(state.intel.contacts[gSide]).find((r) => r && r.contactId === (knownContact.contactId ?? knownContact.id));
+    if (rawRec) resolvedTargetUnitId = rawRec.targetId ?? null;
+  }
+  if (!knownContact) {
+    return { ok: false, reason: "no_target", reasonRu: "цель отсутствует в разведданных (Known)", targetId: targetId ?? null, distanceM: null, chance: null, factors: [] };
+  }
+
+  const targetUnit = findUnit(state, resolvedTargetUnitId ?? targetId);
+  const targetPos = knownContact.estimatedPosition ?? knownContact.position ?? targetUnit?.position ?? null;
+  const distanceM = u.position && targetPos ? r1(distanceMeters(u.position, targetPos)) : null;
+
+  const shInfo = inspectUnitShootersReadOnly(u);
+  const morMod = getMoraleCombatModifiers(u);
+  if (!unitAlive(u) || !shInfo.hasCapable) {
+    return { ok: false, reason: "no_shooters", reasonRu: "нет боеспособных стрелков", targetId, distanceM, chance: null, factors: [] };
+  }
+  if (!shInfo.hasUnsuppressed) {
+    return { ok: false, reason: "suppressed", reasonRu: "подразделение подавлено огнём", targetId, distanceM, chance: null, factors: [] };
+  }
+  if (!shInfo.hasMoraleOk || !morMod.canFire) {
+    return { ok: false, reason: "morale", reasonRu: "мораль сломлена (" + morMod.stateRu + ")", targetId, distanceM, chance: null, factors: [] };
+  }
+  if (!shInfo.hasAnyAmmo || !shInfo.hasReady) {
+    return { ok: false, reason: "no_ammo", reasonRu: "нет боеприпасов", targetId, distanceM, chance: null, factors: [] };
+  }
+
+  if (targetUnit) {
+    const commanded = isExplicitPlayerOrder(u, u.fireTargetId === targetUnit.id);
+    const roe = roeCheckForFire(state, u, targetUnit, commanded);
+    if (roe && roe.allowed === false) {
+      return { ok: false, reason: "roe", reasonRu: roe.reasonRu || ("ROE «" + (roe.roeLabelRu ?? roe.roeMode) + "»"), targetId, distanceM, chance: null, factors: [] };
+    }
+    if (!commanded && distanceM !== null) {
+      const wraRes = wraCheckForUnitVsTarget(state, u, targetUnit, distanceM);
+      if (!wraRes.allowed) {
+        return { ok: false, reason: "wra", reasonRu: wraRes.reasonRu, targetId, distanceM, chance: null, factors: [] };
+      }
+    }
+    const terrainEnv = getTerrainEnv(state, {});
+    const smokeClouds = getActiveSmokeScreens(state);
+    const uClone = deepClone(u);
+    const targetClone = deepClone(targetUnit);
+    const ctx = {
+      turn: state.turn,
+      turnDurationMin: state.turnDurationMin,
+      obstacles: state.scene?.obstacles,
+      losObstacles: state.scene?.losObstacles,
+      scene: state.scene,
+      terrain: state.terrain ?? undefined,
+      coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
+      losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
+    };
+    const hasCustomObstacles = Boolean(
+      (Array.isArray(state.scene?.obstacles) && state.scene.obstacles.length > 0) ||
+      (Array.isArray(state.scene?.losObstacles) && state.scene.losObstacles.length > 0)
+    );
+    if (terrainEnv) {
+      try {
+        const demEnv = buildCombatEnvironmentForSquads(uClone, targetClone, terrainEnv, state.engineering, { smokeClouds, includeReturnFire: true });
+        const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
+        if (Object.keys(mergedCover).length > 0) ctx.coverBySoldierId = mergedCover;
+        if (!hasCustomObstacles && demEnv.losByPair) ctx.losByPair = { ...demEnv.losByPair, ...(state.losByPair || {}) };
+      } catch { /* ignore */ }
+    }
+    const chk = canSquadEngage(uClone, targetClone, ctx);
+    if (!chk.ok) {
+      const mapped = classifyEngageFailure(chk.reason);
+      return { ok: false, reason: mapped.reason, reasonRu: chk.reason || mapped.reasonRu, targetId, distanceM, chance: null, factors: [] };
+    }
+  }
+
+  // Вычисление факторов и качественной вероятности попадания (без RNG)
+  const factors = [];
+  const primaryWep = shInfo.readyWeapons[0]?.weaponId ?? "ak74";
+  const wp = weaponProfile(primaryWep);
+  const effRange = wp.effectiveRangeM || 400;
+  const rangeMult = distanceM === null ? 1 : (distanceM <= effRange ? clamp(1 - 0.35 * (distanceM / Math.max(100, effRange)), 0.65, 1.1) : clamp(0.65 * (effRange / Math.max(effRange, distanceM)), 0.15, 0.65));
+  factors.push({ id: "range", labelRu: "Дистанция (" + Math.round(distanceM ?? 0) + " м)", mult: r2(rangeMult) });
+
+  const sup = unitSuppression(u);
+  const supMult = clamp(1 - sup / 100, 0.3, 1);
+  if (sup > 0) factors.push({ id: "suppression", labelRu: "Подавление (" + Math.round(sup) + ")", mult: r2(supMult) });
+
+  const morMult = morMod.fireAccuracy;
+  if (morMult !== 1) factors.push({ id: "morale", labelRu: "Мораль (" + morMod.stateRu + ")", mult: r2(morMult) });
+
+  let illumMult = 1;
+  try {
+    const obsOptic = u.optic ?? (Array.isArray(u.optics) && u.optics[0]) ?? "naked_eye";
+    const il = resolveOpticalIllumination(u.position, targetPos, obsOptic, { light: state.light ?? "day", weather: state.weather ?? "clear", fireSupport: state.fireSupport });
+    if (typeof il?.lightK === "number" && Number.isFinite(il.lightK)) illumMult = clamp(il.lightK * (typeof il.rangeBonusMult === "number" && Number.isFinite(il.rangeBonusMult) ? il.rangeBonusMult : 1), 0.15, 1.25);
+  } catch { /* ignore */ }
+  if (Math.abs(illumMult - 1) >= 0.05) factors.push({ id: "illumination", labelRu: "Освещённость", mult: r2(illumMult) });
+
+  let smokeMult = 1;
+  const activeSmoke = getActiveSmokeScreens(state);
+  if (activeSmoke.length > 0 && u.position && targetPos) {
+    try {
+      const obsOptic = u.optic ?? (Array.isArray(u.optics) && u.optics[0]) ?? "naked_eye";
+      const sm = smokeTransmittanceAlong(u.position, targetPos, activeSmoke, obsOptic);
+      if (typeof sm?.transmittance === "number" && Number.isFinite(sm.transmittance)) smokeMult = clamp(sm.transmittance, 0.05, 1);
+    } catch { /* ignore */ }
+  }
+  if (smokeMult < 0.95) factors.push({ id: "smoke", labelRu: "Дымовая завеса", mult: r2(smokeMult) });
+
+  const coverVal = typeof targetUnit?.cover === "number" ? clamp(1 - targetUnit.cover, 0.25, 1) : (targetUnit?.dugIn ? 0.5 : 1);
+  if (coverVal < 0.95) factors.push({ id: "cover", labelRu: "Укрытие цели", mult: r2(coverVal) });
+
+  factors.sort((a, b) => Math.abs(Math.log(Math.max(0.01, b.mult))) - Math.abs(Math.log(Math.max(0.01, a.mult))));
+
+  const score = (wp.baseHit || 0.35) * rangeMult * supMult * morMult * illumMult * smokeMult * coverVal;
+  const chance = score >= 0.3 ? "high" : score >= 0.14 ? "medium" : "low";
+
+  return { ok: true, reason: null, reasonRu: null, targetId, distanceM, chance, factors };
 }
