@@ -2,7 +2,7 @@
 // Непрерывные координаты (широта/долгота, MGRS) — без гексов.
 // Офлайн-набор детерминирован; живой запрос SoilGrids — только по явному вызову и с откатом на офлайн.
 
-import { latLonToMgrs, mgrsToLatLon, parseMgrs } from "./mgrs.js";
+import { latLonToMgrs, latLonToUtm, utmToMgrs, mgrsToLatLon, parseMgrs } from "./mgrs.js";
 import DATA from "../data/theater_regions_soil.json" with { type: "json" };
 
 export const THEATER_BOUNDS = Object.freeze({ ...DATA.theaterBounds });
@@ -179,26 +179,26 @@ export function usdaTextureClass(clay, sand, silt) {
 
 function cloneTrafficability(soilClass) {
   const src = DATA.soilClasses[soilClass].trafficability;
-  const out = {};
-  for (const season of SEASONS) {
-    out[season] = {};
-    for (const m of MOVERS) out[season][m] = src[season][m];
-  }
-  return out;
+  return {
+    dry: { infantry: src.dry.infantry, wheeled: src.dry.wheeled, tracked: src.dry.tracked },
+    wet_rasputitsa: { infantry: src.wet_rasputitsa.infantry, wheeled: src.wet_rasputitsa.wheeled, tracked: src.wet_rasputitsa.tracked },
+    frozen: { infantry: src.frozen.infantry, wheeled: src.frozen.wheeled, tracked: src.frozen.tracked },
+  };
 }
 
 function mgrsBundle(lat, lon) {
+  const u = latLonToUtm(lat, lon);
   return {
-    m1: latLonToMgrs(lat, lon, 1),
-    m10: latLonToMgrs(lat, lon, 10),
-    m100: latLonToMgrs(lat, lon, 100),
-    m1000: latLonToMgrs(lat, lon, 1000),
+    m1: utmToMgrs(u, 1),
+    m10: utmToMgrs(u, 10),
+    m100: utmToMgrs(u, 100),
+    m1000: utmToMgrs(u, 1000),
   };
 }
 
 // Ограниченный кэш офлайн-запросов грунта по точным (lat, lon).
 // Возвращает копию объекта и клонированную таблицу проходимости, чтобы вызывающий код не мог повредить кэш.
-const SOIL_CACHE_MAX = 4096;
+const SOIL_CACHE_MAX = 8192;
 const soilCache = new Map();
 
 export function clearSoilCache() {
@@ -212,13 +212,58 @@ export function getSoilCacheStats() {
 /**
  * Грунт и сезонная проходимость в точке. Непрерывные координаты, без гексов.
  */
+function ensureMgrs(entry) {
+  if (entry._mgrs === null) entry._mgrs = mgrsBundle(entry.lat, entry.lon);
+  return entry._mgrs;
+}
+
+function ensureTex(entry) {
+  if (entry._tex === null) {
+    const t = interpolateTexture(entry.lat, entry.lon);
+    entry._tex = { ...t, usdaTexture: usdaTextureClass(t.clayPct, t.sandPct, t.siltPct) };
+  }
+  return entry._tex;
+}
+
+function buildSoilRecord(entry) {
+  return {
+    lat: entry.lat,
+    lon: entry.lon,
+    inTheater: entry.inTheater,
+    get mgrs() { return ensureMgrs(entry).m1; },
+    get mgrs10() { return ensureMgrs(entry).m10; },
+    get mgrs100() { return ensureMgrs(entry).m100; },
+    get mgrs1000() { return ensureMgrs(entry).m1000; },
+    get mgrsZone() { return ensureMgrs(entry).m1.slice(0, 3); },
+    regionId: entry.regionId,
+    regionName: entry.regionName,
+    regionMethod: entry.regionMethod,
+    soilClass: entry.soilClass,
+    soilClassRu: entry.soilClassRu,
+    soilSource: entry.soilSource,
+    feature: entry.feature,
+    wrb: entry.wrb,
+    drainage: entry.drainage,
+    get clayPct() { return ensureTex(entry).clayPct; },
+    get sandPct() { return ensureTex(entry).sandPct; },
+    get siltPct() { return ensureTex(entry).siltPct; },
+    get bulkDensityKgDm3() { return ensureTex(entry).bulkDensityKgDm3; },
+    get usdaTexture() { return ensureTex(entry).usdaTexture; },
+    get textureMethod() { return ensureTex(entry).method; },
+    get nearestSampleId() { return ensureTex(entry).nearestSampleId; },
+    get nearestSampleKm() { return ensureTex(entry).nearestSampleKm; },
+    mobilityNote: entry.mobilityNote,
+    color: entry.color,
+    dataset: "offline_regional",
+    trafficability: cloneTrafficability(entry.soilClass),
+  };
+}
+
 export function getSoilAtLatLon(lat, lon) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new TypeError("lat/lon must be finite numbers");
   const key = lat + "," + lon;
-  const cached = soilCache.get(key);
-  if (cached) {
-    return { ...cached, trafficability: cloneTrafficability(cached.soilClass) };
-  }
+  let entry = soilCache.get(key);
+  if (entry) return buildSoilRecord(entry);
   const { region, method } = regionAt(lat, lon);
   const overlay = overlayAt(lat, lon);
   const river = overlay ? null : riverAt(lat, lon);
@@ -235,16 +280,9 @@ export function getSoilAtLatLon(lat, lon) {
     feature = river.river.nameRu;
   }
   const cls = DATA.soilClasses[soilClass];
-  const tex = interpolateTexture(lat, lon);
-  const mgrs = mgrsBundle(lat, lon);
-  const base = Object.freeze({
+  entry = {
     lat, lon,
     inTheater: inTheater(lat, lon),
-    mgrs: mgrs.m1,
-    mgrs10: mgrs.m10,
-    mgrs100: mgrs.m100,
-    mgrs1000: mgrs.m1000,
-    mgrsZone: mgrs.m1.slice(0, 3),
     regionId: region.id,
     regionName: region.nameRu,
     regionMethod: method,
@@ -254,24 +292,17 @@ export function getSoilAtLatLon(lat, lon) {
     feature,
     wrb: cls.wrb,
     drainage: cls.drainage,
-    clayPct: tex.clayPct,
-    sandPct: tex.sandPct,
-    siltPct: tex.siltPct,
-    bulkDensityKgDm3: tex.bulkDensityKgDm3,
-    usdaTexture: usdaTextureClass(tex.clayPct, tex.sandPct, tex.siltPct),
-    textureMethod: tex.method,
-    nearestSampleId: tex.nearestSampleId,
-    nearestSampleKm: tex.nearestSampleKm,
     mobilityNote: cls.mobilityNote,
     color: cls.color,
-    dataset: "offline_regional",
-  });
+    _mgrs: null,
+    _tex: null,
+  };
   if (soilCache.size >= SOIL_CACHE_MAX) {
     const firstKey = soilCache.keys().next().value;
     soilCache.delete(firstKey);
   }
-  soilCache.set(key, base);
-  return { ...base, trafficability: cloneTrafficability(soilClass) };
+  soilCache.set(key, entry);
+  return buildSoilRecord(entry);
 }
 
 export function getSoilAtMgrs(mgrsStr) {

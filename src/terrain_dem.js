@@ -404,15 +404,37 @@ const RWY_MAX_E = Math.max(RWY15.e, RWY33.e) + RWY_MAX_DIST;
 const RWY_MIN_N = Math.min(RWY15.n, RWY33.n) - RWY_MAX_DIST;
 const RWY_MAX_N = Math.max(RWY15.n, RWY33.n) + RWY_MAX_DIST;
 
+function buildPolylineMask(packed, maxDistM, cellM = 100) {
+  const minE = Math.floor(packed.minE / cellM) * cellM;
+  const minN = Math.floor(packed.minN / cellM) * cellM;
+  const w = Math.ceil((packed.maxE - minE) / cellM) + 1;
+  const h = Math.ceil((packed.maxN - minN) / cellM) + 1;
+  const invCell = 1 / cellM;
+  const halfDiag = cellM * 0.7072 + 1; // > cellM * sqrt(2)/2
+  const limSq = (maxDistM + halfDiag) * (maxDistM + halfDiag);
+  const bits = new Uint8Array(w * h);
+  for (let gy = 0; gy < h; gy++) {
+    const cy = minN + (gy + 0.5) * cellM;
+    const row = gy * w;
+    for (let gx = 0; gx < w; gx++) {
+      const cx = minE + (gx + 0.5) * cellM;
+      if (distToPackedPolylineSq(cx, cy, packed) <= limSq) bits[row + gx] = 1;
+    }
+  }
+  return { minE, minN, w, h, invCell, bits };
+}
+
 const IRPIN_MAX_DIST = RIVER_CUT_SIGMA_M * 4;
 const IRPIN_MAX_DIST_SQ = IRPIN_MAX_DIST * IRPIN_MAX_DIST;
 const IRPIN_INV_SIGMA_SQ = 1 / (RIVER_CUT_SIGMA_M * RIVER_CUT_SIGMA_M);
 const IRPIN_PACKED = packPolyline(IRPIN_CENTERLINE, IRPIN_MAX_DIST);
+const IRPIN_MASK = buildPolylineMask(IRPIN_PACKED, IRPIN_MAX_DIST, 100);
 
 const RAIL_MAX_DIST = RAIL_EMBANKMENT_SIGMA_M * 4;
 const RAIL_MAX_DIST_SQ = RAIL_MAX_DIST * RAIL_MAX_DIST;
 const RAIL_INV_SIGMA_SQ = 1 / (RAIL_EMBANKMENT_SIGMA_M * RAIL_EMBANKMENT_SIGMA_M);
 const RAIL_PACKED = packPolyline(RAILWAY_LINE, RAIL_MAX_DIST);
+const RAIL_MASK = buildPolylineMask(RAIL_PACKED, RAIL_MAX_DIST, 100);
 
 function runwayBlendPacked(e, n, base, packed) {
   if (e < RWY_MIN_E || e > RWY_MAX_E || n < RWY_MIN_N || n > RWY_MAX_N) return base;
@@ -432,33 +454,61 @@ function runwayBlendPacked(e, n, base, packed) {
   return axis + (base - axis) * w;
 }
 
+const DEFAULT_ELEV_MODELS = new Map();
+
 function makeElevationModel(control, features) {
   const packed = packControlPoints(control);
   const useRiver = !!features.riverCut;
   const useRail = !!features.railEmbankment;
-  return (e, n) => {
-    let z = shepardPacked(packed, e, n);
-    z = runwayBlendPacked(e, n, z, packed);
-    if (useRiver && e >= IRPIN_PACKED.minE && e <= IRPIN_PACKED.maxE && n >= IRPIN_PACKED.minN && n <= IRPIN_PACKED.maxN) {
-      const d2 = distToPackedPolylineSq(e, n, IRPIN_PACKED);
-      if (d2 < IRPIN_MAX_DIST_SQ) {
-        // мостовой переход — насыпь/полотно на уровне поймы, без вреза русла
-        const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
-        const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
-        z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-(d2 * IRPIN_INV_SIGMA_SQ));
+  const irpinMinE = IRPIN_PACKED.minE, irpinMaxE = IRPIN_PACKED.maxE, irpinMinN = IRPIN_PACKED.minN, irpinMaxN = IRPIN_PACKED.maxN;
+  const railMinE = RAIL_PACKED.minE, railMaxE = RAIL_PACKED.maxE, railMinN = RAIL_PACKED.minN, railMaxN = RAIL_PACKED.maxN;
+  const imMinE = IRPIN_MASK.minE, imMinN = IRPIN_MASK.minN, imW = IRPIN_MASK.w, imInv = IRPIN_MASK.invCell, imBits = IRPIN_MASK.bits;
+  const rmMinE = RAIL_MASK.minE, rmMinN = RAIL_MASK.minN, rmW = RAIL_MASK.w, rmInv = RAIL_MASK.invCell, rmBits = RAIL_MASK.bits;
+  const { len, ce, cn, cz } = packed;
+
+  const applyFeatures = (e, n, z) => {
+    if (e >= RWY_MIN_E && e <= RWY_MAX_E && n >= RWY_MIN_N && n <= RWY_MAX_N) {
+      z = runwayBlendPacked(e, n, z, packed);
+    }
+    if (useRiver && e >= irpinMinE && e <= irpinMaxE && n >= irpinMinN && n <= irpinMaxN) {
+      if (imBits[(((n - imMinN) * imInv) | 0) * imW + (((e - imMinE) * imInv) | 0)]) {
+        const d2 = distToPackedPolylineSq(e, n, IRPIN_PACKED);
+        if (d2 < IRPIN_MAX_DIST_SQ) {
+          const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
+          const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
+          z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-(d2 * IRPIN_INV_SIGMA_SQ));
+        }
       }
     }
-    if (useRail && e >= RAIL_PACKED.minE && e <= RAIL_PACKED.maxE && n >= RAIL_PACKED.minN && n <= RAIL_PACKED.maxN) {
-      const d2 = distToPackedPolylineSq(e, n, RAIL_PACKED);
-      if (d2 < RAIL_MAX_DIST_SQ) {
-        // на переезде насыпь срезана до уровня дороги
-        const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
-        const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
-        const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
-        z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-(d2 * RAIL_INV_SIGMA_SQ));
+    if (useRail && e >= railMinE && e <= railMaxE && n >= railMinN && n <= railMaxN) {
+      if (rmBits[(((n - rmMinN) * rmInv) | 0) * rmW + (((e - rmMinE) * rmInv) | 0)]) {
+        const d2 = distToPackedPolylineSq(e, n, RAIL_PACKED);
+        if (d2 < RAIL_MAX_DIST_SQ) {
+          const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
+          const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
+          const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
+          z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-(d2 * RAIL_INV_SIGMA_SQ));
+        }
       }
     }
     return z;
+  };
+
+  return (e, n) => {
+    let sw = 0;
+    let sz = 0;
+    let z = NaN;
+    for (let i = 0; i < len; i++) {
+      const de = e - ce[i];
+      const dn = n - cn[i];
+      const d2 = de * de + dn * dn;
+      if (d2 < 1e-8) { z = cz[i]; break; }
+      const w = 1 / (d2 * Math.sqrt(d2));
+      sw += w;
+      sz += w * cz[i];
+    }
+    if (z !== z) z = sz / sw;
+    return applyFeatures(e, n, z);
   };
 }
 
@@ -553,23 +603,29 @@ function getEnvDemId(env) {
 function bumpEnvDemId(env) {
   const id = nextDemId++;
   envDemIds.set(env, id);
+  if (env && typeof env.elevationAt === "function") env.elevationAt._demCacheId = id;
   return id;
 }
 
 export function clearTerrainDemCaches() {
-  const def = _defaultEnv;
-  if (def && def._zones) {
-    naturalCoverCaches.delete(def._zones);
+  for (const m of DEFAULT_ELEV_MODELS.values()) {
+    if (m._clearCache) m._clearCache();
+  }
+  const def = DEFAULT_ENV;
+  if (def) {
+    if (def._zones) naturalCoverCaches.delete(def._zones);
+    if (def._model && def._model._clearCache) def._model._clearCache();
     bumpEnvDemId(def);
   }
 }
 
 export function getTerrainDemCacheStats() {
-  const def = _defaultEnv;
+  const def = DEFAULT_ENV;
   const nc = def && def._zones ? naturalCoverCaches.get(def._zones) : null;
   return {
     naturalCoverSize: nc ? nc.map.size : 0,
     naturalCoverMaxSize: NATURAL_COVER_CACHE_MAX,
+    defaultElevModels: DEFAULT_ELEV_MODELS.size,
   };
 }
 
@@ -669,14 +725,36 @@ function withInternal(zones) {
  * Непрерывное окружение AO Гостомеля.
  * options: { controlPoints?, riverCut = true, railEmbankment = true, zones?, extraZones?, engineeringState?, smokeClouds? }
  */
+let BASE_ZONES_INTERNAL = null;
+
 export function createHostomelTerrainEnv(options = {}) {
+  const useDefaultControl = !options.controlPoints || options.controlPoints === HOSTOMEL_DEM_CONTROL_POINTS;
+  const riverCut = options.riverCut !== false;
+  const railEmbankment = options.railEmbankment !== false;
   const control = (options.controlPoints ?? HOSTOMEL_DEM_CONTROL_POINTS).map((q) => ({ ...q }));
-  const model = makeElevationModel(control, { riverCut: options.riverCut !== false, railEmbankment: options.railEmbankment !== false });
+  let model;
+  if (useDefaultControl) {
+    const key = (riverCut ? 2 : 0) | (railEmbankment ? 1 : 0);
+    model = DEFAULT_ELEV_MODELS.get(key);
+    if (!model) {
+      model = makeElevationModel(HOSTOMEL_DEM_CONTROL_POINTS, { riverCut, railEmbankment });
+      DEFAULT_ELEV_MODELS.set(key, model);
+    }
+  } else {
+    model = makeElevationModel(control, { riverCut, railEmbankment });
+  }
   const baseZones = options.zones ?? HOSTOMEL_TERRAIN_ZONES;
   const osmParsed = normalizeOsmBuildings(options.osmBuildings, { elevationAt: (e, n) => model(e, n) });
-  const zones = withInternal([...baseZones, ...(options.extraZones ?? []), ...osmParsed.map(osmBuildingZone)]);
+  let zones;
+  if (baseZones === HOSTOMEL_TERRAIN_ZONES && !(options.extraZones && options.extraZones.length) && osmParsed.length === 0) {
+    if (!BASE_ZONES_INTERNAL) BASE_ZONES_INTERNAL = withInternal(HOSTOMEL_TERRAIN_ZONES);
+    zones = BASE_ZONES_INTERNAL.slice();
+  } else {
+    zones = withInternal([...baseZones, ...(options.extraZones ?? []), ...osmParsed.map(osmBuildingZone)]);
+  }
 
   const elevationAt = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") return model(a, b);
     const g = gridFromArgs(a, b);
     if (g === null) return NaN;
     return model(g.e, g.n);
@@ -783,6 +861,9 @@ export function createHostomelTerrainEnv(options = {}) {
   env.coverAt = (pos, engineeringState = env.engineeringState) => coverAt(pos, env, engineeringState);
   env.resolveSoldierCover = (soldier, engineeringState = env.engineeringState) => resolveSoldierCover(soldier, env, engineeringState);
   env._zones = zones;
+  env._model = model;
+  elevationAt._demCacheId = getEnvDemId(env);
+  elevationAt._reusePointSafe = true;
   return env;
 }
 
@@ -808,7 +889,18 @@ export function coverAt(pos, env = null, engineeringState = null) {
   let best = naturalCoverAt(p, E._zones);
   best = better(best, engineeringCoverAt(eng, pos, p));
   const out = best ?? coverRecord("open", "terrain", "открытое место");
-  return { ...out, eastingM: p.e, northingM: p.n, mgrs: aoPoint(p.e, p.n).mgrs, elevationM: E.elevationAt(p.e, p.n) };
+  const res = { ...out, eastingM: p.e, northingM: p.n, mgrs: undefined, elevationM: E.elevationAt(p.e, p.n) };
+  let _mgrs;
+  Object.defineProperty(res, "mgrs", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (_mgrs === undefined) _mgrs = aoPoint(p.e, p.n).mgrs;
+      return _mgrs;
+    },
+    set(v) { _mgrs = v; },
+  });
+  return res;
 }
 
 /**

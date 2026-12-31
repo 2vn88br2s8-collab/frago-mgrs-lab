@@ -200,7 +200,7 @@ function obstacleAt(segments, x) {
  * }
  */
 // Ограниченный кэш LOS для детерминированных terrain-моделей (константа / отсутствующий terrain / помеченный DEM).
-const LOS_CACHE_MAX = 512;
+const LOS_CACHE_MAX = 8192;
 const losCache = new Map();
 
 export function clearLosCache() {
@@ -215,7 +215,9 @@ function buildLosCacheKey(spec, obsU, tgtU, eyeH, sil, terrain, segments, obsGro
   let terrTag = null;
   if (terrain === undefined || terrain === null) terrTag = "none";
   else if (typeof terrain === "number") terrTag = "num:" + terrain;
-  else if (typeof terrain === "object" && !Array.isArray(terrain)) {
+  else if (typeof terrain === "function" && typeof terrain._demCacheId === "number") {
+    terrTag = "dem:" + terrain._demCacheId;
+  } else if (typeof terrain === "object" && !Array.isArray(terrain)) {
     if (typeof terrain.elevationAt === "function" && typeof terrain.elevationAt._demCacheId === "number") {
       terrTag = "dem:" + terrain.elevationAt._demCacheId;
     } else if (typeof terrain.elevationM === "number" && !terrain.elevationAt && !terrain.samples) {
@@ -238,10 +240,41 @@ function buildLosCacheKey(spec, obsU, tgtU, eyeH, sil, terrain, segments, obsGro
     + "|" + (curv ? 1 : 0) + "|" + k + "|" + step + "|" + threshold + "|" + segKey;
 }
 
+function makeBlockingPoint(bp, bx, bTerr, bHard, obstacleType, bClear, critical) {
+  const obj = {
+    distanceM: bx,
+    terrainM: bTerr,
+    obstacleTopM: bHard,
+    obstacleHeightAboveTerrainM: bHard - bTerr,
+    obstacleType,
+    clearanceM: bClear,
+    grazingTargetAltM: critical,
+    eastingM: bp.eastingM,
+    northingM: bp.northingM,
+    mgrs: undefined,
+  };
+  let _mgrs;
+  Object.defineProperty(obj, "mgrs", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (_mgrs === undefined) _mgrs = describePosition(bp).mgrs;
+      return _mgrs;
+    },
+    set(v) { _mgrs = v; },
+  });
+  return obj;
+}
+
 function cloneLosResultFromEntry(entry) {
+  let bpCopy = null;
+  if (entry.bpMeta) {
+    const m = entry.bpMeta;
+    bpCopy = makeBlockingPoint(m.bp, m.bx, m.bTerr, m.bHard, m.obstacleType, m.bClear, m.critical);
+  }
   const out = {
     ...entry.base,
-    blockingPoint: entry.base.blockingPoint ? { ...entry.base.blockingPoint } : null,
+    blockingPoint: bpCopy,
   };
   Object.defineProperty(out, "samples", {
     enumerable: true,
@@ -306,16 +339,70 @@ export function computeLineOfSight(spec = {}) {
   const terrainSamples = Array.isArray(terrain?.samples) ? terrain.samples : (Array.isArray(terrain) ? terrain : null);
   const hasSegs = segments.length > 0;
 
-  let dist;
+  const optics = PROFILES.losOptics?.obstacles ?? {};
+  const obsE = obsU.eastingM;
+  const obsN = obsU.northingM;
+  const obsZone = obsU.zone;
+  const obsHemi = obsU.hemisphere ?? "N";
+  const dE = tgtU.eastingM - obsE;
+  const dN = tgtU.northingM - obsN;
+  const invD = 1 / D;
+  const reusablePt = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;
+  const eyeC = eyeAlt;
+  const losSlope = (topAlt - dropD - eyeC) * invD;
+
+  let dist = null;
   let count;
-  if (!hasSegs && !terrainSamples) {
+  let terrArr = null;
+  let hardTopArr = null;
+  let hardTypeArr = null;
+  let canopyTopArr = null;
+  let softExtArr = null;
+
+  let critical = -Infinity;
+  let blockingIdx = -1;
+  let bDistVal = 0;
+  let bTerrVal = 0;
+  let bHardVal = 0;
+  let bTypeVal = "terrain";
+  let minClearTop = Infinity;
+  let anySoft = false;
+
+  const fastUniform = !hasSegs && !terrainSamples;
+  if (fastUniform) {
+    // Быстрый путь без выделения массивов: равномерная сетка, нет препятствий-сегментов.
     count = n + 1;
-    dist = new Float64Array(count);
-    dist[0] = 0;
-    const invN = D / n;
-    for (let i = 1; i < n; i++) dist[i] = (D * i) / n;
-    dist[n] = D;
-    void invN;
+    for (let i = 0; i < count; i++) {
+      const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
+      let terr;
+      if (elevNeedsPoint) {
+        const f = x * invD;
+        if (reusablePt) {
+          reusablePt.eastingM = obsE + dE * f;
+          reusablePt.northingM = obsN + dN * f;
+          terr = elevFn(x, reusablePt);
+        } else {
+          terr = elevFn(x, { eastingM: obsE + dE * f, northingM: obsN + dN * f, zone: obsZone });
+        }
+      } else {
+        terr = elevFn(x);
+      }
+      if (x > EPS && x < D - EPS) {
+        const dropX = curv ? x * x * inv2R : 0;
+        const hardTopC = terr - dropX;
+        const losTop = eyeC + losSlope * x;
+        const clearTop = losTop - hardTopC;
+        if (clearTop < minClearTop) minClearTop = clearTop;
+        const zg = eyeC + (hardTopC - eyeC) * (D / x) + dropD;
+        if (zg > critical) {
+          critical = zg;
+          blockingIdx = i;
+          bDistVal = x;
+          bTerrVal = terr;
+          bHardVal = terr;
+        }
+      }
+    }
   } else {
     const xs = new Set([0, D]);
     for (let i = 1; i < n; i++) xs.add((D * i) / n);
@@ -334,90 +421,76 @@ export function computeLineOfSight(spec = {}) {
     arr.sort((a, b) => a - b);
     count = arr.length;
     dist = arr;
-  }
 
-  const optics = PROFILES.losOptics?.obstacles ?? {};
-  const obsE = obsU.eastingM;
-  const obsN = obsU.northingM;
-  const obsZone = obsU.zone;
-  const obsHemi = obsU.hemisphere ?? "N";
-  const dE = tgtU.eastingM - obsE;
-  const dN = tgtU.northingM - obsN;
-  const invD = 1 / D;
-  const reusablePt = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;
+    terrArr = new Float64Array(count);
+    hardTopArr = new Float64Array(count);
+    hardTypeArr = hasSegs ? new Array(count) : null;
+    canopyTopArr = hasSegs ? new Float64Array(count) : null;
+    softExtArr = hasSegs ? new Float64Array(count) : null;
+    const extDefault = optics.forest?.extinctionPerM ?? 0.015;
+    const forestDensDefault = optics.forest?.defaultDensity ?? 1;
 
-  const terrArr = new Float64Array(count);
-  const hardTopArr = new Float64Array(count);
-  const hardTypeArr = hasSegs ? new Array(count) : null;
-  const canopyTopArr = hasSegs ? new Float64Array(count) : null;
-  const softExtArr = hasSegs ? new Float64Array(count) : null;
-  const extDefault = optics.forest?.extinctionPerM ?? 0.015;
-  const forestDensDefault = optics.forest?.defaultDensity ?? 1;
-
-  // Критическая высота на цели вычисляется за один проход без лишних аллокаций.
-  const eyeC = eyeAlt;
-  const losSlope = (topAlt - dropD - eyeC) * invD;
-  let critical = -Infinity;
-  let blockingIdx = -1;
-  let minClearTop = Infinity;
-  let anySoft = false;
-
-  for (let i = 0; i < count; i++) {
-    const x = dist[i];
-    let terr;
-    if (elevNeedsPoint) {
-      const f = x * invD;
-      if (reusablePt) {
-        reusablePt.eastingM = obsE + dE * f;
-        reusablePt.northingM = obsN + dN * f;
-        terr = elevFn(x, reusablePt);
+    for (let i = 0; i < count; i++) {
+      const x = dist[i];
+      let terr;
+      if (elevNeedsPoint) {
+        const f = x * invD;
+        if (reusablePt) {
+          reusablePt.eastingM = obsE + dE * f;
+          reusablePt.northingM = obsN + dN * f;
+          terr = elevFn(x, reusablePt);
+        } else {
+          terr = elevFn(x, { eastingM: obsE + dE * f, northingM: obsN + dN * f, zone: obsZone });
+        }
       } else {
-        terr = elevFn(x, { eastingM: obsE + dE * f, northingM: obsN + dN * f, zone: obsZone });
+        terr = elevFn(x);
       }
-    } else {
-      terr = elevFn(x);
-    }
 
-    let hardTop = terr;
-    if (hasSegs) {
-      let hardType = "terrain";
-      let canopyTop = -Infinity;
-      let extSum = 0;
-      for (let si = 0; si < segments.length; si++) {
-        const s = segments[si];
-        if (x >= s.startM - EPS && x < s.endM - EPS) {
-          const def = optics[s.type];
-          const h = s.heightM ?? def?.defaultHeightM ?? 0;
-          if (s.type === "forest" && !s.opaque) {
-            const ct = terr + h;
-            if (ct > canopyTop) canopyTop = ct;
-            const dens = s.density ?? forestDensDefault;
-            extSum += (s.extinctionPerM ?? extDefault) * dens;
-            anySoft = true;
-          } else if (terr + h > hardTop) {
-            hardTop = terr + h;
-            hardType = s.type;
+      let hardTop = terr;
+      if (hasSegs) {
+        let hardType = "terrain";
+        let canopyTop = -Infinity;
+        let extSum = 0;
+        for (let si = 0; si < segments.length; si++) {
+          const s = segments[si];
+          if (x >= s.startM - EPS && x < s.endM - EPS) {
+            const def = optics[s.type];
+            const h = s.heightM ?? def?.defaultHeightM ?? 0;
+            if (s.type === "forest" && !s.opaque) {
+              const ct = terr + h;
+              if (ct > canopyTop) canopyTop = ct;
+              const dens = s.density ?? forestDensDefault;
+              extSum += (s.extinctionPerM ?? extDefault) * dens;
+              anySoft = true;
+            } else if (terr + h > hardTop) {
+              hardTop = terr + h;
+              hardType = s.type;
+            }
           }
         }
+        hardTypeArr[i] = hardType;
+        canopyTopArr[i] = canopyTop;
+        softExtArr[i] = extSum;
       }
-      hardTypeArr[i] = hardType;
-      canopyTopArr[i] = canopyTop;
-      softExtArr[i] = extSum;
-    }
 
-    terrArr[i] = terr;
-    hardTopArr[i] = hardTop;
+      terrArr[i] = terr;
+      hardTopArr[i] = hardTop;
 
-    const dropX = curv ? x * x * inv2R : 0;
-    const hardTopC = hardTop - dropX;
-    if (x > EPS && x < D - EPS) {
-      const losTop = eyeC + losSlope * x;
-      const clearTop = losTop - hardTopC;
-      if (clearTop < minClearTop) minClearTop = clearTop;
-      const zg = eyeC + (hardTopC - eyeC) * (D / x) + dropD;
-      if (zg > critical) {
-        critical = zg;
-        blockingIdx = i;
+      const dropX = curv ? x * x * inv2R : 0;
+      const hardTopC = hardTop - dropX;
+      if (x > EPS && x < D - EPS) {
+        const losTop = eyeC + losSlope * x;
+        const clearTop = losTop - hardTopC;
+        if (clearTop < minClearTop) minClearTop = clearTop;
+        const zg = eyeC + (hardTopC - eyeC) * (D / x) + dropD;
+        if (zg > critical) {
+          critical = zg;
+          blockingIdx = i;
+          bDistVal = x;
+          bTerrVal = terr;
+          bHardVal = hardTop;
+          bTypeVal = hasSegs ? hardTypeArr[i] : "terrain";
+        }
       }
     }
   }
@@ -456,26 +529,17 @@ export function computeLineOfSight(spec = {}) {
   const hasLOS = geometricVisible && !forestBlocked;
 
   let blockingPoint = null;
+  let bpMeta = null;
   if (blockingIdx >= 0 && (critical > baseAlt + EPS)) {
-    const bx = dist[blockingIdx];
+    const bx = bDistVal;
     const bf = bx * invD;
     const bp = { eastingM: obsE + dE * bf, northingM: obsN + dN * bf, zone: obsZone };
-    const bTerr = terrArr[blockingIdx];
-    const bHard = hardTopArr[blockingIdx];
+    const bTerr = bTerrVal;
+    const bHard = bHardVal;
     const bDrop = curv ? bx * bx * inv2R : 0;
     const bClear = (eyeC + losSlope * bx) - (bHard - bDrop);
-    blockingPoint = {
-      distanceM: bx,
-      terrainM: bTerr,
-      obstacleTopM: bHard,
-      obstacleHeightAboveTerrainM: bHard - bTerr,
-      obstacleType: hasSegs ? hardTypeArr[blockingIdx] : "terrain",
-      clearanceM: bClear,
-      grazingTargetAltM: critical,
-      eastingM: bp.eastingM,
-      northingM: bp.northingM,
-      mgrs: describePosition(bp).mgrs,
-    };
+    bpMeta = { bp, bx, bTerr, bHard, obstacleType: bTypeVal, bClear, critical };
+    blockingPoint = makeBlockingPoint(bp, bx, bTerr, bHard, bTypeVal, bClear, critical);
   }
 
   const targetTopC = topAlt - dropD;
@@ -510,6 +574,32 @@ export function computeLineOfSight(spec = {}) {
 
   const buildSamples = () => {
     const out = new Array(count);
+    if (fastUniform) {
+      const rp = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;
+      for (let i = 0; i < count; i++) {
+        const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
+        let terr;
+        if (elevNeedsPoint) {
+          const f = x * invD;
+          if (rp) { rp.eastingM = obsE + dE * f; rp.northingM = obsN + dN * f; terr = elevFn(x, rp); }
+          else terr = elevFn(x, { eastingM: obsE + dE * f, northingM: obsN + dN * f, zone: obsZone });
+        } else {
+          terr = elevFn(x);
+        }
+        const dropX = curv ? x * x * inv2R : 0;
+        const losTop = eyeC + losSlope * x;
+        out[i] = {
+          distanceM: x,
+          terrainM: terr,
+          obstacleTopM: terr,
+          obstacleType: "terrain",
+          canopyTopM: null,
+          losTopM: losTop + dropX,
+          clearanceM: losTop - (terr - dropX),
+        };
+      }
+      return out;
+    }
     for (let i = 0; i < count; i++) {
       const x = dist[i];
       const dropX = curv ? x * x * inv2R : 0;
@@ -522,35 +612,31 @@ export function computeLineOfSight(spec = {}) {
         obstacleTopM: hardTop,
         obstacleType: hasSegs ? hardTypeArr[i] : "terrain",
         canopyTopM: ct === -Infinity ? null : ct,
-        losToTopM: losTop,
-        clearanceToTopM: losTop - (hardTop - dropX),
+        losTopM: losTop + dropX,
+        clearanceM: losTop - (hardTop - dropX),
       };
     }
     return out;
   };
 
-  if (cacheKey !== null) {
-    const entry = {
-      base: Object.freeze({ ...result, blockingPoint: result.blockingPoint ? Object.freeze({ ...result.blockingPoint }) : null }),
-      buildSamples,
-    };
-    if (losCache.size >= LOS_CACHE_MAX) {
-      losCache.delete(losCache.keys().next().value);
-    }
-    losCache.set(cacheKey, entry);
-    return cloneLosResultFromEntry(entry);
-  }
-
   Object.defineProperty(result, "samples", {
     enumerable: true,
     configurable: true,
     get() {
-      const out = buildSamples();
-      Object.defineProperty(result, "samples", { value: out, enumerable: true, writable: true, configurable: true });
-      return out;
+      const built = buildSamples();
+      Object.defineProperty(result, "samples", { value: built, enumerable: true, writable: true, configurable: true });
+      return built;
     },
   });
 
+  if (cacheKey !== null) {
+    if (losCache.size >= LOS_CACHE_MAX) {
+      losCache.delete(losCache.keys().next().value);
+    }
+    const base = { ...result, blockingPoint: null };
+    delete base.samples;
+    losCache.set(cacheKey, { base, bpMeta, buildSamples });
+  }
   return result;
 }
 

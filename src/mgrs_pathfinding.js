@@ -199,27 +199,73 @@ function fenceRule(fenceType, mover) {
 
 // ------------------------------------------------------------------ подготовка сцены
 
+// Слабый кэш разобранных UTM-точек для полигонов и линий (инвалидируется автоматически при смене длины/крайних ссылок).
+const utmPtsCache = new WeakMap();
+
+function getCachedUtmPoints(pts) {
+  const len = pts.length;
+  const cached = utmPtsCache.get(pts);
+  if (cached && cached.len === len && (len === 0 || (cached.first === pts[0] && cached.last === pts[len - 1]))) {
+    return cached.utm;
+  }
+  const utm = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const u = normPos(pts[i]);
+    utm[i] = { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+  }
+  utmPtsCache.set(pts, { len, first: len ? pts[0] : null, last: len ? pts[len - 1] : null, utm });
+  return utm;
+}
+
 function toLocalFactory(origin) {
-  return (pos) => {
+  const oz = origin.zone;
+  const oh = origin.hemisphere;
+  const oe = origin.eastingM;
+  const on = origin.northingM;
+  const fn = (pos) => {
     const u = normPos(pos);
     let e = u.eastingM; let n = u.northingM;
-    if (u.zone !== origin.zone || (u.hemisphere ?? "N") !== origin.hemisphere) {
+    if (u.zone !== oz || (u.hemisphere ?? "N") !== oh) {
       const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
-      const re = latLonToUtm(ll.lat, ll.lon, { zone: origin.zone });
+      const re = latLonToUtm(ll.lat, ll.lon, { zone: oz });
       e = re.eastingM; n = re.northingM;
     }
-    return { x: e - origin.eastingM, y: n - origin.northingM };
+    return { x: e - oe, y: n - on };
   };
+  fn.origin = origin;
+  return fn;
+}
+
+function convertPtsToLocal(pts, toLocal) {
+  const origin = toLocal.origin;
+  const utm = getCachedUtmPoints(pts);
+  const len = utm.length;
+  const out = new Array(len);
+  const oz = origin.zone;
+  const oh = origin.hemisphere;
+  const oe = origin.eastingM;
+  const on = origin.northingM;
+  for (let i = 0; i < len; i++) {
+    const u = utm[i];
+    if (u.zone === oz && u.hemisphere === oh) {
+      out[i] = { x: u.eastingM - oe, y: u.northingM - on };
+    } else {
+      const ll = utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM);
+      const re = latLonToUtm(ll.lat, ll.lon, { zone: oz });
+      out[i] = { x: re.eastingM - oe, y: re.northingM - on };
+    }
+  }
+  return out;
 }
 
 function asPolygon(o, toLocal) {
   const pts = o.polygon ?? o.points ?? o;
-  return pts.map(toLocal);
+  return convertPtsToLocal(pts, toLocal);
 }
 
 function asLine(o, toLocal) {
   const pts = o.points ?? o.line ?? o;
-  return pts.map(toLocal);
+  return convertPtsToLocal(pts, toLocal);
 }
 
 const FAIL_BUILDING = Object.freeze({ ok: false, why: "building" });
@@ -315,20 +361,25 @@ export function findPath(req = {}) {
   const hasCover = coverAreas.length > 0 || coverLines.length > 0 || hasBuildings;
 
   const elevationAt = typeof req.elevationAt === "function" ? req.elevationAt : null;
-  const elevMemo = elevationAt ? new Map() : null;
+  const oe = origin.eastingM;
+  const on = origin.northingM;
+  const fastDemElev = elevationAt !== null && typeof elevationAt._demCacheId === "number";
+  const elevMemo = elevationAt && !fastDemElev ? new Map() : null;
   const ELEV_MEMO_MAX = 16384;
-  const elevXY = (x, y) => {
-    if (!elevationAt) return 0;
-    const k = x + "," + y;
-    const hit = elevMemo.get(k);
-    if (hit !== undefined) return hit;
-    const val = elevationAt(origin.eastingM + x, origin.northingM + y);
-    if (elevMemo.size >= ELEV_MEMO_MAX) {
-      elevMemo.delete(elevMemo.keys().next().value);
-    }
-    elevMemo.set(k, val);
-    return val;
-  };
+  const elevXY = fastDemElev
+    ? (x, y) => elevationAt(oe + x, on + y)
+    : (x, y) => {
+        if (!elevationAt) return 0;
+        const k = x + "," + y;
+        const hit = elevMemo.get(k);
+        if (hit !== undefined) return hit;
+        const val = elevationAt(oe + x, on + y);
+        if (elevMemo.size >= ELEV_MEMO_MAX) {
+          elevMemo.delete(elevMemo.keys().next().value);
+        }
+        elevMemo.set(k, val);
+        return val;
+      };
   const elev = (p) => elevXY(p.x, p.y);
 
   const clr = mover.clearanceM;
@@ -739,39 +790,64 @@ export function findPath(req = {}) {
     for (const c of crossings) for (const p of portalPoints(c.poly)) addNode(p, "crossing");
     for (const c of levelCrossings) for (const p of portalPoints(c.poly)) addNode(p, "level_crossing");
 
-    // решётка (квадратная, в метрах)
-    const ox = Math.floor(minX / cell) * cell;
-    const oy = Math.floor(minY / cell) * cell;
-    for (let x = ox; x <= maxX + EPS; x += cell) {
-      for (let y = oy; y <= maxY + EPS; y += cell) addNode({ x, y }, "lattice");
-    }
-
-    // фильтрация узлов
-    const N = nodes.length;
-    const valid = new Uint8Array(N);
-    for (let i = 0; i < N; i++) {
+    // фильтрация уже добавленных опорных узлов (S и Gt всегда допустимы)
+    const validNodes = [nodes[0], nodes[1]];
+    for (let i = 2; i < nodes.length; i++) {
       const p = nodes[i];
       if (p.x < minX - EPS || p.x > maxX + EPS || p.y < minY - EPS || p.y > maxY + EPS) continue;
       if (blockedByBuilding(p)) continue;
       if (inWater(p) && !onCrossing(p)) continue;
-      valid[i] = 1;
+      validNodes.push(p);
     }
-    valid[0] = 1; valid[1] = 1;
 
-    // --- граф: соседи в радиусе (числовые ключи вместо строк)
+    // решётка (квадратная, в метрах) — фильтрация на лету без лишних аллокаций
+    const ox = Math.floor(minX / cell) * cell;
+    const oy = Math.floor(minY / cell) * cell;
+    const latProbe = { x: 0, y: 0 };
+    for (let x = ox; x <= maxX + EPS; x += cell) {
+      if (x < minX - EPS || x > maxX + EPS) continue;
+      latProbe.x = x;
+      for (let y = oy; y <= maxY + EPS; y += cell) {
+        if (y < minY - EPS || y > maxY + EPS) continue;
+        latProbe.y = y;
+        if (blockedByBuilding(latProbe)) continue;
+        if (inWater(latProbe) && !onCrossing(latProbe)) continue;
+        validNodes.push({ x, y });
+      }
+    }
+    const vNodes = validNodes;
+    const N = vNodes.length;
+
+    // --- граф: соседи в радиусе (плоская 2D-сетка корзин вместо Map)
     const radius = req.neighborRadiusM ?? cell * 2.9;
     const radiusLim = radius + EPS;
     const radiusLimSq = radiusLim * radiusLim;
     const invRadius = 1 / radius;
-    const buckets = new Map();
+    const ixMin = Math.floor(minX * invRadius) - 1;
+    const ixMax = Math.floor(maxX * invRadius) + 1;
+    const iyMin = Math.floor(minY * invRadius) - 1;
+    const iyMax = Math.floor(maxY * invRadius) + 1;
+    const gridW = ixMax - ixMin + 1;
+    const gridH = iyMax - iyMin + 1;
+    const useFlatGrid = gridW > 0 && gridH > 0 && gridW * gridH <= 262144;
+    const flatBuckets = useFlatGrid ? new Array(gridW * gridH) : null;
+    const buckets = useFlatGrid ? null : new Map();
     const bucketKey = (ix, iy) => (ix + 1048576) * 2097152 + (iy + 1048576);
     for (let i = 0; i < N; i++) {
-      if (!valid[i]) continue;
-      const p = nodes[i];
-      const k = bucketKey(Math.floor(p.x * invRadius), Math.floor(p.y * invRadius));
-      let arr = buckets.get(k);
-      if (!arr) { arr = []; buckets.set(k, arr); }
-      arr.push(i);
+      const p = vNodes[i];
+      const ix = Math.floor(p.x * invRadius);
+      const iy = Math.floor(p.y * invRadius);
+      if (useFlatGrid) {
+        const gi = (iy - iyMin) * gridW + (ix - ixMin);
+        let arr = flatBuckets[gi];
+        if (!arr) { arr = []; flatBuckets[gi] = arr; }
+        arr.push(i);
+      } else {
+        const k = bucketKey(ix, iy);
+        let arr = buckets.get(k);
+        if (!arr) { arr = []; buckets.set(k, arr); }
+        arr.push(i);
+      }
     }
 
     const cache = new Map();
@@ -781,7 +857,7 @@ export function findPath(req = {}) {
       const k = a * N + b;
       let info = cache.get(k);
       if (info === undefined) {
-        info = evalSegment(nodes[a], nodes[b], false);
+        info = evalSegment(vNodes[a], vNodes[b], false);
         cache.set(k, info);
       }
       return info;
@@ -841,19 +917,28 @@ export function findPath(req = {}) {
       if (done[i]) continue;
       done[i] = 1;
       if (i === 1) break;
-      const pi = nodes[i];
+      const pi = vNodes[i];
       const gi = g[i];
       const ix = Math.floor(pi.x * invRadius);
       const iy = Math.floor(pi.y * invRadius);
       neighBuf.length = 0;
       for (let ddx = -1; ddx <= 1; ddx++) {
+        const bx = ix + ddx;
+        if (useFlatGrid && (bx < ixMin || bx > ixMax)) continue;
         for (let ddy = -1; ddy <= 1; ddy++) {
-          const arr = buckets.get(bucketKey(ix + ddx, iy + ddy));
+          const by = iy + ddy;
+          let arr;
+          if (useFlatGrid) {
+            if (by < iyMin || by > iyMax) continue;
+            arr = flatBuckets[(by - iyMin) * gridW + (bx - ixMin)];
+          } else {
+            arr = buckets.get(bucketKey(bx, by));
+          }
           if (!arr) continue;
           for (let ai = 0; ai < arr.length; ai++) {
             const j = arr[ai];
             if (j === i || done[j]) continue;
-            const pj = nodes[j];
+            const pj = vNodes[j];
             const ex = pj.x - pi.x; const ey = pj.y - pi.y;
             if (ex * ex + ey * ey <= radiusLimSq) neighBuf.push(j);
           }
@@ -862,8 +947,9 @@ export function findPath(req = {}) {
       neighBuf.sort((a, b) => a - b);
       for (let ni = 0; ni < neighBuf.length; ni++) {
         const j = neighBuf[ni];
-        const pj = nodes[j];
-        const minEdge = Math.hypot(pj.x - pi.x, pj.y - pi.y) * invBaseSpeed;
+        const pj = vNodes[j];
+        const edx = pj.x - pi.x; const edy = pj.y - pi.y;
+        const minEdge = Math.sqrt(edx * edx + edy * edy) * invBaseSpeed;
         if (gi + minEdge >= g[j] - 1e-12) continue;
         const info = segInfo(i, j);
         if (!info.ok) continue;
@@ -871,7 +957,8 @@ export function findPath(req = {}) {
         if (ng < g[j] - 1e-12) {
           g[j] = ng;
           prev[j] = i;
-          const h = Math.hypot(pj.x - Gt.x, pj.y - Gt.y) * invBaseSpeed;
+          const hdx = pj.x - Gt.x; const hdy = pj.y - Gt.y;
+          const h = Math.sqrt(hdx * hdx + hdy * hdy) * invBaseSpeed;
           push(ng + h, j);
         }
       }
@@ -881,7 +968,7 @@ export function findPath(req = {}) {
     const idxPath = [];
     for (let i = 1; i !== -1; i = prev[i]) idxPath.push(i);
     idxPath.reverse();
-    pts = idxPath.map((i) => ({ x: nodes[i].x, y: nodes[i].y }));
+    pts = idxPath.map((i) => ({ x: vNodes[i].x, y: vNodes[i].y }));
 
     // --- спрямление с префиксными суммами стоимости
     {
