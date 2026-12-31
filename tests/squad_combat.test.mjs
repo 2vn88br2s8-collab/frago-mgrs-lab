@@ -2,7 +2,7 @@ import fs from "node:fs";
 // tests/squad_combat.test.mjs — проверка поиндивидуальной боевой логики src/squad_combat.js.
 import { generatePlatoon, createSoldier, inflictWound, refreshSoldierMedicalState, computeSoldierTraining, computeUnitOodaSeconds } from "../src/soldier_model.js";
 import { createRng } from "../src/rng.js";
-import { offsetMeters } from "../src/mgrs.js";
+import { offsetMeters, azimuthDeg } from "../src/mgrs.js";
 import { computeLineOfSight } from "../src/physical_los.js";
 import {
   SQUAD_COMBAT_CONTRACT_VERSION, canSquadEngage, resolveSquadVolley, soldierAmmoFor,
@@ -277,6 +277,8 @@ test("стрелковое оружие не пробивает броню БТ�
   assert(rp.pen > 0 && rp.pen === rp.hits, "RPG penetrates BTR on hit");
   assert(rp.crewWounds > 0, "penetration wounds crew");
   const tank = vehicle("T", "rf", "t72b", ["vehicle_commander_bmp", "gunner_operator", "driver_mechanic"], 0, 200);
+  // Предпосылка: стрелок бьёт в лобовую броню — разворачиваем танк к нему.
+  tank.headingDeg = azimuthDeg(tank.position, rpg.position);
   const rt = stats(rpg, tank);
   eq(rt.pen, 0, "RPG-7 (300 mm) does not penetrate T-72B frontal equivalent 500 mm");
   const gun = vehicle("G", "zsu", "bmp2", ["vehicle_commander_bmp", "gunner_operator", "driver_mechanic"], 0, 0);
