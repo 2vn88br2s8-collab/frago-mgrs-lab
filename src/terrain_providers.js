@@ -911,4 +911,9 @@ export {
   serializeBattleTerrain,
   deserializeBattleTerrain,
   createBattleTerrainEnv,
+  decodePng,
+  terrariumElevationM,
+  chooseTerrariumZoom,
+  planTerrariumTiles,
+  fetchTerrariumDemCrop,
 } from "./battle_terrain_online.js";

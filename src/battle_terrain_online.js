@@ -10,6 +10,25 @@ import { elevationAt as localDemElevationAt } from "./terrain_dem.js";
 import { buildSandboxRoadSegments } from "./sandbox_deployment.js";
 import { latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
 import { clearLosCache } from "./physical_los.js";
+import {
+  TERRARIUM_PROVIDER_ID,
+  chooseTerrariumZoom,
+  terrariumProviderVersion,
+  terrariumReliefLabelRu,
+  fetchTerrariumDemCrop,
+} from "./terrain_terrarium.js";
+
+export {
+  decodePng,
+  terrariumElevationM,
+  terrariumPixelSizeM,
+  chooseTerrariumZoom,
+  terrariumProviderVersion,
+  planTerrariumTiles,
+  terrariumTileUrl,
+  fetchTerrariumDemCrop,
+  TERRARIUM_PROVIDER_ID,
+} from "./terrain_terrarium.js";
 
 export const BATTLE_TERRAIN_CONTRACT_VERSION = "1.0.0";
 export const BATTLE_TERRAIN_COMPACT_FORMAT = "battle_terrain_compact_v1";
@@ -591,18 +610,18 @@ function clipRoadSegmentsToBbox(segments, bbox) {
 // ------------------------------------------------------------------ провайдеры DEM и Overpass
 
 let customDemCropFetcher = null;
-let customDemProviderMeta = { providerId: "unconfigured", providerVersion: "0" };
+let customDemProviderMeta = null;
 let customRoadAreaFetcher = null;
 
 /**
  * Подключаемый загрузчик вырезки ЦМР по bbox.
- * Ни один открытый источник FABDEM / Copernicus GLO-30 не предоставляет сейчас клиентскую
- * вырезку с CORS без ключей API, поэтому загрузчик подключается явно (или через opts.demEndpoint).
+ * По умолчанию (fn = null) используется загрузчик тайлов онлайн-рельефа.
+ * Подмена, например собственным сервисом вырезки, не меняет API.
  */
 export function setDemCropFetcher(fn, meta = {}) {
   if (fn === null || fn === undefined) {
     customDemCropFetcher = null;
-    customDemProviderMeta = { providerId: "unconfigured", providerVersion: "0" };
+    customDemProviderMeta = null;
     return;
   }
   if (typeof fn !== "function") throw new TypeError("setDemCropFetcher ожидает функцию или null");
@@ -616,9 +635,9 @@ export function setDemCropFetcher(fn, meta = {}) {
 export function getDemCropFetcherInfo() {
   return {
     configured: customDemCropFetcher !== null,
-    providerId: customDemProviderMeta.providerId,
-    providerVersion: customDemProviderMeta.providerVersion,
-    defaultEndpointStatus: "no_cors_keyless_endpoint",
+    providerId: customDemProviderMeta ? customDemProviderMeta.providerId : TERRARIUM_PROVIDER_ID,
+    providerVersion: customDemProviderMeta ? customDemProviderMeta.providerVersion : "z{zoom}-v1",
+    defaultProviderId: TERRARIUM_PROVIDER_ID,
   };
 }
 
@@ -923,7 +942,9 @@ export function deserializeBattleTerrain(compact) {
       cacheKey: null,
       providerId: compact.relief?.providerId || (grid ? "snapshot" : "local_terrain_dem"),
       providerVersion: compact.relief?.providerVersion || "1.0",
-      labelRu: BATTLE_TERRAIN_LABELS_RU.relief[reliefSource],
+      labelRu: reliefSource === "snapshot" && compact.relief?.providerId === TERRARIUM_PROVIDER_ID
+        ? terrariumReliefLabelRu(bbox, compact.relief?.providerVersion, "snapshot")
+        : BATTLE_TERRAIN_LABELS_RU.relief[reliefSource],
       fallbackReason: null,
       bytesFetched: 0,
       grid,
@@ -977,13 +998,22 @@ export async function loadBattleTerrain(request, options = {}) {
     storage: storageOpt,
     byteCap,
     demCropFetcher = customDemCropFetcher,
-    demProviderId = customDemProviderMeta.providerId,
-    demProviderVersion = customDemProviderMeta.providerVersion,
+    demProviderId: demProviderIdOpt,
+    demProviderVersion: demProviderVersionOpt,
     demEndpoint = null,
     roadAreaFetcher = customRoadAreaFetcher,
     overpassUrl = DEFAULT_OVERPASS_URL,
     throwOnByteCap = false,
   } = options;
+
+  const defaultTiles = !demProviderIdOpt && typeof demCropFetcher !== "function" && typeof demEndpoint !== "string";
+  const demProviderId = demProviderIdOpt || (defaultTiles ? TERRARIUM_PROVIDER_ID : (customDemProviderMeta ? customDemProviderMeta.providerId : undefined));
+  let defaultTilesVersion;
+  if (defaultTiles) {
+    try { defaultTilesVersion = terrariumProviderVersion(chooseTerrariumZoom(bbox, resolutionM)); }
+    catch { defaultTilesVersion = undefined; }
+  }
+  const demProviderVersion = demProviderVersionOpt || defaultTilesVersion || (customDemProviderMeta ? customDemProviderMeta.providerVersion : undefined);
 
   const caps = resolveByteCaps(byteCap);
   const storage = resolveStorageAdapter(storageOpt);
@@ -999,7 +1029,9 @@ export async function loadBattleTerrain(request, options = {}) {
       cacheKey: cachedDem.key,
       providerId: cachedDem.providerId,
       providerVersion: cachedDem.providerVersion,
-      labelRu: BATTLE_TERRAIN_LABELS_RU.relief.online_cache,
+      labelRu: cachedDem.providerId === TERRARIUM_PROVIDER_ID
+        ? terrariumReliefLabelRu(bbox, cachedDem.providerVersion, "online_cache")
+        : BATTLE_TERRAIN_LABELS_RU.relief.online_cache,
       fallbackReason: null,
       aborted: false,
       bytesFetched: 0,
@@ -1018,19 +1050,26 @@ export async function loadBattleTerrain(request, options = {}) {
       bytesFetched: 0,
       grid: null,
     };
-  } else if (typeof demCropFetcher === "function" || typeof demEndpoint === "string") {
+  } else {
     try {
       let rawPayload;
       let bytesFetched = 0;
-      let provId = demProviderId !== "unconfigured" ? demProviderId : "custom_dem";
-      let provVer = demProviderVersion || "1";
+      const useDefaultTiles = typeof demCropFetcher !== "function" && typeof demEndpoint !== "string";
+      let provId = demProviderId || (useDefaultTiles ? TERRARIUM_PROVIDER_ID : "custom_dem");
+      let provVer = demProviderVersion || (useDefaultTiles ? terrariumProviderVersion(chooseTerrariumZoom(bbox, resolutionM)) : "1");
 
-      if (typeof demCropFetcher === "function") {
-        const res = await demCropFetcher(normReq, {
+      if (typeof demCropFetcher === "function" || useDefaultTiles) {
+        const cropFn = typeof demCropFetcher === "function" ? demCropFetcher : fetchTerrariumDemCrop;
+        const res = await cropFn(normReq, {
           fetchImpl,
           signal,
           byteCap: caps.dem,
-          fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: caps.dem, signal, layer: "relief" }),
+          fetchWithByteCap: (url, init, extra = {}) => fetchWithByteCap(url, init, {
+            fetchImpl,
+            byteCap: Number.isFinite(extra?.byteCap) && extra.byteCap > 0 ? Math.min(caps.dem, extra.byteCap) : caps.dem,
+            signal,
+            layer: "relief",
+          }),
         });
         if (res && typeof res.body !== "undefined" && (typeof res.headers === "object" || typeof res.ok === "boolean")) {
           const ctrl = new AbortController();
@@ -1068,14 +1107,16 @@ export async function loadBattleTerrain(request, options = {}) {
         cacheKey,
         providerId: provId,
         providerVersion: provVer,
-        labelRu: BATTLE_TERRAIN_LABELS_RU.relief.online_network,
+        labelRu: provId === TERRARIUM_PROVIDER_ID
+          ? terrariumReliefLabelRu(bbox, provVer, "online_network")
+          : BATTLE_TERRAIN_LABELS_RU.relief.online_network,
         fallbackReason: null,
         aborted: false,
         bytesFetched,
         grid,
       };
     } catch (err) {
-      if (throwOnByteCap && err instanceof ByteCapExceededError) throw err;
+      if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
       reliefResult = {
         source: "local_terrain_dem",
         fromCache: false,
@@ -1083,26 +1124,13 @@ export async function loadBattleTerrain(request, options = {}) {
         providerId: "local_terrain_dem",
         providerVersion: "1.0",
         labelRu: BATTLE_TERRAIN_LABELS_RU.relief.local_terrain_dem,
-        fallbackReason: err instanceof ByteCapExceededError ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"),
+        fallbackReason: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"),
         errorMessage: err?.message || String(err),
-        aborted: err instanceof ByteCapExceededError || err?.name === "AbortError",
-        bytesFetched: err instanceof ByteCapExceededError ? err.receivedBytes : 0,
+        aborted: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") || err?.name === "AbortError",
+        bytesFetched: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? err.receivedBytes : 0,
         grid: null,
       };
     }
-  } else {
-    reliefResult = {
-      source: "local_terrain_dem",
-      fromCache: false,
-      cacheKey: null,
-      providerId: "local_terrain_dem",
-      providerVersion: "1.0",
-      labelRu: BATTLE_TERRAIN_LABELS_RU.relief.local_terrain_dem,
-      fallbackReason: "no_cors_keyless_dem_crop_endpoint",
-      aborted: false,
-      bytesFetched: 0,
-      grid: null,
-    };
   }
 
   // ---------- 2. Слой дорожной сети ----------
@@ -1172,7 +1200,7 @@ export async function loadBattleTerrain(request, options = {}) {
         roadSegments,
       };
     } catch (err) {
-      if (throwOnByteCap && err instanceof ByteCapExceededError) throw err;
+      if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
       roadsResult = {
         source: "empty_roads",
         fromCache: false,
@@ -1180,10 +1208,10 @@ export async function loadBattleTerrain(request, options = {}) {
         providerId: "none",
         providerVersion: "0",
         labelRu: BATTLE_TERRAIN_LABELS_RU.roads.empty_roads,
-        fallbackReason: err instanceof ByteCapExceededError ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"),
+        fallbackReason: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"),
         errorMessage: err?.message || String(err),
-        aborted: err instanceof ByteCapExceededError || err?.name === "AbortError",
-        bytesFetched: err instanceof ByteCapExceededError ? err.receivedBytes : 0,
+        aborted: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") || err?.name === "AbortError",
+        bytesFetched: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? err.receivedBytes : 0,
         roadSegments: [],
       };
     }
