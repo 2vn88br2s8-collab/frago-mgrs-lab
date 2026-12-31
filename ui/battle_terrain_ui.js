@@ -219,7 +219,7 @@ export function createBattleTerrainStatusUI(doc = document) {
       else text = subject + ": загружено";
       if (summary.textContent !== text) summary.textContent = text;
       toggle.setAttribute("data-bt-warning", String(Boolean(changed || noteText || fallback)));
-      toggle.title = noteText || text;
+      toggle.title = [noteText, ...(Array.isArray(model.restoreWarnings) ? model.restoreWarnings : [])].filter(Boolean).join(" · ") || text;
     }
     renderCollapse();
   }
@@ -298,7 +298,23 @@ export function createBattleTerrainStatusUI(doc = document) {
       }
       const note = root.querySelector('[data-bt="note"]');
       note.textContent = model.noteRu || "";
-      note.hidden = !model.noteRu;
+      const restoreWarnings = Array.isArray(model.restoreWarnings) ? model.restoreWarnings.filter(Boolean) : [];
+      if (restoreWarnings.length) {
+        note.textContent = "";
+        if (model.noteRu) {
+          const main = doc.createElement("div");
+          main.textContent = model.noteRu;
+          note.appendChild(main);
+        }
+        for (const w of restoreWarnings) {
+          const detail = doc.createElement("div");
+          detail.className = "bt-status-note-detail";
+          detail.setAttribute("data-bt-restore-detail", "true");
+          detail.textContent = w;
+          note.appendChild(detail);
+        }
+      }
+      note.hidden = !model.noteRu && !restoreWarnings.length;
       updateCollapse(model, true);
     },
     hide() {

@@ -187,11 +187,11 @@ export function renderFireMissionPanelHtml(model) {
     + '<button type="button" class="chu-btn" data-fm-delay="1" aria-label="Увеличить задержку">+</button></div></div>');
   if (m.firstSalvoTurn !== null || m.roundsPlanned !== null || m.dispersionRadiusM !== null || m.rangeM !== null) {
     const kv = [];
-    if (m.turnsToImpact !== null || m.firstSalvoTurn !== null) {
-      const tStr = m.turnsToImpact !== null
-        ? ("через " + m.turnsToImpact + " ход." + (m.firstSalvoTurn !== null ? " (ход " + m.firstSalvoTurn + ")" : ""))
-        : ("ход " + m.firstSalvoTurn);
-      kv.push('<div class="fm-forecast-kv">Разрыв: <b>' + escapeHtml(tStr) + "</b></div>");
+    if (m.firstSalvoTurn !== null) {
+      kv.push('<div class="fm-forecast-kv" data-fm="firstSalvoTurn">Первый залп: ход ' + m.firstSalvoTurn + "</div>");
+    }
+    if (m.turnsToImpact !== null) {
+      kv.push('<div class="fm-forecast-kv">Разрыв: <b>' + escapeHtml("через " + m.turnsToImpact + " ход.") + "</b></div>");
     }
     if (m.dispersionRadiusM !== null) kv.push('<div class="fm-forecast-kv">КВО: <b>' + m.dispersionRadiusM + " м</b></div>");
     if (m.roundsPlanned !== null) {

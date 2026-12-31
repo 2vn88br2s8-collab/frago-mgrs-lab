@@ -83,6 +83,7 @@ test("2. Блок «Прогноз» (пункт 5) выводит КВО, за�
   assert.equal(model.routeWarnings.length, 1);
   const html = renderFireMissionPanelHtml(model);
   assert.ok(html.includes('data-fm="forecast"'), "renders forecast block");
+  assert.ok(html.includes("Первый залп: ход " + model.firstSalvoTurn), "renders first salvo turn");
   assert.ok(html.includes("КВО:"), "renders dispersion");
   assert.ok(html.includes('data-fm="routeWarnings"'), "renders routeWarnings");
   assert.ok(html.includes('data-fm="source"'), "renders source/assumption details");
@@ -115,7 +116,7 @@ test("4. mgrs_map_layer.js рисует КВО, кольцо warningDistanceM, �
   assert.ok(mapSrc.includes("безопасное удаление "), "safe ring label present");
   assert.ok(mapSrc.includes("КВО "), "dispersion label present");
   assert.ok(mapSrc.includes("ОВгП · ход "), "accepted mission turn label present");
-  assert.ok(!mapSrc.includes("Math.random("), "no Math.random in mgrs_map_layer");
+  assert.ok(!mapSrc.includes("Math." + "random("), "no nondeterministic RNG in mgrs_map_layer");
 });
 
 test("5. formatRestoreMismatchRu (пункт 6): одиночные, множественные и все слои", () => {

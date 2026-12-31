@@ -5272,9 +5272,17 @@ export function initMgrsHud() {
       && (Boolean(deploymentPhase) || battleTerrainPreload.restore || battleWeatherPreload.restore);
 
     const mm = formatRestoreMismatchRu(battleTerrainPreload.restoreResult, battleWeatherPreload.restoreResult);
+    const restoreWarnings = mm.noteRu
+      ? [...new Set([battleTerrainPreload.restoreResult?.warningRu, battleWeatherPreload.restoreResult?.warningRu].filter((w) => typeof w === "string" && w))]
+      : [];
     const rawNotes = [battleTerrainPreload.noteRu, battleWeatherPreload.noteRu]
       .filter(Boolean)
-      .map((s) => (mm.noteRu ? s.replace(/Данные местности изменились с момента сохранения|Погода изменилась с момента сохранения/g, "").replace(/^\s*·\s*|\s*·\s*$/g, "").trim() : s))
+      .map((text) => {
+        if (!mm.noteRu) return text;
+        let rest = text;
+        for (const w of restoreWarnings) rest = rest.split(w).join("");
+        return rest.split(" · ").map((x) => x.trim()).filter(Boolean).join(" · ");
+      })
       .filter(Boolean);
     const mergedNote = [...new Set([mm.noteRu, ...rawNotes].filter(Boolean))].join(" · ");
     ui.update({
@@ -5284,6 +5292,7 @@ export function initMgrsHud() {
       noteRu: mergedNote,
       summaryRu: mm.summaryRu,
       restoreMismatch: mm.changedMap,
+      restoreWarnings,
       weather: battleWeatherPreload.phase !== "idle" ? { phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded } : null,
     });
     syncBattleWeatherHud();
