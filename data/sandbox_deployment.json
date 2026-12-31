@@ -320,5 +320,112 @@
       "tag": "допущение",
       "rationaleRu": "Только автомобильные дороги и съезды, без пешеходных дорожек. Явное покрытие имеет приоритет над покрытием по классу дороги. Оценки объёма приблизительные."
     }
+  },
+  "supportPlacement": {
+    "ao": {
+      "idPrefix": "ao_",
+      "labelRu": "AO",
+      "interpretationRu": "Свой район стороны — её AO: полигон зоны развёртывания (трапеция) этой стороны.",
+      "tag": "user requirement"
+    },
+    "mortar": {
+      "depthMinM": 1000,
+      "depthMaxM": 3000,
+      "depthM": 2000,
+      "platoonSeparationMaxM": 300,
+      "platoonSpacingM": 250,
+      "tubeSpacingMinM": 40,
+      "tubeSpacingMaxM": 75,
+      "tubeSpacingM": 50,
+      "roles": [
+        "mortar"
+      ],
+      "batteryParentRoles": [
+        "mortar"
+      ],
+      "depthSource": "FM 7-90 ch.6",
+      "separationSource": "FM 7-90 ch.6",
+      "tubeSource": "допущение",
+      "rationaleRu": "Миномётная батарея — за ротами первого эшелона, 1–3 км от переднего края: миномёты прикрывают 1/2–2/3 дальности перед своими войсками. Каждый миномётный взвод занимает отдельную огневую позицию, позиции не далее 300 м друг от друга. Миномёты внутри взвода — 40–75 м."
+    },
+    "uav": {
+      "depthMinM": 1500,
+      "depthMaxM": 4000,
+      "depthM": 2500,
+      "spacingTargetM": 1000,
+      "spacingMinM": 800,
+      "roles": [
+        "uav",
+        "uav_strike",
+        "uav_recon"
+      ],
+      "companyRoles": [
+        "uav"
+      ],
+      "spacingSource": "user requirement",
+      "depthSource": "допущение",
+      "spacingToleranceSource": "допущение",
+      "rationaleRu": "Расчёты БпЛА — в районе второго эшелона или КСП батальона, 1,5–4 км от переднего края. Между позициями расчётов около 1000 м, не ближе 800 м. Глубина — допущение с учётом серой зоны ISW 2025."
+    },
+    "rear": {
+      "maxDepthM": 10000,
+      "minDepthM": 0,
+      "maxDepthSource": "user requirement",
+      "companyCasualtyDepthMaxM": 1000,
+      "combatDepthMinM": 1000,
+      "combatDepthMaxM": 4000,
+      "fieldDepthMinM": 4000,
+      "fieldDepthMaxM": 10000,
+      "combatDepthM": 2500,
+      "fieldDepthM": 6000,
+      "lateralSpacingM": 600,
+      "bandSource": "ARMOR 2016 (Marcum-Prunty)",
+      "roles": {
+        "medical": "battalion_medical",
+        "maintenance": "maintenance",
+        "logistics": "combat_trains",
+        "depot": "field_trains",
+        "repair_base": "field_trains",
+        "transport": "field_trains",
+        "casualty_collection": "company_casualty"
+      },
+      "parentRoles": {
+        "logistics": "combat_trains"
+      },
+      "unitTypeRefs": {
+        "medical": "battalion_medical",
+        "maintenance": "maintenance",
+        "logistics": "combat_trains"
+      },
+      "classes": {
+        "company_casualty": {
+          "depthMinM": 0,
+          "depthMaxM": 1000,
+          "labelRu": "пункт сбора раненых роты"
+        },
+        "battalion_medical": {
+          "depthMinM": 1000,
+          "depthMaxM": 4000,
+          "labelRu": "медицинский пункт батальона"
+        },
+        "maintenance": {
+          "depthMinM": 1000,
+          "depthMaxM": 4000,
+          "labelRu": "ремонт"
+        },
+        "combat_trains": {
+          "depthMinM": 1000,
+          "depthMaxM": 4000,
+          "labelRu": "боевой тыл: боеприпасы и ГСМ"
+        },
+        "field_trains": {
+          "depthMinM": 4000,
+          "depthMaxM": 10000,
+          "labelRu": "склады, ремонтная база и транспорт"
+        }
+      },
+      "mappingRu": "По role и unitTypeRef структуры, без разбора названий. medical — медицинский пункт батальона. maintenance — взвод технического обеспечения. logistics — взвод материального обеспечения и объединённые подразделения обеспечения; управление роты МТЗ наследует роль logistics родителя и относится к боевому тылу. Отдельных пунктов сбора раненых рот, складов, ремонтной базы и транспорта в штатах нет: классы company_casualty и field_trains заданы для role casualty_collection, depot, repair_base и transport, если такие узлы появятся.",
+      "rationaleRu": "Тыл — не далее 10 км от переднего края и не впереди него, в том числе вне AO. Пункт сбора раненых роты — не далее 1 км за своей ротой. Медицинский пункт батальона, ремонт и боевой тыл — 1–4 км. Склады, ремонтная база и транспорт — 4–10 км, рассредоточенно."
+    }
   }
 }

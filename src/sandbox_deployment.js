@@ -2070,24 +2070,119 @@ function assignPlacementAnchors(placed) {
   return placed;
 }
 
+
+function distanceToFrontM(F, g) {
+  let best = Infinity;
+  for (const seg of F.segments) {
+    const dx = g.e - seg.a.e, dy = g.n - seg.a.n;
+    const u = Math.max(0, Math.min(seg.len, dx * seg.tx + dy * seg.ty));
+    const e = seg.a.e + seg.tx * u, n = seg.a.n + seg.ty * u;
+    best = Math.min(best, Math.hypot(g.e - e, g.n - n));
+  }
+  return best;
+}
+
+/** Кривая на заданной глубине за передним краем: скругление внешнего излома и срез внутреннего. */
+function offsetCurve(frame, depthM) {
+  const F = placementFront(frame);
+  const key = depthM;
+  if (!F.offsetCache) F.offsetCache = new Map();
+  if (F.offsetCache.has(key)) return F.offsetCache.get(key);
+  const sideSign = frame.isPolyline ? frame.sideSign : (norm(frame.rearBearingDeg - frame.axisBearingDeg) < 180 ? 1 : -1);
+  const pts = [];
+  const push = (e, n) => {
+    if (!pts.length || Math.hypot(e - pts[pts.length - 1].e, n - pts[pts.length - 1].n) > 0.05) pts.push({ e, n });
+  };
+  const step = 15;
+  for (let i = 0; i < F.segments.length; i++) {
+    const seg = F.segments[i];
+    const n = Math.max(1, Math.ceil(seg.len / step));
+    for (let k = 0; k <= n; k++) {
+      const u = seg.len * k / n;
+      const g = { e: seg.a.e + seg.tx * u + seg.nx * depthM, n: seg.a.n + seg.ty * u + seg.ny * depthM };
+      if (depthM > 1 && distanceToFrontM(F, g) < depthM - 1) continue;
+      push(g.e, g.n);
+    }
+    if (i + 1 < F.segments.length && depthM > 1) {
+      const next = F.segments[i + 1];
+      const cross = seg.tx * next.ty - seg.ty * next.tx;
+      const outer = cross * sideSign > 1e-9;
+      if (outer) {
+        const a0 = Math.atan2(seg.ny, seg.nx);
+        const a1 = Math.atan2(next.ny, next.nx);
+        let delta = a1 - a0;
+        while (delta > Math.PI) delta -= 2 * Math.PI;
+        while (delta < -Math.PI) delta += 2 * Math.PI;
+        const steps = Math.max(1, Math.ceil(Math.abs(delta) * depthM / step));
+        const v = seg.b;
+        for (let k = 1; k < steps; k++) {
+          const a = a0 + delta * k / steps;
+          push(v.e + Math.cos(a) * depthM, v.n + Math.sin(a) * depthM);
+        }
+      }
+    }
+  }
+  let total = 0;
+  const samples = pts.map((p, i) => {
+    if (i) total += Math.hypot(p.e - pts[i - 1].e, p.n - pts[i - 1].n);
+    return { ...p, s: total };
+  });
+  const result = { F, samples, total };
+  F.offsetCache.set(key, result);
+  return result;
+}
+
+function placeOnOffsetCurve(frame, rightM, depthM) {
+  const F = placementFront(frame);
+  if (!F.segments.length || !frame.isPolyline) return frontPlacement(frame, rightM, depthM, null);
+  const C = offsetCurve(frame, depthM);
+  if (C.samples.length < 2) return frontPlacement(frame, rightM, depthM, null);
+  const target = C.total / 2 + rightSign(frame) * rightM;
+  let i = 1;
+  while (i < C.samples.length - 1 && C.samples[i].s < target) i++;
+  const a = C.samples[i - 1], b = C.samples[i];
+  const span = b.s - a.s || 1;
+  const t = (target - a.s) / span;
+  const g = { e: a.e + (b.e - a.e) * t, n: a.n + (b.n - a.n) * t };
+  const p = gridToLatLon(g, C.F.strip.refZone, C.F.strip.refHemisphere);
+  const tx = b.e - a.e, ty = b.n - a.n;
+  const sideSign = frame.sideSign;
+  const nx = sideSign * ty, ny = -sideSign * tx;
+  const len = Math.hypot(nx, ny) || 1;
+  const rearBearingDeg = vectorBearingDeg(nx / len, ny / len);
+  return { ...p, facingBearingDeg: r1(norm(rearBearingDeg + 180)), rearBearingDeg: r1(rearBearingDeg) };
+}
+
 function placeSpreadUnit(frame, p) {
-  const depth = Math.max(0, Math.min(p.depth, DEPLOY_DATA.norms.battalion.depthMaxM));
-  const pos = frontPlacement(frame, p.across, depth, p.anchorAcross ?? null);
+  const depthCap = p.supportClass === "rear" ? SUPPORT_PLACEMENT.rear.maxDepthM
+    : p.supportClass === "uav" ? SUPPORT_PLACEMENT.uav.depthMaxM
+    : DEPLOY_DATA.norms.battalion.depthMaxM;
+  const depth = Math.max(0, Math.min(p.depth, depthCap));
+  const pos = p.supportClass
+    ? placeOnOffsetCurve(frame, p.across, depth)
+    : frontPlacement(frame, p.across, depth, p.anchorAcross ?? null);
   if (insideFrameZone(frame, pos)) return pos;
   // Сохраняем глубину и сдвигаем отряд вдоль переднего края к центру.
   const F = placementFront(frame);
   const steps = DEPLOY_DATA.placement.spread.fitSteps;
   for (let i = 1; i <= steps; i++) {
     const across = p.across * (1 - i / steps);
-    const q = frontPlacement(frame, across, depth);
+    const q = p.supportClass ? placeOnOffsetCurve(frame, across, depth) : frontPlacement(frame, across, depth);
     if (!insideFrameZone(frame, q)) continue;
     let outside = p.across * (1 - (i - 1) / steps), inside = across;
     for (let j = 0; j < DEPLOY_DATA.placement.spread.iterations; j++) {
       const mid = (outside + inside) / 2;
-      if (insideFrameZone(frame, frontPlacement(frame, mid, depth))) inside = mid;
+      const midPos = p.supportClass ? placeOnOffsetCurve(frame, mid, depth) : frontPlacement(frame, mid, depth);
+      if (insideFrameZone(frame, midPos)) inside = mid;
       else outside = mid;
     }
-    return frontPlacement(frame, inside, depth);
+    return p.supportClass ? placeOnOffsetCurve(frame, inside, depth) : frontPlacement(frame, inside, depth);
+  }
+  if (p.supportClass === "rear") {
+    const fitted = fitAutoPosition(frame, pos, p.across, frame.distanceFromContactAxisM + depth);
+    if (insideFrameZone(frame, fitted)) return fitted;
+    const depthBehind = depthBehindFrontM(frame, pos);
+    if (depthBehind >= SUPPORT_PLACEMENT.rear.minDepthM - 1 && depthBehind <= SUPPORT_PLACEMENT.rear.maxDepthM + 1) return pos;
   }
   if (F.segments.length) {
     const q = fitAutoPosition(frame, pos, p.across, frame.distanceFromContactAxisM + depth);
@@ -2132,6 +2227,232 @@ function spreadFactorFor(structure, templates, frame) {
  * Возвращает { placed: Map nodeId -> { across, depth, echelon, level, kind, companyId, platoonId }, companies, platoons }
  * across — смещение вправо от центра (взгляд в сторону противника), м; depth — в тыл от первой линии, м.
  */
+
+const SUPPORT_PLACEMENT = DEPLOY_DATA.supportPlacement;
+
+function structureIndex(structure) {
+  const nodeOf = new Map();
+  const parentOf = new Map();
+  walkNodes(structure.root, (n, parent) => {
+    nodeOf.set(n.id, n);
+    if (parent) parentOf.set(n.id, parent.id);
+  });
+  return { nodeOf, parentOf };
+}
+
+function ancestorRole(nodeId, index, roles) {
+  let cur = index.parentOf.get(nodeId);
+  while (cur) {
+    const n = index.nodeOf.get(cur);
+    if (n && roles.includes(n.role)) return n;
+    cur = index.parentOf.get(cur);
+  }
+  return null;
+}
+
+/** Класс размещения отряда по role / unitTypeRef и роли родителя. */
+export function classifySupportUnit(unit, structure) {
+  const cfg = SUPPORT_PLACEMENT;
+  const index = structureIndex(structure);
+  const node = index.nodeOf.get(unit.structureNodeId) || unit;
+  const role = node.role || unit.structureRole;
+  const ref = node.unitTypeRef;
+  if (cfg.mortar.roles.includes(role)) {
+    const firing = (Number(node.personnel?.current) || unit.personnelCount || 0) > 0;
+    return { group: "mortar", firing, rearClass: null };
+  }
+  if (ancestorRole(unit.structureNodeId, index, cfg.mortar.batteryParentRoles)) {
+    return { group: "mortar", firing: false, rearClass: null };
+  }
+  if (cfg.uav.roles.includes(role) || ancestorRole(unit.structureNodeId, index, cfg.uav.companyRoles)) {
+    return { group: "uav", firing: false, rearClass: null };
+  }
+  const rear = cfg.rear;
+  let rearClass = rear.roles[role] || rear.unitTypeRefs[ref] || null;
+  if (!rearClass) {
+    const parentId = index.parentOf.get(unit.structureNodeId);
+    const parent = parentId ? index.nodeOf.get(parentId) : null;
+    if (parent && rear.parentRoles[parent.role]) rearClass = rear.parentRoles[parent.role];
+  }
+  if (rearClass) return { group: "rear", firing: false, rearClass };
+  return { group: "company", firing: false, rearClass: null };
+}
+
+function depthBehindFrontM(frame, pos) {
+  if (!frame.isPolyline) {
+    const l = frontLocalRight(frame, pos);
+    return l.depthM - frame.distanceFromContactAxisM;
+  }
+  const F = placementFront(frame);
+  if (!F.segments.length) {
+    const l = frontLocalRight(frame, pos);
+    return l.depthM - frame.distanceFromContactAxisM;
+  }
+  const g = pointToGrid(pos, F.strip.refZone);
+  let best = null;
+  for (const seg of F.segments) {
+    const dx = g.e - seg.a.e, dy = g.n - seg.a.n;
+    const u = Math.max(0, Math.min(seg.len, dx * seg.tx + dy * seg.ty));
+    const e = seg.a.e + seg.tx * u, n = seg.a.n + seg.ty * u;
+    const dist = Math.hypot(g.e - e, g.n - n);
+    const signed = (g.e - e) * seg.nx + (g.n - n) * seg.ny;
+    if (!best || dist < best.dist - 1e-6) best = { dist, signed };
+  }
+  return best.signed >= 0 ? best.dist : -best.dist;
+}
+
+function spreadAcross(count, spacingM) {
+  if (count <= 1) return [0];
+  const start = -((count - 1) * spacingM) / 2;
+  return Array.from({ length: count }, (_, i) => start + i * spacingM);
+}
+
+function applySupportPlacement(placed, structure) {
+  const cfg = SUPPORT_PLACEMENT;
+  const index = structureIndex(structure);
+  const items = [];
+  for (const [id, p] of placed) {
+    const node = index.nodeOf.get(id);
+    if (!node) continue;
+    const cls = classifySupportUnit({ structureNodeId: id, structureRole: node.role, personnelCount: node.personnel?.current }, structure);
+    if (cls.group === "company") continue;
+    items.push({ id, p, node, cls });
+  }
+  const mortars = items.filter((x) => x.cls.group === "mortar");
+  const firing = mortars.filter((x) => x.cls.firing).sort((a, b) => b.p.across - a.p.across || String(a.id).localeCompare(String(b.id)));
+  const mortarXs = spreadAcross(firing.length, cfg.mortar.platoonSpacingM);
+  firing.forEach((x, i) => {
+    x.p.across = mortarXs[i];
+    x.p.depth = cfg.mortar.depthM;
+    x.p.anchorAcross = null;
+    x.p.supportClass = "mortar";
+  });
+  const escorts = mortars.filter((x) => !x.cls.firing).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  escorts.forEach((x, i) => {
+    const host = firing.length ? firing[Math.min(i, firing.length - 1)] : null;
+    x.p.across = host ? host.p.across : 0;
+    x.p.depth = Math.min(cfg.mortar.depthMaxM, cfg.mortar.depthM + cfg.mortar.tubeSpacingM * 2);
+    x.p.anchorAcross = null;
+    x.p.supportClass = "mortar";
+  });
+
+  const uavs = items.filter((x) => x.cls.group === "uav").sort((a, b) => b.p.across - a.p.across || String(a.id).localeCompare(String(b.id)));
+  const uavXs = spreadAcross(uavs.length, cfg.uav.spacingTargetM);
+  uavs.forEach((x, i) => {
+    x.p.across = uavXs[i];
+    x.p.depth = cfg.uav.depthM;
+    x.p.anchorAcross = null;
+    x.p.supportClass = "uav";
+  });
+
+  const rear = items.filter((x) => x.cls.group === "rear");
+  const combat = rear.filter((x) => x.cls.rearClass !== "field_trains").sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const field = rear.filter((x) => x.cls.rearClass === "field_trains").sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const combatXs = spreadAcross(combat.length, cfg.rear.lateralSpacingM);
+  combat.forEach((x, i) => {
+    x.p.across = combatXs[i];
+    x.p.depth = x.cls.rearClass === "company_casualty" ? Math.min(cfg.rear.companyCasualtyDepthMaxM, cfg.rear.combatDepthM) : cfg.rear.combatDepthM;
+    x.p.anchorAcross = null;
+    x.p.supportClass = "rear";
+    x.p.rearClass = x.cls.rearClass;
+  });
+  const fieldXs = spreadAcross(field.length, cfg.rear.lateralSpacingM);
+  field.forEach((x, i) => {
+    x.p.across = fieldXs[i];
+    x.p.depth = cfg.rear.fieldDepthM;
+    x.p.anchorAcross = null;
+    x.p.supportClass = "rear";
+    x.p.rearClass = x.cls.rearClass;
+  });
+  return placed;
+}
+
+function tubePositionsFor(frame, unit, center) {
+  const cfg = SUPPORT_PLACEMENT.mortar;
+  const tubes = (unit.weapons || []).filter((w) => String(w.id || "").startsWith("mortar")).reduce((n, w) => n + (Number(w.count) || 0), 0);
+  if (tubes <= 0) return [];
+  const local = frontLocalRight(frame, center);
+  const depth = local.depthM - frame.distanceFromContactAxisM;
+  const xs = spreadAcross(tubes, cfg.tubeSpacingM);
+  return xs.map((dx) => {
+    const pos = frontPlacement(frame, local.rightM + dx, depth, local.rightM);
+    return { lat: r6(pos.lat), lon: r6(pos.lon) };
+  });
+}
+
+/** AO стороны — полигон её зоны развёртывания. */
+export function getSideAO(scenario, side) {
+  if (!SIDES.includes(side)) throw new RangeError("Неизвестная сторона: " + side);
+  const zone = deploymentZone(scenario, side);
+  return {
+    id: SUPPORT_PLACEMENT.ao.idPrefix + side,
+    labelRu: SUPPORT_PLACEMENT.ao.labelRu,
+    polygon: zone.polygon.map((p) => ({ lat: p.lat, lon: p.lon, ...(p.mgrs !== undefined ? { mgrs: p.mgrs } : {}) })),
+  };
+}
+
+function supportMoveCheck(scenario, side, unit, position) {
+  const structure = lookupStructure(scenario.setup.sides[side].structureId, scenario.setup);
+  const cls = classifySupportUnit(unit, structure);
+  const frame = deploymentFrame(scenario, side);
+  const depth = depthBehindFrontM(frame, position);
+  const inside = insideFrameZone(frame, position);
+  if (cls.group === "mortar" || cls.group === "uav") {
+    if (!inside) {
+      return { ok: false, reasonRu: (cls.group === "mortar" ? "Миномёты" : "Расчёты БпЛА") + " можно ставить только внутри своего AO." };
+    }
+    return { ok: true, cls, depth };
+  }
+  if (cls.group === "rear") {
+    if (depth < SUPPORT_PLACEMENT.rear.minDepthM - 1) {
+      return { ok: false, reasonRu: "Тыловое подразделение нельзя ставить впереди переднего края." };
+    }
+    if (depth > SUPPORT_PLACEMENT.rear.maxDepthM + 1) {
+      return { ok: false, reasonRu: "Тыловое подразделение нельзя ставить дальше " + Math.round(SUPPORT_PLACEMENT.rear.maxDepthM / 1000) + " км за передним краем." };
+    }
+    return { ok: true, cls, depth };
+  }
+  if (!inside) return { ok: false, reasonRu: "Позиция вне зоны развёртывания стороны." };
+  return { ok: true, cls, depth };
+}
+
+function supportWarnings(scenario, side, units) {
+  const structure = lookupStructure(scenario.setup.sides[side].structureId, scenario.setup);
+  const frame = deploymentFrame(scenario, side);
+  const cfg = SUPPORT_PLACEMENT;
+  const warnings = [];
+  const classified = units.map((u) => ({ u, cls: classifySupportUnit(u, structure), depth: depthBehindFrontM(frame, u.position), local: frontLocalRight(frame, u.position) }));
+  for (const x of classified) {
+    if (x.cls.group === "mortar" && (x.depth < cfg.mortar.depthMinM - 1 || x.depth > cfg.mortar.depthMaxM + 1)) {
+      warnings.push((x.u.shortName || x.u.id) + ": миномёты в " + Math.round(x.depth) + " м от переднего края, норма " + cfg.mortar.depthMinM + "–" + cfg.mortar.depthMaxM + " м.");
+    }
+    if (x.cls.group === "uav" && (x.depth < cfg.uav.depthMinM - 1 || x.depth > cfg.uav.depthMaxM + 1)) {
+      warnings.push((x.u.shortName || x.u.id) + ": расчёт БпЛА в " + Math.round(x.depth) + " м от переднего края, норма " + cfg.uav.depthMinM + "–" + cfg.uav.depthMaxM + " м.");
+    }
+    if (x.cls.group === "rear") {
+      const band = cfg.rear.classes[x.cls.rearClass];
+      if (band && (x.depth < band.depthMinM - 1 || x.depth > band.depthMaxM + 1)) {
+        warnings.push((x.u.shortName || x.u.id) + ": " + band.labelRu + " в " + Math.round(x.depth) + " м от переднего края, норма " + band.depthMinM + "–" + band.depthMaxM + " м.");
+      }
+    }
+  }
+  const firing = classified.filter((x) => x.cls.group === "mortar" && x.cls.firing).sort((a, b) => b.local.rightM - a.local.rightM);
+  for (let i = 0; i + 1 < firing.length; i++) {
+    const gap = Math.abs(firing[i].local.rightM - firing[i + 1].local.rightM);
+    if (gap > cfg.mortar.platoonSeparationMaxM + 1) {
+      warnings.push("Миномётные взводы " + firing[i].u.id + " и " + firing[i + 1].u.id + ": расстояние " + Math.round(gap) + " м больше " + cfg.mortar.platoonSeparationMaxM + " м.");
+    }
+  }
+  const uavs = classified.filter((x) => x.cls.group === "uav").sort((a, b) => b.local.rightM - a.local.rightM);
+  for (let i = 0; i + 1 < uavs.length; i++) {
+    const gap = distanceMeters(uavs[i].u.position, uavs[i + 1].u.position);
+    if (gap < cfg.uav.spacingMinM - 1) {
+      warnings.push("Расчёты БпЛА " + uavs[i].u.id + " и " + uavs[i + 1].u.id + ": расстояние " + Math.round(gap) + " м меньше " + cfg.uav.spacingMinM + " м.");
+    }
+  }
+  return warnings;
+}
+
 export function layoutStructure(structure, templates, params = {}) {
   const P = { ...DEPLOY_DATA.placement, ...params };
   const N = DEPLOY_DATA.norms;
@@ -2398,6 +2719,7 @@ export function layoutStructure(structure, templates, params = {}) {
     }
   }
   if (!spreading) adjustIntervals(placed, structure);
+  applySupportPlacement(placed, structure);
   return placed;
 }
 
@@ -2495,8 +2817,13 @@ export function applyDeploymentToScenario(scenario, getStructure) {
         const p = placed.get(u.structureNodeId);
         if (!p) continue;
         const frontCoords = placeRecordedUnit(scenario, side, frame, u, p);
+        const cls = classifySupportUnit(u, structure);
+        const tubes = cls.group === "mortar" && cls.firing ? tubePositionsFor(frame, u, u.position) : null;
         echelonByUnit[u.id] = {
           ...frontCoords,
+          ...(tubes && tubes.length ? { tubePositions: tubes } : {}),
+          supportGroup: cls.group,
+          ...(cls.rearClass ? { rearClass: cls.rearClass } : {}),
           echelon: p.echelon,
           platoonEchelon: p.platoonEchelon ?? (p.echelon === 2 ? 2 : 1),
           companyEchelon: p.companyEchelon ?? 1,
@@ -2506,6 +2833,7 @@ export function applyDeploymentToScenario(scenario, getStructure) {
           platoonId: p.platoonId ?? null,
         };
       }
+      separateUavByDepth(scenario, side, frame, structure, units, placed, echelonByUnit);
     };
     const search = searchPlacement(scenario, side, structure, templates, placeWith);
     const manual = setup.deployment?.[side]?.positions || {};
@@ -2513,8 +2841,8 @@ export function applyDeploymentToScenario(scenario, getStructure) {
     for (const [unitId, pos] of Object.entries(manual)) {
       const u = units.find((x) => x.id === unitId);
       if (!u) { rejected.push({ unitId, reasonRu: "Отряд не найден на этой стороне." }); continue; }
-      const chk = zoneContains(scenario, side, pos);
-      if (!chk.inside) { rejected.push({ unitId, reasonRu: "Позиция вне зоны развёртывания стороны." }); continue; }
+      const move = supportMoveCheck(scenario, side, u, pos);
+      if (!move.ok) { rejected.push({ unitId, reasonRu: move.reasonRu }); continue; }
       moveUnit(u, pos);
     }
     deployment.sides[side] = {
@@ -2591,7 +2919,8 @@ export function validateDeploymentMove(phase, side, unitId, position) {
   if (!position || !Number.isFinite(position.lat) || !Number.isFinite(position.lon)) return fail("Нужна позиция { lat, lon }.");
   const chk = zoneContains(phase.scenario, side, position);
   const local = { acrossM: r1(chk.local.acrossM), depthM: r1(chk.local.depthM) };
-  if (!chk.inside) return { ok: false, reasonRu: "Позиция вне зоны развёртывания стороны.", unitId, side, position: { lat: position.lat, lon: position.lon }, local, warnings: [], normViolations: [] };
+  const move = supportMoveCheck(phase.scenario, side, u, position);
+  if (!move.ok) return { ok: false, reasonRu: move.reasonRu, unitId, side, position: { lat: position.lat, lon: position.lon }, local, warnings: [], normViolations: [] };
   const norms = checkDeploymentNorms(phase, side, unitId, position);
   return { ok: true, reasonRu: null, unitId, side, position: { lat: r6(position.lat), lon: r6(position.lon) }, local, warnings: norms.warnings, normViolations: norms.violations };
 }
@@ -2653,8 +2982,13 @@ export function setDeploymentTemplate(phase, side, level, templateId) {
       const p = placed.get(u.structureNodeId);
       if (!p) continue;
       const frontCoords = placeRecordedUnit(next.scenario, side, frame, u, p);
+      const cls = classifySupportUnit(u, structure);
+      const tubes = cls.group === "mortar" && cls.firing ? tubePositionsFor(frame, u, u.position) : null;
       echelonByUnit[u.id] = {
         ...frontCoords,
+        ...(tubes && tubes.length ? { tubePositions: tubes } : {}),
+        supportGroup: cls.group,
+        ...(cls.rearClass ? { rearClass: cls.rearClass } : {}),
         echelon: p.echelon,
         platoonEchelon: p.platoonEchelon ?? (p.echelon === 2 ? 2 : 1),
         companyEchelon: p.companyEchelon ?? 1,
@@ -2664,6 +2998,7 @@ export function setDeploymentTemplate(phase, side, level, templateId) {
         platoonId: p.platoonId ?? null,
       };
     }
+    separateUavByDepth(next.scenario, side, frame, structure, sideUnits, placed, echelonByUnit);
   };
   const search = searchPlacement(next.scenario, side, structure, templates, placeWith);
   if (!next.scenario.deployment) next.scenario.deployment = { schema: SANDBOX_DEPLOYMENT_SCHEMA, sides: {} };
@@ -2883,7 +3218,10 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
   const add = (code, unitIds, reasonRu, valueM, limitM) => violations.push({ code, unitIds, reasonRu, ...(valueM !== undefined ? { valueM: r1(valueM) } : {}), ...(limitM !== undefined ? { limitM } : {}) });
   for (const u of units) {
     if (u.position && !insideFrameZone(frame, u.position)) {
-      add("outside_deployment_zone", [u.id], (u.shortName || u.id) + ": позиция вне зоны развёртывания стороны.");
+      const cls = classifySupportUnit(u, structure);
+      const depth = depthBehindFrontM(frame, u.position);
+      const rearAllowed = cls.group === "rear" && depth >= SUPPORT_PLACEMENT.rear.minDepthM - 1 && depth <= SUPPORT_PLACEMENT.rear.maxDepthM + 1;
+      if (!rearAllowed) add("outside_deployment_zone", [u.id], (u.shortName || u.id) + ": позиция вне зоны развёртывания стороны.");
     }
   }
   if (!squads.length) return { ok: violations.length === 0, violations, checks: { observation, cover } };
@@ -2894,7 +3232,9 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
   if (bnFront > N.battalion.frontageMaxM + 1) add("battalion_frontage", squads.map((u) => u.id), "Фронт батальона " + Math.round(bnFront) + " м больше " + N.battalion.frontageMaxM + " м.", bnFront, N.battalion.frontageMaxM);
   for (const u of units) {
     const d = loc.get(u.id).depthM - frontDepth;
-    if (d > N.battalion.depthMaxM + 1) add("battalion_depth", [u.id], (u.shortName || u.id) + ": глубина " + Math.round(d) + " м от передовых отделений больше " + N.battalion.depthMaxM + " м.", d, N.battalion.depthMaxM);
+    const cls = classifySupportUnit(u, structure);
+    const depthLimit = cls.group === "rear" ? SUPPORT_PLACEMENT.rear.maxDepthM : cls.group === "uav" ? SUPPORT_PLACEMENT.uav.depthMaxM : N.battalion.depthMaxM;
+    if (d > depthLimit + 1) add("battalion_depth", [u.id], (u.shortName || u.id) + ": глубина " + Math.round(d) + " м от передовых отделений больше " + depthLimit + " м.", d, depthLimit);
   }
 
   // Группы: роты и взводы.
@@ -3095,7 +3435,8 @@ export function checkDeploymentNorms(phase, side, unitId, position) {
     : u));
   const res = evaluateDeploymentNorms(phase.scenario, side, units);
   const mine = res.violations.filter((v) => v.unitIds.includes(unitId));
-  return { warnings: mine.map((v) => v.reasonRu), violations: mine };
+  const extra = supportWarnings(phase.scenario, side, units).filter((w) => w.includes(unitId) || units.some((u) => u.id === unitId && w.includes(u.shortName || u.id)));
+  return { warnings: [...mine.map((v) => v.reasonRu), ...extra], violations: mine };
 }
 
 function candidateParams() {
@@ -3168,6 +3509,63 @@ function knownPlacementCoordinate(scenario, side, frame, u) {
   }
   if (!c || c.lat !== u.position.lat || c.lon !== u.position.lon) return null;
   return { rightM: c.rightM, depthM: c.depthM };
+}
+
+
+function uavAdjacentMin(units) {
+  let min = Infinity;
+  for (let i = 0; i + 1 < units.length; i++) min = Math.min(min, distanceMeters(units[i].position, units[i + 1].position));
+  return min;
+}
+
+/** Если излом сжимает интервал расчётов БпЛА, разнести их по глубине внутри 1,5–4 км. */
+function separateUavByDepth(scenario, side, frame, structure, units, placed, echelonByUnit) {
+  const cfg = SUPPORT_PLACEMENT.uav;
+  const list = units.filter((u) => {
+    const p = placed.get(u.structureNodeId);
+    return p && p.supportClass === "uav";
+  }).sort((a, b) => placed.get(b.structureNodeId).across - placed.get(a.structureNodeId).across || String(a.id).localeCompare(String(b.id)));
+  if (list.length < 2 || uavAdjacentMin(list) >= cfg.spacingMinM - 1) return;
+  const patterns = [];
+  const lo = cfg.depthMinM, hi = cfg.depthMaxM, mid = cfg.depthM;
+  for (let delta = 200; delta <= hi - lo; delta += 100) {
+    const a = Math.max(lo, mid - delta / 2), b = Math.min(hi, mid + delta / 2);
+    patterns.push(list.map((_, i) => (i % 2 === 0 ? a : b)));
+    patterns.push(list.map((_, i) => (i % 2 === 0 ? b : a)));
+  }
+  let best = null;
+  for (const depths of patterns) {
+    const saved = list.map((u) => ({ u, pos: { ...u.position }, depth: placed.get(u.structureNodeId).depth }));
+    let inside = true;
+    list.forEach((u, i) => {
+      const p = placed.get(u.structureNodeId);
+      p.depth = depths[i];
+      const pos = placeSpreadUnit(frame, p);
+      if (!insideFrameZone(frame, pos)) inside = false;
+      moveUnit(u, pos);
+    });
+    const score = uavAdjacentMin(list);
+    const better = !best
+      || (score >= cfg.spacingMinM - 1 && best.score < cfg.spacingMinM - 1)
+      || (score >= cfg.spacingMinM - 1 && best.score >= cfg.spacingMinM - 1 && Math.abs(score - cfg.spacingTargetM) < Math.abs(best.score - cfg.spacingTargetM) - 1e-6)
+      || (score < cfg.spacingMinM - 1 && best.score < cfg.spacingMinM - 1 && score > best.score + 1e-6);
+    if (inside && better) {
+      best = { score, depths: depths.slice(), positions: list.map((u) => ({ lat: u.position.lat, lon: u.position.lon })) };
+    }
+    saved.forEach((s) => {
+      placed.get(s.u.structureNodeId).depth = s.depth;
+      moveUnit(s.u, s.pos);
+    });
+    if (best && best.score >= cfg.spacingMinM - 1 && best.score <= cfg.spacingTargetM + 200) break;
+  }
+  if (!best || best.score <= uavAdjacentMin(list) + 1) return;
+  list.forEach((u, i) => {
+    const p = placed.get(u.structureNodeId);
+    p.depth = best.depths[i];
+    moveUnit(u, best.positions[i]);
+    const prev = echelonByUnit[u.id] || {};
+    echelonByUnit[u.id] = { ...prev, frontCoords: [r1(p.across), r1(frame.distanceFromContactAxisM + p.depth), u.position.lat, u.position.lon] };
+  });
 }
 
 function placeRecordedUnit(scenario, side, frame, u, p) {

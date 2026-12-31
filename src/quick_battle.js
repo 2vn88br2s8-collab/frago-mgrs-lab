@@ -2712,6 +2712,8 @@ export {
   DEFAULT_TERRAIN_COVERAGE_BOUNDS,
   getSandboxReliefRequest,
   buildSandboxRoadSegments,
+  getSideAO,
+  classifySupportUnit,
 } from "./sandbox_deployment.js";
 
 /**
