@@ -70,6 +70,15 @@ export function createContactAxisUI(opts = {}) {
   const messages = el(doc, "div", "");
   messages.setAttribute("data-axis", "messages");
   body.appendChild(messages);
+
+  const onlineLabel = el(doc, "label", "axis-online-toggle");
+  const onlineInput = el(doc, "input", "");
+  onlineInput.type = "checkbox";
+  onlineInput.checked = true;
+  onlineInput.setAttribute("data-axis", "online-terrain");
+  onlineLabel.appendChild(onlineInput);
+  onlineLabel.appendChild(doc.createTextNode("Загружать рельеф и дороги онлайн"));
+  body.appendChild(onlineLabel);
   panel.appendChild(body);
 
   const footer = el(doc, "div", "axis-footer");
@@ -146,12 +155,13 @@ export function createContactAxisUI(opts = {}) {
   confirmMini.addEventListener("click", () => { if (!confirmMini.disabled) onConfirm(); });
 
   return {
-    open(model) { openState = true; collapsed = false; render(model); sync(); },
+    open(model) { openState = true; collapsed = false; onlineInput.checked = true; render(model); sync(); },
     update(model) { if (openState) render(model); },
     collapse() { if (openState) { collapsed = true; sync(); onCollapseChange(true); } },
     expand() { if (openState) { collapsed = false; sync(); } },
     close() { openState = false; collapsed = false; sync(); },
     isOpen: () => openState,
     isCollapsed: () => collapsed,
+    isOnlineTerrainEnabled: () => onlineInput.checked !== false,
   };
 }

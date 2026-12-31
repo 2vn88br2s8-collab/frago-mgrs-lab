@@ -891,3 +891,28 @@ export function getProviderFetcher(providerId) {
 export function clearTerrainProviderCache() {
   return defaultRegistry().clearCache();
 }
+
+// ------------------------------------------------------------------ онлайн-рельеф и дороги района боя
+export {
+  BATTLE_TERRAIN_CONTRACT_VERSION,
+  BATTLE_TERRAIN_LABELS_RU,
+  ByteCapExceededError,
+  setDemCropFetcher,
+  getDemCropFetcherInfo,
+  setRoadAreaFetcher,
+  buildDemCropUrl,
+  buildOverpassRoadQuery,
+  stripOsmRoadPayloadTags,
+  loadBattleTerrain,
+  createBattleTerrainEnv,
+  decodePng,
+  terrariumElevationM,
+  chooseTerrariumZoom,
+  planTerrariumTiles,
+  fetchTerrariumDemCrop,
+  BATTLE_TERRAIN_REQUEST_FORMAT,
+  BATTLE_TERRAIN_CHANGED_WARNING_RU,
+  BATTLE_TERRAIN_FALLBACK_LABEL_RU,
+  serializeBattleTerrainRequest,
+  restoreBattleTerrain,
+} from "./battle_terrain_online.js";

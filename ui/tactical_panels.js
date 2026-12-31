@@ -1,3 +1,5 @@
+import { stripOnlineTerrainFromSaveJson } from "../src/save_compact.js";
+import SANDBOX_SAVE_DATA from "../data/sandbox_save.json" with { type: "json" };
 // ui/tactical_panels.js — UI Блока 9 (9.1–9.6) и Блока 10 (10.2–10.4, 10.6):
 // панель «Слои» (тактические слои, все выключены по умолчанию), справка по точке карты по клику / long-press,
 // «Состав сил (OOB)», разбор причин отказа огня, ручное «Сохранить бой» + 2D-повтор без тумана войны,
@@ -826,6 +828,7 @@ export function mountTacticalPanels(deps) {
     fireVectors: "<svg viewBox='0 0 24 24'><path d='M5 19 19 5'/><path d='M11 5h8v8'/></svg>",
     commsNet: "<svg viewBox='0 0 24 24'><circle cx='12' cy='5' r='2'/><circle cx='5' cy='19' r='2'/><circle cx='19' cy='19' r='2'/><path d='M12 7v4M12 11 6 17M12 11l6 6'/></svg>",
     cbr: "<svg viewBox='0 0 24 24'><path d='M4 18a8 8 0 0 1 16 0'/><path d='M12 18 17 9'/><circle cx='12' cy='18' r='1.5'/></svg>",
+    battleRoads: "<svg viewBox='0 0 24 24'><path d='M8 3 4 21M16 3l4 18'/><path d='M12 4v3M12 10v3M12 16v3'/></svg>",
     ruler: "<svg viewBox='0 0 24 24'><path d='M4 16 16 4l4 4L8 20z'/><path d='M8 12l2 2M11 9l2 2M14 6l2 2'/></svg>",
     b3d: "<svg viewBox='0 0 24 24'><path d='M12 3 4 7.5v9L12 21l8-4.5v-9z'/><path d='M4 7.5 12 12l8-4.5M12 12v9'/></svg>",
     topo: "<svg viewBox='0 0 24 24'><path d='M3 7c3-3 6 3 9 0s6 3 9 0'/><path d='M3 12c3-3 6 3 9 0s6 3 9 0'/><path d='M3 17c3-3 6 3 9 0s6 3 9 0'/></svg>",
@@ -859,7 +862,7 @@ export function mountTacticalPanels(deps) {
       ["osm", "osm", "OSM", "OpenStreetMap"],
     ].map(([id, icon, cap, full]) => folderTile(`data-tp-basemap="${id}" aria-label="${escHtml(full)}"`, FOLDER_ICONS[icon], cap, curBase === id)).join("");
     const mapTiles = [
-      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"],
+      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"],
     ].map(([key, cap]) => {
       const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
       return folderTile(`data-layer-key="${key}"`, FOLDER_ICONS[key], cap, on);
@@ -912,7 +915,7 @@ export function mountTacticalPanels(deps) {
       body.querySelector("[data-tp-buildings3d]")?.setAttribute("aria-pressed", String(b3dNow));
       body.querySelectorAll("[data-layer-key]").forEach((b) => {
         const key = b.dataset.layerKey;
-        if (!["mgrsGrid", "soil", "fow", "units", "routes"].includes(key)) return;
+        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads"].includes(key)) return;
         const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
         b.setAttribute("aria-pressed", String(on));
       });
@@ -941,7 +944,7 @@ export function mountTacticalPanels(deps) {
     });
     body.querySelectorAll("[data-layer-key]").forEach((btn) => {
       const key = btn.dataset.layerKey;
-      if (!["mgrsGrid", "soil", "fow", "units", "routes"].includes(key)) return;
+      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads"].includes(key)) return;
       btn.addEventListener("click", () => {
         if (key === "fow") {
           if (typeof deps.setFowEnabled === "function") deps.setFowEnabled(!state.fowEnabled);
@@ -1066,24 +1069,89 @@ export function mountTacticalPanels(deps) {
     try {
       const store = deps.getHistoryStore?.();
       const rec = createManualBattleRecording(store || state, { titleRu: "Бой: " + (state.scenarioName || "Гостомель · AO") });
-      savedRecording = rec;
-      const json = serializeBattleRecording(rec);
-      try { deps.getStorage?.()?.setItem(BATTLE_RECORDING_STORAGE_KEY, json); } catch { /* хранилище недоступно */ }
+      const json = stripOnlineTerrainFromSaveJson(serializeBattleRecording(rec));
+      savedRecording = loadBattleRecording(json);
       const msg = describeRecordingRu(rec);
       addLog("система", msg + ". Автосохранение не используется — только ручное сохранение.");
       showFlash(msg);
-      return rec;
+      writeBattleRecording(json).then((ok) => {
+        if (!ok) showFlash("Не удалось сохранить бой: хранилище браузера недоступно");
+      }, () => showFlash("Не удалось сохранить бой: хранилище браузера недоступно"));
+      return savedRecording;
     } catch (err) {
       showFlash("Не удалось сохранить бой: " + (err?.message || "ошибка"));
       return null;
     }
   }
 
+  function openRecordingDb() {
+    return new Promise((resolve) => {
+      let idb = null;
+      try { idb = typeof indexedDB !== "undefined" ? indexedDB : null; } catch { idb = null; }
+      if (!idb || typeof idb.open !== "function") { resolve(null); return; }
+      let req;
+      try { req = idb.open((SANDBOX_SAVE_DATA.autosave && SANDBOX_SAVE_DATA.autosave.dbName) || "frago_mgrs_autosave_v1", Number(SANDBOX_SAVE_DATA.autosave && SANDBOX_SAVE_DATA.autosave.dbVersion) || 1); } catch { resolve(null); return; }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("current")) db.createObjectStore("current");
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    });
+  }
+
+  async function writeBattleRecording(json) {
+    const db = await openRecordingDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("current", "readwrite");
+        tx.objectStore("current").put({ format: "battle-recording-idb-v1", json }, "battle_recording");
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  async function readBattleRecording() {
+    const db = await openRecordingDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("current", "readonly");
+        const req = tx.objectStore("current").get("battle_recording");
+        req.onsuccess = () => resolve(req.result && typeof req.result.json === "string" ? req.result.json : null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
   function loadSavedRecording() {
+    return savedRecording;
+  }
+
+  async function loadSavedRecordingAsync() {
     if (savedRecording) return savedRecording;
     try {
-      const json = deps.getStorage?.()?.getItem(BATTLE_RECORDING_STORAGE_KEY);
-      if (json) { savedRecording = loadBattleRecording(json); return savedRecording; }
+      const json = await readBattleRecording();
+      if (json) { savedRecording = loadBattleRecording(stripOnlineTerrainFromSaveJson(json)); return savedRecording; }
+    } catch { /* повреждённая запись — игнорируем */ }
+    // Старое сохранение в localStorage читается один раз и переносится без данных местности.
+    try {
+      const legacy = deps.getStorage?.()?.getItem(BATTLE_RECORDING_STORAGE_KEY);
+      if (legacy) {
+        const clean = stripOnlineTerrainFromSaveJson(legacy);
+        savedRecording = loadBattleRecording(clean);
+        writeBattleRecording(clean);
+        try { deps.getStorage?.()?.removeItem(BATTLE_RECORDING_STORAGE_KEY); } catch {}
+        return savedRecording;
+      }
     } catch { /* повреждённая запись — игнорируем */ }
     return null;
   }
@@ -1139,6 +1207,23 @@ export function mountTacticalPanels(deps) {
   }
 
   function startReplay() {
+    if (replay) exitReplay();
+    const st = deps.state || state;
+    const needsTerrain = typeof deps.prepareReplayTerrain === "function" && Boolean(st && st.terrainRequest);
+    // Без сохранённой записи в памяти и без местности боя повтор открывается сразу, синхронно, как раньше.
+    if (!savedRecording || needsTerrain) {
+      return (async () => {
+        await loadSavedRecordingAsync();
+        if (needsTerrain) {
+          try { await deps.prepareReplayTerrain(); } catch (_) { /* повтор запускается и на локальных данных */ }
+        }
+        return startReplayNow();
+      })();
+    }
+    return startReplayNow();
+  }
+
+  function startReplayNow() {
     if (replay) exitReplay();
     let src;
     try { src = replaySourceRecording(); } catch (err) { showFlash("Повтор недоступен: " + (err?.message || "нет записи")); return null; }

@@ -162,6 +162,8 @@ await (async () => {
     };
     await send("Page.enable");
     await send("Runtime.enable");
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: "(() => { const native = window.fetch.bind(window); window.__BT_BLOCKED__ = []; window.fetch = function(input, init) { const url = String(input && input.url ? input.url : input); let abs = null; try { abs = new URL(url, location.href); } catch {} if (!abs || abs.origin === location.origin || url.startsWith('data:') || url.startsWith('blob:')) return native(input, init); window.__BT_BLOCKED__.push(url); return Promise.reject(new Error('blocked external fetch')); }; })();" });
+
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     await send("Page.navigate", { url: baseUrl });
     for (let i = 0; i < 60; i++) { await sleep(150); if (await evalJs("Boolean(window.__MGRS_APP__)")) break; }

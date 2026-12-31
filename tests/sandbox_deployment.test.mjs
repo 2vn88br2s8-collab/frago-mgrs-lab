@@ -46,7 +46,13 @@ test("1. По умолчанию первая линия каждой сторо
   const zf = sc.units.filter((u) => u.side === "zsu").reduce((a, u) => (distToAxisM(sc, u.position) < distToAxisM(sc, a.position) ? u : a));
   const rf = sc.units.filter((u) => u.side === "rf").reduce((a, u) => (distToAxisM(sc, u.position) < distToAxisM(sc, a.position) ? u : a));
   assert.notEqual(sideOfAxis(sc, zf.position), sideOfAxis(sc, rf.position), "стороны по разные стороны оси");
-  const gap = distanceMeters(zf.position, rf.position);
+  // Расстояние между ближайшими отрядами первых линий, независимо от их ширины.
+  const lineOf = (side) => {
+    const front = firstLine(sc, side);
+    return sc.units.filter((u) => u.side === side && distToAxisM(sc, u.position) <= front + 50);
+  };
+  let gap = Infinity;
+  for (const a of lineOf("zsu")) for (const b of lineOf("rf")) gap = Math.min(gap, distanceMeters(a.position, b.position));
   assert.ok(Math.abs(gap - 6000) <= 150, "разрыв " + gap);
   // Прежняя «дистанция начала» больше не сближает стороны.
   const sc2 = build(Q.createDefaultSandboxSetup({ startDistance: "in_contact" }));

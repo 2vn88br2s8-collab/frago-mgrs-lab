@@ -1,0 +1,59 @@
+/* Статус предзагрузки рельефа района боя: тёмная плашка без размытия. */
+.bt-status {
+  position: fixed;
+  left: 8px;
+  top: calc(env(safe-area-inset-top, 0px) + 176px);
+  z-index: 58;
+  width: min(268px, calc(100vw - 16px));
+  box-sizing: border-box;
+  padding: 6px 8px 7px;
+  border-radius: 10px;
+  border: 1px solid #2a3544;
+  background: rgba(14, 19, 27, 0.94);
+  color: #e6edf3;
+  font: 500 11.5px/1.3 system-ui, -apple-system, sans-serif;
+  pointer-events: auto;
+}
+.bt-status[hidden] { display: none !important; }
+.bt-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.bt-status-title { font-weight: 700; font-size: 12px; }
+.bt-status-cancel {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid #3c4b60;
+  background: rgba(38, 49, 64, 0.96);
+  color: #e6edf3;
+  font: 600 11.5px system-ui, sans-serif;
+  cursor: pointer;
+}
+.bt-status-cancel[hidden] { display: none !important; }
+.bt-status-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  column-gap: 6px;
+  align-items: baseline;
+}
+.bt-status-name { color: #9aa7b5; min-width: 48px; }
+.bt-status-state { font-weight: 700; }
+.bt-status-row[data-bt-state="loading"] .bt-status-state { color: #f5b942; }
+.bt-status-row[data-bt-state="loaded"] .bt-status-state { color: #3ecf8e; }
+.bt-status-row[data-bt-state="cache"] .bt-status-state { color: #38bdf8; }
+.bt-status-row[data-bt-state="fallback"] .bt-status-state { color: #f5b942; }
+.bt-status-size { color: #cbd5e1; text-align: right; white-space: nowrap; }
+.bt-status-label {
+  grid-column: 2 / 4;
+  color: #9aa7b5;
+  font-size: 10.5px;
+}
+.bt-status-label:empty { display: none; }
+.bt-status-note { margin-top: 3px; color: #fde68a; }
+@media (min-width: 900px) {
+  .bt-status { left: 392px; top: 88px; }
+}

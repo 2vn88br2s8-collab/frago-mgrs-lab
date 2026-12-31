@@ -8,7 +8,7 @@ import * as PU from "../ui/poligon_ui.js";
 import { mountMenuMdmpUI } from "../ui/mgrs_menu_mdmp.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
 import { createDefaultSandboxSetup, applySandboxScenarioToState, listSandboxStructures } from "../src/quick_battle.js";
-import { evaluateSandboxVictory } from "../src/victory.js";
+import { evaluateSandboxVictory, getVictoryStatusForSide } from "../src/victory.js";
 import { createGameState } from "../src/turn_engine.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -210,6 +210,25 @@ test("8. Итог боя: без результата ничего не пока
   eq(PU.sandboxVictoryBannerText(onlyConditions), null, "state.sandboxVictory не источник итога «Полигона»");
   const injected = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: "draw", result: "sandbox_deadline", reasonRu: "Срок истёк.", turn: 20 } };
   eq(PU.sandboxVictoryBannerText(injected), null, "sandboxVictoryResult сам по себе не источник итога");
+  for (const task of ["defense", "attack"]) {
+    const drawSetup = createDefaultSandboxSetup({ seed: 11 });
+    drawSetup.sides.zsu.task = { type: task };
+    drawSetup.sides.rf.task = { type: task };
+    const drawScenario = buildSandboxScenarioWithPersonnel(drawSetup);
+    const drawState = createGameState({ units: drawScenario.units, seed: 11 });
+    applySandboxScenarioToState(drawState, drawScenario);
+    drawState.turn = drawState.maxTurns;
+    for (const side of ["zsu", "rf"]) {
+      const vs = getVictoryStatusForSide(drawState, side);
+      assert(vs.status === "finished" && vs.result && vs.result.winner === "draw", "движок даёт ничью для " + side + ": " + JSON.stringify(vs.result));
+      const view = { ...drawState, playerSide: side };
+      const banner = PU.sandboxVictoryBannerText(view);
+      assert(banner && banner.startsWith("Ничья"), "баннер ничьей для " + side + ": " + banner);
+      assert(banner.includes(vs.result.reasonRu), "баннер ничьей содержит причину движка для " + side + ": " + banner);
+      const aar = PU.sandboxVictoryAarHtml(view);
+      assert(aar.includes("Ничья") && aar.includes(vs.result.reasonRu), "разбор боя показывает ничью для " + side + ": " + aar);
+    }
+  }
   const progress = { ...st, sandboxVictoryResult: { status: "in_progress", result: null } };
   eq(PU.sandboxVictoryBannerText(progress), null, "незавершённый бой без итога");
 
@@ -346,6 +365,21 @@ test("10a. Ничья движка (winnerSide null, result draw) показыв
   eq(PU.sandboxVictoryBannerText(early), null, "до завершения итога нет");
   const injected = { ...st, turn: 1, sandboxVictoryResult: { status: "finished", winnerSide: "zsu", result: "win", turn: 20 } };
   eq(PU.sandboxVictoryBannerText(injected), null, "сохранённый sandboxVictoryResult не подменяет getVictoryStatusForSide");
+  const drawSetup = createDefaultSandboxSetup({ seed: 11 });
+  drawSetup.sides.zsu.task = { type: "defense" };
+  drawSetup.sides.rf.task = { type: "defense" };
+  const drawScenario = buildSandboxScenarioWithPersonnel(drawSetup);
+  const drawState = createGameState({ units: drawScenario.units, seed: 11 });
+  applySandboxScenarioToState(drawState, drawScenario);
+  drawState.turn = drawState.maxTurns;
+  for (const side of ["zsu", "rf"]) {
+    const vs = getVictoryStatusForSide({ ...drawState, playerSide: side }, side);
+    assert(vs.result && vs.result.winner === "draw", "ничья движка для " + side);
+    const view = { ...drawState, playerSide: side };
+    const banner = PU.sandboxVictoryBannerText(view);
+    eq(banner, "Ничья · " + vs.result.reasonRu, "баннер ничьей движка для " + side);
+    assert(PU.sandboxVictoryAarHtml(view).includes(banner), "разбор боя показывает ничью движка для " + side);
+  }
 });
 
 test("11. Гигиена изменённых файлов", () => {

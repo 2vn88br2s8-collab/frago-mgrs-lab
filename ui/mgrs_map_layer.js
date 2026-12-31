@@ -533,6 +533,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     los: true,
     sensors: true,
     engineering: true,
+    battleRoads: true,
     ...(opts.layerFlags || {}),
   };
 
@@ -3082,6 +3083,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawDeploymentOverlay();
     drawContactAxisOverlay();
     drawPoligonObjectiveOverlay();
+    drawBattleRoadsLayer();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
       symbolsLayer.renderSymbols(ctx, visibleUnitsOf(lastState), getViewport(), {
@@ -3358,6 +3360,30 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
 
   let poligonObjectiveOverlay = null;
+  let battleRoadsOverlay = null;
+
+  /** Тонкий слой загруженных дорог района боя (сегменты { points: [{ lat, lon }] }). */
+  function drawBattleRoadsLayer() {
+    if (layerFlags.battleRoads === false || !Array.isArray(battleRoadsOverlay) || !battleRoadsOverlay.length) return;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.setLineDash([]);
+    for (const seg of battleRoadsOverlay) {
+      const pts = seg && Array.isArray(seg.points) ? seg.points : [];
+      if (pts.length < 2) continue;
+      ctx.beginPath();
+      pts.forEach((pt, i) => {
+        const p = worldToScreen(pt.lat, pt.lon);
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      });
+      const paved = seg.surface === "asphalt";
+      ctx.lineWidth = paved ? 1.6 : 1.1;
+      ctx.strokeStyle = paved ? "rgba(251, 146, 60, 0.85)" : "rgba(253, 186, 116, 0.7)";
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
 
   function drawPoligonObjectiveOverlay() {
     if (!poligonObjectiveOverlay) return;
@@ -3820,6 +3846,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
       poligonObjectiveOverlay = next && typeof next === "object" ? next : null;
     },
     getPoligonObjectiveOverlay() { return poligonObjectiveOverlay; },
+    setBattleRoadsOverlay(segments) {
+      battleRoadsOverlay = Array.isArray(segments) ? segments : null;
+    },
+    getBattleRoadsOverlay() { return battleRoadsOverlay; },
     setDeploymentOverlay(next) {
       deploymentOverlay = next && typeof next === "object" ? next : null;
       render(lastState);

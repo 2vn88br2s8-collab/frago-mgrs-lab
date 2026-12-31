@@ -69,6 +69,14 @@
     "companySecondEchelonDepthM": 600,
     "battalionSecondEchelonDepthM": 850,
     "companyCpDepthM": 300,
+    "spread": {
+      "supportWidthFraction": 0.8,
+      "iterations": 12,
+      "fitSteps": 20,
+      "collinearToleranceRad": 0.0001,
+      "tag": "допущение",
+      "rationaleRu": "Роты первого эшелона распределяются по переднему краю с расширением взводов и интервалов до пределов норм. Обеспечение занимает 80 % ширины боевых порядков в тылу. Остальные значения задают точность расчёта и число вариантов перебора."
+    },
     "search": {
       "frontStepM": 50,
       "depthStepM": 50,
