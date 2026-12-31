@@ -310,6 +310,281 @@ const SLOPE_OK_FLAT = Object.freeze({ ok: true, factor: 1 });
 const SLOPE_FAIL = Object.freeze({ ok: false });
 const EMPTY_ARR = Object.freeze([]);
 
+// ------------------------------------------------------------------ кэш индекса дорог (WeakMap по массиву roadSegments)
+
+const roadIndexCache = new WeakMap();
+const roadFactorCache = new Map();
+const MAX_ROAD_FACTOR_CACHE = 256;
+const MAX_ROAD_ZONES = 4;
+
+function pointSegDistSqXY(px, py, s) {
+  const l2 = s.lenSq;
+  let t = l2 > 0 ? ((px - s.ax) * s.dx + (py - s.ay) * s.dy) / l2 : 0;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  const ex = px - (s.ax + t * s.dx);
+  const ey = py - (s.ay + t * s.dy);
+  return ex * ex + ey * ey;
+}
+
+function pointSegDistSqPts(px, py, ax, ay, bx, by) {
+  const dx = bx - ax; const dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  let t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  const ex = px - (ax + t * dx);
+  const ey = py - (ay + t * dy);
+  return ex * ex + ey * ey;
+}
+
+function segsIntersectXY(ax, ay, bx, by, cx, cy, dx, dy) {
+  const o1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+  const o2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
+  const o3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
+  const o4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
+  if (((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS)) && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))) return true;
+  if (Math.abs(o1) <= EPS && Math.min(ax, bx) - EPS <= cx && cx <= Math.max(ax, bx) + EPS && Math.min(ay, by) - EPS <= cy && cy <= Math.max(ay, by) + EPS) return true;
+  if (Math.abs(o2) <= EPS && Math.min(ax, bx) - EPS <= dx && dx <= Math.max(ax, bx) + EPS && Math.min(ay, by) - EPS <= dy && dy <= Math.max(ay, by) + EPS) return true;
+  if (Math.abs(o3) <= EPS && Math.min(cx, dx) - EPS <= ax && ax <= Math.max(cx, dx) + EPS && Math.min(cy, dy) - EPS <= ay && ay <= Math.max(cy, dy) + EPS) return true;
+  if (Math.abs(o4) <= EPS && Math.min(cx, dx) - EPS <= bx && bx <= Math.max(cx, dx) + EPS && Math.min(cy, dy) - EPS <= by && by <= Math.max(cy, dy) + EPS) return true;
+  return false;
+}
+
+function segSegDistSqXY(ax, ay, bx, by, s) {
+  if (segsIntersectXY(ax, ay, bx, by, s.ax, s.ay, s.bx, s.by)) return 0;
+  let d = pointSegDistSqXY(ax, ay, s);
+  const d2 = pointSegDistSqXY(bx, by, s);
+  if (d2 < d) d = d2;
+  const d3 = pointSegDistSqPts(s.ax, s.ay, ax, ay, bx, by);
+  if (d3 < d) d = d3;
+  const d4 = pointSegDistSqPts(s.bx, s.by, ax, ay, bx, by);
+  if (d4 < d) d = d4;
+  return d;
+}
+
+// Точный интервал t in [0, 1] пересечения отрезка (ax,ay)->(ax+edx,ay+edy) с капсулой дороги s.
+// Результат записывается в out[0]=t0, out[1]=t1; возвращает true, если интервал непуст.
+function segmentCapsuleInterval(ax, ay, edx, edy, eLenSq, s, out) {
+  let lo = 2;
+  let hi = -1;
+  const r = s.hwEps;
+  const rSq = s.hwEpsSq;
+  // 1. Круг в начале сегмента дороги (s.ax, s.ay)
+  const w1x = ax - s.ax; const w1y = ay - s.ay;
+  const b1 = w1x * edx + w1y * edy;
+  const c1 = w1x * w1x + w1y * w1y - rSq;
+  const disc1 = b1 * b1 - eLenSq * c1;
+  if (disc1 >= 0 && eLenSq > 1e-18) {
+    const sd = Math.sqrt(disc1);
+    let t0 = (-b1 - sd) / eLenSq;
+    let t1 = (-b1 + sd) / eLenSq;
+    if (t0 < 0) t0 = 0;
+    if (t1 > 1) t1 = 1;
+    if (t1 >= t0) { lo = t0; hi = t1; }
+  }
+  // 2. Круг в конце сегмента дороги (s.bx, s.by)
+  const w2x = ax - s.bx; const w2y = ay - s.by;
+  const b2 = w2x * edx + w2y * edy;
+  const c2 = w2x * w2x + w2y * w2y - rSq;
+  const disc2 = b2 * b2 - eLenSq * c2;
+  if (disc2 >= 0 && eLenSq > 1e-18) {
+    const sd = Math.sqrt(disc2);
+    let t0 = (-b2 - sd) / eLenSq;
+    let t1 = (-b2 + sd) / eLenSq;
+    if (t0 < 0) t0 = 0;
+    if (t1 > 1) t1 = 1;
+    if (t1 >= t0) {
+      if (t0 < lo) lo = t0;
+      if (t1 > hi) hi = t1;
+    }
+  }
+  // 3. Прямоугольник вдоль сегмента дороги
+  if (s.uLen > 1e-12) {
+    let rt0 = 0; let rt1 = 1;
+    const along0 = w1x * s.tx + w1y * s.ty;
+    const alongD = edx * s.tx + edy * s.ty;
+    if (Math.abs(alongD) < 1e-15) {
+      if (along0 < 0 || along0 > s.uLen) rt1 = -1;
+    } else {
+      let ta = -along0 / alongD;
+      let tb = (s.uLen - along0) / alongD;
+      if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+      if (ta > rt0) rt0 = ta;
+      if (tb < rt1) rt1 = tb;
+    }
+    if (rt1 >= rt0) {
+      const perp0 = w1x * s.nx + w1y * s.ny;
+      const perpD = edx * s.nx + edy * s.ny;
+      if (Math.abs(perpD) < 1e-15) {
+        if (perp0 < -r || perp0 > r) rt1 = -1;
+      } else {
+        let ta = (-r - perp0) / perpD;
+        let tb = (r - perp0) / perpD;
+        if (ta > tb) { const tmp = ta; ta = tb; tb = tmp; }
+        if (ta > rt0) rt0 = ta;
+        if (tb < rt1) rt1 = tb;
+      }
+    }
+    if (rt1 >= rt0) {
+      if (rt0 < lo) lo = rt0;
+      if (rt1 > hi) hi = rt1;
+    }
+  }
+  if (hi > lo) {
+    out[0] = lo;
+    out[1] = hi;
+    return true;
+  }
+  return false;
+}
+
+function buildRoadIndex(roadSegments, zone, hemisphere) {
+  const toUtmXY = toLocalFactory({ zone, hemisphere, eastingM: 0, northingM: 0 });
+  const segs = [];
+  const surfaceSet = new Set();
+  let allMinX = Infinity, allMaxX = -Infinity, allMinY = Infinity, allMaxY = -Infinity;
+  for (let ri = 0; ri < roadSegments.length; ri++) {
+    const rs = roadSegments[ri];
+    if (!rs) continue;
+    let line = null;
+    try {
+      const pts = rs.points ?? rs.line ?? rs.polyline ?? (rs.from && rs.to ? [rs.from, rs.to] : null);
+      if (Array.isArray(pts) && pts.length >= 2) line = convertPtsToLocal(pts, toUtmXY);
+    } catch { line = null; }
+    if (!line || line.length < 2) continue;
+    const halfW = (Number(rs.widthM) > 0 ? Number(rs.widthM) : 8) / 2;
+    const hwEps = halfW + 1e-6;
+    const hwEpsSq = hwEps * hwEps;
+    const surface = rs.surface ?? rs.roadClass ?? rs.kind ?? "asphalt";
+    surfaceSet.add(surface);
+    for (let i = 0; i + 1 < line.length; i++) {
+      const a = line[i]; const b = line[i + 1];
+      if (!Number.isFinite(a.x + a.y + b.x + b.y)) continue;
+      const minX = a.x < b.x ? a.x : b.x;
+      const maxX = a.x > b.x ? a.x : b.x;
+      const minY = a.y < b.y ? a.y : b.y;
+      const maxY = a.y > b.y ? a.y : b.y;
+      const dx = b.x - a.x; const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      const uLen = Math.sqrt(lenSq);
+      const tx = uLen > 1e-12 ? dx / uLen : 1;
+      const ty = uLen > 1e-12 ? dy / uLen : 0;
+      segs.push({
+        ax: a.x, ay: a.y, bx: b.x, by: b.y,
+        mx: (a.x + b.x) * 0.5, my: (a.y + b.y) * 0.5,
+        halfLenPlusHw: uLen * 0.5 + hwEps,
+        dx, dy, lenSq, uLen, tx, ty, nx: -ty, ny: tx,
+        minX, maxX, minY, maxY,
+        eMinX: minX - hwEps, eMaxX: maxX + hwEps,
+        eMinY: minY - hwEps, eMaxY: maxY + hwEps,
+        halfW, hwEps, hwEpsSq, surface,
+      });
+      if (minX - hwEps < allMinX) allMinX = minX - hwEps;
+      if (maxX + hwEps > allMaxX) allMaxX = maxX + hwEps;
+      if (minY - hwEps < allMinY) allMinY = minY - hwEps;
+      if (maxY + hwEps > allMaxY) allMaxY = maxY + hwEps;
+    }
+  }
+  if (!segs.length) {
+    return {
+      len: roadSegments.length, segs, surfaces: [],
+      allMinX: 0, allMaxX: -1, allMinY: 0, allMaxY: -1,
+      gridM: 1, invGridM: 1, gridW: 0, gridH: 0, originX: 0, originY: 0,
+      buckets: [], occupied: new Uint8Array(0),
+    };
+  }
+  const spanX = Math.max(1, allMaxX - allMinX);
+  const spanY = Math.max(1, allMaxY - allMinY);
+  let gridM = Math.max(40, Math.ceil(Math.max(spanX, spanY) / 256));
+  let gridW = Math.floor(spanX / gridM) + 2;
+  let gridH = Math.floor(spanY / gridM) + 2;
+  while (gridW * gridH > 65536) {
+    gridM *= 2;
+    gridW = Math.floor(spanX / gridM) + 2;
+    gridH = Math.floor(spanY / gridM) + 2;
+  }
+  const invGridM = 1 / gridM;
+  const originX = allMinX;
+  const originY = allMinY;
+  const totalCells = gridW * gridH;
+  const buckets = new Array(totalCells);
+  const occupied = new Uint8Array(totalCells);
+  for (let si = 0; si < segs.length; si++) {
+    const s = segs[si];
+    const gx0 = Math.max(0, Math.floor((s.eMinX - originX) * invGridM));
+    const gx1 = Math.min(gridW - 1, Math.floor((s.eMaxX - originX) * invGridM));
+    const gy0 = Math.max(0, Math.floor((s.eMinY - originY) * invGridM));
+    const gy1 = Math.min(gridH - 1, Math.floor((s.eMaxY - originY) * invGridM));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const rowOff = gy * gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const gi = rowOff + gx;
+        let arr = buckets[gi];
+        if (!arr) { arr = []; buckets[gi] = arr; occupied[gi] = 1; }
+        arr.push(si);
+      }
+    }
+  }
+  // Пересечения дорог в UTM вычисляются один раз на массив roadSegments.
+  const intersections = [];
+  for (let i = 0; i < segs.length; i++) {
+    const r = segs[i];
+    for (let j = i + 1; j < segs.length; j++) {
+      const q = segs[j];
+      if (r.maxX < q.minX || q.maxX < r.minX || r.maxY < q.minY || q.maxY < r.minY) continue;
+      const den = r.dx * q.dy - r.dy * q.dx;
+      if (Math.abs(den) < 1e-12) continue;
+      const cx = q.ax - r.ax; const cy = q.ay - r.ay;
+      const t = (cx * q.dy - cy * q.dx) / den;
+      const u = (cx * r.dy - cy * r.dx) / den;
+      if (t < -EPS || t > 1 + EPS || u < -EPS || u > 1 + EPS) continue;
+      const tc = t < 0 ? 0 : t > 1 ? 1 : t;
+      intersections.push({ x: r.ax + r.dx * tc, y: r.ay + r.dy * tc });
+    }
+  }
+  return {
+    len: roadSegments.length,
+    segs,
+    intersections,
+    surfaces: [...surfaceSet],
+    allMinX, allMaxX, allMinY, allMaxY,
+    gridM, invGridM, gridW, gridH, originX, originY,
+    buckets, occupied,
+  };
+}
+
+function getRoadIndex(roadSegments, zone, hemisphere) {
+  let byZone = roadIndexCache.get(roadSegments);
+  if (!byZone) {
+    byZone = new Map();
+    roadIndexCache.set(roadSegments, byZone);
+  }
+  const key = zone + "|" + hemisphere;
+  let idx = byZone.get(key);
+  if (idx && idx.len === roadSegments.length) return idx;
+  idx = buildRoadIndex(roadSegments, zone, hemisphere);
+  if (byZone.size >= MAX_ROAD_ZONES) byZone.delete(byZone.keys().next().value);
+  byZone.set(key, idx);
+  return idx;
+}
+
+function getCachedRoadFactor(moverId, gait, surface) {
+  const key = moverId + "|" + gait + "|" + surface;
+  const hit = roadFactorCache.get(key);
+  if (hit !== undefined) return hit;
+  let f = 0.5; // допущение: при отсутствии данных профиля дорога вдвое быстрее бездорожья
+  try {
+    const ent = createPhysicalEntity({ profileId: moverId });
+    const hard = ["asphalt", "paved", "road", "concrete", "highway", "bridge"].includes(String(surface).toLowerCase());
+    const vr = ent ? computeMaxSpeedMps(ent, hard ? "asphalt" : surface, 0, { gait }) : 0;
+    const vo = ent ? computeMaxSpeedMps(ent, "dirt", 0, { gait }) : 0;
+    if (vr > 0 && vo > 0) f = Math.min(0.9, vo / vr);
+  } catch { /* оставляем допущение */ }
+  const clamped = Math.max(0.25, Math.min(0.95, f));
+  if (roadFactorCache.size >= MAX_ROAD_FACTOR_CACHE) roadFactorCache.delete(roadFactorCache.keys().next().value);
+  roadFactorCache.set(key, clamped);
+  return clamped;
+}
+
 // ------------------------------------------------------------------ основной поиск
 
 /**
@@ -502,8 +777,10 @@ export function findPath(req = {}) {
     minY = Math.min(minY, S.y, Gt.y); maxY = Math.max(maxY, S.y, Gt.y);
   }
 
+  const openTerrain = !hasBuildings && !hasFences && !hasRivers && !hasRailways && !hasCover;
+  const coarseDemResM = elevationAt && Number.isFinite(elevationAt._demResolutionM) ? elevationAt._demResolutionM : 0;
   let cell = req.cellM ?? PF.defaultCellM ?? 4;
-  const maxNodes = req.maxLatticeNodes ?? 24000;
+  const maxNodes = req.maxLatticeNodes ?? (openTerrain && coarseDemResM >= 60 ? 6000 : 24000);
   while (((maxX - minX) / cell + 1) * ((maxY - minY) / cell + 1) > maxNodes) cell *= 1.5;
 
   // --- оценка сегмента
@@ -547,36 +824,47 @@ export function findPath(req = {}) {
     return false;
   }
 
+  const demResM = elevationAt && Number.isFinite(elevationAt._demResolutionM) ? elevationAt._demResolutionM : 0;
+  const demMaxSlopeDeg = elevationAt && Number.isFinite(elevationAt._demMaxSlopeDeg) ? elevationAt._demMaxSlopeDeg : null;
+  const slopeStepM = demResM >= 60 ? Math.min(60, Math.max(2, demResM / 3)) : 2;
+  const tanMaxClimb = effMaxClimb < 89.9 ? Math.tan(effMaxClimb * DEG) : Infinity;
+  const needSideSlopeCheck = mover.isVehicle && (demMaxSlopeDeg === null || demMaxSlopeDeg >= effMaxSide - 0.5);
+  const twoWTanMaxSide = needSideSlopeCheck && effMaxSide < 89.9 ? 4 * Math.tan(effMaxSide * DEG) : Infinity;
+  const isOverloaded = Boolean(loadInfo?.overloaded);
+  let demSeenNonFlat = false;
+
   function slopeCheck(a, b, len) {
     if (!elevationAt) return SLOPE_OK_FLAT;
-    // Плоский участок: все узлы сетки под отрезком (с запасом на боковой уклон) равны — уклон нулевой.
-    if (gridElev !== null && gridElev.flatBetween(oe + a.x, on + a.y, oe + b.x, on + b.y, 2.5)) return SLOPE_OK_FLAT;
-    const n = Math.max(1, Math.ceil(len / 2));
+    if (isOverloaded) return SLOPE_FAIL;
+    // Плоский участок: пропускаем flatBetween, если рельеф уже показал перепад высот на этом поиске.
+    if (gridElev !== null && !demSeenNonFlat) {
+      if (gridElev.flatBetween(oe + a.x, on + a.y, oe + b.x, on + b.y, 2.5)) return SLOPE_OK_FLAT;
+      demSeenNonFlat = true;
+    }
+    const n = Math.max(1, Math.ceil(len / slopeStepM));
     const dx = b.x - a.x; const dy = b.y - a.y;
-    const ux = dx / len; const uy = dy / len;
-    const horiz = len / n;
+    const invHoriz = n / len;
     let prev = elevXY(a.x, a.y);
-    let worst = 0;
-    const w = 2;
-    const wuy = uy * w; const wux = ux * w;
+    let worstRatio = 0;
+    const wuy = needSideSlopeCheck ? (dy / len) * 2 : 0;
+    const wux = needSideSlopeCheck ? (dx / len) * 2 : 0;
     for (let i = 1; i <= n; i++) {
       const t = i / n;
       const e = elevXY(a.x + dx * t, a.y + dy * t);
-      const grade = Math.atan2(e - prev, horiz) / DEG;
+      const ratio = (e - prev) * invHoriz;
       prev = e;
-      if (mover.isVehicle) {
-        if (loadInfo?.overloaded || Math.abs(grade) > effMaxClimb || !Number.isFinite(grade)) return SLOPE_FAIL;
+      if (Math.abs(ratio) > tanMaxClimb || !Number.isFinite(ratio)) return SLOPE_FAIL;
+      if (needSideSlopeCheck) {
         const tm = t - 0.5 / n;
         const pmx = a.x + dx * tm; const pmy = a.y + dy * tm;
         const l = elevXY(pmx - wuy, pmy + wux);
         const r = elevXY(pmx + wuy, pmy - wux);
-        const side = Math.atan2(l - r, 2 * w) / DEG;
-        if (Math.abs(side) > effMaxSide || !Number.isFinite(side)) return SLOPE_FAIL;
-      } else if (Math.abs(grade) > effMaxClimb) {
-        return SLOPE_FAIL;
+        const diff = l - r;
+        if (Math.abs(diff) > twoWTanMaxSide || !Number.isFinite(diff)) return SLOPE_FAIL;
       }
-      if (grade > worst) worst = grade;
+      if (ratio > worstRatio) worstRatio = ratio;
     }
+    const worst = worstRatio > 0 ? Math.atan(worstRatio) / DEG : 0;
     let factor = 1;
     if (worst > 0) factor = Math.max(0.2, 1 - worst * (mover.isVehicle ? 0.03 : 0.035));
     if (mover.isVehicle && worst > 0) {
@@ -586,25 +874,14 @@ export function findPath(req = {}) {
     return { ok: true, factor };
   }
 
-  const fullExposureCache = new Map();
-  const FULL_EXPOSURE_CACHE_MAX = 4096;
-  function fullExposure(len) {
-    const hit = fullExposureCache.get(len);
-    if (hit !== undefined) return hit;
-    const n = Math.max(2, Math.ceil(len / sampleStep));
-    const stepLen = len / n;
-    let sum = 0;
-    for (let i = 0; i < n; i++) sum += stepLen;
-    if (fullExposureCache.size >= FULL_EXPOSURE_CACHE_MAX) fullExposureCache.delete(fullExposureCache.keys().next().value);
-    fullExposureCache.set(len, sum);
-    return sum;
-  }
+  const fullExposure = (len) => len;
 
   const probePt = { x: 0, y: 0 };
+  const _segRes = { ok: true, len: 0, time: 0, exposed: 0, extraTime: 0, fences: EMPTY_ARR, railways: EMPTY_ARR, crossings: EMPTY_ARR, level: EMPTY_ARR, roadA: null, roadB: null, roadCost: undefined };
 
-  function evalSegment(a, b, needMetrics = false) {
+  function evalSegment(a, b, needMetrics = false, preLen = -1) {
     const dx = b.x - a.x; const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy);
+    const len = preLen >= 0 ? preLen : Math.hypot(dx, dy);
     if (len < EPS) return { ok: true, len: 0, time: 0, exposed: 0, extraTime: 0, fences: EMPTY_ARR, railways: EMPTY_ARR, crossings: EMPTY_ARR, level: EMPTY_ARR };
     const sMinX = a.x < b.x ? a.x : b.x;
     const sMaxX = a.x > b.x ? a.x : b.x;
@@ -783,110 +1060,265 @@ export function findPath(req = {}) {
         }
       }
     }
-    if (req.roadSegments && (req.preferRoads === true || req.avoidRoads === true)) return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel, roadA: a, roadB: b };
-    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel };
+    if (!needMetrics) {
+      _segRes.len = len;
+      _segRes.time = time;
+      _segRes.exposed = exposed;
+      _segRes.extraTime = clampedExtra;
+      _segRes.roadA = a;
+      _segRes.roadB = b;
+      _segRes.roadCost = undefined;
+      return _segRes;
+    }
+    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel, roadA: a, roadB: b };
   }
 
 
   // --- дороги боевой местности: учитываются только при явной подсказке маршрута.
+  // Проекция и плоский 2D-индекс дорог кэшируются в WeakMap по массиву req.roadSegments.
   const roadLines = [];
-  const wantRoads = Array.isArray(req.roadSegments) && ((req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle) || req.avoidRoads === true);
-  if (wantRoads) {
-    for (const rs of req.roadSegments) {
-      if (!rs) continue;
-      let line = null;
-      try {
-        const pts = rs.points ?? rs.line ?? rs.polyline ?? (rs.from && rs.to ? [rs.from, rs.to] : null);
-        if (Array.isArray(pts) && pts.length >= 2) line = convertPtsToLocal(pts, toLocal);
-      } catch { line = null; }
-      if (!line || line.length < 2) continue;
-      const halfW = (Number(rs.widthM) > 0 ? Number(rs.widthM) : 8) / 2;
-      for (let i = 0; i + 1 < line.length; i++) {
-        const a = line[i], b = line[i + 1];
-        if (!Number.isFinite(a.x + a.y + b.x + b.y)) continue;
-        const dx = b.x - a.x, dy = b.y - a.y;
+  const wantRoads = Array.isArray(req.roadSegments) && req.roadSegments.length > 0 && ((req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle) || req.avoidRoads === true);
+  const roadIdx = wantRoads ? getRoadIndex(req.roadSegments, origin.zone, origin.hemisphere) : null;
+  const allRoadSegs = roadIdx ? roadIdx.segs : EMPTY_ARR;
+  if (roadIdx && allRoadSegs.length > 0) {
+    const uMinX = oe + minX; const uMaxX = oe + maxX;
+    const uMinY = on + minY; const uMaxY = on + maxY;
+    if (!(uMaxX < roadIdx.allMinX || uMinX > roadIdx.allMaxX || uMaxY < roadIdx.allMinY || uMinY > roadIdx.allMaxY)) {
+      for (let si = 0; si < allRoadSegs.length; si++) {
+        const s = allRoadSegs[si];
+        const w = s.halfW + 0.5;
+        if (s.maxX + w < uMinX || s.minX - w > uMaxX || s.maxY + w < uMinY || s.minY - w > uMaxY) continue;
+        const ax = s.ax - oe; const ay = s.ay - on;
+        const dx = s.dx; const dy = s.dy;
         let t0 = 0, t1 = 1;
-        const w = halfW + 0.5;
         let inside = true;
-        for (const [pp, qq] of [[-dx, a.x - minX + w], [dx, maxX + w - a.x], [-dy, a.y - minY + w], [dy, maxY + w - a.y]]) {
-          if (Math.abs(pp) < 1e-12) { if (qq < 0) { inside = false; break; } }
-          else {
-            const t = qq / pp;
-            if (pp < 0) { if (t > t1) { inside = false; break; } if (t > t0) t0 = t; }
-            else { if (t < t0) { inside = false; break; } if (t < t1) t1 = t; }
-          }
+        const p0 = -dx, q0 = ax - minX + w;
+        if (Math.abs(p0) < 1e-12) { if (q0 < 0) inside = false; }
+        else { const t = q0 / p0; if (p0 < 0) { if (t > t1) inside = false; else if (t > t0) t0 = t; } else { if (t < t0) inside = false; else if (t < t1) t1 = t; } }
+        if (inside) {
+          const p1 = dx, q1 = maxX + w - ax;
+          if (Math.abs(p1) < 1e-12) { if (q1 < 0) inside = false; }
+          else { const t = q1 / p1; if (p1 < 0) { if (t > t1) inside = false; else if (t > t0) t0 = t; } else { if (t < t0) inside = false; else if (t < t1) t1 = t; } }
+        }
+        if (inside) {
+          const p2 = -dy, q2 = ay - minY + w;
+          if (Math.abs(p2) < 1e-12) { if (q2 < 0) inside = false; }
+          else { const t = q2 / p2; if (p2 < 0) { if (t > t1) inside = false; else if (t > t0) t0 = t; } else { if (t < t0) inside = false; else if (t < t1) t1 = t; } }
+        }
+        if (inside) {
+          const p3 = dy, q3 = maxY + w - ay;
+          if (Math.abs(p3) < 1e-12) { if (q3 < 0) inside = false; }
+          else { const t = q3 / p3; if (p3 < 0) { if (t > t1) inside = false; else if (t > t0) t0 = t; } else { if (t < t0) inside = false; else if (t < t1) t1 = t; } }
         }
         if (!inside) continue;
-        const ca = { x: a.x + dx * t0, y: a.y + dy * t0 };
-        const cb = { x: a.x + dx * t1, y: a.y + dy * t1 };
-        roadLines.push({ a: ca, b: cb, halfW, surface: rs.surface ?? rs.roadClass ?? rs.kind ?? "asphalt", ...computeBounds([ca, cb]) });
+        const ca = { x: ax + dx * t0, y: ay + dy * t0 };
+        const cb = { x: ax + dx * t1, y: ay + dy * t1 };
+        roadLines.push({
+          a: ca, b: cb, halfW: s.halfW, surface: s.surface,
+          minX: ca.x < cb.x ? ca.x : cb.x, maxX: ca.x > cb.x ? ca.x : cb.x,
+          minY: ca.y < cb.y ? ca.y : cb.y, maxY: ca.y > cb.y ? ca.y : cb.y,
+        });
       }
     }
   }
   const preferRoads = roadLines.length > 0 && req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle;
   const avoidRoads = roadLines.length > 0 && req.avoidRoads === true;
-  const roadFactors = new Map();
+  const segFactors = preferRoads ? new Float64Array(allRoadSegs.length) : null;
+  let roadFactor = 1;
   if (preferRoads) {
-    let ent = null;
-    try { ent = createPhysicalEntity({ profileId: mover.id }); } catch { ent = null; }
-    for (const r of roadLines) {
-      if (!roadFactors.has(r.surface)) {
-        let f = 0.5; // допущение: при отсутствии данных профиля дорога вдвое быстрее бездорожья
-        try {
-          const hard = ["asphalt", "paved", "road", "concrete", "highway", "bridge"].includes(String(r.surface).toLowerCase());
-          const vr = ent ? computeMaxSpeedMps(ent, hard ? "asphalt" : r.surface, 0, { gait: req.gait ?? "walk" }) : 0;
-          const vo = ent ? computeMaxSpeedMps(ent, "dirt", 0, { gait: req.gait ?? "walk" }) : 0;
-          if (vr > 0 && vo > 0) f = Math.min(0.9, vo / vr);
-        } catch { /* оставляем допущение */ }
-        roadFactors.set(r.surface, Math.max(0.25, Math.min(0.95, f)));
-      }
-      r.factor = roadFactors.get(r.surface);
+    const gait = req.gait ?? "walk";
+    const roadFactors = new Map();
+    for (let i = 0; i < roadIdx.surfaces.length; i++) {
+      const sf = roadIdx.surfaces[i];
+      const f = getCachedRoadFactor(mover.id, gait, sf);
+      roadFactors.set(sf, f);
+      if (f < roadFactor) roadFactor = f;
+    }
+    for (let si = 0; si < allRoadSegs.length; si++) {
+      segFactors[si] = roadFactors.get(allRoadSegs[si].surface);
     }
   }
-  const roadFactor = preferRoads ? Math.min(...roadFactors.values()) : 1;
-  const roadGridM = Math.max(50, Math.min(500, Math.max(maxX - minX, maxY - minY) / 20));
-  const roadGrid = new Map();
-  for (const r of roadLines) {
-    for (let ix = Math.floor((r.minX - r.halfW) / roadGridM); ix <= Math.floor((r.maxX + r.halfW) / roadGridM); ix++) {
-      for (let iy = Math.floor((r.minY - r.halfW) / roadGridM); iy <= Math.floor((r.maxY + r.halfW) / roadGridM); iy++) {
-        const k = ix + "," + iy;
-        let arr = roadGrid.get(k);
-        if (!arr) { arr = []; roadGrid.set(k, arr); }
-        arr.push(r);
-      }
-    }
-  }
+  const candStamp = (preferRoads || avoidRoads) ? new Int32Array(allRoadSegs.length) : null;
+  const candList = [];
+  let candStampId = 0;
   const roadProbe = { x: 0, y: 0 };
-  const roadAt = (p) => {
-    const arr = roadGrid.get(Math.floor(p.x / roadGridM) + "," + Math.floor(p.y / roadGridM));
-    if (!arr) return null;
-    for (let i = 0; i < arr.length; i++) {
-      const r = arr[i];
-      if (p.x < r.minX - r.halfW || p.x > r.maxX + r.halfW || p.y < r.minY - r.halfW || p.y > r.maxY + r.halfW) continue;
-      if (pointSegCmp(p.x, p.y, r.a, r.b, r.halfW + 1e-6, true)) return r;
+
+  const ivBuf = new Float64Array(2);
+  const ivT0 = [];
+  const ivT1 = [];
+  const ivSi = [];
+  const ivPts = [];
+
+  const edgeMayTouchRoad = (a, b) => {
+    if (!roadIdx || allRoadSegs.length === 0) return false;
+    const ax = oe + a.x; const ay = on + a.y;
+    const bx = oe + b.x; const by = on + b.y;
+    const eMinX = ax < bx ? ax : bx; const eMaxX = ax > bx ? ax : bx;
+    const eMinY = ay < by ? ay : by; const eMaxY = ay > by ? ay : by;
+    if (eMaxX < roadIdx.allMinX || eMinX > roadIdx.allMaxX || eMaxY < roadIdx.allMinY || eMinY > roadIdx.allMaxY) return false;
+    const { invGridM, gridW, gridH, originX, originY, occupied } = roadIdx;
+    const gx0 = Math.max(0, Math.floor((eMinX - originX) * invGridM));
+    const gx1 = Math.min(gridW - 1, Math.floor((eMaxX - originX) * invGridM));
+    const gy0 = Math.max(0, Math.floor((eMinY - originY) * invGridM));
+    const gy1 = Math.min(gridH - 1, Math.floor((eMaxY - originY) * invGridM));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const rowOff = gy * gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        if (occupied[rowOff + gx]) return true;
+      }
     }
-    return null;
+    return false;
   };
+
   const edgeCost = (info) => {
     const c = preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time;
     if ((!preferRoads && !avoidRoads) || !info.ok || !(info.len > 0)) return c;
     if (info.roadCost !== undefined) return info.roadCost;
-    const a = info.roadA, b = info.roadB;
-    const n = Math.max(2, Math.ceil(info.len / Math.max(2, Math.min(4, cell))));
-    let roadSum = 0, openRoad = 0;
-    for (let i = 0; i < n; i++) {
-      const t = (i + 0.5) / n;
-      roadProbe.x = a.x + (b.x - a.x) * t;
-      roadProbe.y = a.y + (b.y - a.y) * t;
-      const r = roadAt(roadProbe);
-      if (!r) continue;
-      if (preferRoads) roadSum += 1 - r.factor;
-      else if (!inCover(roadProbe)) openRoad++;
+    const a = info.roadA; const b = info.roadB;
+    const ax = oe + a.x; const ay = on + a.y;
+    const bx = oe + b.x; const by = on + b.y;
+    const eMinX = ax < bx ? ax : bx; const eMaxX = ax > bx ? ax : bx;
+    const eMinY = ay < by ? ay : by; const eMaxY = ay > by ? ay : by;
+    if (eMaxX < roadIdx.allMinX || eMinX > roadIdx.allMaxX || eMaxY < roadIdx.allMinY || eMinY > roadIdx.allMaxY) {
+      info.roadCost = c;
+      return c;
+    }
+    const { invGridM, gridW, gridH, originX, originY, buckets, occupied } = roadIdx;
+    const gx0 = Math.max(0, Math.floor((eMinX - originX) * invGridM));
+    const gx1 = Math.min(gridW - 1, Math.floor((eMaxX - originX) * invGridM));
+    const gy0 = Math.max(0, Math.floor((eMinY - originY) * invGridM));
+    const gy1 = Math.min(gridH - 1, Math.floor((eMaxY - originY) * invGridM));
+    candList.length = 0;
+    const sid = ++candStampId;
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const rowOff = gy * gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const gi = rowOff + gx;
+        if (!occupied[gi]) continue;
+        const arr = buckets[gi];
+        for (let k = 0; k < arr.length; k++) {
+          const si = arr[k];
+          if (candStamp[si] === sid) continue;
+          candStamp[si] = sid;
+          const s = allRoadSegs[si];
+          if (eMaxX < s.eMinX || eMinX > s.eMaxX || eMaxY < s.eMinY || eMinY > s.eMaxY) continue;
+          candList.push(si);
+        }
+      }
+    }
+    const cc = candList.length;
+    if (cc === 0) {
+      info.roadCost = c;
+      return c;
+    }
+    const edx = bx - ax; const edy = by - ay;
+    const eLenSq = edx * edx + edy * edy;
+    const invELen = 1 / info.len;
+    const eNx = -edy * invELen;
+    const eNy = edx * invELen;
+    ivT0.length = 0; ivT1.length = 0; ivSi.length = 0;
+    for (let k = 0; k < cc; k++) {
+      const si = candList[k];
+      const s = allRoadSegs[si];
+      // Быстрый отсев по перпендикулярному расстоянию от центра сегмента дороги до линии ребра.
+      const pd = (s.mx - ax) * eNx + (s.my - ay) * eNy;
+      if (pd > s.halfLenPlusHw || pd < -s.halfLenPlusHw) continue;
+      if (segmentCapsuleInterval(ax, ay, edx, edy, eLenSq, s, ivBuf)) {
+        ivT0.push(ivBuf[0]);
+        ivT1.push(ivBuf[1]);
+        ivSi.push(si);
+      }
+    }
+    const m = ivT0.length;
+    if (m === 0) {
+      info.roadCost = c;
+      return c;
+    }
+    if (preferRoads) {
+      let savingFrac = 0;
+      if (m === 1) {
+        savingFrac = (1 - segFactors[ivSi[0]]) * (ivT1[0] - ivT0[0]);
+      } else {
+        let sameFactor = true;
+        const f0 = segFactors[ivSi[0]];
+        for (let k = 1; k < m; k++) if (segFactors[ivSi[k]] !== f0) { sameFactor = false; break; }
+        if (sameFactor) {
+          // Сортируем 2..k интервалов по t0 и объединяем.
+          for (let i = 1; i < m; i++) {
+            const t0 = ivT0[i]; const t1 = ivT1[i];
+            let j = i - 1;
+            while (j >= 0 && ivT0[j] > t0) { ivT0[j + 1] = ivT0[j]; ivT1[j + 1] = ivT1[j]; j--; }
+            ivT0[j + 1] = t0; ivT1[j + 1] = t1;
+          }
+          let cur0 = ivT0[0]; let cur1 = ivT1[0]; let covered = 0;
+          for (let k = 1; k < m; k++) {
+            if (ivT0[k] <= cur1) { if (ivT1[k] > cur1) cur1 = ivT1[k]; }
+            else { covered += cur1 - cur0; cur0 = ivT0[k]; cur1 = ivT1[k]; }
+          }
+          covered += cur1 - cur0;
+          savingFrac = (1 - f0) * covered;
+        } else {
+          ivPts.length = 0;
+          for (let k = 0; k < m; k++) { ivPts.push(ivT0[k], ivT1[k]); }
+          ivPts.sort((u, v) => u - v);
+          for (let k = 0; k + 1 < ivPts.length; k++) {
+            const a0 = ivPts[k]; const b0 = ivPts[k + 1];
+            if (b0 - a0 <= 1e-12) continue;
+            const mid = (a0 + b0) * 0.5;
+            let bestSi = Infinity;
+            for (let q = 0; q < m; q++) {
+              if (mid >= ivT0[q] && mid <= ivT1[q] && ivSi[q] < bestSi) bestSi = ivSi[q];
+            }
+            if (bestSi !== Infinity) savingFrac += (1 - segFactors[bestSi]) * (b0 - a0);
+          }
+        }
+      }
+      const cost = c - (info.time - info.extraTime) * savingFrac;
+      info.roadCost = cost;
+      return cost;
+    }
+    // avoidRoads: доля открытой дороги
+    // Объединяем интервалы дороги
+    if (m > 1) {
+      for (let i = 1; i < m; i++) {
+        const t0 = ivT0[i]; const t1 = ivT1[i];
+        let j = i - 1;
+        while (j >= 0 && ivT0[j] > t0) { ivT0[j + 1] = ivT0[j]; ivT1[j + 1] = ivT1[j]; j--; }
+        ivT0[j + 1] = t0; ivT1[j + 1] = t1;
+      }
+    }
+    let openFrac = 0;
+    if (!hasCover) {
+      let cur0 = ivT0[0]; let cur1 = ivT1[0];
+      for (let k = 1; k < m; k++) {
+        if (ivT0[k] <= cur1) { if (ivT1[k] > cur1) cur1 = ivT1[k]; }
+        else { openFrac += cur1 - cur0; cur0 = ivT0[k]; cur1 = ivT1[k]; }
+      }
+      openFrac += cur1 - cur0;
+    } else {
+      const stepM = Math.max(2, Math.min(4, cell));
+      const ldx = b.x - a.x; const ldy = b.y - a.y;
+      let cur0 = ivT0[0]; let cur1 = ivT1[0];
+      const evalSpan = (s0, s1) => {
+        const spanLen = (s1 - s0) * info.len;
+        const ns = Math.max(1, Math.ceil(spanLen / stepM));
+        let openCnt = 0;
+        for (let i = 0; i < ns; i++) {
+          const t = s0 + ((i + 0.5) / ns) * (s1 - s0);
+          roadProbe.x = a.x + ldx * t;
+          roadProbe.y = a.y + ldy * t;
+          if (!inCover(roadProbe)) openCnt++;
+        }
+        openFrac += ((s1 - s0) * openCnt) / ns;
+      };
+      for (let k = 1; k < m; k++) {
+        if (ivT0[k] <= cur1) { if (ivT1[k] > cur1) cur1 = ivT1[k]; }
+        else { evalSpan(cur0, cur1); cur0 = ivT0[k]; cur1 = ivT1[k]; }
+      }
+      evalSpan(cur0, cur1);
     }
     // допущение: у зоны контакта открытая дорога дороже обычной открытой местности на 50%.
-    const cost = preferRoads
-      ? c - ((info.time - info.extraTime) * roadSum) / n
-      : c + 0.5 * (info.time / n) * openRoad;
+    const cost = c + 0.5 * info.time * openFrac;
     info.roadCost = cost;
     return cost;
   };
@@ -1026,7 +1458,8 @@ export function findPath(req = {}) {
         validNodes.push(p);
       };
       const totalRoadM = roadLines.reduce((sum, r) => sum + Math.hypot(r.b.x - r.a.x, r.b.y - r.a.y), 0);
-      const step = Math.max(cell, 4, totalRoadM / 4000);
+      const effRadius = req.neighborRadiusM ?? (openTerrain && cell >= 16 ? cell * 1.5 : cell * 2.9);
+      const step = Math.min(effRadius * 0.9, Math.max(cell, 4, totalRoadM / 4000));
       for (const r of roadLines) {
         const a = r.a, b = r.b;
         const dx = b.x - a.x, dy = b.y - a.y;
@@ -1040,13 +1473,10 @@ export function findPath(req = {}) {
           }
         }
       }
-      for (let i = 0; i < roadLines.length; i++) {
-        const r = roadLines[i];
-        for (let j = i + 1; j < roadLines.length; j++) {
-          const q = roadLines[j];
-          if (r.maxX < q.minX || q.maxX < r.minX || r.maxY < q.minY || q.maxY < r.minY) continue;
-          const t = intersectionT(r.a, r.b, q.a, q.b);
-          if (t !== null && Number.isFinite(t)) addRoadNode({ x: r.a.x + (r.b.x - r.a.x) * t, y: r.a.y + (r.b.y - r.a.y) * t });
+      if (roadIdx && roadIdx.intersections.length) {
+        const ints = roadIdx.intersections;
+        for (let i = 0; i < ints.length; i++) {
+          addRoadNode({ x: ints[i].x - oe, y: ints[i].y - on });
         }
       }
     }
@@ -1070,7 +1500,8 @@ export function findPath(req = {}) {
     const N = vNodes.length;
 
     // --- граф: соседи в радиусе (плоская 2D-сетка корзин вместо Map)
-    const radius = req.neighborRadiusM ?? cell * 2.9;
+    // На открытой местности с крупной решёткой достаточно 8-связности (спрямление сгладит углы).
+    const radius = req.neighborRadiusM ?? (openTerrain && cell >= 16 ? cell * 1.5 : cell * 2.9);
     const radiusLim = radius + EPS;
     const radiusLimSq = radiusLim * radiusLim;
     const ixMin = Math.floor(minX / radius) - 1;
@@ -1100,18 +1531,7 @@ export function findPath(req = {}) {
       }
     }
 
-    const cache = new Map();
-    const segInfo = (i, j) => {
-      const a = i < j ? i : j;
-      const b = i < j ? j : i;
-      const k = a * N + b;
-      let info = cache.get(k);
-      if (info === undefined) {
-        info = evalSegment(vNodes[a], vNodes[b], false);
-        cache.set(k, info);
-      }
-      return info;
-    };
+    const segInfo = (i, j) => (i < j ? evalSegment(vNodes[i], vNodes[j], false) : evalSegment(vNodes[j], vNodes[i], false));
 
     // Дейкстра: исходный порядок обхода сохраняет выбор при равных путях.
     const g = new Float64Array(N).fill(Infinity);
@@ -1161,7 +1581,9 @@ export function findPath(req = {}) {
 
     const neighBuf = [];
     const canPrune = Number.isFinite(baseSpeed) && baseSpeed > 0;
-    push(0, 0);
+    const useHeuristic = canPrune && (!preferCover || (exposureWeight >= 0 && Number.isFinite(exposureWeight)));
+    const invFastSpeed = useHeuristic ? (preferRoads ? roadFactor / baseSpeed : 1 / baseSpeed) : 0;
+    push(useHeuristic ? Math.hypot(Gt.x - S.x, Gt.y - S.y) * invFastSpeed : 0, 0);
     while (heapC.length) {
       const i = pop();
       if (done[i]) continue;
@@ -1171,7 +1593,7 @@ export function findPath(req = {}) {
       const gi = g[i];
       const ix = Math.floor(pi.x / radius);
       const iy = Math.floor(pi.y / radius);
-      neighBuf.length = 0;
+      const invBaseSpeed = canPrune ? 1 / baseSpeed : 0;
       for (let ddx = -1; ddx <= 1; ddx++) {
         const bx = ix + ddx;
         if (useFlatGrid && (bx < ixMin || bx > ixMax)) continue;
@@ -1190,31 +1612,23 @@ export function findPath(req = {}) {
             if (j === i || done[j]) continue;
             const pj = vNodes[j];
             const ex = pj.x - pi.x; const ey = pj.y - pi.y;
-            if (cmpXY(ex, ey, radiusLim, true)) neighBuf.push(j);
+            const d2 = ex * ex + ey * ey;
+            if (d2 > radiusLimSq) continue;
+            const d = Math.sqrt(d2);
+            if (useHeuristic && g[j] !== Infinity && d >= EPS) {
+              const lower = preferRoads && edgeMayTouchRoad(pi, pj) ? d * invFastSpeed : d * invBaseSpeed;
+              const margin = (Math.abs(gi) + Math.abs(lower) + 1) * 1e-10;
+              if (gi + lower - margin >= g[j]) continue;
+            }
+            const info = i < j ? evalSegment(pi, pj, false, d) : evalSegment(pj, pi, false, d);
+            if (!info.ok) continue;
+            const ng = gi + edgeCost(info);
+            if (ng < g[j] - 1e-12) {
+              g[j] = ng;
+              prev[j] = i;
+              push(useHeuristic ? ng + Math.hypot(Gt.x - pj.x, Gt.y - pj.y) * invFastSpeed : ng, j);
+            }
           }
-        }
-      }
-      neighBuf.sort((a, b) => a - b);
-      for (let ni = 0; ni < neighBuf.length; ni++) {
-        const j = neighBuf[ni];
-        const pj = vNodes[j];
-        // Пропускаем только рёбра, которые заведомо не улучшают стоимость соседа.
-        // При предпочтении укрытий учитываем только время как нижнюю оценку (если вес неотрицателен).
-        if (canPrune && g[j] !== Infinity && (!preferCover || (exposureWeight >= 0 && Number.isFinite(exposureWeight)))) {
-          const d = dist(vNodes[i < j ? i : j], vNodes[i < j ? j : i]);
-          if (d >= EPS) {
-            const lower = preferRoads ? (d / baseSpeed) * roadFactor : d / baseSpeed;
-            const margin = (Math.abs(gi) + Math.abs(lower) + 1) * 1e-10;
-            if (Number.isFinite(lower) && gi + lower - margin >= g[j]) continue;
-          }
-        }
-        const info = segInfo(i, j);
-        if (!info.ok) continue;
-        const ng = gi + edgeCost(info);
-        if (ng < g[j] - 1e-12) {
-          g[j] = ng;
-          prev[j] = i;
-          push(ng, j);
         }
       }
     }
