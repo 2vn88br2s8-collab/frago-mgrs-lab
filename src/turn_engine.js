@@ -11,7 +11,7 @@
 //   6. tccc       — медицина TCCC (1× за ход), мораль, снабжение, 5 шкал Unit Entity, Победа, AAR
 
 import { createRng } from "./rng.js";
-import { serializeBattleTerrain, deserializeBattleTerrain, createBattleTerrainEnv } from "./battle_terrain_online.js";
+import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_terrain_online.js";
 import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
@@ -540,6 +540,10 @@ function maneuverEnv(state, extra = {}) {
   if (state.ground !== undefined && state.ground !== null) env.ground = state.ground;
   if (state.groundState !== undefined && state.groundState !== null) env.groundState = state.groundState;
   if (state.maneuverEnv && typeof state.maneuverEnv === "object") Object.assign(env, state.maneuverEnv);
+  if (state.terrainRequest) {
+    const battle = battleTerrainEnvFor(state);
+    if (battle && Array.isArray(battle.roadSegments) && battle.roadSegments.length) env.roadSegments = battle.roadSegments;
+  }
   return { ...env, ...extra };
 }
 
@@ -627,52 +631,85 @@ let _cachedHostomelDem = null;
 
 /**
  * Рельеф района боя, загруженный заранее (WARNO вызывает loadBattleTerrain до расстановки).
- * В состоянии хранится только компактный снимок state.terrainSnapshot; восстановленный env
- * кэшируется вне состояния, поэтому в сохранения и компактные дельты он не попадает.
+ * В состоянии хранится только state.terrainRequest: параметры запроса и хеши данных.
+ * Среда боя подключается во время выполнения и хранится вне состояния в WeakMap.
  */
 const battleTerrainEnvCache = new WeakMap();
+const BATTLE_TERRAIN_PENDING_MESSAGE = "Местность боя ещё не загружена: перед продолжением загрузите и подключите её заново.";
 
 function battleTerrainEnvFor(state) {
-  const snap = state?.terrainSnapshot;
-  if (!snap || typeof snap !== "object") return null;
+  if (!state?.terrainRequest || typeof state.terrainRequest !== "object") return null;
   const hit = battleTerrainEnvCache.get(state);
-  if (hit && hit.snap === snap) return hit.env;
-  let env = null;
-  try {
-    env = createBattleTerrainEnv(deserializeBattleTerrain(snap));
-  } catch {
-    env = null;
-  }
-  if (env) battleTerrainEnvCache.set(state, { snap, env });
-  return env;
+  return hit && hit.request === state.terrainRequest ? hit.env : null;
+}
+
+/** Запрос местности сохранён, но загруженные данные ещё не подключены. */
+export function isBattleTerrainPending(state) {
+  return Boolean(state?.terrainRequest && typeof state.terrainRequest === "object") && !battleTerrainEnvFor(state);
+}
+
+function stripManeuverBattleData(me) {
+  if (!me || typeof me !== "object") return;
+  delete me.roadSegments;
+  delete me.battleTerrainRoads;
+  delete me.elevationAt;
+  delete me.terrainEnv;
+  delete me.battleTerrain;
+  delete me.battleTerrainEnv;
 }
 
 /**
- * Подключить заранее загруженный рельеф боя: loaded из loadBattleTerrain либо компактный снимок.
- * loaded = null снимает рельеф и возвращает прежнее поведение.
+ * Подключить заранее загруженный рельеф боя во время выполнения.
+ * loaded = null снимает запрос и возвращает прежнее поведение.
  */
 export function attachBattleTerrain(state, loaded) {
   if (!state || typeof state !== "object") throw new TypeError("attachBattleTerrain: требуется состояние партии");
-  battleTerrainEnvCache.delete(state);
   if (!loaded) {
-    delete state.terrainSnapshot;
-    if (state.maneuverEnv && typeof state.maneuverEnv === "object" && state.maneuverEnv.battleTerrainRoads === true) {
-      delete state.maneuverEnv.roadSegments;
-      delete state.maneuverEnv.battleTerrainRoads;
-    }
+    if (state.terrainRequest) stripManeuverBattleData(state.maneuverEnv);
+    battleTerrainEnvCache.delete(state);
+    delete state.terrainRequest;
     return { ok: true, attached: false };
   }
-  const src = loaded.format === "battle_terrain_compact_v1" ? deserializeBattleTerrain(loaded) : loaded;
-  const snap = serializeBattleTerrain(src);
-  if (!snap) return { ok: false, attached: false };
-  state.terrainSnapshot = snap;
-  const env = battleTerrainEnvFor(state);
-  if (env && Array.isArray(env.roadSegments) && env.roadSegments.length) {
-    if (!state.maneuverEnv || typeof state.maneuverEnv !== "object") state.maneuverEnv = {};
-    state.maneuverEnv.roadSegments = env.roadSegments;
-    state.maneuverEnv.battleTerrainRoads = true;
+  let req = null, env = null;
+  try {
+    req = deepClone(serializeBattleTerrainRequest(loaded));
+    if (req) env = createBattleTerrainEnv(loaded);
+  } catch (err) {
+    return { ok: false, attached: false, code: "BATTLE_TERRAIN_INVALID", error: err instanceof Error ? err.message : String(err) };
   }
-  return { ok: Boolean(env), attached: Boolean(env), roadSegments: env?.roadSegments?.length ?? 0 };
+  if (!req || !env) return { ok: false, attached: false };
+
+  const comparable = (r) => {
+    const { sources, ...rest } = r;
+    return JSON.stringify(rest);
+  };
+  const same = Boolean(state.terrainRequest) && comparable(state.terrainRequest) === comparable(req);
+  if (isBattleTerrainPending(state) && !same) {
+    return {
+      ok: false, attached: false, code: "BATTLE_TERRAIN_MISMATCH",
+      error: "Загруженная местность не совпадает с сохранённым запросом боя.",
+    };
+  }
+  stripManeuverBattleData(state.maneuverEnv);
+  delete state._battleTerrainEnv;
+  delete state.battleTerrainEnv;
+  if (!same) state.terrainRequest = req;
+  battleTerrainEnvCache.set(state, { request: state.terrainRequest, env });
+  return { ok: true, attached: true, roadSegments: env.roadSegments?.length ?? 0 };
+}
+
+function withRuntimeBattleTerrain(state, fn) {
+  if (!state?.terrainRequest) return fn();
+  const env = battleTerrainEnvFor(state);
+  if (!env) return fn();
+  const previous = Object.getOwnPropertyDescriptor(state, "battleTerrainEnv");
+  Object.defineProperty(state, "battleTerrainEnv", { value: env, enumerable: false, configurable: true, writable: true });
+  try {
+    return fn();
+  } finally {
+    if (previous) Object.defineProperty(state, "battleTerrainEnv", previous);
+    else delete state.battleTerrainEnv;
+  }
 }
 
 function getTerrainEnv(state, options = {}) {
@@ -808,7 +845,7 @@ export function createGameState(options = {}) {
   };
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
   if (options.battleTerrain) attachBattleTerrain(state, options.battleTerrain);
-  else if (options.terrainSnapshot) attachBattleTerrain(state, options.terrainSnapshot);
+  else if (options.terrainRequest && typeof options.terrainRequest === "object") state.terrainRequest = deepClone(options.terrainRequest);
   state.units = rawUnits.map((u) => initUnit(u, state));
   applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
@@ -1394,7 +1431,7 @@ function sceneForPath(state) {
   for (const k of ["buildings", "fences", "rivers", "crossings", "railways", "coverAreas", "coverLines"]) {
     if (Array.isArray(sc[k])) out[k] = sc[k];
   }
-  if (state?.terrainSnapshot) {
+  if (state?.terrainRequest) {
     if (Array.isArray(sc.roadSegments)) out.roadSegments = sc.roadSegments;
     const battle = battleTerrainEnvFor(state);
     if (battle && Array.isArray(battle.roadSegments) && battle.roadSegments.length && !out.roadSegments) out.roadSegments = battle.roadSegments;
@@ -1419,6 +1456,13 @@ function battleLosTerrain(state, from, to) {
  */
 function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = null) {
   const env = maneuverEnv(state);
+  if (isBattleTerrainPending(state)) {
+    return { found: false, code: "BATTLE_TERRAIN_PENDING", reason: "BATTLE_TERRAIN_PENDING: " + BATTLE_TERRAIN_PENDING_MESSAGE };
+  }
+  if (state?.terrainRequest) {
+    const battle = battleTerrainEnvFor(state);
+    if (battle && typeof battle.elevationAt === "function") env.elevationAt = battle.elevationAt;
+  }
   const legs = [];
   let cur = startPos ? (posOf(startPos) ?? unit.position) : unit.position;
   for (const wp of waypointPositions) {
@@ -1520,7 +1564,7 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
   }
   const planMode = mode ?? u.maneuverMode ?? "contact";
   const built = buildManeuverRoute(state, u, wps, planMode);
-  if (!built.found) return { ok: false, unitId, error: "Маршрут невозможен: " + built.reason };
+  if (!built.found) return { ok: false, unitId, error: "Маршрут невозможен: " + built.reason, ...(built.code ? { code: built.code } : {}) };
   if (mode) u.maneuverMode = mode;
   if (marchRx) u.marchContactReaction = marchRx;
   const mr = built.route;
@@ -3218,9 +3262,9 @@ function phaseOrders(state, sink, options = {}) {
           planOpts.objectives = [];
           planOpts.ao = null;
         }
-        const plan = planAiTurn(state, aiSide, planOpts);
+        const plan = withRuntimeBattleTerrain(state, () => planAiTurn(state, aiSide, planOpts));
         const aiPrevFireTargets = new Map(state.units.map((x) => [x.id, x.fireTargetId ?? null]));
-        const sideApplied = applyAiOrders(state, plan);
+        const sideApplied = withRuntimeBattleTerrain(state, () => applyAiOrders(state, plan));
         aiResult = sideApplied;
         aiResultsBySide[aiSide] = sideApplied;
         for (const x of state.units) {
@@ -4919,6 +4963,11 @@ function sevRu(s) { return s === "severe" ? "тяжёлое" : s === "moderate" 
  */
 export function resolveTurn(state, options = {}) {
   if (!state || !Array.isArray(state.units)) throw new TypeError("resolveTurn: некорректное состояние");
+  if (isBattleTerrainPending(state)) {
+    const err = new Error("BATTLE_TERRAIN_PENDING: " + BATTLE_TERRAIN_PENDING_MESSAGE);
+    err.code = "BATTLE_TERRAIN_PENDING";
+    throw err;
+  }
   if (!state.rng || typeof state.rng.next !== "function") {
     const snap = state.rng && typeof state.rng === "object" ? state.rng : null;
     state.rng = snap && typeof snap._seed === "number" ? createRng(snap._seed, snap._state, snap._calls) : createRng(state.seed ?? 1);
@@ -5092,6 +5141,10 @@ export function serializeGameState(state) {
   const snap = deepClone(state);
   if (snap && typeof snap === "object") {
     delete snap._battleTerrainEnv;
+    if (snap.terrainRequest) {
+      stripManeuverBattleData(snap.maneuverEnv);
+      delete snap.battleTerrainEnv;
+    }
     if (snap.casevac && typeof snap.casevac === "object") delete snap.casevac.units;
     for (const u of snap.units || []) {
       if (!u || typeof u !== "object") continue;

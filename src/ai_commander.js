@@ -15,7 +15,6 @@
 import { createRng, hashSeed } from "./rng.js";
 import { describePosition, distanceMeters, azimuthDeg, offsetMeters } from "./mgrs.js";
 import { findPath } from "./mgrs_pathfinding.js";
-import { createBattleTerrainEnv, deserializeBattleTerrain } from "./battle_terrain_online.js";
 import {
   sideGroup,
   isPlayerControllable,
@@ -853,8 +852,6 @@ function planRoute(view, unit, goal, maneuverMode) {
 
 // ------------------------------------------------------------------ дороги и рельеф боевой местности
 
-const snapshotTerrainCache = new WeakMap();
-
 /**
  * Боевая местность (createBattleTerrainEnv): state.maneuverEnv, вложенное окружение местности
  * или снимок state.terrainSnapshot. Нет местности — null, планы не меняются.
@@ -868,19 +865,6 @@ function battleTerrainOf(state) {
     if (!c || typeof c !== "object") continue;
     if (!elevationAt && typeof c.elevationAt === "function") elevationAt = c.elevationAt;
     if (!roadSegments && Array.isArray(c.roadSegments)) roadSegments = c.roadSegments;
-  }
-  const snap = state.terrainSnapshot;
-  if (snap && typeof snap === "object" && (!elevationAt || !roadSegments)) {
-    if (!snapshotTerrainCache.has(snap)) {
-      let env = null;
-      try { env = createBattleTerrainEnv(deserializeBattleTerrain(snap)); } catch { env = null; }
-      snapshotTerrainCache.set(snap, env);
-    }
-    const env = snapshotTerrainCache.get(snap);
-    if (env) {
-      if (!elevationAt && typeof env.elevationAt === "function") elevationAt = env.elevationAt;
-      if (!roadSegments && Array.isArray(env.roadSegments)) roadSegments = env.roadSegments;
-    }
   }
   if (!elevationAt && !roadSegments) return null;
   return { elevationAt, roadSegments: roadSegments ?? [] };

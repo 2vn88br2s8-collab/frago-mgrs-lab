@@ -3,12 +3,12 @@ import fs from "node:fs";
 import assertFull from "node:assert/strict";
 import { suite, test, assert, summarize } from "./harness.mjs";
 import { planAiTurn, applyAiOrders } from "../src/ai_commander.js";
-import { createGameState } from "../src/turn_engine.js";
+import { createGameState, attachBattleTerrain } from "../src/turn_engine.js";
 import { planManeuverRoute } from "../src/maneuver_modes.js";
 import { findPath } from "../src/mgrs_pathfinding.js";
 import { latLonToUtm, utmToLatLon } from "../src/mgrs.js";
 import { createSoldier } from "../src/soldier_model.js";
-import { createBattleTerrainEnv, serializeBattleTerrain } from "../src/battle_terrain_online.js";
+import { createBattleTerrainEnv } from "../src/battle_terrain_online.js";
 
 const O = latLonToUtm(50.6, 30.2);
 function P(e, n) {
@@ -226,10 +226,15 @@ test("только Known противник включает избегание 
 
 test("снимок боевой местности передаёт рельеф и дороги в план ИИ", () => {
   const s = makeState();
-  s.terrainSnapshot = serializeBattleTerrain({
+  const aiLoaded = {
     bbox: { latMin: 50.59, latMax: 50.61, lonMin: 30.19, lonMax: 30.21 },
+    resolutionM: 180, cols: 2, rows: 2,
+    request: { provider: { id: "synthetic", version: "1" }, roads: { classes: ["primary"], tags: ["highway"] } },
     roads: { source: "snapshot", roadSegments: roadData(detour) },
-  });
+  };
+  assertFull.equal(attachBattleTerrain(s, aiLoaded).ok, true);
+  // Прямой вызов планировщика ИИ получает среду времени выполнения.
+  Object.defineProperty(s, "battleTerrainEnv", { value: createBattleTerrainEnv(aiLoaded), enumerable: false, configurable: true });
   const pl = plan(s);
   assert(pl.orders.some((o) => o.route?.preferRoads === true), "дороги снимка учтены");
 
