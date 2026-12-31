@@ -91,6 +91,11 @@ function normalizeDefense(spec = {}) {
       name: aps.name ?? "КАЗ",
       ammo: Math.max(0, Math.floor(num(aps.ammo, aps.installed === true ? 4 : 0))),
     };
+    // Необязательные ограничения КАЗ из профиля машины; при отсутствии не сохраняются.
+    if (Array.isArray(aps.sectors)) apsState.sectors = [...aps.sectors];
+    if (typeof aps.sectorDeg === "number" && Number.isFinite(aps.sectorDeg)) apsState.sectorDeg = aps.sectorDeg;
+    if (typeof aps.maxSpeedMps === "number" && Number.isFinite(aps.maxSpeedMps)) apsState.maxSpeedMps = aps.maxSpeedMps;
+    if (typeof aps.interceptTopAttack === "boolean") apsState.interceptTopAttack = aps.interceptTopAttack;
   }
   return {
     smokeLaunchers: { charges: Math.max(0, Math.floor(smokeCharges)) },
@@ -899,17 +904,52 @@ export function stepVehicleFireTurn(vehicleOrState, opts = {}) {
 const KOEP_EFFECTIVE_GUIDANCE = new Set(["laser", "saclos_ir", "ir", "saclos", "beam_riding", "laser_beam"]);
 const KOEP_WEAK_GUIDANCE = new Set(["wire", "optical", "manual", "radar", "fiber", "tv", "fire_and_forget_ir"]);
 
+// Типы наведения, корректирующие полёт боеприпаса после пуска (поле guidance каталога).
+// "manual" в каталоге означает ручное прицеливание до выстрела (РПГ-7), а не управление в полёте.
+const GUIDED_IN_FLIGHT = new Set([
+  "saclos", "saclos_ir", "saclos_wire", "saclos_beam", "wire", "fiber",
+  "beam_riding", "laser_beam", "laser", "salh",
+  "ir", "iir", "ir_f_and_f", "fire_and_forget_ir", "tv", "optical",
+  "mclos", "radio", "command", "radar", "active_radar",
+  "gnss", "gps", "inertial", "guided",
+]);
+
+/** Отсутствующее, manual, unguided или неизвестное guidance — неуправляемый боеприпас. */
+export function isGuidedInFlight(spec = {}) {
+  if (!spec || spec.guided === false || typeof spec.guidance !== "string") return false;
+  return GUIDED_IN_FLIGHT.has(spec.guidance.trim().toLowerCase());
+}
+
+// sectors — допустимые проекции; sectorDeg — полная ширина сектора по курсу машины.
+// Направление проверяется, когда вызывающий код его передал.
+function hardKillLimitReason(aps, threat) {
+  const topAttack = Boolean(threat.topAttack) || threat.aspect === "top";
+  const aspect = topAttack ? "top" : threat.aspect;
+  if (topAttack && aps.interceptTopAttack === false) return "атака сверху";
+  if (Array.isArray(aps.sectors) && aspect != null && !aps.sectors.includes(aspect)) return "вне сектора";
+  if (typeof aps.sectorDeg === "number" && Number.isFinite(aps.sectorDeg)
+      && typeof threat.relativeAzimuthDeg === "number" && Number.isFinite(threat.relativeAzimuthDeg)) {
+    const rel = Math.abs(((threat.relativeAzimuthDeg % 360) + 540) % 360 - 180);
+    if (aps.sectorDeg < 360 && rel > Math.max(0, aps.sectorDeg) / 2) return "вне сектора";
+  }
+  if (typeof aps.maxSpeedMps === "number" && Number.isFinite(aps.maxSpeedMps)
+      && num(threat.speedMps, 0) > aps.maxSpeedMps) return "скорость цели выше предела";
+  return null;
+}
+
 /**
  * evaluateAtgmDefense(vehicleOrState, threat, opts)
- * threat: { type: "atgm" | "rpg", guidance, name, topAttack }
- * Порядок: soft-kill (дым → КОЭП), затем hard-kill (КАЗ).
+ * threat: { type: "atgm" | "rpg", guidance, name, topAttack, speedMps, aspect, relativeAzimuthDeg }
+ * Порядок: soft-kill (дым → КОЭП, только управляемые боеприпасы), затем hard-kill (КАЗ).
+ * Маскировка до пуска учитывается при расчёте видимости и вероятности попадания, а не здесь.
  */
 export function evaluateAtgmDefense(vehicleOrState, threat = {}, opts = {}) {
   const wrapped = vehicleOrState && typeof vehicleOrState === "object" && !vehicleOrState.components && vehicleOrState.damageState;
   const s = toDamageState(vehicleOrState);
   const rng = resolveRng(opts.rng ?? opts.seed ?? threat.rng ?? threat.seed, "atgm-defense|" + (s.id ?? s.name));
   const logEntries = [];
-  const guidance = String(threat.guidance ?? "saclos_ir").toLowerCase();
+  const guidance = threat.guidance == null ? "unguided" : String(threat.guidance).trim().toLowerCase();
+  const guidedInFlight = isGuidedInFlight(threat);
   const threatName = threat.name ?? (threat.type === "rpg" ? "граната РПГ" : "ПТУР");
   const def = s.defense;
 
@@ -923,12 +963,12 @@ export function evaluateAtgmDefense(vehicleOrState, threat = {}, opts = {}) {
 
   logEntries.push(`«${s.name}»: атака — ${threatName}, наведение «${guidance}».`);
 
-  // Soft-kill: дымовые гранатомёты.
-  if (!defeated && def.smokeLaunchers.charges > 0 && opts.useSmoke !== false) {
+  // Soft-kill: дымовые гранатомёты — только против управляемых боеприпасов.
+  if (guidedInFlight && !defeated && def.smokeLaunchers.charges > 0 && opts.useSmoke !== false) {
     softKillTriggered = true;
     smokeUsed = true;
     def.smokeLaunchers.charges -= 1;
-    let pSmoke = guidance === "radar" ? 0.25 : guidance === "wire" || guidance === "manual" ? 0.4 : 0.6;
+    let pSmoke = guidance === "radar" ? 0.25 : guidance === "wire" ? 0.4 : 0.6;
     if (threat.topAttack) pSmoke *= 0.7;
     if (rollChance(rng, pSmoke)) {
       defeated = true;
@@ -939,8 +979,8 @@ export function evaluateAtgmDefense(vehicleOrState, threat = {}, opts = {}) {
     }
   }
 
-  // Soft-kill: КОЭП.
-  if (!defeated && def.koep.installed && (def.koep.charges === null || def.koep.charges > 0) && opts.useKoep !== false) {
+  // Soft-kill: КОЭП — только против управляемых боеприпасов.
+  if (guidedInFlight && !defeated && def.koep.installed && (def.koep.charges === null || def.koep.charges > 0) && opts.useKoep !== false) {
     softKillTriggered = true;
     koepUsed = true;
     if (def.koep.charges !== null) def.koep.charges -= 1;
@@ -958,8 +998,13 @@ export function evaluateAtgmDefense(vehicleOrState, threat = {}, opts = {}) {
     }
   }
 
-  // Hard-kill: штатный КАЗ.
-  if (!defeated && def.hardKillAps.installed && def.hardKillAps.ammo > 0) {
+  // Hard-kill: штатный КАЗ — против управляемых и неуправляемых боеприпасов.
+  const apsLimit = !defeated && def.hardKillAps.installed && def.hardKillAps.ammo > 0
+    ? hardKillLimitReason(def.hardKillAps, threat)
+    : null;
+  if (apsLimit) {
+    logEntries.push(`КАЗ «${s.name}»: перехват невозможен (${apsLimit}), ${threatName} прошла.`);
+  } else if (!defeated && def.hardKillAps.installed && def.hardKillAps.ammo > 0) {
     hardKillTriggered = true;
     apsAmmoUsed = true;
     def.hardKillAps.ammo -= 1;

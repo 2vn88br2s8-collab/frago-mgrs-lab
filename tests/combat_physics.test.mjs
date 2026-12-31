@@ -23,9 +23,10 @@ import {
   VEHICLE_ARMAMENT,
 } from "../src/squad_combat.js";
 import { buildOvtCatalog } from "../src/ovt_catalog.js";
-import { stepVehicleFireTurn } from "../src/vehicle_damage_ballistics.js";
+import { stepVehicleFireTurn, isGuidedInFlight, evaluateAtgmDefense, createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
 import {
   OVT_COMBAT_PROFILES,
+  resolveOvtWeaponProfile,
   interpolatePenetrationMm,
   ensureVehicleDamageState,
   resolveImpactAspect,
@@ -655,6 +656,158 @@ test("resolveInfantryBlastSplash: осколочный сплэш ГП-25 по �
   assert.ok(openWounded > 0, "разрыв ГП-25 в открытом поле должен ранить бойцов");
   assert.ok(dugWounded < openWounded, `окоп должен снижать потери от осколков (${dugWounded} vs ${openWounded})`);
 });
+
+test("RPG-7 vs BTR-80: no smoke interception; ATGM vs BTR-80 smoke can defeat", () => {
+  const front = { id: "shooter", side: "zsu", position: { easting: 500000, northing: 5600200 } };
+  const rear = { id: "shooter", side: "zsu", position: { easting: 500000, northing: 5599800 } };
+  const makeBtr = (defense) => ({
+    id: "btr_target",
+    side: "rf",
+    vehicleProfileId: "btr80",
+    headingDeg: 0,
+    position: { easting: 500000, northing: 5600000, zone: 36 },
+    ...(defense ? { defense } : {}),
+  });
+  const smokeCharges = OVT_COMBAT_PROFILES.vehicles.btr80.defense.smokeLaunchers.charges;
+  assert.ok(smokeCharges > 0);
+
+  const unguided = [
+    "rpg7", "rpg7_pg7vl", "rpg26",
+    { weaponId: "rpg7", guidance: "laser", guided: true },
+    { weaponId: "custom_unguided", kind: "anti_armor", warheadType: "HEAT", penetrationMm: 300, guidance: "unguided" },
+    { weaponId: "custom_absent", kind: "anti_armor", warheadType: "HEAT", penetrationMm: 300 },
+  ];
+  for (const weaponSpec of unguided) {
+    for (let seed = 1; seed <= 30; seed += 1) {
+      let spawned = 0;
+      const tgt = makeBtr();
+      const res = resolveAntiVehicleEngagementShot({
+        attackerUnit: front, targetUnit: tgt, weaponSpec, rangeM: 200,
+        hitRollPassed: true, rng: createRng(seed), onSpawnSmoke: () => { spawned += 1; },
+      });
+      assert.equal(res.intercepted, false);
+      assert.equal(res.defenseResult.softKillTriggered, false);
+      assert.equal(res.defenseResult.smokeUsed, false);
+      assert.equal(spawned, 0);
+      assert.equal(tgt.damageState.defense.smokeLaunchers.charges, smokeCharges);
+      assert.ok(res.ballisticResult, "неуправляемый выстрел должен перейти к расчёту баллистики");
+    }
+  }
+
+  for (const weaponId of ["fagot", "stugna", "javelin"]) {
+    let defeatedBySmoke = 0;
+    for (let seed = 1; seed <= 30; seed += 1) {
+      let spawned = 0;
+      const tgt = makeBtr();
+      const res = resolveAntiVehicleEngagementShot({
+        attackerUnit: front, targetUnit: tgt, weaponSpec: { weaponId }, rangeM: 200,
+        hitRollPassed: true, rng: createRng(seed), onSpawnSmoke: () => { spawned += 1; },
+      });
+      assert.equal(res.defenseResult.smokeUsed, true);
+      assert.equal(spawned, 1);
+      assert.equal(tgt.damageState.defense.smokeLaunchers.charges, smokeCharges - 1);
+      if (res.defenseResult.outcome === "obscured_smoke") {
+        defeatedBySmoke += 1;
+        assert.equal(res.intercepted, true);
+        assert.equal(res.vehicleDamage, 0);
+      }
+    }
+    assert.ok(defeatedBySmoke > 0, "дым должен срывать наведение: " + weaponId);
+  }
+
+  for (const guidance of ["wire", "beam_riding", "laser", "ir", "ir_f_and_f", "tv"]) {
+    assert.equal(isGuidedInFlight({ guidance }), true, guidance);
+  }
+  for (const guidance of [undefined, null, "", "manual", "unguided"]) {
+    assert.equal(isGuidedInFlight({ guidance, guided: true }), false);
+  }
+
+  const koepOnly = evaluateAtgmDefense(
+    createVehicleDamageState({ koep: { installed: true, charges: 2 } }),
+    { type: "rpg", guidance: "manual" },
+    { rng: createRng(1) },
+  );
+  assert.equal(koepOnly.koepUsed, false);
+  assert.equal(koepOnly.remainingDefense.koep.charges, 2);
+
+  // КАЗ перехватывает РПГ в своём секторе, но не вне сектора и без боезапаса.
+  const apsDefense = (extra = {}) => ({
+    smokeLaunchers: { charges: smokeCharges },
+    koep: { installed: false },
+    hardKillAps: { installed: true, name: "Арена", ammo: 4, sectorDeg: 120, maxSpeedMps: 900, ...extra },
+  });
+  let apsIntercepts = 0;
+  for (let seed = 1; seed <= 30; seed += 1) {
+    const tgt = makeBtr(apsDefense());
+    const res = resolveAntiVehicleEngagementShot({
+      attackerUnit: front, targetUnit: tgt, weaponSpec: "rpg7", rangeM: 200,
+      hitRollPassed: true, rng: createRng(seed),
+    });
+    assert.equal(res.defenseResult.smokeUsed, false);
+    assert.equal(res.defenseResult.hardKillTriggered, true);
+    assert.equal(tgt.damageState.defense.hardKillAps.ammo, 3);
+    if (res.defenseResult.outcome === "intercepted_hard_kill") apsIntercepts += 1;
+
+    for (const [attackerUnit, extra] of [
+      [rear, {}],
+      [rear, { sectorDeg: undefined, sectors: ["front"] }],
+      [front, { maxSpeedMps: 100 }],
+      [front, { ammo: 0 }],
+    ]) {
+      const blocked = resolveAntiVehicleEngagementShot({
+        attackerUnit, targetUnit: makeBtr(apsDefense(extra)), weaponSpec: "rpg7", rangeM: 200,
+        hitRollPassed: true, rng: createRng(seed),
+      });
+      assert.equal(blocked.intercepted, false);
+      assert.equal(blocked.defenseResult.softKillTriggered, false);
+      assert.equal(blocked.defenseResult.hardKillTriggered, false);
+      assert.equal(blocked.defenseResult.apsAmmoUsed, false);
+    }
+  }
+  assert.ok(apsIntercepts > 0, "КАЗ должен перехватывать РПГ в своём секторе");
+});
+
+test("resolveOvtWeaponProfile: каталог главный, legacy-объект дополняет только отсутствующие поля", () => {
+  for (const [id, catalog] of Object.entries(OVT_COMBAT_PROFILES.weapons)) {
+    const legacy = {
+      weaponId: id,
+      penetrationMm: 9999,
+      guidance: "laser",
+      guided: true,
+      caliberMm: 1,
+      kind: "legacy_kind",
+      penetrationByRangeM: [[0, 9999]],
+      legacyLabel: "дополнительное поле",
+    };
+    const before = JSON.stringify(legacy);
+    const res = resolveOvtWeaponProfile(legacy);
+    for (const [key, value] of Object.entries(catalog)) {
+      assert.deepEqual(res[key], value, id + "." + key);
+    }
+    assert.equal(res.legacyLabel, "дополнительное поле");
+    assert.equal(JSON.stringify(legacy), before, "входной объект не должен изменяться");
+  }
+
+  const rpg = resolveOvtWeaponProfile({
+    id: "rpg7", guided: true, guidance: "ir", penetrationByRangeM: [[0, 9999]],
+  });
+  assert.equal(rpg.guidance, "manual");
+  assert.equal(rpg.guided, undefined);
+  assert.equal(interpolatePenetrationMm(rpg, 100), OVT_COMBAT_PROFILES.weapons.rpg7.penetrationMm);
+
+  // ak74 не задаёт speedMps: legacy-поле заполняет пробел.
+  assert.equal(OVT_COMBAT_PROFILES.weapons.ak74.speedMps, undefined);
+  assert.equal(resolveOvtWeaponProfile({ id: "ak74", speedMps: 900 }).speedMps, 900);
+
+  const variant = resolveOvtWeaponProfile({ weaponId: "2a46_125mm", warheadType: "AP" }, "HE");
+  assert.equal(variant.warheadType, "HE");
+  assert.deepEqual(variant.penetrationByRangeM, OVT_COMBAT_PROFILES.weapons["2a46_125mm"].ammoVariants.HE.penetrationByRangeM);
+
+  const custom = { weaponId: "custom_weapon", kind: "anti_armor", penetrationMm: 123 };
+  assert.deepEqual(resolveOvtWeaponProfile(custom), custom);
+  assert.deepEqual(resolveOvtWeaponProfile("rpg7"), { weaponId: "rpg7", ...OVT_COMBAT_PROFILES.weapons.rpg7 });
+});
+
 
 // ---------------------------------------------------------------------------
 // 6. Статическая гигиена
