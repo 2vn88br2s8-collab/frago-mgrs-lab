@@ -534,6 +534,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
     sensors: true,
     engineering: true,
     battleRoads: true,
+    battleForests: true,
+    battleBuiltUp: true,
     ...(opts.layerFlags || {}),
   };
 
@@ -3083,6 +3085,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawDeploymentOverlay();
     drawContactAxisOverlay();
     drawPoligonObjectiveOverlay();
+    drawBattleAreasLayer();
     drawBattleRoadsLayer();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
@@ -3361,6 +3364,63 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   let poligonObjectiveOverlay = null;
   let battleRoadsOverlay = null;
+  let battleAreasOverlay = null;
+  let hatchPattern = null;
+
+  /** Леса и застройка района боя: зоны { kind, polygon: [{ lat, lon }] }. */
+  function drawBattleAreasLayer() {
+    if (!battleAreasOverlay) return;
+    const zones = Array.isArray(battleAreasOverlay.zones) ? battleAreasOverlay.zones : [];
+    if (!zones.length) return;
+    const trace = (poly) => {
+      ctx.beginPath();
+      poly.forEach((pt, i) => {
+        const p = worldToScreen(pt.lat, pt.lon);
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      });
+      ctx.closePath();
+    };
+    const valid = (z) => z && Array.isArray(z.polygon) && z.polygon.filter((pt) => pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lon)).length >= 3;
+    if (layerFlags.battleForests !== false) {
+      ctx.save();
+      for (const z of zones) {
+        if (!valid(z) || !(z.kind === "forest" || z.kind === "treeline")) continue;
+        trace(z.polygon.filter((pt) => pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lon)));
+        ctx.fillStyle = "rgba(74, 140, 74, 0.28)";
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "rgba(110, 170, 100, 0.45)";
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    if (layerFlags.battleBuiltUp !== false) {
+      ctx.save();
+      if (!hatchPattern) {
+        const c = document.createElement("canvas");
+        c.width = 8; c.height = 8;
+        const h = c.getContext("2d");
+        h.strokeStyle = "rgba(170, 176, 186, 0.75)";
+        h.lineWidth = 1.2;
+        h.beginPath();
+        h.moveTo(-2, 6); h.lineTo(6, -2);
+        h.moveTo(2, 10); h.lineTo(10, 2);
+        h.stroke();
+        hatchPattern = ctx.createPattern(c, "repeat");
+      }
+      for (const z of zones) {
+        if (!valid(z) || z.kind !== "building") continue;
+        trace(z.polygon.filter((pt) => pt && Number.isFinite(pt.lat) && Number.isFinite(pt.lon)));
+        ctx.fillStyle = "rgba(120, 126, 136, 0.22)";
+        ctx.fill();
+        if (hatchPattern) { ctx.fillStyle = hatchPattern; ctx.fill(); }
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = "rgba(180, 186, 196, 0.7)";
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
 
   /** Тонкий слой загруженных дорог района боя (сегменты { points: [{ lat, lon }] }). */
   function drawBattleRoadsLayer() {
@@ -3369,18 +3429,26 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.setLineDash([]);
-    for (const seg of battleRoadsOverlay) {
-      const pts = seg && Array.isArray(seg.points) ? seg.points : [];
-      if (pts.length < 2) continue;
-      ctx.beginPath();
-      pts.forEach((pt, i) => {
-        const p = worldToScreen(pt.lat, pt.lon);
-        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
-      });
-      const paved = seg.surface === "asphalt";
-      ctx.lineWidth = paved ? 1.6 : 1.1;
-      ctx.strokeStyle = paved ? "rgba(251, 146, 60, 0.85)" : "rgba(253, 186, 116, 0.7)";
-      ctx.stroke();
+    for (let pass = 0; pass < 2; pass++) {
+      for (const seg of battleRoadsOverlay) {
+        const pts = seg && Array.isArray(seg.points) ? seg.points : [];
+        if (pts.length < 2) continue;
+        ctx.beginPath();
+        pts.forEach((pt, i) => {
+          const p = worldToScreen(pt.lat, pt.lon);
+          if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+        });
+        const paved = seg.surface === "asphalt";
+        const width = paved ? 1.6 : 1.1;
+        if (pass === 0) {
+          ctx.lineWidth = width + 2;
+          ctx.strokeStyle = "rgba(28, 32, 36, 0.85)";
+        } else {
+          ctx.lineWidth = width;
+          ctx.strokeStyle = paved ? "rgba(222, 226, 230, 0.95)" : "rgba(198, 202, 206, 0.9)";
+        }
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }
@@ -3850,6 +3918,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
       battleRoadsOverlay = Array.isArray(segments) ? segments : null;
     },
     getBattleRoadsOverlay() { return battleRoadsOverlay; },
+    setBattleAreasOverlay(areas) {
+      battleAreasOverlay = areas && typeof areas === "object" ? areas : null;
+    },
+    getBattleAreasOverlay() { return battleAreasOverlay; },
     setDeploymentOverlay(next) {
       deploymentOverlay = next && typeof next === "object" ? next : null;
       render(lastState);

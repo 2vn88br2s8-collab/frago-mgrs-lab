@@ -2270,12 +2270,25 @@ export function layoutStructure(structure, templates, params = {}) {
     let cursor = 0;
     let fwdRight = null;
     let fwdLeft = null;
+    let previousFirstLineLeft = null;
     forward.forEach((b) => {
-      const shift = cursor - b.right;
+      let shift = cursor - b.right;
+      const firstLine = b.items.filter((it) => it.kind === "squad" && it.depth === 0);
+      if (spreading && previousFirstLineLeft !== null && firstLine.length) {
+        // Соседние взводы первой линии соблюдают общий интервал и на границе рот.
+        const rightmost = Math.max(...firstLine.map((it) => it.across));
+        const gap = previousFirstLineLeft - (rightmost + shift) - N.squad.frontageMinM;
+        const bounded = Math.max(N.platoon.intervalBetweenPlatoonsMinM, Math.min(N.platoon.intervalBetweenPlatoonsMaxM, gap));
+        shift += gap - bounded;
+      }
+      if (firstLine.length) previousFirstLineLeft = Math.min(...firstLine.map((it) => it.across)) + shift;
       b.items.forEach((it) => placed.set(it.node.id, { across: it.across + shift, depth: it.depth, echelon: it.echelon, platoonEchelon: it.rearPlatoon ? 2 : 1, companyEchelon: 1, level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
       if (fwdRight === null) fwdRight = cursor;
       fwdLeft = b.left + shift;
-      cursor = fwdLeft - P.intervalBetweenCompaniesM;
+      const companyGap = spreading
+        ? Math.max(N.platoon.intervalBetweenPlatoonsMinM, Math.min(N.platoon.intervalBetweenPlatoonsMaxM, P.intervalBetweenCompaniesM))
+        : P.intervalBetweenCompaniesM;
+      cursor = fwdLeft - companyGap;
       companiesOut.push({ id: b.id, echelon: 1 });
     });
     const center = ((fwdRight ?? 0) + (fwdLeft ?? 0)) / 2;
@@ -2926,6 +2939,19 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
     }
   }
 
+  // Исключение только для двух тыловых групп, расположенных за разными передовыми подразделениями.
+  // Первая линия, в том числе границы соседних рот, проверяется без исключений.
+  const rearSupportGroup = (u) => {
+    const d = loc.get(u.id).depthM;
+    if (d <= frontDepth + 1) return null;
+    const pl = u.echelon === "platoon" ? u.structureNodeId : ancestorAt(u.structureNodeId, ["platoon"]);
+    if (!pl) return null;
+    if ((byPlatoon.get(pl) || []).some((v) => loc.get(v.id).depthM < d - 50)) return "platoon:" + pl;
+    const co = ancestorAt(u.structureNodeId, ["company", "battery"]);
+    if (co && (byCompany.get(co) || []).some((v) => loc.get(v.id).depthM < d - 50)) return "company:" + co;
+    return null;
+  };
+
   // Интервалы между отделениями разных взводов одной линии и взаимное наблюдение соседей по фронту.
   const lineKey = (u) => Math.round(loc.get(u.id).depthM / 25);
   const lines = new Map();
@@ -2941,15 +2967,8 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
       const plA = a.echelon === "platoon" ? a.structureNodeId : ancestorAt(a.structureNodeId, ["platoon"]);
       const plB = b.echelon === "platoon" ? b.structureNodeId : ancestorAt(b.structureNodeId, ["platoon"]);
       const gap = loc.get(a.id).rightM - loc.get(b.id).rightM - N.squad.frontageMinM;
-      // В глубине отдельные отделения и роты стоят за своими передовыми подразделениями.
-      // Их связь с поддерживаемыми отделениями проверяется ниже.
-      const rearA = loc.get(a.id).depthM > frontDepth + 1;
-      const rearB = loc.get(b.id).depthM > frontDepth + 1;
-      const platoonRear = (u, pl) => pl && (byPlatoon.get(pl) || []).some((v) => loc.get(v.id).depthM < loc.get(u.id).depthM - 50);
-      const separatedRear = rearA && rearB && plA !== plB && (
-        platoonRear(a, plA) || platoonRear(b, plB)
-        || ancestorAt(a.structureNodeId, ["company", "battery"]) !== ancestorAt(b.structureNodeId, ["company", "battery"])
-      );
+      const supportA = rearSupportGroup(a), supportB = rearSupportGroup(b);
+      const separatedRear = plA !== plB && supportA !== null && supportB !== null && supportA !== supportB;
       if (plA !== plB) {
         if (gap < N.platoon.intervalBetweenPlatoonsMinM - 1) add("platoon_interval_min", [a.id, b.id], "Соседние отделения разных взводов: интервал " + Math.round(gap) + " м меньше " + N.platoon.intervalBetweenPlatoonsMinM + " м.", gap, N.platoon.intervalBetweenPlatoonsMinM);
         if (!separatedRear && gap > N.platoon.intervalBetweenPlatoonsMaxM + 1) add("platoon_interval_max", [a.id, b.id], "Соседние отделения разных взводов: интервал " + Math.round(gap) + " м больше " + N.platoon.intervalBetweenPlatoonsMaxM + " м.", gap, N.platoon.intervalBetweenPlatoonsMaxM);

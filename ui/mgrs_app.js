@@ -68,6 +68,8 @@ import {
   setMarchContactReaction,
   attachBattleTerrain,
   isBattleTerrainPending,
+  attachBattleWeather,
+  isBattleWeatherPending,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -139,6 +141,7 @@ import {
 } from "../src/sandbox_deployment.js";
 import { loadBattleTerrain, restoreBattleTerrain, BATTLE_TERRAIN_FALLBACK_LABEL_RU } from "../src/battle_terrain_online.js";
 import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU } from "./battle_terrain_ui.js";
+import { loadBattleWeather, restoreBattleWeather, battleWeatherHour } from "../src/environment_weather.js";
 import { getAttackerObjectives } from "../src/quick_battle.js";
 import { getVictoryStatusForSide } from "../src/victory.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
@@ -147,7 +150,7 @@ import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_R
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
-import { applySandboxScenarioToState } from "../src/quick_battle.js";
+import { applySandboxScenarioToState, battleStartIso, battleWeatherSourceForSetup, restoreSandboxBattleDate } from "../src/quick_battle.js";
 import {
   isPoligonState,
   isZsuFactionSide,
@@ -3669,6 +3672,7 @@ export function initMgrsHud() {
     syncBattleRoadsOverlay();
     syncDeploymentStartGate();
     syncNextTurnGate();
+    syncBattleWeatherHud();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
     scheduleChainControlsUpdate();
@@ -4238,6 +4242,8 @@ export function initMgrsHud() {
   function applySnapshotState(snapshot) {
     if (!snapshot || typeof snapshot !== "object") return;
     battleTerrainRuntimeRoads = null;
+    battleTerrainRuntimeAreas = null;
+    battleWeatherRuntime = null;
     const savedRng = snapshot.rngState;
     for (const k of Object.keys(state)) {
       if (k === "rng") continue;
@@ -4289,7 +4295,9 @@ export function initMgrsHud() {
     invalidateCombatStatusCache();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
+    restoreSandboxBattleDate(state);
     maybeRefetchBattleTerrain("restore");
+    maybeRefetchBattleWeather("restore");
   }
 
   function triggerJsonDownload(filename, jsonText) {
@@ -4884,14 +4892,17 @@ export function initMgrsHud() {
   function syncBattleTerrainStatus() {
     const ui = ensureBattleTerrainStatusUi();
     if (!ui) return;
-    const visible = battleTerrainPreload.phase !== "idle" && (Boolean(deploymentPhase) || battleTerrainPreload.restore);
+    const visible = (battleTerrainPreload.phase !== "idle" || battleWeatherPreload.phase !== "idle")
+      && (Boolean(deploymentPhase) || battleTerrainPreload.restore || battleWeatherPreload.restore);
 
     ui.update({
       visible,
       phase: battleTerrainPreload.phase,
       loaded: battleTerrainPreload.loaded,
-      noteRu: battleTerrainPreload.noteRu,
+      noteRu: [battleTerrainPreload.noteRu, battleWeatherPreload.noteRu].filter(Boolean).join(" · "),
+      weather: battleWeatherPreload.phase !== "idle" ? { phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded } : null,
     });
+    syncBattleWeatherHud();
     syncDeploymentStartGate();
   }
 
@@ -4924,6 +4935,17 @@ export function initMgrsHud() {
       segments = battleTerrainRuntimeRoads;
     }
     mapLayer.setBattleRoadsOverlay(segments && segments.length ? segments : null);
+    if (typeof mapLayer.setBattleAreasOverlay === "function") {
+      let zones = null;
+      if (deploymentPhase) zones = battleTerrainAreasOf(battleTerrainPreload.loaded);
+      else if (state && state.mode === "poligon" && state.terrainRequest) zones = battleTerrainRuntimeAreas;
+      mapLayer.setBattleAreasOverlay(zones && zones.length ? { zones } : null);
+    }
+  }
+
+  function battleTerrainAreasOf(loaded) {
+    if (loaded && loaded.areas && Array.isArray(loaded.areas.zones)) return loaded.areas.zones;
+    return null;
   }
 
   function resetBattleTerrainPreload() {
@@ -4996,6 +5018,7 @@ export function initMgrsHud() {
   }
 
   function cancelBattleTerrainPreload() {
+    cancelBattleWeatherPreload();
     if (battleTerrainPreload.phase !== "loading" || !battleTerrainPreload.controller) return;
     battleTerrainPreload.cancelled = true;
     try { battleTerrainPreload.controller.abort(); } catch (_) { /* уже завершено */ }
@@ -5023,7 +5046,9 @@ export function initMgrsHud() {
     }
   }
 
+  let battleTerrainRuntimeAreas = null;
   function rememberBattleTerrainRoads(loaded) {
+    battleTerrainRuntimeAreas = battleTerrainAreasOf(loaded);
     const segs = battleTerrainRoadsOf(loaded);
     battleTerrainRuntimeRoads = segs && segs.length ? segs : null;
   }
@@ -5130,9 +5155,277 @@ export function initMgrsHud() {
     return Promise.resolve(null);
   }
 
+
+  // ------------------------------------------------------------------ Погода района боя
+  const battleWeatherPreload = {
+    phase: "idle", // idle | loading | done
+    controller: null,
+    loaded: null,
+    cancelled: false,
+    restore: false,
+    noteRu: "",
+    token: 0,
+    request: null,
+    promise: null,
+    battleActive: false,
+  };
+  let battleWeatherRuntime = null; // загруженная погода текущей партии (только в памяти)
+  let battleWeatherHudEl = null;
+
+  function weatherFetchHook() {
+    if (typeof window === "undefined") return {};
+    if (typeof window.__BATTLE_WEATHER_FETCH__ === "function") return { fetchImpl: window.__BATTLE_WEATHER_FETCH__ };
+    if (typeof window.__BATTLE_TERRAIN_FETCH__ === "function") return { fetchImpl: window.__BATTLE_TERRAIN_FETCH__ };
+    return {};
+  }
+
+  function battleWeatherCentre(scenario) {
+    const axis = scenario && scenario.location && Array.isArray(scenario.location.contactAxis) ? scenario.location.contactAxis : null;
+    if (axis && axis.length >= 2) {
+      // Середина оси соприкосновения по длине ломаной.
+      const seg = [];
+      let total = 0;
+      for (let i = 1; i < axis.length; i++) {
+        const a = axis[i - 1], b = axis[i];
+        const d = Math.hypot((b.lat - a.lat) * 111000, (b.lon - a.lon) * 111000 * Math.cos(a.lat * Math.PI / 180));
+        seg.push(d); total += d;
+      }
+      let half = total / 2;
+      for (let i = 0; i < seg.length; i++) {
+        if (half <= seg[i] || i === seg.length - 1) {
+          const t = seg[i] > 0 ? Math.min(1, half / seg[i]) : 0;
+          const a = axis[i], b = axis[i + 1];
+          return { lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t };
+        }
+        half -= seg[i];
+      }
+    }
+    const c = scenario && scenario.location && scenario.location.center;
+    if (c && Number.isFinite(c.lat) && Number.isFinite(c.lon)) return { lat: c.lat, lon: c.lon };
+    try {
+      const req = getSandboxReliefRequest(scenario);
+      if (req && req.bbox) return { lat: (req.bbox.latMin + req.bbox.latMax) / 2, lon: (req.bbox.lonMin + req.bbox.lonMax) / 2 };
+    } catch (_) { /* нет района */ }
+    return null;
+  }
+
+  function battleWeatherSetupOf(scenario) {
+    return (scenario && (scenario.setup || scenario.sandboxSetup)) || contactAxisSetup || {};
+  }
+
+  function battleWeatherStartIso(scenario) {
+    return battleStartIso(battleWeatherSetupOf(scenario));
+  }
+
+  // Загрузчик погоды не принимает источник напрямую: выбор по дате боя передаётся через опорный момент nowMs.
+  function weatherSourceOption(setup, startIso) {
+    if (!setup || typeof setup !== "object") return {};
+    const ms = Date.parse(startIso);
+    if (!Number.isFinite(ms)) return {};
+    const source = battleWeatherSourceForSetup(setup);
+    const day = 86400000;
+    if (source === "archive") return { nowMs: ms + 8 * day };
+    if (source === "forecast") return { nowMs: ms };
+    return {};
+  }
+
+  function battleWeatherHours(scenario) {
+    const setup = (scenario && (scenario.setup || scenario.sandboxSetup)) || contactAxisSetup || {};
+    const maxTurns = Number(setup.victory && setup.victory.maxTurns) || Number(scenario && scenario.maxTurns) || 20;
+    const dur = Number(scenario && scenario.turnDurationMin) || 10;
+    return Math.max(1, Math.min(24 * 16, Math.ceil((maxTurns * dur) / 60) + 1));
+  }
+
+  function resetBattleWeatherPreload() {
+    if (battleWeatherPreload.controller) {
+      try { battleWeatherPreload.controller.abort(); } catch (_) { /* уже завершено */ }
+    }
+    battleWeatherPreload.token += 1;
+    battleWeatherPreload.phase = "idle";
+    battleWeatherPreload.controller = null;
+    battleWeatherPreload.loaded = null;
+    battleWeatherPreload.cancelled = false;
+    battleWeatherPreload.restore = false;
+    battleWeatherPreload.noteRu = "";
+    battleWeatherPreload.promise = null;
+  }
+
+  function attachWeatherToBattle(loaded) {
+    if (!loaded || !battleWeatherPreload.battleActive || !state || state.mode !== "poligon") return;
+    try {
+      attachBattleWeather(state, loaded);
+      battleWeatherRuntime = loaded;
+    } catch (_) { /* встроенная погода */ }
+  }
+
+  function startBattleWeatherPreload(scenario) {
+    resetBattleWeatherPreload();
+    battleWeatherPreload.battleActive = false;
+    battleWeatherRuntime = null;
+    const token = battleWeatherPreload.token;
+    const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const offline = browserOffline || battleTerrainPreload.onlineEnabled === false;
+    const centre = battleWeatherCentre(scenario);
+    battleWeatherPreload.phase = "loading";
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    battleWeatherPreload.controller = controller;
+    const finish = (loaded, noteRu) => {
+      if (token !== battleWeatherPreload.token) return;
+      battleWeatherPreload.phase = "done";
+      battleWeatherPreload.loaded = loaded || null;
+      battleWeatherPreload.controller = null;
+      battleWeatherPreload.noteRu = noteRu || "";
+      battleWeatherPreload.promise = null;
+      attachWeatherToBattle(loaded);
+      syncBattleTerrainStatus();
+      if (typeof renderAll === "function") renderAll();
+    };
+    if (!centre) {
+      finish(null, "");
+      return;
+    }
+    const request = { lat: centre.lat, lon: centre.lon, startIso: null, hours: battleWeatherHours(scenario) };
+    battleWeatherPreload.request = request;
+    let sourceOpts = {};
+    battleWeatherPreload.promise = Promise.resolve()
+      .then(() => {
+        request.startIso = battleWeatherStartIso(scenario);
+        sourceOpts = weatherSourceOption(battleWeatherSetupOf(scenario), request.startIso);
+        return loadBattleWeather(request, { offline, signal: controller ? controller.signal : undefined, ...weatherFetchHook(), ...sourceOpts });
+      })
+      .then((loaded) => finish(loaded, ""))
+      .catch(() => {
+        if (battleWeatherPreload.cancelled && token === battleWeatherPreload.token) {
+          return loadBattleWeather(request, { offline: true, ...sourceOpts }).then((loaded) => finish(loaded, "Загрузка погоды отменена"), () => finish(null, "Загрузка погоды отменена"));
+        }
+        return finish(null, "Ошибка загрузки погоды: используется встроенная погода");
+      });
+    syncBattleTerrainStatus();
+  }
+
+  function cancelBattleWeatherPreload() {
+    if (battleWeatherPreload.phase !== "loading" || !battleWeatherPreload.controller) return;
+    battleWeatherPreload.cancelled = true;
+    try { battleWeatherPreload.controller.abort(); } catch (_) { /* уже завершено */ }
+  }
+
+  /** Повторная загрузка погоды по сохранённым параметрам (восстановление, повтор). */
+  function refetchBattleWeatherForState(reason) {
+    if (!state || !state.weatherRequest || typeof state.weatherRequest !== "object") return Promise.resolve(null);
+    if (battleWeatherPreload.restore && battleWeatherPreload.promise) return battleWeatherPreload.promise;
+    resetBattleWeatherPreload();
+    const token = battleWeatherPreload.token;
+    const gate = battleTerrainOnlineAllowed();
+    const offline = !gate.online;
+    battleWeatherPreload.restore = true;
+    battleWeatherPreload.battleActive = true;
+    battleWeatherPreload.phase = "loading";
+    battleWeatherRuntime = null;
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    battleWeatherPreload.controller = controller;
+    const request = state.weatherRequest;
+    syncBattleTerrainStatus();
+    const finish = (result, noteRu) => {
+      if (token !== battleWeatherPreload.token) return null;
+      const loaded = result && result.loaded ? result.loaded : null;
+      if (loaded) {
+        try { attachBattleWeather(state, loaded); battleWeatherRuntime = loaded; } catch (_) { /* встроенная погода */ }
+      }
+      const notes = [];
+      if (noteRu) notes.push(noteRu);
+      if (result && result.warningRu) notes.push(result.warningRu);
+      if (!loaded || loaded.fallback) notes.push("Погода: использованы встроенные данные");
+      battleWeatherPreload.phase = "done";
+      battleWeatherPreload.loaded = loaded;
+      battleWeatherPreload.controller = null;
+      battleWeatherPreload.noteRu = [...new Set(notes)].join(" · ");
+      battleWeatherPreload.restoreResult = result || null;
+      battleWeatherPreload.promise = null;
+      syncBattleTerrainStatus();
+      renderAll();
+      return { result, reason };
+    };
+    battleWeatherPreload.promise = Promise.resolve()
+      .then(() => restoreBattleWeather(request, { offline, signal: controller ? controller.signal : undefined, ...weatherFetchHook(), ...weatherSourceOption(state.sandboxSetup, request.startIso) }))
+      .then((result) => finish(result, ""))
+      .catch(() => {
+        if (battleWeatherPreload.cancelled && token === battleWeatherPreload.token) {
+          return restoreBattleWeather(request, { offline: true }).then((result) => finish(result, "Загрузка погоды отменена"), () => finish(null, "Загрузка погоды отменена"));
+        }
+        return finish(null, "Ошибка загрузки погоды");
+      });
+    return battleWeatherPreload.promise;
+  }
+
+  function maybeRefetchBattleWeather(reason) {
+    if (state && state.weatherRequest && isBattleWeatherPending(state)) return refetchBattleWeatherForState(reason);
+    return Promise.resolve(null);
+  }
+
+  const WEATHER_KIND_RU = Object.freeze({ clear: "Ясно", overcast: "Облачно", haze: "Дымка", fog: "Туман", rain: "Дождь", snow: "Снег", storm: "Ливень" });
+  const WEATHER_GROUND_RU = Object.freeze({ dry: "сухо", wet: "влажно", mud: "грязь", frozen: "мёрзлый" });
+  const WEATHER_BUILTIN_RU = Object.freeze({ clear: "Ясно", rain: "Дождь", snow: "Снег", fog: "Туман", overcast: "Облачно", storm: "Ливень", mud: "Дождь" });
+
+  function windCompassRu(deg) {
+    if (!Number.isFinite(deg)) return "";
+    const names = ["С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"];
+    return names[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+  }
+
+  function fmtNumRu(v, digits = 0) {
+    const f = 10 ** digits;
+    return String(Math.round(v * f) / f).replace(".", ",");
+  }
+
+  function battleWeatherElapsedMin() {
+    if (Number.isFinite(state.simTimeMin)) return state.simTimeMin;
+    const dur = Number(state.turnDurationMin) > 0 ? Number(state.turnDurationMin) : 10;
+    return Math.max(0, (Number(state.turn) || 1) - 1) * dur;
+  }
+
+  function battleWeatherLineRu() {
+    const loaded = battleWeatherRuntime;
+    const online = loaded && loaded.source === "online" && !loaded.fallback && Array.isArray(loaded.hours) && loaded.hours.length;
+    if (online && !isBattleWeatherPending(state)) {
+      const h = battleWeatherHour(loaded, battleWeatherElapsedMin());
+      if (h) {
+        const parts = [WEATHER_KIND_RU[h.kind] || "Погода"];
+        if (Number.isFinite(h.temperatureC)) parts.push(fmtNumRu(h.temperatureC) + " °C");
+        if (Number.isFinite(h.visibilityM)) parts.push("видимость " + (h.visibilityM >= 1000 ? fmtNumRu(h.visibilityM / 1000, 1) + " км" : fmtNumRu(h.visibilityM) + " м"));
+        if (Number.isFinite(h.windSpeedMs)) parts.push("ветер " + (windCompassRu(h.windDirectionFromDeg) + " " + fmtNumRu(h.windSpeedMs) + " м/с").trim());
+        if (h.ground && WEATHER_GROUND_RU[h.ground]) parts.push("грунт: " + WEATHER_GROUND_RU[h.ground]);
+        return parts.join(" · ");
+      }
+    }
+    const w = state.weather;
+    const key = typeof w === "string" ? w : (w && (w.kind || w.type || w.preset)) || "clear";
+    const pending = battleWeatherPreload.phase === "loading" || isBattleWeatherPending(state);
+    return (WEATHER_BUILTIN_RU[key] || "Погода сценария") + " · встроенная погода" + (pending ? " (загрузка…)" : "");
+  }
+
+  function syncBattleWeatherHud() {
+    if (typeof document === "undefined") return;
+    const statusShown = Boolean(battleTerrainStatusUi && battleTerrainStatusUi.root && !battleTerrainStatusUi.root.hidden);
+    const show = state && state.mode === "poligon" && !deploymentPhase && !contactAxisActive && !statusShown && Boolean(state.weatherRequest || battleWeatherRuntime);
+    if (!battleWeatherHudEl) {
+      if (!show) return;
+      battleWeatherHudEl = document.createElement("div");
+      battleWeatherHudEl.className = "bw-hud";
+      battleWeatherHudEl.id = "ttBattleWeatherHud";
+      battleWeatherHudEl.setAttribute("data-tt", "battleWeather");
+      document.body.appendChild(battleWeatherHudEl);
+    }
+    battleWeatherHudEl.hidden = !show;
+    if (show) {
+      const text = battleWeatherLineRu();
+      if (battleWeatherHudEl.textContent !== text) battleWeatherHudEl.textContent = text;
+    }
+  }
+
   function closePoligonDeployment() {
     deploymentPhase = null;
     if (battleTerrainPreload.phase === "loading") resetBattleTerrainPreload();
+    if (!battleWeatherPreload.battleActive && battleWeatherPreload.phase === "loading") resetBattleWeatherPreload();
     if (battleTerrainStatusUi) battleTerrainStatusUi.hide();
     if (typeof document !== "undefined" && document.body) {
       document.body.classList.remove("deployment-active");
@@ -5541,6 +5834,7 @@ export function initMgrsHud() {
     const opened = openPoligonDeployment(built);
     battleTerrainPreload.onlineEnabled = !(contactAxisUi && typeof contactAxisUi.isOnlineTerrainEnabled === "function") || contactAxisUi.isOnlineTerrainEnabled();
     startBattleTerrainPreload(built);
+    startBattleWeatherPreload(built);
     return opened;
   }
 
@@ -5644,6 +5938,11 @@ export function initMgrsHud() {
       state.sandboxSetup.battleTerrainOnline = state.battleTerrainOnline;
     }
     battleTerrainPreload.phase = "idle";
+    battleWeatherPreload.battleActive = true;
+    if (battleWeatherPreload.phase === "done" && battleWeatherPreload.loaded) {
+      try { attachBattleWeather(state, battleWeatherPreload.loaded); battleWeatherRuntime = battleWeatherPreload.loaded; } catch (_) { /* встроенная погода */ }
+      battleWeatherPreload.phase = "idle";
+    }
     state.deploymentActive = false;
     state.pendingAction = null;
     setPrompt(null);
@@ -5686,7 +5985,7 @@ export function initMgrsHud() {
     // «Сохранить бой» получает историю без онлайн-данных (рельеф и дороги боя подгружаются заново).
     getHistoryStore: () => historyStoreWithoutOnlineTerrain(historyStore, (store, turn) => { const cur = store.currentTurn; try { return rewindToTurn(store, turn); } finally { store.currentTurn = cur; } }),
     getStorage,
-    prepareReplayTerrain: () => (state && state.terrainRequest ? refetchBattleTerrainForState("replay") : Promise.resolve(null)),
+    prepareReplayTerrain: () => Promise.all([state && state.terrainRequest ? refetchBattleTerrainForState("replay") : Promise.resolve(null), state && state.weatherRequest ? refetchBattleWeatherForState("replay") : Promise.resolve(null)]),
     assignFireTarget: (unitId, targetId, o) => setFireTarget(unitId, targetId, o),
   });
 
@@ -6089,6 +6388,12 @@ export function initMgrsHud() {
       restoreResult: () => battleTerrainPreload.restoreResult,
       refetch: (reason) => refetchBattleTerrainForState(reason || "test"),
       whenRestored: () => battleTerrainRestorePromise || Promise.resolve(null),
+    },
+    battleWeather: {
+      getStatus: () => ({ phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded, noteRu: battleWeatherPreload.noteRu, request: battleWeatherPreload.request, restoreResult: battleWeatherPreload.restoreResult || null }),
+      pending: () => isBattleWeatherPending(state),
+      line: () => battleWeatherLineRu(),
+      whenLoaded: () => battleWeatherPreload.promise || Promise.resolve(null),
     },
     deployment: {
       isActive: () => Boolean(deploymentPhase),

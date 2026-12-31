@@ -23,6 +23,8 @@ import {
   SANDBOX_TASKS,
   SANDBOX_SIDE_PROFILES,
   createDefaultSandboxSetup,
+  battleDateRange,
+  battleWeatherSourceForSetup,
   validateSandboxSetup,
   serializeSandboxSetup,
   deserializeSandboxSetup,
@@ -613,9 +615,10 @@ export function createQuickBattleModal(opts = {}) {
 
 
 
-export function createPoligonUiState(seed) {
-  const setup = createDefaultSandboxSetup(Number.isFinite(seed) ? { seed } : {});
-  return { setup, message: "" };
+export function createPoligonUiState(seed, opts = {}) {
+  const clock = opts.now !== undefined ? { now: opts.now } : {};
+  const setup = createDefaultSandboxSetup(Number.isFinite(seed) ? { seed } : {}, clock);
+  return { setup, message: "", clock };
 }
 
 export function poligonSetupFromUi(ui) {
@@ -623,11 +626,11 @@ export function poligonSetupFromUi(ui) {
 }
 
 export function exportPoligonSetupJson(ui) {
-  return serializeSandboxSetup(ui.setup);
+  return serializeSandboxSetup(ui.setup, ui.clock || {});
 }
 
 export function importPoligonSetupJson(ui, json) {
-  ui.setup = deserializeSandboxSetup(json);
+  ui.setup = deserializeSandboxSetup(json, ui.clock || {});
   return ui;
 }
 
@@ -702,7 +705,16 @@ export function buildPoligonScreenHtml(ui) {
   const distBtns = Object.values(SANDBOX_START_DISTANCES).map((d) => `<button type="button" class="tt-btn qb-opt${st.startDistance === d.id ? " is-active" : ""}" data-pg-dist="${d.id}" aria-pressed="${st.startDistance === d.id}">${esc(d.labelRu)}</button>`).join("");
   const weatherBtns = Object.values(WEATHER_PRESETS).map((w) => `<button type="button" class="tt-btn qb-opt${st.weather.preset === w.id ? " is-active" : ""}" data-pg-weather="${w.id}">${esc(w.labelRu)}</button>`).join("");
   const todBtns = Object.values(TIME_OF_DAY_PRESETS).map((w) => `<button type="button" class="tt-btn qb-opt${st.time.timeOfDay === w.id ? " is-active" : ""}" data-pg-tod="${w.id}">${esc(w.labelRu)}</button>`).join("");
-  const check = validateSandboxSetup(st);
+  const clockOpts = ui.clock || {};
+  const check = validateSandboxSetup(st, clockOpts);
+  const dates = battleDateRange(clockOpts);
+  const battleDate = st.startDate ?? dates.today;
+  let weatherSource = "";
+  try {
+    weatherSource = battleWeatherSourceForSetup(st, clockOpts) === "archive"
+      ? "Погода: архив погоды за выбранную дату."
+      : "Погода: прогноз на выбранную дату.";
+  } catch (_) { /* Ошибка даты выводится вместе с остальными ошибками настройки. */ }
   const budgetMode = (id, label) => `<button type="button" class="tt-btn qb-opt${st.budget.mode === id ? " is-active" : ""}" data-pg-budget="${id}">${label}</button>`;
   const overBudget = !budgetOk(st);
   return `
@@ -725,8 +737,19 @@ export function buildPoligonScreenHtml(ui) {
           <div>${weatherBtns}</div>
           <div class="qb-label">Время суток</div>
           <div>${todBtns}</div>
-          <div class="qb-label">Время начала (ЧЧ:ММ, пусто — по времени суток)</div>
-          <input type="text" class="qb-select" data-pg="clock" value="${esc(st.time.startClock ?? "")}">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;">
+            <label style="flex:1 1 140px;min-width:0;">
+              <span class="qb-label" style="display:block;">Дата боя</span>
+              <input type="date" class="qb-select" data-pg="startDate" required min="${esc(dates.min)}" max="${esc(dates.max)}" value="${esc(battleDate)}"
+                style="display:block;box-sizing:border-box;width:100%;min-width:0;max-width:100%;min-height:44px;font-size:16px;text-align:left;color-scheme:dark;touch-action:manipulation;">
+            </label>
+            <label style="flex:1 1 140px;min-width:0;">
+              <span class="qb-label" style="display:block;">Время начала (ЧЧ:ММ, пусто — по времени суток)</span>
+              <input type="text" class="qb-select" data-pg="clock" value="${esc(st.time.startClock ?? "")}"
+                style="display:block;box-sizing:border-box;width:100%;min-height:44px;font-size:16px;">
+            </label>
+          </div>
+          <div class="qb-enemy-why" data-pg="weatherSource">Местное время (Киев). ${esc(weatherSource)}</div>
           <div class="qb-label">Seed</div>
           <input type="number" class="qb-select" data-pg="seed" value="${esc(st.seed)}">
         </div>
@@ -766,7 +789,7 @@ export function buildPoligonScreenHtml(ui) {
 export function createPoligonModal(opts = {}) {
   const mount = opts.mount || document.body;
   let rootEl = null;
-  let ui = createPoligonUiState(opts.seed);
+  let ui = createPoligonUiState(opts.seed, opts);
   let lastFocus = null;
 
   function ensureRoot() {
@@ -909,6 +932,7 @@ export function createPoligonModal(opts = {}) {
     }
     if (a === "axis") { st.location.axisBearingDeg = t.value === "" ? null : Number(t.value); render(); return; }
     if (a === "clock") { st.time.startClock = t.value.trim() === "" ? null : t.value.trim(); render(); return; }
+    if (a === "startDate") { st.startDate = t.value; render(); return; }
     if (a === "seed") { st.seed = Math.floor(Number(t.value)) || 0; render(); return; }
     if (a === "maxTurns") { st.victory.maxTurns = Math.floor(Number(t.value)); render(); return; }
     if (a === "equalPoints") { st.budget.equalPoints = Number(t.value); render(); return; }
@@ -917,12 +941,13 @@ export function createPoligonModal(opts = {}) {
 
   function launch() {
     const setup = poligonSetupFromUi(ui);
-    const check = validateSandboxSetup(setup);
+    const clock = ui.clock || {};
+    const check = validateSandboxSetup(setup, clock);
     if (!check.ok || !budgetOk(setup)) {
       setMsg(check.ok ? "Бюджет сил превышен." : check.errors.join(" "));
       return null;
     }
-    const scenario = buildSandboxScenarioWithPersonnel(setup, opts.personnelFactory !== undefined ? { personnelFactory: opts.personnelFactory } : {});
+    const scenario = buildSandboxScenarioWithPersonnel(setup, { ...clock, ...(opts.personnelFactory !== undefined ? { personnelFactory: opts.personnelFactory } : {}) });
     if (typeof opts.onLaunch === "function") opts.onLaunch(scenario, setup);
     close();
     return scenario;

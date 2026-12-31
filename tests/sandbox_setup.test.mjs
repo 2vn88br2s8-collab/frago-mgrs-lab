@@ -7,7 +7,9 @@ import * as Q from "../src/quick_battle.js";
 import { createSoldier } from "../src/soldier_model.js";
 import { createRng } from "../src/rng.js";
 import crypto from "node:crypto";
-import { createGameState } from "../src/turn_engine.js";
+import { createGameState, serializeGameState } from "../src/turn_engine.js";
+import { createHistoryStore, exportSaveJson, importSaveJson, rewindToTurn } from "../src/save_history.js";
+import * as UI from "../ui/quick_battle_modal.js";
 import { requestFireMission, createFireSupportState } from "../src/fire_support.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -499,6 +501,104 @@ test("13. Батареи Полигона: список заменяется ц�
   assert.equal(full.fireSupport.wind.directionDeg, 45);
   checkBatteries(full, "полная огневая поддержка");
 });
+
+// Дата боя: часы заданы явно.
+const dateOpts = { now: () => new Date("2026-12-31T22:30:00Z") };
+
+test("Дата боя по умолчанию — сегодня по местному времени Киева", () => {
+  // 31 декабря 22:30 UTC — уже 1 января 00:30 в Киеве.
+  const setup = Q.createDefaultSandboxSetup({}, dateOpts);
+  assert.equal(setup.startDate, "2027-01-01");
+  assert.deepEqual(Q.battleDateRange(dateOpts), { today: "2027-01-01", min: "0001-01-01", max: "2027-01-08" });
+  const ui = UI.createPoligonUiState(undefined, dateOpts);
+  const html = UI.buildPoligonScreenHtml(ui);
+  assert.match(html, /Дата боя/);
+  assert.match(html, /<input type="date"[^>]*data-pg="startDate"[^>]*min="0001-01-01" max="2027-01-08" value="2027-01-01"/);
+});
+
+test("Дата боя: архив, прогноз и отклонение дат вне допустимого диапазона", () => {
+  const o = { now: "2026-06-10T10:00:00Z" };
+  const make = (startDate) => Q.createDefaultSandboxSetup({ startDate }, o);
+  assert.equal(Q.battleWeatherSourceForSetup(make("2026-06-09"), o), "archive");
+  assert.equal(Q.battleWeatherSourceForSetup(make("2026-06-10"), o), "forecast");
+  assert.equal(Q.battleWeatherSourceForSetup(make("2026-06-17"), o), "forecast");
+  assert.equal(Q.validateSandboxSetup(make("2026-06-17"), o).ok, true);
+  const late = make("2026-06-18");
+  const check = Q.validateSandboxSetup(late, o);
+  assert.equal(check.ok, false);
+  assert.ok(check.errors.some((e) => e.includes("Дата боя не может быть позже 2026-06-17")));
+  assert.throws(() => Q.serializeSandboxSetup(late, o), /Дата боя/);
+  assert.throws(() => Q.deserializeSandboxSetup(JSON.stringify(late), o), /Дата боя/);
+  assert.throws(() => Q.buildSandboxScenario(late, o), /Дата боя/);
+  for (const bad of ["", "2026-02-29", "2026-13-01", "10.06.2026", "2026-6-10", 20260610]) {
+    const c = Q.validateSandboxSetup(make(bad), o);
+    assert.equal(c.ok, false, String(bad));
+    assert.ok(c.errors.some((e) => e.includes("Дата боя")), String(bad));
+  }
+  assert.equal(Q.validateSandboxSetup(make("2024-02-29"), o).ok, true);
+});
+
+test("Выбранная дата боя сохраняется и восстанавливается из настройки и сохранения боя", () => {
+  const o = { now: "2026-06-10T10:00:00Z" };
+  const setup = Q.createDefaultSandboxSetup({ startDate: "2024-02-24", time: { timeOfDay: "day", startClock: "05:00" } }, o);
+  const loaded = Q.deserializeSandboxSetup(Q.serializeSandboxSetup(setup, o), o);
+  assert.equal(loaded.startDate, "2024-02-24");
+  const ui = UI.createPoligonUiState(1, o);
+  ui.setup = setup;
+  const another = UI.createPoligonUiState(2, o);
+  UI.importPoligonSetupJson(another, UI.exportPoligonSetupJson(ui));
+  assert.equal(another.setup.startDate, "2024-02-24");
+
+  const sc = Q.buildSandboxScenario(loaded, o);
+  assert.equal(sc.setup.startDate, "2024-02-24");
+  const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  Q.applySandboxScenarioToState(gs, sc, o);
+  const snap = serializeGameState(gs);
+  assert.equal(snap.sandboxSetup.startDate, "2024-02-24");
+  const restored = rewindToTurn(importSaveJson(exportSaveJson(createHistoryStore(snap, { seed: setup.seed, summary: "Ход 1" }))), 1);
+  assert.equal(restored.sandboxSetup.startDate, "2024-02-24");
+  assert.equal(Q.battleStartIso(restored, o), "2024-02-24T03:00:00Z");
+});
+
+test("battleStartIso переводит зимнее и летнее время Киева в UTC", () => {
+  const at = (startDate, startClock = "11:00") => Q.battleStartIso({ startDate, time: { timeOfDay: "day", startClock } });
+  assert.equal(at("2026-01-15"), "2026-01-15T09:00:00Z");
+  assert.equal(at("2026-07-15"), "2026-07-15T08:00:00Z");
+  assert.equal(at("2026-01-15", "01:30"), "2026-01-14T23:30:00Z");
+  // Переходы 29 марта и 25 октября 2026 года.
+  assert.equal(at("2026-03-29", "02:30"), "2026-03-29T00:30:00Z");
+  assert.equal(at("2026-03-29", "03:30"), "2026-03-29T01:30:00Z");
+  assert.equal(at("2026-03-29", "04:30"), "2026-03-29T01:30:00Z");
+  assert.equal(at("2026-10-25", "02:30"), "2026-10-24T23:30:00Z");
+  assert.equal(at("2026-10-25", "03:30"), "2026-10-25T00:30:00Z");
+  assert.equal(at("2026-10-25", "04:30"), "2026-10-25T02:30:00Z");
+  assert.equal(Q.battleStartIso({ startDate: "2026-07-15", time: { timeOfDay: "night", startClock: null } }), "2026-07-15T20:30:00Z");
+  assert.throws(() => at("2026-07-15", "25:00"), /Время начала боя/);
+});
+
+test("Старые сохранения без даты боя используют сегодняшнюю дату", () => {
+  const o = { now: "2026-06-10T10:00:00Z" };
+  const old = Q.createDefaultSandboxSetup({}, o);
+  delete old.startDate;
+  assert.equal(Q.validateSandboxSetup(old, o).ok, true);
+  const loaded = Q.deserializeSandboxSetup(JSON.stringify(old), o);
+  assert.equal(loaded.startDate, "2026-06-10");
+  assert.equal(Q.battleStartIso(old, o), "2026-06-10T08:00:00Z");
+  assert.equal(JSON.parse(Q.serializeSandboxSetup(old, o)).startDate, "2026-06-10");
+
+  const sc = Q.buildSandboxScenario(old, o);
+  assert.equal(sc.setup.startDate, "2026-06-10");
+  const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  Q.applySandboxScenarioToState(gs, sc, o);
+  delete gs.sandboxSetup.startDate;
+  const restored = rewindToTurn(importSaveJson(exportSaveJson(createHistoryStore(serializeGameState(gs), { seed: old.seed, summary: "Ход 1" }))), 1);
+  assert.equal(Q.battleStartIso(restored, o), "2026-06-10T08:00:00Z");
+  Q.restoreSandboxBattleDate(restored, o);
+  assert.equal(restored.sandboxSetup.startDate, "2026-06-10");
+  Q.restoreSandboxBattleDate(restored, { now: "2026-06-12T10:00:00Z" });
+  assert.equal(restored.sandboxSetup.startDate, "2026-06-10");
+});
+
 
 console.log(`sandbox_setup: ${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);

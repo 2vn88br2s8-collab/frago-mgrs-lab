@@ -77,7 +77,7 @@ export function createContactAxisUI(opts = {}) {
   onlineInput.checked = true;
   onlineInput.setAttribute("data-axis", "online-terrain");
   onlineLabel.appendChild(onlineInput);
-  onlineLabel.appendChild(doc.createTextNode("Загружать рельеф и дороги онлайн"));
+  onlineLabel.appendChild(doc.createTextNode("Загружать местность и погоду онлайн"));
   body.appendChild(onlineLabel);
   panel.appendChild(body);
 

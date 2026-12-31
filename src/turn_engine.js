@@ -12,11 +12,14 @@
 
 import { createRng } from "./rng.js";
 import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_terrain_online.js";
+import { serializeBattleWeatherRequest, battleWeatherHour, battleWeatherEnvironment } from "./environment_weather.js";
+import soilTrafficabilityParams from "../data/soil_trafficability_params.json" with { type: "json" };
 import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
   planManeuverRoute,
   stepUnitAlongRoute,
+  resolveGroundState,
   updateSoldiersWorldPositions,
   isSoldierAlive,
   worldPoint,
@@ -529,6 +532,56 @@ function moverClass(unit) {
  * сезон грунта, погода/состояние грунта и параметры маршрутизации из state.
  * Сезон приводится через soilSeasonFor, чтобы «spring»/«autumn» означали распутицу.
  */
+
+/**
+ * Поля участков боевой местности для движения.
+ * Застройка — зона землепользования, а не дома: планировщик считает env.buildings
+ * непроходимыми препятствиями, поэтому полигоны застройки сюда не передаются.
+ * Стоимость застройки уже входит в soilAt/surfaceAt (urban_light).
+ */
+function soilWetnessFactor(soilClass, groundState) {
+  const table = soilTrafficabilityParams.factors ?? {};
+  const row = table[soilClass] ?? table.default ?? {};
+  const f = row[groundState];
+  return typeof f === "number" && Number.isFinite(f) ? f : 1;
+}
+
+function wrapSoilAt(state, soilAt) {
+  return (lat, lon) => {
+    const v = soilAt(lat, lon);
+    const weather = weatherForState(state);
+    const ground = resolveGroundState({
+      weather,
+      ground: state.ground,
+      groundState: state.groundState,
+      season: state.season,
+    });
+    const factor = soilWetnessFactor(v && typeof v === "object" ? v.soilClass : null, ground.state);
+    if (factor === 1 || v == null) return v;
+    if (typeof v === "number") return v * factor;
+    if (typeof v !== "object" || !v.trafficability) return v;
+    const trafficability = {};
+    for (const [season, row] of Object.entries(v.trafficability)) {
+      if (!row || typeof row !== "object") { trafficability[season] = row; continue; }
+      const scaled = {};
+      for (const [k, n] of Object.entries(row)) scaled[k] = typeof n === "number" ? n * factor : n;
+      trafficability[season] = scaled;
+    }
+    return { ...v, trafficability };
+  };
+}
+
+function applyBattleAreaFields(state, env, battle) {
+  if (typeof battle.soilAt === "function") env.soilAt = wrapSoilAt(state, battle.soilAt);
+  if (typeof battle.surfaceAt === "function") env.surfaceAt = battle.surfaceAt;
+  if (Array.isArray(battle.forests) && battle.forests.length) env.forests = battle.forests;
+  if (Array.isArray(battle.coverAreas) && battle.coverAreas.length && !env.coverAreas) env.coverAreas = battle.coverAreas;
+  // env.buildings намеренно не копируется: застройка остаётся стоимостью, не препятствием.
+  if (Array.isArray(battle.buildings) && battle.buildings.length) {
+    env.builtUpAreas = battle.buildings;
+  }
+}
+
 function maneuverEnv(state, extra = {}) {
   const env = { ...sceneForPath(state) };
   const sc = state.scene && typeof state.scene === "object" ? state.scene : {};
@@ -536,13 +589,15 @@ function maneuverEnv(state, extra = {}) {
     if (sc[k] !== undefined) env[k] = sc[k];
   }
   env.season = soilSeasonFor(state.season);
-  if (state.weather !== undefined && state.weather !== null) env.weather = state.weather;
+  const weatherNow = weatherForState(state);
+  if (weatherNow !== undefined && weatherNow !== null) env.weather = weatherNow;
   if (state.ground !== undefined && state.ground !== null) env.ground = state.ground;
   if (state.groundState !== undefined && state.groundState !== null) env.groundState = state.groundState;
   if (state.maneuverEnv && typeof state.maneuverEnv === "object") Object.assign(env, state.maneuverEnv);
   if (state.terrainRequest) {
     const battle = battleTerrainEnvFor(state);
     if (battle && Array.isArray(battle.roadSegments) && battle.roadSegments.length) env.roadSegments = battle.roadSegments;
+    if (battle) applyBattleAreaFields(state, env, battle);
   }
   return { ...env, ...extra };
 }
@@ -712,6 +767,63 @@ function withRuntimeBattleTerrain(state, fn) {
   }
 }
 
+
+/**
+ * Онлайн-погода боя. В состоянии хранится только state.weatherRequest: параметры и хеш.
+ * Почасовой ряд подключается во время выполнения и хранится вне состояния.
+ * Если запрос есть, а данные не подключены, ход не отклоняется: действует встроенная погода state.weather.
+ */
+const battleWeatherCache = new WeakMap();
+
+function battleWeatherLoadedFor(state) {
+  if (!state?.weatherRequest || typeof state.weatherRequest !== "object") return null;
+  const hit = battleWeatherCache.get(state);
+  return hit && hit.request === state.weatherRequest ? hit.loaded : null;
+}
+
+/** Запрос погоды сохранён, но почасовые данные ещё не подключены. Ход при этом идёт на встроенной погоде. */
+export function isBattleWeatherPending(state) {
+  return Boolean(state?.weatherRequest && typeof state.weatherRequest === "object") && !battleWeatherLoadedFor(state);
+}
+
+function weatherForState(state) {
+  const loaded = battleWeatherLoadedFor(state);
+  if (!loaded || loaded.fallback || loaded.source === "builtin") return state?.weather ?? null;
+  const hour = battleWeatherHour(loaded, state?.simTimeMin ?? 0);
+  const env = battleWeatherEnvironment(hour);
+  return env ?? state?.weather ?? null;
+}
+
+/**
+ * Подключить загруженную погоду боя. loaded = null снимает погоду.
+ * Встроенный откат сохраняет запрос, но не подменяет state.weather.
+ */
+export function attachBattleWeather(state, loaded) {
+  if (!state || typeof state !== "object") throw new TypeError("attachBattleWeather: требуется состояние партии");
+  if (!loaded) {
+    battleWeatherCache.delete(state);
+    delete state.weatherRequest;
+    return { ok: true, attached: false };
+  }
+  let req = null;
+  try {
+    req = deepClone(serializeBattleWeatherRequest(loaded));
+  } catch (err) {
+    return { ok: false, attached: false, code: "BATTLE_WEATHER_INVALID", error: err instanceof Error ? err.message : String(err) };
+  }
+  if (!req) return { ok: false, attached: false };
+  const pending = isBattleWeatherPending(state);
+  const same = Boolean(state.weatherRequest) && state.weatherRequest.timelineHash === req.timelineHash
+    && state.weatherRequest.startIso === req.startIso
+    && state.weatherRequest.lat === req.lat && state.weatherRequest.lon === req.lon
+    && state.weatherRequest.hours === req.hours;
+  // Расхождение хеша сообщает restoreBattleWeather; подключение новых данных разрешено.
+  if (!same) state.weatherRequest = req;
+  battleWeatherCache.set(state, { request: state.weatherRequest, loaded });
+  const online = loaded.source === "online" && !loaded.fallback && Array.isArray(loaded.hours) && loaded.hours.length > 0;
+  return { ok: true, attached: online, fallback: !online, labelRu: loaded.labelRu ?? null, pending: false };
+}
+
 function getTerrainEnv(state, options = {}) {
   if (options?.terrainEnv && typeof options.terrainEnv.elevationAt === "function") return options.terrainEnv;
   const battle = battleTerrainEnvFor(state);
@@ -846,6 +958,8 @@ export function createGameState(options = {}) {
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
   if (options.battleTerrain) attachBattleTerrain(state, options.battleTerrain);
   else if (options.terrainRequest && typeof options.terrainRequest === "object") state.terrainRequest = deepClone(options.terrainRequest);
+  if (options.battleWeather) attachBattleWeather(state, options.battleWeather);
+  else if (options.weatherRequest && typeof options.weatherRequest === "object") state.weatherRequest = deepClone(options.weatherRequest);
   state.units = rawUnits.map((u) => initUnit(u, state));
   applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
@@ -1249,7 +1363,7 @@ function stepCasevacForTurn(state, sink) {
   try {
     res = stepCasevacShuttleTurn(cv, {
       turnMinutes: dt,
-      weather: state.weather ?? null,
+      weather: weatherForState(state) ?? null,
       terrain: casevacTerrain(state),
       enemyFireZones: deriveCasevacFireZones(state),
       rng,
@@ -3920,7 +4034,7 @@ function phaseDetection(state, sink, terrainEnv) {
         const logBefore = state.istarTasks.logEntries?.length ?? 0;
         stepIstarTasks(state.istarTasks, state.turnDurationMin, {
           turn: state.turn,
-          weather: state.weather ?? "clear",
+          weather: weatherForState(state) ?? "clear",
           elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined,
           rng: state.rng,
         });
@@ -3985,7 +4099,7 @@ function phaseDetection(state, sink, terrainEnv) {
       try {
         const il = resolveOpticalIllumination(obs.position, tgt.position, obsOptic, {
           light: state.light ?? "day",
-          weather: state.weather ?? "clear",
+          weather: weatherForState(state) ?? "clear",
           fireSupport: state.fireSupport,
         });
         if (typeof il?.lightK === "number" && Number.isFinite(il.lightK)) illumMul = il.lightK * (typeof il.rangeBonusMult === "number" && Number.isFinite(il.rangeBonusMult) ? il.rangeBonusMult : 1);
@@ -4069,7 +4183,7 @@ function phaseDetection(state, sink, terrainEnv) {
       fireSupport: state.fireSupport,
       scene: state.scene,
       light: state.light ?? "day",
-      weather: state.weather ?? "clear",
+      weather: weatherForState(state) ?? "clear",
       rng: state.rng,
     });
     if ((state.intel?.zones?.length ?? 0) > 0) {
@@ -4232,7 +4346,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     terrain: state.terrain ?? undefined,
     coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
     losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
-    weather: state.weather ?? null,
+    weather: weatherForState(state) ?? null,
     onSpawnSmoke: (smokeOpts) => {
       if (!state.fireSupport) state.fireSupport = createFireSupportState({ seed: state.seed, turn: state.turn, turnMinutes: state.turnDurationMin });
       try { spawnLocalSmokeScreen(state.fireSupport, smokeOpts); } catch { /* ignore */ }
@@ -5145,6 +5259,8 @@ export function serializeGameState(state) {
       stripManeuverBattleData(snap.maneuverEnv);
       delete snap.battleTerrainEnv;
     }
+    delete snap._battleWeather;
+    delete snap.battleWeather;
     if (snap.casevac && typeof snap.casevac === "object") delete snap.casevac.units;
     for (const u of snap.units || []) {
       if (!u || typeof u !== "object") continue;
@@ -5871,7 +5987,7 @@ export function previewFireOrder(state, unitId, targetId) {
   let illumMult = 1;
   try {
     const obsOptic = u.optic ?? (Array.isArray(u.optics) && u.optics[0]) ?? "naked_eye";
-    const il = resolveOpticalIllumination(u.position, targetPos, obsOptic, { light: state.light ?? "day", weather: state.weather ?? "clear", fireSupport: state.fireSupport });
+    const il = resolveOpticalIllumination(u.position, targetPos, obsOptic, { light: state.light ?? "day", weather: weatherForState(state) ?? "clear", fireSupport: state.fireSupport });
     if (typeof il?.lightK === "number" && Number.isFinite(il.lightK)) illumMult = clamp(il.lightK * (typeof il.rangeBonusMult === "number" && Number.isFinite(il.rangeBonusMult) ? il.rangeBonusMult : 1), 0.15, 1.25);
   } catch { /* ignore */ }
   if (Math.abs(illumMult - 1) >= 0.05) factors.push({ id: "illumination", labelRu: "Освещённость", mult: r2(illumMult) });

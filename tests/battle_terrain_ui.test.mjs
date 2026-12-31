@@ -92,7 +92,9 @@ const STUB = [
   "    const ok = () => new Response(JSON.stringify(roadsPayload(bbox)), { status: 200, headers: { 'Content-Type': 'application/json' } });",
   "    if (log.mode === 'hang') {",
   "      return new Promise((resolve, reject) => {",
-  "        log.release = () => resolve(ok());",
+  "        log.releases = log.releases || [];",
+  "        log.releases.push(() => resolve(ok()));",
+  "        log.release = () => { const list = log.releases.splice(0); for (const fn of list) fn(); };",
   "        const sig = init && init.signal;",
   "        if (sig) sig.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); }, { once: true });",
   "      });",
@@ -281,7 +283,12 @@ await test("2. 390×844: загрузка → загружено, «Начать
     const shot = await send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(SHOTS_DIR, "terrain-preload-390x844.png"), Buffer.from(shot.data, "base64"));
 
-    await evalJs("window.__BT_FETCH__.release()");
+    // Слои грунта и покрова запрашиваются после дорог, поэтому ожидающие запросы отпускаются, пока загрузка не завершится.
+    for (let i = 0; i < 60; i++) {
+      await evalJs("window.__BT_FETCH__.release && window.__BT_FETCH__.release()");
+      if ((await evalJs("window.__MGRS_APP__.battleTerrain.getStatus().phase")) === "done") break;
+      await sleep(150);
+    }
     assert(await waitPhase(evalJs, "done"), "предзагрузка завершилась");
     const done = await statusDom(evalJs);
     assert.equal(done.relief.state, "loaded", "рельеф загружен: " + JSON.stringify(done.relief));
@@ -291,7 +298,13 @@ await test("2. 390×844: загрузка → загружено, «Начать
     assert(/точ(ка|ки|ек)/.test(done.relief.size), "размер рельефа в точках: " + done.relief.size);
     assert(/сегмент/.test(done.roads.size) && !/^0 /.test(done.roads.size), "размер дорог в сегментах: " + done.roads.size);
     assert(done.relief.label.length > 0 && done.roads.label.length > 0, "подписи labelRu показаны");
-    assert(!done.cancelVisible, "после загрузки «Отмена» скрыта");
+    // Погода грузится тем же переключателем: пока она не завершена, «Отмена» остаётся доступной.
+    for (let i = 0; i < 40 && (await evalJs("window.__MGRS_APP__.battleWeather.getStatus().phase")) === "loading"; i++) {
+      await evalJs("window.__BT_FETCH__.release && window.__BT_FETCH__.release()");
+      await sleep(150);
+    }
+    const doneAfterWeather = await statusDom(evalJs);
+    assert(!doneAfterWeather.cancelVisible, "после загрузки местности и погоды «Отмена» скрыта: " + JSON.stringify(await evalJs("window.__MGRS_APP__.battleWeather.getStatus().phase")));
     assert(!done.start.disabled && done.start.text === "Начать бой", "«Начать бой» доступна");
     for (const bad of ["Overpass", "OpenStreetMap", "OSM", "FABDEM", "Copernicus"]) assert(!done.text.includes(bad), "стороннее название: " + bad);
 
@@ -315,7 +328,7 @@ await test("2. 390×844: загрузка → загружено, «Начать
     assert(tile, "в папке «Слои» есть переключатель «Дороги»");
     assert.equal(tile.text, "Дороги");
     assert.equal(tile.pressed, "true", "слой дорог включён по умолчанию");
-    const countRoadStrokes = () => evalJs("(() => { const canvas = document.getElementById('map'); const proto = CanvasRenderingContext2D.prototype; const stroke = proto.stroke; let n = 0; try { proto.stroke = function(...args) { if (this.canvas === canvas && /251, 146, 60|253, 186, 116/.test(String(this.strokeStyle))) n++; return stroke.apply(this, args); }; window.__MGRS_APP__.mapLayer.render(window.__MGRS_APP__.state); } finally { proto.stroke = stroke; } return n; })()");
+    const countRoadStrokes = () => evalJs("(() => { const canvas = document.getElementById('map'); const proto = CanvasRenderingContext2D.prototype; const stroke = proto.stroke; let n = 0; try { proto.stroke = function(...args) { if (this.canvas === canvas && /222, 226, 230|198, 202, 206/.test(String(this.strokeStyle))) n++; return stroke.apply(this, args); }; window.__MGRS_APP__.mapLayer.render(window.__MGRS_APP__.state); } finally { proto.stroke = stroke; } return n; })()");
     assert((await countRoadStrokes()) > 0, "дороги рисуются при включённом слое");
     await evalJs("document.querySelector('#ttLayersDrawer [data-layer-key=\"battleRoads\"]').click()");
     await sleep(150);
@@ -456,7 +469,7 @@ await test("7. Переключатель «Загружать рельеф и �
     }
     const toggle = await evalJs("(() => { const el = document.querySelector('[data-axis=\"online-terrain\"]'); return el ? { checked: el.checked, label: el.closest('label') ? el.closest('label').textContent.trim() : '' } : null; })()");
     assert(toggle && toggle.checked === true, "переключатель есть и включён по умолчанию: " + JSON.stringify(toggle));
-    assert.equal(toggle.label, "Загружать рельеф и дороги онлайн");
+    assert.equal(toggle.label, "Загружать местность и погоду онлайн");
     await evalJs("document.querySelector('[data-axis=\"online-terrain\"]').click()");
     await evalJs("document.querySelector('[data-axis=default]')?.click()");
     for (let i = 0; i < 40; i++) {

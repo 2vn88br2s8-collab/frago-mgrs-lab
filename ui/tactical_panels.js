@@ -828,6 +828,8 @@ export function mountTacticalPanels(deps) {
     fireVectors: "<svg viewBox='0 0 24 24'><path d='M5 19 19 5'/><path d='M11 5h8v8'/></svg>",
     commsNet: "<svg viewBox='0 0 24 24'><circle cx='12' cy='5' r='2'/><circle cx='5' cy='19' r='2'/><circle cx='19' cy='19' r='2'/><path d='M12 7v4M12 11 6 17M12 11l6 6'/></svg>",
     cbr: "<svg viewBox='0 0 24 24'><path d='M4 18a8 8 0 0 1 16 0'/><path d='M12 18 17 9'/><circle cx='12' cy='18' r='1.5'/></svg>",
+    battleForests: "<svg viewBox='0 0 24 24'><path d='M12 3 6 12h3l-4 6h14l-4-6h3z'/><path d='M12 18v3'/></svg>",
+    battleBuiltUp: "<svg viewBox='0 0 24 24'><rect x='4' y='9' width='7' height='11'/><rect x='13' y='4' width='7' height='16'/><path d='M5 18l5-5M14 18l5-5M14 11l5-5'/></svg>",
     battleRoads: "<svg viewBox='0 0 24 24'><path d='M8 3 4 21M16 3l4 18'/><path d='M12 4v3M12 10v3M12 16v3'/></svg>",
     ruler: "<svg viewBox='0 0 24 24'><path d='M4 16 16 4l4 4L8 20z'/><path d='M8 12l2 2M11 9l2 2M14 6l2 2'/></svg>",
     b3d: "<svg viewBox='0 0 24 24'><path d='M12 3 4 7.5v9L12 21l8-4.5v-9z'/><path d='M4 7.5 12 12l8-4.5M12 12v9'/></svg>",
@@ -862,7 +864,7 @@ export function mountTacticalPanels(deps) {
       ["osm", "osm", "OSM", "OpenStreetMap"],
     ].map(([id, icon, cap, full]) => folderTile(`data-tp-basemap="${id}" aria-label="${escHtml(full)}"`, FOLDER_ICONS[icon], cap, curBase === id)).join("");
     const mapTiles = [
-      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"],
+      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"], ["battleForests", "Леса"], ["battleBuiltUp", "Застройка"],
     ].map(([key, cap]) => {
       const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
       return folderTile(`data-layer-key="${key}"`, FOLDER_ICONS[key], cap, on);
@@ -915,7 +917,7 @@ export function mountTacticalPanels(deps) {
       body.querySelector("[data-tp-buildings3d]")?.setAttribute("aria-pressed", String(b3dNow));
       body.querySelectorAll("[data-layer-key]").forEach((b) => {
         const key = b.dataset.layerKey;
-        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads"].includes(key)) return;
+        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "battleForests", "battleBuiltUp"].includes(key)) return;
         const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
         b.setAttribute("aria-pressed", String(on));
       });
@@ -944,7 +946,7 @@ export function mountTacticalPanels(deps) {
     });
     body.querySelectorAll("[data-layer-key]").forEach((btn) => {
       const key = btn.dataset.layerKey;
-      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads"].includes(key)) return;
+      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "battleForests", "battleBuiltUp"].includes(key)) return;
       btn.addEventListener("click", () => {
         if (key === "fow") {
           if (typeof deps.setFowEnabled === "function") deps.setFowEnabled(!state.fowEnabled);

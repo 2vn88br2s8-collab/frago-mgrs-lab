@@ -3506,13 +3506,13 @@ body.ux-overlay-open #ttLayersDrawer.tt-drawer-layers {
   gap: 4px 4px;
 }
 #ttLayersDrawer .tt-folder-tile {
-  min-height: 62px;
+  min-height: 58px;
   gap: 2px;
   padding: 1px;
 }
 #ttLayersDrawer .tt-folder-icon {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 11px;
 }
 #ttLayersDrawer .tt-folder-icon svg {

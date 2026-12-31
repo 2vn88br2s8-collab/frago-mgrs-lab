@@ -57,3 +57,27 @@
 @media (min-width: 900px) {
   .bt-status { left: 392px; top: 88px; }
 }
+
+.bt-status-row[hidden] { display: none !important; }
+/* Строка погоды текущего часа боя в HUD. */
+.bw-hud {
+  position: fixed;
+  left: 8px;
+  top: calc(env(safe-area-inset-top, 0px) + 150px);
+  z-index: 40;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
+  padding: 2px 8px;
+  border-radius: 8px;
+  border: 1px solid #2a3544;
+  background: rgba(14, 19, 27, 0.9);
+  color: #dbe4ee;
+  font: 500 11px/1.3 system-ui, -apple-system, sans-serif;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+.bw-hud[hidden] { display: none !important; }
+@media (min-width: 900px) {
+  .bw-hud { left: 392px; top: 60px; max-width: 420px; }
+}
