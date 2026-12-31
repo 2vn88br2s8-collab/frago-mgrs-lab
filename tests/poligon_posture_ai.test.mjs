@@ -59,9 +59,10 @@ function centroidPos(units) {
   return { lat, lon };
 }
 
-function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
+function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224, contactAxis = null) {
   const setup = Q.createDefaultSandboxSetup({
     seed,
+    ...(contactAxis ? { contactAxis } : {}),
     sides: {
       zsu: { control: "ai", task: { type: zsuTask } },
       rf: { control: "ai", task: { type: rfTask } },
@@ -575,6 +576,107 @@ test("13. Многоугольный район задачи: наступающ
       const g = goal(o);
       assert(g, "наступающий движется к полосе: " + o.unitId + " " + o.role);
       assert(isPointInZone(g, area), "цель скачка наступающего в полосе: " + o.unitId + " " + JSON.stringify(g));
+    }
+  }
+});
+
+
+// ------------------------------------------------------------------ гнутая ось из трёх сегментов и опорные пункты
+const BENT_CENTER = { lat: 50.585, lon: 30.235 };
+const bentAxis = [[-2500, -600], [-800, 500], [900, -400], [2600, 700]].map(([e, n]) => describePosition(offsetMeters(BENT_CENTER, e, n)).mgrs);
+
+function buildPoligon(zsuTask, rfTask, axis = null) {
+  const setup = Q.createDefaultSandboxSetup({
+    seed: 20220224,
+    ...(axis ? { contactAxis: axis } : {}),
+    sides: { zsu: { control: "ai", task: { type: zsuTask } }, rf: { control: "ai", task: { type: rfTask } } },
+  });
+  const sc = PF.buildSandboxScenarioWithPersonnel(setup);
+  const gs = TE.createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  Q.applySandboxScenarioToState(gs, sc);
+  return { sc, gs };
+}
+
+function planBoth(gs) {
+  const out = {};
+  for (const side of ["zsu", "rf"]) {
+    const view = FOW.buildIntelViewForSide(gs, side, { turn: gs.turn });
+    out[side] = planAiTurn(gs, side, { view, task: gs.sideTasks[side] });
+  }
+  return out;
+}
+
+const bentRuns = {};
+for (const [k, zt, rt, turns] of [["DA", "defense", "attack", 6], ["AD", "attack", "defense", 6], ["AA", "attack", "attack", 8], ["DD", "defense", "defense", 8]]) {
+  bentRuns[k] = runPoligonTurns(zt, rt, turns, 20220224, bentAxis);
+}
+
+test("14. Гнутая ось из трёх сегментов: все 4 сочетания задач — планы есть, огонь только по Known-цели", () => {
+  for (const [k, run] of Object.entries(bentRuns)) {
+    assert(Array.isArray(run.sc.location.contactAxis) && run.sc.location.contactAxis.length === 4, k + ": ось из трёх сегментов");
+    assert(run.history.length >= 6, k + ": ходы разрешены");
+    for (const h of run.history) {
+      assert(h.atkPlan && Array.isArray(h.atkPlan.orders) && h.atkPlan.orders.length > 0, k + " T" + h.turn + ": план наступающего/первой стороны");
+      for (const e of h.engagements) assert(e.known, k + " T" + h.turn + ": огонь по неизвестной цели " + e.attackerId + "->" + e.targetId);
+    }
+    const roles = new Set();
+    for (const h of run.history) for (const o of [...(h.atkPlan?.orders || []), ...(h.defPlan?.orders || [])]) roles.add(o.role);
+    console.log("INFO bent " + k + ": роли " + [...roles].sort().join(","));
+  }
+  const da = bentRuns.DA.history;
+  assert(da.some((h) => (h.defPlan?.orders || []).some((o) => o.role === "defend" || o.role === "occupy")), "DA: оборона удерживает позиции");
+  assert(da.some((h) => (h.atkPlan?.orders || []).some((o) => o.role === "recon")), "DA: наступающий ведёт разведку");
+  const aa = bentRuns.AA.history;
+  assert(aa.some((h) => (h.atkPlan?.orders || []).some((o) => o.role === "recon")), "AA: разведка впереди");
+});
+
+test("15. Наступающий не читает опорные пункты и точный многоугольник обороняющегося", () => {
+  for (const axis of [null, bentAxis]) {
+    for (const [zt, rt] of [["attack", "defense"], ["defense", "attack"]]) {
+      const { gs } = buildPoligon(zt, rt, axis);
+      const atk = zt === "attack" ? "zsu" : "rf";
+      const def = atk === "zsu" ? "rf" : "zsu";
+      const reads = [];
+      const trap = (obj, label) => new Proxy(obj, {
+        get(t, prop, r) { reads.push(label + "." + String(prop)); return Reflect.get(t, prop, r); },
+        has(t, prop) { reads.push(label + ".has " + String(prop)); return Reflect.has(t, prop); },
+        ownKeys(t) { reads.push(label + ".keys"); return Reflect.ownKeys(t); },
+      });
+      const dTask = gs.sideTasks[def];
+      if (Array.isArray(dTask.strongpoints)) {
+        dTask.strongpoints = trap(dTask.strongpoints.map((sp) => (sp && typeof sp === "object" ? trap(sp, "strongpoint") : sp)), "defender.strongpoints");
+      }
+      if (dTask.area && typeof dTask.area === "object") dTask.area = trap(dTask.area, "defender.area");
+      gs.sideTasks[def] = new Proxy(dTask, {
+        get(t, prop, r) {
+          if (prop === "strongpoints" || prop === "area") reads.push("defender." + String(prop));
+          return Reflect.get(t, prop, r);
+        },
+      });
+      for (const bag of [gs.sandboxVictory?.defensiveAreas, gs.sandboxVictory?.objectivesBySide, gs.sandboxVictory?.strongpointsBySide]) {
+        if (bag && typeof bag === "object" && bag[def] && typeof bag[def] === "object") bag[def] = trap(bag[def], "defender.bag");
+      }
+      const view = FOW.buildIntelViewForSide(gs, atk, { turn: gs.turn });
+      const plan = planAiTurn(gs, atk, { view, task: gs.sideTasks[atk] });
+      assert(plan.orders.length > 0, atk + ": план наступающего построен");
+      const leaked = reads.filter((x) => x.startsWith("defender.strongpoints") || x.startsWith("strongpoint") || /\.polygon|\.frontLine|\.rearLine/.test(x) || x.startsWith("defender.area") || x.startsWith("defender.bag"));
+      assert(leaked.length === 0, (axis ? "bent " : "default ") + atk + ": наступающий прочитал данные обороняющегося: " + leaked.slice(0, 5).join(", "));
+    }
+  }
+});
+
+test("16. Прямая ось по умолчанию: планы совпадают с задачей стороны, район обороны — свои опорные пункты", () => {
+  for (const [zt, rt] of [["defense", "attack"], ["attack", "defense"], ["attack", "attack"], ["defense", "defense"]]) {
+    const { gs, sc } = buildPoligon(zt, rt);
+    assert(sc.location.contactAxis === undefined, "ось по умолчанию");
+    const plans = planBoth(gs);
+    for (const side of ["zsu", "rf"]) {
+      assert(plans[side].orders.length > 0, side + ": план есть");
+      assert(plans[side].task.type === gs.sideTasks[side].type, side + ": тип задачи");
+      if (gs.sideTasks[side].type === "defense") {
+        assert(plans[side].task.areaId === gs.sideTasks[side].area.id, side + ": оборона держит свой район");
+        assert(Array.isArray(gs.sideTasks[side].strongpoints) && gs.sideTasks[side].strongpoints.length > 0, side + ": свои опорные пункты заданы");
+      }
     }
   }
 });
