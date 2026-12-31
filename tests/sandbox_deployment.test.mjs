@@ -234,8 +234,7 @@ test("8. Представление развёртывания стороны н
       assert.equal(txt.includes(u.mgrs), false, side + " видит позицию " + u.id);
     }
     assert.equal(view.zone.side, side);
-    assert.equal("units" in view.enemy, false);
-    assert.equal("zone" in view.enemy, false);
+    assert.equal("enemy" in view, false, "представление игрока не содержит данных противника");
   }
 });
 
