@@ -1833,11 +1833,16 @@ function attackerSideOf(state) {
   return attackers.length === 1 ? attackers[0] : null;
 }
 
-function coarseListFor(state, attacker) {
-  const list = state?.sandboxVictory?.attackerObjectivesBySide?.[attacker]
-    || state?.sideTasks?.[attacker]?.objectives
-    || [];
-  return Array.isArray(list) ? list : [];
+function attackerFinalResult(state, result) {
+  if (!result) return null;
+  const winner = result.winner ?? null;
+  const code = result.code ?? null;
+  let reasonRu = "Бой завершён.";
+  if (code === "sandbox_objective_held") reasonRu = sbLabel(state, winner) + " овладел районом обороны противника.";
+  else if (code === "sandbox_defender_combat_power_lost") reasonRu = "Оборона противника потеряла боеспособность.";
+  else if (code === "sandbox_attacker_combat_power_lost") reasonRu = "Наступающая сторона потеряла боеспособность.";
+  else if (code === "sandbox_attack_culminated") reasonRu = "Срок боя истёк: противник удержал район обороны.";
+  return { winner, code, reasonRu };
 }
 
 function stripExactEnemyStrongpoints(view, side) {
@@ -1866,6 +1871,45 @@ function stripExactEnemyStrongpoints(view, side) {
     ));
   }
   if (view.defensiveAreas && primary) view.defensiveAreas[enemy] = cloneJson(primary);
+  if (view.scenario && typeof view.scenario === "object") {
+    const ms = view.scenario;
+    const ao = (ms.attackerObjectivesBySide?.[side] || coarse)[0];
+    view.scenario = {
+      sideTasks: Object.fromEntries(Object.entries(ms.sideTasks || {}).map(([s, t]) => [s, { type: t?.type }])),
+      attackerObjectivesBySide: ao ? { [side]: [{
+        id: ao.id,
+        number: ao.number,
+        labelRu: "AO",
+        labelUk: "AO",
+        polygon: cloneJson(ao.polygon.map((p) => ({ lat: p.lat, lon: p.lon, ...(p.mgrs !== undefined ? { mgrs: p.mgrs } : {}) }))),
+        centre: cloneJson({ lat: ao.centre.lat, lon: ao.centre.lon, ...(ao.centre.mgrs !== undefined ? { mgrs: ao.centre.mgrs } : {}) }),
+        radiusM: ao.radiusM,
+      }] } : {},
+    };
+  }
+  // Линии зон обороны не передаются наступающему в оставшихся общих областях.
+  const removeEnemyLines = (node, seen = new Set()) => {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    if (node === view.sideTasks?.[side] || node === view.objectivesBySide?.[side]
+        || node === view.sandboxVictory?.objectivesBySide?.[side]
+        || node === view.deployment?.sides?.[side]) return;
+    if (!Array.isArray(node)) {
+      for (const k of ["frontLine", "rearLine", "rearBearingDeg"]) delete node[k];
+    }
+    for (const v of Object.values(node)) removeEnemyLines(v, seen);
+  };
+  removeEnemyLines({
+    sideTasks: { [enemy]: view.sideTasks?.[enemy] },
+    objectives: view.objectives,
+    objectivesBySide: view.objectivesBySide ? { [enemy]: view.objectivesBySide[enemy] } : null,
+    defensiveAreas: view.defensiveAreas,
+    sandboxVictory: view.sandboxVictory ? {
+      objectivesBySide: { [enemy]: view.sandboxVictory.objectivesBySide?.[enemy] },
+      defensiveAreas: view.sandboxVictory.defensiveAreas,
+    } : null,
+    doctrineConfig: view.doctrineConfig?.objectiveZones,
+  });
   if (Array.isArray(view.units)) view.units = view.units.filter((u) => u && u.side === side);
   if (Array.isArray(view.casevac?.units)) view.casevac.units = view.casevac.units.filter((u) => u && u.side === side);
   if (Array.isArray(view.fireSupport?.batteries)) view.fireSupport.batteries = view.fireSupport.batteries.filter((b) => b && b.side === side);
@@ -1873,7 +1917,20 @@ function stripExactEnemyStrongpoints(view, side) {
   if (Array.isArray(view.initialUnits)) view.initialUnits = view.initialUnits.filter((u) => u && u.side === side);
   if (Array.isArray(view.initialUnitsSnapshot)) view.initialUnitsSnapshot = view.initialUnitsSnapshot.filter((u) => u && u.side === side);
   if (view.deployment?.sides) delete view.deployment.sides[enemy];
-  if (view.sandboxVictoryResult?.strongpoints) delete view.sandboxVictoryResult.strongpoints;
+  // Во внутреннем состоянии победы хранятся записи по каждому опорному пункту:
+  // наступающему они не передаются.
+  delete view.sandboxVictoryState;
+  if (view.sandboxVictoryResult) {
+    const vr = view.sandboxVictoryResult;
+    const finished = vr.status === "finished";
+    view.sandboxVictoryResult = {
+      status: vr.status,
+      winnerSide: finished ? (vr.winnerSide ?? null) : null,
+      result: finished ? (vr.result ?? null) : null,
+      reasonRu: finished ? (vr.winnerSide ? sbLabel(view, vr.winnerSide) + ": победа." : "Бой завершён.") : null,
+      turn: vr.turn,
+    };
+  }
   return view;
 }
 
@@ -1898,37 +1955,12 @@ export function getVictoryStatusForSide(state, side) {
     taskCombo: ev.taskCombo,
   };
   if (attacker === side && combo === "attack_defense") {
-    const coarse = coarseListFor(state, side);
-    const exact = state?.sandboxVictory?.engineStrongpointsBySide?.[side === "zsu" ? "rf" : "zsu"]
-      || [];
-    const statusById = new Map((ev.strongpoints || []).map((s) => [s.id, s]));
-    out.objectives = coarse.map((area, idx) => {
-      let captured = false;
-      let contact = false;
-      if (idx === 0) {
-        const first = exact.filter((s) => s.kind === "platoon" && s.echelon === 1);
-        captured = first.length > 0 && first.every((s) => statusById.get(s.id)?.captured);
-        contact = first.some((s) => statusById.get(s.id)?.contact);
-      } else {
-        const companies = exact.filter((s) => s.kind === "company").slice().sort((a, b) => String(a.companyId).localeCompare(String(b.companyId)));
-        const rop = companies[idx - 1];
-        if (rop) {
-          const members = exact.filter((s) => s.kind === "platoon" && s.companyId === rop.companyId);
-          const cp = (ev.strongpoints || []).find((s) => s.kind === "company_cp" && s.companyId === rop.companyId);
-          captured = members.length > 0 && members.every((s) => statusById.get(s.id)?.captured) && (!cp || cp.captured);
-          contact = members.some((s) => statusById.get(s.id)?.contact) || Boolean(cp?.contact);
-        }
-      }
-      return {
-        id: area.id,
-        number: area.number,
-        labelRu: area.labelRu,
-        labelUk: area.labelUk,
-        captured,
-        contact,
-      };
-    });
-    return out;
+    // Наступающий видит только общий итог боя, когда бой решён.
+    // Промежуточный ход захвата, соприкосновение и отдельные опорные пункты не передаются.
+    return {
+      status: ev.status,
+      result: attackerFinalResult(state, ev.status === "finished" ? ev.result : null),
+    };
   }
   if (combo === "defense_defense" || (attacker && attacker !== side)) {
     out.strongpoints = (ev.strongpoints || [])

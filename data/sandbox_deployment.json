@@ -165,11 +165,22 @@
     "rationaleRu": "Запас вокруг позиций отделений взвода (ВОП) и границ РОП / КСП роты для построения полигона опорного пункта по фактическому развёртыванию."
   },
   "attackerObjectives": {
-    "gridSnapM": 500,
     "inflateM": 300,
-    "order": "inflate_then_snap_outward",
-    "grouping": "first_echelon_line_then_one_per_company_strongpoint",
-    "tag": "допущение",
-    "rationaleRu": "Цель наступающего в приказе огрубляется: сначала полигон опорных пунктов расширяется на 300 м, затем ограничивающий прямоугольник в сетке UTM расширяется наружу до линий 500 м. Так огрублённый район всегда содержит точные опорные пункты и не совпадает с их контуром. Группы: Объект 1 — вся линия взводных опорных пунктов первого эшелона; далее по одному объекту на каждый ротный опорный пункт."
+    "blurMinM": 0,
+    "blurMaxM": 800,
+    "resampleSpacingM": 300,
+    "smoothingIterations": 0,
+    "streamKey": "attacker_objective_blur",
+    "label": "AO",
+    "source": "user requirement",
+    "sources": {
+      "inflateM": "user requirement",
+      "blurMinM": "user requirement",
+      "blurMaxM": "user requirement",
+      "label": "user requirement",
+      "resampleSpacingM": "допущение",
+      "smoothingIterations": "допущение"
+    },
+    "rationaleRu": "Наступающий видит единый контур всего батальона обороны: выпуклая оболочка всех ВОП, РОП и КСП расширяется на 300 м, периметр делится на участки около 300 м, затем каждая вершина сдвигается наружу ещё на 0–800 м по отдельному детерминированному потоку ГПСЧ. Без сглаживания после разбивки."
   }
 }

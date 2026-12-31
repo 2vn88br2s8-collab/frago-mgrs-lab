@@ -42,7 +42,7 @@ test("1. def/att и att/def: цель наступающего — район о
     const def = z === "defense" ? "zsu" : "rf";
     const atk = def === "zsu" ? "rf" : "zsu";
     const a = sc.sideTasks[atk].area, d = sc.sideTasks[def].area;
-    assert.equal(a.id, "obj_1", "цель наступающего — огрублённый Объект 1");
+    assert.equal(a.id, "obj_1", "цель наступающего — единый AO");
     assert.equal(d.id, "def_area_" + def, "цель обороны");
     assert.equal(a.shape, "polygon");
     const fe = firstEchelon(sc, def);
@@ -73,7 +73,8 @@ test("3. Цель наступающего строится по фактиче�
   const a = sc.sideTasks.rf.area;
   const sps = sc.sideTasks.zsu.strongpoints;
   assert.ok(Array.isArray(sps) && sps.some((s) => s.kind === "platoon") && sps.some((s) => s.kind === "company"), "есть ВОП и РОП");
-  assert.ok(sc.sideTasks.rf.strongpoints.every((x) => x.labelRu === "Объект " + x.number && !x.kind), "наступающий видит только Объект N");
+  assert.equal(sc.sideTasks.rf.strongpoints.length, 1, "наступающий видит один район");
+  assert.ok(sc.sideTasks.rf.strongpoints.every((x) => x.labelRu === "AO" && x.labelUk === "AO" && !x.kind), "наступающий видит только AO");
   for (const u of firstEchelon(sc, "zsu").us) assert.ok(V.isPointInZone(u.position, a), "позиция обороны внутри цели");
 });
 

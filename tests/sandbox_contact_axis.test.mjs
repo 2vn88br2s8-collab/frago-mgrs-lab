@@ -236,6 +236,11 @@ runTest("4. Live validation API fires each required warning and rejects invalid 
   assert.equal(resCov.ok, true);
   assert.ok(resCov.warnings.some((w) => w.code === "strip_out_of_coverage" && w.side === "zsu" && w.reasonRu), "strip_out_of_coverage zsu fired");
   assert.ok(resCov.warnings.some((w) => w.code === "strip_out_of_coverage" && w.side === "rf" && w.reasonRu), "strip_out_of_coverage rf fired");
+  for (const [side, displayName] of [["zsu", "ЗСУ (синие)"], ["rf", "ЗСУ (тёмно-синие)"]]) {
+    const warning = resCov.warnings.find((w) => w.code === "strip_out_of_coverage" && w.side === side);
+    assert.equal(warning.reasonRu, "Полоса развёртывания стороны «" + displayName + "» выходит за границы покрытия карты/рельефа.");
+    assert.equal(/zsu|rf/i.test(warning.reasonRu), false, "warning does not print raw side id");
+  }
 
   // 4e. Ошибки валидации: < 2 точек, невалидный MGRS, NaN, нулевая длина
   assert.equal(validateContactAxis([HOSTOMEL_CENTER]).ok, false);
@@ -260,8 +265,9 @@ runTest("5. AI tasks & doctrinal victory objectives use custom bent axis (att/de
   assert.equal(atkObj.id, "obj_1");
   assert.equal(defObj.id, "def_area_rf");
   assert.equal(atkObj.shape, "polygon");
-  assert.equal(atkObj.polygon.length, 4, "coarse attacker objective is a grid rectangle");
-  assert.equal(atkObj.labelRu, "Объект 1");
+  assert.ok(atkObj.polygon.length > 4, "attacker objective is a resampled battalion contour");
+  assert.equal(atkObj.labelRu, "AO");
+  assert.equal(atkObj.labelUk, "AO");
   assert.equal(hasSelfIntersection(atkObj.polygon), false, "objective polygon does not self-intersect");
   assert.ok(typeof atkObj.center === "string" && atkObj.radiusM > 0, "objective has center and radiusM");
   // Точка на передней линии обороняющегося (РФ) внутри цели

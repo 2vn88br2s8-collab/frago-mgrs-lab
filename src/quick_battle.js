@@ -34,6 +34,8 @@ import {
   validateContactAxis,
   normalizeAxisSides,
   assignStrongpointObjectives,
+  copyDeploymentZoneLinesToTasks,
+  getAttackerObjectives,
 } from "./sandbox_deployment.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
@@ -2461,6 +2463,31 @@ export function applySandboxScenarioToState(state, scenario) {
   state.sideProfiles = clone(scenario.sideProfiles);
   state.controllers = clone(scenario.controllers);
   state.sideTasks = clone(scenario.sideTasks);
+  copyDeploymentZoneLinesToTasks(scenario, state.sideTasks);
+  // Минимальный открытый сценарий: типы задач и только один размытый AO наступающего.
+  // Без опорных пунктов, линий зон обороны и условий победы.
+  const coarseObjectives = {};
+  for (const side of ["zsu", "rf"]) {
+    const t = state.sideTasks?.[side];
+    const enemy = side === "zsu" ? "rf" : "zsu";
+    if (t?.type !== "attack" || state.sideTasks?.[enemy]?.type !== "defense") continue;
+    const ao = getAttackerObjectives(scenario, side)[0];
+    if (!ao) continue;
+    const point = (p) => ({ lat: p.lat, lon: p.lon, ...(p.mgrs !== undefined ? { mgrs: p.mgrs } : {}) });
+    coarseObjectives[side] = [{
+      id: ao.id,
+      number: ao.number,
+      labelRu: ao.labelRu,
+      labelUk: ao.labelUk,
+      polygon: ao.polygon.map(point),
+      centre: point(ao.centre),
+      radiusM: ao.radiusM,
+    }];
+  }
+  state.scenario = {
+    sideTasks: Object.fromEntries(Object.entries(state.sideTasks || {}).map(([side, t]) => [side, { type: t?.type }])),
+    attackerObjectivesBySide: coarseObjectives,
+  };
   state.sandboxVictory = clone(scenario.sandboxVictory);
   state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
   state.sandboxSetup = clone(scenario.setup);
