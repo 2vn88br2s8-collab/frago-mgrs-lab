@@ -1,0 +1,405 @@
+{
+  "schema": "frago-mgrs-direct-fire-rules-v1",
+  "tag": "допущение",
+  "noteRu": "Правила очередного прямого огня: темп (устойчивый/беглый, выстр/мин), длина очереди, подавление по очередям и ограничения по ROE/подавлению. Ссылаются на id оружия из data/ovt_combat_profiles.json.",
+  "defaults": {
+    "turnDurationMin": 10,
+    "contactDutyFactor": 0.036,
+    "suppressionStopThreshold": 70,
+    "suppressionRapidCap": 30,
+    "suppressionTempoFloor": 0.5,
+    "nearMissSuppressionFraction": 0.6,
+    "maxBurstsPerTurn": 24,
+    "combatDebugLogMaxEntries": 10,
+    "roeRateCaps": {
+      "weapons_free": "rapid",
+      "weapons_tight": "sustained",
+      "weapons_hold": "sustained",
+      "return_fire_only": "sustained"
+    },
+    "intensityRateMode": {
+      "economical": "sustained",
+      "normal": "sustained",
+      "intensive": "rapid"
+    },
+    "tag": "допущение"
+  },
+  "weapons": {
+    "ak74": {
+      "sustainedRpm": 100,
+      "rapidRpm": 200,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 180,
+      "tag": "допущение"
+    },
+    "ak74m": {
+      "sustainedRpm": 100,
+      "rapidRpm": 200,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 180,
+      "tag": "допущение"
+    },
+    "akm": {
+      "sustainedRpm": 100,
+      "rapidRpm": 200,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 180,
+      "tag": "допущение"
+    },
+    "aks74u": {
+      "sustainedRpm": 100,
+      "rapidRpm": 200,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 180,
+      "tag": "допущение"
+    },
+    "rpk74": {
+      "sustainedRpm": 150,
+      "rapidRpm": 300,
+      "roundsPerBurst": 5,
+      "maxBurstsPerTurn": 24,
+      "magSize": 45,
+      "carryAmmo": 450,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "pk": {
+      "sustainedRpm": 250,
+      "rapidRpm": 500,
+      "roundsPerBurst": 6,
+      "maxBurstsPerTurn": 24,
+      "magSize": 200,
+      "carryAmmo": 600,
+      "barrelLimit": 500,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "pkm": {
+      "sustainedRpm": 250,
+      "rapidRpm": 500,
+      "roundsPerBurst": 6,
+      "maxBurstsPerTurn": 24,
+      "magSize": 100,
+      "carryAmmo": 600,
+      "barrelLimit": 400,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "pkt": {
+      "sustainedRpm": 250,
+      "rapidRpm": 500,
+      "roundsPerBurst": 10,
+      "maxBurstsPerTurn": 24,
+      "magSize": 250,
+      "carryAmmo": 2000,
+      "barrelLimit": 500,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "pkt_coax": {
+      "sustainedRpm": 250,
+      "rapidRpm": 500,
+      "roundsPerBurst": 10,
+      "maxBurstsPerTurn": 24,
+      "magSize": 250,
+      "carryAmmo": 2000,
+      "barrelLimit": 500,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "nsv": {
+      "sustainedRpm": 150,
+      "rapidRpm": 300,
+      "roundsPerBurst": 6,
+      "maxBurstsPerTurn": 20,
+      "magSize": 50,
+      "carryAmmo": 150,
+      "barrelLimit": 300,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "svd": {
+      "sustainedRpm": 30,
+      "rapidRpm": 50,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 16,
+      "magSize": 10,
+      "carryAmmo": 40,
+      "tag": "допущение"
+    },
+    "pm_pistol": {
+      "sustainedRpm": 30,
+      "rapidRpm": 50,
+      "roundsPerBurst": 2,
+      "maxBurstsPerTurn": 8,
+      "magSize": 8,
+      "carryAmmo": 16,
+      "tag": "допущение"
+    },
+    "rpg7": {
+      "sustainedRpm": 5,
+      "rapidRpm": 8,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 4,
+      "magSize": 1,
+      "carryAmmo": 3,
+      "tag": "допущение"
+    },
+    "rpg7_pg7vl": {
+      "sustainedRpm": 5,
+      "rapidRpm": 8,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 4,
+      "magSize": 1,
+      "carryAmmo": 3,
+      "tag": "допущение"
+    },
+    "rpg26": {
+      "sustainedRpm": 3,
+      "rapidRpm": 3,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 1,
+      "magSize": 1,
+      "carryAmmo": 1,
+      "tag": "допущение"
+    },
+    "gp25": {
+      "sustainedRpm": 6,
+      "rapidRpm": 10,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 4,
+      "magSize": 1,
+      "carryAmmo": 10,
+      "tag": "допущение"
+    },
+    "ags17": {
+      "sustainedRpm": 60,
+      "rapidRpm": 120,
+      "roundsPerBurst": 4,
+      "maxBurstsPerTurn": 12,
+      "magSize": 29,
+      "carryAmmo": 87,
+      "tag": "допущение"
+    },
+    "fagot": {
+      "sustainedRpm": 3,
+      "rapidRpm": 5,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 2,
+      "magSize": 1,
+      "carryAmmo": 3,
+      "tag": "допущение"
+    },
+    "stugna": {
+      "sustainedRpm": 3,
+      "rapidRpm": 5,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 2,
+      "magSize": 1,
+      "carryAmmo": 3,
+      "tag": "допущение"
+    },
+    "javelin": {
+      "sustainedRpm": 3,
+      "rapidRpm": 5,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 2,
+      "magSize": 1,
+      "carryAmmo": 1,
+      "tag": "допущение"
+    },
+    "igla": {
+      "sustainedRpm": 3,
+      "rapidRpm": 3,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 1,
+      "magSize": 1,
+      "carryAmmo": 2,
+      "tag": "допущение"
+    },
+    "stinger": {
+      "sustainedRpm": 3,
+      "rapidRpm": 3,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 1,
+      "magSize": 1,
+      "carryAmmo": 2,
+      "tag": "допущение"
+    },
+    "mortar82": {
+      "sustainedRpm": 15,
+      "rapidRpm": 25,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 6,
+      "magSize": 1,
+      "carryAmmo": 20,
+      "indirect": true,
+      "tag": "допущение"
+    },
+    "2a46_125mm": {
+      "sustainedRpm": 6,
+      "rapidRpm": 8,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 3,
+      "magSize": 1,
+      "carryAmmo": 39,
+      "tag": "допущение"
+    },
+    "2a42_30mm": {
+      "sustainedRpm": 150,
+      "rapidRpm": 300,
+      "roundsPerBurst": 6,
+      "maxBurstsPerTurn": 16,
+      "magSize": 500,
+      "carryAmmo": 500,
+      "barrelLimit": 300,
+      "tag": "допущение"
+    },
+    "kpvt_14_5": {
+      "sustainedRpm": 150,
+      "rapidRpm": 300,
+      "roundsPerBurst": 8,
+      "maxBurstsPerTurn": 16,
+      "magSize": 50,
+      "carryAmmo": 500,
+      "barrelLimit": 300,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "m249": {
+      "sustainedRpm": 150,
+      "rapidRpm": 300,
+      "roundsPerBurst": 5,
+      "maxBurstsPerTurn": 24,
+      "magSize": 200,
+      "carryAmmo": 600,
+      "barrelLimit": 400,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "m240b": {
+      "sustainedRpm": 160,
+      "rapidRpm": 320,
+      "roundsPerBurst": 6,
+      "maxBurstsPerTurn": 24,
+      "magSize": 100,
+      "carryAmmo": 800,
+      "barrelLimit": 500,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "mg3": {
+      "sustainedRpm": 200,
+      "rapidRpm": 400,
+      "roundsPerBurst": 6,
+      "maxBurstsPerTurn": 24,
+      "magSize": 100,
+      "carryAmmo": 800,
+      "barrelLimit": 500,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "mg42": {
+      "sustainedRpm": 75,
+      "rapidRpm": 150,
+      "roundsPerBurst": 5,
+      "maxBurstsPerTurn": 24,
+      "magSize": 50,
+      "carryAmmo": 500,
+      "barrelLimit": 400,
+      "machineGun": true,
+      "tag": "допущение"
+    },
+    "m4a1": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 210,
+      "tag": "допущение"
+    },
+    "m16a2": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 210,
+      "tag": "допущение"
+    },
+    "uar15": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 210,
+      "tag": "допущение"
+    },
+    "scar_l": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 210,
+      "tag": "допущение"
+    },
+    "scar_h": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 20,
+      "carryAmmo": 160,
+      "tag": "допущение"
+    },
+    "hk416": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 210,
+      "tag": "допущение"
+    },
+    "sig516": {
+      "sustainedRpm": 90,
+      "rapidRpm": 180,
+      "roundsPerBurst": 3,
+      "maxBurstsPerTurn": 24,
+      "magSize": 30,
+      "carryAmmo": 210,
+      "tag": "допущение"
+    },
+    "lmp2017": {
+      "sustainedRpm": 10,
+      "rapidRpm": 15,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 6,
+      "magSize": 1,
+      "carryAmmo": 20,
+      "indirect": true,
+      "tag": "допущение"
+    },
+    "mortar60": {
+      "sustainedRpm": 10,
+      "rapidRpm": 15,
+      "roundsPerBurst": 1,
+      "maxBurstsPerTurn": 6,
+      "magSize": 1,
+      "carryAmmo": 20,
+      "indirect": true,
+      "tag": "допущение"
+    }
+  }
+}
