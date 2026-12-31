@@ -24,6 +24,7 @@ export const SENSOR_FUSION_TRACKER_LIMITS = Object.freeze({
   maxClassificationHistoryPerTrack: TRACKER_PARAMS?.tracker?.maxClassificationHistoryPerTrack?.value ?? 8,
   maxRetiredTracks: TRACKER_PARAMS?.tracker?.maxRetiredTracks?.value ?? 64,
   maxSimilarGhostsInLog: TRACKER_PARAMS?.tracker?.maxSimilarGhostsInLog?.value ?? 3,
+  maxCorrelatedGhostsPerTrack: TRACKER_PARAMS?.tracker?.maxCorrelatedGhostsPerTrack?.value ?? 8,
 });
 
 const DEG = Math.PI / 180;
@@ -1366,6 +1367,13 @@ function trackContactsCore(state, observations, turn, options = {}) {
 
   const obs = (Array.isArray(observations) ? observations : []).filter(Boolean);
   const log = [];
+  // Сохранённые ранее треки тоже приводятся к ограничению кольцевого буфера.
+  const maxCorrelated = SENSOR_FUSION_TRACKER_LIMITS.maxCorrelatedGhostsPerTrack;
+  for (const tr of st.tracks) {
+    if (Array.isArray(tr.correlatedGhostIds) && tr.correlatedGhostIds.length > maxCorrelated) {
+      tr.correlatedGhostIds = tr.correlatedGhostIds.slice(-maxCorrelated);
+    }
+  }
   const t = typeof turn === "number" ? turn : ((st.turn ?? 0) + 1);
   const tracks = st.tracks;
 
@@ -1584,7 +1592,11 @@ function trackContactsCore(state, observations, turn, options = {}) {
         g.retiredAtTurn = t;
         g.mergedIntoTrackId = target.trackId;
         retired.push(compactRetiredTrack(g));
-        target.correlatedGhostIds = [...(target.correlatedGhostIds ?? []), g.trackId];
+        target.correlatedGhostIds = pushRing(
+          Array.isArray(target.correlatedGhostIds) ? target.correlatedGhostIds : [],
+          g.trackId,
+          SENSOR_FUSION_TRACKER_LIMITS.maxCorrelatedGhostsPerTrack,
+        );
         if (!target.orbatKnown && g.orbatKnown) {
           target.orbatKnown = true; target.orbatAffiliation = g.orbatAffiliation; target.callsign = g.callsign;
           target.orbatEchelon = g.orbatEchelon; target.orbatEchelonRu = g.orbatEchelonRu;
