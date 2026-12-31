@@ -78,6 +78,7 @@ import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from 
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import sopParams from "../data/sop_params.json" with { type: "json" };
 import directFireRules from "../data/direct_fire_rules.json" with { type: "json" };
+import stateRetentionParams from "../data/state_retention_params.json" with { type: "json" };
 import {
   createEngineeringState,
   startDigging,
@@ -469,8 +470,21 @@ function addLog(state, phase, entry, sink) {
   };
   if (!Array.isArray(state.log)) state.log = [];
   state.log.push(rec);
+  trimLiveLog(state);
   if (sink) sink.push(rec);
   return rec;
+}
+
+/** Кольцо живого журнала: не больше logMaxEntries последних записей (data/state_retention_params.json). */
+function liveLogCap() {
+  const n = Math.floor(Number(stateRetentionParams.logMaxEntries));
+  return Number.isFinite(n) && n > 0 ? n : 6000;
+}
+
+function trimLiveLog(state) {
+  if (!state || !Array.isArray(state.log)) return;
+  const cap = liveLogCap();
+  if (state.log.length > cap) state.log.splice(0, state.log.length - cap);
 }
 
 // ------------------------------------------------------------------ сезон и грунт
@@ -750,6 +764,33 @@ function casevacUnitsArray(state) {
 function linkCasevacUnits(state) {
   if (state?.casevac && typeof state.casevac === "object") state.casevac.units = casevacUnitsArray(state);
   return state?.casevac ?? null;
+}
+
+/** После загрузки: casevac.units и vehicle.damageState снова ссылаются на подразделения и каноническое состояние повреждений. */
+function relinkLoadedState(state) {
+  if (!state || typeof state !== "object") return;
+  if (state.casevac && typeof state.casevac === "object") linkCasevacUnits(state);
+  for (const u of state.units || []) {
+    if (!u || typeof u !== "object") continue;
+    if (u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u) {
+      if (u.damageState && typeof u.damageState === "object" && u.vehicle.damageState !== u.damageState) u.vehicle.damageState = u.damageState;
+    }
+    compactDamageCrew(u.damageState);
+    if (u.vehicle && u.vehicle !== u) compactDamageCrew(u.vehicle.damageState);
+  }
+}
+
+function compactDamageCrew(ds) {
+  if (!ds || typeof ds !== "object" || !Array.isArray(ds.crew)) return;
+  ds.crew = ds.crew.map((m) => (m && typeof m === "object" ? (m.id ?? null) : m));
+}
+
+function crewRecordsForDamage(unit, ds) {
+  const crew = ds?.crew ?? unit?.crew;
+  if (!Array.isArray(crew) || crew.length === 0 || (crew[0] && typeof crew[0] === "object")) return crew;
+  const pool = Array.isArray(unit?.soldiers) ? unit.soldiers : Array.isArray(unit?.crew) ? unit.crew : [];
+  const byId = new Map(pool.filter((s) => s && s.id != null).map((s) => [s.id, s]));
+  return crew.map((id) => byId.get(id)).filter(Boolean);
 }
 
 function defaultStabAnchor(state) {
@@ -2133,7 +2174,7 @@ function stepVehicleFires(state, sink) {
         res = stepVehicleFireTurn(ds, {
           dtMinutes: state.turnDurationMin,
           seed: String(state.seed ?? 1) + "|vehicle-fire|" + (u.id ?? "") + "|" + state.turn,
-          crew: ds.crew ?? u.crew,
+          crew: crewRecordsForDamage(u, ds) ?? u.crew,
           crewTrainingScore: ds.crewTrainingScore ?? u.crewTrainingScore,
           firefighting: t.holder.firefighting ?? u.firefighting,
         });
@@ -4465,6 +4506,8 @@ export function resolveTurn(state, options = {}) {
   if (!Number.isFinite(state.startClockMin)) state.startClockMin = parseClock(state.clock) ?? DEFAULT_START_CLOCK_MIN;
   if (!Number.isFinite(state.simTimeMin)) state.simTimeMin = 0;
   ensureWaveBCState(state);
+  relinkLoadedState(state);
+  trimLiveLog(state);
   for (const u of state.units) ensureFormation(u);
 
   const terrainEnv = getTerrainEnv(state, options);
@@ -4574,13 +4617,76 @@ export function resolveTurn(state, options = {}) {
     summary,
   };
   delete state._turnMeta;
-  state.lastTurnReport = deepClone(report);
+  compactSideIntel(state);
+  trimLiveLog(state);
+  // Компактный итог: журнал хода и sideIntel не копируются — они уже есть в state.log / state.sideIntel.
+  state.lastTurnReport = {
+    turn: report.turn,
+    nextTurn: report.nextTurn,
+    simTimeMin: report.simTimeMin,
+    clock: report.clock,
+    summary: report.summary,
+    engagements: deepClone(report.engagements),
+    movedUnits: deepClone(report.movedUnits),
+    fireRefusals: deepClone(report.fireRefusals),
+    casualtiesByUnit: deepClone(report.casualtiesByUnit),
+  };
   return report;
+}
+
+/** Оставляет последнее донесение каждого вида по каждой цели. Для BDA сохраняет ранее зафиксированное уничтожение. */
+function compactSideIntel(state) {
+  const si = state?.sideIntel;
+  if (!si || typeof si !== "object" || Array.isArray(si)) return;
+  for (const side of Object.keys(si)) {
+    const arr = si[side];
+    if (!Array.isArray(arr)) continue;
+    const latest = new Map();
+    const destroyed = new Set();
+    const passthrough = [];
+    for (const item of arr) {
+      if (!item || typeof item !== "object") { passthrough.push(item); continue; }
+      // Отложенные донесения и перехваты трофейной рации — отдельные записи истории, их не схлопываем.
+      if (item.delayedReport === true || item.capturedRadioId != null) { passthrough.push(item); continue; }
+      const target = item.targetId ?? null;
+      if (target == null) { passthrough.push(item); continue; }
+      const kind = item.kind ?? "contact";
+      const key = kind + "|" + String(target);
+      if (kind === "bda" && item.targetDestroyed === true) destroyed.add(String(target));
+      latest.set(key, item);
+    }
+    const kept = [...latest.values()];
+    for (const item of kept) {
+      if (item && item.kind === "bda" && item.targetId != null && destroyed.has(String(item.targetId)) && item.targetDestroyed !== true) {
+        item.targetDestroyed = true;
+      }
+    }
+    si[side] = [...passthrough, ...kept];
+  }
 }
 
 /** Снимок состояния без ссылок на функции — пригоден для сохранения. */
 export function serializeGameState(state) {
-  return deepClone(state);
+  const snap = deepClone(state);
+  if (snap && typeof snap === "object") {
+    if (snap.casevac && typeof snap.casevac === "object") delete snap.casevac.units;
+    for (const u of snap.units || []) {
+      if (!u || typeof u !== "object") continue;
+      compactDamageCrew(u.damageState);
+      if (u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u) {
+        if (u.damageState && u.vehicle.damageState) delete u.vehicle.damageState;
+        else compactDamageCrew(u.vehicle.damageState);
+      }
+    }
+    if (Array.isArray(snap.initialUnits)) {
+      for (const u of snap.initialUnits) {
+        if (!u || typeof u !== "object") continue;
+        compactDamageCrew(u.damageState);
+        if (u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u && u.damageState && u.vehicle.damageState) delete u.vehicle.damageState;
+      }
+    }
+  }
+  return snap;
 }
 
 
