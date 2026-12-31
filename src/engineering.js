@@ -19,6 +19,7 @@ import {
 import { getSoilAtLatLon } from "./theater_soil_map.js";
 import { inflictWound } from "./soldier_model.js";
 import engineeringRules from "../data/engineering_rules.json" with { type: "json" };
+import engineeringEngineParams from "../data/engineering_engine_params.json" with { type: "json" };
 
 export const ENGINEERING_CONTRACT_VERSION = "1.0.0";
 export const ENGINEERING_RULES = engineeringRules;
@@ -1260,9 +1261,51 @@ export function detectMinefield(state, minefieldId, side) {
  * startBreaching(state, spec, unit?)
  * spec: { minefieldId, start, end, widthM = 8, unitId?, method?: "manual"|"engineers"|"vehicle", side? }
  */
+function distanceToMinefieldEdgeM(state, mf, posRaw) {
+  if (!mf || !posRaw) return null;
+  let g;
+  try {
+    g = toGrid(state, posRaw);
+  } catch {
+    return null;
+  }
+  if (mf.shape === "circle" && mf.center) {
+    return Math.max(0, dist(g, gp(mf.center)) - (isNum(mf.radiusM) ? mf.radiusM : 0));
+  }
+  if (mf.shape === "strip" && mf.start && mf.end) {
+    const halfW = (isNum(mf.widthM) ? mf.widthM : 12) / 2;
+    return Math.max(0, segmentSegmentDistance(g, g, gp(mf.start), gp(mf.end)) - halfW);
+  }
+  if (mf.shape === "polygon" && Array.isArray(mf.polygon) && mf.polygon.length >= 3) {
+    const poly = mf.polygon.map(gp);
+    if (pointInPolygon(g, poly)) return 0;
+    let best = Infinity;
+    for (let i = 0; i < poly.length; i++) {
+      const d = segmentSegmentDistance(g, g, poly[i], poly[(i + 1) % poly.length]);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+  return null;
+}
+
 export function startBreaching(state, spec = {}, unit = null) {
   const mf = state.minefields.find((m) => m.id === spec.minefieldId);
-  if (!mf) return { ok: false, reason: "Минное поле не найдено: " + spec.minefieldId };
+  if (!mf) return { ok: false, reason: "Минное поле не найдено: " + spec.minefieldId, reasonRu: "Минное поле не найдено: " + spec.minefieldId };
+  const side = spec.side ?? unit?.side ?? null;
+  if (side && !mf.detectedBy?.[side]) {
+    const msg = "Минное поле не обнаружено разведкой стороны — разминирование невозможно.";
+    return { ok: false, reason: "minefield_not_detected", reasonRu: msg };
+  }
+  const uPos = unitPosition(unit) ?? spec.unitPosition ?? null;
+  if (uPos) {
+    const edgeDistM = distanceToMinefieldEdgeM(state, mf, uPos);
+    const maxDist = isNum(spec.breachMaxDistanceM) ? spec.breachMaxDistanceM : (engineeringEngineParams?.breachMaxDistanceM ?? 50);
+    if (edgeDistM !== null && edgeDistM > maxDist + 1e-6) {
+      const msg = "Подразделение слишком далеко от минного поля (" + Math.round(edgeDistM) + " м > " + maxDist + " м).";
+      return { ok: false, reason: "too_far", reasonRu: msg, distanceM: r1(edgeDistM), maxDistanceM: maxDist };
+    }
+  }
   adoptFrame(state, spec.start);
   const start = spec.start ? gridPointStored(state, spec.start) : null;
   const end = spec.end ? gridPointStored(state, spec.end) : null;

@@ -327,7 +327,8 @@ export function popDueOrders(queue, turn = null, context = {}) {
             // Пока текущий маршрут подразделения не завершён (unit.route не снят по прибытии)
             // или на этом же ходу выдан текущий немаршрутный приказ, следующее звено цепочки ждёт.
             const currentIssuedThisTurn = Boolean(u?.order && isInt(u.order.issuedTurn) && u.order.issuedTurn >= t);
-            if ((u && u.route) || currentIssuedThisTurn) {
+            const engBusy = Boolean(u && u.activeEngineeringWork && Array.isArray(u.activeEngineeringWork.objectIds) && u.activeEngineeringWork.objectIds.length > 0);
+            if ((u && u.route) || engBusy || currentIssuedThisTurn) {
               ok = false;
             } else if (!prev) {
               ok = true;
