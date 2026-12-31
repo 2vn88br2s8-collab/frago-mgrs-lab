@@ -177,7 +177,19 @@ test("у AO наступающий не идёт колонной по откр�
     const r = movementRoute(s, o, GOAL);
     assert(r.found, "маршрут найден");
     assert(fraction(r.points, openRoad) < 0.4, "наступающий избегает открытой дороги: " + JSON.stringify(r.points.map(XY)));
-    const covered = fraction(r.points, [[[0, 30], [300, 30]]], 18);
+    let coveredLen = 0, totalLen = 0;
+    for (let i = 1; i < r.points.length; i++) {
+      const a = XY(r.points[i - 1]), b = XY(r.points[i]);
+      const l = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const n = Math.max(1, Math.ceil(l));
+      for (let k = 0; k < n; k++) {
+        const t = (k + 0.5) / n;
+        const x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t;
+        totalLen += l / n;
+        if (x >= -10 && x <= 310 && y >= 12 - 0.01 && y <= 48 + 0.01) coveredLen += l / n;
+      }
+    }
+    const covered = coveredLen / totalLen;
     assert(covered > 0.5, "использует укрытие: " + covered + " " + JSON.stringify(r.points.map(XY)));
   }
 });
