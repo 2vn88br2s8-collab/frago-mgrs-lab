@@ -466,6 +466,9 @@ export function canSquadEngage(attackerUnit, targetUnit, context = {}) {
     }
     return { ok: false, reason: `Дистанция ${rangeM} м вне дальности оружия стрелков`, rangeM, ableShooters };
   }
+  if (context.skipLosCheck === true) {
+    return { ok: true, reason: "Огонь разрешён", rangeM, ableShooters };
+  }
   const withLos = inRange.filter((sh) => checkShooterLos(shooterPos(sh.soldier, sh.unit), unitAnchor(targetUnit), sh.soldier, targetUnit, context, {
     shooterId: sh.soldier?.id, observerStance: stanceOf(sh.soldier, sh.unit), observerProfileId: sh.vehicle ? vehicleProfileOf(sh.unit) : "soldier", indirect: weaponProfile(sh.weaponId).indirect,
   }).hasLOS);

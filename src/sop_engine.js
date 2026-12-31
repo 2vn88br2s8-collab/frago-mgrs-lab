@@ -272,7 +272,7 @@ function contactsOf(unit, ctx) {
     const d = num(e.distanceM, p && q ? distSafe(p, q) : Infinity);
     let az = num(e.azimuthDeg, NaN);
     if (!Number.isFinite(az) && p && q) { try { az = azimuthDeg(p, q); } catch { az = NaN; } }
-    return { ref: e, id: e.id ?? null, distanceM: d, azimuthDeg: az, armor: isArmor(e), flank: e.flank === true, rear: e.rear === true };
+    return { id: e.id ?? null, distanceM: d, azimuthDeg: az, armor: isArmor(e), flank: e.flank === true, rear: e.rear === true, ...(e.inSector !== undefined ? { inSector: Boolean(e.inSector) } : {}) };
   });
 }
 
@@ -306,8 +306,8 @@ export function collectSopFacts(unit, ctx = {}, cfg = null) {
   const contacts = contactsOf(u, ctx);
   const sector = sectorOf(u, ctx, cfg);
   const inSector = contacts.filter((c) => {
-    if (c.ref.inSector === true) return true;
-    if (c.ref.inSector === false) return false;
+    if (c.inSector === true) return true;
+    if (c.inSector === false) return false;
     if (c.distanceM > sector.rangeM) return false;
     if (!Number.isFinite(sector.azimuthDeg) || !Number.isFinite(c.azimuthDeg)) return true;
     return angDiff(sector.azimuthDeg, c.azimuthDeg) <= sector.widthDeg / 2;
