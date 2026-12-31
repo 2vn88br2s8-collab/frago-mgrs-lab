@@ -296,8 +296,9 @@ await test("3. Загрузка и восстановление ничего н�
   assert.equal(first.relief.source, "online_network");
   assert.equal(second.relief.source, "online_network");
   assert.equal(restored.loaded.roads.source, "online_network");
-  // Мок не отдаёт растр почв: слой почв откатывается на встроенную карту.
-  assert.deepEqual(restored.mismatch, restored.loaded.soil.source === "online_network" ? {} : { soil: true });
+  // Мок не отдаёт растр почв: одинаковый локальный откат при сохранении и восстановлении не считается изменением.
+  assert.deepEqual(restored.mismatch, {});
+  assert.equal(restored.warningRu, null);
   assert.deepEqual(storageAccess.slice(before), [], "хранилище браузера не должно открываться или записываться");
 });
 
@@ -353,9 +354,10 @@ await test("5. Восстановление по параметрам запро
     const restored = await BT.restoreBattleTerrain(JSON.parse(json), {
       fetchImpl: async () => makeStreamResponse([JSON.stringify(makeOverpassPayload(BBOX_MAIN))]),
     });
-    // Мок отдаёт JSON вместо растра почв: слой почв откатывается на встроенную карту при загрузке и при восстановлении.
-    assert.deepEqual(restored.mismatch, { soil: true });
+    // Мок отдаёт JSON вместо растра почв: одинаковый локальный откат при загрузке и восстановлении не считается расхождением.
+    assert.deepEqual(restored.mismatch, {});
     assert.deepEqual(restored.fallback, { soil: true });
+    assert.equal(restored.warningRu, null);
     const reloaded = restored.loaded;
 
     const envA = BT.createBattleTerrainEnv(loaded);
@@ -804,20 +806,21 @@ await test("12. Сериализуется только запрос: без с�
   assert.equal(firstCalls.filter((c) => c.url.includes("/terrarium/10/")).length, BT.planTerrariumTiles(req).tiles.length);
   assert.deepEqual(restoreCalls, firstCalls, "восстановление должно повторить URL, метод, заголовки и тело");
   assert.ok(restoreCalls.every((c) => c.cache === "no-store"));
-  // Мок отдаёт PNG/JSON вместо растра почв: слой почв откатывается на встроенную карту.
-  assert.deepEqual(restored.mismatch, { soil: true });
+  // Мок отдаёт PNG/JSON вместо растра почв: одинаковый локальный откат не вызывает предупреждение об изменении.
+  assert.deepEqual(restored.mismatch, {});
   assert.deepEqual(restored.fallback, { soil: true });
-  assert.equal(restored.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
+  assert.equal(restored.warningRu, null);
+  assert.equal(restored.fallbackLabelRu, BT.BATTLE_TERRAIN_FALLBACK_LABEL_RU);
   assert.deepEqual([...restored.loaded.relief.grid.elevations], [...loaded.relief.grid.elevations]);
   assert.deepEqual(restored.loaded.roads.roadSegments, loaded.roads.roadSegments);
 
   const reliefChanged = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { relief: true }) });
-  assert.deepEqual(reliefChanged.mismatch, { relief: true, soil: true });
+  assert.deepEqual(reliefChanged.mismatch, { relief: true });
   assert.deepEqual(reliefChanged.fallback, { soil: true });
   assert.equal(reliefChanged.warningRu, "Рельеф/дороги изменились с момента сохранения — результат повтора может отличаться");
 
   const roadsChanged = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { roads: true }) });
-  assert.deepEqual(roadsChanged.mismatch, { roads: true, soil: true });
+  assert.deepEqual(roadsChanged.mismatch, { roads: true });
   assert.deepEqual(roadsChanged.fallback, { soil: true });
   assert.equal(roadsChanged.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
 
@@ -831,7 +834,7 @@ await test("12. Сериализуется только запрос: без с�
   assert.equal(offline.loaded.roads.source, "empty_roads");
   assert.deepEqual(offline.loaded.roads.roadSegments, []);
   assert.deepEqual(offline.fallback, { relief: true, roads: true, areas: true, soil: true });
-  assert.deepEqual(offline.mismatch, { relief: true, roads: true, areas: true, soil: true, surfaces: true });
+  assert.deepEqual(offline.mismatch, { relief: true, roads: true, areas: true, surfaces: true });
   assert.equal(offline.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
   assert.equal(offline.fallbackLabelRu, TP.BATTLE_TERRAIN_FALLBACK_LABEL_RU);
   assert.equal(TP.restoreBattleTerrain, BT.restoreBattleTerrain);
@@ -839,7 +842,7 @@ await test("12. Сериализуется только запрос: без с�
 
   const tileFailed = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { failRelief: true }) });
   assert.deepEqual(tileFailed.fallback, { relief: true, soil: true });
-  assert.deepEqual(tileFailed.mismatch, { relief: true, soil: true });
+  assert.deepEqual(tileFailed.mismatch, { relief: true });
   assert.equal(tileFailed.loaded.roads.source, "online_network");
 
   const offlineSaved = BT.serializeBattleTerrainRequest(offline.loaded);
@@ -869,5 +872,67 @@ await test("13. Удалены прежние функции хранения и
 
 assert.deepEqual(storageAccess, [], 'browser storage unused');
 assert.equal(globalNetworkCalls, 0, "globalThis.fetch ни разу не вызывался");
+await test("14. Восстановление отката почв/областей: одинаковый откат без предупреждения, онлайн↔откат и смена хэша — mismatch", async () => {
+  const req = makeRequest(BBOX_MAIN, 5, 5, 180);
+  const demFetcher = async (r) => ({ bbox: r.bbox, cols: r.cols, rows: r.rows, resolutionM: r.resolutionM, elevations: new Array(r.cols * r.rows).fill(120) });
+  const roadFetcher = async () => ({ payload: makeOverpassPayload(BBOX_MAIN), bytesFetched: 120 });
+  const failSoil = async () => { throw new Error("soil unavailable"); };
+  const failAreas = async () => { throw new Error("areas unavailable"); };
+  const okSoil = (val) => async () => ({ cols: 4, rows: 4, values: new Array(16).fill(val) });
+  const okLC = (val) => async () => ({ cols: 4, rows: 4, values: new Array(16).fill(val) });
+
+  // 1) Сохранено с локальным откатом почв и областей → восстановлено с тем же откатом: без mismatch/warningRu.
+  const loadedFb = await BT.loadBattleTerrain(req, {
+    demCropFetcher: demFetcher, roadAreaFetcher: roadFetcher,
+    landCoverFetcher: failAreas, areaFetcher: failAreas, soilFetcher: failSoil,
+  });
+  assert.equal(loadedFb.soil.source, "local_theater_soil");
+  assert.equal(loadedFb.areas.fallback, true);
+  const savedFb = BT.serializeBattleTerrainRequest(loadedFb);
+  const restFb = await BT.restoreBattleTerrain(savedFb, {
+    demCropFetcher: demFetcher, roadAreaFetcher: roadFetcher,
+    landCoverFetcher: failAreas, areaFetcher: failAreas, soilFetcher: failSoil,
+  });
+  assert.deepEqual(restFb.mismatch, {});
+  assert.equal(restFb.warningRu, null);
+  assert.equal(restFb.fallback.soil, true);
+  assert.equal(restFb.fallback.areas, true);
+  assert.equal(restFb.fallbackLabelRu, BT.BATTLE_TERRAIN_FALLBACK_LABEL_RU);
+
+  // 2) Сохранено онлайн → восстановлено с откатом: mismatch и warningRu обязательны.
+  const loadedOn = await BT.loadBattleTerrain(req, {
+    demCropFetcher: demFetcher, roadAreaFetcher: roadFetcher,
+    landCoverFetcher: okLC(13), soilFetcher: okSoil(1),
+  });
+  assert.equal(loadedOn.soil.source, "online_network");
+  assert.equal(loadedOn.areas.source, "online_network");
+  const savedOn = BT.serializeBattleTerrainRequest(loadedOn);
+  const restOnToFb = await BT.restoreBattleTerrain(savedOn, {
+    demCropFetcher: demFetcher, roadAreaFetcher: roadFetcher,
+    landCoverFetcher: failAreas, areaFetcher: failAreas, soilFetcher: failSoil,
+  });
+  assert.equal(restOnToFb.mismatch.soil, true);
+  assert.equal(restOnToFb.mismatch.areas, true);
+  assert.equal(restOnToFb.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
+
+  // 3) Сохранено онлайн → восстановлено онлайн с другим хэшем: mismatch и warningRu обязательны.
+  const restOnDiff = await BT.restoreBattleTerrain(savedOn, {
+    demCropFetcher: demFetcher, roadAreaFetcher: roadFetcher,
+    landCoverFetcher: okLC(3), soilFetcher: okSoil(7),
+  });
+  assert.equal(restOnDiff.mismatch.soil, true);
+  assert.equal(restOnDiff.mismatch.areas, true);
+  assert.equal(restOnDiff.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
+
+  // 4) Сохранено с откатом → восстановлено онлайн: mismatch и warningRu обязательны.
+  const restFbToOn = await BT.restoreBattleTerrain(savedFb, {
+    demCropFetcher: demFetcher, roadAreaFetcher: roadFetcher,
+    landCoverFetcher: okLC(13), soilFetcher: okSoil(1),
+  });
+  assert.equal(restFbToOn.mismatch.soil, true);
+  assert.equal(restFbToOn.mismatch.areas, true);
+  assert.equal(restFbToOn.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
+});
+
 console.log(`\nИтого: ${passed}/${passed + failed}`);
 if (failed > 0) process.exit(1);

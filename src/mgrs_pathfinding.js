@@ -508,15 +508,25 @@ function buildRoadIndex(roadSegments, zone, hemisphere) {
   const totalCells = gridW * gridH;
   const buckets = new Array(totalCells);
   const occupied = new Uint8Array(totalCells);
+  const cellDiagHalf = gridM * 0.5 * Math.SQRT2;
   for (let si = 0; si < segs.length; si++) {
     const s = segs[si];
     const gx0 = Math.max(0, Math.floor((s.eMinX - originX) * invGridM));
     const gx1 = Math.min(gridW - 1, Math.floor((s.eMaxX - originX) * invGridM));
     const gy0 = Math.max(0, Math.floor((s.eMinY - originY) * invGridM));
     const gy1 = Math.min(gridH - 1, Math.floor((s.eMaxY - originY) * invGridM));
+    const lim = s.hwEps + cellDiagHalf;
+    const limSq = lim * lim;
     for (let gy = gy0; gy <= gy1; gy++) {
+      const cy = originY + (gy + 0.5) * gridM;
       const rowOff = gy * gridW;
       for (let gx = gx0; gx <= gx1; gx++) {
+        const cx = originX + (gx + 0.5) * gridM;
+        const px = cx - s.ax, py = cy - s.ay;
+        let t = s.lenSq > 1e-12 ? (px * s.dx + py * s.dy) / s.lenSq : 0;
+        if (t < 0) t = 0; else if (t > 1) t = 1;
+        const rx = px - s.dx * t, ry = py - s.dy * t;
+        if (rx * rx + ry * ry > limSq) continue;
         const gi = rowOff + gx;
         let arr = buckets[gi];
         if (!arr) { arr = []; buckets[gi] = arr; occupied[gi] = 1; }
@@ -565,6 +575,210 @@ function getRoadIndex(roadSegments, zone, hemisphere) {
   if (byZone.size >= MAX_ROAD_ZONES) byZone.delete(byZone.keys().next().value);
   byZone.set(key, idx);
   return idx;
+}
+
+// ------------------------------------------------------------------ кэш растра зон укрытий (WeakMap по массиву coverAreas)
+
+const coverAreaIndexCache = new WeakMap();
+
+function segIntersectsRect(x0, y0, x1, y1, rMinX, rMinY, rMaxX, rMaxY) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  let t0 = 0, t1 = 1;
+  const clip = (p, q) => {
+    if (Math.abs(p) < 1e-12) return q >= -1e-9;
+    const t = q / p;
+    if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; }
+    else { if (t < t0) return false; if (t < t1) t1 = t; }
+    return true;
+  };
+  return clip(-dx, x0 - rMinX) && clip(dx, rMaxX - x0) && clip(-dy, y0 - rMinY) && clip(dy, rMaxY - y0);
+}
+
+function pointInPolyXY(px, py, poly) {
+  let inside = false;
+  const n = poly.length;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const xi = poly[i].x, yi = poly[i].y;
+    const xj = poly[j].x, yj = poly[j].y;
+    if (((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+function buildCoverAreaIndex(coverAreas, zone, hemisphere) {
+  const toUtmXY = toLocalFactory({ zone, hemisphere, eastingM: 0, northingM: 0 });
+  const polys = [];
+  let allMinX = Infinity, allMaxX = -Infinity, allMinY = Infinity, allMaxY = -Infinity;
+  for (let i = 0; i < coverAreas.length; i++) {
+    const c = coverAreas[i];
+    if (!c) continue;
+    const poly = asPolygon(c, toUtmXY);
+    if (!poly || poly.length < 3) continue;
+    const b = computeBounds(poly);
+    polys.push({ id: c.id ?? "cover_" + i, poly, minX: b.minX, maxX: b.maxX, minY: b.minY, maxY: b.maxY });
+    if (b.minX < allMinX) allMinX = b.minX;
+    if (b.maxX > allMaxX) allMaxX = b.maxX;
+    if (b.minY < allMinY) allMinY = b.minY;
+    if (b.maxY > allMaxY) allMaxY = b.maxY;
+  }
+  if (!polys.length) {
+    return {
+      len: coverAreas.length, polys,
+      allMinX: 0, allMaxX: -1, allMinY: 0, allMaxY: -1,
+      gridM: 1, invGridM: 1, gridW: 0, gridH: 0, originX: 0, originY: 0,
+      state: new Uint8Array(0), buckets: [],
+    };
+  }
+  const spanX = Math.max(1, allMaxX - allMinX);
+  const spanY = Math.max(1, allMaxY - allMinY);
+  let gridM = Math.max(16, Math.ceil(Math.max(spanX, spanY) / 256));
+  let gridW = Math.floor(spanX / gridM) + 2;
+  let gridH = Math.floor(spanY / gridM) + 2;
+  while (gridW * gridH > 65536) {
+    gridM *= 2;
+    gridW = Math.floor(spanX / gridM) + 2;
+    gridH = Math.floor(spanY / gridM) + 2;
+  }
+  const invGridM = 1 / gridM;
+  const originX = allMinX;
+  const originY = allMinY;
+  const totalCells = gridW * gridH;
+  // state: 0 = вне укрытия, 1 = полностью внутри укрытия, 2 = граница полигона (buckets[gi]).
+  const state = new Uint8Array(totalCells);
+  const buckets = new Array(totalCells);
+  const edgeStamp = new Int32Array(totalCells);
+  for (let pi = 0; pi < polys.length; pi++) {
+    const p = polys[pi];
+    const poly = p.poly;
+    const n = poly.length;
+    const stamp = pi + 1;
+    // Помечаем ячейки, пересекаемые рёбрами полигона.
+    for (let k = 0; k < n; k++) {
+      const v0 = poly[k];
+      const v1 = poly[(k + 1) % n];
+      const eMinX = v0.x < v1.x ? v0.x : v1.x;
+      const eMaxX = v0.x > v1.x ? v0.x : v1.x;
+      const eMinY = v0.y < v1.y ? v0.y : v1.y;
+      const eMaxY = v0.y > v1.y ? v0.y : v1.y;
+      const gx0 = Math.max(0, Math.floor((eMinX - originX) * invGridM));
+      const gx1 = Math.min(gridW - 1, Math.floor((eMaxX - originX) * invGridM));
+      const gy0 = Math.max(0, Math.floor((eMinY - originY) * invGridM));
+      const gy1 = Math.min(gridH - 1, Math.floor((eMaxY - originY) * invGridM));
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const cy0 = originY + gy * gridM;
+        const cy1 = cy0 + gridM;
+        const rowOff = gy * gridW;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const gi = rowOff + gx;
+          if (state[gi] === 1 || edgeStamp[gi] === stamp) continue;
+          const cx0 = originX + gx * gridM;
+          if (segIntersectsRect(v0.x, v0.y, v1.x, v1.y, cx0, cy0, cx0 + gridM, cy1)) {
+            edgeStamp[gi] = stamp;
+          }
+        }
+      }
+    }
+    const gx0 = Math.max(0, Math.floor((p.minX - originX) * invGridM));
+    const gx1 = Math.min(gridW - 1, Math.floor((p.maxX - originX) * invGridM));
+    const gy0 = Math.max(0, Math.floor((p.minY - originY) * invGridM));
+    const gy1 = Math.min(gridH - 1, Math.floor((p.maxY - originY) * invGridM));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const cy = originY + (gy + 0.5) * gridM;
+      const rowOff = gy * gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const gi = rowOff + gx;
+        if (state[gi] === 1) continue;
+        if (edgeStamp[gi] === stamp) {
+          state[gi] = 2;
+          let arr = buckets[gi];
+          if (!arr) { arr = []; buckets[gi] = arr; }
+          arr.push(pi);
+        } else {
+          const cx = originX + (gx + 0.5) * gridM;
+          if (pointInPolyXY(cx, cy, poly)) {
+            state[gi] = 1;
+            buckets[gi] = undefined;
+          }
+        }
+      }
+    }
+  }
+  return {
+    len: coverAreas.length, polys,
+    allMinX, allMaxX, allMinY, allMaxY,
+    gridM, invGridM, gridW, gridH, originX, originY,
+    state, buckets,
+  };
+}
+
+function getCoverAreaIndex(coverAreas, zone, hemisphere) {
+  let byZone = coverAreaIndexCache.get(coverAreas);
+  if (!byZone) {
+    byZone = new Map();
+    coverAreaIndexCache.set(coverAreas, byZone);
+  }
+  const key = zone + hemisphere;
+  let idx = byZone.get(key);
+  if (idx && idx.len === coverAreas.length) return idx;
+  idx = buildCoverAreaIndex(coverAreas, zone, hemisphere);
+  byZone.set(key, idx);
+  return idx;
+}
+
+// 2D DDA обход ячеек сетки вдоль отрезка (ax, ay) -> (bx, by).
+// Возвращает true, если cb(gi, t0, t1) вернул true (ранний выход).
+function traverseGridDDA(ax, ay, bx, by, originX, originY, gridM, invGridM, gridW, gridH, cb) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const maxX = originX + gridW * gridM;
+  const maxY = originY + gridH * gridM;
+  let t0 = 0, t1 = 1;
+  const clip = (p, q) => {
+    if (Math.abs(p) < 1e-12) return q >= 0;
+    const t = q / p;
+    if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; }
+    else { if (t < t0) return false; if (t < t1) t1 = t; }
+    return true;
+  };
+  if (!clip(-dx, ax - originX) || !clip(dx, maxX - ax) || !clip(-dy, ay - originY) || !clip(dy, maxY - ay)) {
+    return false;
+  }
+  const sx = ax + dx * t0;
+  const sy = ay + dy * t0;
+  let gx = Math.min(gridW - 1, Math.max(0, Math.floor((sx - originX) * invGridM)));
+  let gy = Math.min(gridH - 1, Math.max(0, Math.floor((sy - originY) * invGridM)));
+  const ex = ax + dx * t1;
+  const ey = ay + dy * t1;
+  const endGx = Math.min(gridW - 1, Math.max(0, Math.floor((ex - originX) * invGridM)));
+  const endGy = Math.min(gridH - 1, Math.max(0, Math.floor((ey - originY) * invGridM)));
+  if (gx === endGx && gy === endGy) {
+    return Boolean(cb(gy * gridW + gx, t0, t1));
+  }
+  const stepX = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+  const stepY = dy > 0 ? 1 : (dy < 0 ? -1 : 0);
+  const tDeltaX = stepX !== 0 ? Math.abs(gridM / dx) : Infinity;
+  const tDeltaY = stepY !== 0 ? Math.abs(gridM / dy) : Infinity;
+  let tMaxX = stepX > 0 ? (originX + (gx + 1) * gridM - ax) / dx : (stepX < 0 ? (originX + gx * gridM - ax) / dx : Infinity);
+  let tMaxY = stepY > 0 ? (originY + (gy + 1) * gridM - ay) / dy : (stepY < 0 ? (originY + gy * gridM - ay) / dy : Infinity);
+  let tCur = t0;
+  const maxSteps = gridW + gridH + 4;
+  for (let iter = 0; iter < maxSteps; iter++) {
+    const tNext = Math.min(t1, tMaxX < tMaxY ? tMaxX : tMaxY);
+    if (cb(gy * gridW + gx, tCur, tNext)) return true;
+    if (gx === endGx && gy === endGy) break;
+    tCur = tNext;
+    if (tMaxX < tMaxY) {
+      gx += stepX;
+      tMaxX += tDeltaX;
+      if (gx < 0 || gx >= gridW) break;
+    } else {
+      gy += stepY;
+      tMaxY += tDeltaY;
+      if (gy < 0 || gy >= gridH) break;
+    }
+  }
+  return false;
 }
 
 function getCachedRoadFactor(moverId, gait, surface) {
@@ -649,10 +863,10 @@ export function findPath(req = {}) {
     const poly = corridorPoly({ widthM: 10, ...c });
     return { id: c.id ?? "level_crossing_" + i, type: "level_crossing", poly, ...computeBounds(poly) };
   });
-  const coverAreas = (req.coverAreas ?? []).map((c, i) => {
-    const poly = asPolygon(c, toLocal);
-    return { id: c.id ?? "cover_" + i, poly, ...computeBounds(poly) };
-  });
+  const coverIdx = Array.isArray(req.coverAreas) && req.coverAreas.length > 0
+    ? getCoverAreaIndex(req.coverAreas, origin.zone, origin.hemisphere)
+    : null;
+  const coverAreas = coverIdx ? coverIdx.polys : EMPTY_ARR;
   const coverLines = (req.coverLines ?? []).map((c, i) => {
     const line = asLine(c, toLocal);
     const radiusM = c.radiusM ?? PF.cover?.corridorRadiusM ?? 10;
@@ -761,7 +975,19 @@ export function findPath(req = {}) {
   expandBounds(railways);
   expandBounds(crossings);
   expandBounds(levelCrossings);
-  expandBounds(coverAreas);
+  const coarseDemResM = elevationAt && Number.isFinite(elevationAt._demResolutionM) ? elevationAt._demResolutionM : 0;
+  // На крупной карте боевой местности (coarseDemResM >= 60) полигоны coverAreas покрывают весь ТВД
+  // и не должны раздувать окно поиска вокруг S..Gt (аналогично roadSegments).
+  if (coverIdx && coverIdx.polys.length > 0 && coarseDemResM < 60) {
+    const cMinX = coverIdx.allMinX - oe;
+    const cMaxX = coverIdx.allMaxX - oe;
+    const cMinY = coverIdx.allMinY - on;
+    const cMaxY = coverIdx.allMaxY - on;
+    if (cMinX < minX) minX = cMinX;
+    if (cMaxX > maxX) maxX = cMaxX;
+    if (cMinY < minY) minY = cMinY;
+    if (cMaxY > maxY) maxY = cMaxY;
+  }
   expandBounds(coverLines);
 
   const span = Math.max(maxX - minX, maxY - minY, 1);
@@ -777,8 +1003,9 @@ export function findPath(req = {}) {
     minY = Math.min(minY, S.y, Gt.y); maxY = Math.max(maxY, S.y, Gt.y);
   }
 
-  const openTerrain = !hasBuildings && !hasFences && !hasRivers && !hasRailways && !hasCover;
-  const coarseDemResM = elevationAt && Number.isFinite(elevationAt._demResolutionM) ? elevationAt._demResolutionM : 0;
+  // Зоны укрытий (coverAreas) — мягкая стоимость, не препятствие: на крупной решётке с DEM
+  // достаточно 6000 узлов и 8-связности (как без coverAreas).
+  const openTerrain = !hasBuildings && !hasFences && !hasRivers && !hasRailways && (coarseDemResM >= 60 || !hasCover);
   let cell = req.cellM ?? PF.defaultCellM ?? 4;
   const maxNodes = req.maxLatticeNodes ?? (openTerrain && coarseDemResM >= 60 ? 6000 : 24000);
   while (((maxX - minX) / cell + 1) * ((maxY - minY) / cell + 1) > maxNodes) cell *= 1.5;
@@ -798,14 +1025,30 @@ export function findPath(req = {}) {
   const effMaxClimb = mover.maxClimbDeg + 1e-9;
   const effMaxSide = mover.isVehicle ? mover.maxSideSlopeDeg + 1e-9 : Infinity;
 
+  function pointInCoverIdxUtm(ux, uy) {
+    if (!coverIdx || coverIdx.gridW === 0) return false;
+    if (ux < coverIdx.allMinX - EPS || ux > coverIdx.allMaxX + EPS || uy < coverIdx.allMinY - EPS || uy > coverIdx.allMaxY + EPS) return false;
+    const gx = Math.floor((ux - coverIdx.originX) * coverIdx.invGridM);
+    const gy = Math.floor((uy - coverIdx.originY) * coverIdx.invGridM);
+    if (gx < 0 || gx >= coverIdx.gridW || gy < 0 || gy >= coverIdx.gridH) return false;
+    const gi = gy * coverIdx.gridW + gx;
+    const st = coverIdx.state[gi];
+    if (st === 0) return false;
+    if (st === 1) return true;
+    const arr = coverIdx.buckets[gi];
+    const polys = coverIdx.polys;
+    for (let k = 0; k < arr.length; k++) {
+      const c = polys[arr[k]];
+      if (ux < c.minX - EPS || ux > c.maxX + EPS || uy < c.minY - EPS || uy > c.maxY + EPS) continue;
+      if (pointInPolyXY(ux, uy, c.poly)) return true;
+    }
+    return false;
+  }
+
   function inCover(p) {
     if (!hasCover) return false;
     const px = p.x; const py = p.y;
-    for (let i = 0; i < coverAreas.length; i++) {
-      const c = coverAreas[i];
-      if (px < c.minX - EPS || px > c.maxX + EPS || py < c.minY - EPS || py > c.maxY + EPS) continue;
-      if (pointInPoly(p, c.poly)) return true;
-    }
+    if (coverIdx && pointInCoverIdxUtm(oe + px, on + py)) return true;
     for (let i = 0; i < coverLines.length; i++) {
       const c = coverLines[i];
       if (px < c.minX - c.radiusM || px > c.maxX + c.radiusM || py < c.minY - c.radiusM || py > c.maxY + c.radiusM) continue;
@@ -907,29 +1150,58 @@ export function findPath(req = {}) {
       }
     }
     let checkCover = false;
+    let coverOnlyRaster = false;
     if (needCover && hasCover) {
-      for (let i = 0; i < coverAreas.length; i++) {
-        const c = coverAreas[i];
-        if (!(sMaxX < c.minX - EPS || sMinX > c.maxX + EPS || sMaxY < c.minY - EPS || sMinY > c.maxY + EPS)) { checkCover = true; break; }
+      let hitLinesOrBld = false;
+      for (let i = 0; i < coverLines.length; i++) {
+        const c = coverLines[i];
+        if (!(sMaxX < c.minX - c.radiusM || sMinX > c.maxX + c.radiusM || sMaxY < c.minY - c.radiusM || sMinY > c.maxY + c.radiusM)) { hitLinesOrBld = true; break; }
       }
-      if (!checkCover) {
-        for (let i = 0; i < coverLines.length; i++) {
-          const c = coverLines[i];
-          if (!(sMaxX < c.minX - c.radiusM || sMinX > c.maxX + c.radiusM || sMaxY < c.minY - c.radiusM || sMinY > c.maxY + c.radiusM)) { checkCover = true; break; }
-        }
-      }
-      if (!checkCover && hasBuildings) {
+      if (!hitLinesOrBld && hasBuildings) {
         for (let i = 0; i < buildings.length; i++) {
           const bl = buildings[i];
-          if (!(sMaxX < bl.minX - buildingCoverDist || sMinX > bl.maxX + buildingCoverDist || sMaxY < bl.minY - buildingCoverDist || sMinY > bl.maxY + buildingCoverDist)) { checkCover = true; break; }
+          if (!(sMaxX < bl.minX - buildingCoverDist || sMinX > bl.maxX + buildingCoverDist || sMaxY < bl.minY - buildingCoverDist || sMinY > bl.maxY + buildingCoverDist)) { hitLinesOrBld = true; break; }
         }
       }
+      const hitAreas = coverIdx !== null && coverIdx.gridW > 0
+        && !(oe + sMaxX < coverIdx.allMinX - EPS || oe + sMinX > coverIdx.allMaxX + EPS || on + sMaxY < coverIdx.allMinY - EPS || on + sMinY > coverIdx.allMaxY + EPS);
+      checkCover = hitLinesOrBld || hitAreas;
+      coverOnlyRaster = hitAreas && !hitLinesOrBld && !checkWater;
     }
 
     let exposed = 0;
     let touchedWater = false;
-    const n = (checkWater || checkCover) ? Math.max(2, Math.ceil(len / sampleStep)) : 0;
-    if (checkWater || checkCover) {
+    let n = 0;
+    if (coverOnlyRaster) {
+      const uax = oe + a.x, uay = on + a.y;
+      const ubx = oe + b.x, uby = on + b.y;
+      const { originX, originY, gridM, invGridM, gridW, gridH, state, buckets, polys } = coverIdx;
+      let coveredFrac = 0;
+      traverseGridDDA(uax, uay, ubx, uby, originX, originY, gridM, invGridM, gridW, gridH, (gi, t0, t1) => {
+        const st = state[gi];
+        if (st === 0) return false;
+        if (st === 1) { coveredFrac += (t1 - t0); return false; }
+        const spanLen = (t1 - t0) * len;
+        if (spanLen <= 1e-9) return false;
+        const ns = Math.max(1, Math.ceil(spanLen / sampleStep));
+        const arr = buckets[gi];
+        let covCnt = 0;
+        for (let i = 0; i < ns; i++) {
+          const tm = t0 + ((i + 0.5) / ns) * (t1 - t0);
+          const ux = uax + dx * tm;
+          const uy = uay + dy * tm;
+          for (let k = 0; k < arr.length; k++) {
+            const c = polys[arr[k]];
+            if (ux < c.minX - EPS || ux > c.maxX + EPS || uy < c.minY - EPS || uy > c.maxY + EPS) continue;
+            if (pointInPolyXY(ux, uy, c.poly)) { covCnt++; break; }
+          }
+        }
+        coveredFrac += ((t1 - t0) * covCnt) / ns;
+        return false;
+      });
+      exposed = Math.max(0, (1 - coveredFrac) * len);
+    } else if (checkWater || checkCover) {
+      n = Math.max(2, Math.ceil(len / sampleStep));
       const stepLen = len / n;
       for (let i = 0; i <= n; i++) {
         if (checkWater) {
@@ -1156,18 +1428,21 @@ export function findPath(req = {}) {
     const eMinX = ax < bx ? ax : bx; const eMaxX = ax > bx ? ax : bx;
     const eMinY = ay < by ? ay : by; const eMaxY = ay > by ? ay : by;
     if (eMaxX < roadIdx.allMinX || eMinX > roadIdx.allMaxX || eMaxY < roadIdx.allMinY || eMinY > roadIdx.allMaxY) return false;
-    const { invGridM, gridW, gridH, originX, originY, occupied } = roadIdx;
+    const { gridM, invGridM, gridW, gridH, originX, originY, occupied } = roadIdx;
     const gx0 = Math.max(0, Math.floor((eMinX - originX) * invGridM));
     const gx1 = Math.min(gridW - 1, Math.floor((eMaxX - originX) * invGridM));
     const gy0 = Math.max(0, Math.floor((eMinY - originY) * invGridM));
     const gy1 = Math.min(gridH - 1, Math.floor((eMaxY - originY) * invGridM));
-    for (let gy = gy0; gy <= gy1; gy++) {
-      const rowOff = gy * gridW;
-      for (let gx = gx0; gx <= gx1; gx++) {
-        if (occupied[rowOff + gx]) return true;
+    if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= 4) {
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const rowOff = gy * gridW;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          if (occupied[rowOff + gx]) return true;
+        }
       }
+      return false;
     }
-    return false;
+    return traverseGridDDA(ax, ay, bx, by, originX, originY, gridM, invGridM, gridW, gridH, (gi) => occupied[gi] !== 0);
   };
 
   const edgeCost = (info) => {
@@ -1183,18 +1458,33 @@ export function findPath(req = {}) {
       info.roadCost = c;
       return c;
     }
-    const { invGridM, gridW, gridH, originX, originY, buckets, occupied } = roadIdx;
+    const { gridM, invGridM, gridW, gridH, originX, originY, buckets, occupied } = roadIdx;
     const gx0 = Math.max(0, Math.floor((eMinX - originX) * invGridM));
     const gx1 = Math.min(gridW - 1, Math.floor((eMaxX - originX) * invGridM));
     const gy0 = Math.max(0, Math.floor((eMinY - originY) * invGridM));
     const gy1 = Math.min(gridH - 1, Math.floor((eMaxY - originY) * invGridM));
     candList.length = 0;
     const sid = ++candStampId;
-    for (let gy = gy0; gy <= gy1; gy++) {
-      const rowOff = gy * gridW;
-      for (let gx = gx0; gx <= gx1; gx++) {
-        const gi = rowOff + gx;
-        if (!occupied[gi]) continue;
+    if ((gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= 4) {
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const rowOff = gy * gridW;
+        for (let gx = gx0; gx <= gx1; gx++) {
+          const gi = rowOff + gx;
+          if (!occupied[gi]) continue;
+          const arr = buckets[gi];
+          for (let k = 0; k < arr.length; k++) {
+            const si = arr[k];
+            if (candStamp[si] === sid) continue;
+            candStamp[si] = sid;
+            const s = allRoadSegs[si];
+            if (eMaxX < s.eMinX || eMinX > s.eMaxX || eMaxY < s.eMinY || eMinY > s.eMaxY) continue;
+            candList.push(si);
+          }
+        }
+      }
+    } else {
+      traverseGridDDA(ax, ay, bx, by, originX, originY, gridM, invGridM, gridW, gridH, (gi) => {
+        if (!occupied[gi]) return false;
         const arr = buckets[gi];
         for (let k = 0; k < arr.length; k++) {
           const si = arr[k];
@@ -1204,7 +1494,8 @@ export function findPath(req = {}) {
           if (eMaxX < s.eMinX || eMinX > s.eMaxX || eMaxY < s.eMinY || eMinY > s.eMaxY) continue;
           candList.push(si);
         }
-      }
+        return false;
+      });
     }
     const cc = candList.length;
     if (cc === 0) {
