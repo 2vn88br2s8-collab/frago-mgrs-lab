@@ -1141,6 +1141,32 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   }
 
   elevationAt._demCacheId = demCacheId;
+  elevationAt._demResolutionM = Number.isFinite(loaded?.resolutionM) && loaded.resolutionM > 0 ? loaded.resolutionM : null;
+  // Максимальный возможный уклон на DEM-сетке (в градусах) для безопасного пропуска проверки бокового уклона.
+  let maxDemSlopeDeg = null;
+  if (grid && grid.elevations && grid.cols >= 2 && grid.rows >= 2 && bbox) {
+    const midLat = (bbox.latMin + bbox.latMax) * 0.5;
+    const dxM = ((bbox.lonMax - bbox.lonMin) * 111320 * Math.cos((midLat * Math.PI) / 180)) / (grid.cols - 1);
+    const dyM = ((bbox.latMax - bbox.latMin) * 111320) / (grid.rows - 1);
+    if (dxM > 0 && dyM > 0) {
+      const invDx = 1 / dxM; const invDy = 1 / dyM;
+      const elev = grid.elevations; const cols = grid.cols; const rows = grid.rows;
+      let maxG2 = 0;
+      for (let r = 0; r < rows - 1; r++) {
+        const row0 = r * cols; const row1 = row0 + cols;
+        for (let c = 0; c < cols - 1; c++) {
+          const z00 = elev[row0 + c]; const z10 = elev[row0 + c + 1];
+          const z01 = elev[row1 + c]; const z11 = elev[row1 + c + 1];
+          const gx = Math.max(Math.abs(z10 - z00), Math.abs(z11 - z01)) * invDx;
+          const gy = Math.max(Math.abs(z01 - z00), Math.abs(z11 - z10)) * invDy;
+          const g2 = gx * gx + gy * gy;
+          if (g2 > maxG2) maxG2 = g2;
+        }
+      }
+      if (Number.isFinite(maxG2)) maxDemSlopeDeg = Math.atan(Math.sqrt(maxG2)) * (180 / Math.PI);
+    }
+  }
+  elevationAt._demMaxSlopeDeg = maxDemSlopeDeg;
   elevationAt._reusePointSafe = true;
   setBattleElevationFrame(elevationAt, defaultZone, defaultHemisphere);
 

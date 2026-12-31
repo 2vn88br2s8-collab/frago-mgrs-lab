@@ -110,7 +110,11 @@ function buildFit(zone, hemisphere, e0, n0) {
  * У функции есть метод flatBetween(e1, n1, e2, n2, padM): true, если все узлы сетки,
  * участвующие в билинейной выборке внутри отрезка, расширенного на padM, имеют одну и ту же высоту.
  */
-export function reliefGridSampler(elevationAt, zone, hemisphere, originE, originN, stepM = RELIEF_GRID_STEP_M) {
+export function reliefGridSampler(elevationAt, zone, hemisphere, originE, originN, stepM) {
+  if (stepM === undefined) {
+    const resM = elevationAt && Number.isFinite(elevationAt._demResolutionM) ? elevationAt._demResolutionM : 0;
+    stepM = resM >= 60 ? Math.min(25, Math.max(RELIEF_GRID_STEP_M, Math.floor(resM / 6))) : RELIEF_GRID_STEP_M;
+  }
   const hemi = hemisphere ?? "N";
   const c = cacheFor(elevationAt, zone, hemi, stepM);
   const table = c.table;
@@ -138,8 +142,11 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
   const llPoint = { lat: 0, lon: 0 };
   const evalLL = (coef, e, n) => coef[0] + coef[1] * e + coef[2] * n + coef[3] * e * e + coef[4] * e * n + coef[5] * n * n;
 
+  let lastBi = -1;
+  let lastB = null;
   const blockOf = (ix, iy) => {
     const bi = ((ix >> SHIFT) + 32768) * 65536 + ((iy >> SHIFT) + 32768);
+    if (bi === lastBi && lastB !== null) return lastB;
     let b = table.get(bi);
     if (b === undefined) {
       if (c.root.count >= MAX_BLOCKS) {
@@ -148,11 +155,15 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
           other.table.clear();
         }
         c.root.count = 0;
+        lastBi = -1;
+        lastB = null;
       }
       b = { z: new Float64Array(NODES), filled: new Uint8Array(NODES), count: 0, min: Infinity, max: -Infinity };
       table.set(bi, b);
       c.root.count++;
     }
+    lastBi = bi;
+    lastB = b;
     return b;
   };
   const nodeAt = (b, li, ix, iy) => {
@@ -202,6 +213,33 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
     const iy = Math.floor(fy);
     const tx = fx - ix;
     const ty = fy - iy;
+    const lx = ix & MASK;
+    const ly = iy & MASK;
+    if (lx < MASK && ly < MASK) {
+      const b = blockOf(ix, iy);
+      const li = (ly << SHIFT) | lx;
+      if (b.count === NODES) {
+        const z = b.z;
+        const z00 = z[li];
+        if (tx === 0 && ty === 0) return z00;
+        const z10 = tx === 0 ? z00 : z[li + 1];
+        if (ty === 0) return z00 + (z10 - z00) * tx;
+        const z01 = z[li + BLOCK];
+        const z11 = tx === 0 ? z01 : z[li + BLOCK + 1];
+        const a = z00 + (z10 - z00) * tx;
+        const b2 = z01 + (z11 - z01) * tx;
+        return a + (b2 - a) * ty;
+      }
+      const z00 = nodeAt(b, li, ix, iy);
+      if (tx === 0 && ty === 0) return z00;
+      const z10 = tx === 0 ? z00 : nodeAt(b, li + 1, ix + 1, iy);
+      if (ty === 0) return z00 + (z10 - z00) * tx;
+      const z01 = nodeAt(b, li + BLOCK, ix, iy + 1);
+      const z11 = tx === 0 ? z01 : nodeAt(b, li + BLOCK + 1, ix + 1, iy + 1);
+      const a = z00 + (z10 - z00) * tx;
+      const b2 = z01 + (z11 - z01) * tx;
+      return a + (b2 - a) * ty;
+    }
     const z00 = node(ix, iy);
     if (tx === 0 && ty === 0) return z00;
     const z10 = tx === 0 ? z00 : node(ix + 1, iy);
@@ -209,8 +247,8 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
     const z01 = node(ix, iy + 1);
     const z11 = tx === 0 ? z01 : node(ix + 1, iy + 1);
     const a = z00 + (z10 - z00) * tx;
-    const b = z01 + (z11 - z01) * tx;
-    return a + (b - a) * ty;
+    const b2 = z01 + (z11 - z01) * tx;
+    return a + (b2 - a) * ty;
   };
 
   let flatMinE = Infinity, flatMaxE = -Infinity, flatMinN = Infinity, flatMaxN = -Infinity;
@@ -218,6 +256,9 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
     const qMinE = Math.min(e1, e2) - padM, qMaxE = Math.max(e1, e2) + padM;
     const qMinN = Math.min(n1, n2) - padM, qMaxN = Math.max(n1, n2) + padM;
     if (qMinE >= flatMinE && qMaxE <= flatMaxE && qMinN >= flatMinN && qMaxN <= flatMaxN) return true;
+    // Быстрый отказ для неровной местности без заполнения целых блоков 32x32.
+    const z1 = sample(e1, n1);
+    if (z1 !== sample(e2, n2)) return false;
     const ix0 = Math.floor((Math.min(e1, e2) - padM) * inv);
     const ix1 = Math.floor((Math.max(e1, e2) + padM) * inv) + 1;
     const iy0 = Math.floor((Math.min(n1, n2) - padM) * inv);
