@@ -21,7 +21,7 @@ import {
   worldPoint,
 } from "./maneuver_modes.js";
 import { computeLineOfSight } from "./physical_los.js";
-import { generatePlatoon, refreshSoldierMedicalState } from "./soldier_model.js";
+import { generatePlatoon, refreshSoldierMedicalState, inflictWound } from "./soldier_model.js";
 import {
   resolveSquadVolley,
   resolveSquadEngagement,
@@ -79,6 +79,7 @@ import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import sopParams from "../data/sop_params.json" with { type: "json" };
 import directFireRules from "../data/direct_fire_rules.json" with { type: "json" };
 import stateRetentionParams from "../data/state_retention_params.json" with { type: "json" };
+import vehicleFireCasualtyParams from "../data/vehicle_fire_casualty_params.json" with { type: "json" };
 import {
   createEngineeringState,
   startDigging,
@@ -2159,64 +2160,190 @@ function breakEmconAfterCombat(state, sink) {
   }
 }
 
-/** Блок 5: вторичный пожар техники — шаг каждый ход для горящих машин. */
+/**
+ * Кто находится в машине в момент пожара.
+ * Явный признак бойца (dismounted / mounted / inVehicle) важнее признака подразделения.
+ * Если признаков нет, подразделение на технике считается находящимся в машине,
+ * пока unit.dismounted !== true — то же правило, что у инженерных мин.
+ */
+function soldierMountedInVehicle(s, unit) {
+  if (!s) return false;
+  if (s.dismounted === true || s.mounted === false || s.inVehicle === false) return false;
+  if (s.mounted === true || s.inVehicle === true) return true;
+  const hasVehicle = Boolean(vehicleProfileOf(unit) || (unit?.vehicle && unit.vehicle !== unit));
+  if (!hasVehicle) return false;
+  if (unit.dismounted === true || unit.mounted === false) return false;
+  return true;
+}
+
+function placeDismountedBesideVehicle(s, unit, index) {
+  s.dismounted = true;
+  s.mounted = false;
+  s.inVehicle = false;
+  const anchor = unit?.position;
+  if (!anchor || !Number.isFinite(anchor.lat) || !Number.isFinite(anchor.lon)) return;
+  const dist = Number(vehicleFireCasualtyParams.bailOutOffsetM) || 8;
+  const rad = ((index * 47) % 360) * Math.PI / 180;
+  try {
+    const p = offsetMeters(anchor, Math.sin(rad) * dist, Math.cos(rad) * dist);
+    s.position = { lat: p.lat, lon: p.lon };
+  } catch { /* позиция бойца может отсутствовать */ }
+}
+
+function pickWeighted(rng, weights) {
+  const entries = Object.entries(weights || {});
+  const total = entries.reduce((a, [, w]) => a + Math.max(0, Number(w) || 0), 0);
+  let x = rng.next() * (total || 1);
+  for (const [k, w] of entries) {
+    x -= Math.max(0, Number(w) || 0);
+    if (x <= 0) return k;
+  }
+  return entries.length ? entries[entries.length - 1][0] : "moderate";
+}
+
+function addFireWound(s, severity, turn) {
+  if (!s.statuses || typeof s.statuses !== "object") s.statuses = {};
+  if (!Array.isArray(s.statuses.wounds)) s.statuses.wounds = [];
+  let wound;
+  try {
+    wound = inflictWound(s, { severity, location: "torso", woundType: "burn" });
+  } catch {
+    wound = { id: (s.id ?? "s") + "_w" + (s.statuses.wounds.length + 1), severity, woundLevel: severity, location: "torso", woundType: "burn" };
+    s.statuses.wounds.push(wound);
+  }
+  wound.cause = "vehicle_fire";
+  wound.turn = turn;
+  return wound;
+}
+
+function killByVehicleFire(s, turn) {
+  addFireWound(s, "severe", turn);
+  s.alive = false;
+  s.statuses.casualtyStatus = "dead";
+  s.statuses.consciousness = "dead";
+  s.combatCapable = false;
+  s.deathCause = "vehicle_fire";
+  s.deathTurn = turn;
+  if (s.tccc && s.tccc.casualty) s.tccc.casualty.alive = false;
+  refreshSoldierMedicalState(s);
+}
+
+/** Одно состояние повреждений на машину: при расхождении берётся горящее, иначе состояние подразделения. */
+function canonicalVehicleDamageState(u) {
+  const own = u?.damageState && typeof u.damageState === "object" ? u.damageState : null;
+  const veh = u?.vehicle && u.vehicle !== u && u.vehicle.damageState && typeof u.vehicle.damageState === "object" ? u.vehicle.damageState : null;
+  if (own && veh && own !== veh) {
+    if (own.fire?.active === true) return own;
+    if (veh.fire?.active === true) return veh;
+    return own;
+  }
+  return own || veh;
+}
+
+/** Блок 5: вторичный пожар техники — шаг каждый ход для горящих машин. Каждое состояние повреждений шагает один раз. */
 function stepVehicleFires(state, sink) {
   const out = [];
+  const params = vehicleFireCasualtyParams;
   for (const u of state.units || []) {
     if (!u) continue;
-    const targets = [];
-    if (u.damageState?.fire?.active === true) targets.push({ holder: u, label: u.name ?? u.id });
-    if (u.vehicle && u.vehicle !== u && u.vehicle?.damageState?.fire?.active === true) targets.push({ holder: u.vehicle, label: u.vehicle.name ?? u.name ?? u.id });
-    for (const t of targets) {
-      const ds = t.holder.damageState;
-      let res;
-      try {
-        res = stepVehicleFireTurn(ds, {
-          dtMinutes: state.turnDurationMin,
-          seed: String(state.seed ?? 1) + "|vehicle-fire|" + (u.id ?? "") + "|" + state.turn,
-          crew: crewRecordsForDamage(u, ds) ?? u.crew,
-          crewTrainingScore: ds.crewTrainingScore ?? u.crewTrainingScore,
-          firefighting: t.holder.firefighting ?? u.firefighting,
-        });
-      } catch {
-        continue;
+    const ds0 = canonicalVehicleDamageState(u);
+    if (!ds0 || ds0.fire?.active !== true) continue;
+    const hadOwn = Boolean(u.damageState && typeof u.damageState === "object");
+    const hadVeh = Boolean(u.vehicle && u.vehicle !== u && u.vehicle.damageState && typeof u.vehicle.damageState === "object");
+    if (hadOwn) u.damageState = ds0;
+    if (hadVeh) u.vehicle.damageState = ds0;
+    const label = u.name ?? u.id;
+    let res;
+    try {
+      res = stepVehicleFireTurn(ds0, {
+        dtMinutes: state.turnDurationMin,
+        seed: String(state.seed ?? 1) + "|vehicle-fire|" + (u.id ?? "") + "|" + state.turn,
+        crew: crewRecordsForDamage(u, ds0) ?? u.crew,
+        crewTrainingScore: ds0.crewTrainingScore ?? u.crewTrainingScore,
+        firefighting: u.firefighting ?? (hadVeh ? u.vehicle.firefighting : undefined),
+      });
+    } catch {
+      continue;
+    }
+    const next = res.state;
+    if (hadOwn) u.damageState = next;
+    if (hadVeh) u.vehicle.damageState = next;
+    if (!hadOwn && !hadVeh) u.damageState = next;
+    for (const line of res.logEntries || []) {
+      addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: typeof line === "string" ? line : line.text }, sink);
+    }
+    const destroyed = next.destroyed === true || next.hullHp <= 0;
+    const intensity = Number(next.fire?.intensity ?? ds0.fire?.intensity ?? 0);
+    const threshold = Number(params.catastrophicIntensityThreshold ?? 70);
+    const catastrophic = destroyed || intensity >= threshold || next.cookOff === true || ds0.cookOff === true;
+    const dist = catastrophic ? params.catastrophic : params.slow;
+    let crewCasualties = 0;
+    let escaped = 0;
+    let wounded = 0;
+    let killed = 0;
+    const mounted = (u.soldiers || []).filter((s) => s && !soldierDead(s) && soldierMountedInVehicle(s, u));
+    mounted.forEach((s, index) => {
+      const rng = createRng(String(state.seed ?? 1) + "|vehicle-fire-bail|" + (u.id ?? "") + "|" + (s.id ?? index) + "|" + state.turn);
+      const roll = rng.next();
+      const pUnhurt = Math.max(0, Number(dist.escapedUnhurt) || 0);
+      const pWounded = Math.max(0, Number(dist.escapedWounded) || 0);
+      if (roll < pUnhurt) {
+        placeDismountedBesideVehicle(s, u, index);
+        escaped += 1;
+      } else if (roll < pUnhurt + pWounded) {
+        const sevTable = catastrophic ? params.woundSeverity.catastrophic : params.woundSeverity.slow;
+        addFireWound(s, pickWeighted(rng, sevTable), state.turn);
+        placeDismountedBesideVehicle(s, u, index);
+        escaped += 1;
+        wounded += 1;
+        crewCasualties += 1;
+      } else {
+        killByVehicleFire(s, state.turn);
+        killed += 1;
+        crewCasualties += 1;
       }
-      const next = res.state;
-      t.holder.damageState = next;
-      for (const line of res.logEntries || []) {
-        addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: typeof line === "string" ? line : line.text }, sink);
-      }
-      const destroyed = next.destroyed === true || next.hullHp <= 0;
-      let crewCasualties = 0;
-      if (destroyed) {
-        t.holder.destroyed = true;
-        if (t.holder !== u) u.destroyed = true;
-        for (const s of u.soldiers || []) {
-          if (!s || soldierDead(s)) continue;
-          if (!s.statuses || typeof s.statuses !== "object") s.statuses = {};
-          s.alive = false;
-          s.statuses.casualtyStatus = "dead";
+    });
+    if (destroyed) {
+      u.destroyed = true;
+      if (u.vehicle && u.vehicle !== u) u.vehicle.destroyed = true;
+      addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + label + "»: машина уничтожена пожаром." }, sink);
+    }
+    if (mounted.length) {
+      addLog(state, "combat", {
+        unitId: u.id, side: u.side, category: "пожар техники",
+        text: "«" + label + "»: пожар " + (catastrophic ? "катастрофический" : "медленный") + " — в машине было " + mounted.length + ", покинули машину " + escaped + " (из них ранены " + wounded + "), погибли " + killed + ".",
+        details: { fireKind: catastrophic ? "catastrophic" : "slow", mounted: mounted.length, escaped, wounded, killed, destroyed },
+      }, sink);
+    }
+    if (!destroyed && next.fire?.active && intensity >= Number(params.ongoingBurn?.intensityThreshold ?? 70)) {
+      let burns = 0;
+      for (const s of u.soldiers || []) {
+        if (!s || soldierDead(s) || !soldierMountedInVehicle(s, u)) continue;
+        const rng = createRng(String(state.seed ?? 1) + "|crew-fire|" + (u.id ?? "") + "|" + (s.id ?? "") + "|" + state.turn);
+        if (rng.next() < Number(params.ongoingBurn?.moderateWoundChance ?? 0.15)) {
+          addFireWound(s, "moderate", state.turn);
+          burns += 1;
           crewCasualties += 1;
         }
-        addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + t.label + "»: машина уничтожена пожаром" + (crewCasualties ? ", экипаж выбыл из строя (" + crewCasualties + ")" : "") + "." }, sink);
-      } else if (next.fire?.active && (next.fire.intensity ?? 0) >= 70) {
-        const rng = createRng(String(state.seed ?? 1) + "|crew-fire|" + (u.id ?? "") + "|" + state.turn);
-        for (const s of u.soldiers || []) {
-          if (!s || soldierDead(s)) continue;
-          if (rng.next() < 0.15) {
-            if (!s.statuses || typeof s.statuses !== "object") s.statuses = {};
-            if (!Array.isArray(s.statuses.wounds)) s.statuses.wounds = [];
-            s.statuses.wounds.push({ severity: "moderate", cause: "vehicle_fire", turn: state.turn });
-            if (!s.statuses.woundLevel || s.statuses.woundLevel === "none" || s.statuses.woundLevel === "light") s.statuses.woundLevel = "moderate";
-            crewCasualties += 1;
-          }
-        }
-        if (crewCasualties) {
-          addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + t.label + "»: сильный пожар — ожоги у членов экипажа: " + crewCasualties + "." }, sink);
-        }
       }
-      out.push({ unitId: u.id, stillBurning: Boolean(next.fire?.active), extinguished: Boolean(res.extinguished), localized: Boolean(res.localized), intensity: next.fire?.intensity ?? 0, hullHp: next.hullHp, destroyed, crewCasualties });
+      if (burns) {
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + label + "»: сильный пожар — ожоги у членов экипажа: " + burns + "." }, sink);
+      }
     }
+    out.push({
+      unitId: u.id,
+      stillBurning: Boolean(next.fire?.active),
+      extinguished: Boolean(res.extinguished),
+      localized: Boolean(res.localized),
+      intensity: next.fire?.intensity ?? 0,
+      hullHp: next.hullHp,
+      destroyed,
+      crewCasualties,
+      escaped,
+      wounded,
+      killed,
+      fireKind: catastrophic ? "catastrophic" : "slow",
+    });
   }
   return out;
 }
