@@ -24,7 +24,7 @@ import { createDefaultSandboxSetup, applySandboxScenarioToState } from "../src/q
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
 import { getSandboxReliefRequest } from "../src/sandbox_deployment.js";
 import { createGameState, serializeGameState } from "../src/turn_engine.js";
-import { serializeBattleTerrain } from "../src/battle_terrain_online.js";
+import { serializeBattleTerrainRequest } from "../src/battle_terrain_online.js";
 import { buildIntelViewForSide } from "../src/fow_istar.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -218,10 +218,31 @@ function buildPoligonHistory({ seed = 20260401, turns = 12, terrain = true } = {
   const scenario = buildSandboxScenarioWithPersonnel(cfg);
   const loaded = terrain ? syntheticTerrain(getSandboxReliefRequest(scenario)) : null;
   const opts = { ...scenario, units: scenario.units, turn: 1, playerSide: scenario.playerSide };
-  if (loaded) opts.terrainSnapshot = loaded;
+  if (loaded) {
+    loaded.request = {
+      provider: { id: "terrarium", version: "v1" },
+      zoom: 10,
+      transport: "terrarium",
+      roads: { classes: ["primary", "secondary", "tertiary", "residential", "track", "unclassified"], tags: ["highway", "surface", "bridge", "lanes"] },
+    };
+  }
   const state = createGameState(opts);
   applySandboxScenarioToState(state, scenario);
   const base = serializeGameState(state);
+  if (loaded) {
+    // Старые автосохранения ещё могут содержать компактный снимок местности.
+    base.terrainRequest = serializeBattleTerrainRequest(loaded);
+    const elevations = Int16Array.from(loaded.relief.grid.elevations, (v) => Math.round(v));
+    base.terrainSnapshot = {
+      format: "battle_terrain_compact_v1",
+      bbox: loaded.bbox,
+      resolutionM: loaded.resolutionM,
+      cols: loaded.cols,
+      rows: loaded.rows,
+      relief: { ...loaded.relief, grid: { ...loaded.relief.grid, elevations: undefined, elevationsInt16B64: Buffer.from(elevations.buffer).toString("base64") } },
+      roads: loaded.roads,
+    };
+  }
   if (state.rng && typeof state.rng.getState === "function") base.rngState = state.rng.getState();
   base.initialUnitsSnapshot = serializeGameState({ units: state.units }).units;
   base.intelViews = { zsu: buildIntelViewForSide(state, "zsu"), rf: buildIntelViewForSide(state, "rf") };
