@@ -42,7 +42,7 @@ test("1. def/att и att/def: цель наступающего — район о
     const def = z === "defense" ? "zsu" : "rf";
     const atk = def === "zsu" ? "rf" : "zsu";
     const a = sc.sideTasks[atk].area, d = sc.sideTasks[def].area;
-    assert.equal(a.id, "def_area_" + def, "цель наступающего");
+    assert.equal(a.id, "obj_1", "цель наступающего — единый AO");
     assert.equal(d.id, "def_area_" + def, "цель обороны");
     assert.equal(a.shape, "polygon");
     const fe = firstEchelon(sc, def);
@@ -68,15 +68,14 @@ test("2. att/att: цель обеих сторон — круг 600 м на ос
   for (const s of ["zsu", "rf"]) for (const u of firstEchelon(dd, s).us) assert.ok(V.isPointInZone(u.position, dd.sideTasks[s].area), s + " " + u.id);
 });
 
-test("3. Цель наступающего огрублена до полосы зоны развёртывания: вершины на краях зоны, не на позициях отрядов", () => {
+test("3. Цель наступающего строится по фактическим ВОП и РОП обороняющегося", () => {
   const sc = build(setupFor("defense", "attack"));
   const a = sc.sideTasks.rf.area;
-  const zone = D.deploymentZone(sc, "zsu");
-  const ls = a.polygon.map((p) => local(sc, "zsu", p));
-  for (const l of ls) assert.ok(Math.abs(Math.abs(l.acrossM) - zone.halfWidthM) < 2, "вершина на боковой границе зоны: " + l.acrossM);
-  const depths = ls.map((l) => l.depthM);
-  assert.ok(Math.min(...depths) < zone.frontDepthM && Math.min(...depths) > zone.frontDepthM - 500);
-  assert.ok(Math.max(...depths) - Math.min(...depths) <= 1700);
+  const sps = sc.sideTasks.zsu.strongpoints;
+  assert.ok(Array.isArray(sps) && sps.some((s) => s.kind === "platoon") && sps.some((s) => s.kind === "company"), "есть ВОП и РОП");
+  assert.equal(sc.sideTasks.rf.strongpoints.length, 1, "наступающий видит один район");
+  assert.ok(sc.sideTasks.rf.strongpoints.every((x) => x.labelRu === "AO" && x.labelUk === "AO" && !x.kind), "наступающий видит только AO");
+  for (const u of firstEchelon(sc, "zsu").us) assert.ok(V.isPointInZone(u.position, a), "позиция обороны внутри цели");
 });
 
 test("4. def/att, синтетическое состояние: наступающий на пустой местности у оси (прежний круг 600 м) не побеждает удержанием, и нет правила по номеру хода", () => {
@@ -87,7 +86,7 @@ test("4. def/att, синтетическое состояние: наступа�
     gs.turn = t;
     const v = V.evaluateSandboxVictory(gs);
     assert.equal(v.status, "in_progress", "ход " + t + ": " + JSON.stringify(v.result));
-    assert.equal(v.progress[0].areaId, "def_area_zsu");
+    assert.ok(v.progress.length > 0 && v.progress.every((p) => p.holderUnits === 0), "наступающего нет в опорных пунктах обороны, ход " + t);
     assert.equal(v.progress[0].holderUnits, 0, "наступающего нет в районе обороны, ход " + t);
   }
   // Наступающий вошёл в район обороны, но оборона там боеспособна: удержания нет.
@@ -104,30 +103,25 @@ test("4. def/att, синтетическое состояние: наступа�
 test("5. Удержание района, который оборона не защищала, не засчитывается до соприкосновения", () => {
   // Синтетическое состояние: оборона (zsu) стоит в стороне от своего района, наступающий (rf) стоит в районе.
   const gs = stateOf(build(setupFor("defense", "attack")));
-  const area = gs.sideTasks.rf.area;
-  const c = areaCenter(area);
-  for (const u of gs.units) {
-    if (u.side === "rf") u.position = { ...c };
-    else u.position = { lat: u.position.lat + 0.25, lon: u.position.lon + 0.25 };
-  }
-  // Начальный снимок: оборона тоже вне района, чтобы район считался не оборонявшимся.
+  const vops1 = gs.sandboxVictory.strongpointsBySide.zsu.filter((s) => s.kind === "platoon" && s.echelon === 1);
+  const rfUnits = gs.units.filter((u) => u.side === "rf");
+  const zsuUnits = gs.units.filter((u) => u.side === "zsu");
+  vops1.forEach((vop, idx) => { rfUnits[idx].position = { lat: vop.victoryPoint.lat, lon: vop.victoryPoint.lon }; });
+  for (const u of zsuUnits) u.position = { lat: u.position.lat + 0.25, lon: u.position.lon + 0.25 };
   gs.initialUnits = JSON.parse(JSON.stringify(gs.units));
   const out = [];
   for (const t of [1, 2, 3, 4, 5]) { gs.turn = t; out.push(V.evaluateSandboxVictory(gs)); }
   for (const v of out) {
     assert.equal(v.status, "in_progress", "без соприкосновения удержание не даёт победы: " + JSON.stringify(v.result));
-    assert.equal(v.progress[0].contact, false);
-    assert.equal(v.progress[0].streak, 0);
+    assert.ok(v.strongpoints.every((s) => !s.contact && s.streak === 0));
   }
-  // Соприкосновение: оборона входит в район, затем выбита. После этого удержание наступающего засчитывается.
-  const z = gs.units.find((u) => u.side === "zsu");
-  z.position = { ...c };
+  vops1.forEach((vop, idx) => { zsuUnits[idx].position = { lat: vop.victoryPoint.lat, lon: vop.victoryPoint.lon }; });
   gs.turn = 6;
   V.evaluateSandboxVictory(gs);
-  z.position = { lat: c.lat + 0.25, lon: c.lon + 0.25 };
+  vops1.forEach((vop, idx) => { zsuUnits[idx].position = { lat: vop.victoryPoint.lat + 0.25, lon: vop.victoryPoint.lon + 0.25 }; });
   const after = [];
   for (const t of [7, 8, 9]) { gs.turn = t; after.push(V.evaluateSandboxVictory(gs)); }
-  assert.ok(after.some((v) => v.progress[0].contact), "соприкосновение зафиксировано");
+  assert.ok(after.some((v) => v.strongpoints.some((s) => s.contact)), "соприкосновение зафиксировано");
   const won = after.find((v) => v.status === "finished");
   assert.ok(won, "после соприкосновения удержание засчитывается");
   assert.equal(won.result.winner, "rf");

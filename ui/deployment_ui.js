@@ -267,7 +267,7 @@ export function createDeploymentUI(opts = {}) {
     if (!view) return;
     const postureRu = POSTURE_LABEL_RU[view.posture] || view.posture || "";
     const frontDist = view.zone ? view.zone.frontDepthM : null;
-    subtitleEl.textContent = sideLabelOf(view.side) + (postureRu ? " · " + postureRu : "") + " · " + formatDistanceRu(frontDist) + " от оси";
+    subtitleEl.textContent = sideLabelOf(view.side) + (postureRu ? " · " + postureRu : "") + " · " + formatDistanceRu(frontDist) + " от оси" + (view.zone && Number.isFinite(view.zone.rearDepthM) && Number.isFinite(frontDist) && view.zone.rearDepthM > frontDist ? ", глубина " + formatDistanceRu(view.zone.rearDepthM - frontDist) : "");
     metaAxisVal.textContent = formatDistanceRu(frontDist);
     const ownUnits = Array.isArray(view.units) ? view.units : [];
     metaUnitsVal.textContent = String(ownUnits.length);

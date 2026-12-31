@@ -3,11 +3,21 @@
 // проверка ручного перемещения и представление развёртывания для одной стороны без данных противника.
 // Чистый детерминированный модуль без DOM. Числа — из data/sandbox_deployment.json.
 
-import { describePosition, offsetMeters, distanceMeters, azimuthDeg } from "./mgrs.js";
+import {
+  describePosition,
+  offsetMeters,
+  distanceMeters,
+  azimuthDeg,
+  mgrsToLatLon,
+  latLonToUtm,
+  utmToLatLon,
+  utmZoneFor,
+} from "./mgrs.js";
+import { DeterministicRng, hashSeed } from "./rng.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
 import OVT from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { computeLineOfSight } from "./physical_los.js";
-import { elevationAt } from "./terrain_dem.js";
+import { elevationAt, HOSTOMEL_DEM_CONTROL_POINTS, HOSTOMEL_TERRAIN_ZONES } from "./terrain_dem.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 
 function lookupStructure(id, setup) {
@@ -58,7 +68,12 @@ export function resolveSideTemplates(setup, side) {
   const posture = postureOfTask(setup?.sides?.[side]?.task?.type);
   const byPosture = DEPLOY_DATA.postureTemplates[posture];
   const chosen = setup?.deployment?.[side]?.templates || {};
-  const out = { posture, source: {} };
+  const byCompanyRaw = setup?.deployment?.[side]?.companyTemplates || {};
+  const byCompany = {};
+  for (const [cid, tid] of Object.entries(byCompanyRaw)) {
+    if (templateDef("company", tid)) byCompany[cid] = tid;
+  }
+  const out = { posture, source: {}, ...(Object.keys(byCompany).length ? { byCompany } : {}) };
   for (const lvl of DEPLOYMENT_LEVELS) {
     if (chosen[lvl] && templateDef(lvl, chosen[lvl])) {
       out[lvl] = chosen[lvl];
@@ -72,22 +87,1519 @@ export function resolveSideTemplates(setup, side) {
 }
 
 // ---------------------------------------------------------------------------
+// Ось соприкосновения (полилиния), офсет-полосы и живая валидация для UI
+// ---------------------------------------------------------------------------
+
+const DEGENERATE_SEGMENT_M = 10;
+const MITER_LIMIT = 1.35;
+const ARC_STEP_RAD = Math.PI / 8;
+
+function computeDefaultTerrainCoverageBounds() {
+  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+  for (const p of HOSTOMEL_DEM_CONTROL_POINTS) {
+    if (p.eastingM < minE) minE = p.eastingM;
+    if (p.eastingM > maxE) maxE = p.eastingM;
+    if (p.northingM < minN) minN = p.northingM;
+    if (p.northingM > maxN) maxN = p.northingM;
+  }
+  for (const z of HOSTOMEL_TERRAIN_ZONES) {
+    for (const v of z.polygon || []) {
+      const e = v.e ?? v.eastingM;
+      const n = v.n ?? v.northingM;
+      if (Number.isFinite(e) && Number.isFinite(n)) {
+        if (e < minE) minE = e;
+        if (e > maxE) maxE = e;
+        if (n < minN) minN = n;
+        if (n > maxN) maxN = n;
+      }
+    }
+  }
+  const sw = utmToLatLon(36, "N", minE, minN);
+  const ne = utmToLatLon(36, "N", maxE, maxN);
+  return Object.freeze({
+    utmZone: 36,
+    hemisphere: "N",
+    minE: r1(minE),
+    maxE: r1(maxE),
+    minN: r1(minN),
+    maxN: r1(maxN),
+    minLat: r6(sw.lat),
+    maxLat: r6(ne.lat),
+    minLon: r6(sw.lon),
+    maxLon: r6(ne.lon),
+  });
+}
+
+export const DEFAULT_TERRAIN_COVERAGE_BOUNDS = computeDefaultTerrainCoverageBounds();
+
+/**
+ * Разобрать точку оси соприкосновения: MGRS-строку, { lat, lon } или { mgrs }.
+ * Возвращает { lat, lon, mgrs } или null при ошибке.
+ */
+export function parseContactAxisPoint(pt) {
+  try {
+    if (typeof pt === "string") {
+      const s = pt.trim();
+      if (!s) return null;
+      const ll = mgrsToLatLon(s);
+      if (!ll || !Number.isFinite(ll.lat) || !Number.isFinite(ll.lon)) return null;
+      const d = describePosition(ll);
+      return { lat: r6(d.lat), lon: r6(d.lon), mgrs: d.mgrs };
+    }
+    if (pt && typeof pt === "object") {
+      if (Number.isFinite(pt.lat) && Number.isFinite(pt.lon)) {
+        if (pt.lat < -80 || pt.lat > 84 || pt.lon < -180 || pt.lon > 180) return null;
+        const d = describePosition({ lat: pt.lat, lon: pt.lon });
+        return { lat: r6(d.lat), lon: r6(d.lon), mgrs: d.mgrs };
+      }
+      if (typeof pt.mgrs === "string" && pt.mgrs.trim()) {
+        const ll = mgrsToLatLon(pt.mgrs.trim());
+        if (!ll || !Number.isFinite(ll.lat) || !Number.isFinite(ll.lon)) return null;
+        const d = describePosition(ll);
+        return { lat: r6(d.lat), lon: r6(d.lon), mgrs: d.mgrs };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Нормализовать соответствие сторон к левой/правой стороне направленной полилинии.
+ * По умолчанию: слева от направления линии (P0 -> Pn-1) — zsu, справа — rf.
+ * Принимает { left, right } или { zsu: "left"|"right", rf: "right"|"left" }.
+ */
+export function normalizeAxisSides(axisSides) {
+  if (axisSides === undefined || axisSides === null) return { left: "zsu", right: "rf" };
+  if (typeof axisSides !== "object") return null;
+  if (SIDES.includes(axisSides.left) && SIDES.includes(axisSides.right) && axisSides.left !== axisSides.right) {
+    return { left: axisSides.left, right: axisSides.right };
+  }
+  if ((axisSides.zsu === "left" || axisSides.zsu === "right")
+    && (axisSides.rf === "left" || axisSides.rf === "right")
+    && axisSides.zsu !== axisSides.rf) {
+    return axisSides.zsu === "left" ? { left: "zsu", right: "rf" } : { left: "rf", right: "zsu" };
+  }
+  return null;
+}
+
+function pointToGrid(p, refZone) {
+  const u = latLonToUtm(p.lat, p.lon, { zone: refZone });
+  return { e: u.eastingM, n: u.northingM };
+}
+
+function mgrsNumericOk(mgrs) {
+  const m = /^\d{1,2}[C-X][A-Z]{2}(\d*)$/.exec(String(mgrs || "").replace(/\s+/g, ""));
+  return Boolean(m) && m[1].length % 2 === 0 && m[1].length <= 10;
+}
+
+function gridToLatLon(g, refZone, refHemisphere) {
+  const ll = utmToLatLon(refZone, refHemisphere, g.e, g.n);
+  const d = describePosition(ll);
+  let mgrs = d.mgrs;
+  if (!mgrsNumericOk(mgrs)) {
+    // Ровно на границе 100-км квадрата формат MGRS даёт лишнюю цифру; берём точку на 1 м внутрь квадрата.
+    const inward = describePosition(utmToLatLon(refZone, refHemisphere, g.e - 1, g.n - 1));
+    mgrs = inward.mgrs;
+  }
+  return { lat: r6(d.lat), lon: r6(d.lon), mgrs };
+}
+
+function vectorBearingDeg(dx, dy) {
+  return norm((Math.atan2(dx, dy) * 180) / Math.PI);
+}
+
+function segmentsIntersect2D(a1, a2, b1, b2, eps = 1e-6) {
+  const dax = a2.e - a1.e, day = a2.n - a1.n;
+  const dbx = b2.e - b1.e, dby = b2.n - b1.n;
+  const denom = dax * dby - day * dbx;
+  const qpx = b1.e - a1.e, qpy = b1.n - a1.n;
+  if (Math.abs(denom) < eps) {
+    if (Math.abs(qpx * day - qpy * dax) > eps * Math.max(1, Math.hypot(dax, day))) return null;
+    const len2 = dax * dax + day * day;
+    if (len2 < eps) return null;
+    const t0 = ((b1.e - a1.e) * dax + (b1.n - a1.n) * day) / len2;
+    const t1 = ((b2.e - a1.e) * dax + (b2.n - a1.n) * day) / len2;
+    const lo = Math.max(0, Math.min(t0, t1));
+    const hi = Math.min(1, Math.max(t0, t1));
+    if (hi < lo - eps) return null;
+    const tm = (lo + hi) / 2;
+    return { e: a1.e + tm * dax, n: a1.n + tm * day, t: tm, u: 0.5 };
+  }
+  const t = (qpx * dby - qpy * dbx) / denom;
+  const u = (qpx * day - qpy * dax) / denom;
+  if (t >= -eps && t <= 1 + eps && u >= -eps && u <= 1 + eps) {
+    return { e: a1.e + t * dax, n: a1.n + t * day, t, u };
+  }
+  return null;
+}
+
+function lineLineIntersect2D(a, ta, b, tb) {
+  const denom = ta.e * tb.n - ta.n * tb.e;
+  if (Math.abs(denom) < 1e-9) return null;
+  const dx = b.e - a.e, dy = b.n - a.n;
+  const u = (dx * tb.n - dy * tb.e) / denom;
+  return { e: a.e + u * ta.e, n: a.n + u * ta.n, u };
+}
+
+function distPointSeg2D(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  let t = l2 > 1e-12 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+  if (t < 0) t = 0;
+  else if (t > 1) t = 1;
+  const qx = ax + t * dx, qy = ay + t * dy;
+  return { dist: Math.hypot(px - qx, py - qy), t, qx, qy };
+}
+
+function pointInPolygon2D(px, py, poly, tol = 1) {
+  if (!poly || poly.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[j], b = poly[i];
+    if (distPointSeg2D(px, py, a.e, a.n, b.e, b.n).dist <= tol) return true;
+    const intersects = (a.n > py) !== (b.n > py)
+      && px < ((b.e - a.e) * (py - a.n)) / (b.n - a.n) + a.e;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function buildPolylineModel(points) {
+  const refZone = utmZoneFor(points[0].lat, points[0].lon);
+  const refHemisphere = points[0].lat >= 0 ? "N" : "S";
+  const rawGrid = points.map((p) => pointToGrid(p, refZone));
+  const rawSegmentLengths = [];
+  for (let i = 0; i < rawGrid.length - 1; i++) {
+    rawSegmentLengths.push(Math.hypot(rawGrid[i + 1].e - rawGrid[i].e, rawGrid[i + 1].n - rawGrid[i].n));
+  }
+
+  const grid = [rawGrid[0]];
+  for (let i = 1; i < rawGrid.length; i++) {
+    const prev = grid[grid.length - 1];
+    if (Math.hypot(rawGrid[i].e - prev.e, rawGrid[i].n - prev.n) >= 0.01) grid.push(rawGrid[i]);
+  }
+  const segments = [];
+  let cum = 0;
+  for (let i = 0; i < grid.length - 1; i++) {
+    const a = grid[i], b = grid[i + 1];
+    const dx = b.e - a.e, dy = b.n - a.n;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.01) continue;
+    const tx = dx / len, ty = dy / len;
+    segments.push({
+      index: segments.length,
+      a,
+      b,
+      len,
+      tx,
+      ty,
+      bearingDeg: vectorBearingDeg(tx, ty),
+      cumStart: cum,
+      cumEnd: cum + len,
+    });
+    cum += len;
+  }
+  const totalLengthM = cum;
+  let midpoint = null;
+  if (segments.length) {
+    const half = totalLengthM / 2;
+    const seg = segments.find((s) => half <= s.cumEnd + 1e-6) || segments[segments.length - 1];
+    const t = Math.max(0, Math.min(1, (half - seg.cumStart) / seg.len));
+    const me = seg.a.e + t * (seg.b.e - seg.a.e);
+    const mn = seg.a.n + t * (seg.b.n - seg.a.n);
+    const ll = gridToLatLon({ e: me, n: mn }, refZone, refHemisphere);
+    midpoint = { ...ll, e: me, n: mn, axisBearingDeg: r1(seg.bearingDeg), segmentIndex: seg.index };
+  }
+  return { refZone, refHemisphere, rawGrid, rawSegmentLengths, grid, segments, totalLengthM, midpoint };
+}
+
+function removeOffsetSelfIntersections(pts) {
+  let out = [];
+  for (const p of pts) {
+    if (!out.length || Math.hypot(p.e - out[out.length - 1].e, p.n - out[out.length - 1].n) > 0.05) {
+      out.push(p);
+    }
+  }
+  let changed = true;
+  let guard = 0;
+  while (changed && out.length >= 4 && guard++ < 64) {
+    changed = false;
+    outer: for (let i = 0; i < out.length - 3; i++) {
+      for (let j = i + 2; j < out.length - 1; j++) {
+        const hit = segmentsIntersect2D(out[i], out[i + 1], out[j], out[j + 1], 1e-4);
+        if (hit) {
+          out = [...out.slice(0, i + 1), { e: hit.e, n: hit.n }, ...out.slice(j + 1)];
+          changed = true;
+          break outer;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Построить офсетную полилинию на расстоянии depthM в сторону sideSign (-1 = left, +1 = right)
+ * с корректными сопряжениями (miter с ограничением / дуга на внешнем изгибе, подрезка и схлопывание на внутреннем).
+ */
+function buildOffsetPolyline(model, sideSign, depthM) {
+  const segs = model.segments;
+  if (!segs.length) return [];
+  const offSegs = segs.map((s) => {
+    const nx = sideSign * s.ty;
+    const ny = sideSign * (-s.tx);
+    return {
+      a: { e: s.a.e + depthM * nx, n: s.a.n + depthM * ny },
+      b: { e: s.b.e + depthM * nx, n: s.b.n + depthM * ny },
+      len: s.len,
+      tx: s.tx,
+      ty: s.ty,
+      nx,
+      ny,
+      uStart: 0,
+      uEnd: s.len,
+    };
+  });
+
+  const joins = [];
+  for (let i = 0; i < offSegs.length - 1; i++) {
+    const s1 = offSegs[i];
+    const s2 = offSegs[i + 1];
+    const pivot = segs[i].b;
+    const cross = s1.tx * s2.ty - s1.ty * s2.tx;
+    const dot = Math.max(-1, Math.min(1, s1.tx * s2.tx + s1.ty * s2.ty));
+    if (Math.abs(cross) < 1e-7 && dot > 0) {
+      joins.push({ kind: "collinear", pts: [s1.b] });
+      continue;
+    }
+    const isOuter = cross * sideSign > 0;
+    if (isOuter) {
+      const alpha = Math.atan2(Math.abs(cross), dot);
+      const miterRatio = 1 / Math.max(0.01, Math.cos(alpha / 2));
+      if (miterRatio <= MITER_LIMIT) {
+        const hit = lineLineIntersect2D(s1.a, { e: s1.tx, n: s1.ty }, s2.a, { e: s2.tx, n: s2.ty });
+        joins.push({ kind: "outer", pts: hit ? [{ e: hit.e, n: hit.n }] : [s1.b, s2.a] });
+      } else {
+        const a0 = Math.atan2(s1.ny, s1.nx);
+        const steps = Math.max(2, Math.ceil(alpha / ARC_STEP_RAD));
+        const arc = [s1.b];
+        for (let k = 1; k < steps; k++) {
+          const theta = a0 + sideSign * (alpha * k) / steps;
+          arc.push({ e: pivot.e + depthM * Math.cos(theta), n: pivot.n + depthM * Math.sin(theta) });
+        }
+        arc.push(s2.a);
+        joins.push({ kind: "outer", pts: arc });
+      }
+    } else {
+      const hit = lineLineIntersect2D(s1.a, { e: s1.tx, n: s1.ty }, s2.a, { e: s2.tx, n: s2.ty });
+      if (hit) {
+        const u1 = hit.u;
+        const u2 = (hit.e - s2.a.e) * s2.tx + (hit.n - s2.a.n) * s2.ty;
+        s1.uEnd = Math.min(s1.uEnd, u1);
+        s2.uStart = Math.max(s2.uStart, u2);
+        joins.push({ kind: "inner", pt: { e: hit.e, n: hit.n } });
+      } else {
+        joins.push({ kind: "inner", pt: { e: (s1.b.e + s2.a.e) / 2, n: (s1.b.n + s2.a.n) / 2 } });
+      }
+    }
+  }
+
+  const pts = [];
+  const pushPt = (p) => {
+    if (!pts.length || Math.hypot(p.e - pts[pts.length - 1].e, p.n - pts[pts.length - 1].n) > 0.05) {
+      pts.push(p);
+    }
+  };
+  for (let i = 0; i < offSegs.length; i++) {
+    const s = offSegs[i];
+    if (s.uEnd > s.uStart + 0.05) {
+      pushPt({ e: s.a.e + s.uStart * s.tx, n: s.a.n + s.uStart * s.ty });
+      pushPt({ e: s.a.e + s.uEnd * s.tx, n: s.a.n + s.uEnd * s.ty });
+    }
+    if (i < joins.length) {
+      const j = joins[i];
+      if (j.kind === "outer" || j.kind === "collinear") {
+        for (const p of j.pts) pushPt(p);
+      } else if (j.pt) {
+        pushPt(j.pt);
+      }
+    }
+  }
+  return removeOffsetSelfIntersections(pts);
+}
+
+function buildStripFromModel(model, sideSign, frontDepthM, rearDepthM) {
+  const frontGrid = buildOffsetPolyline(model, sideSign, frontDepthM);
+  const rearGrid = buildOffsetPolyline(model, sideSign, rearDepthM);
+  const polygonGrid = [...frontGrid, ...rearGrid.slice().reverse()];
+  const toGeo = (g) => gridToLatLon(g, model.refZone, model.refHemisphere);
+  const frontLine = frontGrid.map(toGeo);
+  const rearLine = rearGrid.map(toGeo);
+  const corners = [...frontLine, ...rearLine.slice().reverse()];
+  return { frontGrid, rearGrid, polygonGrid, frontLine, rearLine, corners };
+}
+
+// Простой многоугольник: несоседние рёбра не пересекаются и не касаются.
+function deploymentPolygonSimple(poly) {
+  const n = poly.length;
+  if (n < 3) return false;
+  const cross = (a, b, c) => (b.e - a.e) * (c.n - a.n) - (b.n - a.n) * (c.e - a.e);
+  const on = (a, b, c) => Math.abs(cross(a, b, c)) <= 1e-5 * Math.max(1, Math.hypot(b.e - a.e, b.n - a.n))
+    && c.e >= Math.min(a.e, b.e) - 1e-6 && c.e <= Math.max(a.e, b.e) + 1e-6
+    && c.n >= Math.min(a.n, b.n) - 1e-6 && c.n <= Math.max(a.n, b.n) + 1e-6;
+  let area = 0;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i], b = poly[(i + 1) % n], c = poly[(i + 2) % n];
+    if (Math.hypot(b.e - a.e, b.n - a.n) < 1e-6) return false;
+    // Соседние рёбра не должны возвращаться одно по другому.
+    if (on(a, b, c) || on(b, c, a)) return false;
+    area += a.e * b.n - b.e * a.n;
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const d = poly[j], e = poly[(j + 1) % n];
+      const o1 = cross(a, b, d), o2 = cross(a, b, e), o3 = cross(d, e, a), o4 = cross(d, e, b);
+      if ((((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)))
+          || on(a, b, d) || on(a, b, e) || on(d, e, a) || on(d, e, b)) return false;
+    }
+  }
+  return Math.abs(area) > 1e-3;
+}
+
+/**
+ * Трапециевидная полоса: передний край следует оси, тыльный — прямой отрезок длиной rearBaseFactor × длина переднего края.
+ * Тыльный край перпендикулярен нормали в середине оси по дуге.
+ * При самопересечении validateContactAxis выдаёт zone_self_intersection;
+ * запасной простой полигон — детерминированная выпуклая оболочка обоих краёв.
+ */
+function trapezoidZoneGrid(frontGrid, center, tangent, normal, frontDepthM, rearDepthM, refZone, refHemisphere, preservedFront = null) {
+  const toGeo = (g) => gridToLatLon(g, refZone, refHemisphere);
+  const frontLine = preservedFront || frontGrid.map(toGeo);
+  const measured = frontLine.map((p) => pointToGrid(p, refZone));
+  let frontLength = 0;
+  for (let i = 1; i < frontLine.length; i++) {
+    frontLength += distanceMeters(frontLine[i - 1], frontLine[i]);
+  }
+  const rearWidth = DEPLOY_DATA.zone.rearBaseFactor * frontLength;
+  const rearCenter = { e: center.e + normal.e * rearDepthM, n: center.n + normal.n * rearDepthM };
+  const makeRear = (width) => [
+    { e: rearCenter.e - tangent.e * width / 2, n: rearCenter.n - tangent.n * width / 2 },
+    { e: rearCenter.e + tangent.e * width / 2, n: rearCenter.n + tangent.n * width / 2 },
+  ];
+  let rearGrid = makeRear(rearWidth);
+  // Длина основания на местности равна удвоенной длине переднего края.
+  const actual = distanceMeters(toGeo(rearGrid[0]), toGeo(rearGrid[1]));
+  if (actual > 0) rearGrid = makeRear(rearWidth * rearWidth / actual);
+  const rearLine = rearGrid.map(toGeo);
+  let polygonGrid = [...measured, ...rearGrid.slice().reverse()];
+  let corners = [...frontLine, ...rearLine.slice().reverse()];
+  const fallback = !deploymentPolygonSimple(polygonGrid);
+  if (fallback) {
+    const unique = [];
+    const byKey = new Map();
+    for (const pt of [...frontLine, ...rearLine]) {
+      const g = pointToGrid(pt, refZone);
+      byKey.set(g.e + "," + g.n, pt);
+      unique.push(g);
+    }
+    polygonGrid = convexHull2D(unique);
+    corners = polygonGrid.map((g) => byKey.get(g.e + "," + g.n));
+  }
+  const frontCenter = { e: center.e + normal.e * frontDepthM, n: center.n + normal.n * frontDepthM };
+  return { frontGrid, rearGrid, polygonGrid, frontLine, rearLine, corners, fallback, refZone, refHemisphere, frontCenter, rearCenter };
+}
+
+function buildTrapezoidFromModel(model, sideSign, frontDepthM, rearDepthM) {
+  const frontGrid = buildOffsetPolyline(model, sideSign, frontDepthM);
+  const seg = model.segments[model.midpoint.segmentIndex];
+  const mid = { e: model.midpoint.e, n: model.midpoint.n };
+  const normal = { e: sideSign * seg.ty, n: -sideSign * seg.tx };
+  // Глубина 15 км на местности от точки переднего края по нормали.
+  const front = gridToLatLon({ e: mid.e + normal.e * frontDepthM, n: mid.n + normal.n * frontDepthM }, model.refZone, model.refHemisphere);
+  const rearDepth = frontDepthM + (rearDepthM - frontDepthM);
+  const rear = gridToLatLon({ e: mid.e + normal.e * rearDepth, n: mid.n + normal.n * rearDepth }, model.refZone, model.refHemisphere);
+  const groundDepth = distanceMeters(front, rear);
+  const adjustedRear = groundDepth > 0
+    ? frontDepthM + (rearDepthM - frontDepthM) * (rearDepthM - frontDepthM) / groundDepth
+    : rearDepthM;
+  return trapezoidZoneGrid(
+    frontGrid, mid, { e: seg.tx, n: seg.ty }, normal,
+    frontDepthM, adjustedRear, model.refZone, model.refHemisphere,
+  );
+}
+
+function buildDefaultTrapezoid(frame, frontDepthM, rearDepthM) {
+  const w = DEPLOY_DATA.zone.halfWidthM;
+  const refZone = utmZoneFor(frame.center.lat, frame.center.lon);
+  const refHemisphere = frame.center.lat >= 0 ? "N" : "S";
+  const frontLine = [toLatLon(frame, -w, frontDepthM), toLatLon(frame, w, frontDepthM)];
+  const frontGrid = frontLine.map((p) => pointToGrid(p, refZone));
+  const frontMid = bearingOffsetMeters(frame.center, frame.rearBearingDeg, frontDepthM);
+  const rearMid = bearingOffsetMeters(frontMid, frame.rearBearingDeg, rearDepthM - frontDepthM);
+  const rearLeft = bearingOffsetMeters(rearMid, frame.axisBearingDeg + 180, 100);
+  const rearRight = bearingOffsetMeters(rearMid, frame.axisBearingDeg, 100);
+  const f = pointToGrid(frontMid, refZone);
+  const b = pointToGrid(rearMid, refZone);
+  const l = pointToGrid(rearLeft, refZone);
+  const rr = pointToGrid(rearRight, refZone);
+  const dl = Math.hypot(b.e - f.e, b.n - f.n) || 1;
+  const normal = { e: (b.e - f.e) / dl, n: (b.n - f.n) / dl };
+  const tl = Math.hypot(rr.e - l.e, rr.n - l.n) || 1;
+  const tangent = { e: (rr.e - l.e) / tl, n: (rr.n - l.n) / tl };
+  return trapezoidZoneGrid(frontGrid, f, tangent, normal, 0, dl, refZone, refHemisphere, frontLine);
+}
+
+function axisLengthError(lengthM) {
+  const limit = DEPLOY_DATA.zone.maxAxisLengthM;
+  // Допуск только на погрешность вычислений; 10 км включительно допустимы.
+  if (lengthM <= limit + 1e-6) return null;
+  return { code: "axis_too_long", valueM: r1(lengthM), limitM: limit, reasonRu: "Линия фронта длиннее 10 км" };
+}
+
+/** Запретить подтверждение развёртывания, если линия фронта длиннее допустимой. */
+export function assertDeploymentAxisLength(scenario, setup = scenario?.setup) {
+  const axes = [scenario?.location?.contactAxis, scenario?.setup?.contactAxis, setup?.contactAxis];
+  let custom = false;
+  for (const raw of axes) {
+    if (!Array.isArray(raw) || raw.length < 2) continue;
+    custom = true;
+    const pts = raw.map(parseContactAxisPoint);
+    if (pts.some((p) => !p)) continue;
+    const err = axisLengthError(buildPolylineModel(pts).totalLengthM);
+    if (err) {
+      const e = new RangeError(err.reasonRu);
+      e.code = err.code;
+      e.reasonRu = err.reasonRu;
+      throw e;
+    }
+  }
+  if (!custom) {
+    const err = axisLengthError(2 * DEPLOY_DATA.zone.halfWidthM);
+    if (err) {
+      const e = new RangeError(err.reasonRu);
+      e.code = err.code;
+      throw e;
+    }
+  }
+}
+
+function sampleOffsetPolylineAt(gridPts, sideSign, acrossM, centerRefLengthM, refZone, refHemisphere) {
+  if (!gridPts.length) return null;
+  if (gridPts.length === 1) {
+    const ll = gridToLatLon(gridPts[0], refZone, refHemisphere);
+    return { ...ll, facingBearingDeg: 0, rearBearingDeg: 180 };
+  }
+  const cum = [0];
+  for (let i = 0; i < gridPts.length - 1; i++) {
+    cum.push(cum[i] + Math.hypot(gridPts[i + 1].e - gridPts[i].e, gridPts[i + 1].n - gridPts[i].n));
+  }
+  const totalLen = cum[cum.length - 1];
+  const scale = totalLen < centerRefLengthM && centerRefLengthM > 0 ? totalLen / centerRefLengthM : 1;
+  const s = Math.max(0, Math.min(totalLen, totalLen / 2 + acrossM * scale));
+  let idx = 0;
+  while (idx < gridPts.length - 2 && cum[idx + 1] < s) idx++;
+  const segLen = Math.max(1e-6, cum[idx + 1] - cum[idx]);
+  const t = Math.max(0, Math.min(1, (s - cum[idx]) / segLen));
+  const a = gridPts[idx], b = gridPts[idx + 1];
+  const e = a.e + t * (b.e - a.e);
+  const n = a.n + t * (b.n - a.n);
+  const segBearing = vectorBearingDeg(b.e - a.e, b.n - a.n);
+  const rearBearingDeg = norm(segBearing + sideSign * 90);
+  const facingBearingDeg = norm(rearBearingDeg + 180);
+  const ll = gridToLatLon({ e, n }, refZone, refHemisphere);
+  return { ...ll, facingBearingDeg: r1(facingBearingDeg), rearBearingDeg: r1(rearBearingDeg) };
+}
+
+function pointInCoverage(p, bounds) {
+  if (!bounds) return true;
+  if (Number.isFinite(bounds.utmZone) && Number.isFinite(bounds.minE) && Number.isFinite(bounds.maxE) && Number.isFinite(bounds.minN) && Number.isFinite(bounds.maxN)) {
+    const u = latLonToUtm(p.lat, p.lon, { zone: bounds.utmZone });
+    return u.eastingM >= bounds.minE && u.eastingM <= bounds.maxE && u.northingM >= bounds.minN && u.northingM <= bounds.maxN;
+  }
+  if (Number.isFinite(bounds.minLat) && Number.isFinite(bounds.maxLat) && Number.isFinite(bounds.minLon) && Number.isFinite(bounds.maxLon)) {
+    return p.lat >= bounds.minLat && p.lat <= bounds.maxLat && p.lon >= bounds.minLon && p.lon <= bounds.maxLon;
+  }
+  return true;
+}
+
+/**
+ * Чистая быстрая валидация оси соприкосновения для UI во время рисования (без LOS и семплинга рельефа).
+ * Возвращает геометрию полос обеих сторон и предупреждения (reasonRu + code).
+ */
+export function validateContactAxis(contactAxis, opts = {}) {
+  const errors = [];
+  const warnings = [];
+  const coverageBounds = opts.coverageBounds || DEFAULT_TERRAIN_COVERAGE_BOUNDS;
+  const depthM = Number.isFinite(opts.depthM) && opts.depthM > 0 ? opts.depthM : DEPLOY_DATA.zone.depthM;
+  const minLengthM = Number.isFinite(opts.minLengthM) && opts.minLengthM >= 0 ? opts.minLengthM : DEPLOY_DATA.norms.battalion.frontageMaxM;
+  const axisSides = normalizeAxisSides(opts.axisSides);
+  if (!axisSides) {
+    errors.push({ code: "invalid_axis_sides", reasonRu: "Некорректное соответствие сторон оси (ожидаются противоположные left/right для zsu и rf)." });
+  }
+  const distFor = (side) => {
+    const d = opts.distanceFromContactAxisM;
+    if (Number.isFinite(d)) return d;
+    if (d && typeof d === "object" && Number.isFinite(d[side])) return d[side];
+    return defaultDistanceFromContactAxisM();
+  };
+
+  const failOut = () => ({
+    ok: false,
+    errors,
+    warnings,
+    points: [],
+    lengthM: 0,
+    midpoint: null,
+    axisSides: axisSides || { left: "zsu", right: "rf" },
+    zones: { zsu: null, rf: null },
+    coverageBounds,
+  });
+
+  if (!Array.isArray(contactAxis)) {
+    errors.push({ code: "axis_not_array", reasonRu: "Ось соприкосновения должна быть массивом точек." });
+    return failOut();
+  }
+  if (contactAxis.length < 2) {
+    errors.push({ code: "axis_too_few_points", reasonRu: "Ось соприкосновения должна содержать не менее 2 точек." });
+    return failOut();
+  }
+
+  const points = [];
+  for (let i = 0; i < contactAxis.length; i++) {
+    const parsed = parseContactAxisPoint(contactAxis[i]);
+    if (!parsed) {
+      errors.push({ code: "invalid_point", index: i, reasonRu: "Некорректная точка оси #" + (i + 1) + ": ожидается строка MGRS или { lat, lon }." });
+    } else {
+      points.push(parsed);
+    }
+  }
+  if (errors.length) return failOut();
+
+  const model = buildPolylineModel(points);
+  if (model.totalLengthM < 1 || !model.segments.length) {
+    errors.push({ code: "axis_zero_length", reasonRu: "Ось соприкосновения имеет нулевую длину (все точки совпадают)." });
+    return failOut();
+  }
+
+  for (let i = 0; i < model.rawSegmentLengths.length; i++) {
+    const segLen = model.rawSegmentLengths[i];
+    if (segLen < DEGENERATE_SEGMENT_M) {
+      warnings.push({
+        code: "degenerate_segment",
+        segments: [i, i + 1],
+        valueM: r1(segLen),
+        limitM: DEGENERATE_SEGMENT_M,
+        reasonRu: "Вырожденный сегмент оси между точками " + (i + 1) + " и " + (i + 2) + " (" + r1(segLen) + " м < " + DEGENERATE_SEGMENT_M + " м).",
+      });
+    }
+  }
+
+  for (let i = 0; i < model.segments.length; i++) {
+    for (let j = i + 2; j < model.segments.length; j++) {
+      const hit = segmentsIntersect2D(model.segments[i].a, model.segments[i].b, model.segments[j].a, model.segments[j].b);
+      if (hit) {
+        warnings.push({
+          code: "self_intersection",
+          segments: [i, j],
+          reasonRu: "Ось соприкосновения самопересекается (сегменты " + (i + 1) + " и " + (j + 1) + ").",
+        });
+      }
+    }
+  }
+
+  if (model.totalLengthM < minLengthM - 1) {
+    warnings.push({
+      code: "axis_too_short",
+      valueM: r1(model.totalLengthM),
+      limitM: minLengthM,
+      reasonRu: "Длина оси соприкосновения " + Math.round(model.totalLengthM) + " м меньше нормы фронта батальона (" + minLengthM + " м).",
+    });
+  }
+
+  const tooLong = axisLengthError(model.totalLengthM);
+  if (tooLong) errors.push(tooLong);
+
+  const zones = {};
+  for (const side of SIDES) {
+    const deploySide = axisSides.left === side ? "left" : "right";
+    const sideSign = deploySide === "right" ? 1 : -1;
+    const d0 = distFor(side);
+    const d1 = d0 + depthM;
+    const strip = buildTrapezoidFromModel(model, sideSign, d0, d1);
+    const rearBearingDeg = r1(norm(model.midpoint.axisBearingDeg + sideSign * 90));
+    zones[side] = {
+      side,
+      deploySide,
+      frontDepthM: d0,
+      rearDepthM: d1,
+      halfWidthM: r1(model.totalLengthM / 2),
+      rearBearingDeg,
+      corners: strip.corners,
+      polygon: strip.corners,
+      frontLine: strip.frontLine,
+      rearLine: strip.rearLine,
+    };
+    if (strip.fallback) {
+      warnings.push({
+        code: "zone_self_intersection",
+        side,
+        reasonRu: "Граница полосы развёртывания стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» пересекает сама себя; использована выпуклая оболочка переднего и тыльного краёв.",
+      });
+    }
+    const outOfBounds = strip.corners.some((p) => !pointInCoverage(p, coverageBounds));
+    if (outOfBounds) {
+      warnings.push({
+        code: "strip_out_of_coverage",
+        side,
+        reasonRu: "Полоса развёртывания стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» выходит за границы покрытия карты/рельефа.",
+      });
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    points,
+    lengthM: r1(model.totalLengthM),
+    midpoint: {
+      lat: model.midpoint.lat,
+      lon: model.midpoint.lon,
+      mgrs: model.midpoint.mgrs,
+      axisBearingDeg: model.midpoint.axisBearingDeg,
+    },
+    axisSides,
+    zones,
+    coverageBounds,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Опорные пункты (ВОП / РОП) по фактическим позициям развёртывания
+// ---------------------------------------------------------------------------
+
+function convexHull2D(points) {
+  if (points.length <= 1) return points.slice();
+  const pts = points.slice().sort((a, b) => (a.e !== b.e ? a.e - b.e : a.n - b.n));
+  const cross = (o, a, b) => (a.e - o.e) * (b.n - o.n) - (a.n - o.n) * (b.e - o.e);
+  const lower = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/** Расширить выпуклую оболочку набора точек в метрах на запас marginM (выпуклый многоугольник). */
+function bufferedEnvelope2D(gridPoints, marginM) {
+  const hull = convexHull2D(gridPoints);
+  if (!hull.length) return [];
+  if (hull.length === 1) {
+    const c = hull[0];
+    const poly = [];
+    for (let k = 0; k < 8; k++) {
+      const th = (k * Math.PI) / 4;
+      poly.push({ e: c.e + marginM * Math.cos(th), n: c.n + marginM * Math.sin(th) });
+    }
+    return poly;
+  }
+  if (hull.length === 2) {
+    const a = hull[0], b = hull[1];
+    const dx = b.e - a.e, dy = b.n - a.n;
+    const len = Math.max(1e-6, Math.hypot(dx, dy));
+    const tx = dx / len, ty = dy / len;
+    const nx = -ty, ny = tx;
+    return [
+      { e: a.e - marginM * tx - marginM * nx, n: a.n - marginM * ty - marginM * ny },
+      { e: b.e + marginM * tx - marginM * nx, n: b.n + marginM * ty - marginM * ny },
+      { e: b.e + marginM * tx + marginM * nx, n: b.n + marginM * ty + marginM * ny },
+      { e: a.e - marginM * tx + marginM * nx, n: a.n - marginM * ty + marginM * ny },
+    ];
+  }
+  // Для выпуклого многоугольника (CCW): смещаем каждое ребро наружу и пересекаем соседние прямые с ограничением фаски
+  const out = [];
+  const n = hull.length;
+  for (let i = 0; i < n; i++) {
+    const prev = hull[(i - 1 + n) % n];
+    const curr = hull[i];
+    const next = hull[(i + 1) % n];
+    const d1x = curr.e - prev.e, d1y = curr.n - prev.n;
+    const l1 = Math.max(1e-6, Math.hypot(d1x, d1y));
+    const t1x = d1x / l1, t1y = d1y / l1;
+    const n1x = t1y, n1y = -t1x; // внешняя нормаль для CCW
+    const d2x = next.e - curr.e, d2y = next.n - curr.n;
+    const l2 = Math.max(1e-6, Math.hypot(d2x, d2y));
+    const t2x = d2x / l2, t2y = d2y / l2;
+    const n2x = t2y, n2y = -t2x;
+    const a1 = { e: curr.e + marginM * n1x, n: curr.n + marginM * n1y };
+    const a2 = { e: curr.e + marginM * n2x, n: curr.n + marginM * n2y };
+    const hit = lineLineIntersect2D(a1, { e: t1x, n: t1y }, a2, { e: t2x, n: t2y });
+    if (hit && Math.hypot(hit.e - curr.e, hit.n - curr.n) <= marginM * 1.6) {
+      out.push({ e: hit.e, n: hit.n });
+    } else {
+      out.push(a1, a2);
+    }
+  }
+  return out;
+}
+
+function makeZoneFromGrid(polyGrid, vpGrid, refZone, refHemisphere) {
+  const polygon = polyGrid.map((g) => gridToLatLon(g, refZone, refHemisphere));
+  let se = 0, sn = 0;
+  for (const g of polyGrid) { se += g.e; sn += g.n; }
+  const cGrid = { e: se / polyGrid.length, n: sn / polyGrid.length };
+  const centre = gridToLatLon(cGrid, refZone, refHemisphere);
+  const victoryPoint = vpGrid ? gridToLatLon(vpGrid, refZone, refHemisphere) : clone(centre);
+  let maxR = 0;
+  for (const g of polyGrid) {
+    const d = Math.hypot(g.e - cGrid.e, g.n - cGrid.n);
+    if (d > maxR) maxR = d;
+  }
+  return { polygon, centre, center: centre.mgrs, radiusM: Math.round(maxR), victoryPoint };
+}
+
+/**
+ * Построить опорные пункты стороны (ВОП взводов и РОП рот с КСП) по фактическим позициям отрядов.
+ * Вызывается после commitDeployment (и при сборке сценария как начальное приближение).
+ */
+export function buildSideStrongpoints(scenario, side) {
+  const cfg = DEPLOY_DATA.strongpoints || { platoonMarginM: 120, companyMarginM: 150, cpMarginM: 120 };
+  const units = (scenario.units || []).filter((u) => u && u.side === side && u.position && Number.isFinite(u.position.lat));
+  if (!units.length) return { strongpoints: [], envelope: null };
+
+  const refZone = utmZoneFor(units[0].position.lat, units[0].position.lon);
+  const refHemisphere = units[0].position.lat >= 0 ? "N" : "S";
+  const structure = lookupStructure(scenario.setup.sides[side].structureId, scenario.setup);
+  const eb = scenario.deployment?.sides?.[side]?.echelonByUnit || {};
+
+  const nodeOf = new Map();
+  const parentOf = new Map();
+  walkNodes(structure.root, (n, parent) => { nodeOf.set(n.id, n); if (parent) parentOf.set(n.id, parent.id); });
+  const ancestorAt = (nodeId, echelons) => {
+    let cur = nodeId;
+    while (cur) {
+      const n = nodeOf.get(cur);
+      if (n && echelons.includes(n.echelon)) return cur;
+      cur = parentOf.get(cur);
+    }
+    return null;
+  };
+
+  // Группируем боевые отделения по взводам и ротам + находим КСП рот
+  const platoons = new Map();
+  const companies = new Map();
+  const ensureCompany = (cid) => {
+    if (!companies.has(cid)) companies.set(cid, { id: cid, platoons: [], cpUnits: [], allGrid: [] });
+    return companies.get(cid);
+  };
+
+  for (const u of units) {
+    const meta = eb[u.id] || {};
+    const cid = meta.companyId || ancestorAt(u.structureNodeId, ["company", "battery"]);
+    const pid = meta.platoonId || (u.echelon === "platoon" ? u.structureNodeId : ancestorAt(u.structureNodeId, ["platoon"]));
+    if (meta.kind === "cp" || (cid && !pid && (u.isHq || u.structureRole === "hq"))) {
+      if (cid) ensureCompany(cid).cpUnits.push(u);
+      continue;
+    }
+    if (meta.level === "support") continue;
+    if (!pid) continue;
+    if (!platoons.has(pid)) {
+      platoons.set(pid, {
+        id: pid,
+        companyId: cid || null,
+        units: [],
+        platoonEchelon: meta.platoonEchelon ?? (meta.echelon === 2 ? 2 : 1),
+        companyEchelon: meta.companyEchelon ?? 1,
+      });
+    }
+    const rec = platoons.get(pid);
+    rec.units.push(u);
+    if (meta.platoonEchelon !== undefined) rec.platoonEchelon = Math.min(rec.platoonEchelon, meta.platoonEchelon);
+  }
+
+  const strongpoints = [];
+  const allEnvelopeGrid = [];
+
+  // 1. Взводные опорные пункты (ВОП)
+  for (const [pid, rec] of platoons) {
+    const pts = rec.units.map((u) => pointToGrid(u.position, refZone));
+    let se = 0, sn = 0;
+    for (const p of pts) { se += p.e; sn += p.n; }
+    const vpGrid = { e: se / pts.length, n: sn / pts.length };
+    const polyGrid = bufferedEnvelope2D(pts, cfg.platoonMarginM);
+    const geom = makeZoneFromGrid(polyGrid, vpGrid, refZone, refHemisphere);
+    const pNode = nodeOf.get(pid);
+    const vop = {
+      id: "vop_" + side + "_" + pid,
+      kind: "platoon",
+      nameRu: "ВОП · " + (pNode?.shortName || pNode?.name || pid),
+      unitId: pid,
+      companyId: rec.companyId,
+      echelon: rec.platoonEchelon === 2 ? 2 : 1,
+      companyEchelon: rec.companyEchelon === 2 ? 2 : 1,
+      ownerSide: side,
+      shape: "polygon",
+      polygon: geom.polygon,
+      centre: geom.centre,
+      center: geom.center,
+      radiusM: geom.radiusM,
+      victoryPoint: geom.victoryPoint,
+      unitIds: rec.units.map((u) => u.id),
+    };
+    strongpoints.push(vop);
+    for (const g of polyGrid) allEnvelopeGrid.push(g);
+    if (rec.companyId) {
+      const co = ensureCompany(rec.companyId);
+      co.platoons.push(vop);
+      for (const g of polyGrid) co.allGrid.push(g);
+    }
+  }
+
+  // 2. Ротные опорные пункты (РОП) = объединение ВОП роты + КСП роты
+  for (const [cid, co] of companies) {
+    if (!co.platoons.length) continue;
+    let cpArea = null;
+    let cpVpGrid = null;
+    if (co.cpUnits.length) {
+      const cpPts = co.cpUnits.map((u) => pointToGrid(u.position, refZone));
+      let se = 0, sn = 0;
+      for (const p of cpPts) { se += p.e; sn += p.n; }
+      cpVpGrid = { e: se / cpPts.length, n: sn / cpPts.length };
+      const cpPolyGrid = bufferedEnvelope2D(cpPts, cfg.cpMarginM);
+      const cpGeom = makeZoneFromGrid(cpPolyGrid, cpVpGrid, refZone, refHemisphere);
+      cpArea = {
+        id: "cp_" + side + "_" + cid,
+        kind: "company_cp",
+        companyId: cid,
+        ownerSide: side,
+        shape: "polygon",
+        polygon: cpGeom.polygon,
+        centre: cpGeom.centre,
+        center: cpGeom.center,
+        radiusM: cpGeom.radiusM,
+        victoryPoint: cpGeom.victoryPoint,
+        unitIds: co.cpUnits.map((u) => u.id),
+      };
+      for (const g of cpPolyGrid) {
+        co.allGrid.push(g);
+        allEnvelopeGrid.push(g);
+      }
+    }
+    const ropHull = convexHull2D(co.allGrid);
+    const ropPolyGrid = bufferedEnvelope2D(ropHull, Math.max(0, cfg.companyMarginM - cfg.platoonMarginM));
+    let vpGrid = cpVpGrid;
+    if (!vpGrid) {
+      let se = 0, sn = 0;
+      for (const p of co.platoons) {
+        const g = pointToGrid(p.victoryPoint, refZone);
+        se += g.e; sn += g.n;
+      }
+      vpGrid = { e: se / co.platoons.length, n: sn / co.platoons.length };
+    }
+    const geom = makeZoneFromGrid(ropPolyGrid, vpGrid, refZone, refHemisphere);
+    const cNode = nodeOf.get(cid);
+    const coEch = Math.min(...co.platoons.map((p) => p.companyEchelon || 1));
+    strongpoints.push({
+      id: "rop_" + side + "_" + cid,
+      kind: "company",
+      nameRu: "РОП · " + (cNode?.shortName || cNode?.name || cid),
+      unitId: cid,
+      companyId: cid,
+      echelon: coEch === 2 ? 2 : 1,
+      ownerSide: side,
+      shape: "polygon",
+      polygon: geom.polygon,
+      centre: geom.centre,
+      center: geom.center,
+      radiusM: geom.radiusM,
+      victoryPoint: geom.victoryPoint,
+      platoonIds: co.platoons.map((p) => p.id),
+      cpArea,
+      unitIds: [...new Set([...co.platoons.flatMap((p) => p.unitIds), ...co.cpUnits.map((u) => u.id)])],
+    });
+  }
+
+  let envelope = null;
+  if (allEnvelopeGrid.length) {
+    const envHull = convexHull2D(allEnvelopeGrid);
+    const envGeom = makeZoneFromGrid(envHull, null, refZone, refHemisphere);
+    envelope = {
+      id: "def_area_" + side,
+      name: "Район обороны",
+      shape: "polygon",
+      polygon: envGeom.polygon,
+      centre: envGeom.centre,
+      center: envGeom.center,
+      radiusM: envGeom.radiusM,
+      ownerSide: side,
+      kind: "defensive_area",
+      strongpointIds: strongpoints.map((s) => s.id),
+    };
+  }
+  return { strongpoints, envelope };
+}
+
+/**
+ * Обновить цели сценария, задачи сторон и опорные пункты по фактическим позициям отрядов.
+ * Вызывается в commitDeployment (после ручных перемещений и смены шаблонов) и при сборке сценария.
+ */
+function attackerObjectiveCfg() {
+  const c = DEPLOY_DATA.attackerObjectives || {};
+  return {
+    inflateM: c.inflateM ?? 300,
+    blurMinM: c.blurMinM ?? 0,
+    blurMaxM: c.blurMaxM ?? 800,
+    resampleSpacingM: c.resampleSpacingM ?? 300,
+    smoothingIterations: c.smoothingIterations ?? 0,
+    streamKey: c.streamKey || "attacker_objective_blur",
+    label: c.label || "AO",
+  };
+}
+
+function gridOfLatLon(p, refZone) {
+  const u = latLonToUtm(p.lat, p.lon, { forceZone: refZone });
+  return { e: u.eastingM, n: u.northingM };
+}
+
+/** Скруглённый контур, лежащий не ближе radiusM к выпуклой оболочке hull (CCW). */
+function roundedHullContour(hull, radiusM) {
+  const n = hull.length;
+  const step = Math.PI / 12;
+  const out = [];
+  const arc = (p, a0, sweep) => {
+    const k = Math.max(1, Math.ceil(sweep / step));
+    for (let j = 0; j <= k; j++) {
+      const a = a0 + (sweep * j) / k;
+      out.push({ e: p.e + radiusM * Math.cos(a), n: p.n + radiusM * Math.sin(a), de: Math.cos(a), dn: Math.sin(a) });
+    }
+  };
+  if (n === 1) {
+    arc(hull[0], 0, 2 * Math.PI);
+    out.pop();
+    return out;
+  }
+  for (let i = 0; i < n; i++) {
+    const prev = hull[(i - 1 + n) % n];
+    const curr = hull[i];
+    const next = hull[(i + 1) % n];
+    const a0 = Math.atan2(curr.n - prev.n, curr.e - prev.e) - Math.PI / 2;
+    const a1 = Math.atan2(next.n - curr.n, next.e - curr.e) - Math.PI / 2;
+    let sweep = a1 - a0;
+    while (sweep < -1e-9) sweep += 2 * Math.PI;
+    if (sweep < 0) sweep = 0;
+    arc(curr, a0, sweep);
+  }
+  return out;
+}
+
+/** Равномерная разбивка замкнутого контура с шагом, близким к spacingM. */
+function resampleClosedContour(contour, spacingM) {
+  const cum = [0];
+  for (let i = 0; i < contour.length; i++) {
+    const a = contour[i], b = contour[(i + 1) % contour.length];
+    cum.push(cum[i] + Math.hypot(b.e - a.e, b.n - a.n));
+  }
+  const total = cum[cum.length - 1];
+  const count = Math.max(3, Math.round(total / spacingM));
+  const out = [];
+  let i = 0;
+  for (let k = 0; k < count; k++) {
+    const s = (k * total) / count;
+    while (i < contour.length - 1 && cum[i + 1] <= s) i++;
+    const a = contour[i], b = contour[(i + 1) % contour.length];
+    const len = cum[i + 1] - cum[i];
+    const t = len > 1e-9 ? (s - cum[i]) / len : 0;
+    let de = a.de + (b.de - a.de) * t;
+    let dn = a.dn + (b.dn - a.dn) * t;
+    const dl = Math.hypot(de, dn) || 1;
+    de /= dl; dn /= dl;
+    out.push({ e: a.e + (b.e - a.e) * t, n: a.n + (b.n - a.n) * t, de, dn });
+  }
+  return out;
+}
+
+function nearestOnHull(p, hull) {
+  if (hull.length === 1) return hull[0];
+  let best = hull[0], bestD = Infinity;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    const dx = b.e - a.e, dy = b.n - a.n, l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((p.e - a.e) * dx + (p.n - a.n) * dy) / l)) : 0;
+    const q = { e: a.e + t * dx, n: a.n + t * dy };
+    const d = Math.hypot(p.e - q.e, p.n - q.n);
+    if (d < bestD) { bestD = d; best = q; }
+  }
+  return best;
+}
+
+function blurContourSimple(poly) {
+  const n = poly.length;
+  const orient = (a, b, c) => (b.e - a.e) * (c.n - a.n) - (b.n - a.n) * (c.e - a.e);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const a = poly[i], b = poly[(i + 1) % n], c = poly[j], d = poly[(j + 1) % n];
+      const o1 = orient(a, b, c), o2 = orient(a, b, d), o3 = orient(c, d, a), o4 = orient(c, d, b);
+      if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return false;
+    }
+  }
+  return true;
+}
+
+/** Контур содержит всю выпуклую оболочку, и его граница не ближе clearanceM к ней. */
+function blurContourClearsHull(poly, hull, clearanceM) {
+  if (!hull.every((p) => pointInPolygon2D(p.e, p.n, poly, 0))) return false;
+  // Расстояние между двумя отрезками: минимальное из расстояний концов до другого отрезка,
+  // если отрезки не пересекаются. Пересечение исключено предыдущей проверкой, если весь hull внутри.
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    if (hull.length === 1) {
+      if (distPointSeg2D(hull[0].e, hull[0].n, a.e, a.n, b.e, b.n).dist < clearanceM) return false;
+      continue;
+    }
+    for (let j = 0; j < hull.length; j++) {
+      const c = hull[j], d = hull[(j + 1) % hull.length];
+      const m = Math.min(
+        distPointSeg2D(c.e, c.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(d.e, d.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(a.e, a.n, c.e, c.n, d.e, d.n).dist,
+        distPointSeg2D(b.e, b.n, c.e, c.n, d.e, d.n).dist,
+      );
+      if (m < clearanceM) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Единый размытый контур всего батальона обороны.
+ * 1) выпуклая оболочка всех ВОП, РОП и КСП;
+ * 2) скруглённое расширение на inflateM;
+ * 3) равномерные вершины по периметру;
+ * 4) каждая вершина сдвигается наружу по нормали на случайные blurMinM..blurMaxM
+ *    отдельного потока ГПСЧ от seed сценария.
+ * Результат хранится в сценарии; чтение и загрузка его не пересчитывают.
+ */
+function buildCoarseAttackerObjectives(strongpoints, seed) {
+  const list = Array.isArray(strongpoints) ? strongpoints : [];
+  const sample = list.find((s) => s && Array.isArray(s.polygon) && s.polygon.length);
+  if (!sample) return [];
+  const refZone = utmZoneFor(sample.polygon[0].lat, sample.polygon[0].lon);
+  const refHemisphere = sample.polygon[0].lat >= 0 ? "N" : "S";
+  const cfg = attackerObjectiveCfg();
+  const grid = [];
+  const addPoly = (poly) => {
+    for (const p of poly || []) {
+      if (p && Number.isFinite(p.lat) && Number.isFinite(p.lon)) grid.push(gridOfLatLon(p, refZone));
+    }
+  };
+  for (const s of list) {
+    if (!s) continue;
+    addPoly(s.polygon);
+    if (s.cpArea) addPoly(s.cpArea.polygon);
+  }
+  const hull = convexHull2D(grid);
+  if (!hull.length) return [];
+
+  const rng = new DeterministicRng(hashSeed(String(seed ?? 1) + ":" + cfg.streamKey));
+  let base = resampleClosedContour(roundedHullContour(hull, cfg.inflateM), cfg.resampleSpacingM).map((p) => {
+    // Точка на расширенном контуре: ровно inflateM от выпуклой оболочки.
+    const q = nearestOnHull(p, hull);
+    const dx = p.e - q.e, dy = p.n - q.n, d = Math.hypot(dx, dy);
+    if (d < 1e-9) return p;
+    return { e: q.e + dx / d * cfg.inflateM, n: q.n + dy / d * cfg.inflateM, de: dx / d, dn: dy / d };
+  });
+  for (let it = 0; it < cfg.smoothingIterations; it++) {
+    const prev = base;
+    base = prev.map((p, i) => {
+      const a = prev[(i - 1 + prev.length) % prev.length], b = prev[(i + 1) % prev.length];
+      return { ...p, e: (a.e + 2 * p.e + b.e) / 4, n: (a.n + 2 * p.n + b.n) / 4 };
+    });
+  }
+
+  // Одно значение ГПСЧ на вершину.
+  const draws = base.map(() => rng.next());
+  const centreGrid = {
+    e: hull.reduce((s, p) => s + p.e, 0) / hull.length,
+    n: hull.reduce((s, p) => s + p.n, 0) / hull.length,
+  };
+  const signedDistance = (p) => {
+    const q = nearestOnHull(p, hull);
+    const d = Math.hypot(p.e - q.e, p.n - q.n);
+    return hull.length >= 3 && pointInPolygon2D(p.e, p.n, hull, 0) ? -d : d;
+  };
+  const orient = (p, q, r) => (q.e - p.e) * (r.n - p.n) - (q.n - p.n) * (r.e - p.e);
+  const edgeSafe = (a, b) => {
+    if (signedDistance(a) < cfg.inflateM || signedDistance(b) < cfg.inflateM) return false;
+    if (hull.length === 1) return distPointSeg2D(hull[0].e, hull[0].n, a.e, a.n, b.e, b.n).dist >= cfg.inflateM;
+    for (let j = 0; j < hull.length; j++) {
+      const c = hull[j], d = hull[(j + 1) % hull.length];
+      const o1 = orient(a, b, c), o2 = orient(a, b, d), o3 = orient(c, d, a), o4 = orient(c, d, b);
+      if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return false;
+      const m = Math.min(
+        distPointSeg2D(c.e, c.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(d.e, d.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(a.e, a.n, c.e, c.n, d.e, d.n).dist,
+        distPointSeg2D(b.e, b.n, c.e, c.n, d.e, d.n).dist,
+      );
+      if (m < cfg.inflateM) return false;
+    }
+    return true;
+  };
+
+  // Сохраняем случайный сдвиг каждой исходной вершины.
+  // Если хорда срезает обязательный отступ, добавляем только на этом участке промежуточные вершины.
+  const initial = base.map((p, i) => {
+    const extra = cfg.blurMinM + (cfg.blurMaxM - cfg.blurMinM) * draws[i];
+    return { e: p.e + p.de * extra, n: p.n + p.dn * extra, base: p, extra };
+  });
+  const repair = (a, b, depth, out) => {
+    if (edgeSafe(a, b) || depth >= 8) {
+      out.push(b);
+      return;
+    }
+    let de = a.base.de + b.base.de, dn = a.base.dn + b.base.dn;
+    const dl = Math.hypot(de, dn) || 1;
+    de /= dl; dn /= dl;
+    const midBase = { e: (a.base.e + b.base.e) / 2, n: (a.base.n + b.base.n) / 2 };
+    let q = nearestOnHull(midBase, hull);
+    if (hull.length >= 3 && pointInPolygon2D(midBase.e, midBase.n, hull, 0)) {
+      // Средняя точка хорды внутри оболочки: берём опорную точку в среднем направлении.
+      let support = -Infinity;
+      for (const h of hull) {
+        const v = h.e * de + h.n * dn;
+        if (v > support) { support = v; q = h; }
+      }
+    } else {
+      const d = Math.hypot(midBase.e - q.e, midBase.n - q.n);
+      if (d > 1e-9) { de = (midBase.e - q.e) / d; dn = (midBase.n - q.n) / d; }
+    }
+    const mb = { e: q.e + de * cfg.inflateM, n: q.n + dn * cfg.inflateM, de, dn };
+    const midPoints = (extra) => ({ e: mb.e + de * extra, n: mb.n + dn * extra, base: mb, extra });
+    // Минимальное добавочное смещение, обеспечивающее безопасные соседние хорды.
+    let chosen = null;
+    const nominal = Math.max(cfg.blurMinM, Math.min(cfg.blurMaxM, (a.extra + b.extra) / 2));
+    const options = [nominal, ...[10, 20, 40, 80, 160, 320, 640, cfg.blurMaxM].map((x) => Math.min(cfg.blurMaxM, Math.max(cfg.blurMinM, x)))];
+    for (const extra of options) {
+      const m = midPoints(extra);
+      if (edgeSafe(a, m) && edgeSafe(m, b)) { chosen = m; break; }
+    }
+    if (!chosen) chosen = midPoints(Math.max(cfg.blurMinM, Math.min(cfg.blurMaxM, Math.max(nominal, 40))));
+    repair(a, chosen, depth + 1, out);
+    repair(chosen, b, depth + 1, out);
+  };
+
+  const repaired = [initial[0]];
+  for (let i = 0; i < initial.length; i++) repair(initial[i], initial[(i + 1) % initial.length], 0, repaired);
+  repaired.pop();
+  let finalGrid = repaired.map(({ e, n }) => ({ e, n }));
+
+  for (let attempt = 1; attempt <= 4 && !(blurContourSimple(finalGrid) && blurContourClearsHull(finalGrid, hull, cfg.inflateM)); attempt++) {
+    // Если контур всё же пересекает себя, уменьшаем разброс, сохраняя направление наружу.
+    const scale = Math.pow(0.75, attempt);
+    const reduced = initial.map((p, i) => {
+      const extra = cfg.blurMinM + (cfg.blurMaxM - cfg.blurMinM) * draws[i] * scale;
+      return { e: p.base.e + p.base.de * extra, n: p.base.n + p.base.dn * extra, base: p.base, extra };
+    });
+    const out = [reduced[0]];
+    for (let i = 0; i < reduced.length; i++) repair(reduced[i], reduced[(i + 1) % reduced.length], 0, out);
+    out.pop();
+    finalGrid = out.map(({ e, n }) => ({ e, n }));
+  }
+
+  if (!(blurContourSimple(finalGrid) && blurContourClearsHull(finalGrid, hull, cfg.inflateM))) {
+    // Запасной описанный многоугольник: пересечение полуплоскостей, касательных к расширенной оболочке.
+    const limit = 100000;
+    let poly = [
+      { e: centreGrid.e - limit, n: centreGrid.n - limit },
+      { e: centreGrid.e + limit, n: centreGrid.n - limit },
+      { e: centreGrid.e + limit, n: centreGrid.n + limit },
+      { e: centreGrid.e - limit, n: centreGrid.n + limit },
+    ];
+    const count = Math.max(12, base.length);
+    for (let i = 0; i < count; i++) {
+      const angle = (2 * Math.PI * i) / count;
+      const de = Math.cos(angle), dn = Math.sin(angle);
+      const support = Math.max(...hull.map((h) => h.e * de + h.n * dn)) + cfg.inflateM + 1;
+      const next = [];
+      for (let j = 0; j < poly.length; j++) {
+        const a = poly[j], b = poly[(j + 1) % poly.length];
+        const da = a.e * de + a.n * dn - support, db = b.e * de + b.n * dn - support;
+        if (da <= 0) next.push(a);
+        if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+          const t = da / (da - db);
+          next.push({ e: a.e + (b.e - a.e) * t, n: a.n + (b.n - a.n) * t });
+        }
+      }
+      poly = next;
+    }
+    finalGrid = poly;
+  }
+
+  const polygon = finalGrid.map((g) => gridToLatLon(g, refZone, refHemisphere));
+  const c = gridToLatLon(centreGrid, refZone, refHemisphere);
+  const radiusM = Math.ceil(Math.max(...finalGrid.map((g) => Math.hypot(g.e - centreGrid.e, g.n - centreGrid.n))));
+  return [{
+    id: "obj_1",
+    number: 1,
+    labelRu: cfg.label,
+    labelUk: cfg.label,
+    name: cfg.label,
+    shape: "polygon",
+    polygon,
+    centre: c,
+    center: c.mgrs,
+    radiusM,
+  }];
+}
+
+function publicCoarse(area) {
+  if (!area) return null;
+  return {
+    id: area.id,
+    number: area.number,
+    labelRu: attackerObjectiveCfg().label,
+    labelUk: attackerObjectiveCfg().label,
+    polygon: clone(area.polygon),
+    centre: clone(area.centre),
+    radiusM: area.radiusM,
+  };
+}
+
+// Каждая сторона получает только линии своей зоны развёртывания.
+export function copyDeploymentZoneLinesToTasks(scenario, sideTasks) {
+  if (!sideTasks) return;
+  for (const side of SIDES) {
+    const task = sideTasks[side];
+    if (!task || !task.area || typeof task.area !== "object") continue;
+    const area = task.area;
+    delete area.frontLine;
+    delete area.rearLine;
+    delete area.rearBearingDeg;
+    const stored = scenario.deployment?.sides?.[side]?.zone;
+    if (!stored && !(scenario.setup?.sides?.[side] && scenario.location)) continue;
+    const zone = stored || deploymentZone(scenario, side);
+    let frontLine = zone.frontLine;
+    let rearLine = zone.rearLine;
+    if ((!Array.isArray(frontLine) || !Array.isArray(rearLine)) && Array.isArray(zone.corners) && zone.corners.length === 4) {
+      // Прямая зона: углы идут по переднему краю и обратно по тыльному.
+      frontLine = [zone.corners[0], zone.corners[1]];
+      rearLine = [zone.corners[3], zone.corners[2]];
+    }
+    if (Array.isArray(frontLine)) area.frontLine = clone(frontLine);
+    if (Array.isArray(rearLine)) area.rearLine = clone(rearLine);
+    if (Number.isFinite(zone.rearBearingDeg)) area.rearBearingDeg = zone.rearBearingDeg;
+  }
+}
+
+function scenarioSidesTasks(scenario) {
+  return scenario?.sideTasks || null;
+}
+
+/**
+ * Сохранённый размытый контур всей обороны противника (один район AO). Не пересчитывается при чтении.
+ * Если side не наступает против обороны, возвращает [].
+ */
+export function getAttackerObjectives(scenario, side) {
+  if (!scenario || !SIDES.includes(side)) return [];
+  const tasks = scenarioSidesTasks(scenario);
+  const combo = scenario.sandboxVictory?.taskCombo;
+  if (!tasks || !tasks[side] || tasks[side].type !== "attack") return [];
+  if (combo === "attack_attack") return [];
+  const stored = scenario.attackerObjectivesBySide?.[side]
+    || scenario.sandboxVictory?.attackerObjectivesBySide?.[side]
+    || tasks[side].objectives;
+  if (Array.isArray(stored)) return stored.map(publicCoarse);
+  return [];
+}
+
+/**
+ * Обновить цели сценария, задачи сторон и опорные пункты по фактическим позициям отрядов.
+ * Точные опорные пункты остаются у обороняющейся стороны и в engineStrongpointsBySide.
+ * Наступающий получает только огрублённые районы приказа.
+ */
+export function assignStrongpointObjectives(scenario) {
+  if (!scenario || !scenario.sandboxVictory || !scenario.sideTasks) return scenario;
+  const taskCombo = scenario.sandboxVictory.taskCombo || "attack_defense";
+  const axis = (scenario.sandboxVictory.areas || [])[0] || null;
+  const strongpointsBySide = {};
+  const areas = {};
+  for (const side of SIDES) {
+    const built = buildSideStrongpoints(scenario, side);
+    strongpointsBySide[side] = built.strongpoints;
+    if (built.envelope) {
+      areas[side] = built.envelope;
+    } else {
+      const strip = deploymentStripPolygon(scenario, side, defaultDistanceFromContactAxisM(), defaultDistanceFromContactAxisM() + 1200);
+      areas[side] = {
+        id: "def_area_" + side,
+        name: "Район обороны",
+        shape: "polygon",
+        polygon: strip.polygon,
+        centre: strip.center,
+        center: strip.center.mgrs,
+        radiusM: strip.radiusM,
+        ownerSide: side,
+        kind: "defensive_area",
+        strongpointIds: [],
+      };
+    }
+  }
+  const attackers = SIDES.filter((s) => scenario.sideTasks[s]?.type === "attack");
+  const singleAttacker = taskCombo === "attack_defense" && attackers.length === 1 ? attackers[0] : null;
+  const defender = singleAttacker ? other(singleAttacker) : null;
+  const coarseByAttacker = {};
+  if (singleAttacker && defender) {
+    coarseByAttacker[singleAttacker] = buildCoarseAttackerObjectives(strongpointsBySide[defender], scenario.seed ?? scenario.setup?.seed);
+  }
+
+  const objectivesBySide = {};
+  for (const side of SIDES) {
+    const enemy = other(side);
+    const task = scenario.sideTasks[side].type;
+    if (taskCombo === "attack_attack" && axis) {
+      const obj = { ...clone(axis), kind: "axis_key_terrain" };
+      objectivesBySide[side] = obj;
+      scenario.sideTasks[side].areaId = obj.id;
+      scenario.sideTasks[side].area = clone(obj);
+      scenario.sideTasks[side].objectiveId = obj.id;
+      delete scenario.sideTasks[side].strongpoints;
+      delete scenario.sideTasks[side].objectives;
+      continue;
+    }
+    if (singleAttacker && side === singleAttacker) {
+      const coarse = coarseByAttacker[side] || [];
+      const primary = coarse[0] ? clone(coarse[0]) : clone(areas[enemy]);
+      objectivesBySide[side] = primary;
+      scenario.sideTasks[side].areaId = primary.id;
+      scenario.sideTasks[side].area = clone(primary);
+      scenario.sideTasks[side].objectiveId = primary.id;
+      scenario.sideTasks[side].objectives = coarse.map(publicCoarse);
+      scenario.sideTasks[side].strongpoints = coarse.map(publicCoarse);
+      continue;
+    }
+    const own = areas[side];
+    objectivesBySide[side] = clone(own);
+    scenario.sideTasks[side].areaId = own.id;
+    scenario.sideTasks[side].area = clone(own);
+    scenario.sideTasks[side].objectiveId = own.id;
+    scenario.sideTasks[side].strongpoints = clone(strongpointsBySide[side]);
+    delete scenario.sideTasks[side].objectives;
+  }
+
+  scenario.strongpointsBySide = clone(strongpointsBySide);
+  scenario.objectivesBySide = objectivesBySide;
+  const sharedAreas = {};
+  for (const side of SIDES) {
+    if (singleAttacker && side === defender && coarseByAttacker[singleAttacker]?.[0]) {
+      sharedAreas[side] = clone(coarseByAttacker[singleAttacker][0]);
+    } else {
+      sharedAreas[side] = clone(areas[side]);
+    }
+  }
+  scenario.defensiveAreas = sharedAreas;
+  copyDeploymentZoneLinesToTasks(scenario, scenario.sideTasks);
+  scenario.attackerObjectivesBySide = clone(coarseByAttacker);
+  const union = [];
+  for (const side of SIDES) {
+    let o = objectivesBySide[side];
+    if (singleAttacker && side === defender && coarseByAttacker[singleAttacker]?.[0]) {
+      o = coarseByAttacker[singleAttacker][0];
+    }
+    if (o && !union.some((x) => x.id === o.id)) union.push(clone(o));
+  }
+  scenario.objectives = union;
+  scenario.sandboxVictory.engineStrongpointsBySide = clone(strongpointsBySide);
+  if (scenario.sandboxVictory.rules === "doctrinal") {
+    scenario.sandboxVictory.attackerObjectivesBySide = clone(coarseByAttacker);
+    scenario.sandboxVictory.objectivesBySide = clone(objectivesBySide);
+    scenario.sandboxVictory.defensiveAreas = clone(sharedAreas);
+    scenario.sandboxVictory.strongpointsBySide = clone(strongpointsBySide);
+    if (scenario.doctrineConfig) {
+      scenario.doctrineConfig.objectiveZones = union.map((o) => ({
+        ...clone(o),
+        holdTurnsRequired: scenario.sandboxVictory.doctrinal?.objectiveHoldTurns || 2,
+        stage: "immediate",
+      }));
+    }
+  }
+  return scenario;
+}
+
+// ---------------------------------------------------------------------------
 // Геометрия: локальные координаты стороны (across — вдоль фронта, depth — от оси в тыл стороны)
 // ---------------------------------------------------------------------------
 
+function resolveScenarioContactAxis(scenario) {
+  const raw = scenario?.location?.contactAxis || scenario?.setup?.contactAxis;
+  if (!Array.isArray(raw) || raw.length < 2) return null;
+  const pts = [];
+  for (const p of raw) {
+    const parsed = parseContactAxisPoint(p);
+    if (!parsed) return null;
+    pts.push(parsed);
+  }
+  const model = buildPolylineModel(pts);
+  return model.segments.length ? { points: pts, model } : null;
+}
+
 export function deploymentFrame(scenario, side) {
   const setup = scenario.setup;
-  const axis = scenario.location.axisBearingDeg;
   const deploySide = setup.sides[side].deploySide;
-  const rearDeg = deploySide === "left" ? norm(axis - 90) : norm(axis + 90);
   const d = setup.sides[side].distanceFromContactAxisM;
+  const distM = Number.isFinite(d) ? d : defaultDistanceFromContactAxisM();
+  const custom = resolveScenarioContactAxis(scenario);
+  if (custom) {
+    const sideSign = deploySide === "right" ? 1 : -1;
+    const axis = custom.model.midpoint.axisBearingDeg;
+    const rearDeg = norm(axis + sideSign * 90);
+    const z = DEPLOY_DATA.zone;
+    const strip = buildTrapezoidFromModel(custom.model, sideSign, distM, distM + z.depthM);
+    return {
+      side,
+      isPolyline: true,
+      sideSign,
+      polyline: custom.model,
+      contactAxisPoints: custom.points,
+      strip,
+      center: { lat: custom.model.midpoint.lat, lon: custom.model.midpoint.lon },
+      axisBearingDeg: axis,
+      rearBearingDeg: rearDeg,
+      distanceFromContactAxisM: distM,
+      halfWidthM: r1(custom.model.totalLengthM / 2),
+    };
+  }
+  const axis = scenario.location.axisBearingDeg;
+  const rearDeg = deploySide === "left" ? norm(axis - 90) : norm(axis + 90);
   return {
     side,
+    isPolyline: false,
     center: { lat: scenario.location.center.lat, lon: scenario.location.center.lon },
     axisBearingDeg: axis,
     rearBearingDeg: rearDeg,
-    distanceFromContactAxisM: Number.isFinite(d) ? d : defaultDistanceFromContactAxisM(),
+    distanceFromContactAxisM: distM,
   };
+}
+
+function frameDeploymentZone(frame) {
+  if (!frame.strip) {
+    // Внутренний кэш геометрии кадра не должен попадать в сохраняемые данные.
+    Object.defineProperty(frame, "strip", {
+      value: buildDefaultTrapezoid(frame, frame.distanceFromContactAxisM, frame.distanceFromContactAxisM + DEPLOY_DATA.zone.depthM),
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  return frame.strip;
 }
 
 /** Знак оси «across» для направления вправо, если смотреть в сторону противника. */
@@ -109,6 +1621,18 @@ function toLocalRight(frame, pos) {
 }
 
 function toLatLon(frame, acrossM, depthM) {
+  if (frame.isPolyline) {
+    const model = frame.polyline;
+    const offGrid = buildOffsetPolyline(model, frame.sideSign, depthM);
+    const sampled = sampleOffsetPolylineAt(offGrid, frame.sideSign, acrossM, model.totalLengthM, model.refZone, model.refHemisphere);
+    return {
+      lat: sampled.lat,
+      lon: sampled.lon,
+      mgrs: sampled.mgrs,
+      facingBearingDeg: sampled.facingBearingDeg,
+      rearBearingDeg: sampled.rearBearingDeg,
+    };
+  }
   const a = bearingOffsetMeters(frame.center, frame.axisBearingDeg, acrossM);
   const b = bearingOffsetMeters(a, frame.rearBearingDeg, depthM);
   const p = describePosition(b);
@@ -117,6 +1641,31 @@ function toLatLon(frame, acrossM, depthM) {
 
 /** Локальные координаты точки: depth — расстояние от оси в сторону тыла стороны (м), across — вдоль оси (м). */
 export function toLocal(frame, pos) {
+  if (frame.isPolyline) {
+    const model = frame.polyline;
+    const g = pointToGrid(pos, model.refZone);
+    let bestDist = Infinity;
+    let bestSeg = model.segments[0];
+    let bestT = 0;
+    let bestQx = bestSeg.a.e, bestQy = bestSeg.a.n;
+    for (const seg of model.segments) {
+      const hit = distPointSeg2D(g.e, g.n, seg.a.e, seg.a.n, seg.b.e, seg.b.n);
+      if (hit.dist < bestDist) {
+        bestDist = hit.dist;
+        bestSeg = seg;
+        bestT = hit.t;
+        bestQx = hit.qx;
+        bestQy = hit.qy;
+      }
+    }
+    const vx = g.e - bestQx, vy = g.n - bestQy;
+    const nx = frame.sideSign * bestSeg.ty;
+    const ny = frame.sideSign * (-bestSeg.tx);
+    const dotN = vx * nx + vy * ny;
+    const signedDepth = dotN >= 0 ? bestDist : -bestDist;
+    const s = bestSeg.cumStart + bestT * bestSeg.len;
+    return { acrossM: s - model.totalLengthM / 2, depthM: signedDepth };
+  }
   const dist = distanceMeters(frame.center, pos);
   if (dist < 1e-6) return { acrossM: 0, depthM: 0 };
   const az = azimuthDeg(frame.center, pos);
@@ -134,37 +1683,126 @@ export function deploymentLatLon(scenario, side, acrossM, depthM) {
   return { lat: p.lat, lon: p.lon, mgrs: p.mgrs };
 }
 
+/**
+ * Построить полосу (полигон) стороны между глубинами frontDepthM и rearDepthM.
+ * Работает и для стандартной прямой оси, и для пользовательской ломаной оси.
+ */
+export function deploymentStripPolygon(scenario, side, frontDepthM, rearDepthM) {
+  const frame = deploymentFrame(scenario, side);
+  if (frame.isPolyline) {
+    const strip = buildStripFromModel(frame.polyline, frame.sideSign, frontDepthM, rearDepthM);
+    const c = toLatLon(frame, 0, (frontDepthM + rearDepthM) / 2);
+    let maxR = 0;
+    for (const v of strip.corners) {
+      const d = distanceMeters(c, v);
+      if (d > maxR) maxR = d;
+    }
+    return {
+      polygon: strip.corners,
+      frontLine: strip.frontLine,
+      rearLine: strip.rearLine,
+      center: { lat: c.lat, lon: c.lon, mgrs: c.mgrs },
+      radiusM: Math.round(maxR),
+    };
+  }
+  const w = DEPLOY_DATA.zone.halfWidthM;
+  const frontLine = [toLatLon(frame, -w, frontDepthM), toLatLon(frame, w, frontDepthM)];
+  const rearLine = [toLatLon(frame, -w, rearDepthM), toLatLon(frame, w, rearDepthM)];
+  const polygon = [frontLine[0], frontLine[1], rearLine[1], rearLine[0]];
+  const c = toLatLon(frame, 0, (frontDepthM + rearDepthM) / 2);
+  return {
+    polygon,
+    frontLine,
+    rearLine,
+    center: { lat: c.lat, lon: c.lon, mgrs: c.mgrs },
+    radiusM: Math.round(Math.hypot(w, (rearDepthM - frontDepthM) / 2)),
+  };
+}
+
 export function deploymentZone(scenario, side) {
   const frame = deploymentFrame(scenario, side);
   const z = DEPLOY_DATA.zone;
   const d0 = frame.distanceFromContactAxisM;
-  const corners = [
-    toLatLon(frame, -z.halfWidthM, d0),
-    toLatLon(frame, z.halfWidthM, d0),
-    toLatLon(frame, z.halfWidthM, d0 + z.depthM),
-    toLatLon(frame, -z.halfWidthM, d0 + z.depthM),
-  ];
+  const strip = frameDeploymentZone(frame);
   return {
     side,
     frontDepthM: d0,
     rearDepthM: d0 + z.depthM,
-    halfWidthM: z.halfWidthM,
+    halfWidthM: frame.isPolyline ? frame.halfWidthM : z.halfWidthM,
     rearBearingDeg: r1(frame.rearBearingDeg),
-    corners,
+    corners: strip.corners,
+    polygon: strip.corners,
+    frontLine: strip.frontLine,
+    rearLine: strip.rearLine,
   };
+}
+
+function insideFrameZone(frame, pos) {
+  const strip = frameDeploymentZone(frame);
+  const refZone = strip.refZone;
+  const g = pointToGrid(pos, refZone);
+  return pointInPolygon2D(g.e, g.n, strip.polygonGrid, DEPLOY_DATA.zone.toleranceM);
 }
 
 function zoneContains(scenario, side, pos) {
   const frame = deploymentFrame(scenario, side);
-  const z = DEPLOY_DATA.zone;
   const l = toLocal(frame, pos);
-  const tol = z.toleranceM;
-  return {
-    inside: l.depthM >= frame.distanceFromContactAxisM - tol
-      && l.depthM <= frame.distanceFromContactAxisM + z.depthM + tol
-      && Math.abs(l.acrossM) <= z.halfWidthM + tol,
-    local: l,
-  };
+  return { inside: insideFrameZone(frame, pos), local: l };
+}
+
+/** Детерминированно перенести автоматическую позицию внутрь трапеции.
+ * Первая линия остаётся на переднем крае; остальные отряды по возможности сохраняют глубину. */
+function fitAutoPosition(frame, pos, acrossRight, depthM) {
+  if (insideFrameZone(frame, pos)) return pos;
+  const across = rightSign(frame) * acrossRight;
+  const candidates = [];
+  for (let i = 1; i <= 20; i++) candidates.push(across * (1 - i / 20));
+  const extent = frame.isPolyline ? frame.polyline.totalLengthM / 2 : DEPLOY_DATA.zone.halfWidthM;
+  for (let i = -10; i <= 10; i++) candidates.push(extent * i / 10);
+  for (const a of candidates) {
+    const q = toLatLon(frame, a, depthM);
+    if (insideFrameZone(frame, q)) return q;
+  }
+
+  const strip = frameDeploymentZone(frame);
+  const geo = (g) => gridToLatLon(g, strip.refZone, strip.refHemisphere);
+  if (depthM <= frame.distanceFromContactAxisM + 1e-6) {
+    for (const q of strip.frontLine) if (insideFrameZone(frame, q)) return q;
+  }
+  // Запасная внутренняя точка ищется от середины тыльного основания к переднему краю.
+  let anchor = null;
+  for (const t of [0.5, 0.75, 0.9, 0.25, 0.99, 0.1]) {
+    const q = {
+      e: strip.frontCenter.e + (strip.rearCenter.e - strip.frontCenter.e) * t,
+      n: strip.frontCenter.n + (strip.rearCenter.n - strip.frontCenter.n) * t,
+    };
+    if (pointInPolygon2D(q.e, q.n, strip.polygonGrid, 0)) { anchor = q; break; }
+  }
+  if (!anchor) {
+    const poly = strip.polygonGrid;
+    anchor = {
+      e: poly.reduce((sum, p) => sum + p.e, 0) / poly.length,
+      n: poly.reduce((sum, p) => sum + p.n, 0) / poly.length,
+    };
+  }
+  const start = pointToGrid(pos, strip.refZone);
+  // Ищем первую точку внутри полигона на пути к внутренней опорной точке.
+  let prev = 0;
+  for (let i = 1; i <= 40; i++) {
+    let hi = i / 40;
+    const at = (t) => ({ e: start.e + (anchor.e - start.e) * t, n: start.n + (anchor.n - start.n) * t });
+    if (pointInPolygon2D(at(hi).e, at(hi).n, strip.polygonGrid, 0)) {
+      let lo = prev;
+      for (let k = 0; k < 12; k++) {
+        const mid = (lo + hi) / 2;
+        if (pointInPolygon2D(at(mid).e, at(mid).n, strip.polygonGrid, 0)) hi = mid;
+        else lo = mid;
+      }
+      return geo(at(Math.min(1, hi + 1 / 400)));
+    }
+    prev = hi;
+  }
+  return geo(anchor);
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +1884,8 @@ export function layoutStructure(structure, templates, params = {}) {
     const items = [];
     if ((Number(co.personnel?.current) || 0) > 0) items.push({ node: co, across: 0, depth: 0, echelon: 1, kind: "squad", platoonId: null });
     const blocks = pls.map((pl) => layoutPlatoon(pl, co.id));
-    const two = isTwoEchelons("company", templates) && blocks.length >= 3;
+    const coTplId = templates.byCompany?.[co.id] || templates.company;
+    const two = (templateDef("company", coTplId)?.echelons === 2) && blocks.length >= 3;
     const forward = two ? blocks.slice(0, blocks.length - 1) : blocks;
     const rear = two ? blocks.slice(blocks.length - 1) : [];
     let cursor = 0; // правый край следующего взвода
@@ -291,7 +1930,7 @@ export function layoutStructure(structure, templates, params = {}) {
     let fwdLeft = null;
     forward.forEach((b) => {
       const shift = cursor - b.right;
-      b.items.forEach((it) => placed.set(it.node.id, { across: it.across + shift, depth: it.depth, echelon: it.echelon, level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
+      b.items.forEach((it) => placed.set(it.node.id, { across: it.across + shift, depth: it.depth, echelon: it.echelon, platoonEchelon: it.rearPlatoon ? 2 : 1, companyEchelon: 1, level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
       if (fwdRight === null) fwdRight = cursor;
       fwdLeft = b.left + shift;
       cursor = fwdLeft - P.intervalBetweenCompaniesM;
@@ -330,7 +1969,7 @@ export function layoutStructure(structure, templates, params = {}) {
     }
     rear.forEach((b) => {
       const bc = (b.right + b.left) / 2;
-      b.items.forEach((it) => placed.set(it.node.id, { across: it.across + (center - bc), depth: it.depth + P.battalionSecondEchelonDepthM, echelon: Math.max(2, it.echelon), level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
+      b.items.forEach((it) => placed.set(it.node.id, { across: it.across + (center - bc), depth: it.depth + P.battalionSecondEchelonDepthM, echelon: Math.max(2, it.echelon), platoonEchelon: it.rearPlatoon ? 2 : 1, companyEchelon: 2, level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
       companiesOut.push({ id: b.id, echelon: 2 });
     });
     for (const c of kids) if (!companies.includes(c)) support.push(c);
@@ -405,6 +2044,53 @@ function moveUnit(u, pos) {
   u.mgrs = desc.mgrs;
   if (u.eastingM !== undefined) u.eastingM = r1(desc.utm.eastingM);
   if (u.northingM !== undefined) u.northingM = r1(desc.utm.northingM);
+  if (Number.isFinite(pos.facingBearingDeg)) u.sectorBearingDeg = r1(norm(pos.facingBearingDeg));
+}
+
+/**
+ * Структурно разделяемое клонирование одного отряда при перемещении:
+ * клонируются только поля позиции отряда и бойцов; тяжёлые поля бойцов (снаряжение, физика, символы) разделяются.
+ */
+function cloneUnitForMove(u) {
+  const copy = {
+    ...u,
+    position: u.position ? { ...u.position } : u.position,
+    soldiers: Array.isArray(u.soldiers)
+      ? u.soldiers.map((s) => (s ? { ...s, ...(s.position && typeof s.position === "object" ? { position: { ...s.position } } : {}) } : s))
+      : u.soldiers,
+  };
+  return copy;
+}
+
+function clonePhaseShallow(phase) {
+  const sc = phase.scenario;
+  const nextSc = {
+    ...sc,
+    units: Array.isArray(sc.units) ? sc.units.slice() : [],
+    forces: sc.forces
+      ? {
+          ...sc.forces,
+          zsu: sc.forces.zsu ? { ...sc.forces.zsu } : sc.forces.zsu,
+          rf: sc.forces.rf ? { ...sc.forces.rf } : sc.forces.rf,
+        }
+      : sc.forces,
+    deployment: sc.deployment
+      ? {
+          ...sc.deployment,
+          sides: sc.deployment.sides ? { ...sc.deployment.sides } : {},
+        }
+      : sc.deployment,
+  };
+  return {
+    schema: phase.schema,
+    scenario: nextSc,
+    setup: clone(phase.setup),
+    zones: { zsu: phase.zones.zsu, rf: phase.zones.rf },
+    manualMoves: {
+      zsu: { ...(phase.manualMoves?.zsu || {}) },
+      rf: { ...(phase.manualMoves?.rf || {}) },
+    },
+  };
 }
 
 /**
@@ -424,8 +2110,17 @@ export function applyDeploymentToScenario(scenario, getStructure) {
       for (const u of units) {
         const p = placed.get(u.structureNodeId);
         if (!p) continue;
-        moveUnit(u, toLatLonRight(frame, p.across, frame.distanceFromContactAxisM + p.depth));
-        echelonByUnit[u.id] = { echelon: p.echelon, level: p.level };
+        const depthM = frame.distanceFromContactAxisM + p.depth;
+          moveUnit(u, fitAutoPosition(frame, toLatLonRight(frame, p.across, depthM), p.across, depthM));
+        echelonByUnit[u.id] = {
+          echelon: p.echelon,
+          platoonEchelon: p.platoonEchelon ?? (p.echelon === 2 ? 2 : 1),
+          companyEchelon: p.companyEchelon ?? 1,
+          level: p.level,
+          kind: p.kind ?? null,
+          companyId: p.companyId ?? null,
+          platoonId: p.platoonId ?? null,
+        };
       }
     };
     const search = searchPlacement(scenario, side, structure, templates, placeWith);
@@ -467,9 +2162,26 @@ export function applyDeploymentToScenario(scenario, getStructure) {
  */
 export function createDeploymentPhase(scenario) {
   if (!scenario || !scenario.setup) throw new TypeError("createDeploymentPhase: ожидается сценарий Полигона.");
+  const scShallow = {
+    ...scenario,
+    units: Array.isArray(scenario.units) ? scenario.units.slice() : [],
+    forces: scenario.forces
+      ? {
+          ...scenario.forces,
+          zsu: scenario.forces.zsu ? { ...scenario.forces.zsu } : scenario.forces.zsu,
+          rf: scenario.forces.rf ? { ...scenario.forces.rf } : scenario.forces.rf,
+        }
+      : scenario.forces,
+    deployment: scenario.deployment
+      ? {
+          ...scenario.deployment,
+          sides: scenario.deployment.sides ? { ...scenario.deployment.sides } : {},
+        }
+      : scenario.deployment,
+  };
   const phase = {
     schema: SANDBOX_DEPLOYMENT_SCHEMA,
-    scenario: clone(scenario),
+    scenario: scShallow,
     setup: clone(scenario.setup),
     zones: { zsu: deploymentZone(scenario, "zsu"), rf: deploymentZone(scenario, "rf") },
     manualMoves: { zsu: clone(scenario.setup.deployment?.zsu?.positions || {}), rf: clone(scenario.setup.deployment?.rf?.positions || {}) },
@@ -502,54 +2214,104 @@ export function validateDeploymentMove(phase, side, unitId, position) {
 
 /**
  * Ручное перемещение. Возвращает { ok, reasonRu, phase, check }; при отказе phase — исходная.
+ * Использует структурное разделение (клонируется только перемещённый отряд; исходная phase не мутируется).
  */
 export function moveDeploymentUnit(phase, side, unitId, position) {
   const check = validateDeploymentMove(phase, side, unitId, position);
   if (!check.ok) return { ok: false, reasonRu: check.reasonRu, phase, check };
-  const next = clone(phase);
-  const u = next.scenario.units.find((x) => x.id === unitId);
-  moveUnit(u, check.position);
+  const next = clonePhaseShallow(phase);
+  const idx = next.scenario.units.findIndex((x) => x.id === unitId);
+  if (idx >= 0) {
+    const moved = cloneUnitForMove(next.scenario.units[idx]);
+    moveUnit(moved, check.position);
+    next.scenario.units[idx] = moved;
+  }
   next.manualMoves[side][unitId] = { lat: check.position.lat, lon: check.position.lon };
   return { ok: true, reasonRu: null, phase: next, check };
 }
 
 /**
  * Выбрать шаблон стороны на уровне level. Ручные перемещения этой стороны сбрасываются.
- * Возвращает новую фазу.
+ * Обновляет и setup.deployment[side].templates, и scenario.deployment.sides[side] (templates, echelonByUnit).
+ * Возвращает новую фазу без мутации исходной (структурное разделение для неизменённых отрядов).
  */
 export function setDeploymentTemplate(phase, side, level, templateId) {
   if (!SIDES.includes(side)) throw new RangeError("Неизвестная сторона: " + side);
   if (!DEPLOYMENT_LEVELS.includes(level)) throw new RangeError("Уровень: battalion | company | platoon.");
   if (!templateDef(level, templateId)) throw new RangeError("Неизвестный шаблон " + templateId + " для уровня " + level);
-  const next = clone(phase);
+  const next = clonePhaseShallow(phase);
   if (!next.setup.deployment) next.setup.deployment = {};
   if (!next.setup.deployment[side]) next.setup.deployment[side] = {};
   if (!next.setup.deployment[side].templates) next.setup.deployment[side].templates = {};
   next.setup.deployment[side].templates[level] = templateId;
   next.manualMoves[side] = {};
-  delete next.setup.deployment[side].positions;
   next.setup.deployment[side].positions = {};
-  // Перестроить сторону по шаблонам: вернуть автоматические позиции из исходного сценария нельзя,
-  // поэтому пересчитываем только эту сторону.
+
+  // Клонируем только отряды выбранной стороны; отряды другой стороны разделяются без клонирования.
+  const sideUnits = [];
+  for (let i = 0; i < next.scenario.units.length; i++) {
+    const u = next.scenario.units[i];
+    if (u.side === side) {
+      const cu = cloneUnitForMove(u);
+      next.scenario.units[i] = cu;
+      sideUnits.push(cu);
+    }
+  }
+
   const setup = next.setup;
-  const frame = deploymentFrame({ ...next.scenario, setup }, side);
+  next.scenario.setup = clone(setup);
+  const frame = deploymentFrame(next.scenario, side);
   const templates = resolveSideTemplates(setup, side);
   const structure = lookupStructure(setup.sides[side].structureId, setup);
+  const echelonByUnit = {};
   const placeWith = (placed) => {
-    for (const u of next.scenario.units) {
-      if (u.side !== side) continue;
+    for (const u of sideUnits) {
       const p = placed.get(u.structureNodeId);
-      if (p) moveUnit(u, toLatLonRight(frame, p.across, frame.distanceFromContactAxisM + p.depth));
+      if (!p) continue;
+      moveUnit(u, toLatLonRight(frame, p.across, frame.distanceFromContactAxisM + p.depth));
+      echelonByUnit[u.id] = {
+        echelon: p.echelon,
+        platoonEchelon: p.platoonEchelon ?? (p.echelon === 2 ? 2 : 1),
+        companyEchelon: p.companyEchelon ?? 1,
+        level: p.level,
+        kind: p.kind ?? null,
+        companyId: p.companyId ?? null,
+        platoonId: p.platoonId ?? null,
+      };
     }
   };
-  searchPlacement(next.scenario, side, structure, templates, placeWith);
-  next.scenario.setup = clone(setup);
+  const search = searchPlacement(next.scenario, side, structure, templates, placeWith);
+  if (!next.scenario.deployment) next.scenario.deployment = { schema: SANDBOX_DEPLOYMENT_SCHEMA, sides: {} };
+  if (!next.scenario.deployment.sides) next.scenario.deployment.sides = {};
+  const prevSideDep = next.scenario.deployment.sides[side] || {};
+  next.scenario.deployment.sides[side] = {
+    ...prevSideDep,
+    templates: { battalion: templates.battalion, company: templates.company, platoon: templates.platoon },
+    templateSource: templates.source,
+    posture: templates.posture,
+    distanceFromContactAxisM: frame.distanceFromContactAxisM,
+    zone: deploymentZone(next.scenario, side),
+    echelonByUnit,
+    rejectedManualMoves: [],
+    placementParams: search.params,
+    candidatesTried: search.tried,
+  };
   return next;
 }
 
 /**
+ * Внутренний (движковый) аксессор дистанции противника от оси — не включается в представление игрока.
+ */
+export function getEnemyAxisDistanceM(phase, side) {
+  if (!SIDES.includes(side)) throw new RangeError("Неизвестная сторона: " + side);
+  const enemy = other(side);
+  const d = phase?.setup?.sides?.[enemy]?.distanceFromContactAxisM;
+  return Number.isFinite(d) ? d : defaultDistanceFromContactAxisM();
+}
+
+/**
  * Представление развёртывания для одной стороны: своя зона, свои отряды, свои шаблоны.
- * О противнике — только сторона размещения и расстояние его первой линии от оси; ни отрядов, ни зоны с содержимым.
+ * Никаких данных противника в представлении игрока нет.
  */
 export function getDeploymentView(phase, side) {
   if (!SIDES.includes(side)) throw new RangeError("Неизвестная сторона: " + side);
@@ -574,7 +2336,6 @@ export function getDeploymentView(phase, side) {
     };
   });
   const t = resolveSideTemplates(phase.setup, side);
-  const enemy = other(side);
   return {
     side,
     zone: deploymentZone(sc, side),
@@ -583,23 +2344,22 @@ export function getDeploymentView(phase, side) {
     posture: t.posture,
     availableTemplates: listDeploymentTemplates(),
     norms: (() => { const n = evaluateDeploymentNorms(sc, side); return { ok: n.ok, violations: n.violations, observation: n.checks.observation, cover: n.checks.cover }; })(),
-    contactAxis: { center: clone(sc.location.center), axisBearingDeg: sc.location.axisBearingDeg },
-    enemy: {
-      side: enemy,
-      deploySide: phase.setup.sides[enemy].deploySide,
-      distanceFromContactAxisM: Number.isFinite(phase.setup.sides[enemy].distanceFromContactAxisM)
-        ? phase.setup.sides[enemy].distanceFromContactAxisM
-        : defaultDistanceFromContactAxisM(),
+    contactAxis: {
+      center: clone(sc.location.center),
+      axisBearingDeg: sc.location.axisBearingDeg,
+      ...(Array.isArray(sc.location.contactAxis) ? { points: clone(sc.location.contactAxis) } : {}),
     },
   };
 }
 function unitIdOf(u) { return u.id; }
 
 /**
- * Завершить развёртывание: настройка с ручными перемещениями и сценарий с итоговыми позициями.
+ * Завершить развёртывание: настройка с ручными перемещениями и сценарий с итоговыми позициями
+ * и пересчитанными по фактическим позициям опорными пунктами (ВОП/РОП).
  * → { setup, scenario }
  */
 export function commitDeployment(phase) {
+  assertDeploymentAxisLength(phase.scenario, phase.setup);
   const setup = clone(phase.setup);
   if (!setup.deployment) setup.deployment = {};
   for (const side of SIDES) {
@@ -610,10 +2370,23 @@ export function commitDeployment(phase) {
     if (!Object.keys(setup.deployment[side]).length) delete setup.deployment[side];
   }
   if (!Object.keys(setup.deployment).length) delete setup.deployment;
-  const scenario = clone(phase.scenario);
-  scenario.setup = clone(setup);
-  scenario.forces.zsu.units = scenario.units.filter((u) => u.side === "zsu");
-  scenario.forces.rf.units = scenario.units.filter((u) => u.side === "rf");
+  const sc = phase.scenario;
+  const units = sc.units.slice();
+  const scenario = {
+    ...sc,
+    setup: clone(setup),
+    units,
+    forces: {
+      ...sc.forces,
+      zsu: { ...sc.forces.zsu, units: units.filter((u) => u.side === "zsu") },
+      rf: { ...sc.forces.rf, units: units.filter((u) => u.side === "rf") },
+    },
+    sideTasks: sc.sideTasks ? clone(sc.sideTasks) : sc.sideTasks,
+    sandboxVictory: sc.sandboxVictory ? clone(sc.sandboxVictory) : sc.sandboxVictory,
+    doctrineConfig: sc.doctrineConfig ? clone(sc.doctrineConfig) : sc.doctrineConfig,
+    deployment: sc.deployment ? clone(sc.deployment) : sc.deployment,
+  };
+  assignStrongpointObjectives(scenario);
   return { setup, scenario };
 }
 
@@ -723,7 +2496,12 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
   const observation = [];
   const cover = [];
   const add = (code, unitIds, reasonRu, valueM, limitM) => violations.push({ code, unitIds, reasonRu, ...(valueM !== undefined ? { valueM: r1(valueM) } : {}), ...(limitM !== undefined ? { limitM } : {}) });
-  if (!squads.length) return { ok: true, violations, checks: { observation, cover } };
+  for (const u of units) {
+    if (u.position && !insideFrameZone(frame, u.position)) {
+      add("outside_deployment_zone", [u.id], (u.shortName || u.id) + ": позиция вне зоны развёртывания стороны.");
+    }
+  }
+  if (!squads.length) return { ok: violations.length === 0, violations, checks: { observation, cover } };
 
   const frontDepth = Math.min(...squads.map((u) => loc.get(u.id).depthM));
   const rights = squads.map((u) => loc.get(u.id).rightM);

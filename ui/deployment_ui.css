@@ -87,9 +87,9 @@
   margin: 2px 0 0;
   font-size: 11.5px;
   color: var(--dep-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
 }
 
 .dep-collapse-btn {

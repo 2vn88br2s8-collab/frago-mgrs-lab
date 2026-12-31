@@ -123,8 +123,14 @@ import {
   validateDeploymentMove,
   moveDeploymentUnit,
   commitDeployment,
+  validateContactAxis,
+  DEFAULT_TERRAIN_COVERAGE_BOUNDS,
 } from "../src/sandbox_deployment.js";
+import { getAttackerObjectives } from "../src/quick_battle.js";
+import { getVictoryStatusForSide } from "../src/victory.js";
+import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import { createDeploymentUI } from "./deployment_ui.js";
+import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_RU } from "./contact_axis_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
@@ -3088,6 +3094,24 @@ export function initMgrsHud() {
       lastCursorWorld = worldPos;
       hideStackPicker();
       if (legendTooltip) legendTooltip.hide();
+      if (contactAxisActive && worldPos && Number.isFinite(worldPos.lat) && Number.isFinite(worldPos.lon)) {
+        const candidate = contactAxisPoints.concat([{ lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs }]);
+        if (candidate.length >= 2) {
+          const trial = validateContactAxis(candidate.map((p) => ({ lat: p.lat, lon: p.lon })), {
+            axisSides: contactAxisSides,
+            coverageBounds: DEFAULT_TERRAIN_COVERAGE_BOUNDS,
+          });
+          if ((trial.errors || []).some((e) => e.code === "axis_too_long") || trial.lengthM > CONTACT_AXIS_MAX_LENGTH_M + 1e-6) {
+            contactAxisLimitMessage = CONTACT_AXIS_TOO_LONG_RU;
+            refreshContactAxis();
+            return;
+          }
+        }
+        contactAxisLimitMessage = null;
+        contactAxisPoints.push(candidate[candidate.length - 1]);
+        refreshContactAxis();
+        return;
+      }
       if (casevacPickKind && worldPos) {
         applyCasevacPick(worldPos);
         return;
@@ -3628,6 +3652,7 @@ export function initMgrsHud() {
     renderUnitSheet();
     renderVictoryBanner();
     syncRound2MapOverlays();
+    syncPoligonObjectiveOverlay();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
     scheduleChainControlsUpdate();
@@ -4798,12 +4823,51 @@ export function initMgrsHud() {
     } : null);
   }
 
-  function fitDeploymentZoneOnMap(zone) {
-    if (!zone || !Array.isArray(zone.corners) || typeof mapLayer.fitBounds !== "function") return;
+  function poligonVisibleMapPadding(axisStep = false) {
     const wide = typeof window !== "undefined" && window.innerWidth >= 900;
     const pad = wide
       ? { top: 82, bottom: 32, left: 384, right: 32 }
-      : { top: 76, bottom: Math.round((typeof window !== "undefined" ? window.innerHeight : 844) * 0.48), left: 20, right: 20 };
+      : { top: 76, bottom: axisStep ? 120 : Math.round((typeof window !== "undefined" ? window.innerHeight : 844) * 0.48), left: 24, right: 24 };
+    if (typeof document !== "undefined") {
+      const visible = (id) => {
+        const node = document.getElementById(id);
+        if (!node || node.hidden) return null;
+        const r = node.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? r : null;
+      };
+      const canvasRect = canvas.getBoundingClientRect();
+      const ids = axisStep ? ["ttContactAxisPanel", "ttContactAxisBar"] : ["ttDeploymentPanel", "ttDeploymentBar"];
+      for (const id of ids) {
+        const r = visible(id);
+        if (!r) continue;
+        if (wide) {
+          if (r.left - canvasRect.left < canvasRect.width / 2) {
+            pad.left = Math.max(pad.left, Math.ceil(r.right - canvasRect.left) + 12);
+          }
+        } else {
+          pad.bottom = Math.max(12, Math.ceil(canvasRect.bottom - r.top) + 12);
+        }
+      }
+      const toast = document.getElementById("flash");
+      if (toast && toast.textContent && getComputedStyle(toast).display !== "none" && getComputedStyle(toast).visibility !== "hidden") {
+        const r = toast.getBoundingClientRect();
+        if (r.height > 0) pad.top = Math.max(pad.top, Math.ceil(r.bottom - canvasRect.top) + 12);
+      }
+    }
+    pad.minZoom = 7;
+    return pad;
+  }
+
+  function fitDeploymentZoneOnMap(zone) {
+    if (!zone || !Array.isArray(zone.corners) || typeof mapLayer.fitBounds !== "function") return;
+    const extra = [];
+    const obj = poligonObjectiveOverlayFor(deploymentPhase && deploymentPhase.scenario, deploymentSide);
+    if (obj && obj.ao && Array.isArray(obj.ao.polygon)) extra.push(...obj.ao.polygon);
+    if (obj && Array.isArray(obj.strongpoints)) {
+      for (const sp of obj.strongpoints) if (Array.isArray(sp.polygon)) extra.push(...sp.polygon);
+    }
+    zone = { ...zone, corners: zone.corners.concat(extra) };
+    const pad = poligonVisibleMapPadding(false);
     mapLayer.fitBounds(zone.corners, pad);
   }
 
@@ -4830,7 +4894,7 @@ export function initMgrsHud() {
         const view = getDeploymentView(deploymentPhase, deploymentSide);
         if (deploymentUi && deploymentUi.isCollapsed()) {
           if (typeof mapLayer.fitBounds === "function" && view?.zone?.corners) {
-            mapLayer.fitBounds(view.zone.corners, { top: 76, bottom: 84, left: 24, right: 24 });
+            fitDeploymentZoneOnMap(view.zone);
           }
         }
       },
@@ -4848,7 +4912,7 @@ export function initMgrsHud() {
   function openPoligonDeployment(built) {
     closePoligonDeployment();
     deploymentPhase = createDeploymentPhase(built);
-    deploymentSide = built.setup?.playerSide || "zsu";
+    deploymentSide = built.playerSide || built.setup?.playerSide || (built.controllers && Object.keys(built.controllers).find((side) => built.controllers[side] === "human")) || "zsu";
     const view = getDeploymentView(deploymentPhase, deploymentSide);
 
     for (const k of Object.keys(state)) {
@@ -4940,9 +5004,244 @@ export function initMgrsHud() {
       });
     }
 
+    showFlash("Развёртывание: расставьте подразделения и нажмите «Начать бой»");
     fitDeploymentZoneOnMap(view.zone);
     renderAll();
-    showFlash("Развёртывание: расставьте подразделения и нажмите «Начать бой»");
+    return state;
+  }
+
+
+  let contactAxisUi = null;
+  let contactAxisActive = false;
+  let contactAxisSetup = null;
+  let contactAxisPoints = [];
+  let contactAxisSides = { zsu: "left", rf: "right" };
+  let contactAxisBuilt = null;
+  let contactAxisLimitMessage = null;
+
+  function contactAxisModel() {
+    const pts = contactAxisPoints.map((p) => ({ lat: p.lat, lon: p.lon }));
+    let check = null;
+    if (pts.length >= 2) {
+      check = validateContactAxis(pts, {
+        axisSides: contactAxisSides,
+        coverageBounds: DEFAULT_TERRAIN_COVERAGE_BOUNDS,
+      });
+    } else if (pts.length === 1) {
+      check = { ok: false, errors: [], warnings: [], lengthM: 0, zones: { zsu: null, rf: null }, points: pts };
+    } else {
+      check = { ok: false, errors: [], warnings: [], lengthM: 0, zones: { zsu: null, rf: null }, points: [] };
+    }
+    const zsuSide = contactAxisSides.zsu === "right" ? "справа" : "слева";
+    const rfSide = contactAxisSides.rf === "right" ? "справа" : "слева";
+    const errors = (check.errors || []).filter((e) => pts.length >= 2 || e.code !== "axis_too_few_points");
+    const confirmDisabled = pts.length < 2 || !check.ok || errors.length > 0;
+    return {
+      lengthM: check.lengthM || 0,
+      sidesText: poligonAxisSideName("zsu") + " " + zsuSide + " по ходу оси, " + poligonAxisSideName("rf") + " " + rfSide + ".",
+      errors,
+      warnings: check.warnings || [],
+      limitMessage: contactAxisLimitMessage,
+      confirmDisabled,
+      points: check.points && check.points.length ? check.points : pts,
+      zones: check.zones || { zsu: null, rf: null },
+      check,
+    };
+  }
+
+
+  function poligonAxisSideName(side) {
+    const profiles = (contactAxisBuilt && contactAxisBuilt.sideProfiles) || STRUCTURES_DATA.sideProfiles || {};
+    const label = profiles[side] && profiles[side].labelRu;
+    return typeof label === "string" && label ? label : "ЗСУ";
+  }
+
+  function poligonTaskType(scenario, side) {
+    return scenario?.sideTasks?.[side]?.type || scenario?.setup?.sides?.[side]?.task?.type || null;
+  }
+
+  function poligonObjectiveOverlayFor(scenario, side) {
+    if (!scenario || !side) return null;
+    const type = poligonTaskType(scenario, side);
+    const enemy = side === "zsu" ? "rf" : "zsu";
+    const enemyType = poligonTaskType(scenario, enemy);
+    if (type === "attack" && enemyType === "defense") {
+      const list = getAttackerObjectives(scenario, side);
+      const ao = Array.isArray(list) ? list[0] : null;
+      if (!ao || !Array.isArray(ao.polygon)) return null;
+      return { ao: { labelRu: ao.labelRu, polygon: ao.polygon, centre: ao.centre, radiusM: ao.radiusM }, strongpoints: [] };
+    }
+    if (type === "defense") {
+      const raw = scenario.sideTasks?.[side]?.strongpoints;
+      const strongpoints = Array.isArray(raw) ? raw.filter((sp) => sp && Array.isArray(sp.polygon) && sp.polygon.length >= 3).map((sp) => ({
+        nameRu: sp.nameRu || "",
+        polygon: sp.polygon,
+        centre: sp.centre || null,
+      })) : [];
+      return { ao: null, strongpoints };
+    }
+    return null;
+  }
+
+  function syncPoligonObjectiveOverlay() {
+    if (typeof mapLayer.setPoligonObjectiveOverlay !== "function") return;
+    if (contactAxisActive) {
+      mapLayer.setPoligonObjectiveOverlay(null);
+      return;
+    }
+    if (deploymentPhase) {
+      mapLayer.setPoligonObjectiveOverlay(poligonObjectiveOverlayFor(deploymentPhase.scenario, deploymentSide));
+      return;
+    }
+    if (state.mode === "poligon" && !state.deploymentActive) {
+      mapLayer.setPoligonObjectiveOverlay(poligonObjectiveOverlayFor(state, state.playerSide || "zsu"));
+      return;
+    }
+    mapLayer.setPoligonObjectiveOverlay(null);
+  }
+
+
+  function fitContactAxisZones(zones) {
+    if (!zones || typeof mapLayer.fitBounds !== "function") return;
+    const pts = [];
+    for (const side of ["zsu", "rf"]) {
+      const z = zones[side];
+      const poly = z && (z.polygon || z.corners);
+      if (Array.isArray(poly)) pts.push(...poly);
+    }
+    if (pts.length < 2) return;
+    pts.push(...contactAxisPoints);
+    mapLayer.fitBounds(pts, poligonVisibleMapPadding(true));
+  }
+
+  function refreshContactAxis() {
+    const model = contactAxisModel();
+    if (contactAxisUi) contactAxisUi.update(model);
+    if (typeof mapLayer.setContactAxisOverlay === "function") {
+      mapLayer.setContactAxisOverlay(contactAxisActive ? { points: contactAxisPoints, zones: model.zones, sideProfiles: (contactAxisBuilt && contactAxisBuilt.sideProfiles) || STRUCTURES_DATA.sideProfiles } : null);
+    }
+    if (contactAxisActive && contactAxisUi && contactAxisUi.isCollapsed()) fitContactAxisZones(model.zones);
+    renderAll();
+    return model;
+  }
+
+  function closeContactAxisStep() {
+    contactAxisActive = false;
+    contactAxisSetup = null;
+    contactAxisPoints = [];
+    contactAxisBuilt = null;
+    if (typeof document !== "undefined" && document.body) document.body.classList.remove("contact-axis-active");
+    if (typeof mapLayer.setContactAxisOverlay === "function") mapLayer.setContactAxisOverlay(null);
+    if (contactAxisUi) contactAxisUi.close();
+  }
+
+  function ensureContactAxisUi() {
+    if (contactAxisUi) return contactAxisUi;
+    contactAxisUi = createContactAxisUI({
+      doc: document,
+      onUndo: () => {
+        if (!contactAxisActive) return;
+        contactAxisPoints.pop();
+        contactAxisLimitMessage = null;
+        refreshContactAxis();
+      },
+      onClear: () => {
+        if (!contactAxisActive) return;
+        contactAxisPoints = [];
+        contactAxisLimitMessage = null;
+        refreshContactAxis();
+      },
+      onSwapSides: () => {
+        if (!contactAxisActive) return;
+        contactAxisSides = contactAxisSides.zsu === "left"
+          ? { zsu: "right", rf: "left" }
+          : { zsu: "left", rf: "right" };
+        refreshContactAxis();
+      },
+      onConfirm: () => confirmContactAxis(false),
+      onDefault: () => confirmContactAxis(true),
+      onCollapseChange: () => { if (contactAxisActive) fitContactAxisZones(contactAxisModel().zones); },
+    });
+    return contactAxisUi;
+  }
+
+  function confirmContactAxis(useDefault) {
+    if (!contactAxisActive || !contactAxisSetup) return null;
+    const setup = { ...contactAxisSetup };
+    if (!useDefault) {
+      const model = contactAxisModel();
+      if (model.confirmDisabled) return null;
+      setup.contactAxis = contactAxisPoints.map((p) => ({ lat: p.lat, lon: p.lon }));
+      setup.axisSides = { zsu: contactAxisSides.zsu, rf: contactAxisSides.rf };
+    } else {
+      delete setup.contactAxis;
+      delete setup.axisSides;
+    }
+    closeContactAxisStep();
+    const built = buildSandboxScenarioWithPersonnel(setup);
+    if (!built || !Array.isArray(built.units)) return null;
+    return openPoligonDeployment(built);
+  }
+
+  function openContactAxisStep(setup, built) {
+    closeContactAxisStep();
+    closePoligonDeployment();
+    contactAxisActive = true;
+    contactAxisSetup = setup && typeof setup === "object" ? { ...setup } : {};
+    contactAxisBuilt = built || null;
+    contactAxisPoints = [];
+    const sides = contactAxisSetup.axisSides;
+    if (sides && (sides.zsu === "left" || sides.zsu === "right")) {
+      contactAxisSides = { zsu: sides.zsu, rf: sides.zsu === "left" ? "right" : "left" };
+    } else {
+      contactAxisSides = { zsu: "left", rf: "right" };
+    }
+
+    const playerSide = built?.playerSide || contactAxisSetup.playerSide || built?.setup?.playerSide || "zsu";
+    for (const k of Object.keys(state)) {
+      if (k === "rng") continue;
+      delete state[k];
+    }
+    state.mode = "poligon";
+    state.scenarioName = "Полигон";
+    state.contactAxisActive = true;
+    state.turn = 0;
+    state.playerSide = playerSide;
+    state.activeSide = playerSide;
+    state.units = [];
+    state.selectedUnitId = null;
+    state.fowEnabled = true;
+    state.fusedContacts = [];
+    state.sensorEvents = [];
+    state.intelView = null;
+    state.intelVisibleEnemyIds = [];
+    state.pendingAction = null;
+    state.sheetExpanded = false;
+    state.phaseLabel = "Выбор поля боя";
+    state.log = [{ time: built?.clock || "11:00", kind: "система", text: "Выбор поля боя: нарисуйте ось соприкосновения или оставьте ось по умолчанию." }];
+
+    setPrompt(null);
+    closePreTurnSummary();
+    if (radial.isOpen()) radial.close();
+    hideStackPicker();
+    hideMapInfo();
+    setDrawer(null);
+    try { closeAar(); } catch (_) { /* окно разбора необязательно */ }
+    mapLayer.setLosRay(null);
+    clearTurnSummary();
+    invalidateCombatStatusCache();
+    if (typeof document !== "undefined" && document.body) document.body.classList.add("contact-axis-active");
+
+    const ui = ensureContactAxisUi();
+    const model = contactAxisModel();
+    ui.open(model);
+    if (typeof mapLayer.setContactAxisOverlay === "function") {
+      mapLayer.setContactAxisOverlay({ points: [], zones: { zsu: null, rf: null }, sideProfiles: (built && built.sideProfiles) || STRUCTURES_DATA.sideProfiles });
+    }
+    const loc = built?.location?.center;
+    if (loc && typeof mapLayer.centerOn === "function") mapLayer.centerOn(loc.lat, loc.lon);
+    renderAll();
+    showFlash("Выбор поля боя: коснитесь карты, чтобы поставить точки оси");
     return state;
   }
 
@@ -4955,10 +5254,14 @@ export function initMgrsHud() {
     }
     if (!built || !Array.isArray(built.units)) return null;
     if (opts && opts.skipDeployment === true) {
+      closeContactAxisStep();
       closePoligonDeployment();
       return commitPoligonBattleState(built);
     }
     if (built.setup) {
+      if (!(opts && opts.skipAxis === true)) {
+        return openContactAxisStep(built.setup, built);
+      }
       return openPoligonDeployment(built);
     }
     return commitPoligonBattleState(built);
@@ -5337,6 +5640,14 @@ export function initMgrsHud() {
     quickBattle: quickBattleModal,
     poligon: poligonModal,
     loadPoligonScenario,
+    contactAxis: {
+      isActive: () => contactAxisActive,
+      isCollapsed: () => Boolean(contactAxisUi && contactAxisUi.isCollapsed()),
+      getPoints: () => contactAxisPoints.map((p) => ({ lat: p.lat, lon: p.lon })),
+      getSides: () => ({ ...contactAxisSides }),
+      getModel: () => contactAxisModel(),
+      getOverlay: () => (typeof mapLayer.getContactAxisOverlay === "function" ? mapLayer.getContactAxisOverlay() : null),
+    },
     deployment: {
       isActive: () => Boolean(deploymentPhase),
       isCollapsed: () => Boolean(deploymentUi && deploymentUi.isCollapsed()),

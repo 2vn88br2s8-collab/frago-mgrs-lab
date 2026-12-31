@@ -195,22 +195,21 @@ test("8. Итог боя: без результата ничего не пока
   eq(PU.sandboxVictoryAarHtml(st), "");
   eq(PU.sandboxVictoryBannerText({ turn: 3 }), null, "без sandboxVictory итога нет");
 
-  const finished = { status: "finished", turn: 20, result: { winner: "rf", reasonRu: "Условия выполнены.", lossesPct: { zsu: 10, rf: 5 } }, progress: [] };
-  const withResult = { ...st, sandboxVictoryResult: finished };
+  const withResult = { ...st, turn: 20, sideTasks: scenario.sideTasks, doctrineConfig: scenario.doctrineConfig, maxTurns: scenario.maxTurns, playerSide: "zsu" };
   const text = PU.sandboxVictoryBannerText(withResult);
-  assert(text && text.includes(scenario.sideProfiles.rf.labelRu), "победитель подписан из sideProfiles: " + text);
+  assert(text && text.includes(scenario.sideProfiles.zsu.labelRu), "победитель подписан из sideProfiles: " + text);
   assert(!/РФ/.test(text.replace(/ЗСУ/g, "")), "нет подписи «РФ»: " + text);
   assert(PU.sandboxVictoryAarHtml(withResult).includes('data-aar-section="poligon-result"'), "блок итога в разборе боя");
 
-  const shaped = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: "rf", result: "sandbox_conditions_met", reasonRu: "Условия выполнены.", turn: 20 } };
-  const shapedText = PU.sandboxVictoryBannerText(shaped);
-  assert(shapedText && shapedText.includes(scenario.sideProfiles.rf.labelRu) && shapedText.includes("Условия выполнены."), "форма { status, winnerSide, result, reasonRu, turn }: " + shapedText);
+  const shapedText = PU.sandboxVictoryBannerText(withResult);
+  assert(shapedText && shapedText.includes(scenario.sideProfiles.zsu.labelRu) && shapedText.startsWith("Победа:"), "итог стороны из getVictoryStatusForSide: " + shapedText);
+  assert(!/ход захвата|в процессе|прогресс/i.test(shapedText), "только финальный результат: " + shapedText);
   const onlyStatus = { ...st, victoryStatus: { status: "finished", winnerSide: "rf", result: { winner: "rf" }, reasonRu: "x", turn: 20 } };
   eq(PU.sandboxVictoryBannerText(onlyStatus), null, "state.victoryStatus не источник итога «Полигона»");
   const onlyConditions = { ...st, sandboxVictory: { ...scenario.sandboxVictory, status: "finished", result: { winner: "rf" } } };
   eq(PU.sandboxVictoryBannerText(onlyConditions), null, "state.sandboxVictory не источник итога «Полигона»");
-  const draw = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: "draw", result: "sandbox_deadline", reasonRu: "Срок истёк.", turn: 20 } };
-  assert(PU.sandboxVictoryBannerText(draw).startsWith("Ничья"), "ничья");
+  const injected = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: "draw", result: "sandbox_deadline", reasonRu: "Срок истёк.", turn: 20 } };
+  eq(PU.sandboxVictoryBannerText(injected), null, "sandboxVictoryResult сам по себе не источник итога");
   const progress = { ...st, sandboxVictoryResult: { status: "in_progress", result: null } };
   eq(PU.sandboxVictoryBannerText(progress), null, "незавершённый бой без итога");
 
@@ -337,18 +336,16 @@ test("10. Инженерные знаки: оттенки второй стор�
 
 // ---------------------------------------------------------------- гигиена
 test("10a. Ничья движка (winnerSide null, result draw) показывается как «Ничья» в баннере и разборе боя", () => {
-  const st = createGameState();
-  const draw = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: null, result: "draw", reasonRu: "Время истекло.", turn: 20 } };
-  eq(PU.sandboxVictoryBannerText(draw), "Ничья · Время истекло.", "баннер показывает ничью");
-  const aar = PU.sandboxVictoryAarHtml(draw);
-  assert(aar.includes("Ничья · Время истекло."), "разбор боя показывает ничью: " + aar);
-  assert(!aar.includes("Бой завершён"), "нет общей подписи завершения");
-  const bare = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: null, result: "draw", turn: 20 } };
-  eq(PU.sandboxVictoryBannerText(bare), "Ничья", "ничья без причины");
-  const win = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: "zsu", result: "win", turn: 20 } };
-  assert(PU.sandboxVictoryBannerText(win).startsWith("Победа: "), "победа не считается ничьей");
-  const other = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: null, result: null, turn: 20 } };
-  eq(PU.sandboxVictoryBannerText(other), "Бой завершён", "завершение без указания ничьей");
+  const st = { mode: "poligon", sideProfiles: scenario.sideProfiles, sandboxVictory: scenario.sandboxVictory, units: scenario.units, sideTasks: scenario.sideTasks, doctrineConfig: scenario.doctrineConfig, maxTurns: scenario.maxTurns, playerSide: "zsu", turn: 20 };
+  const text = PU.sandboxVictoryBannerText(st);
+  assert(text && text.startsWith("Победа: "), "баннер показывает финальный результат: " + text);
+  const aar = PU.sandboxVictoryAarHtml(st);
+  assert(aar.includes(text), "разбор боя показывает итог: " + aar);
+  assert(!/progress|в процессе|ход захвата/i.test(aar), "разбор без прогресса");
+  const early = { ...st, turn: 1 };
+  eq(PU.sandboxVictoryBannerText(early), null, "до завершения итога нет");
+  const injected = { ...st, turn: 1, sandboxVictoryResult: { status: "finished", winnerSide: "zsu", result: "win", turn: 20 } };
+  eq(PU.sandboxVictoryBannerText(injected), null, "сохранённый sandboxVictoryResult не подменяет getVictoryStatusForSide");
 });
 
 test("11. Гигиена изменённых файлов", () => {

@@ -1,0 +1,174 @@
+/* ui/contact_axis_ui.css — шаг «Выбор поля боя» «Полигона»: ось соприкосновения. */
+
+.axis-panel,
+.axis-bar {
+  --axis-bg: rgba(14, 19, 27, 0.88);
+  --axis-surface: rgba(28, 35, 45, 0.92);
+  --axis-surface-hi: rgba(38, 49, 64, 0.96);
+  --axis-border: #2a3544;
+  --axis-border-strong: #3c4b60;
+  --axis-text: #e6edf3;
+  --axis-muted: #9aa7b5;
+  --axis-accent: #38bdf8;
+  --axis-warn: #f5b942;
+  --axis-warn-bg: rgba(245, 185, 66, 0.16);
+  --axis-danger: #f0524f;
+  --axis-danger-bg: rgba(240, 82, 79, 0.16);
+
+  box-sizing: border-box;
+  color: var(--axis-text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.35;
+  background: var(--axis-bg);
+  border: 1px solid var(--axis-border-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.axis-panel *,
+.axis-panel *::before,
+.axis-panel *::after,
+.axis-bar *,
+.axis-bar *::before,
+.axis-bar *::after { box-sizing: border-box; }
+
+.axis-panel[hidden],
+.axis-bar[hidden] { display: none !important; }
+
+.axis-panel {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: max(8px, env(safe-area-inset-bottom));
+  z-index: 63;
+  max-height: 46dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.axis-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--axis-border);
+}
+
+.axis-title { margin: 0; font-size: 15px; font-weight: 700; }
+.axis-subtitle { margin: 2px 0 0; font-size: 11.5px; color: var(--axis-muted); }
+
+.axis-collapse-btn,
+.axis-btn,
+.axis-bar-btn {
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--axis-border-strong);
+  border-radius: 10px;
+  background: var(--axis-surface);
+  color: var(--axis-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.axis-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.axis-hint { margin: 0; font-size: 12px; color: var(--axis-muted); }
+.axis-length { margin: 0; font-size: 13px; font-weight: 700; }
+.axis-sides { margin: 0; font-size: 12px; color: #cbd5e1; }
+
+.axis-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.axis-msg {
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid var(--axis-border);
+}
+.axis-msg.warn { background: var(--axis-warn-bg); border-color: rgba(245, 185, 66, 0.45); color: #fde68a; }
+.axis-msg.error { background: var(--axis-danger-bg); border-color: rgba(240, 82, 79, 0.5); color: #fecaca; }
+
+.axis-footer {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border-top: 1px solid var(--axis-border);
+  display: grid;
+  grid-template-columns: 1fr 1.3fr;
+  gap: 8px;
+}
+
+.axis-btn.primary,
+.axis-bar-btn.primary {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.22);
+  color: #e0f2fe;
+  font-weight: 700;
+}
+.axis-btn:disabled { opacity: 0.45; cursor: default; }
+
+.axis-bar {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: max(8px, env(safe-area-inset-bottom));
+  z-index: 63;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-radius: 12px;
+}
+.axis-bar-title { font-size: 13px; font-weight: 700; }
+.axis-bar-actions { display: flex; gap: 6px; }
+
+body.contact-axis-active .tt-unit-sheet,
+body.contact-axis-active #ttEndTurnBtn,
+body.contact-axis-active [data-tt="endBtn"],
+body.contact-axis-active .tt-unit-cycler {
+  display: none !important;
+}
+
+@media (min-width: 900px) {
+  .axis-panel {
+    left: 16px;
+    top: 76px;
+    right: auto;
+    bottom: auto;
+    width: 356px;
+    max-height: calc(100dvh - 96px);
+  }
+  .axis-bar {
+    left: 16px;
+    top: 76px;
+    right: auto;
+    bottom: auto;
+    width: auto;
+    max-width: 460px;
+  }
+}

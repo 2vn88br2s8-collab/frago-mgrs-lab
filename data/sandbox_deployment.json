@@ -8,11 +8,20 @@
     "rationaleRu": "Каждая сторона ставит первую линию в 3 км от оси линии соприкосновения: между первыми линиями около 6 км, на первом ходу нет огневого контакта и остаётся место для выдвижения и разведки."
   },
   "zone": {
-    "depthM": 3000,
+    "depthM": 15000,
+    "rearBaseFactor": 2,
+    "maxAxisLengthM": 10000,
     "halfWidthM": 2500,
     "toleranceM": 1,
     "tag": "допущение",
-    "rationaleRu": "Зона развёртывания стороны — полоса от её первой линии на 3 км в тыл (предельная глубина батальона) и по 2,5 км влево и вправо от центра (ширина 5 км — предельный фронт батальона)."
+    "sources": {
+      "depthM": "user requirement",
+      "rearBaseFactor": "user requirement",
+      "maxAxisLengthM": "user requirement",
+      "halfWidthM": "допущение",
+      "toleranceM": "допущение"
+    },
+    "rationaleRu": "Зона развёртывания стороны — трапеция: передний край повторяет ось длиной не более 10 км, тыльное основание — прямой отрезок вдвое длиннее переднего края на глубине 15 км от него по нормали в середине оси. Для стандартной оси передний край остаётся шириной 5 км (по 2,5 км влево и вправо)."
   },
   "norms": {
     "squad": {
@@ -156,5 +165,31 @@
     "assault",
     "ad_hoc_assault",
     "armor"
-  ]
+  ],
+  "strongpoints": {
+    "platoonMarginM": 120,
+    "companyMarginM": 150,
+    "cpMarginM": 120,
+    "tag": "допущение",
+    "rationaleRu": "Запас вокруг позиций отделений взвода (ВОП) и границ РОП / КСП роты для построения полигона опорного пункта по фактическому развёртыванию."
+  },
+  "attackerObjectives": {
+    "inflateM": 300,
+    "blurMinM": 0,
+    "blurMaxM": 800,
+    "resampleSpacingM": 300,
+    "smoothingIterations": 0,
+    "streamKey": "attacker_objective_blur",
+    "label": "AO",
+    "source": "user requirement",
+    "sources": {
+      "inflateM": "user requirement",
+      "blurMinM": "user requirement",
+      "blurMaxM": "user requirement",
+      "label": "user requirement",
+      "resampleSpacingM": "допущение",
+      "smoothingIterations": "допущение"
+    },
+    "rationaleRu": "Наступающий видит единый контур всего батальона обороны: выпуклая оболочка всех ВОП, РОП и КСП расширяется на 300 м, периметр делится на участки около 300 м, затем каждая вершина сдвигается наружу ещё на 0–800 м по отдельному детерминированному потоку ГПСЧ. Без сглаживания после разбивки."
+  }
 }

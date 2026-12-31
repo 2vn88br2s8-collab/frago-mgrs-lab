@@ -22,7 +22,22 @@ import {
 import { createMdmpPlan, MDMP_POSTURES } from "./mdmp_campaign.js";
 import { buildDoctrineBattleConfig, createAoCircle } from "./victory.js";
 import { addBattery, createFireSupportState } from "./fire_support.js";
-import { applyDeploymentToScenario, defaultDistanceFromContactAxisM, SANDBOX_DEPLOYMENT_DATA, deploymentLatLon, deploymentZone, deploymentFrame, toLocal } from "./sandbox_deployment.js";
+import {
+  applyDeploymentToScenario,
+  defaultDistanceFromContactAxisM,
+  SANDBOX_DEPLOYMENT_DATA,
+  deploymentLatLon,
+  deploymentZone,
+  deploymentFrame,
+  deploymentStripPolygon,
+  toLocal,
+  validateContactAxis,
+  normalizeAxisSides,
+  assignStrongpointObjectives,
+  copyDeploymentZoneLinesToTasks,
+  assertDeploymentAxisLength,
+  getAttackerObjectives,
+} from "./sandbox_deployment.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
 import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
@@ -1888,6 +1903,15 @@ export function validateSandboxSetup(setup) {
   for (const l of setup.lines || []) {
     if (!l || typeof l.id !== "string" || !Array.isArray(l.points) || l.points.length < 2) errors.push("Рубеж: нужны id и не менее двух точек.");
   }
+  if (setup.axisSides !== undefined && setup.axisSides !== null) {
+    if (!normalizeAxisSides(setup.axisSides)) errors.push("axisSides: ожидаются противоположные left/right для zsu и rf.");
+  }
+  if (setup.contactAxis !== undefined && setup.contactAxis !== null) {
+    const axisCheck = validateContactAxis(setup.contactAxis, { axisSides: setup.axisSides });
+    if (!axisCheck.ok) {
+      for (const e of axisCheck.errors) errors.push(e.reasonRu);
+    }
+  }
   return { ok: errors.length === 0, errors };
 }
 
@@ -1896,6 +1920,14 @@ export function normalizeSandboxSetup(setup) {
   s.schema = SANDBOX_SETUP_SCHEMA;
   s.mode = SANDBOX_MODE;
   if (Number.isFinite(s.seed)) s.seed = Math.floor(s.seed);
+  if (s.axisSides !== undefined && s.axisSides !== null) {
+    const mapped = normalizeAxisSides(s.axisSides);
+    if (mapped) {
+      s.axisSides = mapped;
+      if (s.sides?.[mapped.left]) s.sides[mapped.left].deploySide = "left";
+      if (s.sides?.[mapped.right]) s.sides[mapped.right].deploySide = "right";
+    }
+  }
   for (const side of SANDBOX_SIDE_IDS) {
     if (s.sides?.[side] && !Number.isFinite(s.sides[side].distanceFromContactAxisM)) {
       s.sides[side].distanceFromContactAxisM = defaultDistanceFromContactAxisM();
@@ -1934,7 +1966,7 @@ export function deserializeSandboxSetup(json) {
   return normalizeSandboxSetup(parsed);
 }
 
-function resolveSandboxLocation(loc) {
+function resolveSandboxLocation(loc, contactAxis = null) {
   let center;
   let axis;
   let layout = null;
@@ -1962,9 +1994,31 @@ function resolveSandboxLocation(loc) {
     nameRu = sec.nameRu;
     aoRadiusM = sec.aoRadiusM;
   }
+  let resolvedAxisPoints = null;
+  let resolvedAxisLengthM = null;
+  if (Array.isArray(contactAxis) && contactAxis.length >= 2) {
+    const ac = validateContactAxis(contactAxis);
+    if (ac.ok && ac.midpoint) {
+      center = describePosition({ lat: ac.midpoint.lat, lon: ac.midpoint.lon });
+      axis = ac.midpoint.axisBearingDeg;
+      resolvedAxisPoints = ac.points;
+      resolvedAxisLengthM = ac.lengthM;
+      aoRadiusM = Math.max(aoRadiusM, Math.round(ac.lengthM / 2 + 3000));
+    }
+  }
   if (Number.isFinite(loc.axisBearingDeg)) axis = loc.axisBearingDeg;
   if (Number.isFinite(loc.aoRadiusM)) aoRadiusM = loc.aoRadiusM;
-  return { center, axisBearingDeg: normBearing(axis), layout, nameRu, aoRadiusM, aoProfile, mode: loc.mode };
+  return {
+    center,
+    axisBearingDeg: normBearing(axis),
+    layout,
+    nameRu,
+    aoRadiusM,
+    aoProfile,
+    mode: loc.mode,
+    contactAxis: resolvedAxisPoints,
+    contactAxisLengthM: resolvedAxisLengthM,
+  };
 }
 
 function offsetByBearing(anchor, bearingDeg, distM) {
@@ -2212,7 +2266,7 @@ export function buildSandboxScenario(setup, options = {}) {
   const cfg = normalizeSandboxSetup(setup);
   const seed = cfg.seed;
   const factory = resolvePersonnelFactory(options.personnelFactory);
-  const loc = resolveSandboxLocation(cfg.location);
+  const loc = resolveSandboxLocation(cfg.location, cfg.contactAxis);
   const axis = loc.axisBearingDeg;
   const dist = SANDBOX_START_DISTANCES[cfg.startDistance];
 
@@ -2349,6 +2403,7 @@ export function buildSandboxScenario(setup, options = {}) {
       nameRu: loc.nameRu,
       center: { lat: r6(loc.center.lat), lon: r6(loc.center.lon), mgrs: loc.center.mgrs },
       axisBearingDeg: r1(axis),
+      ...(loc.contactAxis ? { contactAxis: clone(loc.contactAxis), contactAxisLengthM: loc.contactAxisLengthM } : {}),
       aoRadiusM: ao.radiusM,
       aoProfile: null,
       soilType: soil.soilType,
@@ -2392,7 +2447,7 @@ export function buildSandboxScenario(setup, options = {}) {
   for (const side of SANDBOX_SIDE_IDS) {
     scenarioDraft.batteries.push(...buildSideBatteries(side, scenarioDraft.units.filter((u) => u.side === side), anchors[side]));
   }
-  assignDeploymentObjectives(scenarioDraft, taskCombo);
+  assignStrongpointObjectives(scenarioDraft);
   return scenarioDraft;
 }
 
@@ -2405,13 +2460,40 @@ export function applySandboxScenarioToState(state, scenario) {
   if (!scenario || scenario.schema !== SANDBOX_SCENARIO_SCHEMA) {
     throw new TypeError("applySandboxScenarioToState: ожидается сценарий " + SANDBOX_SCENARIO_SCHEMA + ".");
   }
+  assertDeploymentAxisLength(scenario);
   state.mode = SANDBOX_MODE;
   state.sideProfiles = clone(scenario.sideProfiles);
   state.controllers = clone(scenario.controllers);
   state.sideTasks = clone(scenario.sideTasks);
+  copyDeploymentZoneLinesToTasks(scenario, state.sideTasks);
+  // Минимальный открытый сценарий: типы задач и только один размытый AO наступающего.
+  // Без опорных пунктов, линий зон обороны и условий победы.
+  const coarseObjectives = {};
+  for (const side of ["zsu", "rf"]) {
+    const t = state.sideTasks?.[side];
+    const enemy = side === "zsu" ? "rf" : "zsu";
+    if (t?.type !== "attack" || state.sideTasks?.[enemy]?.type !== "defense") continue;
+    const ao = getAttackerObjectives(scenario, side)[0];
+    if (!ao) continue;
+    const point = (p) => ({ lat: p.lat, lon: p.lon, ...(p.mgrs !== undefined ? { mgrs: p.mgrs } : {}) });
+    coarseObjectives[side] = [{
+      id: ao.id,
+      number: ao.number,
+      labelRu: ao.labelRu,
+      labelUk: ao.labelUk,
+      polygon: ao.polygon.map(point),
+      centre: point(ao.centre),
+      radiusM: ao.radiusM,
+    }];
+  }
+  state.scenario = {
+    sideTasks: Object.fromEntries(Object.entries(state.sideTasks || {}).map(([side, t]) => [side, { type: t?.type }])),
+    attackerObjectivesBySide: coarseObjectives,
+  };
   state.sandboxVictory = clone(scenario.sandboxVictory);
   state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
   state.sandboxSetup = clone(scenario.setup);
+  if (Array.isArray(scenario.location?.contactAxis)) state.contactAxis = clone(scenario.location.contactAxis);
   state.maxTurns = scenario.maxTurns;
   if (scenario.doctrineConfig) state.doctrineConfig = clone(scenario.doctrineConfig);
 
@@ -2476,6 +2558,15 @@ export {
   evaluateDeploymentNorms,
   setDeploymentLosProvider,
   getDeploymentLosStats,
+  validateContactAxis,
+  parseContactAxisPoint,
+  normalizeAxisSides,
+  deploymentStripPolygon,
+  buildSideStrongpoints,
+  assignStrongpointObjectives,
+  getAttackerObjectives,
+  getEnemyAxisDistanceM,
+  DEFAULT_TERRAIN_COVERAGE_BOUNDS,
 } from "./sandbox_deployment.js";
 
 /**
@@ -2501,21 +2592,16 @@ function defensiveAreaOf(scenario, side) {
   const depth = Math.min(O.defensiveAreaMaxDepthM, Math.max(O.defensiveAreaMinDepthM, rear - d0 + O.defensiveAreaRearMarginM));
   const front = d0 - O.defensiveAreaFrontMarginM;
   const back = d0 + depth;
-  const w = zone.halfWidthM;
-  const polygon = [
-    deploymentLatLon(scenario, side, -w, front),
-    deploymentLatLon(scenario, side, w, front),
-    deploymentLatLon(scenario, side, w, back),
-    deploymentLatLon(scenario, side, -w, back),
-  ];
-  const c = deploymentLatLon(scenario, side, 0, (front + back) / 2);
+  const strip = deploymentStripPolygon(scenario, side, front, back);
   return {
     id: "def_area_" + side,
     name: "Район обороны",
     shape: "polygon",
-    polygon,
-    center: c.mgrs,
-    radiusM: Math.round(Math.hypot(w, (back - front) / 2)),
+    polygon: strip.polygon,
+    frontLine: strip.frontLine,
+    rearLine: strip.rearLine,
+    center: strip.center.mgrs,
+    radiusM: strip.radiusM,
     ownerSide: side,
     kind: "defensive_area",
     frontDepthM: Math.round(front),

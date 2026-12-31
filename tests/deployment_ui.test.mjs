@@ -157,7 +157,10 @@ async function runViewport(label, width, height, shotName) {
     })()`);
     for (let i = 0; i < 60; i++) {
       await sleep(150);
-      if (await evalJs("Boolean(window.__MGRS_APP__.deployment?.isActive())")) break;
+      if (await evalJs("Boolean(window.__MGRS_APP__.contactAxis?.isActive())")) {
+      await evalJs("document.querySelector('[data-axis=default]')?.click()");
+    }
+    if (await evalJs("Boolean(window.__MGRS_APP__.deployment?.isActive())")) break;
     }
     await sleep(450);
 
