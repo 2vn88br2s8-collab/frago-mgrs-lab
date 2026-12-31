@@ -577,10 +577,9 @@ test("отказ зоны как danger close возвращает doctrine.requ
   const s = game();
   const near = [at(-40, -40), at(40, -40), at(40, 40), at(-40, 40)];
   const z = api.planFireZone(s, { side: "zsu", type: "zso", vertices: near, batteryIds: ["zsu_bty_1"] });
-  assert(!z.ok, "зона рядом со своим подразделением отклонена");
-  assert(z.doctrine && z.doctrine.requiresConfirmation === true, JSON.stringify(z.doctrine));
-  assert(z.doctrine.allowed === false && z.doctrine.zoneStatus === "danger_close", JSON.stringify(z.doctrine));
-  assert(typeof z.doctrine.reasonRu === "string" && z.reason === z.doctrine.reasonRu, "причина согласована с доктриной: " + z.reason);
+  assert(z.ok, z.reason);
+  assert(Array.isArray(z.proximityWarnings) && z.proximityWarnings.some((w) => w && w.code === "danger_close_warning"), JSON.stringify(z.proximityWarnings));
+  assert(z.needsConfirmation === true, JSON.stringify(z.needsConfirmation));
   const again = api.planFireZone(s, { side: "zsu", type: "zso", vertices: near, batteryIds: ["zsu_bty_1"], dangerCloseApproved: true });
   assert(again.ok, again.reason);
 });

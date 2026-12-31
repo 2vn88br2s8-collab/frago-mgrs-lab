@@ -1059,12 +1059,19 @@ export function planFireZone(state, request = {}) {
     return 0;
   };
   const fscmReasons = [];
+  const zoneProximityWarnings = new Map();
+  let zoneNeedsConfirmation = false;
   for (const p of zoneCheckPoints(zone)) {
     const chk = evaluateFireChecks(state, fs, side, p, request, FIRE_SUPPORT_ASSETS[getBattery(fs, batteryIds[0]).assetId], units, getBattery(fs, batteryIds[0]));
     if (!worstCheck || (chk.blocked && !worstCheck.blocked) || (chk.needsClearance && !worstCheck.blocked && !worstCheck.needsClearance)) worstCheck = chk;
     if (chk.fscm && (!fscmWorst || fscmRank(chk.fscm) > fscmRank(fscmWorst))) fscmWorst = chk.fscm;
     if (chk.doctrine && (!doctrineWorst || doctrineRank(chk.doctrine) > doctrineRank(doctrineWorst))) doctrineWorst = chk.doctrine;
     if (fscmRank(chk.fscm) > 0 && chk.fscm.reason && !fscmReasons.includes(chk.fscm.reason)) fscmReasons.push(chk.fscm.reason);
+    for (const w of proximityWarningList(chk.safety, request)) {
+      const prev = zoneProximityWarnings.get(w.unitId);
+      if (!prev || w.distanceM < prev.distanceM) zoneProximityWarnings.set(w.unitId, w);
+    }
+    if (chk.doctrine?.requiresConfirmation && (chk.doctrine?.zoneStatus === "danger_close" || chk.doctrine?.zoneStatus === "friendly_in_zone")) zoneNeedsConfirmation = true;
   }
   if (worstCheck && (worstCheck.blocked || worstCheck.needsClearance)) {
     delete fz.zones[zone.id];
@@ -1100,7 +1107,7 @@ export function planFireZone(state, request = {}) {
   });
   zone.fscm = fscmWorst ?? null;
   fz.links[zone.id] = { batteryIds: batteryIds.slice(), requesterUnitId: request.requesterUnitId ?? null, taiId: request.taiId ?? null, plannedTurn: state.turn ?? fz.turn };
-  return { ok: true, zoneId: zone.id, reasons, fscm: zone.fscm, batteryChecks, schedule: zone.lastTotSchedule ?? null, zone: clone(zone) };
+  return { ok: true, zoneId: zone.id, reasons, fscm: zone.fscm, batteryChecks, schedule: zone.lastTotSchedule ?? null, zone: clone(zone), proximityWarnings: [...zoneProximityWarnings.values()], needsConfirmation: zoneNeedsConfirmation };
 }
 
 /** triggerFireZone(state, zoneId, { side }) — команда на открытие огня зоны. */
