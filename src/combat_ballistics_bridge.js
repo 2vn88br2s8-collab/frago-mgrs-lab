@@ -11,6 +11,7 @@ import {
   applyVehicleHit,
   resolveBallisticShot,
   evaluateAtgmDefense,
+  isGuidedInFlight,
   evaluateWarheadImpact,
   normalizeWarheadType,
 } from "./vehicle_damage_ballistics.js";
@@ -166,8 +167,20 @@ export function resolveOvtWeaponProfile(weaponOrId, ammoType = null) {
     base = weapons[weaponOrId] || null;
   } else if (weaponOrId && typeof weaponOrId === "object") {
     id = weaponOrId.weaponId ?? weaponOrId.id ?? null;
-    const fromJson = id && weapons[id] ? weapons[id] : null;
-    base = fromJson ? { ...fromJson, ...weaponOrId } : { ...weaponOrId };
+    const fromJson = id && Object.hasOwn(weapons, id) ? weapons[id] : null;
+    if (fromJson) {
+      // Каталог data/ovt_combat_profiles.json главный; legacy-объект только дополняет отсутствующие поля.
+      base = { ...weaponOrId, ...fromJson };
+      const has = (k) => Object.hasOwn(fromJson, k);
+      // Связанные legacy-поля также не должны подменять характеристики каталога.
+      for (const group of [["guidance", "guided"], ["penetrationMm", "penetrationByRangeM"]]) {
+        if (group.some(has)) {
+          for (const k of group) if (!has(k)) delete base[k];
+        }
+      }
+    } else {
+      base = { ...weaponOrId };
+    }
   }
   if (!base) {
     base = { ...weapons.ak74 };
@@ -468,16 +481,24 @@ export function resolveAntiVehicleEngagementShot(params = {}) {
   let defenseResult = null;
   let intercepted = false;
 
-  // 1. Защита от ПТУР / РПГ (soft-kill -> hard-kill)
-  const isAtgmOrRpg = weapon.kind === "anti_armor" || weapon.guided === true;
+  // 1. Защита от ПТУР / РПГ (soft-kill только против управляемых -> hard-kill КАЗ)
+  const guidedInFlight = isGuidedInFlight(weapon);
+  const isAtgmOrRpg = weapon.kind === "anti_armor" || guidedInFlight;
   if (isAtgmOrRpg && hitRollPassed !== false) {
     const threat = {
-      type: weapon.guided ? "atgm" : "rpg",
-      guidance: weapon.guidance ?? (weapon.guided ? "saclos_ir" : "manual"),
+      type: guidedInFlight ? "atgm" : "rpg",
+      guidance: weapon.guidance == null ? "unguided" : weapon.guidance,
       name: weapon.labelRu ?? weapon.weaponId ?? "ПТУР",
       topAttack,
       speedMps: weapon.speedMps ?? 200,
     };
+    if (aPt && tPt && (tPt.e !== aPt.e || tPt.n !== aPt.n)) {
+      const bearing = Math.atan2(aPt.e - tPt.e, aPt.n - tPt.n) * 180 / Math.PI;
+      threat.relativeAzimuthDeg = Math.abs((((bearing - heading) % 360) + 540) % 360 - 180);
+      threat.aspect = aspectInfo.aspect;
+    } else if (topAttack) {
+      threat.aspect = "top";
+    }
     defenseResult = evaluateAtgmDefense(ds, threat, { rng: forkRng(rng, "atgm-defense") });
     attachDamageMetadata(defenseResult.state, meta);
     syncUnitWithDamageState(targetUnit, defenseResult.state);
