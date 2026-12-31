@@ -233,16 +233,16 @@ runTest("4. Live validation API fires each required warning and rejects invalid 
   assert.equal(resSelf.ok, true);
   assert.ok(resSelf.warnings.some((w) => w.code === "self_intersection" && w.reasonRu), "self_intersection warning fired");
 
-  // 4d. Выход полосы за покрытие рельефа terrain_dem -> strip_out_of_coverage
-  const far0 = { lat: 48.20, lon: 37.30 };
-  const far1 = { lat: 48.26, lon: 37.30 };
+  // 4d. Выход полосы за границы театра боевых действий -> strip_out_of_coverage
+  const far0 = { lat: 43.70, lon: 37.30 };
+  const far1 = { lat: 43.76, lon: 37.30 };
   const resCov = validateContactAxis([far0, far1]);
   assert.equal(resCov.ok, true);
   assert.ok(resCov.warnings.some((w) => w.code === "strip_out_of_coverage" && w.side === "zsu" && w.reasonRu), "strip_out_of_coverage zsu fired");
   assert.ok(resCov.warnings.some((w) => w.code === "strip_out_of_coverage" && w.side === "rf" && w.reasonRu), "strip_out_of_coverage rf fired");
   for (const [side, displayName] of [["zsu", "ЗСУ (синие)"], ["rf", "ЗСУ (тёмно-синие)"]]) {
     const warning = resCov.warnings.find((w) => w.code === "strip_out_of_coverage" && w.side === side);
-    assert.equal(warning.reasonRu, "Полоса развёртывания стороны «" + displayName + "» выходит за границы покрытия карты/рельефа.");
+    assert.equal(warning.reasonRu, "Полоса развёртывания стороны «" + displayName + "» выходит за границы театра боевых действий.");
     assert.equal(/zsu|rf/i.test(warning.reasonRu), false, "warning does not print raw side id");
   }
 
