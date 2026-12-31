@@ -1,0 +1,420 @@
+/* ui/deployment_ui.css — Экран фазы развёртывания «Полигона» до хода 1.
+   Мобильный режим 390×844 (нижняя панель) и широкий экран 1280×800 (левая карточка). */
+
+.dep-panel,
+.dep-bar {
+  --dep-bg: rgba(14, 19, 27, 0.88);
+  --dep-surface: rgba(28, 35, 45, 0.92);
+  --dep-surface-hi: rgba(38, 49, 64, 0.96);
+  --dep-border: #2a3544;
+  --dep-border-strong: #3c4b60;
+  --dep-text: #e6edf3;
+  --dep-muted: #9aa7b5;
+  --dep-accent: #38bdf8;
+  --dep-accent-bg: rgba(56, 189, 248, 0.18);
+  --dep-ok: #3ecf8e;
+  --dep-ok-bg: rgba(62, 207, 142, 0.14);
+  --dep-warn: #f5b942;
+  --dep-warn-bg: rgba(245, 185, 66, 0.16);
+  --dep-danger: #f0524f;
+  --dep-danger-bg: rgba(240, 82, 79, 0.16);
+
+  box-sizing: border-box;
+  color: var(--dep-text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.35;
+  background: var(--dep-bg);
+  border: 1px solid var(--dep-border-strong);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.dep-panel *,
+.dep-panel *::before,
+.dep-panel *::after,
+.dep-bar *,
+.dep-bar *::before,
+.dep-bar *::after {
+  box-sizing: border-box;
+}
+
+.dep-panel[hidden],
+.dep-bar[hidden] {
+  display: none !important;
+}
+
+/* Мобильный режим: нижняя карточка, верхняя часть карты остаётся открытой для обзора и перетаскивания. */
+.dep-panel {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: max(8px, env(safe-area-inset-bottom));
+  z-index: 62;
+  max-height: 46dvh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.dep-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--dep-border);
+}
+
+.dep-title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.dep-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--dep-text);
+  letter-spacing: 0.01em;
+}
+
+.dep-subtitle {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--dep-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dep-collapse-btn {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--dep-border-strong);
+  border-radius: 10px;
+  background: var(--dep-surface);
+  color: var(--dep-text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dep-collapse-btn:hover,
+.dep-collapse-btn:focus-visible {
+  background: var(--dep-surface-hi);
+  border-color: var(--dep-accent);
+  outline: none;
+}
+
+.dep-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dep-section-title {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--dep-muted);
+}
+
+.dep-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dep-level-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--dep-border);
+}
+
+.dep-level-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dep-level-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--dep-text);
+}
+
+.dep-level-desc {
+  font-size: 11px;
+  color: var(--dep-muted);
+  text-align: right;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dep-tpl-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dep-tpl-btn {
+  min-height: 40px;
+  padding: 6px 8px;
+  border: 1px solid var(--dep-border-strong);
+  border-radius: 8px;
+  background: var(--dep-surface);
+  color: var(--dep-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dep-tpl-btn[aria-pressed="true"] {
+  border-color: var(--dep-accent);
+  background: var(--dep-accent-bg);
+  color: #e0f2fe;
+}
+
+.dep-tpl-btn:hover,
+.dep-tpl-btn:focus-visible {
+  border-color: var(--dep-accent);
+  outline: none;
+}
+
+.dep-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.dep-meta-card {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--dep-border);
+  min-width: 0;
+}
+
+.dep-meta-card span {
+  display: block;
+  font-size: 10.5px;
+  color: var(--dep-muted);
+}
+
+.dep-meta-card b {
+  display: block;
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--dep-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dep-hint {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--dep-muted);
+}
+
+.dep-status {
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid var(--dep-border);
+}
+
+.dep-status.ok {
+  background: var(--dep-ok-bg);
+  border-color: rgba(62, 207, 142, 0.4);
+  color: #a7f3d0;
+}
+
+.dep-status.warn {
+  background: var(--dep-warn-bg);
+  border-color: rgba(245, 185, 66, 0.45);
+  color: #fde68a;
+}
+
+.dep-status.error {
+  background: var(--dep-danger-bg);
+  border-color: rgba(240, 82, 79, 0.5);
+  color: #fecaca;
+}
+
+.dep-status-head {
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.dep-warn-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dep-warn-list li {
+  overflow-wrap: anywhere;
+}
+
+.dep-footer {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  border-top: 1px solid var(--dep-border);
+  display: flex;
+  gap: 8px;
+}
+
+.dep-start-btn {
+  flex: 1 1 auto;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid #38bdf8;
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.34), rgba(14, 116, 144, 0.42));
+  color: #f0f9ff;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dep-start-btn:hover,
+.dep-start-btn:focus-visible {
+  background: linear-gradient(180deg, rgba(56, 189, 248, 0.46), rgba(14, 116, 144, 0.56));
+  outline: none;
+}
+
+/* Свёрнутая полоска: не мешает перетаскивать отряды и панорамировать карту. */
+.dep-bar {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: max(8px, env(safe-area-inset-bottom));
+  z-index: 62;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-radius: 12px;
+  pointer-events: auto;
+}
+
+.dep-bar-info {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dep-bar-title {
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.dep-bar-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--dep-warn-bg);
+  color: #fde68a;
+  border: 1px solid rgba(245, 185, 66, 0.4);
+  white-space: nowrap;
+}
+
+.dep-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dep-bar-btn {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--dep-border-strong);
+  background: var(--dep-surface);
+  color: var(--dep-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.dep-bar-btn.primary {
+  border-color: var(--dep-accent);
+  background: var(--dep-accent-bg);
+  color: #e0f2fe;
+  font-weight: 700;
+}
+
+/* Во время фазы развёртывания скрываем нижнюю карточку отряда и кнопку «Конец хода»,
+   чтобы игрок не мог случайно завершить ход до нажатия «Начать бой». */
+body.deployment-active .tt-unit-sheet,
+body.deployment-active #ttEndTurnBtn,
+body.deployment-active [data-tt="endBtn"],
+body.deployment-active .tt-unit-cycler,
+body.deployment-active .order-chain-controls,
+body.deployment-active [data-ux="chainControls"] {
+  display: none !important;
+}
+
+/* Широкий экран 1280×800: плавающая карточка слева, вся правая часть карты свободна. */
+@media (min-width: 900px) {
+  .dep-panel {
+    left: 16px;
+    top: 76px;
+    right: auto;
+    bottom: auto;
+    width: 356px;
+    max-height: calc(100dvh - 96px);
+  }
+
+  .dep-bar {
+    left: 16px;
+    top: 76px;
+    right: auto;
+    bottom: auto;
+    width: auto;
+    max-width: 440px;
+  }
+}
