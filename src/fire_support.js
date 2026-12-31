@@ -14,6 +14,7 @@
 // Чистый ES-модуль без DOM. Состояние — обычный JSON. Случайность — только
 // детерминированный ГПСЧ ./rng.js, состояние которого хранится в state.rng.
 
+import DANGER_CLOSE_PARAMS from "../data/danger_close_params.json" with { type: "json" };
 import { createRng } from "./rng.js";
 import {
   toUtm, describePosition, utmToLatLon, latLonToUtm, utmToMgrs, latitudeBand,
@@ -221,9 +222,9 @@ const AMMO_ALIASES = {
 
 // Безопасные удаления от своих (метры; в wargamer-lab — в гексах ~100 м).
 export const SAFETY_DISTANCES_M = Object.freeze({
-  standard: Object.freeze({ protectedM: 300, openM: 500 }),
-  longRange: Object.freeze({ protectedM: 500, openM: 700 }),
-  longRangeThresholdM: 10000,
+  standard: Object.freeze({ protectedM: DANGER_CLOSE_PARAMS.safety.standard.protectedM, openM: DANGER_CLOSE_PARAMS.safety.standard.openM }),
+  longRange: Object.freeze({ protectedM: DANGER_CLOSE_PARAMS.safety.longRange.protectedM, openM: DANGER_CLOSE_PARAMS.safety.longRange.openM }),
+  longRangeThresholdM: DANGER_CLOSE_PARAMS.safety.longRangeThresholdM,
 });
 
 export const COUNTER_BATTERY = Object.freeze({ safeTurnsOnPosition: 2, warningTurn: 3, criticalTurn: 4 });

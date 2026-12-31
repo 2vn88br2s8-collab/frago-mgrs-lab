@@ -388,7 +388,8 @@ function evaluateFireChecks(state, fs, side, targetPoint, req, def, units, batte
     reasonRu: doctrineRaw.reasonRu ?? null,
   };
   if (!doctrine.allowed) {
-    if (doctrine.requiresConfirmation && dangerApproved) { /* подтверждено */ }
+    const dangerCloseStatus = doctrine.zoneStatus === "danger_close" || doctrine.zoneStatus === "friendly_in_zone";
+    if (doctrine.requiresConfirmation && dangerApproved && dangerCloseStatus) { /* подтверждено только для «опасно близко» */ }
     else if (doctrine.requiresConfirmation) { needsClearance = true; reasons.push(doctrine.reasonRu); }
     else { blocked = true; reasons.push(doctrine.reasonRu); }
   }
@@ -489,6 +490,55 @@ function pickBattery(fs, side, req) {
  *   firstSalvoTurn, safety: { dangerClose, units }, fscm, doctrine, batteryChecks, roundsPlanned,
  *   roundsAllowedThisTurn, dispersionRadiusM }.
  */
+
+function pointSegmentDistanceM(p, a, b) {
+  const vx = b.e - a.e, vy = b.n - a.n;
+  const len2 = vx * vx + vy * vy;
+  let t = len2 > 0 ? ((p.e - a.e) * vx + (p.n - a.n) * vy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.e - (a.e + t * vx), p.n - (a.n + t * vy));
+}
+
+function routePointsOf(unit) {
+  const route = unit?.route;
+  if (!route || typeof route !== "object") return [];
+  if (Array.isArray(route.points) && route.points.length) return route.points;
+  if (Array.isArray(route.maneuverRoute?.points) && route.maneuverRoute.points.length) return route.maneuverRoute.points;
+  if (Array.isArray(route.waypoints) && route.waypoints.length) return route.waypoints;
+  return [];
+}
+
+function routeDangerWarnings(state, fs, side, targetGrid, ringRadiusM) {
+  const warnings = [];
+  if (!targetGrid || !(ringRadiusM > 0)) return warnings;
+  for (const u of gameUnits(state)) {
+    if (!u || normalizeFireSide(u.side) !== side || u.alive === false) continue;
+    const pts = routePointsOf(u);
+    if (pts.length < 2) continue;
+    const grids = [];
+    for (const pt of pts) {
+      try { grids.push(toGrid(fs, pt?.position ?? pt)); } catch { grids.push(null); }
+    }
+    for (let i = 0; i < grids.length - 1; i++) {
+      if (!grids[i] || !grids[i + 1]) continue;
+      const d = pointSegmentDistanceM(targetGrid, grids[i], grids[i + 1]);
+      if (d <= ringRadiusM) {
+        const name = u.shortName || u.name || u.id;
+        warnings.push({
+          unitId: u.id,
+          unitName: name,
+          segmentIndex: i,
+          minDistanceM: r1(d),
+          ringRadiusM: r1(ringRadiusM),
+          kind: "route_crosses_danger_ring",
+          reasonRu: "Маршрут: «" + name + "» проходит через зону разрывов (" + Math.round(d) + " м от цели, кольцо " + Math.round(ringRadiusM) + " м).",
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
 export function previewFireMission(state, request = {}) {
   const fs = fsOf(state);
   const reasons = [];
@@ -571,6 +621,10 @@ export function previewFireMission(state, request = {}) {
     roundsPlanned: salvos * roundsPerSalvo,
     roundsAllowedThisTurn,
     throughput: tp,
+    routeWarnings: routeDangerWarnings(
+      state, fs, side, tg,
+      Math.max(cepM || 0, checks.safety?.safeDistProtectedM || 0),
+    ),
   };
 }
 

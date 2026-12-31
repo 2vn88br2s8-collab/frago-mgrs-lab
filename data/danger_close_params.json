@@ -1,0 +1,18 @@
+{
+  "schema": "frago-danger-close-params-v1",
+  "tag": "допущение",
+  "safety": {
+    "standard": { "protectedM": 300, "openM": 500 },
+    "longRange": { "protectedM": 500, "openM": 700 },
+    "longRangeThresholdM": 10000,
+    "source": "Перенесено из SAFETY_DISTANCES_M в src/fire_support.js (wargamer-lab, гексы ~100 м). Первичного норматива нет — допущение."
+  },
+  "doctrineConfirmation": {
+    "minFriendlyDistanceM": 150,
+    "source": "Прежний порог подтверждения доктрины в src/doctrine_roe_wra.js. Оставлен отдельно: это порог обязательного подтверждения, а 300/500 м — предупреждение о безопасном удалении. Первичного норматива нет — допущение."
+  },
+  "routeWarning": {
+    "ring": "safeDistProtectedM",
+    "source": "Предупреждение о маршруте использует кольцо безопасного удаления в укрытии из safety, но не меньше радиуса рассеивания. Допущение."
+  }
+}

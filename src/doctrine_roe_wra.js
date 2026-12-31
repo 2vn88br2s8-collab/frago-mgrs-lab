@@ -1,6 +1,7 @@
 // Доктрина, ROE (WCS), WRA, приоритеты целей и единый EMCON (Блок 4).
 // Чистый детерминированный ES-модуль без DOM и без Math.random. Входные объекты не изменяются.
 
+import DANGER_CLOSE_PARAMS from "../data/danger_close_params.json" with { type: "json" };
 import { createRng, DeterministicRng } from "./rng.js";
 
 export const DOCTRINE_VERSION = "1.0.0";
@@ -743,7 +744,7 @@ export function canFireSupportEngageZone(doctrine, targetZone, opts = {}) {
 
   const minSafeM = typeof zone.safetyDistanceM === "number"
     ? zone.safetyDistanceM
-    : (typeof opts.minFriendlyDistanceM === "number" ? opts.minFriendlyDistanceM : 150);
+    : (typeof opts.minFriendlyDistanceM === "number" ? opts.minFriendlyDistanceM : DANGER_CLOSE_PARAMS.doctrineConfirmation.minFriendlyDistanceM);
 
   if (zone.hasFriendlyInZone === true) {
     return {
