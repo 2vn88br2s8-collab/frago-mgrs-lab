@@ -51,14 +51,17 @@ for (const side of ["zsu", "rf"]) {
     const s = battle(side);
     const plan = planAiTurn(s, side, { view: { detectedEnemies: [], friendlyUnits: s.units.filter((u) => u.side === side) }, task: task("attack"), ao: null, objectives: [], useDefaultObjectives: false });
     const moving = plan.orders.filter((o) => goalOf(o));
-    assert(moving.length >= plan.orders.length * 0.8, "большинство получает маршрут: " + moving.length + "/" + plan.orders.length);
+    const holding = plan.orders.filter((o) => !goalOf(o));
+    assert(moving.length >= 1 && holding.length >= 1, "перекат и резерв: движутся " + moving.length + ", прикрытие/резерв " + holding.length);
     const center = at(0, 0);
     for (const o of moving) {
-      const d = distanceMeters(goalOf(o), center);
-      assert(d <= 320, "цель маршрута в районе, d=" + Math.round(d));
+      const u = s.units.find((x) => x.id === o.unitId);
+      const dBefore = distanceMeters(u.position, center);
+      const dGoal = distanceMeters(goalOf(o), center);
+      assert(dGoal < dBefore - 50, "скачок приближает к району, было " + Math.round(dBefore) + ", цель " + Math.round(dGoal));
     }
     const goals = new Set(moving.map((o) => { const g = goalOf(o); return Math.round(g.lat * 1e5) + ":" + Math.round(g.lon * 1e5); }));
-    assert(goals.size >= Math.min(6, moving.length), "места разнесены: " + goals.size);
+    assert(goals.size === moving.length, "цели скачков разнесены: " + goals.size + "/" + moving.length);
     assert(plan.orders.every((o) => !o.fireTargetId), "без контакта огня нет");
   });
 
@@ -135,7 +138,7 @@ test("приказы zsu применяются, когда controllers.zsu = ai
   const plan = planAiTurn(s, "zsu", { view: { detectedEnemies: [], friendlyUnits: s.units.filter((u) => u.side === "zsu") }, task: task("attack") });
   const res = applyAiOrders(s, plan);
   assert(res.applied.length === 4, JSON.stringify(res.skipped));
-  assert(s.units.filter((u) => u.side === "zsu" && u.route).length === 4, "маршруты записаны");
+  assert(s.units.filter((u) => u.side === "zsu" && u.route).length >= 1, "маршрут переката записан");
   const s2 = battle("zsu", 4);
   s2.playerSide = "zsu";
   const plain = planAiTurn(s2, "zsu", { ao: null, objectives: [], useDefaultObjectives: false });
@@ -196,7 +199,8 @@ test("места устойчивы после потери одного отр�
     if (!goals.has(o.unitId)) continue;
     const u = s.units.find((x) => x.id === o.unitId);
     assert(JSON.stringify(u.aiTaskSlot) === slots.get(o.unitId), "место сохранено " + o.unitId);
-    assert(goalOf(o) && distanceMeters(goalOf(o), goals.get(o.unitId)) < 1, "цель маршрута прежняя " + o.unitId);
+    const prevG = goals.get(o.unitId);
+    if (prevG) assert(goalOf(o) && distanceMeters(goalOf(o), prevG) < 1, "цель маршрута прежняя " + o.unitId);
   }
   assert(plan2.orders.length === 9);
 });
@@ -207,7 +211,7 @@ test("после контакта наступающий не останавли
   const contact = { id: "C-2", contactId: "C-2", contactLevel: "detected", position: at(0, 0) };
   const plan = planAiTurn(s, "rf", { view: { detectedEnemies: [contact], friendlyUnits: own }, task: task("attack") });
   const moving = plan.orders.filter((o) => goalOf(o));
-  assert(moving.length === 6, "все продолжают выдвижение");
+  assert(moving.length >= 1, "штурмовые подразделения продолжают выдвижение: " + moving.length);
   assert(moving.every((o) => o.maneuverMode !== "contact"), "нет режима с остановкой при контакте");
 });
 
@@ -219,12 +223,12 @@ test("обеспечение обороны остаётся в районе и 
   s.controllers = { zsu: "ai", rf: "ai" };
   const opts = () => ({ view: { detectedEnemies: [], friendlyUnits: own }, task: task("defense") });
   const plan = planAiTurn(s, "zsu", opts());
-  const g1 = goalOf(plan.orders.find((o) => o.unitId === own[0].id));
-  assert(g1 && distanceMeters(g1, at(0, 0)) <= 300, "место обеспечения внутри района");
+  const o1 = plan.orders.find((o) => o.unitId === own[0].id);
+  assert(o1 && o1.role === "support_rear" && !goalOf(o1), "обеспечение обороны удерживает занятую позицию в тылу");
   applyAiOrders(s, plan);
   for (const u of own.slice(1)) u.position = at(0, 200);
-  const g2 = goalOf(planAiTurn(s, "zsu", opts()).orders.find((o) => o.unitId === own[0].id));
-  assert(g2 && distanceMeters(g1, g2) < 1, "место обеспечения не сместилось");
+  const o2 = planAiTurn(s, "zsu", opts()).orders.find((o) => o.unitId === own[0].id);
+  assert(o2 && o2.role === "support_rear" && !goalOf(o2), "обеспечение обороны не смещается вслед за перемещением других");
 });
 
 test("controllers: сторона под ИИ получает приказы и без задачи, сторона человека — нет; без controllers прежнее поведение", () => {

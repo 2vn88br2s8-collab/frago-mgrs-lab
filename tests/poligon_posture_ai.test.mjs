@@ -1,0 +1,252 @@
+// tests/poligon_posture_ai.test.mjs — Проверка тактического манёвра ИИ в «Полигоне» по типу задачи (оборона / наступление).
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { suite, test, assert, summarize } from "./harness.mjs";
+import * as Q from "../src/quick_battle.js";
+import * as PF from "../src/sandbox_personnel_factory.js";
+import * as D from "../src/sandbox_deployment.js";
+import * as TE from "../src/turn_engine.js";
+import * as FOW from "../src/fow_istar.js";
+import { planAiTurn } from "../src/ai_commander.js";
+import { distanceMeters, offsetMeters, describePosition } from "../src/mgrs.js";
+import { createSoldier } from "../src/soldier_model.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function centroidPos(units) {
+  const alive = units.filter((u) => u && u.alive !== false && u.position);
+  const lat = alive.reduce((a, u) => a + u.position.lat, 0) / alive.length;
+  const lon = alive.reduce((a, u) => a + u.position.lon, 0) / alive.length;
+  return { lat, lon };
+}
+
+function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
+  const setup = Q.createDefaultSandboxSetup({
+    seed,
+    sides: {
+      zsu: { control: "ai", task: { type: zsuTask } },
+      rf: { control: "ai", task: { type: rfTask } },
+    },
+  });
+  const sc = PF.buildSandboxScenarioWithPersonnel(setup);
+  const gs = TE.createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  Q.applySandboxScenarioToState(gs, sc);
+  const frameZ = D.deploymentFrame(sc, "zsu");
+  const frameR = D.deploymentFrame(sc, "rf");
+  const zoneZ = D.deploymentZone(sc, "zsu");
+  const zoneR = D.deploymentZone(sc, "rf");
+  const atkSide = zsuTask === "attack" ? "zsu" : "rf";
+  const defSide = zsuTask === "defense" ? "zsu" : "rf";
+  const atkFrame = atkSide === "zsu" ? frameZ : frameR;
+  const defFrame = defSide === "zsu" ? frameZ : frameR;
+  const defZone = defSide === "zsu" ? zoneZ : zoneR;
+
+  const history = [];
+  for (let t = 1; t <= turns; t++) {
+    const prevPos = new Map(gs.units.map((u) => [u.id, { ...u.position }]));
+    const rep = TE.resolveTurn(gs, { returnFire: true });
+    const zUnits = gs.units.filter((u) => u.side === "zsu" && u.alive !== false);
+    const rUnits = gs.units.filter((u) => u.side === "rf" && u.alive !== false);
+    const cZ = centroidPos(zUnits);
+    const cR = centroidPos(rUnits);
+    const movedZ = zUnits.filter((u) => distanceMeters(prevPos.get(u.id), u.position) > 1).length;
+    const movedR = rUnits.filter((u) => distanceMeters(prevPos.get(u.id), u.position) > 1).length;
+    const meanDistZ = zUnits.reduce((a, u) => a + distanceMeters(u.position, cR), 0) / zUnits.length;
+    const meanDistR = rUnits.reduce((a, u) => a + distanceMeters(u.position, cZ), 0) / rUnits.length;
+
+    const atkUnits = gs.units.filter((u) => u.side === atkSide && u.alive !== false);
+    const reconUs = atkUnits.filter((u) => u.structureRole === "recon" || u.role === "recon");
+    const mainUs = atkUnits.filter((u) => u.structureRole === "mechanized" && !u.id.includes("_mr3_"));
+    const resUs = atkUnits.filter((u) => u.id.includes("_mr3_") && u.structureRole === "mechanized");
+    const nonResManeuver = atkUnits.filter((u) =>
+      (u.structureRole === "mechanized" && !u.id.includes("_mr3_")) ||
+      u.structureRole === "fire_support" ||
+      u.structureRole === "antitank" ||
+      u.structureRole === "recon"
+    );
+    const nonResMoved = nonResManeuver.filter((u) => distanceMeters(prevPos.get(u.id), u.position) > 1).length;
+    const nonResMovedRatio = nonResMoved / Math.max(1, nonResManeuver.length);
+
+    const reconMinDepth = Math.min(...reconUs.map((u) => D.toLocal(atkFrame, u.position).depthM));
+    const mainMinDepth = Math.min(...mainUs.map((u) => D.toLocal(atkFrame, u.position).depthM));
+    const resMoved = resUs.filter((u) => distanceMeters(prevPos.get(u.id), u.position) > 1).length;
+
+    const defUnits = gs.units.filter((u) => u.side === defSide && u.alive !== false);
+    const defOutOfZone = defUnits.filter((u) => {
+      const l = D.toLocal(defFrame, u.position);
+      return l.depthM < defZone.frontDepthM - 5 || l.depthM > defZone.rearDepthM + 5 || Math.abs(l.acrossM) > defZone.halfWidthM + 5;
+    }).length;
+
+    const vAtk = FOW.buildIntelViewForSide(gs, atkSide, { turn: gs.turn });
+    const vDef = FOW.buildIntelViewForSide(gs, defSide, { turn: gs.turn });
+    const atkOrders = rep.aiPlansBySide?.[atkSide]?.orders || [];
+    const mainAssaulting = atkOrders.some((o) => o.role === "assault" && !o.unitId.includes("_mr3_"));
+
+    history.push({
+      turn: t,
+      movedZ,
+      movedR,
+      movedAtk: atkSide === "zsu" ? movedZ : movedR,
+      movedDef: defSide === "zsu" ? movedZ : movedR,
+      nonResMovedRatio,
+      meanDistZ: Math.round(meanDistZ),
+      meanDistR: Math.round(meanDistR),
+      fireContacts: (rep.engagements || []).length,
+      knownAtk: (vAtk.detectedEnemies || []).length,
+      knownDef: (vDef.detectedEnemies || []).length,
+      reconMinDepth: Math.round(reconMinDepth),
+      mainMinDepth: Math.round(mainMinDepth),
+      resMoved,
+      defOutOfZone,
+      mainAssaulting,
+      forts: (gs.engineering?.fortifications || []).length,
+      mines: (gs.engineering?.minefields || []).length,
+      wires: (gs.engineering?.obstacles || []).length,
+      atkPlan: rep.aiPlansBySide?.[atkSide] || null,
+      defPlan: rep.aiPlansBySide?.[defSide] || null,
+    });
+  }
+  return { gs, sc, history };
+}
+
+suite("poligon posture ai");
+
+const runA = runPoligonTurns("defense", "attack", 6, 20220224);
+const runB = runPoligonTurns("attack", "defense", 6, 20220224);
+
+test("1. Ход 1 при обеих расстановках задач: ноль огневых контактов", () => {
+  assert(runA.history[0].fireContacts === 0, "вариант A ход 1 контактов: " + runA.history[0].fireContacts);
+  assert(runB.history[0].fireContacts === 0, "вариант B ход 1 контактов: " + runB.history[0].fireContacts);
+});
+
+test("2. Смена задач (оборона/наступление) заметно меняет манёвр по ходам 1–5", () => {
+  const sumA_Z = runA.history.slice(0, 5).reduce((a, h) => a + h.movedZ, 0);
+  const sumA_R = runA.history.slice(0, 5).reduce((a, h) => a + h.movedR, 0);
+  const sumB_Z = runB.history.slice(0, 5).reduce((a, h) => a + h.movedZ, 0);
+  const sumB_R = runB.history.slice(0, 5).reduce((a, h) => a + h.movedR, 0);
+  assert(sumA_R >= 50 && sumA_Z === 0, "A (rf attack, zsu defense): moved R=" + sumA_R + ", Z=" + sumA_Z);
+  assert(sumB_Z >= 50 && sumB_R === 0, "B (zsu attack, rf defense): moved Z=" + sumB_Z + ", R=" + sumB_R);
+  assert(runA.history[0].meanDistR - runA.history[4].meanDistR >= 1200, "A сокращение дистанции: " + (runA.history[0].meanDistR - runA.history[4].meanDistR));
+  assert(runB.history[0].meanDistZ - runB.history[4].meanDistZ >= 1200, "B сокращение дистанции: " + (runB.history[0].meanDistZ - runB.history[4].meanDistZ));
+});
+
+test("3. Темп и перекат: >=40% маневренных подразделений (без резерва) движутся на каждом ходу до контакта; первый контакт не позже Т6", () => {
+  for (const [label, run] of [["A", runA], ["B", runB]]) {
+    const firstFire = run.history.find((h) => h.fireContacts > 0);
+    assert(firstFire && firstFire.turn >= 2 && firstFire.turn <= 6, label + ": первый огневой контакт на ходу " + (firstFire?.turn ?? "нет"));
+    for (const h of run.history) {
+      if (h.turn < firstFire.turn) {
+        assert(h.nonResMovedRatio >= 0.40, label + " T" + h.turn + ": доля движущихся маневренных без резерва " + Math.round(h.nonResMovedRatio * 100) + "% (<40%)");
+      }
+    }
+  }
+});
+
+test("4. Разведка наступающего впереди главных сил на Т1–Т2 и выдаёт Known-контакт до штурма главных сил", () => {
+  for (const [label, run] of [["A", runA], ["B", runB]]) {
+    for (const idx of [0, 1]) {
+      const h = run.history[idx];
+      assert(h.reconMinDepth < h.mainMinDepth - 200, label + " T" + h.turn + ": reconMin " + h.reconMinDepth + " vs mainMin " + h.mainMinDepth);
+    }
+    const firstKnown = run.history.find((h) => h.knownAtk > 0);
+    const firstAssault = run.history.find((h) => h.mainAssaulting);
+    assert(firstKnown && firstKnown.turn <= 6, label + ": разведка вскрыла Known-контакт на ходу " + (firstKnown?.turn ?? "нет"));
+    assert(!firstAssault || firstKnown.turn < firstAssault.turn, label + ": Known-контакт (T" + firstKnown?.turn + ") раньше штурма главных сил (T" + firstAssault?.turn + ")");
+  }
+});
+
+test("5. Обороняющийся остаётся в своей зоне до контакта, окапывается и ставит мины и проволоку", () => {
+  for (const [label, run] of [["A", runA], ["B", runB]]) {
+    for (const h of run.history) {
+      assert(h.defOutOfZone === 0, label + " T" + h.turn + ": вышли из зоны " + h.defOutOfZone);
+      if (h.knownDef === 0) assert(h.movedDef === 0, label + " T" + h.turn + ": оборона сдвинулась без контакта " + h.movedDef);
+    }
+    const h1 = run.history[0];
+    assert(h1.forts >= 10, label + ": начато окапывание (" + h1.forts + ")");
+    assert(h1.mines >= 1, label + ": установлены мины (" + h1.mines + ")");
+    assert(h1.wires >= 1, label + ": установлена проволока (" + h1.wires + ")");
+  }
+});
+
+test("6. Наступающий держит резерв (≥1 подразделение) в тылу до штурма и разносит цели скачков", () => {
+  for (const [label, run] of [["A", runA], ["B", runB]]) {
+    for (const h of run.history.slice(0, 5)) {
+      assert(h.resMoved === 0, label + " T" + h.turn + ": резерв двинулся до ближнего штурма (" + h.resMoved + ")");
+    }
+    const t2Orders = run.history[1].atkPlan.orders;
+    const advancing = t2Orders.filter((o) => o.role === "advance" || o.role === "supporting_effort");
+    const overwatch = t2Orders.filter((o) => o.role === "overwatch");
+    const reserve = t2Orders.filter((o) => o.role === "reserve");
+    assert(advancing.length >= 4, label + " T2: перекат вперёд " + advancing.length);
+    assert(overwatch.length >= 4, label + " T2: прикрытие переката " + overwatch.length);
+    assert(reserve.length >= 1, label + " T2: резерв " + reserve.length);
+    const goals = advancing.map((o) => o.waypoints?.[o.waypoints.length - 1]).filter(Boolean);
+    let minGap = Infinity;
+    for (let i = 0; i < goals.length; i++) {
+      for (let j = i + 1; j < goals.length; j++) {
+        const d = distanceMeters(goals[i], goals[j]);
+        if (d < minGap) minGap = d;
+      }
+    }
+    assert(minGap >= 40, label + " T2: минимальный интервал между целями " + Math.round(minGap) + " м");
+  }
+});
+
+test("7. Контратака второго эшелона обороны при прорыве и ввод резерва наступающего при штурме (только Known)", () => {
+  const ANCHOR = describePosition({ lat: 50.60385, lon: 30.19215 }).mgrs;
+  const at = (dx, dy) => offsetMeters(ANCHOR, dx, dy).mgrs;
+  const mkSq = (id, side, parentNodeId, pos) => ({
+    id, side, parentNodeId, role: "infantry", structureRole: "mechanized", position: pos,
+    soldiers: Array.from({ length: 6 }, (_, i) => createSoldier({ side, id: id + "_s" + i, seed: i + 1, position: pos })),
+  });
+  const units = [
+    mkSq("zsu_mr1_pl1_sq1", "zsu", "mr1_pl1", at(-600, -150)),
+    mkSq("zsu_mr1_pl1_sq2", "zsu", "mr1_pl1", at(-600, 0)),
+    mkSq("zsu_mr2_pl1_sq1", "zsu", "mr2_pl1", at(-600, 150)),
+    mkSq("zsu_mr3_pl1_sq1", "zsu", "mr3_pl1", at(-1100, -80)),
+    mkSq("zsu_mr3_pl1_sq2", "zsu", "mr3_pl1", at(-1100, 80)),
+    mkSq("rf_hidden", "rf", "mr1_pl1", at(-550, 0)),
+  ];
+  const st = TE.createGameState({ seed: 77, turn: 4, units, controllers: { zsu: "ai", rf: "ai" } });
+  const taskDef = { type: "defense", areaId: "obj_main", area: { id: "obj_main", name: "Район", center: at(0, 0), radiusM: 300 } };
+  const ownZ = st.units.filter((u) => u.side === "zsu");
+
+  const planNoIntel = planAiTurn(st, "zsu", { view: { detectedEnemies: [], friendlyUnits: ownZ }, task: taskDef });
+  assert(planNoIntel.orders.every((o) => o.role !== "counterattack"), "скрытый враг не вызывает контратаку");
+
+  const penContact = { id: "C-10", contactId: "C-10", contactLevel: "detected", position: at(-550, 0) };
+  const planPen = planAiTurn(st, "zsu", { view: { detectedEnemies: [penContact], friendlyUnits: ownZ }, task: taskDef });
+  const caOrders = planPen.orders.filter((o) => o.role === "counterattack");
+  const holdOrders = planPen.orders.filter((o) => o.role === "defend");
+  assert(caOrders.length === 2 && caOrders.every((o) => o.unitId.includes("_mr3_")), "контратакует только 2-й эшелон");
+  assert(holdOrders.length === 3, "1-й эшелон держит позиции");
+
+  st.units[0].suppression = 85;
+  const planWd = planAiTurn(st, "zsu", { view: { detectedEnemies: [penContact], friendlyUnits: st.units.filter((u) => u.side === "zsu") }, task: taskDef });
+  assert(planWd.orders.find((o) => o.unitId === "zsu_mr1_pl1_sq1").role === "withdraw", "подавленный отряд отходит по порогу JSON");
+  assert(planWd.orders.find((o) => o.unitId === "zsu_mr1_pl1_sq2").role === "defend", "неподавленный отряд держит позицию");
+
+  const taskAtk = { type: "attack", areaId: "obj_main", area: { id: "obj_main", name: "Район", center: at(0, 0), radiusM: 300 } };
+  const planAtkAssault = planAiTurn(st, "zsu", { view: { detectedEnemies: [penContact], friendlyUnits: ownZ }, task: taskAtk });
+  const mr3Atk = planAtkAssault.orders.filter((o) => o.unitId.includes("_mr3_"));
+  assert(mr3Atk.every((o) => o.role === "assault"), "при штурме резерв вводится в бой");
+});
+
+test("8. Данные ai_task_rules.json помечены «допущение» с обоснованием; без Math.random и запрещённых сокращений", () => {
+  const rules = JSON.parse(fs.readFileSync(path.join(ROOT, "data/ai_task_rules.json"), "utf8"));
+  assert(rules.tag === "допущение" && typeof rules.rationaleRu === "string" && rules.rationaleRu.length > 10);
+  assert(rules.defense?.tag === "допущение" && typeof rules.defense.rationaleRu === "string");
+  assert(rules.defense?.withdraw?.tag === "допущение" && typeof rules.defense.withdraw.rationaleRu === "string");
+  assert(rules.attack?.tag === "допущение" && typeof rules.attack.rationaleRu === "string");
+  for (const rel of ["src/ai_commander.js", "data/ai_task_rules.json", "tests/poligon_posture_ai.test.mjs"]) {
+    const txt = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert(!txt.includes("Math." + "random("), rel + ": запрещён Math.random");
+    assert(!txt.includes("\u0411\u0420\u041E"), rel + ": запрещено сокращение");
+  }
+});
+
+const sum = summarize();
+for (const x of sum.results) console.log((x.ok ? "PASS " : "FAIL ") + x.suite + " :: " + x.name + (x.ok ? "" : "\n  " + x.error));
+console.log("Итого: " + sum.passed + "/" + sum.total);
+process.exit(sum.failed ? 1 : 0);
