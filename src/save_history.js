@@ -2,168 +2,38 @@
  * src/save_history.js — сохранение и загрузка партии с полной историей ходов.
  *
  * Чистое ядро без DOM и без глобального браузерного хранилища: хранилище передаётся снаружи.
- * Снимки ходов иммутабельны (глубокие копии на запись и на чтение), откат без
- * обрезки позволяет просматривать прошлые ходы, а новый ход с откатанной позиции
+ * Базовый снимок хранится целиком, последующие ходы — в виде компактных дельт (src/save_compact.js).
+ * Откат без обрезки позволяет просматривать прошлые ходы, а новый ход с откатанной позиции
  * чисто отрезает «хвост» будущих ходов (ветвление).
  */
 
-import { DeterministicRng, createRng } from "./rng.js";
+import {
+  COMPACT_FORMAT_VERSION,
+  NO_CHANGE,
+  fastClone,
+  hydrateStateIntelViews,
+  computeDelta,
+  applyDeltaInPlace,
+  deduplicateBaseState,
+  restoreBaseStateRefs,
+  stringifyCompactChunks,
+  decodeJsonInPlace,
+  createAutosaveScheduler,
+} from "./save_compact.js";
+
+export { createAutosaveScheduler };
 
 export const SAVE_HISTORY_SCHEMA_VERSION = "frago-mgrs-save/v1";
 export const DEFAULT_STORAGE_KEY = "frago_mgrs_save_history_v1";
 
-const TYPE_KEY = "__fragoSaveType";
 const EPOCH_ISO = "1970-01-01T00:00:00.000Z";
 
-// ---------------------------------------------------------------------------
-// Глубокое клонирование (Map / Set / Date / экземпляры классов / циклы)
-// ---------------------------------------------------------------------------
-
-function cloneValue(value, seen) {
-  if (value === null || typeof value !== "object") return value;
-  if (seen.has(value)) return seen.get(value);
-
-  if (value instanceof Date) {
-    const d = new Date(value.getTime());
-    seen.set(value, d);
-    return d;
-  }
-  if (!Array.isArray(value) && isRngLike(value)) {
-    const r = reviveRng(value);
-    seen.set(value, r);
-    return r;
-  }
-  if (value instanceof Map) {
-    const m = new Map();
-    seen.set(value, m);
-    for (const [k, v] of value) m.set(cloneValue(k, seen), cloneValue(v, seen));
-    return m;
-  }
-  if (value instanceof Set) {
-    const s = new Set();
-    seen.set(value, s);
-    for (const v of value) s.add(cloneValue(v, seen));
-    return s;
-  }
-  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
-    const t = new value.constructor(value);
-    seen.set(value, t);
-    return t;
-  }
-  if (value instanceof ArrayBuffer) {
-    const b = value.slice(0);
-    seen.set(value, b);
-    return b;
-  }
-  if (Array.isArray(value)) {
-    const arr = [];
-    seen.set(value, arr);
-    for (const v of value) arr.push(cloneValue(v, seen));
-    // Разреженные/дополнительные свойства массива
-    for (const k of Object.keys(value)) {
-      if (!/^\d+$/.test(k)) arr[k] = cloneValue(value[k], seen);
-    }
-    return arr;
-  }
-
-  const proto = Object.getPrototypeOf(value);
-  const out = proto === null || proto === Object.prototype ? {} : Object.create(proto);
-  seen.set(value, out);
-  for (const k of Reflect.ownKeys(value)) {
-    const desc = Object.getOwnPropertyDescriptor(value, k);
-    if (!desc) continue;
-    if ("value" in desc) {
-      Object.defineProperty(out, k, {
-        value: cloneValue(desc.value, seen),
-        writable: desc.writable,
-        enumerable: desc.enumerable,
-        configurable: desc.configurable,
-      });
-    } else {
-      Object.defineProperty(out, k, desc);
-    }
-  }
-  return out;
-}
+// Кэш последнего развёрнутого состояния для каждого хранилища (не попадает в сериализацию).
+const tailStateCache = new WeakMap();
 
 /** Глубокая независимая копия значения. */
 export function deepClone(value) {
-  return cloneValue(value, new Map());
-}
-
-// ---------------------------------------------------------------------------
-// JSON-кодирование Map / Set / Date / ГПСЧ
-// ---------------------------------------------------------------------------
-
-function isRngLike(v) {
-  if (v instanceof DeterministicRng) return true;
-  if (typeof v._state !== "number" || typeof v._seed !== "number") return false;
-  const proto = Object.getPrototypeOf(v);
-  if (proto && proto.constructor && proto.constructor.name === "DeterministicRng") return true;
-  // structuredClone() снимает прототип: остаётся простой объект {_seed, _state, _calls}.
-  if (proto === Object.prototype || proto === null) {
-    const keys = Object.keys(v);
-    return keys.length > 0 && keys.every((k) => k === "_seed" || k === "_state" || k === "_calls") && typeof v._calls === "number";
-  }
-  return false;
-}
-
-function reviveRng(v) {
-  return createRng(v._seed, v._state, v._calls ?? 0);
-}
-
-function encodeForJson(value, stack) {
-  if (value === null || typeof value !== "object") return value;
-  if (stack.has(value)) throw new Error("Сохранение невозможно: в состоянии есть циклическая ссылка.");
-  stack.add(value);
-  try {
-    if (value instanceof Date) return { [TYPE_KEY]: "Date", value: value.toISOString() };
-    if (isRngLike(value)) {
-      const st = typeof value.getState === "function"
-        ? value.getState()
-        : { seed: value._seed, state: value._state, calls: value._calls };
-      return { [TYPE_KEY]: "DeterministicRng", seed: st.seed, state: st.state, calls: st.calls };
-    }
-    if (value instanceof Map) {
-      return { [TYPE_KEY]: "Map", entries: [...value.entries()].map(([k, v]) => [encodeForJson(k, stack), encodeForJson(v, stack)]) };
-    }
-    if (value instanceof Set) {
-      return { [TYPE_KEY]: "Set", values: [...value.values()].map((v) => encodeForJson(v, stack)) };
-    }
-    if (Array.isArray(value)) return value.map((v) => encodeForJson(v, stack));
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
-    const out = {};
-    for (const k of Object.keys(value)) {
-      const v = value[k];
-      if (typeof v === "function" || typeof v === "symbol" || v === undefined) continue;
-      Object.defineProperty(out, k, { value: encodeForJson(v, stack), enumerable: true, writable: true, configurable: true });
-    }
-    return out;
-  } finally {
-    stack.delete(value);
-  }
-}
-
-function decodeFromJson(value) {
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(decodeFromJson);
-  const tag = value[TYPE_KEY];
-  if (tag === "Map" && Array.isArray(value.entries)) {
-    return new Map(value.entries.map(([k, v]) => [decodeFromJson(k), decodeFromJson(v)]));
-  }
-  if (tag === "Set" && Array.isArray(value.values)) {
-    return new Set(value.values.map(decodeFromJson));
-  }
-  if (tag === "Date") return new Date(value.value);
-  if (tag === "DeterministicRng") {
-    return createRng(value.seed ?? 1, value.state, value.calls ?? 0);
-  }
-  if (tag === undefined && isRngLike(value)) return reviveRng(value);
-  const out = {};
-  for (const k of Object.keys(value)) {
-    Object.defineProperty(out, k, { value: decodeFromJson(value[k]), enumerable: true, writable: true, configurable: true });
-  }
-  return out;
+  return fastClone(value);
 }
 
 // ---------------------------------------------------------------------------
@@ -287,17 +157,87 @@ function summaryText(summary) {
   return String(summary);
 }
 
-function makeSnapshot(turn, state, summary, recordedAt) {
+function makeFullSnapshot(turn, state, summary, recordedAt) {
+  const ready = countReady(state);
   return {
     turn,
     simTime: simTimeOf(state),
-    zsuReady: countReady(state).zsu,
-    rfReady: countReady(state).rf,
+    zsuReady: ready.zsu,
+    rfReady: ready.rf,
     summary: summaryText(summary),
     eventsCount: eventsCountOf(state),
     recordedAt,
     state,
   };
+}
+
+function hasOwnStateData(snap) {
+  if (!snap || typeof snap !== "object") return false;
+  const desc = Object.getOwnPropertyDescriptor(snap, "state");
+  return Boolean(desc && "value" in desc && isObjectLike(desc.value));
+}
+
+function reconstructStateAt(store, targetIdx) {
+  const snaps = store.snapshots;
+  if (targetIdx < 0 || targetIdx >= snaps.length) {
+    throw new Error("Индекс снимка вне диапазона истории.");
+  }
+  const baseSnap = snaps[0];
+  if (!baseSnap || !isObjectLike(baseSnap.state)) {
+    throw new Error("Базовый снимок истории повреждён.");
+  }
+  let acc = deepClone(baseSnap.state);
+  for (let i = 1; i <= targetIdx; i += 1) {
+    const s = snaps[i];
+    if (hasOwnStateData(s)) {
+      acc = deepClone(s.state);
+    } else if (s._materialized !== undefined) {
+      acc = deepClone(s._materialized);
+    } else if (s._delta !== undefined) {
+      acc = applyDeltaInPlace(acc, s._delta);
+    }
+  }
+  return hydrateStateIntelViews(acc);
+}
+
+function makeDeltaSnapshot(store, turn, state, delta, summary, recordedAt) {
+  const ready = countReady(state);
+  const snap = {
+    turn,
+    simTime: simTimeOf(state),
+    zsuReady: ready.zsu,
+    rfReady: ready.rf,
+    summary: summaryText(summary),
+    eventsCount: eventsCountOf(state),
+    recordedAt,
+  };
+  Object.defineProperty(snap, "_delta", {
+    value: delta === NO_CHANGE ? {} : delta,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(snap, "_materialized", {
+    value: undefined,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(snap, "state", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (snap._materialized === undefined) {
+        const idx = store.snapshots.indexOf(snap);
+        if (idx >= 0) snap._materialized = reconstructStateAt(store, idx);
+      }
+      return snap._materialized;
+    },
+    set(val) {
+      snap._materialized = val;
+    },
+  });
+  return snap;
 }
 
 function publicEntry(snap, currentTurn) {
@@ -349,9 +289,9 @@ export function createHistoryStore(initialState, meta = {}) {
   const createdAt = typeof m.createdAt === "string" && m.createdAt ? m.createdAt : nowIso();
   const turn = normalizeTurn(initialState.turn) ?? 0;
   const state = deepClone(initialState);
-  const snap = makeSnapshot(turn, state, m.summary ?? "", createdAt);
+  const snap = makeFullSnapshot(turn, state, m.summary ?? "", createdAt);
   const seed = m.seed !== undefined ? m.seed : (initialState.seed !== undefined ? initialState.seed : null);
-  return {
+  const store = {
     schemaVersion: SAVE_HISTORY_SCHEMA_VERSION,
     meta: {
       seed,
@@ -362,6 +302,17 @@ export function createHistoryStore(initialState, meta = {}) {
     snapshots: [snap],
     currentTurn: turn,
   };
+  tailStateCache.set(store, { idx: 0, turn, state });
+  return store;
+}
+
+function getPreviousStateForDelta(store, prevIdx) {
+  const cached = tailStateCache.get(store);
+  const prevSnap = store.snapshots[prevIdx];
+  if (cached && cached.idx === prevIdx && cached.turn === prevSnap.turn && !hasOwnStateData(prevSnap) && prevSnap._materialized === undefined) {
+    return cached.state;
+  }
+  return reconstructStateAt(store, prevIdx);
 }
 
 /**
@@ -392,19 +343,37 @@ export function recordTurnSnapshot(store, state, summary = "") {
   const cloned = deepClone(state);
   if (cloned.turn === undefined || cloned.turn === null) cloned.turn = turn;
   const recordedAt = nowIso();
-  const snap = makeSnapshot(turn, cloned, summary, recordedAt);
 
   const sameIdx = findSnapshotIndex(store, turn);
-  if (sameIdx >= 0) {
-    // Повторная запись того же хода — заменяем без дублей.
-    store.snapshots[sameIdx] = snap;
-    // Ход с меньшим номером, записанный заново, отрезает всё, что было после него.
-    store.snapshots = store.snapshots.filter((s) => s.turn <= turn);
+  let snap;
+  if (sameIdx === 0) {
+    // Перезапись самого первого снимка — он остаётся полным базовым снимком.
+    snap = makeFullSnapshot(turn, cloned, summary, recordedAt);
+    store.snapshots = [snap];
+    tailStateCache.set(store, { idx: 0, turn, state: cloned });
+  } else if (sameIdx > 0) {
+    store.snapshots = store.snapshots.filter((s) => s.turn < turn);
+    const prevIdx = store.snapshots.length - 1;
+    const prevState = getPreviousStateForDelta(store, prevIdx);
+    const delta = computeDelta(prevState, cloned);
+    snap = makeDeltaSnapshot(store, turn, cloned, delta, summary, recordedAt);
+    store.snapshots.push(snap);
+    tailStateCache.set(store, { idx: store.snapshots.length - 1, turn, state: cloned });
   } else {
     const insertAt = store.snapshots.findIndex((s) => s.turn > turn);
-    if (insertAt === -1) store.snapshots.push(snap);
-    else store.snapshots.splice(insertAt, 0, snap);
-    if (insertAt !== -1) store.snapshots = store.snapshots.filter((s) => s.turn <= turn);
+    if (insertAt === 0) {
+      snap = makeFullSnapshot(turn, cloned, summary, recordedAt);
+      store.snapshots = [snap];
+      tailStateCache.set(store, { idx: 0, turn, state: cloned });
+    } else {
+      if (insertAt !== -1) store.snapshots = store.snapshots.slice(0, insertAt);
+      const prevIdx = store.snapshots.length - 1;
+      const prevState = getPreviousStateForDelta(store, prevIdx);
+      const delta = computeDelta(prevState, cloned);
+      snap = makeDeltaSnapshot(store, turn, cloned, delta, summary, recordedAt);
+      store.snapshots.push(snap);
+      tailStateCache.set(store, { idx: store.snapshots.length - 1, turn, state: cloned });
+    }
   }
 
   store.currentTurn = turn;
@@ -430,7 +399,8 @@ export function listTurns(store) {
 }
 
 /**
- * Возвращает независимую глубокую копию состояния выбранного хода.
+ * Возвращает независимую глубокую копию состояния выбранного хода
+ * (с гидрацией проекций разведки intelViews).
  */
 export function rewindToTurn(store, turnNumber, { truncateFuture = false } = {}) {
   assertStore(store);
@@ -443,25 +413,90 @@ export function rewindToTurn(store, turnNumber, { truncateFuture = false } = {})
     store.snapshots = store.snapshots.filter((s) => s.turn <= turn);
   }
   store.currentTurn = turn;
-  return deepClone(store.snapshots[idx].state);
+  return reconstructStateAt(store, idx);
 }
 
-/**
- * Сериализует хранилище истории в читаемый JSON.
- */
-export function exportSaveJson(store) {
-  assertStore(store);
-  const payload = {
+function buildCompactExportPayload(store) {
+  const snaps = store.snapshots;
+  const outSnaps = new Array(snaps.length);
+  const baseSnap = snaps[0];
+  const baseState = baseSnap.state;
+  outSnaps[0] = {
+    turn: baseSnap.turn,
+    simTime: baseSnap.simTime,
+    zsuReady: baseSnap.zsuReady,
+    rfReady: baseSnap.rfReady,
+    summary: baseSnap.summary,
+    eventsCount: baseSnap.eventsCount,
+    recordedAt: baseSnap.recordedAt,
+    state: deduplicateBaseState(baseState),
+  };
+
+  // Если ни один из последующих снимков не был материализован/заменён снаружи,
+  // просто отдаём уже готовые дельты без повторного обхода состояний.
+  let runningPrev = null;
+  const ensureRunningPrev = (upToIdx) => {
+    if (runningPrev === null) {
+      runningPrev = reconstructStateAt(store, upToIdx);
+    }
+    return runningPrev;
+  };
+
+  for (let i = 1; i < snaps.length; i += 1) {
+    const s = snaps[i];
+    let delta;
+    if (hasOwnStateData(s) || s._materialized !== undefined) {
+      const liveState = hasOwnStateData(s) ? s.state : s._materialized;
+      const prev = ensureRunningPrev(i - 1);
+      const d = computeDelta(prev, liveState);
+      delta = d === NO_CHANGE ? {} : d;
+      runningPrev = deepClone(liveState);
+    } else {
+      delta = s._delta !== undefined ? s._delta : {};
+      if (runningPrev !== null) {
+        runningPrev = applyDeltaInPlace(runningPrev, delta);
+      }
+    }
+    outSnaps[i] = {
+      turn: s.turn,
+      simTime: s.simTime,
+      zsuReady: s.zsuReady,
+      rfReady: s.rfReady,
+      summary: s.summary,
+      eventsCount: s.eventsCount,
+      recordedAt: s.recordedAt,
+      delta,
+    };
+  }
+
+  return {
     schemaVersion: SAVE_HISTORY_SCHEMA_VERSION,
+    format: COMPACT_FORMAT_VERSION,
     meta: store.meta ?? {},
     currentTurn: store.currentTurn,
-    snapshots: store.snapshots,
+    snapshots: outSnaps,
   };
-  return JSON.stringify(encodeForJson(payload, new Set()), null, 2);
 }
 
 /**
- * Разбирает и строго проверяет JSON сохранения. Возвращает новое независимое хранилище.
+ * Сериализует хранилище истории в массив чанков компактного JSON (без отступов).
+ */
+export function exportSaveJsonChunks(store) {
+  assertStore(store);
+  const payload = buildCompactExportPayload(store);
+  return stringifyCompactChunks(payload);
+}
+
+/**
+ * Сериализует хранилище истории в компактный JSON (без отступов, сборка чанками).
+ */
+export function exportSaveJson(store) {
+  return exportSaveJsonChunks(store).join("");
+}
+
+/**
+ * Разбирает и строго проверяет JSON сохранения (поддерживает и компактный дельта-формат,
+ * и старый формат с полными снимками). Возвращает новое независимое хранилище.
  */
 export function importSaveJson(jsonText) {
   if (typeof jsonText !== "string" || jsonText.trim() === "") {
@@ -486,10 +521,21 @@ export function importSaveJson(jsonText) {
     throw new Error("Файл сохранения повреждён: список снимков ходов пуст или отсутствует.");
   }
 
-  const data = decodeFromJson(raw);
-  const snapshots = [];
-  let prev = -1;
-  data.snapshots.forEach((snap, i) => {
+  const isCompact = raw.format === COMPACT_FORMAT_VERSION;
+  const data = decodeJsonInPlace(raw);
+
+  const store = {
+    schemaVersion: SAVE_HISTORY_SCHEMA_VERSION,
+    meta: null,
+    snapshots: [],
+    currentTurn: 0,
+  };
+
+  let prevTurn = -1;
+  let runningState = null;
+
+  for (let i = 0; i < data.snapshots.length; i += 1) {
+    const snap = data.snapshots[i];
     if (!isPlainObject(snap)) {
       throw new Error(`Файл сохранения повреждён: снимок №${i + 1} не является объектом.`);
     }
@@ -497,26 +543,45 @@ export function importSaveJson(jsonText) {
     if (turn === null) {
       throw new Error(`Файл сохранения повреждён: у снимка №${i + 1} неверный номер хода (${String(snap.turn)}).`);
     }
-    if (turn === prev) {
+    if (turn === prevTurn) {
       throw new Error(`Файл сохранения повреждён: номер хода ${turn} повторяется.`);
     }
-    if (turn < prev) {
-      throw new Error(`Файл сохранения повреждён: номера ходов не возрастают (${prev} → ${turn}).`);
+    if (turn < prevTurn) {
+      throw new Error(`Файл сохранения повреждён: номера ходов не возрастают (${prevTurn} → ${turn}).`);
     }
-    if (!isObjectLike(snap.state) || Array.isArray(snap.state)) {
+    prevTurn = turn;
+    const recordedAt = typeof snap.recordedAt === "string" ? snap.recordedAt : null;
+
+    if (i === 0) {
+      if (!isObjectLike(snap.state) || Array.isArray(snap.state)) {
+        throw new Error(`Файл сохранения повреждён: у хода ${turn} отсутствует состояние.`);
+      }
+      const baseState = hydrateStateIntelViews(restoreBaseStateRefs(snap.state));
+      const fullSnap = makeFullSnapshot(turn, baseState, snap.summary ?? "", recordedAt);
+      store.snapshots.push(fullSnap);
+      runningState = deepClone(baseState);
+    } else if (isCompact && isObjectLike(snap.delta) && !Array.isArray(snap.delta)) {
+      const delta = snap.delta;
+      runningState = hydrateStateIntelViews(applyDeltaInPlace(runningState, delta));
+      const dSnap = makeDeltaSnapshot(store, turn, runningState, delta, snap.summary ?? "", recordedAt);
+      store.snapshots.push(dSnap);
+    } else if (isObjectLike(snap.state) && !Array.isArray(snap.state)) {
+      const fullState = hydrateStateIntelViews(snap.state);
+      const delta = computeDelta(runningState, fullState);
+      const dSnap = makeDeltaSnapshot(store, turn, fullState, delta, snap.summary ?? "", recordedAt);
+      store.snapshots.push(dSnap);
+      runningState = deepClone(fullState);
+    } else {
       throw new Error(`Файл сохранения повреждён: у хода ${turn} отсутствует состояние.`);
     }
-    prev = turn;
-    const rebuilt = makeSnapshot(turn, snap.state, snap.summary ?? "", typeof snap.recordedAt === "string" ? snap.recordedAt : null);
-    snapshots.push(rebuilt);
-  });
+  }
 
   let currentTurn;
   if (data.currentTurn === undefined || data.currentTurn === null) {
-    currentTurn = snapshots[snapshots.length - 1].turn;
+    currentTurn = store.snapshots[store.snapshots.length - 1].turn;
   } else {
     currentTurn = normalizeTurn(data.currentTurn);
-    if (currentTurn === null || !snapshots.some((s) => s.turn === currentTurn)) {
+    if (currentTurn === null || !store.snapshots.some((s) => s.turn === currentTurn)) {
       throw new Error(`Файл сохранения повреждён: текущий ход ${String(data.currentTurn)} отсутствует в истории.`);
     }
   }
@@ -533,16 +598,27 @@ export function importSaveJson(jsonText) {
     throw new Error("Файл сохранения повреждён: метаданные имеют неверный тип.");
   }
 
-  return {
-    schemaVersion: SAVE_HISTORY_SCHEMA_VERSION,
-    meta,
-    snapshots,
-    currentTurn,
-  };
+  store.meta = meta;
+  store.currentTurn = currentTurn;
+  tailStateCache.set(store, {
+    idx: store.snapshots.length - 1,
+    turn: store.snapshots[store.snapshots.length - 1].turn,
+    state: runningState,
+  });
+  return store;
+}
+
+function isQuotaError(err) {
+  if (!err) return false;
+  if (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
+  if (err.code === 22 || err.code === 1014) return true;
+  const msg = String(err.message || "");
+  return /quota|квот/i.test(msg);
 }
 
 /**
  * Автосохранение в переданное хранилище (интерфейс Storage). Не бросает исключений.
+ * При превышении квоты пытается сохранить только состояние текущего хода.
  */
 export function saveToStorage(store, storage, key = DEFAULT_STORAGE_KEY) {
   try {
@@ -550,9 +626,39 @@ export function saveToStorage(store, storage, key = DEFAULT_STORAGE_KEY) {
       return { ok: false, error: "Хранилище недоступно: не передан объект с методом setItem." };
     }
     const json = exportSaveJson(store);
-    storage.setItem(key, json);
-    const bytes = new TextEncoder().encode(json).length;
-    return { ok: true, key, bytes };
+    try {
+      storage.setItem(key, json);
+      const bytes = new TextEncoder().encode(json).length;
+      return { ok: true, key, bytes };
+    } catch (writeErr) {
+      if (isQuotaError(writeErr) && Array.isArray(store.snapshots) && store.snapshots.length > 1) {
+        try {
+          const latestState = rewindToTurn(store, store.currentTurn);
+          const curIdx = findSnapshotIndex(store, store.currentTurn);
+          const curSnap = curIdx >= 0 ? store.snapshots[curIdx] : null;
+          const latestStore = createHistoryStore(latestState, {
+            ...(store.meta || {}),
+            summary: curSnap ? curSnap.summary : "",
+          });
+          const smallJson = exportSaveJson(latestStore);
+          storage.setItem(key, smallJson);
+          const bytes = new TextEncoder().encode(smallJson).length;
+          return {
+            ok: true,
+            key,
+            bytes,
+            trimmedToLatest: true,
+            warning: "Превышена квота хранилища: сохранено только состояние текущего хода.",
+          };
+        } catch (fallbackErr) {
+          return {
+            ok: false,
+            error: `Не удалось сохранить партию: ${fallbackErr && fallbackErr.message ? fallbackErr.message : String(fallbackErr)}`,
+          };
+        }
+      }
+      throw writeErr;
+    }
   } catch (e) {
     return { ok: false, error: `Не удалось сохранить партию: ${e && e.message ? e.message : String(e)}` };
   }

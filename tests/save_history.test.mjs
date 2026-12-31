@@ -347,7 +347,7 @@ test("экспорт/импорт JSON: полный roundtrip всех поле
   store.snapshots[1].state.customMap = new Map([["a", 1], ["b", { c: 2 }]]);
   store.snapshots[1].state.customSet = new Set([1, 2, 3]);
   const json = exportSaveJson(store);
-  assert(json.includes("\n  "), "JSON должен быть отформатирован с отступами");
+  assert(!json.includes("\n  "), "JSON должен быть компактным (без отступов)");
   const parsed = JSON.parse(json);
   assertEqual(parsed.schemaVersion, "frago-mgrs-save/v1");
   const imported = importSaveJson(json);
@@ -412,8 +412,8 @@ test("импорт: строгая проверка повреждённых д�
   expectThrow(() => importSaveJson(mod((c) => { c.snapshots[1].turn = -2; })), /номер хода/i, "отрицательный ход:");
   expectThrow(() => importSaveJson(mod((c) => { c.currentTurn = 42; })), /текущий ход/i, "нет такого текущего хода:");
   expectThrow(() => importSaveJson(mod((c) => { c.currentTurn = "2"; })), /текущий ход/i, "строковый текущий ход:");
-  expectThrow(() => importSaveJson(mod((c) => { delete c.snapshots[1].state; })), /состояни/i, "нет состояния:");
-  expectThrow(() => importSaveJson(mod((c) => { c.snapshots[1].state = null; })), /состояни/i, "состояние null:");
+  expectThrow(() => importSaveJson(mod((c) => { delete c.snapshots[1].state; delete c.snapshots[1].delta; })), /состояни/i, "нет состояния:");
+  expectThrow(() => importSaveJson(mod((c) => { c.snapshots[1].state = null; c.snapshots[1].delta = null; })), /состояни/i, "состояние null:");
   expectThrow(() => importSaveJson(mod((c) => { c.snapshots[1] = 5; })), /снимок/i, "снимок не объект:");
   expectThrow(() => importSaveJson(mod((c) => { c.meta = "x"; })), /метаданн/i, "метаданные:");
   // Отсутствующий currentTurn допустим — берётся последний ход
