@@ -1754,7 +1754,138 @@ function defaultSideSetup(side) {
   };
 }
 
-export function createDefaultSandboxSetup(overrides = {}) {
+const BATTLE_DATE = TASKS_DATA.battleDate;
+
+function clockMs(opts = {}) {
+  let now = opts?.now;
+  if (typeof now === "function") now = now();
+  if (now === undefined) return Date.now();
+  const ms = now instanceof Date ? now.getTime() : new Date(now).getTime();
+  if (!Number.isFinite(ms)) throw new RangeError("Некорректное значение часов для даты боя.");
+  return ms;
+}
+
+let battleTimeFormatter = null;
+function theaterParts(ms) {
+  if (!battleTimeFormatter) {
+    const options = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" };
+    try {
+      battleTimeFormatter = new Intl.DateTimeFormat("en-GB", { ...options, timeZone: BATTLE_DATE.timeZone });
+    } catch (e) {
+      if (!(e instanceof RangeError)) throw e;
+      // Старые версии iOS знают этот же часовой пояс только под прежним именем.
+      battleTimeFormatter = new Intl.DateTimeFormat("en-GB", { ...options, timeZone: BATTLE_DATE.legacyTimeZone });
+    }
+  }
+  const out = {};
+  for (const p of battleTimeFormatter.formatToParts(new Date(ms))) if (p.type !== "literal") out[p.type] = p.value;
+  return out;
+}
+
+function utcMs(year, month, day, hour = 0, minute = 0, second = 0) {
+  const d = new Date(0);
+  d.setUTCFullYear(year, month - 1, day);
+  d.setUTCHours(hour, minute, second, 0);
+  return d.getTime();
+}
+
+function dateString(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function parseBattleDate(value) {
+  if (typeof value !== "string") return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const ms = utcMs(y, mo, d);
+  return dateString(ms) === value ? ms : null;
+}
+
+function theaterToday(opts = {}) {
+  const p = theaterParts(clockMs(opts));
+  return p.year.padStart(4, "0") + "-" + p.month + "-" + p.day;
+}
+
+const missingBattleDate = (v) => v === undefined || v === null;
+
+/** Допустимые даты: от начала календарного диапазона до сегодня + 7 дней включительно, по Киеву. */
+export function battleDateRange(opts = {}) {
+  const today = theaterToday(opts);
+  return {
+    today,
+    min: BATTLE_DATE.minDate,
+    max: dateString(parseBattleDate(today) + BATTLE_DATE.forecastDays * 86400000),
+  };
+}
+
+/** Даты позже разрешённого предела отклоняются без автоматического изменения ввода. */
+function battleDateError(value, opts = {}) {
+  if (parseBattleDate(value) === null || value < BATTLE_DATE.minDate) {
+    return "Дата боя: укажите существующую дату в формате ГГГГ-ММ-ДД.";
+  }
+  const range = battleDateRange(opts);
+  if (value > range.max) {
+    return "Дата боя не может быть позже " + range.max + ": прогноз погоды доступен не более чем на " + BATTLE_DATE.forecastDays + " дней вперёд.";
+  }
+  return null;
+}
+
+function setupForBattleDate(value) {
+  if (value?.sandboxSetup && typeof value.sandboxSetup === "object") return value.sandboxSetup;
+  if (value?.setup && typeof value.setup === "object" && value.startDate === undefined) return value.setup;
+  return value || {};
+}
+
+/**
+ * Начало боя в UTC. Время начала — местное время театра Europe/Kyiv, включая летнее время.
+ * Если время не задано, берётся время суток из пресета. opts.now — функция или фиксированный момент.
+ * Весной несуществующее время переносится вперёд на величину перехода; осенью при повторе берётся первое.
+ * Преобразование сохранённой даты не зависит от текущей даты.
+ */
+export function battleStartIso(setup = {}, opts = {}) {
+  const s = setupForBattleDate(setup);
+  const date = missingBattleDate(s.startDate) ? theaterToday(opts) : s.startDate;
+  const day = parseBattleDate(date);
+  if (day === null) throw new RangeError("Дата боя: укажите существующую дату в формате ГГГГ-ММ-ДД.");
+  const tod = TIME_OF_DAY_PRESETS[s.time?.timeOfDay] || TIME_OF_DAY_PRESETS.day;
+  const clock = String(s.time?.startClock || tod?.startClock || BATTLE_DATE.defaultClock);
+  const m = /^(\d{1,2}):(\d{2})$/.exec(clock);
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw new RangeError("Время начала боя: укажите время от 00:00 до 23:59 в формате ЧЧ:ММ.");
+  const wall = day + (Number(m[1]) * 60 + Number(m[2])) * 60000;
+  const offsetAt = (ms) => {
+    const p = theaterParts(ms);
+    const local = utcMs(Number(p.year), Number(p.month), Number(p.day), Number(p.hour) % 24, Number(p.minute), Number(p.second));
+    return local - Math.floor(ms / 1000) * 1000;
+  };
+  const before = offsetAt(wall - 86400000);
+  const offsets = new Set([before, offsetAt(wall), offsetAt(wall + 86400000)]);
+  const matches = [...offsets].map((off) => wall - off).filter((ms) => ms + offsetAt(ms) === wall).sort((a, b) => a - b);
+  const result = matches.length ? matches[0] : wall - before;
+  return new Date(result).toISOString().replace(".000Z", "Z");
+}
+
+/** Источник погоды для даты боя: прошедшие дни — архив, сегодня и до +7 дней — прогноз. */
+export function battleWeatherSourceForSetup(setup = {}, opts = {}) {
+  const s = setupForBattleDate(setup);
+  const range = battleDateRange(opts);
+  const date = missingBattleDate(s.startDate) ? range.today : s.startDate;
+  const error = battleDateError(date, opts);
+  if (error) throw new RangeError(error);
+  return date < range.today ? "archive" : "forecast";
+}
+
+/** Дополнить старое сохранённое состояние боя текущей датой; сохранённую дату не менять. */
+export function restoreSandboxBattleDate(state, opts = {}) {
+  const s = state?.sandboxSetup;
+  if (s && typeof s === "object" && missingBattleDate(s.startDate)) {
+    state.sandboxSetup = { ...s, startDate: theaterToday(opts) };
+  }
+  return state;
+}
+
+export function createDefaultSandboxSetup(overrides = {}, opts = {}) {
   const layout = SANDBOX_LAYOUTS.find((l) => l.id === "gostomel");
   const base = {
     schema: SANDBOX_SETUP_SCHEMA,
@@ -1785,7 +1916,10 @@ export function createDefaultSandboxSetup(overrides = {}) {
     areas: [{ id: "obj_main", nameRu: "Район задачи", shape: "circle", centerOffsetM: { east: 0, north: 0 }, radiusM: TASKS_DATA.victoryDefaults.areaRadiusM }],
     lines: [],
   };
-  return normalizeSandboxSetup(deepMerge(base, overrides || {}));
+  const merged = deepMerge(base, overrides || {});
+  // Новая настройка всегда начинается с допустимой даты.
+  const normalized = normalizeSandboxSetup(merged, opts);
+  return normalized;
 }
 
 function deepMerge(base, patch) {
@@ -1823,7 +1957,7 @@ function isLatLon(p) {
 }
 
 /** Проверка настройки. Возвращает { ok, errors: [строки] }. */
-export function validateSandboxSetup(setup) {
+export function validateSandboxSetup(setup, opts = {}) {
   const errors = [];
   if (!setup || typeof setup !== "object") return { ok: false, errors: ["Настройка должна быть объектом."] };
   if (setup.schema !== SANDBOX_SETUP_SCHEMA) errors.push("Неверная схема настройки (ожидалась " + SANDBOX_SETUP_SCHEMA + ").");
@@ -1840,6 +1974,10 @@ export function validateSandboxSetup(setup) {
 
   if (!TIME_OF_DAY_PRESETS[setup.time?.timeOfDay]) errors.push("Неизвестное время суток: " + setup.time?.timeOfDay);
   if (setup.time?.startClock !== null && setup.time?.startClock !== undefined && !/^\d{1,2}:\d{2}$/.test(String(setup.time.startClock))) errors.push("startClock: формат ЧЧ:ММ.");
+  if (!missingBattleDate(setup.startDate)) {
+    const dateError = battleDateError(setup.startDate, opts);
+    if (dateError) errors.push(dateError);
+  }
   if (!WEATHER_PRESETS[setup.weather?.preset]) errors.push("Неизвестная погода: " + setup.weather?.preset);
   if (!SANDBOX_START_DISTANCES[setup.startDistance]) errors.push("Неизвестная дистанция начала: " + setup.startDistance);
 
@@ -1915,8 +2053,10 @@ export function validateSandboxSetup(setup) {
   return { ok: errors.length === 0, errors };
 }
 
-export function normalizeSandboxSetup(setup) {
+/** Отсутствующая дата старых сохранений заменяется сегодняшней датой театра. */
+export function normalizeSandboxSetup(setup, opts = {}) {
   const s = clone(setup);
+  if (missingBattleDate(s.startDate)) s.startDate = theaterToday(opts);
   s.schema = SANDBOX_SETUP_SCHEMA;
   s.mode = SANDBOX_MODE;
   if (Number.isFinite(s.seed)) s.seed = Math.floor(s.seed);
@@ -1953,17 +2093,17 @@ function withCustomStructureCopies(s) {
   return s;
 }
 
-export function serializeSandboxSetup(setup) {
-  const check = validateSandboxSetup(setup);
+export function serializeSandboxSetup(setup, opts = {}) {
+  const check = validateSandboxSetup(setup, opts);
   if (!check.ok) throw new TypeError("serializeSandboxSetup: " + check.errors.join(" "));
-  return JSON.stringify(withCustomStructureCopies(normalizeSandboxSetup(setup)), null, 2);
+  return JSON.stringify(withCustomStructureCopies(normalizeSandboxSetup(setup, opts)), null, 2);
 }
 
-export function deserializeSandboxSetup(json) {
+export function deserializeSandboxSetup(json, opts = {}) {
   const parsed = typeof json === "string" ? JSON.parse(json) : clone(json);
-  const check = validateSandboxSetup(parsed);
+  const check = validateSandboxSetup(parsed, opts);
   if (!check.ok) throw new TypeError("deserializeSandboxSetup: " + check.errors.join(" "));
-  return normalizeSandboxSetup(parsed);
+  return normalizeSandboxSetup(parsed, opts);
 }
 
 function resolveSandboxLocation(loc, contactAxis = null) {
@@ -2261,9 +2401,9 @@ function lineGeometry(line, center, axisDeg) {
  * Без него отряды создаются с пустым soldiers и personnelPending: true (численность хранится в personnelCount).
  */
 export function buildSandboxScenario(setup, options = {}) {
-  const check = validateSandboxSetup(setup);
+  const check = validateSandboxSetup(setup, options);
   if (!check.ok) throw new RangeError("buildSandboxScenario: " + check.errors.join(" "));
-  const cfg = normalizeSandboxSetup(setup);
+  const cfg = normalizeSandboxSetup(setup, options);
   const seed = cfg.seed;
   const factory = resolvePersonnelFactory(options.personnelFactory);
   const loc = resolveSandboxLocation(cfg.location, cfg.contactAxis);
@@ -2455,7 +2595,7 @@ export function buildSandboxScenario(setup, options = {}) {
  * Перенести данные сценария Полигона в живое состояние партии.
  * Вызывает WARNO после createGameState. Возвращает state.
  */
-export function applySandboxScenarioToState(state, scenario) {
+export function applySandboxScenarioToState(state, scenario, opts = {}) {
   if (!state || typeof state !== "object") throw new TypeError("applySandboxScenarioToState: ожидается состояние партии.");
   if (!scenario || scenario.schema !== SANDBOX_SCENARIO_SCHEMA) {
     throw new TypeError("applySandboxScenarioToState: ожидается сценарий " + SANDBOX_SCENARIO_SCHEMA + ".");
@@ -2493,6 +2633,9 @@ export function applySandboxScenarioToState(state, scenario) {
   state.sandboxVictory = clone(scenario.sandboxVictory);
   state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
   state.sandboxSetup = clone(scenario.setup);
+  if (state.sandboxSetup && typeof state.sandboxSetup === "object" && missingBattleDate(state.sandboxSetup.startDate)) {
+    state.sandboxSetup.startDate = theaterToday(opts);
+  }
   if (Array.isArray(scenario.location?.contactAxis)) state.contactAxis = clone(scenario.location.contactAxis);
   state.maxTurns = scenario.maxTurns;
   if (scenario.doctrineConfig) state.doctrineConfig = clone(scenario.doctrineConfig);
