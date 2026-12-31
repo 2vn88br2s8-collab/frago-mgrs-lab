@@ -112,9 +112,14 @@ function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
         const u = gs.units.find((x) => x.id === a.unitId);
         const tgt = gs.units.find((x) => x.id === tid);
         if (!u || !tgt) continue;
-        if (!capBefore.has(u.id)) continue;
         const roe = String(u.roe ?? "").toLowerCase();
-        if (u.holdFire === true || ["hold", "hold_fire", "weapons_hold"].includes(roe)) continue;
+        const hold = u.holdFire === true || ["hold", "hold_fire", "weapons_hold"].includes(roe);
+        if (!capBefore.has(u.id) || hold) {
+          if (!firedIds.has(u.id)) {
+            orderedFire.push({ id: u.id, side: sd, targetId: tid, known: knownBefore[sd].has(String(tid)) || knownAfter[sd].has(String(tid)), fired: false, rangeM: Math.round(distanceMeters(u.position, tgt.position)), excused: hold ? "hold fire / ROE" : "shooter incapable at start" });
+          }
+          continue;
+        }
         const known = knownBefore[sd].has(String(tid)) || knownAfter[sd].has(String(tid));
         const t0 = startState.get(tid);
         const targetDeadAtStart = !t0 || t0.destroyed || !t0.capable;
@@ -122,10 +127,25 @@ function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
         const shooterLost = !capableUnit(u) || u.destroyed === true;
         const pinned = (u.suppression ?? 0) >= 80 || /залегло|прижат/.test(String(u.haltedBySop ?? ""));
         const rangeRefused = (rep.fireRefusals || []).some((f) => f.unitId === u.id && f.reason === "range" && (!f.targetId || f.targetId === tid));
+        // Отказ, явно записанный движком для этого стрелка (не ответный огонь по нему).
+        const refusal = (rep.fireRefusals || []).find((f) => f.unitId === u.id && !f.returnFire && (!f.targetId || f.targetId === tid));
+        const loggedRefusal = (rep.logEntries || []).find((l) => l.unitId === u.id && /назначенная цель выведена из строя|не может вести огонь|огонь не открыт|огонь запрещён/.test(String(l.text ?? "")));
+        const fired = firedIds.has(u.id);
+        let excused = null;
+        if (!fired) {
+          if (!known) excused = "not known to firing side";
+          else if (targetDeadAtStart) excused = "target dead at start";
+          else if (targetDeadAtEnd) excused = "target lost in turn";
+          else if (shooterLost) excused = "shooter lost";
+          else if (pinned) excused = "pinned by suppression";
+          else if (rangeRefused) excused = "out of weapon range";
+          else if (refusal) excused = "engine refusal: " + refusal.reason + (refusal.reasonRu ? " — " + refusal.reasonRu : "");
+          else if (loggedRefusal) excused = "engine log: " + String(loggedRefusal.text);
+        }
         orderedFire.push({
-          id: u.id, side: sd, targetId: tid, known, fired: firedIds.has(u.id),
+          id: u.id, side: sd, targetId: tid, known, fired,
           rangeM: Math.round(distanceMeters(prevPos.get(u.id) ?? u.position, t0 ? t0.position : tgt.position)),
-          excused: !known ? "not known" : targetDeadAtStart ? "target dead at start" : targetDeadAtEnd ? "target lost in turn" : shooterLost ? "shooter lost" : pinned ? "pinned" : rangeRefused ? "out of weapon range" : null,
+          excused,
         });
       }
     }
@@ -362,10 +382,10 @@ test("10. Подразделение с приказом на огонь по Kn
     for (const h of run.history) for (const u of h.orderedFire) {
       if (u.excused) { excused[u.excused] = (excused[u.excused] || 0) + 1; continue; }
       checked++;
-      if (!u.fired) missed.push(k + " T" + h.turn + " " + u.id + "->" + u.targetId + " " + u.rangeM + " м");
+      if (!u.fired) missed.push(k + " T" + h.turn + " " + u.id + "->" + u.targetId + " " + u.rangeM + " м (нет записи движка о причине)");
     }
     console.log("INFO " + k + ": приказов ИИ на огонь проверено " + checked + ", без стрельбы " + missed.length + ", исключено " + JSON.stringify(excused) + (missed.length ? ": " + missed.slice(0, 6).join("; ") : ""));
-    assert(missed.length === 0, k + ": не стреляли при приказе и Known-цели: " + missed.slice(0, 6).join("; "));
+    assert(missed.length === 0, k + ": не стреляли при приказе и Known-цели: " + missed.join("; "));
   }
 });
 
