@@ -525,7 +525,9 @@ async function verifyViewport(label, width, height) {
       const afterEndTurns = app.history.listTurns();
       const turnAfterEnd = app.state.turn;
       const posTurn2 = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
-      const routeClearedOnAdvance = app.state.units.find((u) => u.id === 'zsu_1sq').route === null;
+      const unitAfterAdvance = app.state.units.find((u) => u.id === 'zsu_1sq');
+      const routeStillPresent = unitAfterAdvance.route != null;
+      const haltedBySopAfterTurn = unitAfterAdvance.haltedBySop;
       const ordersAfterAdvance = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
 
       // Открываем шторку журнала с панелью «История и сохранение»
@@ -565,7 +567,8 @@ async function verifyViewport(label, width, height) {
         afterEndCount: afterEndTurns.length,
         turnAfterEnd,
         movedOnTurn2: Math.hypot(posTurn2.lat - posTurn1.lat, posTurn2.lon - posTurn1.lon) > 0.0005,
-        routeClearedOnAdvance,
+        routeStillPresent,
+        haltedBySop: haltedBySopAfterTurn,
         ordersAfterAdvance,
         drawerOverflowX,
         docOverflowX,
@@ -584,7 +587,7 @@ async function verifyViewport(label, width, height) {
       };
     })()`);
     assert(p0Check.startCount === 1 && p0Check.afterEndCount === 2 && p0Check.turnAfterEnd === 2, `${label}: P0 turn snapshot failed ${JSON.stringify(p0Check)}`);
-    assert(p0Check.movedOnTurn2 && p0Check.routeClearedOnAdvance && p0Check.ordersAfterAdvance === 'Приказы: 0/3', `${label}: P1 route execution on turn end failed ${JSON.stringify(p0Check)}`);
+    assert(p0Check.movedOnTurn2 && p0Check.routeStillPresent && /контакт/.test(String(p0Check.haltedBySop ?? '')) && p0Check.ordersAfterAdvance === 'Приказы: 1/3', `${label}: P1 route execution on turn end failed ${JSON.stringify(p0Check)}`);
     assert(p0Check.hasExportBtn && p0Check.hasImportBtn && p0Check.hasResetBtn && p0Check.rowCount === 2, `${label}: P0 history UI missing controls ${JSON.stringify(p0Check)}`);
     assert(p0Check.drawerOverflowX <= 0 && p0Check.docOverflowX <= 0 && p0Check.topbarH <= 72, `${label}: P0 overflow/header ${JSON.stringify(p0Check)}`);
     assert(p0Check.turnAfterRewind === 1 && p0Check.restoredPos1, `${label}: P0 rewind to turn 1 failed ${JSON.stringify(p0Check)}`);

@@ -1,0 +1,382 @@
+/* ui/engineering_ui.css — панель выбора инженерных заграждений отделения и блок запаса.
+   Тёмный тактический стиль в палитре планшета; цели касания >= 44 px;
+   удобно на экране телефона 390×844 без горизонтальной прокрутки. */
+
+.eng-panel {
+  --eng-bg: #12161c;
+  --eng-surface: #1c232d;
+  --eng-surface-hi: #242d3a;
+  --eng-border: #2a3340;
+  --eng-border-strong: #3a4656;
+  --eng-text: #e6edf3;
+  --eng-muted: #9aa7b5;
+  --eng-accent: #38bdf8;
+  --eng-accent-bg: rgba(56, 189, 248, 0.16);
+  --eng-warn: #f5b942;
+  --eng-danger: #f0524f;
+  --eng-danger-bg: rgba(240, 82, 79, 0.14);
+  --eng-ok: #3ecf8e;
+
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 440px;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px;
+  border: 1px solid var(--eng-border-strong);
+  border-radius: 12px;
+  background: var(--eng-bg);
+  color: var(--eng-text);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.35;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+}
+
+.eng-panel *,
+.eng-panel *::before,
+.eng-panel *::after {
+  box-sizing: border-box;
+}
+
+.eng-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--eng-border);
+}
+
+.eng-title-wrap {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.eng-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--eng-text);
+}
+
+.eng-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--eng-muted);
+  overflow-wrap: anywhere;
+}
+
+.eng-close-btn {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 1px solid var(--eng-border-strong);
+  border-radius: 10px;
+  background: var(--eng-surface);
+  color: var(--eng-text);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.eng-close-btn:hover,
+.eng-close-btn:focus-visible {
+  background: var(--eng-surface-hi);
+  border-color: var(--eng-accent);
+  outline: none;
+}
+
+.eng-section {
+  margin-top: 12px;
+}
+
+.eng-section[hidden] {
+  display: none;
+}
+
+.eng-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--eng-muted);
+}
+
+.eng-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.eng-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.eng-opt-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  min-height: 50px;
+  min-width: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--eng-border-strong);
+  border-radius: 10px;
+  background: var(--eng-surface);
+  color: var(--eng-text);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.eng-opt-btn:hover:not(:disabled),
+.eng-opt-btn:focus-visible:not(:disabled) {
+  background: var(--eng-surface-hi);
+  border-color: var(--eng-accent);
+  outline: none;
+}
+
+.eng-opt-btn.is-active {
+  border-color: var(--eng-accent);
+  background: var(--eng-accent-bg);
+  color: #ffffff;
+}
+
+.eng-opt-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  border-color: var(--eng-border);
+  background: #151a21;
+}
+
+.eng-opt-main {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.eng-opt-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--eng-muted);
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.eng-opt-btn.is-active .eng-opt-sub {
+  color: #cbeeff;
+}
+
+.eng-opt-btn:disabled .eng-opt-sub {
+  color: var(--eng-warn);
+}
+
+.eng-dist-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--eng-accent);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.eng-range {
+  width: 100%;
+  height: 36px;
+  margin: 2px 0 6px;
+  accent-color: var(--eng-accent);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.eng-dist-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 4px;
+  border: 1px solid var(--eng-border-strong);
+  border-radius: 8px;
+  background: var(--eng-surface);
+  color: var(--eng-text);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.eng-dist-btn.is-active {
+  border-color: var(--eng-accent);
+  background: var(--eng-accent-bg);
+  color: #ffffff;
+}
+
+.eng-summary {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--eng-border);
+  border-radius: 10px;
+  background: var(--eng-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eng-summary-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.eng-summary-key {
+  color: var(--eng-muted);
+}
+
+.eng-summary-val {
+  font-weight: 700;
+  color: var(--eng-text);
+  text-align: right;
+}
+
+.eng-summary-val.is-ok {
+  color: var(--eng-ok);
+}
+
+.eng-summary-val.is-warn {
+  color: var(--eng-warn);
+}
+
+.eng-reason {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--eng-danger);
+  border-radius: 8px;
+  background: var(--eng-danger-bg);
+  color: #ffd3d2;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.eng-reason[hidden] {
+  display: none;
+}
+
+.eng-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.eng-btn {
+  min-height: 48px;
+  min-width: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--eng-border-strong);
+  border-radius: 10px;
+  background: var(--eng-surface);
+  color: var(--eng-text);
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.eng-btn-primary {
+  border-color: var(--eng-accent);
+  background: #175c7d;
+  color: #ffffff;
+}
+
+.eng-btn-primary:hover:not(:disabled),
+.eng-btn-primary:focus-visible:not(:disabled) {
+  background: #1e739c;
+  outline: none;
+}
+
+.eng-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Блок остатка инженерного запаса в карточке подразделения */
+.eng-stock-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid #2a3340;
+  border-radius: 8px;
+  background: #161c24;
+  color: #e6edf3;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.eng-stock-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #9aa7b5;
+}
+
+.eng-stock-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.eng-stock-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.eng-stock-label {
+  color: #9aa7b5;
+}
+
+.eng-stock-val {
+  font-weight: 700;
+  color: #e6edf3;
+}
+
+.eng-stock-val.is-empty {
+  color: #f0524f;
+}
+
+@media (max-width: 420px) {
+  .eng-panel {
+    max-width: 100%;
+    padding: 12px;
+    border-radius: 10px;
+  }
+  .eng-opt-btn {
+    min-height: 52px;
+    padding: 8px;
+  }
+  .eng-btn {
+    min-height: 48px;
+  }
+}

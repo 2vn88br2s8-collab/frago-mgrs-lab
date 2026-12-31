@@ -3,6 +3,7 @@
 
 import * as natoRenderer from "../src/nato_symbol_renderer.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
+import { resolveSquadFrontDeg } from "../src/engineering.js";
 
 export const SYMBOLS_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -37,7 +38,30 @@ const SIDE_PALETTE = Object.freeze({
     envelopeFill: "rgba(255, 128, 128, 0.09)",
     envelopeStroke: "rgba(255, 128, 128, 0.62)",
   }),
+  // «Полигон»: вторая сторона ЗСУ (symbolTone "dark_blue") — дружественная рамка, более тёмная синяя заливка.
+  dark_blue: Object.freeze({
+    fill: "#4FB3E8",
+    fillAlpha: "rgba(79, 179, 232, 0.24)",
+    stroke: "#003A8C",
+    ink: "#003A8C",
+    light: "#4FB3E8",
+    text: "#D6EEFB",
+    sectorFill: "rgba(79, 179, 232, 0.11)",
+    sectorStroke: "rgba(79, 179, 232, 0.72)",
+    envelopeFill: "rgba(79, 179, 232, 0.09)",
+    envelopeStroke: "rgba(79, 179, 232, 0.62)",
+  }),
 });
+
+/** Палитра стороны с учётом оттенка: тонированные отряды («dark_blue») получают синюю палитру вместо вражеской. */
+function paletteFor(aff, tone) {
+  if (tone === "dark_blue") return SIDE_PALETTE.dark_blue;
+  return SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+}
+
+function toneKeyPart(tone) {
+  return tone ? "|" + tone : "";
+}
 
 const ACTION_ALIASES = Object.freeze({
   assault: "attack",
@@ -84,6 +108,11 @@ export function clearSymbolCache() {
   svgCache.clear();
   cacheStats.hits = 0;
   cacheStats.misses = 0;
+}
+
+/** Ключи кэша SVG (для проверок состава ключа). */
+export function getSymbolCacheKeys() {
+  return Array.from(svgCache.keys());
 }
 
 export function getSymbolCacheStats() {
@@ -239,14 +268,8 @@ function soldierTacticalRole(soldier) {
 
 function unitBearingDeg(unit) {
   if (!unit || typeof unit !== "object") return 90;
-  const raw = unit.sectorBearingDeg
-    ?? unit.actionHeadingDeg
-    ?? unit.headingDeg
-    ?? (unit.ambushSector && unit.ambushSector.bearingDeg)
-    ?? (unit.observationSector && unit.observationSector.bearingDeg)
-    ?? (unit.reconSector && unit.reconSector.bearingDeg)
-    ?? (unit.sector && unit.sector.bearingDeg);
-  return finiteNum(raw, unit.side === "rf" ? 270 : 90);
+  // Фронт отделения — по общему правилу инженерного обеспечения.
+  return finiteNum(resolveSquadFrontDeg(unit), unit.side === "rf" ? 270 : 90);
 }
 
 function fallbackActionSvg(actionKey, aff, size, headingDeg) {
@@ -273,19 +296,21 @@ export function buildUnitSymbolDescriptor(unit, opts = {}) {
   const side = sideFromAffiliation(aff);
   const pixelSize = Math.max(24, Math.round(finiteNum(opts.pixelSize, 64)));
   const headingDeg = Math.round(finiteNum(opts.headingDeg, 0));
+  const tone = natoRenderer.resolveSymbolTone(unit, opts);
 
   if (isVehicleUnit(unit)) {
     const ref = unit.profileId || unit.vehicleClass || unit.equipmentClass || "bmp_2";
-    const key = "vehicle|" + aff + "|" + ref + "|" + headingDeg + "|" + pixelSize;
+    const key = "vehicle|" + aff + "|" + ref + "|" + headingDeg + "|" + pixelSize + toneKeyPart(tone);
     return {
       kind: "vehicle",
       key,
       aff,
+      tone,
       buildSvg: () => {
         try {
-          return natoRenderer.renderVehicleSvg(unit, { side, size: pixelSize, headingDeg, halo: true });
+          return natoRenderer.renderVehicleSvg(unit, { side, size: pixelSize, headingDeg, halo: true, symbolTone: tone });
         } catch {
-          return natoRenderer.renderVehicleSvg(String(ref), { side, size: pixelSize, headingDeg, halo: true });
+          return natoRenderer.renderVehicleSvg(String(ref), { side, size: pixelSize, headingDeg, halo: true, symbolTone: tone });
         }
       },
     };
@@ -295,11 +320,12 @@ export function buildUnitSymbolDescriptor(unit, opts = {}) {
   const echelon = inferEchelon(unit);
   const hq = Boolean(unit.hq || unit.isHq);
   const mobility = unit.mobility || unit.mobilityCode || "00";
-  const key = "unit|" + aff + "|" + unitClass + "|" + echelon + "|" + (hq ? 1 : 0) + "|" + mobility + "|" + pixelSize;
+  const key = "unit|" + aff + "|" + unitClass + "|" + echelon + "|" + (hq ? 1 : 0) + "|" + mobility + "|" + pixelSize + toneKeyPart(tone);
   return {
     kind: "unit",
     key,
     aff,
+    tone,
     unitClass,
     echelon,
     hq,
@@ -307,25 +333,28 @@ export function buildUnitSymbolDescriptor(unit, opts = {}) {
       try {
         return natoRenderer.renderUnitSvg(
           { unitClass, echelon, hq, mobility, side },
-          { side, size: pixelSize, echelon, hq, halo: true }
+          { side, size: pixelSize, echelon, hq, halo: true, symbolTone: tone }
         );
       } catch {
-        return natoRenderer.renderUnitSvg("infantry", { side, size: pixelSize, echelon: "squad", halo: true });
+        return natoRenderer.renderUnitSvg("infantry", { side, size: pixelSize, echelon: "squad", halo: true, symbolTone: tone });
       }
     },
   };
 }
 
-function buildSoldierDescriptor(soldier, aff, pixelSize) {
+function buildSoldierDescriptor(soldier, aff, pixelSize, unitTone = null) {
   const side = sideFromAffiliation(aff);
+  // Боец получает оттенок своего отделения.
+  const tone = unitTone === "dark_blue" ? "dark_blue" : null;
   const weap = soldierWeaponKey(soldier);
   const wound = inferSoldierWound(soldier);
   const medic = isSoldierMedic(soldier);
-  const key = "soldier|" + aff + "|" + weap + "|" + wound + "|" + (medic ? 1 : 0) + "|" + pixelSize;
+  const key = "soldier|" + aff + "|" + weap + "|" + wound + "|" + (medic ? 1 : 0) + "|" + pixelSize + toneKeyPart(tone);
   return {
     kind: "soldier",
     key,
     aff,
+    tone,
     wound,
     medic,
     buildSvg: () => {
@@ -336,6 +365,7 @@ function buildSoldierDescriptor(soldier, aff, pixelSize) {
           woundMarker: wound,
           medic,
           halo: true,
+          symbolTone: tone,
         });
       } catch {
         return natoRenderer.renderSoldierSvg("ak74", {
@@ -344,6 +374,7 @@ function buildSoldierDescriptor(soldier, aff, pixelSize) {
           woundMarker: wound,
           medic,
           halo: true,
+          symbolTone: tone,
         });
       }
     },
@@ -607,9 +638,9 @@ export function computeSoldierFormationLayout(soldiers, anchorX, anchorY, opts =
  * - в наступлении/отходе: пунктирный тактический контур боевой линии и связки с якорем отделения;
  * - при расположении на месте: пунктирный овальный периметр круговой охраны.
  */
-function drawSquadFormationEnvelope(ctx, anchorX, anchorY, layout, posture, aff) {
+function drawSquadFormationEnvelope(ctx, anchorX, anchorY, layout, posture, aff, tone = null) {
   if (!layout || layout.length === 0) return;
-  const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+  const pal = paletteFor(aff, tone);
 
   let minX = anchorX;
   let maxX = anchorX;
@@ -677,7 +708,8 @@ function drawSquadFormationEnvelope(ctx, anchorX, anchorY, layout, posture, aff)
 // ---------- Fallback-отрисовка на Canvas (первый кадр до декодирования SVG или headless Node) ----------
 
 function drawFallbackUnitCanvas(ctx, x, y, size, descriptor) {
-  const pal = SIDE_PALETTE[descriptor.aff] || SIDE_PALETTE.friendly;
+  const pal = paletteFor(descriptor.aff, descriptor.tone);
+  const hostileShape = descriptor.aff === "hostile" && descriptor.tone !== "dark_blue";
   ctx.save();
   if (descriptor.kind === "vehicle" || descriptor.kind === "soldier") {
     const r = size * 0.38;
@@ -706,7 +738,7 @@ function drawFallbackUnitCanvas(ctx, x, y, size, descriptor) {
       ctx.lineTo(x + r * 0.28, y - r * 0.22);
     }
     ctx.stroke();
-  } else if (descriptor.aff === "hostile") {
+  } else if (hostileShape) {
     const r = size * 0.42;
     ctx.beginPath();
     ctx.moveTo(x, y - r);
@@ -1190,12 +1222,13 @@ export function computeReconLightningRaysGeometry(opts = {}) {
   };
 }
 
-function squadArrowStroke(aff) {
+function squadArrowStroke(aff, tone = null) {
+  if (tone === "dark_blue") return SIDE_PALETTE.dark_blue.fill;
   return aff === "hostile" ? "#CC1111" : "#80E0FF";
 }
 
-function drawSquadActionArrow(ctx, geom, aff) {
-  const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+function drawSquadActionArrow(ctx, geom, aff, tone = null) {
+  const pal = paletteFor(aff, tone);
   const pts = geom.polygon;
   ctx.save();
   ctx.beginPath();
@@ -1204,7 +1237,7 @@ function drawSquadActionArrow(ctx, geom, aff) {
   ctx.closePath();
   ctx.fillStyle = pal.fillAlpha;
   ctx.fill();
-  ctx.strokeStyle = squadArrowStroke(aff);
+  ctx.strokeStyle = squadArrowStroke(aff, tone);
   ctx.lineWidth = 2.6;
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
@@ -1225,20 +1258,20 @@ function drawLightningRay(ctx, ray, strokeColor) {
   ctx.stroke();
 }
 
-function drawReconLightningRays(ctx, geom, aff) {
+function drawReconLightningRays(ctx, geom, aff, tone = null) {
   ctx.save();
-  ctx.strokeStyle = squadArrowStroke(aff);
+  ctx.strokeStyle = squadArrowStroke(aff, tone);
   ctx.lineWidth = 2.4;
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
-  drawLightningRay(ctx, geom.leftRay, squadArrowStroke(aff));
-  drawLightningRay(ctx, geom.rightRay, squadArrowStroke(aff));
+  drawLightningRay(ctx, geom.leftRay, squadArrowStroke(aff, tone));
+  drawLightningRay(ctx, geom.rightRay, squadArrowStroke(aff, tone));
   ctx.restore();
 }
 
-function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady, lightningFromCenter = false) {
-  const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady, lightningFromCenter = false, tone = null) {
+  const pal = paletteFor(aff, tone);
   const bearingDeg = finiteNum(sector.bearingDeg ?? sector.centerBearingDeg, aff === "hostile" ? 270 : 90);
   const widthDeg = clamp(finiteNum(sector.widthDeg ?? sector.spanDeg, 60), 15, 160);
   const rangePx = clamp(finiteNum(sector.rangePx, 78), 44, 150);
@@ -1266,7 +1299,7 @@ function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady, lightn
       bearingDeg,
       widthDeg,
       rangePx,
-    }), aff);
+    }), aff, tone);
     return;
   }
 
@@ -1311,8 +1344,8 @@ function drawObservationSector(ctx, x, y, sector, aff, dpr, onAssetReady, lightn
   );
 }
 
-function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, skipSign = false) {
-  const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, skipSign = false, tone = null) {
+  const pal = paletteFor(aff, tone);
   const bearingDeg = unitBearingDeg(unit);
   const widthDeg = clamp(finiteNum((unit.ambushSector && unit.ambushSector.widthDeg) ?? unit.sectorWidthDeg, 46), 18, 120);
   const rangePx = clamp(finiteNum((unit.ambushSector && unit.ambushSector.rangePx) ?? unit.sectorRangePx, 64), 40, 120);
@@ -1352,20 +1385,20 @@ function drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, skipSi
   );
 }
 
-function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady, deployed = null) {
+function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady, deployed = null, tone = null) {
   const actionKey = normalizeActionKey(unit.tacticalAction || unit.action || unit.orderAction);
   const obsSector = unit.observationSector || unit.reconSector || null;
 
   const deployedSquad = Boolean(deployed && Array.isArray(deployed.layout) && deployed.layout.length > 0);
 
   if (obsSector) {
-    drawObservationSector(ctx, x, y, obsSector, aff, dpr, onAssetReady, deployedSquad);
+    drawObservationSector(ctx, x, y, obsSector, aff, dpr, onAssetReady, deployedSquad, tone);
   } else if (actionKey === "recon") {
     drawObservationSector(ctx, x, y, {
       bearingDeg: unitBearingDeg(unit),
       widthDeg: unit.sectorWidthDeg ?? 60,
       rangePx: unit.sectorRangePx ?? 74,
-    }, aff, dpr, onAssetReady, deployedSquad);
+    }, aff, dpr, onAssetReady, deployedSquad, tone);
     return;
   }
 
@@ -1376,7 +1409,7 @@ function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady, depl
   if (deployedSquad && actionKey !== "recon") {
     // Приказ раскрытого отделения: стрелка во всю ширину построения (не значок одного бойца).
     if (actionKey === "ambush") {
-      drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, true);
+      drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, true, tone);
     }
     const arrowGeom = computeSquadActionArrowGeometry({
       anchorX: x,
@@ -1385,12 +1418,12 @@ function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady, depl
       layout: deployed.layout,
       soldierSizePx: deployed.soldierSizePx,
     });
-    drawSquadActionArrow(ctx, arrowGeom, aff);
+    drawSquadActionArrow(ctx, arrowGeom, aff, tone);
     return;
   }
 
   if (actionKey === "ambush") {
-    drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady);
+    drawAmbushSectorAndSign(ctx, x, y, unit, aff, dpr, onAssetReady, false, tone);
     return;
   }
 
@@ -1406,8 +1439,8 @@ function drawTacticalActionOverlay(ctx, x, y, unit, aff, dpr, onAssetReady, depl
   drawSvgOrFallback(ctx, ax, ay, actionLogical, desc, onAssetReady, svgRot);
 }
 
-function drawUnitLabel(ctx, x, y, unit, aff, selected) {
-  const pal = SIDE_PALETTE[aff] || SIDE_PALETTE.friendly;
+function drawUnitLabel(ctx, x, y, unit, aff, selected, tone = null) {
+  const pal = paletteFor(aff, tone);
   const soldiers = getUnitSoldiers(unit);
   const alive = soldiers.filter((s) => s && s.alive !== false).length;
   const total = soldiers.length;
@@ -1421,7 +1454,7 @@ function drawUnitLabel(ctx, x, y, unit, aff, selected) {
   const bx = x - tw / 2 - 5;
   const by = y;
   ctx.fillStyle = "rgba(11, 17, 26, 0.84)";
-  ctx.strokeStyle = selected ? "#F5B942" : (aff === "hostile" ? "rgba(255, 128, 128, 0.45)" : "rgba(128, 224, 255, 0.45)");
+  ctx.strokeStyle = selected ? "#F5B942" : (aff === "hostile" && tone !== "dark_blue" ? "rgba(255, 128, 128, 0.45)" : "rgba(128, 224, 255, 0.45)");
   ctx.lineWidth = 1;
   ctx.beginPath();
   if (typeof ctx.roundRect === "function") {
@@ -1473,6 +1506,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
     if (pt.x < -140 || pt.y < -140 || pt.x > vpW + 140 || pt.y > vpH + 140) continue;
 
     const aff = affiliationOf(unit);
+    const tone = natoRenderer.resolveSymbolTone(unit, options.symbolToneOptions || {});
     const selected = (selectedId !== null && unit.id === selectedId) || unit.selected === true;
     const soldiers = getUnitSoldiers(unit);
     const posture = resolveFormationPosture(unit);
@@ -1488,14 +1522,14 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
 
     // 1. Контур позиции отделения (ОШС) — визуально объединяет бойцов с их отделением
     if (layout.length > 0) {
-      drawSquadFormationEnvelope(ctx, pt.x, pt.y, layout, posture, aff);
+      drawSquadFormationEnvelope(ctx, pt.x, pt.y, layout, posture, aff, tone);
     }
 
     // 2. Тактические сектора и знаки действий
     drawTacticalActionOverlay(ctx, pt.x, pt.y, unit, aff, dpr, onAssetReady, {
       layout,
       soldierSizePx: logicalSoldierSize,
-    });
+    }, tone);
 
     // 3. Подсветка выбранного подразделения
     if (selected) {
@@ -1507,6 +1541,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
       affiliation: aff,
       pixelSize: pixelUnitSize,
       headingDeg: isVehicleUnit(unit) ? finiteNum(unit.headingDeg, 0) : 0,
+      symbolTone: tone,
     });
     drawSvgOrFallback(ctx, pt.x, pt.y, logicalUnitSize, unitDesc, onAssetReady);
 
@@ -1539,7 +1574,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
     // 6. На крупном зуме (z >= 16) рисуем отдельных бойцов в составе отделения (строго без имён и портретов!)
     if (layout.length > 0) {
       for (const slot of layout) {
-        const sDesc = buildSoldierDescriptor(slot.soldier, aff, pixelSoldierSize);
+        const sDesc = buildSoldierDescriptor(slot.soldier, aff, pixelSoldierSize, tone);
         if (slot.soldier.alive === false) {
           ctx.save();
           ctx.globalAlpha = 0.45;
@@ -1554,7 +1589,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
     // 7. Компактная подпись подразделения (никогда не рисуем имена отдельных бойцов)
     if (showLabels) {
       const labelOffsetY = layout.length > 0 ? logicalUnitSize * 0.56 : logicalUnitSize * 0.46;
-      drawUnitLabel(ctx, pt.x, pt.y + labelOffsetY, unit, aff, selected);
+      drawUnitLabel(ctx, pt.x, pt.y + labelOffsetY, unit, aff, selected, tone);
     }
   }
 }

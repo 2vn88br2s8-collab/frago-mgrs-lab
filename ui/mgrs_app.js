@@ -16,6 +16,7 @@ import {
 } from "./order_chain_ui.js";
 import * as cardRoster from "./mgrs_card_roster.js";
 import { createMgrsMapLayer } from "./mgrs_map_layer.js";
+import * as combatStatusUi from "./combat_status_ui.js";
 import * as symbolsLayer from "./mgrs_symbols_layer.js";
 import { resolveSquadVolley, weaponProfile } from "../src/squad_combat.js";
 import { createRng } from "../src/rng.js";
@@ -53,6 +54,9 @@ import {
   enqueueChainedOrder,
   cancelLastChainOrder,
   clearUnitChain,
+  getUnitCombatStatus,
+  buildTurnSummary,
+  setMarchContactReaction,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -103,13 +107,29 @@ import {
 import {
   createEngineeringState,
   startDigging,
-  placeMinefield,
   startBreaching,
   stepEngineeringTurn,
   getEngineeringView,
+  startSquadObstacle,
+  toGrid,
+  ENGINEERING_RULES,
 } from "../src/engineering.js";
+import { openEngineeringPanel } from "./engineering_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
-import { createQuickBattleModal } from "./quick_battle_modal.js";
+import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
+import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
+import { applySandboxScenarioToState } from "../src/quick_battle.js";
+import {
+  isPoligonState,
+  isZsuFactionSide,
+  sideLabelRu,
+  unitSideColor,
+  poligonHqRadioId,
+  readSandboxVictoryResult,
+  sandboxVictoryBannerText,
+  sandboxVictoryAarHtml,
+  relabelSideText,
+} from "./poligon_ui.js";
 import { mountTacticalPanels, buildMapPointCardHtml } from "./tactical_panels.js";
 import {
   createOrderQueue,
@@ -910,6 +930,86 @@ export function initMgrsHud() {
     return callArtilleryStrike(unitId, targetPos, { ammoType: "smoke", task: "smoke", smokeDurationTurns: 3 });
   }
 
+  // «Мины» в радиальном меню: панель инженерных заграждений отделения, режим «сразу».
+  // Общий запуск заграждения для панели и для orderEngineering.
+  function applySquadObstacle(live, request) {
+    const res = startSquadObstacle(state, live, request);
+    if (!res || res.ok === false) {
+      const reason = (res && res.reasonRu) || "Заграждение не установлено.";
+      addLog("инженерка", live.name + ": " + reason);
+      showFlash(reason);
+      return res || { ok: false, reasonRu: reason };
+    }
+    const what = request && request.kind === "wire" ? "проволочное заграждение" : "минное заграждение";
+    addLog("инженерка", live.name + ": начата установка — " + what + ".");
+    showFlash((live.shortName || live.name) + ": установка начата — " + what);
+    persistHistory();
+    renderAll();
+    return res;
+  }
+
+  let engineeringPanel = null;
+  function openSquadEngineeringPanel(unit) {
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return null;
+    }
+    const commsCheck = checkCommsForOrder(unit);
+    if (!commsCheck.ok) return null;
+    if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn });
+    if (engineeringPanel && typeof engineeringPanel.close === "function") {
+      try { engineeringPanel.close(); } catch (_) { /* уже закрыта */ }
+    }
+    toggleSheetExpanded(false);
+    state.pendingAction = null;
+    setPrompt(null);
+    const unitId = unit.id;
+    engineeringPanel = openEngineeringPanel({
+      doc: document,
+      container: document.body,
+      unit,
+      engineeringState: state,
+      mode: "now",
+      onConfirm: (request) => {
+        const live = state.units.find((u) => u.id === unitId) || unit;
+        return applySquadObstacle(live, request);
+      },
+      onClose: () => { engineeringPanel = null; },
+    });
+    return engineeringPanel;
+  }
+
+  // Движок не задаёт дальность разминирования. Ограничение интерфейса: не дальше
+  // наибольшего удаления, на котором отделение само ставит заграждения (50 м), от края поля.
+  function minefieldDistanceM(mf, unit) {
+    if (!unit || !unit.position) return Infinity;
+    try {
+      const eng = state.engineering;
+      const p = toGrid(eng, unit.position);
+      const g = (v) => ({ e: v.easting, n: v.northing });
+      const seg = (a, b) => {
+        const dx = b.e - a.e, dy = b.n - a.n;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 > 0 ? Math.max(0, Math.min(1, ((p.e - a.e) * dx + (p.n - a.n) * dy) / len2)) : 0;
+        return Math.hypot(p.e - (a.e + t * dx), p.n - (a.n + t * dy));
+      };
+      if (mf.shape === "circle") return Math.max(0, Math.hypot(p.e - mf.center.easting, p.n - mf.center.northing) - mf.radiusM);
+      if (mf.shape === "strip") return Math.max(0, seg(g(mf.start), g(mf.end)) - (mf.widthM || 0) / 2);
+      if (mf.shape === "polygon" && Array.isArray(mf.polygon) && mf.polygon.length) {
+        const pts = mf.polygon.map(g);
+        let inside = false;
+        let best = Infinity;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+          best = Math.min(best, seg(pts[j], pts[i]));
+          if ((pts[i].n > p.n) !== (pts[j].n > p.n)
+            && p.e < (pts[j].e - pts[i].e) * (p.n - pts[i].n) / (pts[j].n - pts[i].n) + pts[i].e) inside = !inside;
+        }
+        return inside ? 0 : best;
+      }
+    } catch (_) { /* без геометрии поле недоступно для разминирования */ }
+    return Infinity;
+  }
+
   function orderEngineering(unitId, kind, targetPos = null) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit || !checkControllable(unit)) {
@@ -938,43 +1038,33 @@ export function initMgrsHud() {
     }
 
     if (kind === "mines" || kind === "def_mines") {
-      const pos = targetPos || unit.position;
-      const mf = placeMinefield(state.engineering, {
-        side: "zsu",
-        type: "mixed",
-        position: { lat: pos.lat, lon: pos.lon },
-        radiusM: 60,
-        placedByUnitId: unit.id,
-      });
-      const ok = Boolean(mf && (mf.ok !== false));
-      if (ok) {
-        const mgrs = latLonToMgrs(pos.lat, pos.lon, 1);
-        addLog("инженерка", `${unit.name}: установлено минное поле в ${mgrs}.`);
-        recordCausalEvent(state.causalityLog, {
-          turn: state.turn,
-          type: "engineering",
-          side: "zsu",
-          actorUnitId: unit.id,
-          textRu: `${unit.name}: постановка минного поля в ${mgrs}`,
-        });
-        showFlash(`Минное поле установлено: ${mgrs}`);
-      }
-      renderAll();
-      return { ok, minefield: mf?.minefield || mf };
+      // Мины ставятся полосой перед фронтом отделения; точка на карте не используется.
+      const res = applySquadObstacle(unit, { kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+      return { ...res, minefield: res.ok ? (res.objects[0] || null) : null };
     }
 
     if (kind === "breach" || kind === "def_breach") {
       const mfs = state.engineering.minefields || [];
-      let targetMf = mfs.find((m) => m && !m.breached);
+      const side = unit.side || state.playerSide || "zsu";
+      const reachM = ENGINEERING_RULES.geometry.maxDistanceM;
+      let targetMf = null;
+      let bestDistance = Infinity;
+      for (const m of mfs) {
+        if (!m || m.breached) continue;
+        const det = m.detectedBy;
+        const known = m.side === side || (Array.isArray(det) ? det.includes(side) : Boolean(det && det[side]));
+        if (!known) continue;
+        const d = minefieldDistanceM(m, unit);
+        if (d <= reachM && d < bestDistance) {
+          targetMf = m;
+          bestDistance = d;
+        }
+      }
       if (!targetMf) {
-        const placed = placeMinefield(state.engineering, {
-          side: "rf",
-          type: "anti_personnel",
-          position: targetPos || { lat: unit.position.lat + 0.0012, lon: unit.position.lon + 0.0015 },
-          radiusM: 50,
-          detectedBy: ["zsu"],
-        });
-        targetMf = placed.minefield || state.engineering.minefields[state.engineering.minefields.length - 1];
+        const reasonRu = "Нет обнаруженного минного поля рядом";
+        addLog("инженерка", reasonRu);
+        showFlash(reasonRu);
+        return { ok: false, reason: "no_known_minefield", reasonRu, error: reasonRu };
       }
       const mfCenter = targetMf.center || targetMf.position || unit.position;
       const res = startBreaching(state.engineering, {
@@ -1016,7 +1106,7 @@ export function initMgrsHud() {
     if (!breakdown || typeof breakdown !== "object") return rows;
     const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
     const sideKeyed = (breakdown.zsu && typeof breakdown.zsu === "object") || (breakdown.rf && typeof breakdown.rf === "object");
-    const line = (label, z, r) => rows.push('<div class="tt-aar-kv" data-aar-vp-row="1"><span>' + esc(label) + '</span><b>ЗСУ: ' + esc(String(z)) + ' · ВС РФ: ' + esc(String(r)) + '</b></div>');
+    const line = (label, z, r) => rows.push('<div class="tt-aar-kv" data-aar-vp-row="1"><span>' + esc(label) + '</span><b>' + esc(sideLabelRu(state, "zsu", "ЗСУ")) + ': ' + esc(String(z)) + ' · ' + esc(sideLabelRu(state, "rf", "ВС РФ")) + ': ' + esc(String(r)) + '</b></div>');
     if (sideKeyed) {
       const z = breakdown.zsu && typeof breakdown.zsu === "object" ? breakdown.zsu : {};
       const r = breakdown.rf && typeof breakdown.rf === "object" ? breakdown.rf : {};
@@ -1158,10 +1248,15 @@ export function initMgrsHud() {
       ? rep.timeline.slice(-12).map((ev) => `<li>Ход ${ev.turn ?? "—"}: ${esc(ev.textRu || ev.type || "")}</li>`).join("")
       : "<li>События причинной цепочки будут записаны по ходу боя</li>";
 
+    const poligonResultHtml = sandboxVictoryAarHtml(state, esc);
+    const aarSideZsu = esc(sideLabelRu(state, "zsu", "ЗСУ"));
+    const aarSideRf = esc(sideLabelRu(state, "rf", "ВС РФ"));
+
     body.innerHTML = `
+      ${poligonResultHtml}
       <div class="tt-aar-section" data-aar-section="vp">
         <h4>Очки победы (ОП) по пунктам</h4>
-        <div class="tt-aar-kv"><span>Итого ОП</span><b>ЗСУ: ${vp.zsu ?? 0} · ВС РФ: ${vp.rf ?? 0}</b></div>
+        <div class="tt-aar-kv"><span>Итого ОП</span><b>${aarSideZsu}: ${vp.zsu ?? 0} · ${aarSideRf}: ${vp.rf ?? 0}</b></div>
         ${vpBreakdownRows.join("")}
         <div class="tt-aar-note" data-aar-hidden-bonuses="false">Скрытые бонусы: нет (0)</div>
       </div>
@@ -1172,13 +1267,13 @@ export function initMgrsHud() {
       </div>
       <div class="tt-aar-section" data-aar-section="tccc">
         <h4>Потери личного состава (TCCC)</h4>
-        <div class="tt-aar-kv"><span>ЗСУ</span><b>${esc(fmtCas(casZsu))}</b></div>
-        <div class="tt-aar-kv"><span>ВС РФ</span><b>${esc(fmtCas(casRf))}</b></div>
+        <div class="tt-aar-kv"><span>${aarSideZsu}</span><b>${esc(fmtCas(casZsu))}</b></div>
+        <div class="tt-aar-kv"><span>${aarSideRf}</span><b>${esc(fmtCas(casRf))}</b></div>
       </div>
       <div class="tt-aar-section" data-aar-section="ammo">
         <h4>Расход боекомплекта (БК)</h4>
-        <div class="tt-aar-kv"><span>ЗСУ</span><b>${esc(fmtAmmo(ammoZsu, "zsu"))}</b></div>
-        <div class="tt-aar-kv"><span>ВС РФ</span><b>${esc(fmtAmmo(ammoRf, "rf"))}</b></div>
+        <div class="tt-aar-kv"><span>${aarSideZsu}</span><b>${esc(fmtAmmo(ammoZsu, "zsu"))}</b></div>
+        <div class="tt-aar-kv"><span>${aarSideRf}</span><b>${esc(fmtAmmo(ammoRf, "rf"))}</b></div>
       </div>
       <div class="tt-aar-section" data-aar-section="turning">
         <h4>Точки перелома</h4>
@@ -1207,7 +1302,7 @@ export function initMgrsHud() {
 
   function showFlash(text) {
     if (!flashEl || !text) return;
-    flashEl.textContent = text;
+    flashEl.textContent = relabelSideText(text, state);
     flashEl.style.display = "block";
     if (flashTimer) clearTimeout(flashTimer);
     flashTimer = setTimeout(() => {
@@ -1229,7 +1324,7 @@ export function initMgrsHud() {
   }
 
   function addLog(kind, text) {
-    state.log.push({ time: state.clock, kind, text });
+    state.log.push({ time: state.clock, kind, text: relabelSideText(text, state) });
     if (openDrawer === "log") {
       cardRoster.renderBattleLog(q("logBody"), state.log, state);
     }
@@ -1473,7 +1568,7 @@ export function initMgrsHud() {
   function setPrompt(text) {
     if (!promptPill || !promptText) return;
     if (text) {
-      promptText.textContent = text;
+      promptText.textContent = relabelSideText(text, state);
       promptPill.classList.add("show");
     } else {
       promptPill.classList.remove("show");
@@ -1614,7 +1709,7 @@ export function initMgrsHud() {
     if (!checkCommsForOrder(unit).ok) return;
     if (spec.kind === "move") {
       state.pendingAction = { type: "move", queued: true, actionId, maneuverMode: spec.maneuverMode, label: item?.label || "Манёвр", unitId: unit.id };
-      setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[spec.maneuverMode], { queued: true }));
+      setPrompt(marchPromptFor(unit, formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[spec.maneuverMode], { queued: true }), spec.maneuverMode));
       renderAll();
       return;
     }
@@ -2000,7 +2095,7 @@ export function initMgrsHud() {
     // Состояние: сводка, 5 шкал, причины.
     if (left) {
       [...left.children].forEach((ch) => {
-        if (ch.matches("h4, .mgrs-meta-line:not(.mgrs-cls-summary), .mgrs-fort-cover-row, .mgrs-eng-status, .mgrs-ue-box, .mgrs-enemy-readonly")) pState.appendChild(ch);
+        if (ch.matches("h4, .mgrs-meta-line:not(.mgrs-cls-summary), .mgrs-fort-cover-row, .mgrs-eng-status, .eng-stock-card, .mgrs-ue-box, .mgrs-enemy-readonly")) pState.appendChild(ch);
       });
     }
     // Приказы: манёвр, маршрут, действия, секторы, очередь приказов.
@@ -2064,6 +2159,7 @@ export function initMgrsHud() {
     const unit = selectedUnit();
     renderUnitCycler();
     if (!unit) {
+      renderCardCombatStatus(null, false);
       sheetEl.hidden = true;
       // Мобильный UX: без выбранного подразделения нижняя карточка и подсказка скрыты — максимум карты.
       emptyEl.hidden = true;
@@ -2189,6 +2285,7 @@ export function initMgrsHud() {
       }
     }
     if (enemyCard) applyEnemyIntelCard(unit, stEl);
+    renderCardCombatStatus(unit, !enemyCard);
     syncCssMetrics();
   }
 
@@ -2266,7 +2363,7 @@ export function initMgrsHud() {
       if (orderQueueUi.type === "move") {
         toggleSheetExpanded(false);
         state.pendingAction = { type: "move", queueBuilder: true, unitId: unit.id, trigger };
-        setPrompt((unit.shortName || unit.name) + ": Маршрут в очередь — коснитесь новой точки на карте");
+        setPrompt(marchPromptFor(unit, (unit.shortName || unit.name) + ": Маршрут в очередь — коснитесь новой точки на карте", unit.maneuverMode || unit.route?.maneuverMode || "contact"));
         renderAll();
         return;
       }
@@ -2714,10 +2811,7 @@ export function initMgrsHud() {
       return true;
     }
     if (actionId === "def_mines") {
-      toggleSheetExpanded(false);
-      state.pendingAction = { type: "mines", unitId: unit.id };
-      setPrompt(`${unit.shortName || unit.name}: Инженерка — выберите точку для минного поля`);
-      renderAll();
+      openSquadEngineeringPanel(unit);
       return true;
     }
     if (actionId === "def_breach") {
@@ -2746,8 +2840,10 @@ export function initMgrsHud() {
     renderActionIcon(item, u) {
       const actionKey = RADIAL_TO_TACTICAL_ACTION[item?.id];
       if (!actionKey) return null;
+      // У «Контакта» действие advance_to_contact, а значок остаётся прежним значком разведки.
+      const iconKey = actionKey === "advance_to_contact" ? "recon" : actionKey;
       try {
-        return renderActionSvg(actionKey, {
+        return renderActionSvg(iconKey, {
           size: item.isOuter ? 22 : 24,
           side: u?.side || selectedUnit()?.side || "zsu",
           halo: true,
@@ -2823,7 +2919,7 @@ export function initMgrsHud() {
         const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
         if (tactical) setUnitTacticalAction(unit.id, tactical);
         state.pendingAction = { type: "move", actionId, maneuverMode: modeFromRadial, label: item?.label || "Манёвр", unitId: unit.id };
-        setPrompt(formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[modeFromRadial], { queued: false }));
+        setPrompt(marchPromptFor(unit, formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[modeFromRadial], { queued: false }), modeFromRadial));
         renderAll();
         return;
       }
@@ -2972,6 +3068,27 @@ export function initMgrsHud() {
       }
       if (!state.pendingAction && tacticalPanels && tacticalPanels.handleMapTap({ worldPos, hitUnits })) return;
 
+      if (!state.pendingAction && !casevacPickKind && !(coaIstarUi && coaIstarUi.isPicking())
+        && !(tacticalPanels && typeof tacticalPanels.isReplaying === "function" && tacticalPanels.isReplaying())
+        && screenPos && mapLayer && typeof mapLayer.hitTestCombatStatus === "function") {
+        const rect = typeof canvas.getBoundingClientRect === "function" ? canvas.getBoundingClientRect() : { left: 0, top: 0 };
+        const badge = mapLayer.hitTestCombatStatus(screenPos.x - (rect.left || 0), screenPos.y - (rect.top || 0));
+        if (badge && badge.unitId != null) {
+          // Причина — по виду значка: остановка, отказ от огня, нет связи / нет БК.
+          const reason = badge.status === "halted" ? badge.haltReasonRu
+            : badge.status === "no_fire" ? badge.fireReasonRu
+            : badge.statusRu;
+          const head = badge.labelRu || "";
+          const sameText = head && reason && head.toLocaleLowerCase("ru-RU") === String(reason).toLocaleLowerCase("ru-RU");
+          const label = head && reason && !sameText ? head + ": " + reason : (reason || head);
+          if (radial && radial.isOpen()) radial.close();
+          if (state.selectedUnitId !== badge.unitId) selectUnit(badge.unitId);
+          hideMapInfo();
+          if (label) showFlash(label);
+          return;
+        }
+      }
+
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
         const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         const enemyHit = hitUnits.find((h) => h.unit && !checkControllable(h.unit));
@@ -3039,14 +3156,6 @@ export function initMgrsHud() {
         state.pendingAction = null;
         setPrompt(null);
         deploySmoke(uid, worldPos);
-        return;
-      }
-
-      if (state.pendingAction && state.pendingAction.type === "mines") {
-        const uid = state.pendingAction.unitId || selectedUnit()?.id;
-        state.pendingAction = null;
-        setPrompt(null);
-        orderEngineering(uid, "mines", worldPos);
         return;
       }
 
@@ -3164,6 +3273,17 @@ export function initMgrsHud() {
 
   function renderVictoryBanner() {
     if (!victoryBanner) return;
+    if (isPoligonState(state) || state.sandboxVictory) {
+      const text = sandboxVictoryBannerText(state);
+      const poligonTextEl = q("victoryText");
+      if (!text) {
+        victoryBanner.hidden = true;
+        return;
+      }
+      if (poligonTextEl) poligonTextEl.textContent = text;
+      victoryBanner.hidden = false;
+      return;
+    }
     const vs = state.victoryStatus;
     if (!vs || vs.status !== "finished" || !vs.result) {
       victoryBanner.hidden = true;
@@ -3215,12 +3335,250 @@ export function initMgrsHud() {
     } catch { /* оверлеи не должны ломать отрисовку HUD */ }
   }
 
+
+  // -------------------------------------------------------------------------
+  // Боевой статус своих подразделений: значки на карте, блок в карточке, итог хода.
+  // Причины берутся только из движка (getUnitCombatStatus / buildTurnSummary).
+  // -------------------------------------------------------------------------
+  let combatStatusMap = {};
+  let combatStatusFingerprint = null;
+  let combatStatusCacheValid = false;
+  let turnSummaryCtl = null;
+  let turnSummaryHost = null;
+  const cardStatusCtls = { compact: null, expanded: null };
+
+  function invalidateCombatStatusCache() {
+    combatStatusCacheValid = false;
+    combatStatusFingerprint = null;
+  }
+
+  /** Дешёвый отпечаток входов getUnitCombatStatus. При ошибке — null, статус считается заново. */
+  function combatStatusInputsFingerprint() {
+    try {
+      const fp = JSON.stringify([
+        state.units,
+        state.turn,
+        state.turnDurationMin,
+        state.playerSide || "zsu",
+        state.useTerrainDem,
+        state.doctrine,
+        state.doctrines,
+        state.doctrineConfig,
+        state.doctrineState,
+        state.fireSupport?.smokeScreens,
+        state.scene?.obstacles,
+        state.scene?.losObstacles,
+        state.scene?.buildings,
+        state.scene?.forests,
+        state.scene?.trenches,
+        state.engineering,
+        state.coverBySoldierId,
+        state.losByPair,
+        state.terrain,
+      ]);
+      return fp;
+    } catch {
+      return null;
+    }
+  }
+
+  function refreshCombatStatuses() {
+    const playerSide = state.playerSide || "zsu";
+    const fp = combatStatusInputsFingerprint();
+    if (!(fp !== null && combatStatusCacheValid && fp === combatStatusFingerprint)) {
+      const next = {};
+      for (const u of state.units || []) {
+        if (!u || u.id == null || !checkControllable(u)) continue;
+        try {
+          const st = getUnitCombatStatus(state, u.id);
+          if (st) next[u.id] = st;
+        } catch { /* статус необязателен для отрисовки */ }
+      }
+      combatStatusMap = next;
+      combatStatusFingerprint = fp;
+      combatStatusCacheValid = fp !== null;
+    }
+    if (mapLayer && typeof mapLayer.setCombatStatuses === "function") {
+      mapLayer.setCombatStatuses(combatStatusMap, { playerSide, state, redraw: false });
+    }
+  }
+
+  function combatStatusDeps() {
+    return {
+      getState: () => state,
+      // Статусы уже посчитаны в этом renderAll — карточка берёт их оттуда, без повторного расчёта.
+      getUnitCombatStatus: (st, unitId) => (combatStatusMap && Object.prototype.hasOwnProperty.call(combatStatusMap, unitId)
+        ? combatStatusMap[unitId]
+        : getUnitCombatStatus(st, unitId)),
+      setMarchContactReaction: (st, unitId, value) => applyMarchContactReaction(unitId, value),
+    };
+  }
+
+  function applyMarchContactReaction(unitId, value) {
+    const unit = (state.units || []).find((u) => u && u.id === unitId);
+    if (!unit || !checkControllable(unit)) return { ok: false, error: "Подразделение недоступно" };
+    const res = setMarchContactReaction(state, unitId, value);
+    if (res && res.ok === false) {
+      showFlash(res.error || res.reasonRu || res.reason || "Реакция на контакт не изменена");
+      return res;
+    }
+    try { persistHistory(); } catch {}
+    syncActiveRouteForUnit(selectedUnit());
+    renderAll();
+    return res;
+  }
+
+  function ensureCardStatusHost(kind) {
+    if (typeof document === "undefined") return null;
+    if (kind === "compact") {
+      const peek = sheetEl?.querySelector?.(".tt-peek");
+      if (!peek) return null;
+      const sheetRoot = peek.closest(".tt-unit-sheet") || peek;
+      let host = sheetRoot.querySelector('[data-combat-status-host="compact"]');
+      if (!host) {
+        host = document.createElement("div");
+        host.className = "chu-card-status-host chu-card-status-peek";
+        host.setAttribute("data-combat-status-host", "compact");
+      }
+      // В строке ручки свёрнутой карточки, а не отдельной строкой под шкалами.
+      if (host.parentElement !== sheetRoot) sheetRoot.insertBefore(host, sheetRoot.firstChild);
+      return host;
+    }
+    const details = q("details");
+    if (!details) return null;
+    // Верх страницы «Состояние»; если страницы не построены — сетка подробностей.
+    const page = details.querySelector('.tt-sheet-page[data-sheet-page="state"]') || details.querySelector(".tt-sheet-page");
+    const target = page || details.querySelector(":scope > .tt-detail-grid") || details;
+    let host = details.querySelector('[data-combat-status-host="expanded"]');
+    if (!host) {
+      host = document.createElement("div");
+      host.className = "chu-card-status-host chu-card-status-expanded";
+      host.setAttribute("data-combat-status-host", "expanded");
+    }
+    if (host.parentElement !== target || target.firstChild !== host) target.insertBefore(host, target.firstChild);
+    return host;
+  }
+
+  /** В свёрнутой карточке вместо кнопок выбора — строка «При контакте: …» без обработчиков. */
+  function replaceCompactMarchChoice(host) {
+    const group = host?.querySelector?.(".chu-march-reaction");
+    if (!group) return;
+    const value = group.getAttribute("data-march-reaction");
+    const label = combatStatusUi.marchContactReactionLabelRu(value);
+    if (!label) { group.remove(); return; }
+    const span = document.createElement("span");
+    span.className = "chu-status-line chu-march-reaction-compact";
+    span.setAttribute("data-march-reaction", value);
+    span.textContent = "При контакте: " + label;
+    group.replaceWith(span);
+  }
+
+  /** На ручке свёрнутой карточки — только essentials: слева значок или режим огня, справа реакция или причина. */
+  function fitCompactStatusToHandle(host) {
+    replaceCompactMarchChoice(host);
+    const root = host?.querySelector?.(".chu-status-compact");
+    if (!root) return;
+    const badge = root.querySelector(".chu-status-badge");
+    const fireMode = root.querySelector("[data-fire-mode]");
+    const fireReason = root.querySelector("[data-fire-reason]");
+    const halt = root.querySelector("[data-halt]");
+    const march = root.querySelector("[data-march-reaction]");
+    const status = root.getAttribute("data-status") || "";
+    const left = badge || fireMode;
+    let right = null;
+    if (march) right = march;
+    else if (status === "halted" && halt) right = halt;
+    else if (status === "no_fire" && fireReason) right = fireReason;
+    else if (badge && fireMode) right = fireMode;
+    for (const el of [...root.children]) {
+      if (el !== left && el !== right) el.remove();
+    }
+    if (left) left.setAttribute("data-compact-side", "left");
+    if (right && right !== left) right.setAttribute("data-compact-side", "right");
+  }
+
+  function renderCardCombatStatus(unit, own) {
+    for (const kind of ["compact", "expanded"]) {
+      if (kind === "expanded" && !state.sheetExpanded) continue;
+      const host = own && unit ? ensureCardStatusHost(kind) : (kind === "compact"
+        ? sheetEl?.querySelector?.('[data-combat-status-host="compact"]')
+        : q("details")?.querySelector?.('[data-combat-status-host="expanded"]'));
+      if (!host) continue;
+      if (!own || !unit) {
+        if (cardStatusCtls[kind]) { cardStatusCtls[kind].unmount(); cardStatusCtls[kind] = null; }
+        host.innerHTML = "";
+        host.hidden = true;
+        continue;
+      }
+      // Свёрнутый блок виден только в свёрнутой карточке.
+      host.hidden = kind === "compact" && !!state.sheetExpanded;
+      if (!cardStatusCtls[kind] || cardStatusCtls[kind].host !== host) {
+        cardStatusCtls[kind] = combatStatusUi.mountUnitCombatStatus(host, combatStatusDeps(), { unitId: unit.id, view: kind });
+        cardStatusCtls[kind].host = host;
+      } else {
+        cardStatusCtls[kind].update(unit.id);
+      }
+      if (kind === "compact") fitCompactStatusToHandle(host);
+    }
+    if (!state.sheetExpanded && cardStatusCtls.expanded && !q("details")?.contains?.(cardStatusCtls.expanded.host)) {
+      cardStatusCtls.expanded = null;
+    }
+  }
+
+  function ensureTurnSummaryHost() {
+    if (turnSummaryHost || typeof document === "undefined") return turnSummaryHost;
+    const drawer = document.getElementById("ttLogDrawer");
+    const log = drawer?.querySelector?.(".tt-log");
+    if (!drawer || !log) return null;
+    turnSummaryHost = document.createElement("div");
+    turnSummaryHost.className = "chu-turn-summary-host";
+    turnSummaryHost.setAttribute("data-turn-summary-host", "1");
+    drawer.insertBefore(turnSummaryHost, log);
+    return turnSummaryHost;
+  }
+
+  function showTurnSummary(report) {
+    const host = ensureTurnSummaryHost();
+    if (!host) return;
+    const side = state.playerSide || "zsu";
+    if (!turnSummaryCtl) {
+      turnSummaryCtl = combatStatusUi.mountTurnSummary(host, { getState: () => state, buildTurnSummary, side }, { report, side, open: false });
+    } else {
+      turnSummaryCtl.update(report);
+    }
+    const d = host.querySelector?.("details.chu-turn-summary");
+    if (d) d.open = false;
+  }
+
+  function clearTurnSummary() {
+    if (turnSummaryHost) turnSummaryHost.innerHTML = "";
+    turnSummaryCtl = null;
+  }
+
+  function marchPromptFor(unit, text, mode) {
+    if (!unit) return text;
+    // Для марша статус даёт реакцию только когда подразделение уже в марше.
+    // Иначе новый маршрут возьмёт сохранённую реакцию — тот же порядок, что у движка.
+    const deps = {
+      getUnitCombatStatus: (st, unitId) => {
+        const status = getUnitCombatStatus(st, unitId);
+        if (mode !== "fast" || !status || typeof status !== "object") return status;
+        if (status.marchContactReaction === "breakthrough" || status.marchContactReaction === "engage") return status;
+        const stored = [unit.route?.marchContactReaction, unit.marchContactReaction, unit.order?.marchContactReaction]
+          .find((v) => v === "breakthrough" || v === "engage");
+        return stored ? { ...status, marchContactReaction: stored } : status;
+      },
+    };
+    return combatStatusUi.marchRouteHintForUnit(deps, state, unit.id, text, { maneuverMode: mode });
+  }
+
   function renderAll() {
     const vp = mapLayer.getViewport();
     if (zoomValEl) zoomValEl.textContent = formatZoomLabel(vp.zoom);
     normalizeEngineLogEntries();
     syncEngineeringViewAndCover();
     cardRoster.renderHeaderTelemetry({ root, state, viewport: vp, cursorWorld: lastCursorWorld });
+    refreshCombatStatuses();
     renderUnitSheet();
     renderVictoryBanner();
     syncRound2MapOverlays();
@@ -3476,7 +3834,7 @@ export function initMgrsHud() {
   burgerMenu.setAttribute("aria-label", "Меню инструментов");
   burgerMenu.innerHTML = `
     <button type="button" role="menuitem" class="tt-burger-item mci-launch tt-menu-entry" data-tt="mainMenuBtn" data-mmd-launch="1">Меню</button>
-    <button type="button" role="menuitem" class="tt-burger-item tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">Быстрый бой</button>
+    <button type="button" role="menuitem" class="tt-burger-item tt-qb-entry" data-tt="quickBattleBtn" data-qb-entry="1">Полигон</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="ovt">ОВТ</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="save">Сохранить бой</button>
     <button type="button" role="menuitem" class="tt-burger-item tp-tool-btn" data-tp-open="replay">Повтор боя</button>
@@ -3502,7 +3860,7 @@ export function initMgrsHud() {
     }
     if (btn.matches("[data-qb-entry]")) {
       if (openDrawer) setDrawer(null);
-      quickBattleModal.open();
+      poligonModal.open();
       return;
     }
     if (btn.matches("[data-mci-launch]")) {
@@ -3780,6 +4138,8 @@ export function initMgrsHud() {
     refreshIntelAndSensors();
     syncActiveRouteForUnit(sel);
     mapLayer.setLosRay(null);
+    clearTurnSummary();
+    invalidateCombatStatusCache();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
   }
@@ -4048,7 +4408,15 @@ export function initMgrsHud() {
 
     // Итог доктринальной победы/поражения берётся из единого прохода resolveTurn.
     try {
-      if (state.doctrineConfig) {
+      if (isPoligonState(state) || state.sandboxVictory) {
+        // «Полигон»: итог по условиям state.sandboxVictory; вызов оценки добавит движок позже.
+        const poligonResult = readSandboxVictoryResult(state);
+        if (poligonResult && state.poligonResultAnnouncedTurn !== poligonResult.turn) {
+          state.poligonResultAnnouncedTurn = poligonResult.turn;
+          addLog("ход", "Итог боя: " + (sandboxVictoryBannerText(state) || ""));
+          openAar();
+        }
+      } else if (state.doctrineConfig) {
         state.victoryStatus = report?.victory ?? state.victory ?? null;
         if (state.victoryStatus?.status === "finished" && state.victoryStatus.result) {
           const w = state.victoryStatus.result.winner === "zsu" ? "ЗСУ" : state.victoryStatus.result.winner === "rf" ? "РФ" : "Ничья";
@@ -4060,7 +4428,9 @@ export function initMgrsHud() {
       // не прерываем ход при отсутствии опциональной геометрии зон
     }
 
-    state.phaseLabel = "Планирование: ЗСУ";
+    state.phaseLabel = isPoligonState(state)
+      ? "Планирование: " + sideLabelRu(state, state.activeSide || state.playerSide || "zsu")
+      : "Планирование: ЗСУ";
     // Блок 10.6: продвижение резервов батальона и запросов старшему начальнику.
     if (state.higherHqState) {
       try {
@@ -4075,6 +4445,7 @@ export function initMgrsHud() {
     recordTurnSnapshot(historyStore, snapshotPayload(), `Ход ${state.turn} (${state.clock})`);
     persistHistory();
     renderAll();
+    showTurnSummary(report);
     if (openDrawer === "log") renderLogDrawer();
     return { ...report, victoryStatus: state.victoryStatus, aiPlan, aiApplied, fireSupportReport, engineeringReport };
   }
@@ -4200,6 +4571,8 @@ export function initMgrsHud() {
     refreshIntelAndSensors();
     syncActiveRouteForUnit(selectedUnit());
     mapLayer.setLosRay(null);
+    clearTurnSummary();
+    invalidateCombatStatusCache();
     const center = scenario.sector && Number.isFinite(scenario.sector.lat)
       ? scenario.sector
       : scenario.flot?.center;
@@ -4209,6 +4582,140 @@ export function initMgrsHud() {
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
     showFlash(`Быстрый бой: ${scenario.sector?.mgrs || ""} · ${scenario.task?.labelRu || ""}`);
+    return state;
+  }
+
+  // -------------------------------------------------------------------------
+  // «Полигон»: загрузка сценария батальона на батальон в живую партию
+  // -------------------------------------------------------------------------
+  function buildPoligonLiveState(scenario) {
+    const controllers = scenario.controllers || {};
+    const playerSide = controllers.rf === "human" && controllers.zsu !== "human"
+      ? "rf"
+      : (scenario.playerSide === "rf" ? "rf" : "zsu");
+    const profiles = scenario.sideProfiles || {};
+    const units = (scenario.units || []).map((u) => {
+      const soil = u.position ? getSoilAtLatLon(u.position.lat, u.position.lon) : null;
+      const profile = profiles[u.side] || {};
+      return {
+        ...u,
+        faction: u.faction || profile.faction || "zsu",
+        symbolTone: u.symbolTone ?? profile.symbolTone,
+        soilLabel: soil?.soilClassRu || soil?.textureRu || scenario.sector?.soilClassRu || "суглинок",
+        ammoPct: Number.isFinite(u.ammoPct) ? u.ammoPct : 100,
+        color: unitSideColor({ ...u, faction: u.faction || profile.faction || "zsu" }, { mode: "poligon", sideProfiles: profiles }, FRIENDLY_COLOR, HOSTILE_COLOR),
+        sectorArcDeg: Number.isFinite(u.sectorArcDeg) ? u.sectorArcDeg : DEFAULT_SECTOR_ARC_DEG,
+        observationSector: u.observationSector ?? null,
+      };
+    });
+    const gs = createGameState({
+      ...scenario,
+      units,
+      turn: 1,
+      startClock: scenario.clock || scenario.environment?.startClock || "11:00",
+      playerSide,
+    });
+    gs.mode = "poligon";
+    gs.activeSide = playerSide;
+    const label = (side) => sideLabelRu({ mode: "poligon", sideProfiles: profiles }, side);
+    gs.phaseLabel = "Планирование: " + label(playerSide);
+    const friendly = gs.units.filter((u) => isPlayerControllable(u, playerSide));
+    const first = friendly[0] || gs.units[0] || null;
+    gs.activeMgrs = scenario.sector?.mgrs || first?.mgrs || null;
+    gs.activeSoilLabel = scenario.sector?.soilClassRu || first?.soilLabel || "суглинок";
+    gs.selectedUnitId = first ? first.id : null;
+    gs.lastFriendlyUnitId = first ? first.id : null;
+    gs.sheetExpanded = false;
+    gs.pendingAction = null;
+    gs.scenarioName = "Полигон · " + (scenario.sector?.nameRu || scenario.location?.nameRu || "район");
+    gs.initialUnitsSnapshot = serializeGameState({ units: gs.units }).units;
+    gs.victoryStatus = null;
+
+    gs.fowEnabled = true;
+    gs.intel = createIntelState();
+    gs.sensorFusion = createSensorFusionState();
+    gs.sensorEvents = [];
+    gs.fusedContacts = [];
+    gs.intelView = null;
+    gs.intelVisibleEnemyIds = [];
+
+    const anchorOf = (side) => {
+      const a = scenario.anchors && scenario.anchors[side];
+      if (a && Number.isFinite(a.lat) && Number.isFinite(a.lon)) return { lat: a.lat, lon: a.lon };
+      const list = gs.units.filter((u) => u.side === side && u.position);
+      if (!list.length) return scenario.sector ? { lat: scenario.sector.lat, lon: scenario.sector.lon } : { lat: 50.6, lon: 30.2 };
+      return {
+        lat: list.reduce((acc, u) => acc + u.position.lat, 0) / list.length,
+        lon: list.reduce((acc, u) => acc + u.position.lon, 0) / list.length,
+      };
+    };
+    const profState = { mode: "poligon", sideProfiles: profiles };
+    gs.hq = [
+      { id: "hq_zsu", side: "zsu", position: { ...anchorOf("zsu") }, radioId: poligonHqRadioId(profState, "zsu", "harris_prc_152") },
+      { id: "hq_rf", side: "rf", position: { ...anchorOf("rf") }, radioId: poligonHqRadioId(profState, "rf", "azart_r187p1") },
+    ];
+
+    // Свежее состояние огневой поддержки; батареи обеих сторон ставит applySandboxScenarioToState.
+    gs.fireSupport = createFireSupportState({
+      seed: Number.isFinite(scenario.seed) ? scenario.seed : undefined,
+      turn: Math.max(0, (gs.turn || 1) - 1),
+      turnMinutes: gs.turnDurationMin || 10,
+    });
+    applySandboxScenarioToState(gs, scenario);
+    gs.engineering = createEngineeringState({ turn: 1 });
+    gs.causalityLog = createCausalityLog({ battleId: "poligon_" + scenario.seed, playerSide });
+
+    const initComms = evaluateStateComms(gs);
+    applyCommsToState(gs, initComms);
+    updateMorale(gs, { turn: 1, commsState: initComms });
+
+    gs.log = [
+      { time: gs.clock, kind: "сценарий", text: "Полигон: " + (scenario.sector?.nameRu || "район"), },
+      { time: gs.clock, kind: "система", text: scenario.summaryRu || "Сценарий «Полигона» загружен." },
+    ];
+    return gs;
+  }
+
+  function loadPoligonScenario(scenario, setup) {
+    let built = scenario;
+    if (setup && typeof setup === "object") {
+      built = buildSandboxScenarioWithPersonnel(setup);
+    } else if (scenario && scenario.setup && (!Array.isArray(scenario.units) || !scenario.units.length)) {
+      built = buildSandboxScenarioWithPersonnel(scenario.setup);
+    }
+    if (!built || !Array.isArray(built.units)) return null;
+    const next = buildPoligonLiveState(built);
+    for (const k of Object.keys(state)) {
+      if (k === "rng") continue;
+      delete state[k];
+    }
+    Object.assign(state, next);
+    if (!state.rng || typeof state.rng.getState !== "function") state.rng = createRng(state.seed ?? 20220224);
+    state.pendingAction = null;
+    setPrompt(null);
+    closePreTurnSummary();
+    if (radial.isOpen()) radial.close();
+    hideStackPicker();
+    hideMapInfo();
+    setDrawer(null);
+    try { closeAar(); } catch (_) { /* окно разбора необязательно */ }
+
+    const snap0 = snapshotPayload();
+    historyStore = createHistoryStore(snap0, { seed: state.seed ?? 20220224, summary: "Старт «Полигона»" });
+    persistHistory();
+
+    refreshIntelAndSensors();
+    syncActiveRouteForUnit(selectedUnit());
+    mapLayer.setLosRay(null);
+    clearTurnSummary();
+    invalidateCombatStatusCache();
+    const center = built.sector && Number.isFinite(built.sector.lat) ? built.sector : built.location?.center;
+    if (center && Number.isFinite(center.lat) && Number.isFinite(center.lon)) {
+      mapLayer.centerOn(center.lat, center.lon);
+    }
+    renderAll();
+    if (openDrawer === "log") renderLogDrawer();
+    showFlash("Полигон: " + (built.sector?.mgrs || built.location?.center?.mgrs || ""));
     return state;
   }
 
@@ -4229,6 +4736,12 @@ export function initMgrsHud() {
   const quickBattleModal = createQuickBattleModal({
     mount: document.body,
     onLaunch: (scenario) => { loadQuickBattleScenario(scenario); },
+  });
+
+  // «Полигон»: экран настройки боя батальона на батальон; запуск собирает сценарий с личным составом.
+  const poligonModal = createPoligonModal({
+    mount: document.body,
+    onLaunch: (scenario, setup) => { loadPoligonScenario(scenario, setup); },
   });
 
   q("endBtn")?.addEventListener("click", () => openPreTurnSummary());
@@ -4255,7 +4768,8 @@ export function initMgrsHud() {
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (quickBattleModal.isOpen()) quickBattleModal.close();
+      if (poligonModal.isOpen()) poligonModal.close();
+      else if (quickBattleModal.isOpen()) quickBattleModal.close();
       else if (q("aarModal") && !q("aarModal").hidden) closeAar();
       else if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
       else if (legendTooltip && legendTooltip.isVisible()) legendTooltip.hide();
@@ -4465,7 +4979,7 @@ export function initMgrsHud() {
     getWorld: () => { casevacStagingPreview(); return state; },
     onPlayMap: () => { menuMdmpUi?.close(); syncOverlayOpenClassSafe(); },
     onOpenOvt: () => { if (openDrawer) setDrawer(null); tacticalPanels?.openOvt?.(); syncOverlayOpenClassSafe(); },
-    onOpenQuickBattle: () => { if (openDrawer) setDrawer(null); quickBattleModal.open(); syncOverlayOpenClassSafe(); },
+    onOpenQuickBattle: () => { if (openDrawer) setDrawer(null); poligonModal.open(); syncOverlayOpenClassSafe(); },
     onStartScenario: (stageId) => startScenarioFromMenu(stageId),
     onSetCasevacStaging: (staging) => { if (staging === null || staging === undefined) resetCasevacStaging(); },
     onBeginPickCasevacPoint: (kind) => beginCasevacPick(kind),
@@ -4538,6 +5052,8 @@ export function initMgrsHud() {
     setPreviewPoint,
     setUnitCommsStatus,
     quickBattle: quickBattleModal,
+    poligon: poligonModal,
+    loadPoligonScenario,
     tacticalPanels,
     loadQuickBattleScenario,
   };
@@ -4650,7 +5166,7 @@ export function initMgrsHud() {
       tacticalPanels?.closeModal?.();
       return;
     }
-    if (t.classList.contains("tt-qb-modal")) { if (quickBattleModal.isOpen()) quickBattleModal.close(); return; }
+    if (t.classList.contains("tt-qb-modal")) { if (poligonModal.isOpen()) poligonModal.close(); if (quickBattleModal.isOpen()) quickBattleModal.close(); return; }
     if (t.classList.contains("mmd-overlay")) { menuMdmpUi?.close(); syncOverlayOpenClassSafe(); return; }
     if (t.id === "ttPreTurnModal") { closePreTurnSummary(); return; }
   }, false);

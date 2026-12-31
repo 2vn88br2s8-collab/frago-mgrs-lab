@@ -49,6 +49,9 @@ const specialists = [
   { name: "sensor_fusion", file: "./sensor_fusion.test.mjs" },
   { name: "captured_radio", file: "./captured_radio.test.mjs" },
   { name: "engineering_viz", file: "./engineering_viz.test.mjs" },
+  { name: "engineering_symbols", file: "./engineering_symbols.test.mjs" },
+  { name: "squad_engineering", file: "./squad_engineering.test.mjs" },
+  { name: "squad_engineering_ui", file: "./squad_engineering_ui.test.mjs" },
   { name: "soldier_model", file: "./soldier_model.test.mjs" },
   { name: "doctrine_roe_wra", file: "./doctrine_roe_wra.test.mjs" },
   { name: "mission_planner", file: "./mission_planner.test.mjs" },
@@ -80,6 +83,18 @@ const specialists = [
   { name: "fire_mission_api", file: "./fire_mission_api.test.mjs" },
   { name: "combat_hud_ui", file: "./combat_hud_ui.test.mjs" },
   { name: "combat_status_ui", file: "./combat_status_ui.test.mjs" },
+  { name: "combat_status_perf", file: "./combat_status_perf.test.mjs" },
+  { name: "combat_status_wiring", file: "./combat_status_wiring.test.mjs" },
+  { name: "combat_engine_stage2a", file: "./combat_engine_stage2a.test.mjs" },
+  { name: "sandbox_setup", file: "./sandbox_setup.test.mjs" },
+  { name: "sandbox_victory", file: "./sandbox_victory.test.mjs" },
+  { name: "sandbox_poligon_ui", file: "./sandbox_poligon_ui.test.mjs" },
+  { name: "sandbox_stage1", file: "./sandbox_stage1.test.mjs" },
+  { name: "sandbox_personnel", file: "./sandbox_personnel.test.mjs" },
+  { name: "sandbox_personnel_wiring", file: "./sandbox_personnel_wiring.test.mjs" },
+  { name: "symbol_tone", file: "./symbol_tone.test.mjs" },
+  { name: "orbat_editor", file: "./orbat_editor.test.mjs" },
+  { name: "orbat_poligon_wiring", file: "./orbat_poligon_wiring.test.mjs" },
 ];
 
 function parseCounts(text) {
@@ -87,6 +102,14 @@ function parseCounts(text) {
   if (summary.length) {
     const m = summary[summary.length - 1];
     return { passed: Number(m[1]), total: Number(m[2]), failed: Number(m[3]) };
+  }
+  // node:test: сводка «ℹ pass N» / «ℹ fail N» (spec) или «# pass N» / «# fail N» (TAP).
+  const nodePass = [...text.matchAll(/^\s*(?:ℹ|#)\s*pass\s+(\d+)\s*$/gm)];
+  const nodeFail = [...text.matchAll(/^\s*(?:ℹ|#)\s*fail\s+(\d+)\s*$/gm)];
+  if (nodePass.length && nodeFail.length) {
+    const passedN = Number(nodePass[nodePass.length - 1][1]);
+    const failedN = Number(nodeFail[nodeFail.length - 1][1]);
+    return { passed: passedN, total: passedN + failedN, failed: failedN };
   }
   const passLines = (text.match(/^\s*PASS\b/gm) || []).length;
   const failLines = (text.match(/^\s*FAIL\b/gm) || []).length;

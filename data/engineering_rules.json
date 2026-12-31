@@ -1,0 +1,91 @@
+{
+  "schema": "frago-mgrs-engineering-rules-v1",
+  "version": "1.0.0",
+  "note": "Нормы запаса, геометрии, расхода и времени установки заграждений отделения (допущение для тактической модели; 100% офлайн).",
+  "turnDefaults": {
+    "turnDurationMin": 10,
+    "tag": "допущение"
+  },
+  "stock": {
+    "defaultSquad": {
+      "apMines": 30,
+      "atMines": 12,
+      "wireM": 150,
+      "tag": "допущение"
+    }
+  },
+  "geometry": {
+    "frontLengthM": 100,
+    "flankLengthM": 50,
+    "minDistanceM": 20,
+    "maxDistanceM": 50,
+    "defaultDistanceM": 30,
+    "defaultSquadFrontWidthM": 40,
+    "mineStripWidthM": 12,
+    "wireCorridorHalfWidthM": 4,
+    "tag": "допущение"
+  },
+  "consumption": {
+    "ap": {
+      "stockKey": "apMines",
+      "perMeter": 0.2,
+      "density": 0.55,
+      "unitRu": "шт.",
+      "tag": "допущение"
+    },
+    "at": {
+      "stockKey": "atMines",
+      "perMeter": 0.08,
+      "density": 0.45,
+      "unitRu": "шт.",
+      "tag": "допущение"
+    },
+    "wire": {
+      "stockKey": "wireM",
+      "perMeter": 1,
+      "unitRu": "м",
+      "tag": "допущение"
+    }
+  },
+  "installation": {
+    "ap": {
+      "minutesPer50M": 10,
+      "minMinutes": 10,
+      "tag": "допущение"
+    },
+    "at": {
+      "minutesPer50M": 15,
+      "minMinutes": 15,
+      "tag": "допущение"
+    },
+    "wire": {
+      "minutesPer50M": 10,
+      "minMinutes": 10,
+      "tag": "допущение"
+    },
+    "engineerSpeedMult": 1.6,
+    "underFireMult": 0.5,
+    "suppressionHaltThreshold": 70,
+    "abandonDistanceM": 25,
+    "tag": "допущение"
+  },
+  "wireTransit": {
+    "infantry": {
+      "speedMult": 0.35,
+      "delayMin": 4,
+      "tag": "допущение"
+    },
+    "engineer": {
+      "speedMult": 0.65,
+      "delayMin": 2,
+      "tag": "допущение"
+    },
+    "vehicle": {
+      "speedMult": 0.85,
+      "delayMin": 1,
+      "tag": "допущение"
+    },
+    "minSpeedMult": 0.2,
+    "tag": "допущение"
+  }
+}

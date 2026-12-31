@@ -21,6 +21,10 @@ import {
 } from "./soldier_model.js";
 import { createMdmpPlan, MDMP_POSTURES } from "./mdmp_campaign.js";
 import { buildDoctrineBattleConfig, createAoCircle } from "./victory.js";
+import { addBattery, createFireSupportState } from "./fire_support.js";
+import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
+import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
+import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
 
 export const QUICK_BATTLE_SCHEMA = "frago-mgrs-quick-battle-v1";
 export const QUICK_BATTLE_VERSION = "1.0.0";
@@ -1600,6 +1604,793 @@ export function deserializeQuickBattle(json) {
     throw new TypeError("deserializeQuickBattle: поддерживается только режим doctrinal");
   }
   return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Полигон (этап 1 песочницы): батальон на батальон, обе стороны ЗСУ
+// ---------------------------------------------------------------------------
+// Настройка хранится в JSON (frago-sandbox-setup-v1) и содержит только seed, без списка бойцов.
+// Личный состав создаёт генератор PERSONNEL, переданный как personnelFactory
+// (контракт: createPersonnelGenerator({ seed, side, faction: "zsu", serviceType })).
+
+
+export const SANDBOX_SETUP_SCHEMA = "frago-sandbox-setup-v1";
+export const SANDBOX_SCENARIO_SCHEMA = "frago-sandbox-scenario-v1";
+export const SANDBOX_MODE = "poligon";
+export const SANDBOX_SIDE_IDS = Object.freeze(["zsu", "rf"]);
+export const SANDBOX_STRUCTURES = Object.freeze(STRUCTURES_DATA.structures);
+export const SANDBOX_LAYOUTS = Object.freeze(LAYOUTS_DATA.layouts);
+export const SANDBOX_TASKS = Object.freeze(TASKS_DATA.tasks);
+export const SANDBOX_START_DISTANCES = Object.freeze(TASKS_DATA.startDistances);
+export const SANDBOX_SIDE_PROFILES = Object.freeze(clone(STRUCTURES_DATA.sideProfiles));
+
+const SANDBOX_FORBIDDEN_KEYS = new Set([
+  "events", "scriptedEvents", "scripted_events", "scenarioEvents", "timeline", "soldiers", "personnelList",
+]);
+
+const ROLE_TO_ENGINE = Object.freeze({
+  hq: "hq", staff: "hq", mechanized: "infantry", assault: "infantry", ad_hoc_assault: "infantry",
+  armor: "armor", mortar: "artillery", fire_support: "infantry", antitank: "infantry",
+  air_defense: "infantry", recon: "recon", engineer: "engineering", signal: "hq",
+  logistics: "infantry", maintenance: "infantry", medical: "infantry",
+  uav: "uav", uav_strike: "uav", uav_recon: "uav", ugv: "infantry",
+});
+
+const VEHICLE_CATEGORIES = new Set(["ifv", "apc", "tank"]);
+
+// Пользовательские штаты («Редактор ОШС»). Поставщик задаётся снаружи; по умолчанию их нет.
+let customStructureProvider = null;
+
+/** fn() возвращает массив пользовательских штатов (формат элемента structures[]). null — сброс. */
+export function setCustomStructureProvider(fn) {
+  if (fn !== null && fn !== undefined && typeof fn !== "function") throw new TypeError("setCustomStructureProvider: ожидается функция или null.");
+  customStructureProvider = fn || null;
+}
+
+function providerStructures() {
+  if (!customStructureProvider) return [];
+  let list;
+  try { list = customStructureProvider(); } catch { return []; }
+  if (!Array.isArray(list)) return [];
+  const builtin = new Set(SANDBOX_STRUCTURES.map((s) => s.id));
+  return list.filter((s) => s && typeof s === "object" && typeof s.id === "string" && s.root && typeof s.root === "object" && !builtin.has(s.id));
+}
+
+function savedCustomStructures(setup) {
+  const raw = setup && typeof setup === "object" ? setup.customStructures : null;
+  if (!raw) return [];
+  const list = Array.isArray(raw) ? raw : (typeof raw === "object" ? Object.values(raw) : []);
+  const builtin = new Set(SANDBOX_STRUCTURES.map((s) => s.id));
+  return list.filter((s) => s && typeof s === "object" && typeof s.id === "string" && s.root && typeof s.root === "object" && !builtin.has(s.id));
+}
+
+/**
+ * Штат по id: встроенный, затем копия из setup.customStructures (если передана настройка),
+ * затем пользовательский штат поставщика.
+ */
+function resolveStructure(id, setup = null) {
+  const b = SANDBOX_STRUCTURES.find((s) => s.id === id);
+  if (b) return b;
+  const saved = savedCustomStructures(setup).find((s) => s.id === id);
+  if (saved) return saved;
+  return providerStructures().find((s) => s.id === id) || null;
+}
+
+function structureListItem(s, custom) {
+  const sum = summarizeStructure(s);
+  return { id: s.id, name: s.name, variantLabel: s.variantLabel, personnel: sum.personnel, units: sum.units, custom };
+}
+
+/**
+ * Список штатов для выбора: встроенные и пользовательские (custom: true).
+ * setup — если передан, добавляются копии пользовательских штатов из setup.customStructures,
+ * которых нет ни среди встроенных, ни у поставщика.
+ */
+export function listSandboxStructures(setup = null) {
+  const out = SANDBOX_STRUCTURES.map((s) => structureListItem(s, false));
+  const seen = new Set(out.map((s) => s.id));
+  for (const s of [...providerStructures(), ...savedCustomStructures(setup)]) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    out.push(structureListItem(s, true));
+  }
+  return out;
+}
+
+export function getSandboxStructure(id, setup = null) {
+  return resolveStructure(id, setup);
+}
+
+function walkStructure(node, fn, parent = null, depth = 0) {
+  fn(node, parent, depth);
+  for (const c of node.children || []) walkStructure(c, fn, node, depth + 1);
+}
+
+/** Сводка структуры: численность, число будущих отрядов (узлы с личным составом), техника и вооружение. */
+export function summarizeStructure(structure, setup = null) {
+  const st = typeof structure === "string" ? getSandboxStructure(structure, setup) : structure;
+  if (!st) throw new RangeError("Неизвестная структура: " + structure);
+  let personnel = 0;
+  let authorized = 0;
+  let units = 0;
+  const equipment = {};
+  const weapons = {};
+  walkStructure(st.root, (n) => {
+    const cur = Number(n.personnel?.current) || 0;
+    personnel += cur;
+    authorized += Number(n.personnel?.authorized) || 0;
+    if (cur > 0) units += 1;
+    for (const e of n.equipment || []) equipment[e.id] = (equipment[e.id] || 0) + (Number(e.current) || 0);
+    for (const w of n.weapons || []) weapons[w.id] = (weapons[w.id] || 0) + (Number(w.count) || 0);
+  });
+  return { id: st.id, personnel, authorized, units, equipment, weapons };
+}
+
+function defaultSideSetup(side) {
+  const ids = SANDBOX_STRUCTURES.map((s) => s.id);
+  return {
+    control: side === "zsu" ? "human" : "ai",
+    deploySide: side === "zsu" ? "left" : "right",
+    structureId: ids[0],
+    serviceType: null,
+    task: { type: side === "zsu" ? "defense" : "attack" },
+  };
+}
+
+export function createDefaultSandboxSetup(overrides = {}) {
+  const layout = SANDBOX_LAYOUTS.find((l) => l.id === "gostomel");
+  const base = {
+    schema: SANDBOX_SETUP_SCHEMA,
+    mode: SANDBOX_MODE,
+    name: "Полигон",
+    seed: layout?.defaults?.seed ?? 20260101,
+    location: {
+      mode: "layout",
+      layoutId: "gostomel",
+      point: null,
+      sectorId: null,
+      axisBearingDeg: null,
+      aoRadiusM: null,
+    },
+    time: { timeOfDay: "day", startClock: null },
+    weather: { preset: "clear" },
+    budget: { mode: "equal", equalPoints: TASKS_DATA.budget.defaultEqualPoints, points: { zsu: TASKS_DATA.budget.defaultEqualPoints, rf: TASKS_DATA.budget.defaultEqualPoints } },
+    sides: { zsu: defaultSideSetup("zsu"), rf: defaultSideSetup("rf") },
+    startDistance: "out_of_contact",
+    victory: {
+      maxTurns: TASKS_DATA.victoryDefaults.maxTurns,
+      combine: "any",
+      conditions: [
+        { id: "v_def_hold", side: "zsu", type: "hold_area", areaId: "obj_main", untilEnd: true },
+        { id: "v_atk_hold", side: "rf", type: "hold_area", areaId: "obj_main", holdTurns: TASKS_DATA.victoryDefaults.holdTurns },
+      ],
+    },
+    areas: [{ id: "obj_main", nameRu: "Район задачи", shape: "circle", centerOffsetM: { east: 0, north: 0 }, radiusM: TASKS_DATA.victoryDefaults.areaRadiusM }],
+    lines: [],
+  };
+  return normalizeSandboxSetup(deepMerge(base, overrides || {}));
+}
+
+function deepMerge(base, patch) {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return clone(patch === undefined ? base : patch);
+  const out = clone(base) || {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v && typeof v === "object" && !Array.isArray(v) && out[k] && typeof out[k] === "object" && !Array.isArray(out[k])) {
+      out[k] = deepMerge(out[k], v);
+    } else {
+      out[k] = clone(v);
+    }
+  }
+  return out;
+}
+
+function findForbiddenKey(obj, path = "") {
+  if (!obj || typeof obj !== "object") return null;
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i++) {
+      const r = findForbiddenKey(obj[i], path + "[" + i + "]");
+      if (r) return r;
+    }
+    return null;
+  }
+  for (const [k, v] of Object.entries(obj)) {
+    if (SANDBOX_FORBIDDEN_KEYS.has(k)) return path ? path + "." + k : k;
+    const r = findForbiddenKey(v, path ? path + "." + k : k);
+    if (r) return r;
+  }
+  return null;
+}
+
+function isLatLon(p) {
+  return p && typeof p === "object" && Number.isFinite(p.lat) && Number.isFinite(p.lon);
+}
+
+/** Проверка настройки. Возвращает { ok, errors: [строки] }. */
+export function validateSandboxSetup(setup) {
+  const errors = [];
+  if (!setup || typeof setup !== "object") return { ok: false, errors: ["Настройка должна быть объектом."] };
+  if (setup.schema !== SANDBOX_SETUP_SCHEMA) errors.push("Неверная схема настройки (ожидалась " + SANDBOX_SETUP_SCHEMA + ").");
+  const forbidden = findForbiddenKey(setup);
+  if (forbidden) errors.push("Недопустимое поле «" + forbidden + "»: скриптовые события и списки бойцов в настройке запрещены.");
+  if (!Number.isFinite(setup.seed)) errors.push("seed должен быть числом.");
+
+  const loc = setup.location || {};
+  if (!["layout", "point", "sector"].includes(loc.mode)) errors.push("location.mode: layout | point | sector.");
+  if (loc.mode === "layout" && !SANDBOX_LAYOUTS.some((l) => l.id === loc.layoutId)) errors.push("Неизвестная стартовая расстановка: " + loc.layoutId);
+  if (loc.mode === "point" && !isLatLon(loc.point) && !(loc.point && typeof loc.point.mgrs === "string")) errors.push("location.point: нужны { lat, lon } или { mgrs }.");
+  if (loc.mode === "sector" && !FLOT_SECTORS.some((s) => s.id === loc.sectorId)) errors.push("Неизвестный участок ЛБС: " + loc.sectorId);
+  if (loc.axisBearingDeg !== null && loc.axisBearingDeg !== undefined && !Number.isFinite(loc.axisBearingDeg)) errors.push("axisBearingDeg должен быть числом.");
+
+  if (!TIME_OF_DAY_PRESETS[setup.time?.timeOfDay]) errors.push("Неизвестное время суток: " + setup.time?.timeOfDay);
+  if (setup.time?.startClock !== null && setup.time?.startClock !== undefined && !/^\d{1,2}:\d{2}$/.test(String(setup.time.startClock))) errors.push("startClock: формат ЧЧ:ММ.");
+  if (!WEATHER_PRESETS[setup.weather?.preset]) errors.push("Неизвестная погода: " + setup.weather?.preset);
+  if (!SANDBOX_START_DISTANCES[setup.startDistance]) errors.push("Неизвестная дистанция начала: " + setup.startDistance);
+
+  if (setup.customStructures !== undefined && setup.customStructures !== null) {
+    const cs = setup.customStructures;
+    const list = Array.isArray(cs) ? cs : (typeof cs === "object" ? Object.values(cs) : null);
+    if (!list) errors.push("customStructures: ожидается массив копий пользовательских штатов.");
+    else for (const c of list) {
+      if (!c || typeof c !== "object" || typeof c.id !== "string" || !c.root || typeof c.root !== "object") errors.push("customStructures: у копии штата нужны id и root.");
+    }
+  }
+
+  const budget = setup.budget || {};
+  if (!["equal", "arbitrary"].includes(budget.mode)) errors.push("budget.mode: equal | arbitrary.");
+
+  const areaIds = new Set((setup.areas || []).map((a) => a && a.id));
+  const lineIds = new Set((setup.lines || []).map((l) => l && l.id));
+  for (const side of SANDBOX_SIDE_IDS) {
+    const s = setup.sides?.[side];
+    if (!s) { errors.push("Нет стороны " + side + "."); continue; }
+    if (!["human", "ai"].includes(s.control)) errors.push(side + ".control: human | ai.");
+    if (!["left", "right"].includes(s.deploySide)) errors.push(side + ".deploySide: left | right.");
+    if (!resolveStructure(s.structureId, setup)) errors.push(side + ": неизвестная структура " + s.structureId);
+    if (!SANDBOX_TASKS[s.task?.type]) errors.push(side + ": на этапе 1 задача attack | defense, получено " + s.task?.type);
+    if (s.serviceType !== null && s.serviceType !== undefined) {
+      try { normalizeServiceType(s.serviceType); } catch (e) { errors.push(side + ": " + e.message); }
+    }
+  }
+  if (setup.sides?.zsu && setup.sides?.rf) {
+    if (setup.sides.zsu.deploySide === setup.sides.rf.deploySide) errors.push("Стороны должны стоять по разные стороны оси расстановки.");
+    if (setup.sides.zsu.control === "human" && setup.sides.rf.control === "human") errors.push("Человек против человека пока недоступен.");
+  }
+
+  const v = setup.victory || {};
+  if (!Number.isInteger(v.maxTurns) || v.maxTurns < 1) errors.push("victory.maxTurns должен быть целым числом ≥ 1.");
+  if (v.combine !== undefined && !["any", "all"].includes(v.combine)) errors.push("victory.combine: any | all.");
+  if (!Array.isArray(v.conditions) || !v.conditions.length) errors.push("Нужно хотя бы одно условие победы.");
+  for (const c of v.conditions || []) {
+    if (!c || !SANDBOX_SIDE_IDS.includes(c.side)) { errors.push("Условие победы: сторона zsu | rf."); continue; }
+    if (c.type === "hold_area") {
+      if (!areaIds.has(c.areaId)) errors.push("Условие " + c.id + ": неизвестный район " + c.areaId);
+    } else if (c.type === "losses") {
+      if (!(Number.isFinite(c.maxLossFraction) && c.maxLossFraction > 0 && c.maxLossFraction <= 1)) errors.push("Условие " + c.id + ": maxLossFraction в (0, 1].");
+    } else if (c.type === "reach_line") {
+      if (!lineIds.has(c.lineId)) errors.push("Условие " + c.id + ": неизвестный рубеж " + c.lineId);
+    } else {
+      errors.push("Условие " + c.id + ": тип hold_area | losses | reach_line.");
+    }
+  }
+  for (const a of setup.areas || []) {
+    if (!a || typeof a.id !== "string") errors.push("Район без id.");
+    else if (!(Number.isFinite(a.radiusM) && a.radiusM > 0)) errors.push("Район " + a.id + ": radiusM > 0.");
+  }
+  for (const l of setup.lines || []) {
+    if (!l || typeof l.id !== "string" || !Array.isArray(l.points) || l.points.length < 2) errors.push("Рубеж: нужны id и не менее двух точек.");
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function normalizeSandboxSetup(setup) {
+  const s = clone(setup);
+  s.schema = SANDBOX_SETUP_SCHEMA;
+  s.mode = SANDBOX_MODE;
+  if (Number.isFinite(s.seed)) s.seed = Math.floor(s.seed);
+  return s;
+}
+
+/** Копии пользовательских штатов, выбранных сторонами: из прежней копии настройки, иначе от поставщика. */
+function withCustomStructureCopies(s) {
+  const copies = [];
+  for (const side of SANDBOX_SIDE_IDS) {
+    const id = s.sides?.[side]?.structureId;
+    if (!id || SANDBOX_STRUCTURES.some((b) => b.id === id) || copies.some((c) => c.id === id)) continue;
+    const st = resolveStructure(id, s);
+    if (!st) continue;
+    const copy = clone(st);
+    copy.custom = true;
+    copies.push(copy);
+  }
+  if (copies.length) s.customStructures = copies;
+  else delete s.customStructures;
+  return s;
+}
+
+export function serializeSandboxSetup(setup) {
+  const check = validateSandboxSetup(setup);
+  if (!check.ok) throw new TypeError("serializeSandboxSetup: " + check.errors.join(" "));
+  return JSON.stringify(withCustomStructureCopies(normalizeSandboxSetup(setup)), null, 2);
+}
+
+export function deserializeSandboxSetup(json) {
+  const parsed = typeof json === "string" ? JSON.parse(json) : clone(json);
+  const check = validateSandboxSetup(parsed);
+  if (!check.ok) throw new TypeError("deserializeSandboxSetup: " + check.errors.join(" "));
+  return normalizeSandboxSetup(parsed);
+}
+
+function resolveSandboxLocation(loc) {
+  let center;
+  let axis;
+  let layout = null;
+  let nameRu;
+  let aoRadiusM;
+  let aoProfile = null;
+  if (loc.mode === "layout") {
+    layout = SANDBOX_LAYOUTS.find((l) => l.id === loc.layoutId);
+    center = describePosition(layout.center);
+    axis = layout.axisBearingDeg;
+    nameRu = layout.nameRu;
+    aoRadiusM = layout.aoRadiusM;
+    aoProfile = layout.aoProfile ?? null;
+  } else if (loc.mode === "sector") {
+    const sec = pickFlotSector({ sectorId: loc.sectorId });
+    center = describePosition({ lat: sec.lat, lon: sec.lon });
+    axis = sec.flotBearingDeg;
+    nameRu = sec.nameRu;
+    aoRadiusM = sec.aoRadiusM;
+  } else {
+    const p = loc.point.mgrs ? mgrsToLatLon(loc.point.mgrs) : loc.point;
+    const sec = pickFlotSector({ customCenter: { lat: p.lat, lon: p.lon } });
+    center = describePosition({ lat: p.lat, lon: p.lon });
+    axis = sec.flotBearingDeg;
+    nameRu = sec.nameRu;
+    aoRadiusM = sec.aoRadiusM;
+  }
+  if (Number.isFinite(loc.axisBearingDeg)) axis = loc.axisBearingDeg;
+  if (Number.isFinite(loc.aoRadiusM)) aoRadiusM = loc.aoRadiusM;
+  return { center, axisBearingDeg: normBearing(axis), layout, nameRu, aoRadiusM, aoProfile, mode: loc.mode };
+}
+
+function offsetByBearing(anchor, bearingDeg, distM) {
+  return bearingOffsetMeters(anchor, bearingDeg, distM);
+}
+
+function billetsOf(node) {
+  const roles = node.personnel?.roles;
+  if (!Array.isArray(roles) || !roles.length) return undefined;
+  return roles.map((r) => ({ title: r.title, count: r.count, weaponId: r.weaponId ?? null }));
+}
+
+function mainVehicleOf(node) {
+  const list = (node.equipment || []).filter((e) => (Number(e.current) || 0) > 0);
+  return list.find((e) => VEHICLE_CATEGORIES.has(e.category)) || list[0] || null;
+}
+
+function resolvePersonnelFactory(personnelFactory) {
+  if (personnelFactory === undefined || personnelFactory === null) return null;
+  if (typeof personnelFactory === "function") return personnelFactory;
+  if (typeof personnelFactory.createPersonnelGenerator === "function") return (o) => personnelFactory.createPersonnelGenerator(o);
+  throw new TypeError("personnelFactory: ожидается функция createPersonnelGenerator({ seed, side, faction, serviceType }).");
+}
+
+function buildSideUnits({ side, sideSetup, anchor, facingDeg, axisDeg, factory, seed, setup = null }) {
+  const structure = resolveStructure(sideSetup.structureId, setup);
+  const profile = STRUCTURES_DATA.sideProfiles[side];
+  const radios = STRUCTURES_DATA.radioBySide[side];
+  const dep = TASKS_DATA.deployment;
+  const rearDeg = normBearing(facingDeg + 180);
+  const generator = factory
+    ? factory({
+        seed: hashSeed("poligon_personnel_" + side + "_" + seed),
+        side,
+        faction: "zsu",
+        ...(sideSetup.serviceType ? { serviceType: sideSetup.serviceType } : {}),
+      })
+    : null;
+  if (generator && typeof generator.generateUnitPersonnel !== "function") {
+    throw new TypeError("personnelFactory должна возвращать генератор с generateUnitPersonnel().");
+  }
+
+  // Узлы с личным составом становятся отрядами; порядок — обход дерева структуры.
+  const nodes = [];
+  walkStructure(structure.root, (n, parent) => {
+    if ((Number(n.personnel?.current) || 0) > 0) nodes.push({ node: n, parent });
+  });
+
+  // Глубина: по роли, внутри одной глубины — ряды вдоль оси.
+  const byDepth = new Map();
+  for (const item of nodes) {
+    const d = dep.depthByRole[item.node.role] ?? dep.defaultDepthIndex;
+    if (!byDepth.has(d)) byDepth.set(d, []);
+    byDepth.get(d).push(item);
+  }
+
+  const units = [];
+  const ids = new Set();
+  for (const d of [...byDepth.keys()].sort((a, b) => a - b)) {
+    const row = byDepth.get(d);
+    const perRow = Math.max(1, Math.floor(dep.maxLateralM / dep.lateralStepM) + 1);
+    row.forEach((item, i) => {
+      const n = item.node;
+      const rowIdx = Math.floor(i / perRow);
+      const inRow = row.slice(rowIdx * perRow, rowIdx * perRow + perRow);
+      const j = i - rowIdx * perRow;
+      const lateral = (j - (inRow.length - 1) / 2) * dep.lateralStepM;
+      const depth = (d + rowIdx * 0.5) * dep.depthStepM;
+      const pos = offsetByBearing(offsetByBearing(anchor, rearDeg, depth), axisDeg, lateral);
+      const desc = describePosition(pos);
+      let unitId = side + "_" + n.id;
+      let k = 2;
+      while (ids.has(unitId)) unitId = side + "_" + n.id + "_" + k++;
+      ids.add(unitId);
+      const count = Number(n.personnel.current) || 0;
+      const engineRole = ROLE_TO_ENGINE[n.role] || "infantry";
+      const isHq = engineRole === "hq";
+      const veh = mainVehicleOf(n);
+      const position = { lat: r6(desc.lat), lon: r6(desc.lon) };
+
+      let soldiers = [];
+      if (generator) {
+        const billets = billetsOf(n);
+        const res = generator.generateUnitPersonnel({
+          unitId,
+          role: n.role,
+          echelon: n.echelon,
+          parentEchelon: item.parent?.echelon ?? null,
+          count,
+          ...(billets ? { billets } : {}),
+          weapons: clone(n.weapons || []),
+          position,
+        });
+        if (!Array.isArray(res)) throw new TypeError("generateUnitPersonnel должна вернуть массив бойцов (" + unitId + ").");
+        if (res.length !== count) {
+          throw new RangeError("Генератор личного состава вернул " + res.length + " бойцов для " + unitId + ", по структуре " + count + ".");
+        }
+        soldiers = res.map((s, si) => {
+          const c = clone(s);
+          if (typeof c.id !== "string" || !c.id.startsWith(unitId)) c.id = unitId + "_p" + (si + 1);
+          c.side = side;
+          c.faction = "zsu";
+          return c;
+        });
+      }
+
+      const unit = {
+        id: unitId,
+        name: n.name + " (" + profile.labelRu + ")",
+        shortName: n.shortName || n.name,
+        side,
+        faction: "zsu",
+        symbolTone: profile.symbolTone,
+        role: engineRole,
+        structureRole: n.role,
+        echelon: n.echelon,
+        structureNodeId: n.id,
+        parentNodeId: item.parent ? item.parent.id : null,
+        position,
+        mgrs: desc.mgrs,
+        eastingM: r1(desc.utm.eastingM),
+        northingM: r1(desc.utm.northingM),
+        soldiers,
+        personnelCount: count,
+        personnelAuthorized: Number(n.personnel.authorized) || count,
+        personnelPending: !generator,
+        equipment: clone(n.equipment || []),
+        weapons: clone(n.weapons || []),
+        radioId: isHq ? radios.hq : radios.line,
+        morale: 100,
+        suppression: 0,
+        maneuverMode: "contact",
+        sectorBearingDeg: r1(normBearing(facingDeg)),
+        hiddenBonuses: false,
+      };
+      if (veh) {
+        unit.vehicleProfileId = veh.combatProfileId;
+        unit.vehicle = {
+          type: veh.id,
+          labelRu: veh.name,
+          profileId: veh.combatProfileId,
+          count: Number(veh.current) || 0,
+          category: veh.category,
+        };
+        unit.moverClass = n.mobility === "tracked" ? "tracked" : "wheeled";
+      }
+      if (isHq) unit.isHq = true;
+      units.push(unit);
+    });
+  }
+  return { units, structure };
+}
+
+function buildSideBatteries(side, units, anchor) {
+  const out = [];
+  const profile = STRUCTURES_DATA.sideProfiles[side];
+  let idx = 0;
+  for (const u of units) {
+    for (const w of u.weapons || []) {
+      const asset = w.id === "mortar120" ? "mortar_120" : (w.id === "mortar82" || w.id === "mortar60") ? "mortar_82" : null;
+      if (!asset) continue;
+      idx += 1;
+      out.push({
+        id: side + "_bty_" + idx,
+        side,
+        faction: "zsu",
+        asset,
+        nameRu: (asset === "mortar_120" ? "Миномёты 120 мм" : "Миномёты") + " · " + u.shortName + " (" + profile.labelRu + ")",
+        position: clone(u.position),
+        tubes: Number(w.count) || 0,
+        sourceUnitId: u.id,
+        sourceWeaponId: w.id,
+        ammo: asset === "mortar_120" ? { he: 24, smoke: 8, illum: 4 } : { he: 30, smoke: 6, illum: 4 },
+      });
+    }
+  }
+  void anchor;
+  return out;
+}
+
+function areaGeometry(area, center) {
+  const off = area.centerOffsetM || { east: 0, north: 0 };
+  const c = describePosition(offsetMeters(center, Number(off.east) || 0, Number(off.north) || 0));
+  return {
+    id: area.id,
+    name: area.nameRu || area.id,
+    shape: "circle",
+    center: c.mgrs,
+    radiusM: area.radiusM,
+  };
+}
+
+function lineGeometry(line, center, axisDeg) {
+  // Точки рубежа задаются смещением от центра AO: along — вдоль оси, across — поперёк (к стороне right).
+  const pts = line.points.map((p) => {
+    if (isLatLon(p) || (p && typeof p.mgrs === "string")) return p;
+    const along = Number(p.alongM) || 0;
+    const across = Number(p.acrossM) || 0;
+    const a = offsetByBearing(center, axisDeg, along);
+    const b = offsetByBearing(a, normBearing(axisDeg + 90), across);
+    const d = describePosition(b);
+    return { lat: r6(d.lat), lon: r6(d.lon) };
+  });
+  return { id: line.id, nameRu: line.nameRu || line.id, points: pts, towardSide: line.towardSide ?? null };
+}
+
+/**
+ * Собрать сценарий Полигона из настройки.
+ * options.personnelFactory — createPersonnelGenerator({ seed, side, faction, serviceType }).
+ * Без него отряды создаются с пустым soldiers и personnelPending: true (численность хранится в personnelCount).
+ */
+export function buildSandboxScenario(setup, options = {}) {
+  const check = validateSandboxSetup(setup);
+  if (!check.ok) throw new RangeError("buildSandboxScenario: " + check.errors.join(" "));
+  const cfg = normalizeSandboxSetup(setup);
+  const seed = cfg.seed;
+  const factory = resolvePersonnelFactory(options.personnelFactory);
+  const loc = resolveSandboxLocation(cfg.location);
+  const axis = loc.axisBearingDeg;
+  const dist = SANDBOX_START_DISTANCES[cfg.startDistance];
+
+  const tod = TIME_OF_DAY_PRESETS[cfg.time.timeOfDay];
+  const weather = WEATHER_PRESETS[cfg.weather.preset];
+  const startClock = cfg.time.startClock || tod.startClock;
+  const season = loc.layout?.defaults?.season || weather.seasonHint || "summer";
+  const soil = summarizeSoil(loc.center.lat, loc.center.lon);
+
+  const sideUnits = {};
+  const anchors = {};
+  const batteries = [];
+  for (const side of SANDBOX_SIDE_IDS) {
+    const ss = cfg.sides[side];
+    // left — слева по направлению оси (axis − 90°), right — справа (axis + 90°)
+    const dir = ss.deploySide === "left" ? normBearing(axis - 90) : normBearing(axis + 90);
+    const anchor = describePosition(offsetByBearing(loc.center, dir, dist.standoffM));
+    anchors[side] = { lat: r6(anchor.lat), lon: r6(anchor.lon), mgrs: anchor.mgrs, directionDeg: r1(dir) };
+    const facing = normBearing(dir + 180);
+    const built = buildSideUnits({ side, sideSetup: ss, anchor, facingDeg: facing, axisDeg: axis, factory, seed, setup: cfg });
+    sideUnits[side] = built.units;
+    batteries.push(...buildSideBatteries(side, built.units, anchor));
+  }
+  const units = [...sideUnits.zsu, ...sideUnits.rf];
+
+  // Проверка уникальности идентификаторов между сторонами.
+  const seenU = new Set();
+  const seenS = new Set();
+  for (const u of units) {
+    if (seenU.has(u.id)) throw new Error("Повтор идентификатора отряда: " + u.id);
+    seenU.add(u.id);
+    for (const s of u.soldiers) {
+      if (seenS.has(s.id)) throw new Error("Повтор идентификатора бойца: " + s.id);
+      seenS.add(s.id);
+    }
+  }
+
+  const areas = (cfg.areas || []).map((a) => areaGeometry(a, loc.center));
+  const lines = (cfg.lines || []).map((l) => lineGeometry(l, loc.center, axis));
+  const ao = createAoCircle(loc.center.mgrs, loc.aoRadiusM);
+
+  const sideProfiles = clone(STRUCTURES_DATA.sideProfiles);
+  const controllers = { zsu: cfg.sides.zsu.control, rf: cfg.sides.rf.control };
+  const sideTasks = {};
+  for (const side of SANDBOX_SIDE_IDS) {
+    const t = cfg.sides[side];
+    const enemy = side === "zsu" ? "rf" : "zsu";
+    const areaId = t.task.areaId || (areas[0] ? areas[0].id : null);
+    sideTasks[side] = {
+      type: t.task.type,
+      areaId,
+      area: areas.find((a) => a.id === areaId) || null,
+      enemySide: enemy,
+      structureId: t.structureId,
+      deploySide: t.deploySide,
+    };
+  }
+  const attacker = SANDBOX_SIDE_IDS.find((s) => sideTasks[s].type === "attack") || null;
+  const humanSide = SANDBOX_SIDE_IDS.find((s) => controllers[s] === "human") || null;
+
+  const points = {};
+  for (const side of SANDBOX_SIDE_IDS) points[side] = summarizeStructure(cfg.sides[side].structureId, cfg).personnel * TASKS_DATA.budget.pointsPerSoldier;
+  const limit = (side) => (cfg.budget.mode === "equal" ? cfg.budget.equalPoints : cfg.budget.points?.[side]);
+  const budget = {
+    mode: cfg.budget.mode,
+    points,
+    limits: { zsu: limit("zsu"), rf: limit("rf") },
+    withinLimits: { zsu: !(limit("zsu") < points.zsu), rf: !(limit("rf") < points.rf) },
+    pointsPerSoldier: TASKS_DATA.budget.pointsPerSoldier,
+  };
+
+  const doctrineConfig = buildDoctrineBattleConfig({
+    combatType: attacker ? "breakthrough" : "meeting",
+    transitionMode: cfg.startDistance === "in_contact" ? "direct_contact" : "from_depth",
+    attackerSide: attacker || "rf",
+    playerSide: humanSide || "zsu",
+    aoCenter: loc.center.mgrs,
+    aoRadiusM: ao.radiusM,
+    maxTurns: Math.max(6, cfg.victory.maxTurns),
+  });
+  doctrineConfig.objectiveZones = clone(areas);
+  doctrineConfig.maxTurns = cfg.victory.maxTurns;
+  doctrineConfig.deadlineTurn = cfg.victory.maxTurns;
+
+  const personnelGenerated = Boolean(factory);
+  const summaryRu = [
+    "Полигон: батальон на батальон.",
+    "Место: " + loc.nameRu + " (" + loc.center.mgrs + ").",
+    ...SANDBOX_SIDE_IDS.map((side) => sideProfiles[side].labelRu + ": " + resolveStructure(cfg.sides[side].structureId, cfg).name
+      + ", " + sideUnits[side].reduce((a, u) => a + u.personnelCount, 0) + " чел., задача «" + SANDBOX_TASKS[sideTasks[side].type].labelRu + "», "
+      + (controllers[side] === "human" ? "человек" : "ИИ") + "."),
+    "Дистанция начала: " + dist.labelRu + ".",
+  ].join(" ");
+
+  return {
+    schema: SANDBOX_SCENARIO_SCHEMA,
+    version: "1.0.0",
+    mode: SANDBOX_MODE,
+    seed,
+    // Копии выбранных пользовательских штатов хранятся в настройке сценария,
+    // чтобы сценарий можно было собрать снова без хранилища редактора ОШС.
+    setup: SANDBOX_SIDE_IDS.some((side) => !SANDBOX_STRUCTURES.some((b) => b.id === cfg.sides[side].structureId))
+      ? withCustomStructureCopies(clone(cfg))
+      : clone(cfg),
+    playerSide: humanSide || "zsu",
+    controllers,
+    sideProfiles,
+    sideTasks,
+    sandboxVictory: {
+      maxTurns: cfg.victory.maxTurns,
+      combine: cfg.victory.combine || "any",
+      conditions: clone(cfg.victory.conditions),
+      areas: clone(areas),
+      lines: clone(lines),
+    },
+    location: {
+      mode: loc.mode,
+      layoutId: loc.layout ? loc.layout.id : null,
+      nameRu: loc.nameRu,
+      center: { lat: r6(loc.center.lat), lon: r6(loc.center.lon), mgrs: loc.center.mgrs },
+      axisBearingDeg: r1(axis),
+      aoRadiusM: ao.radiusM,
+      aoProfile: loc.aoProfile,
+      soilType: soil.soilType,
+      soilClassRu: soil.soilClassRu,
+    },
+    sector: { lat: r6(loc.center.lat), lon: r6(loc.center.lon), mgrs: loc.center.mgrs, nameRu: loc.nameRu, soilClassRu: soil.soilClassRu },
+    anchors,
+    startDistance: cfg.startDistance,
+    environment: {
+      weatherId: weather.id,
+      weatherLabelRu: weather.labelRu,
+      timeOfDay: tod.id,
+      startClock,
+      season,
+    },
+    season,
+    weather: weather.id,
+    light: tod.light,
+    clock: startClock,
+    turnDurationMin: 10,
+    maxTurns: cfg.victory.maxTurns,
+    doctrineConfig,
+    budget,
+    structures: {
+      zsu: { id: cfg.sides.zsu.structureId, name: cfg.sides.zsu.structureId && resolveStructure(cfg.sides.zsu.structureId, cfg).name },
+      rf: { id: cfg.sides.rf.structureId, name: resolveStructure(cfg.sides.rf.structureId, cfg).name },
+    },
+    forces: {
+      zsu: { side: "zsu", faction: "zsu", structureId: cfg.sides.zsu.structureId, units: sideUnits.zsu, personnel: sideUnits.zsu.reduce((a, u) => a + u.personnelCount, 0) },
+      rf: { side: "rf", faction: "zsu", structureId: cfg.sides.rf.structureId, units: sideUnits.rf, personnel: sideUnits.rf.reduce((a, u) => a + u.personnelCount, 0) },
+    },
+    units,
+    batteries,
+    objectives: clone(areas),
+    personnelGenerated,
+    hiddenBonuses: false,
+    summaryRu,
+  };
+}
+
+/**
+ * Перенести данные сценария Полигона в живое состояние партии.
+ * Вызывает WARNO после createGameState. Возвращает state.
+ */
+export function applySandboxScenarioToState(state, scenario) {
+  if (!state || typeof state !== "object") throw new TypeError("applySandboxScenarioToState: ожидается состояние партии.");
+  if (!scenario || scenario.schema !== SANDBOX_SCENARIO_SCHEMA) {
+    throw new TypeError("applySandboxScenarioToState: ожидается сценарий " + SANDBOX_SCENARIO_SCHEMA + ".");
+  }
+  state.mode = SANDBOX_MODE;
+  state.sideProfiles = clone(scenario.sideProfiles);
+  state.controllers = clone(scenario.controllers);
+  state.sideTasks = clone(scenario.sideTasks);
+  state.sandboxVictory = clone(scenario.sandboxVictory);
+  state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
+  state.sandboxSetup = clone(scenario.setup);
+  state.maxTurns = scenario.maxTurns;
+  if (scenario.doctrineConfig) state.doctrineConfig = clone(scenario.doctrineConfig);
+
+  // Профили сторон и связь на отрядах (на случай, если состояние собрано не из scenario.units).
+  for (const u of state.units || []) {
+    const src = (scenario.units || []).find((x) => x.id === u.id);
+    if (!src) continue;
+    u.faction = src.faction;
+    u.symbolTone = src.symbolTone;
+    if (src.radioId) u.radioId = src.radioId;
+    for (const s of u.soldiers || []) {
+      s.side = u.side;
+      s.faction = "zsu";
+    }
+  }
+
+  // Батареи обеих сторон из структуры (миномёты): список заменяется целиком батареями сценария.
+  // Каждая батарея добавляется через addBattery, чтобы получить assetId, cooldownRemaining и позицию в сетке.
+  const fs = state.fireSupport;
+  const fsComplete = fs && typeof fs === "object" && Array.isArray(fs.batteries) && Array.isArray(fs.missions) && fs.rng !== undefined;
+  if (!fsComplete) {
+    state.fireSupport = createFireSupportState({
+      seed: Number.isFinite(scenario.seed) ? scenario.seed : (Number.isFinite(state.seed) ? state.seed : 1),
+      turn: Math.max(0, (Number.isFinite(state.turn) ? state.turn : 1) - 1),
+      turnMinutes: Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : undefined,
+    });
+  }
+  state.fireSupport.batteries = [];
+  for (const b of scenario.batteries || []) {
+    addBattery(state.fireSupport, {
+      id: b.id,
+      side: b.side,
+      asset: b.asset ?? b.assetId,
+      nameRu: b.nameRu,
+      position: clone(b.position),
+      ...(b.ammo ? { ammo: clone(b.ammo) } : {}),
+    });
+    const added = state.fireSupport.batteries[state.fireSupport.batteries.length - 1];
+    added.faction = b.faction ?? "zsu";
+    if (b.tubes !== undefined) added.tubes = b.tubes;
+    if (b.sourceUnitId !== undefined) added.sourceUnitId = b.sourceUnitId;
+    if (b.sourceWeaponId !== undefined) added.sourceWeaponId = b.sourceWeaponId;
+  }
+  state.sandboxBatteries = clone(scenario.batteries || []);
+  return state;
 }
 
 export default generateQuickBattle;
