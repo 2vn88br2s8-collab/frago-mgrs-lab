@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as TE from "../src/turn_engine.js";
 import { generatePlatoon } from "../src/soldier_model.js";
-import { offsetMeters, describePosition } from "../src/mgrs.js";
+import { enqueueOrder } from "../src/order_queue.js";
+import { offsetMeters, describePosition, distanceMeters } from "../src/mgrs.js";
 import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
 import params from "../data/vehicle_fire_casualty_params.json" with { type: "json" };
 
@@ -169,5 +170,109 @@ test("vehicle fire spares infantry dismounted by a defend order", () => {
     const burned = (s.statuses?.wounds || []).some((w) => w.cause === "vehicle_fire");
     assert.equal(burned, false, s.billetId + " was dismounted and must not be burned");
     assert.notEqual(s.deathCause, "vehicle_fire", s.billetId + " was dismounted and must not die in the vehicle fire");
+  }
+});
+
+test("a hold order dismounts infantry and leaves the crew mounted", () => {
+  for (const order of [{ type: "hold" }, "hold"]) {
+    const st = mountState();
+    const marched = TE.setUnitRoute(st, "z1", [offsetMeters(ANCHOR, 80, 0)]);
+    assert.equal(marched.ok, true, marched.error);
+    const res = TE.setUnitOrder(st, "z1", order);
+    assert.equal(res.ok, true, res.error);
+    for (const s of st.units[0].soldiers) {
+      if (CREW.has(s.billetId)) assert.equal(s.mounted, true, s.billetId + " stays mounted");
+      else assert.equal(s.dismounted, true, s.billetId + " dismounts on hold");
+    }
+  }
+
+  const st = mountState();
+  st.units[0].holdFire = true;
+  st.units[1].holdFire = true;
+  const q = enqueueOrder(st.orderQueue, { unitId: "z1", order: { type: "hold" }, executeTurn: st.turn, planned: true }, { state: st });
+  assert.equal(q.ok, true, JSON.stringify(q));
+  TE.resolveTurn(st);
+  for (const s of st.units[0].soldiers) {
+    if (CREW.has(s.billetId)) assert.equal(s.mounted, true, s.billetId + " stays mounted");
+    else assert.equal(s.dismounted, true, s.billetId + " dismounts on queued hold");
+  }
+});
+
+const UNUSABLE_VEHICLES = [
+  ["damageState destroyed", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80 }); u.damageState.destroyed = true; }],
+  ["damageState burning", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80, fire: { active: true, intensity: 40 } }); }],
+  ["vehicle damageState destroyed", (u) => { u.vehicle = { profileId: "btr80", damageState: { destroyed: true } }; }],
+  ["vehicle damageState burning", (u) => { u.vehicle = { profileId: "btr80", damageState: { fire: { active: true, intensity: 40 } } }; }],
+  ["unit destroyed", (u) => { u.destroyed = true; }],
+  ["vehicle destroyed", (u) => { u.vehicle = { profileId: "btr80", destroyed: true }; }],
+  ["unit integrity", (u) => { u.integrity = 0; }],
+  ["vehicle integrity", (u) => { u.vehicle = { profileId: "btr80", integrity: 0 }; }],
+  ["damageState integrity", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80 }); u.damageState.integrity = -1; }],
+  ["hull destroyed", (u) => { u.damageState = createVehicleDamageState({ hullHp: 0 }); }],
+];
+
+test("soldiers do not remount a destroyed or burning vehicle", () => {
+  for (const [label, disable] of UNUSABLE_VEHICLES) {
+    for (const kind of ["mount", "route"]) {
+      const st = mountState();
+      const u = st.units[0];
+      TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+      disable(u);
+      const res = kind === "mount"
+        ? TE.setUnitOrder(st, "z1", { type: "mount" })
+        : TE.setUnitRoute(st, "z1", [offsetMeters(ANCHOR, 1500, 0)]);
+      assert.equal(res.ok, true, label + ": " + res.error);
+      for (const s of u.soldiers) {
+        assert.notEqual(s.mounted, true, label + " / " + kind + ": " + s.billetId + " remounted");
+        assert.equal(s.dismounted, true, label + " / " + kind + ": " + s.billetId + " must stay dismounted");
+      }
+    }
+  }
+});
+
+test("dismounted infantry marches on foot when its vehicle is unusable", () => {
+  const dest = offsetMeters(ANCHOR, 3000, 0);
+  const run = (setup, afterRoute = false) => {
+    const st = mountState();
+    const u = st.units[0];
+    u.holdFire = true;
+    u.haltOnContact = false;
+    st.units[1].holdFire = true;
+    st.useTerrainDem = false;
+    TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+    u.tacticalAction = null;
+    if (!afterRoute) setup(u);
+    const res = TE.setUnitRoute(st, "z1", [dest]);
+    assert.equal(res.ok, true, res.error);
+    if (afterRoute) setup(u);
+    TE.resolveTurn(st);
+    return { moved: distanceMeters(ANCHOR, u.position), lastMove: u.lastMove, u };
+  };
+
+  const riding = run(() => {});
+  const foot = run((u) => {
+    delete u.vehicleProfileId;
+    for (const s of u.soldiers) { delete s.mounted; delete s.dismounted; delete s.inVehicle; }
+  });
+  assert.ok(foot.moved > 0, "infantry reference moves");
+  assert.ok(riding.moved > foot.moved, "vehicle is faster than infantry: " + riding.moved + " vs " + foot.moved);
+
+  const cases = [
+    ["vehicle destroyed", (u) => { u.vehicle = { profileId: "btr80", destroyed: true }; }],
+    ["unit destroyed", (u) => { u.destroyed = true; u.damageState = { ...createVehicleDamageState({ hullHp: 80 }), destroyed: true }; }],
+    ["burning", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80, fire: { active: true, intensity: 40 } }); }],
+  ];
+  for (const [label, setup] of cases) {
+    for (const afterRoute of [false, true]) {
+      const r = run(setup, afterRoute);
+      const name = label + (afterRoute ? " (route planned before damage)" : " (route planned after damage)");
+      assert.ok(r.moved > 0, name + " must still move");
+      assert.ok(Math.abs(r.moved - foot.moved) <= 2, name + ": moved " + r.moved + " m, infantry " + foot.moved + " m, vehicle " + riding.moved + " m");
+      assert.equal(r.lastMove?.fuelL ?? 0, 0, name + " uses no fuel");
+      for (const s of r.u.soldiers) {
+        if (dead(s)) continue;
+        assert.equal(s.dismounted, true, name + ": " + s.billetId + " walks dismounted");
+      }
+    }
   }
 });
