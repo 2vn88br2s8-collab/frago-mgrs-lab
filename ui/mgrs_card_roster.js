@@ -3,6 +3,7 @@
 
 import { renderTacticalSymbolSvg, renderSoldierSvg, renderActionSvg } from "../src/nato_symbol_renderer.js";
 import { isPoligonState, sideLabelRu, relabelSideText } from "./poligon_ui.js";
+import { renderEngineeringStock } from "./engineering_ui.js";
 import { computeUnitEntity, SCALE_IDS } from "../src/unit_entity.js";
 import { MORALE_STATE_RU } from "../src/morale.js";
 import { snapshotMedical } from "../src/soldier_model.js";
@@ -918,6 +919,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
   const engStatusHtml = engStatusParts.length
     ? `<div class="mgrs-meta-line mgrs-eng-status" data-eng-status="active">Инженерка: <b>${esc(engStatusParts.join(" · "))}</b></div>`
     : "";
+  const engStockHtml = renderEngineeringStock(unit);
   const fortCover = normalizeFortificationCover(unit);
   const fortCoverHtml = fortCover
     ? `<div class="mgrs-fort-cover-row" data-fort-cover="active" data-fort-stage="${esc(fortCover.stage)}" data-fort-protection="${fortCover.protectionPct}" data-fort-distance="${fortCover.distanceM}"><span class="mgrs-fort-cover-badge">Укрытие</span><span class="mgrs-fort-cover-text"><b>${esc(fortCover.label)}</b> · <b>+${fortCover.protectionPct}% защиты</b> · <b>${esc(fortCover.distanceText)}</b> до линии окопа</span></div>`
@@ -936,6 +938,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
         ${renderUnitLinkIntelHtml(unit, state)}
         ${fortCoverHtml}
         ${engStatusHtml}
+        ${engStockHtml}
         <div class="mgrs-ue-box" data-unit-entity="true">
           <div class="mgrs-mode-title">Состояние подразделения (5 шкал · нажмите для причин)</div>
           ${ueScalesHtml}

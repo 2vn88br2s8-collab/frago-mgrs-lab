@@ -111,7 +111,9 @@ import {
   startBreaching,
   stepEngineeringTurn,
   getEngineeringView,
+  startSquadObstacle,
 } from "../src/engineering.js";
+import { openEngineeringPanel } from "./engineering_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
@@ -925,6 +927,48 @@ export function initMgrsHud() {
 
   function deploySmoke(unitId, targetPos) {
     return callArtilleryStrike(unitId, targetPos, { ammoType: "smoke", task: "smoke", smokeDurationTurns: 3 });
+  }
+
+  // «Мины» в радиальном меню: панель инженерных заграждений отделения, режим «сразу».
+  let engineeringPanel = null;
+  function openSquadEngineeringPanel(unit) {
+    if (!unit || !checkControllable(unit)) {
+      showFlash("Управление отрядами РФ запрещено");
+      return null;
+    }
+    const commsCheck = checkCommsForOrder(unit);
+    if (!commsCheck.ok) return null;
+    if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn });
+    if (engineeringPanel && typeof engineeringPanel.close === "function") {
+      try { engineeringPanel.close(); } catch (_) { /* уже закрыта */ }
+    }
+    toggleSheetExpanded(false);
+    state.pendingAction = null;
+    setPrompt(null);
+    const unitId = unit.id;
+    engineeringPanel = openEngineeringPanel({
+      doc: document,
+      container: document.body,
+      unit,
+      engineeringState: state,
+      mode: "now",
+      onConfirm: (request) => {
+        const live = state.units.find((u) => u.id === unitId) || unit;
+        const res = startSquadObstacle(state, live, request);
+        if (!res || res.ok === false) {
+          showFlash((res && res.reasonRu) || "Заграждение не установлено.");
+          return res;
+        }
+        const what = request && request.kind === "wire" ? "проволочное заграждение" : "минное заграждение";
+        addLog("инженерка", `${live.name}: начата установка — ${what}.`);
+        showFlash(`${live.shortName || live.name}: установка начата — ${what}`);
+        persistHistory();
+        renderAll();
+        return res;
+      },
+      onClose: () => { engineeringPanel = null; },
+    });
+    return engineeringPanel;
   }
 
   function orderEngineering(unitId, kind, targetPos = null) {
@@ -2022,7 +2066,7 @@ export function initMgrsHud() {
     // Состояние: сводка, 5 шкал, причины.
     if (left) {
       [...left.children].forEach((ch) => {
-        if (ch.matches("h4, .mgrs-meta-line:not(.mgrs-cls-summary), .mgrs-fort-cover-row, .mgrs-eng-status, .mgrs-ue-box, .mgrs-enemy-readonly")) pState.appendChild(ch);
+        if (ch.matches("h4, .mgrs-meta-line:not(.mgrs-cls-summary), .mgrs-fort-cover-row, .mgrs-eng-status, .eng-stock-card, .mgrs-ue-box, .mgrs-enemy-readonly")) pState.appendChild(ch);
       });
     }
     // Приказы: манёвр, маршрут, действия, секторы, очередь приказов.
@@ -2738,10 +2782,7 @@ export function initMgrsHud() {
       return true;
     }
     if (actionId === "def_mines") {
-      toggleSheetExpanded(false);
-      state.pendingAction = { type: "mines", unitId: unit.id };
-      setPrompt(`${unit.shortName || unit.name}: Инженерка — выберите точку для минного поля`);
-      renderAll();
+      openSquadEngineeringPanel(unit);
       return true;
     }
     if (actionId === "def_breach") {

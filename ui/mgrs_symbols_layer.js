@@ -3,6 +3,7 @@
 
 import * as natoRenderer from "../src/nato_symbol_renderer.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
+import { resolveSquadFrontDeg } from "../src/engineering.js";
 
 export const SYMBOLS_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -267,14 +268,8 @@ function soldierTacticalRole(soldier) {
 
 function unitBearingDeg(unit) {
   if (!unit || typeof unit !== "object") return 90;
-  const raw = unit.sectorBearingDeg
-    ?? unit.actionHeadingDeg
-    ?? unit.headingDeg
-    ?? (unit.ambushSector && unit.ambushSector.bearingDeg)
-    ?? (unit.observationSector && unit.observationSector.bearingDeg)
-    ?? (unit.reconSector && unit.reconSector.bearingDeg)
-    ?? (unit.sector && unit.sector.bearingDeg);
-  return finiteNum(raw, unit.side === "rf" ? 270 : 90);
+  // Фронт отделения — по общему правилу инженерного обеспечения.
+  return finiteNum(resolveSquadFrontDeg(unit), unit.side === "rf" ? 270 : 90);
 }
 
 function fallbackActionSvg(actionKey, aff, size, headingDeg) {

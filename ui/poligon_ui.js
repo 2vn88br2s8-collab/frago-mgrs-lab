@@ -73,23 +73,23 @@ export function poligonHqRadioId(state, side, fallback) {
   return fallback;
 }
 
-function isFinishedEvaluation(v) {
-  return !!(v && typeof v === "object" && v.status === "finished" && v.result && typeof v.result === "object");
-}
-
 /**
  * Итог боя Полигона для показа.
- * Источники: state.sandboxVictoryResult (если движок положит туда результат evaluateSandboxVictory),
- * state.victoryStatus с итогом Полигона, либо state.sandboxVictory, если там лежит результат
- * (status "finished" и result). Сами условия победы (conditions) итогом не считаются.
- * Возвращает null, если итога нет.
+ * Читается только из state.sandboxVictoryResult: { status, winnerSide, result, reasonRu, turn }.
+ * Сами условия победы (state.sandboxVictory) и доктринальный state.victoryStatus итогом не считаются.
+ * Возвращает null, если итога нет или бой не завершён.
  */
 export function readSandboxVictoryResult(state) {
   if (!state || typeof state !== "object") return null;
-  if (!state.sandboxVictory && !isPoligonState(state)) return null;
-  for (const c of [state.sandboxVictoryResult, state.victoryStatus, state.sandboxVictory]) {
-    if (isFinishedEvaluation(c)) return c;
-  }
+  const v = state.sandboxVictoryResult;
+  if (!v || typeof v !== "object" || v.status !== "finished") return null;
+  return v;
+}
+
+function sandboxWinnerSide(v) {
+  if (v.winnerSide !== undefined && v.winnerSide !== null) return v.winnerSide;
+  if (typeof v.result === "string") return v.result;
+  if (v.result && typeof v.result === "object") return v.result.winner;
   return null;
 }
 
@@ -97,13 +97,15 @@ export function readSandboxVictoryResult(state) {
 export function sandboxVictoryBannerText(state) {
   const vs = readSandboxVictoryResult(state);
   if (!vs) return null;
-  const r = vs.result;
+  const winner = sandboxWinnerSide(vs);
   let head;
-  if (r.winner === "draw" || r.winner === null || r.winner === undefined) head = "Ничья";
-  else head = "Победа: " + sideLabelRu(state, r.winner);
-  const reason = r.reasonRu || r.labelRu || "";
+  if (winner === "zsu" || winner === "rf") head = "Победа: " + sideLabelRu(state, winner);
+  else if (winner === "draw") head = "Ничья";
+  else head = "Бой завершён";
+  const nested = vs.result && typeof vs.result === "object" ? vs.result : null;
+  const reason = vs.reasonRu || (nested && (nested.reasonRu || nested.labelRu)) || "";
   let text = head + (reason ? " · " + reason : "");
-  const losses = r.lossesPct;
+  const losses = vs.lossesPct || (nested && nested.lossesPct);
   if (losses && typeof losses === "object") {
     text += " (потери: " + sideLabelRu(state, "zsu") + " " + (losses.zsu ?? 0) + "% · " + sideLabelRu(state, "rf") + " " + (losses.rf ?? 0) + "%)";
   }
