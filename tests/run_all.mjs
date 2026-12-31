@@ -103,6 +103,7 @@ const specialists = [
   { name: "vehicle_direct_fire", file: "./vehicle_direct_fire.test.mjs" },
   { name: "vehicle_heading", file: "./vehicle_heading.test.mjs" },
   { name: "soldier_bursts", file: "./soldier_bursts.test.mjs" },
+  { name: "sensor_fusion_perf", file: "./sensor_fusion_perf.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
   { name: "poligon_ai", file: "./poligon_ai.test.mjs" },
 ];
