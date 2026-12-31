@@ -102,12 +102,14 @@
     "armour_company": {
       "labelRu": "Бронегруппа роты",
       "vehiclesOnly": true,
-      "sizeRule": null
+      "sizeRule": null,
+      "servesAnyCompany": false
     },
     "armour_battalion": {
       "labelRu": "Бронегруппа батальона",
       "vehiclesOnly": true,
-      "sizeRule": null
+      "sizeRule": null,
+      "servesAnyCompany": true
     }
   },
   "battalionZvrez": {
@@ -309,5 +311,8 @@
         "noteRu": "Медицинский пункт батальона в структуре."
       }
     }
+  },
+  "companyLegRule": {
+    "ruleRu": "Правило: плечо роты обслуживают только машины этой роты, в том числе машины бронегруппы этой роты; исключение — машина бронегруппы батальона может быть выделена любой роте для подвоза снабжения или эвакуации раненых."
   }
 }
