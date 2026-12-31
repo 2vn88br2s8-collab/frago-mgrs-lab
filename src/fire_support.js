@@ -570,10 +570,38 @@ function unitVehicleArmorMm(unit) {
   return null;
 }
 
-function soldierMounted(s, unit) {
-  if (s?.mounted === true || s?.inVehicle === true) return true;
-  if (soldierStance(s, unit) === "mounted") return true;
+function vehicleHolderProtects(o) {
+  if (!o || typeof o !== "object") return true;
+  if (o.destroyed === true || o.combat?.destroyed === true) return false;
+  if (o.fire === true || o.fire?.active === true || o.burning === true || o.onFire === true) return false;
+  const ds = o.damageState;
+  if (ds && typeof ds === "object") {
+    if (ds.destroyed === true || (isNum(ds.hullHp) && ds.hullHp <= 0)) return false;
+    if (isNum(ds.integrity) && ds.integrity <= 0) return false;
+    if (ds.fire === true || ds.fire?.active === true || ds.burning === true) return false;
+  }
+  // Целостность округляется при синхронизации; точный hullHp из damageState важнее.
+  if (!(ds && typeof ds === "object" && isNum(ds.hullHp) && ds.hullHp > 0)) {
+    if (isNum(o.integrity) && o.integrity <= 0) return false;
+  }
+  return true;
+}
+
+function soldierDismounted(s, unit) {
+  if (s?.dismounted === true) return true;
+  if (unit?.dismounted === true) {
+    return !(s?.dismounted === false || s?.mounted === true || s?.inVehicle === true);
+  }
   return false;
+}
+
+function soldierMounted(s, unit) {
+  if (soldierDismounted(s, unit)) return false;
+  const mounted = s?.mounted === true || s?.inVehicle === true || soldierStance(s, unit) === "mounted";
+  if (!mounted) return false;
+  if (!vehicleHolderProtects(unit)) return false;
+  if (unit?.vehicle && typeof unit.vehicle === "object" && unit.vehicle !== unit && !vehicleHolderProtects(unit.vehicle)) return false;
+  return true;
 }
 
 /**
@@ -581,6 +609,7 @@ function soldierMounted(s, unit) {
  */
 export function soldierFragmentProtection(soldier, unit, fort = null) {
   let stance = soldierStance(soldier, unit);
+  if (stance === "mounted" && soldierDismounted(soldier, unit)) stance = "standing";
   let overhead = Boolean(soldier?.overheadCover || soldier?.cover === "dugout" || soldier?.cover === "overhead_cover");
   let fortStage = null;
   if (fort && fort.stage && fort.stage !== "none") {

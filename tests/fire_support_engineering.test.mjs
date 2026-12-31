@@ -6,6 +6,7 @@ import * as eng from "../src/engineering.js";
 import { createSoldier } from "../src/soldier_model.js";
 import { advanceUnitTcccForTurn, getUnitTcccStatus } from "../src/tccc_turn_bridge.js";
 import { createRng } from "../src/rng.js";
+import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
 import { offsetMeters } from "../src/mgrs.js";
 import { getSoilAtMgrs } from "../src/theater_soil_map.js";
 
@@ -715,6 +716,76 @@ test("8.6: интеграция в заявку walkingTheGuns — КВО зал
   assert(!src.includes("Math." + "random("));
   assert(!/\b(document|window)\b/.test(src));
   assert(!/from\s+["']node:/.test(src));
+});
+
+suite("защита от осколков: броня машины");
+function armorCase(soldierExtra = {}, unitExtra = {}, inherited = false) {
+  const pos = at(300, 300);
+  const u = squad("armor", "rf", pos, 1, "mounted", { kind: "vehicle", vehicleProfileId: "btr80", damageState: createVehicleDamageState({ armorMm: 12 }), ...unitExtra });
+  const s = u.soldiers[0];
+  if (inherited) {
+    delete s.posture;
+    delete s.stance;
+    delete s.physics.posture;
+    u.posture = "mounted";
+  }
+  Object.assign(s, soldierExtra);
+  const prot = fs.soldierFragmentProtection(s, u);
+  const g = fs.toGrid({}, pos);
+  let hitChance = null;
+  const base = createRng(11);
+  const rng = { ...base, next: base.next.bind(base), chance(p) { if (hitChance === null) hitChance = p; return false; } };
+  fs.applyIndirectFireImpacts([u], [{ easting: g.e + 15, northing: g.n, roundIndex: 0 }], { side: "zsu", fragRadiusM: 40, lethalRadiusM: 10 }, rng, {});
+  return { u, s, prot, hitChance };
+}
+
+function assertNoVehicleArmor(c, label) {
+  assertEqual(c.prot.armorMm, null, label + ": брони нет");
+  assertEqual(c.prot.overheadCover, false, label + ": перекрытия машины нет");
+  const protectedCase = armorCase();
+  assert(c.hitChance > protectedCase.hitChance, label + ": вероятность поражения выше, чем под бронёй");
+}
+
+test("боец в исправной машине получает защиту брони", () => {
+  for (const c of [armorCase(), armorCase({ dismounted: false }), armorCase({}, {}, true)]) {
+    assertEqual(c.prot.armorMm, 12);
+    assertEqual(c.prot.overheadCover, true);
+    assert(c.prot.exposure < 1);
+  }
+  const lazy = armorCase({}, { damageState: undefined });
+  assertEqual(lazy.prot.armorMm, 12, "состояние повреждений ещё не создано — машина исправна");
+  const partial = armorCase({}, { damageState: createVehicleDamageState({ hullHp: 60 }) });
+  assertEqual(partial.prot.armorMm, 12, "частично повреждённая машина сохраняет броню");
+});
+
+test("спешенный боец не получает защиту брони", () => {
+  assertNoVehicleArmor(armorCase({ dismounted: true }), "стойка mounted");
+  assertNoVehicleArmor(armorCase({ dismounted: true, mounted: true, inVehicle: true, vehicleArmorMm: 33 }), "личные признаки посадки");
+});
+
+test("унаследованная от подразделения стойка mounted не даёт броню спешенному бойцу", () => {
+  assertNoVehicleArmor(armorCase({ dismounted: true }, {}, true), "спешен боец");
+  assertNoVehicleArmor(armorCase({}, { dismounted: true }, true), "спешено подразделение");
+  assertEqual(armorCase({ mounted: true, dismounted: false }, { dismounted: true }, true).prot.armorMm, 12, "экипаж остался в машине");
+});
+
+test("уничтоженная или горящая машина не даёт броню", () => {
+  const destroyed = createVehicleDamageState({ hullHp: 0 });
+  const burning = createVehicleDamageState({ fire: { active: true, intensity: 50 } });
+  const cases = [
+    ["damageState уничтожена", { damageState: destroyed }],
+    ["damageState горит", { damageState: burning }],
+    ["подразделение уничтожено", { destroyed: true }],
+    ["целостность 0", { damageState: undefined, integrity: 0 }],
+    ["combat.destroyed", { combat: { destroyed: true } }],
+    ["вложенная машина уничтожена", { vehicle: { destroyed: true } }],
+    ["вложенная машина горит", { vehicle: { damageState: createVehicleDamageState({ fire: { active: true } }) } }],
+  ];
+  for (const [label, extra] of cases) {
+    assertNoVehicleArmor(armorCase({}, extra), label);
+    assertNoVehicleArmor(armorCase({}, extra, true), label + " (унаследованная стойка)");
+    assertNoVehicleArmor(armorCase({ vehicleArmorMm: 33 }, extra), label + " (броня указана у бойца)");
+  }
 });
 
 const { results, passed, failed, total } = summarize();
