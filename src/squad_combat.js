@@ -568,6 +568,21 @@ function maxRangeFor(sh, context) {
   return weaponProfile(sh.weaponId).maxRangeM ?? DEFAULT_MAX_RANGE_M;
 }
 
+function filterShootersInWeaponRange(ready, targetUnit, context) {
+  return ready.filter((sh) => {
+    const d = shooterRange(sh, targetUnit, context);
+    const w = weaponProfile(sh.weaponId);
+    return d <= maxRangeFor(sh, context) && d >= (w.minRangeM ?? 0);
+  });
+}
+
+/** Та же проверка дальности, по которой canSquadEngage отказывает в огне из-за дальности. */
+export function squadWeaponRangeCheck(attackerUnit, targetUnit, context = {}) {
+  if (!attackerUnit || !targetUnit) return false;
+  const ready = buildShooters(attackerUnit).filter((sh) => !staticSkip(sh));
+  return filterShootersInWeaponRange(ready, targetUnit, context).length > 0;
+}
+
 /**
  * Проверяет, может ли подразделение открыть огонь по цели.
  * @param {object} attackerUnit
@@ -608,11 +623,7 @@ export function canSquadEngage(attackerUnit, targetUnit, context = {}) {
     const why = reasons.includes("no_ammo") ? "нет боекомплекта" : (reasons.includes("weapon_disabled") ? "основное вооружение выведено из строя" : (reasons.includes("suppressed") ? "стрелки подавлены огнём" : "нет готовых к стрельбе бойцов"));
     return { ok: false, reason: `Огонь невозможен: ${why}`, rangeM, ableShooters };
   }
-  const inRange = ready.filter((sh) => {
-    const d = shooterRange(sh, targetUnit, context);
-    const w = weaponProfile(sh.weaponId);
-    return d <= maxRangeFor(sh, context) && d >= (w.minRangeM ?? 0);
-  });
+  const inRange = filterShootersInWeaponRange(ready, targetUnit, context);
   if (inRange.length === 0) {
     const maxRangeM = Math.max(...ready.map((sh) => maxRangeFor(sh, context)));
     if (typeof context.maxRangeM === "number" || maxRangeM <= DEFAULT_MAX_RANGE_M || rangeM > maxRangeM) {

@@ -108,6 +108,11 @@ const specialists = [
   { name: "poligon_state_retention", file: "./poligon_state_retention.test.mjs" },
   { name: "vehicle_fire_casualties", file: "./vehicle_fire_casualties.test.mjs" },
   { name: "sandbox_save_compact", file: "./sandbox_save_compact.test.mjs" },
+  { name: "sandbox_deployment", file: "./sandbox_deployment.test.mjs" },
+  { name: "sandbox_deployment_norms", file: "./sandbox_deployment_norms.test.mjs" },
+  { name: "sandbox_side_tasks", file: "./sandbox_side_tasks.test.mjs" },
+  { name: "sandbox_objectives", file: "./sandbox_objectives.test.mjs" },
+  { name: "poligon_posture_ai", file: "./poligon_posture_ai.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
   { name: "poligon_ai", file: "./poligon_ai.test.mjs" },
 ];
