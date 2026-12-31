@@ -123,6 +123,7 @@ import {
   createDoctrineState,
   updateDoctrineState,
   evaluateDoctrinalVictory,
+  evaluateSandboxVictory,
 } from "./victory.js";
 import {
   createCausalityLog,
@@ -251,9 +252,45 @@ export function sideGroup(side) {
   return s || null;
 }
 
-function sideRu(side) {
+function sideRu(side, state = null) {
   const g = sideGroup(side);
+  const prof = g && state?.sideProfiles?.[g];
+  if (prof && typeof prof.labelRu === "string" && prof.labelRu.trim()) return prof.labelRu.trim();
   return g === "zsu" ? "ЗСУ" : g === "rf" ? "РФ" : String(side ?? "?");
+}
+
+function opposingSide(side) {
+  const g = sideGroup(side);
+  return g === "zsu" ? "rf" : g === "rf" ? "zsu" : null;
+}
+
+function sideController(state, side) {
+  const g = sideGroup(side);
+  if (!g) return "ai";
+  const c = state?.controllers?.[g];
+  if (c === "human" || c === "ai") return c;
+  const pSide = sideGroup(state?.playerSide ?? "zsu") ?? "zsu";
+  return g === pSide ? "human" : "ai";
+}
+
+function isSideHuman(state, side) {
+  return sideController(state, side) === "human";
+}
+
+function isSideAi(state, side) {
+  return sideController(state, side) === "ai";
+}
+
+function aiSidesForState(state) {
+  if (state?.controllers && typeof state.controllers === "object") {
+    const out = [];
+    for (const s of ["zsu", "rf"]) {
+      if (state.controllers[s] === "ai") out.push(s);
+    }
+    return out;
+  }
+  const pSide = sideGroup(state?.playerSide ?? "zsu") ?? "zsu";
+  return [pSide === "zsu" ? "rf" : "zsu"];
 }
 
 function unitAlive(unit) {
@@ -276,6 +313,9 @@ function soldierDead(s) {
  */
 export function isPlayerControllable(unit, playerSide = "zsu") {
   if (!unit || typeof unit !== "object") return false;
+  if (playerSide && typeof playerSide === "object") {
+    return isSideHuman(playerSide, unit.side) && unitAlive(unit);
+  }
   const ps = sideGroup(playerSide ?? "zsu");
   if (!ps) return false;
   if (sideGroup(unit.side) !== ps) return false;
@@ -619,6 +659,10 @@ export function createGameState(options = {}) {
     light: options.light ?? "day",
     playerSide,
     aiEnabled: options.aiEnabled !== false,
+    ...(options.controllers ? { controllers: deepClone(options.controllers) } : {}),
+    ...(options.sideProfiles ? { sideProfiles: deepClone(options.sideProfiles) } : {}),
+    ...(options.sideTasks ? { sideTasks: deepClone(options.sideTasks) } : {}),
+    ...(options.sandboxVictory ? { sandboxVictory: deepClone(options.sandboxVictory) } : {}),
     useTerrainDem: options.useTerrainDem !== false,
     units: [],
     hq: Array.isArray(options.hq) ? deepClone(options.hq) : [],
@@ -709,7 +753,7 @@ function createDefaultCasevac(state) {
   const sp = createStabilizationPoint({
     id: "stab_rear_" + side,
     side,
-    name: "Тыловой стабилизационный пункт (" + sideRu(side) + ")",
+    name: "Тыловой стабилизационный пункт (" + sideRu(side, state) + ")",
     pos,
     mgrs: anchor.mgrs,
   });
@@ -1082,13 +1126,17 @@ function findUnit(state, unitId) {
 function guardPlayer(state, unitId) {
   const unit = findUnit(state, unitId);
   if (!unit) return { ok: false, unit: null, error: "Подразделение «" + unitId + "» не найдено." };
-  if (!isPlayerControllable(unit, state.playerSide ?? "zsu")) {
-    const enemy = sideGroup(unit.side) !== sideGroup(state.playerSide ?? "zsu");
+  const humanSide = isSideHuman(state, unit.side);
+  if (!humanSide || !unitAlive(unit)) {
+    const label = sideRu(unit.side, state);
+    const hasCustomProfile = Boolean(state?.sideProfiles?.[sideGroup(unit.side)]?.labelRu);
     return {
       ok: false,
       unit,
-      error: enemy
-        ? "Подразделение «" + (unit.name ?? unit.id) + "» (" + sideRu(unit.side) + ") не подчиняется игроку: управление отрядами противника запрещено."
+      error: !humanSide
+        ? (hasCustomProfile
+            ? "Подразделение «" + (unit.name ?? unit.id) + "» (" + label + ") не подчиняется игроку: сторона под управлением ИИ."
+            : "Подразделение «" + (unit.name ?? unit.id) + "» (" + label + ") не подчиняется игроку: управление отрядами противника запрещено.")
         : "Подразделение «" + (unit.name ?? unit.id) + "» небоеспособно и не может получать приказы.",
     };
   }
@@ -1875,7 +1923,7 @@ function flushUnitOfflineIntel(state, unit, sink) {
   if (n > 0) {
     addLog(state, "comms", {
       unitId: unit.id, side: unit.side, category: "донесения",
-      text: (unit.name ?? unit.id) + ": связь восстановлена — из офлайн-буфера передано в общую разведку стороны " + sideRu(unit.side) + " донесений: " + n
+      text: (unit.name ?? unit.id) + ": связь восстановлена — из офлайн-буфера передано в общую разведку стороны " + sideRu(unit.side, state) + " донесений: " + n
         + " (контактов: " + (res.contacts ?? 0) + ", оценок поражения: " + (res.bda ?? 0) + ").",
       details: { flushed: n, contacts: res.contacts ?? 0, bda: res.bda ?? 0, merged: res.merged ?? 0 },
     }, sink);
@@ -2595,8 +2643,7 @@ function applyQueuedPayload(state, entry, sink) {
 
 function phaseOrders(state, sink, options = {}) {
   const out = [];
-  const pSide = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
-  const aiSide = pSide === "zsu" ? "rf" : "zsu";
+  const aiSides = aiSidesForState(state);
 
   // 2a. Очередь приказов (src/order_queue.js)
   const executedQueued = [];
@@ -2620,26 +2667,44 @@ function phaseOrders(state, sink, options = {}) {
     }
   }
 
-  // 2b. Честный ИИ противника (src/ai_commander.js + viewFor из src/fow_istar.js)
+  // 2b. Честный ИИ по state.controllers (src/ai_commander.js + viewFor из src/fow_istar.js)
   let aiResult = null;
-  if (state.aiEnabled !== false && options?.runAi !== false) {
-    const aiUnits = state.units.filter((u) => unitAlive(u) && sideGroup(u.side) === aiSide);
-    if (aiUnits.length > 0) {
+  const aiResultsBySide = {};
+  if (state.aiEnabled !== false && options?.runAi !== false && aiSides.length > 0) {
+    for (const aiSide of aiSides) {
+      const aiUnits = state.units.filter((u) => unitAlive(u) && sideGroup(u.side) === aiSide);
+      if (!aiUnits.length) continue;
       try {
         const intelView = buildIntelViewForSide(state, aiSide, { turn: state.turn });
         const hasConfiguredObjectives = Boolean(state.doctrineConfig || (Array.isArray(state.objectives) && state.objectives.length > 0));
+        const sideTask = state.sideTasks?.[aiSide];
         const planOpts = {
           rng: state.rng,
           view: intelView,
+          ...(sideTask !== undefined ? { task: sideTask } : {}),
         };
-        if (!hasConfiguredObjectives) {
+        if (!hasConfiguredObjectives && sideTask === undefined) {
           planOpts.useDefaultObjectives = false;
           planOpts.objectives = [];
           planOpts.ao = null;
         }
         const plan = planAiTurn(state, aiSide, planOpts);
         const aiPrevFireTargets = new Map(state.units.map((x) => [x.id, x.fireTargetId ?? null]));
-        aiResult = applyAiOrders(state, plan);
+        const needBypassPlayerGuard = state?.controllers?.[aiSide] === "ai" && sideGroup(state.playerSide ?? "zsu") === aiSide;
+        const hasOwnPlayerSide = Object.prototype.hasOwnProperty.call(state, "playerSide");
+        const savedPlayerSide = state.playerSide;
+        let sideApplied = null;
+        try {
+          if (needBypassPlayerGuard) state.playerSide = "__ai_none__";
+          sideApplied = applyAiOrders(state, plan);
+        } finally {
+          if (needBypassPlayerGuard) {
+            if (hasOwnPlayerSide) state.playerSide = savedPlayerSide;
+            else delete state.playerSide;
+          }
+        }
+        aiResult = sideApplied;
+        aiResultsBySide[aiSide] = sideApplied;
         for (const x of state.units) {
           if ((x.fireTargetId ?? null) !== aiPrevFireTargets.get(x.id)) {
             x.fireManualOverride = false;
@@ -2652,14 +2717,24 @@ function phaseOrders(state, sink, options = {}) {
           try {
             aiFsPlan = planAiFireSupport(state, aiSide, { view: intelView, rng: state.rng });
             aiFsApplied = applyAiFireSupport(state, aiFsPlan);
-            for (const sub of aiFsApplied?.submitted || []) {
-              if (sub?.ok) {
-                addLog(state, "orders", { side: aiSide, category: "ИИ", text: "ИИ ОВгП: заявка принята (" + (sub.missionIds?.join(", ") || "ok") + ")." }, sink);
+            const submitted = aiFsApplied?.submitted || aiFsApplied?.applied || [];
+            for (const sub of submitted) {
+              if (sub?.ok !== false) {
+                addLog(state, "orders", { side: aiSide, category: "ИИ", text: "ИИ (" + sideRu(aiSide, state) + ") ОВгП: заявка принята (" + (sub.missionIds?.join(", ") || "ok") + ")." }, sink);
               }
             }
           } catch { /* ignore */ }
         }
-        if (state._turnMeta) { state._turnMeta.aiPlan = plan; state._turnMeta.aiApplied = aiResult; state._turnMeta.aiFireSupportPlan = aiFsPlan; state._turnMeta.aiFireSupportApplied = aiFsApplied; }
+        if (state._turnMeta) {
+          state._turnMeta.aiPlan = plan;
+          state._turnMeta.aiApplied = sideApplied;
+          state._turnMeta.aiFireSupportPlan = aiFsPlan;
+          state._turnMeta.aiFireSupportApplied = aiFsApplied;
+          state._turnMeta.aiPlansBySide ||= {};
+          state._turnMeta.aiAppliedBySide ||= {};
+          state._turnMeta.aiPlansBySide[aiSide] = plan;
+          state._turnMeta.aiAppliedBySide[aiSide] = sideApplied;
+        }
         for (const o of plan?.orders || []) {
           if (o?.reason) {
             addLog(state, "orders", { unitId: o.unitId ?? null, side: aiSide, category: "ИИ", text: o.reason }, sink);
@@ -2694,7 +2769,7 @@ function phaseOrders(state, sink, options = {}) {
       u.fireManualOverride = false;
       u.fireTargetSource = null;
     }
-    const ai = sideGroup(u.side) !== pSide;
+    const ai = isSideAi(state, u.side);
     // Fallback SOP противника: выбрать ближайшую обнаруженную цель, если своей нет.
     if (ai && !u.fireTargetId) {
       const near = nearestDetectedEnemy(state, u);
@@ -2728,7 +2803,7 @@ function phaseOrders(state, sink, options = {}) {
     } else if (HOLD_ACTIONS.has(u.tacticalAction)) {
       u.haltedBySop = "тактическое действие «" + u.tacticalAction + "» — удерживает позицию";
     } else if (shouldHaltOnFreshContact(u) && (u.detectedEnemyIds || []).some((id) => unitAlive(findUnit(state, id)))) {
-      u.haltedBySop = "контакт с противником — остановка и изготовка к бою";
+      u.haltedBySop = state?.sideProfiles?.[opposingSide(u.side)]?.labelRu ? ("контакт (" + sideRu(opposingSide(u.side), state) + ") — остановка и изготовка к бою") : "контакт с противником — остановка и изготовка к бою";
     }
     if (u.haltedBySop && u.route) {
       addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": " + u.haltedBySop + "." }, sink);
@@ -3368,12 +3443,12 @@ function phaseDetection(state, sink, terrainEnv) {
     if ((state.intel?.zones?.length ?? 0) > 0) {
       for (const s of ["zsu", "rf"]) {
         const zRes = evaluateIstarZones(state, s, { turn: state.turn, units: fowUnits });
-        for (const tr of zRes?.triggered || []) {
+        for (const tr of zRes?.triggers || zRes?.triggered || []) {
           istarTriggers.push(tr);
           addLog(state, "detection", {
             side: s,
             category: "ISTAR",
-            text: "Триггер зоны " + (tr.zoneKind ?? "NAI/TAI") + " «" + (tr.zoneName ?? tr.zoneId) + "»: обнаружена активность противника.",
+            text: "Триггер зоны " + (tr.zoneKind ?? "NAI/TAI") + " «" + (tr.zoneName ?? tr.zoneId) + "»: обнаружена активность " + (state?.sideProfiles?.[opposingSide(s)]?.labelRu ? sideRu(opposingSide(s), state) : "противника") + ".",
             details: tr,
           }, sink);
         }
@@ -3437,32 +3512,41 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   );
   const smokeClouds = getActiveSmokeScreens(state);
 
+  const demEnvPairCache = new Map();
+  const buildBaseCtx = () => ({
+    rng: state.rng,
+    turn: state.turn,
+    turnDurationMin: state.turnDurationMin,
+    obstacles: state.scene?.obstacles,
+    losObstacles: state.scene?.losObstacles,
+    scene: state.scene,
+    terrain: state.terrain ?? undefined,
+    coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
+    losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
+  });
   const buildPairCtx = (u, target) => {
-    const base = {
-      rng: state.rng,
-      turn: state.turn,
-      turnDurationMin: state.turnDurationMin,
-      obstacles: state.scene?.obstacles,
-      losObstacles: state.scene?.losObstacles,
-      scene: state.scene,
-      terrain: state.terrain ?? undefined,
-      coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
-      losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
-    };
+    const base = buildBaseCtx();
     if (terrainEnv) {
-      try {
-        const demEnv = buildCombatEnvironmentForSquads(u, target, terrainEnv, state.engineering, {
-          smokeClouds,
-          includeReturnFire: true,
-        });
+      const pk = pairKey(u.id, target.id);
+      let demEnv = demEnvPairCache.get(pk);
+      if (demEnv === undefined) {
+        try {
+          demEnv = buildCombatEnvironmentForSquads(u, target, terrainEnv, state.engineering, {
+            smokeClouds,
+            includeReturnFire: true,
+          });
+        } catch {
+          demEnv = null;
+        }
+        demEnvPairCache.set(pk, demEnv);
+      }
+      if (demEnv) {
         // Явные state.coverBySoldierId имеют приоритет над DEM-укрытием.
         const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
         if (Object.keys(mergedCover).length > 0) base.coverBySoldierId = mergedCover;
         if (!hasCustomObstacles && demEnv.losByPair) {
           base.losByPair = { ...demEnv.losByPair, ...(state.losByPair || {}) };
         }
-      } catch {
-        // Безопасный fallback без DEM при нестандартных тестовых координатах.
       }
     }
     return base;
@@ -3531,6 +3615,15 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
         fireRefusals.push({ unitId: u.id, targetId: target.id, reason: "wra", reasonRu: wraRes.reasonRu });
         continue;
       }
+    }
+    const preChk = terrainEnv ? canSquadEngage(u, target, { ...buildBaseCtx(), skipLosCheck: true }) : null;
+    if (preChk && !preChk.ok) {
+      const mapped = classifyEngageFailure(preChk.reason);
+      fireRefusals.push({ unitId: u.id, targetId: target.id, reason: mapped.reason, reasonRu: preChk.reason || mapped.reasonRu });
+      if (explicit) {
+        addLog(state, "combat", { unitId: u.id, side: u.side, category: "огонь", text: (u.name ?? u.id) + " не может вести огонь по " + (target.name ?? target.id) + ": " + preChk.reason + ".", details: { targetId: target.id, rangeM: preChk.rangeM } }, sink);
+      }
+      continue;
     }
     const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy };
     const chk = canSquadEngage(u, target, ctx);
@@ -4070,7 +4163,7 @@ function phaseTccc(state, sink, options = {}) {
           addLog(state, "tccc", {
             side: zh.capturedBy,
             category: "победа",
-            text: "Ключевая зона «" + zid + "» захвачена стороной " + sideRu(zh.capturedBy) + ".",
+            text: "Ключевая зона «" + zid + "» захвачена стороной " + sideRu(zh.capturedBy, state) + ".",
             details: { zoneId: zid, capturedBy: zh.capturedBy },
           }, sink);
           recordAar(state, {
@@ -4143,6 +4236,41 @@ export function resolveTurn(state, options = {}) {
   const tccc = phaseTccc(state, logEntries, options);
   phases.push({ id: "tccc", order: 6, labelRu: "Медицина TCCC, мораль и снабжение", results: tccc });
 
+  if (state.sandboxVictory) {
+    try {
+      const prev = state.sandboxVictoryResult ?? null;
+      const ev = evaluateSandboxVictory(state);
+      const isFinished = ev?.status === "finished";
+      const rawWinner = ev?.result?.winner ?? null;
+      const winnerSide = rawWinner === "zsu" || rawWinner === "rf" ? rawWinner : null;
+      const next = {
+        status: isFinished ? "finished" : "ongoing",
+        winnerSide,
+        result: isFinished ? (winnerSide ? "win" : "draw") : null,
+        reasonRu: ev?.result?.reasonRu ?? null,
+        turn: ev?.turn ?? resolvingTurn,
+      };
+      state.sandboxVictoryResult = next;
+      const changed = isFinished && (
+        !prev ||
+        prev.status !== next.status ||
+        prev.winnerSide !== next.winnerSide ||
+        prev.result !== next.result ||
+        prev.reasonRu !== next.reasonRu
+      );
+      if (changed) {
+        addLog(state, "turn", {
+          side: next.winnerSide,
+          category: "победа",
+          text: next.reasonRu || (next.winnerSide ? sideRu(next.winnerSide, state) + ": победа." : "Бой завершён вничью."),
+          details: { ...next },
+        }, logEntries);
+      }
+    } catch {
+      // Безопасный пропуск.
+    }
+  }
+
   state.turn = resolvingTurn + 1;
   state.simTimeMin += state.turnDurationMin;
   state.clockMin = state.startClockMin + state.simTimeMin;
@@ -4166,6 +4294,7 @@ export function resolveTurn(state, options = {}) {
     engineeringReport: state._turnMeta?.engineeringReport ?? null,
     aiPlan: state._turnMeta?.aiPlan ?? null,
     aiApplied: state._turnMeta?.aiApplied ?? null,
+    ...(state._turnMeta?.aiPlansBySide ? { aiPlansBySide: state._turnMeta.aiPlansBySide, aiAppliedBySide: state._turnMeta.aiAppliedBySide } : {}),
     suppressionDecay: combat.suppressionDecay,
     tcccEvents: tccc,
     commsNetwork: state.commsNetwork ? { turn: resolvingTurn, units: Object.keys(state.commsNetwork.units || {}).length } : null,
@@ -4177,6 +4306,7 @@ export function resolveTurn(state, options = {}) {
     sideIntel: state.sideIntel ?? null,
     unitEntities: state.unitEntities,
     victory: state.victory,
+    sandboxVictoryResult: state.sandboxVictoryResult ?? null,
     aarEventsCount: state.aar?.events?.length ?? 0,
     logEntries,
     summary,
@@ -4570,7 +4700,9 @@ export function buildTurnSummary(state, report, side) {
   for (const c of intelView?.enemyContacts || []) {
     if (!c) continue;
     const contactId = c.contactId ?? c.id ?? c.unitId ?? null;
-    const labelRu = c.name ?? c.labelRu ?? c.reportedClassRu ?? c.reportedClass ?? "Контакт противника";
+    const enemySide = opposingSide(gSide);
+    const fallbackContactLabel = state?.sideProfiles?.[enemySide]?.labelRu ? ("Контакт (" + sideRu(enemySide, state) + ")") : "Контакт противника";
+    const labelRu = c.name ?? c.labelRu ?? c.reportedClassRu ?? c.reportedClass ?? fallbackContactLabel;
     const contactLevel = c.contactLevel ?? "suspected";
     const bda = (c.unitId && bdaByTarget.get(c.unitId)) || (contactId && bdaByTarget.get(contactId)) || null;
     let bdaRu = null;
@@ -4588,7 +4720,15 @@ export function buildTurnSummary(state, report, side) {
     });
   }
 
-  return { turn, own, enemy };
+  const enemySide = opposingSide(gSide);
+  return {
+    turn,
+    side: gSide,
+    sideLabelRu: sideRu(gSide, state),
+    enemySideLabelRu: enemySide ? sideRu(enemySide, state) : null,
+    own,
+    enemy,
+  };
 }
 
 
@@ -4692,9 +4832,7 @@ function executeSopAction(state, u, sopDec, sink) {
           task: "suppress",
           confirmed: targetContact.contactLevel === "identified",
         });
-        if (sub.ok) {
-          u._lastSopFireSupport = { contactKey, turn: state.turn };
-        }
+        u._lastSopFireSupport = { contactKey, turn: state.turn, ok: Boolean(sub.ok) };
         addLog(state, "orders", {
           unitId: u.id, side: u.side, category: "SOP",
           text: sub.ok
