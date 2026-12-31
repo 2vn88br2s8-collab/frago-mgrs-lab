@@ -11,6 +11,7 @@
 //   6. tccc       — медицина TCCC (1× за ход), мораль, снабжение, 5 шкал Unit Entity, Победа, AAR
 
 import { createRng } from "./rng.js";
+import { serializeBattleTerrain, deserializeBattleTerrain, createBattleTerrainEnv } from "./battle_terrain_online.js";
 import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
@@ -623,8 +624,61 @@ function initUnit(raw, state) {
  * options: { seed, turn, turnDurationMin, season, startClock, playerSide, units, scene, terrain, hq, scenarioName }
  */
 let _cachedHostomelDem = null;
+
+/**
+ * Рельеф района боя, загруженный заранее (WARNO вызывает loadBattleTerrain до расстановки).
+ * В состоянии хранится только компактный снимок state.terrainSnapshot; восстановленный env
+ * кэшируется вне состояния, поэтому в сохранения и компактные дельты он не попадает.
+ */
+const battleTerrainEnvCache = new WeakMap();
+
+function battleTerrainEnvFor(state) {
+  const snap = state?.terrainSnapshot;
+  if (!snap || typeof snap !== "object") return null;
+  const hit = battleTerrainEnvCache.get(state);
+  if (hit && hit.snap === snap) return hit.env;
+  let env = null;
+  try {
+    env = createBattleTerrainEnv(deserializeBattleTerrain(snap));
+  } catch {
+    env = null;
+  }
+  if (env) battleTerrainEnvCache.set(state, { snap, env });
+  return env;
+}
+
+/**
+ * Подключить заранее загруженный рельеф боя: loaded из loadBattleTerrain либо компактный снимок.
+ * loaded = null снимает рельеф и возвращает прежнее поведение.
+ */
+export function attachBattleTerrain(state, loaded) {
+  if (!state || typeof state !== "object") throw new TypeError("attachBattleTerrain: требуется состояние партии");
+  battleTerrainEnvCache.delete(state);
+  if (!loaded) {
+    delete state.terrainSnapshot;
+    if (state.maneuverEnv && typeof state.maneuverEnv === "object" && state.maneuverEnv.battleTerrainRoads === true) {
+      delete state.maneuverEnv.roadSegments;
+      delete state.maneuverEnv.battleTerrainRoads;
+    }
+    return { ok: true, attached: false };
+  }
+  const src = loaded.format === "battle_terrain_compact_v1" ? deserializeBattleTerrain(loaded) : loaded;
+  const snap = serializeBattleTerrain(src);
+  if (!snap) return { ok: false, attached: false };
+  state.terrainSnapshot = snap;
+  const env = battleTerrainEnvFor(state);
+  if (env && Array.isArray(env.roadSegments) && env.roadSegments.length) {
+    if (!state.maneuverEnv || typeof state.maneuverEnv !== "object") state.maneuverEnv = {};
+    state.maneuverEnv.roadSegments = env.roadSegments;
+    state.maneuverEnv.battleTerrainRoads = true;
+  }
+  return { ok: Boolean(env), attached: Boolean(env), roadSegments: env?.roadSegments?.length ?? 0 };
+}
+
 function getTerrainEnv(state, options = {}) {
   if (options?.terrainEnv && typeof options.terrainEnv.elevationAt === "function") return options.terrainEnv;
+  const battle = battleTerrainEnvFor(state);
+  if (battle) return battle;
   if (state?.useTerrainDem === false) return null;
   if (!_cachedHostomelDem) _cachedHostomelDem = createHostomelTerrainEnv();
   return _cachedHostomelDem;
@@ -753,6 +807,8 @@ export function createGameState(options = {}) {
     extensionLog: [],
   };
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
+  if (options.battleTerrain) attachBattleTerrain(state, options.battleTerrain);
+  else if (options.terrainSnapshot) attachBattleTerrain(state, options.terrainSnapshot);
   state.units = rawUnits.map((u) => initUnit(u, state));
   applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
@@ -1338,7 +1394,23 @@ function sceneForPath(state) {
   for (const k of ["buildings", "fences", "rivers", "crossings", "railways", "coverAreas", "coverLines"]) {
     if (Array.isArray(sc[k])) out[k] = sc[k];
   }
+  if (state?.terrainSnapshot) {
+    if (Array.isArray(sc.roadSegments)) out.roadSegments = sc.roadSegments;
+    const battle = battleTerrainEnvFor(state);
+    if (battle && Array.isArray(battle.roadSegments) && battle.roadSegments.length && !out.roadSegments) out.roadSegments = battle.roadSegments;
+  }
   return out;
+}
+
+/** LOS стрелка по рельефу боя: terrainBetween даёт высоты вдоль линии наблюдатель → цель. */
+function battleLosTerrain(state, from, to) {
+  const battle = battleTerrainEnvFor(state);
+  if (!battle || typeof battle.terrainBetween !== "function" || !from || !to) return undefined;
+  try {
+    return battle.terrainBetween(from, to);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -4150,6 +4222,8 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
         }
         demEnvPairCache.set(pk, demEnv);
       }
+      const losTerrain = battleLosTerrain(state, u.position, target.position);
+      if (losTerrain !== undefined) base.terrain = losTerrain;
       if (demEnv) {
         // Явные state.coverBySoldierId имеют приоритет над DEM-укрытием.
         const mergedCover = { ...(demEnv.coverBySoldierId || {}), ...(state.coverBySoldierId || {}) };
@@ -5017,6 +5091,7 @@ function compactSideIntel(state) {
 export function serializeGameState(state) {
   const snap = deepClone(state);
   if (snap && typeof snap === "object") {
+    delete snap._battleTerrainEnv;
     if (snap.casevac && typeof snap.casevac === "object") delete snap.casevac.units;
     for (const u of snap.units || []) {
       if (!u || typeof u !== "object") continue;
@@ -5287,6 +5362,8 @@ export function getUnitCombatStatus(state, unitId) {
           scene: state.scene,
           terrain: state.terrain ?? undefined,
         };
+        const statusLosTerrain = battleLosTerrain(state, uClone.position, targetClone.position);
+        if (statusLosTerrain !== undefined) ctx.terrain = statusLosTerrain;
         const chk = canSquadEngage(uClone, targetClone, ctx);
         if (chk.ok) {
           fire = { mode, canFire: true, reason: null, reasonRu: null };
@@ -5715,6 +5792,8 @@ export function previewFireOrder(state, unitId, targetId) {
       scene: state.scene,
       terrain: state.terrain ?? undefined,
     };
+    const previewLosTerrain = battleLosTerrain(state, uClone.position, targetForEngage.position);
+    if (previewLosTerrain !== undefined) ctx.terrain = previewLosTerrain;
     const chk = canSquadEngage(uClone, targetForEngage, ctx);
     if (!chk.ok) {
       const mapped = classifyEngageFailure(chk.reason);
