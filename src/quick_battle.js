@@ -22,6 +22,7 @@ import {
 import { createMdmpPlan, MDMP_POSTURES } from "./mdmp_campaign.js";
 import { buildDoctrineBattleConfig, createAoCircle } from "./victory.js";
 import { addBattery, createFireSupportState } from "./fire_support.js";
+import { applyDeploymentToScenario, defaultDistanceFromContactAxisM, SANDBOX_DEPLOYMENT_DATA } from "./sandbox_deployment.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
 import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
@@ -1732,6 +1733,7 @@ function defaultSideSetup(side) {
     control: side === "zsu" ? "human" : "ai",
     deploySide: side === "zsu" ? "left" : "right",
     structureId: ids[0],
+    distanceFromContactAxisM: defaultDistanceFromContactAxisM(),
     serviceType: null,
     task: { type: side === "zsu" ? "defense" : "attack" },
   };
@@ -1845,6 +1847,13 @@ export function validateSandboxSetup(setup) {
     if (!s) { errors.push("Нет стороны " + side + "."); continue; }
     if (!["human", "ai"].includes(s.control)) errors.push(side + ".control: human | ai.");
     if (!["left", "right"].includes(s.deploySide)) errors.push(side + ".deploySide: left | right.");
+    if (s.distanceFromContactAxisM !== undefined && s.distanceFromContactAxisM !== null) {
+      const d = s.distanceFromContactAxisM;
+      const lim = SANDBOX_DEPLOYMENT_DATA.start;
+      if (!Number.isFinite(d) || d < lim.minDistanceFromContactAxisM || d > lim.maxDistanceFromContactAxisM) {
+        errors.push(side + ".distanceFromContactAxisM: число от " + lim.minDistanceFromContactAxisM + " до " + lim.maxDistanceFromContactAxisM + " м.");
+      }
+    }
     if (!resolveStructure(s.structureId, setup)) errors.push(side + ": неизвестная структура " + s.structureId);
     if (!SANDBOX_TASKS[s.task?.type]) errors.push(side + ": на этапе 1 задача attack | defense, получено " + s.task?.type);
     if (s.serviceType !== null && s.serviceType !== undefined) {
@@ -1887,6 +1896,11 @@ export function normalizeSandboxSetup(setup) {
   s.schema = SANDBOX_SETUP_SCHEMA;
   s.mode = SANDBOX_MODE;
   if (Number.isFinite(s.seed)) s.seed = Math.floor(s.seed);
+  for (const side of SANDBOX_SIDE_IDS) {
+    if (s.sides?.[side] && !Number.isFinite(s.sides[side].distanceFromContactAxisM)) {
+      s.sides[side].distanceFromContactAxisM = defaultDistanceFromContactAxisM();
+    }
+  }
   return s;
 }
 
@@ -2185,14 +2199,14 @@ export function buildSandboxScenario(setup, options = {}) {
     const ss = cfg.sides[side];
     // left — слева по направлению оси (axis − 90°), right — справа (axis + 90°)
     const dir = ss.deploySide === "left" ? normBearing(axis - 90) : normBearing(axis + 90);
-    const anchor = describePosition(offsetByBearing(loc.center, dir, dist.standoffM));
+    const axisDist = Number.isFinite(ss.distanceFromContactAxisM) ? ss.distanceFromContactAxisM : defaultDistanceFromContactAxisM();
+    const anchor = describePosition(offsetByBearing(loc.center, dir, axisDist));
     anchors[side] = { lat: r6(anchor.lat), lon: r6(anchor.lon), mgrs: anchor.mgrs, directionDeg: r1(dir) };
     const facing = normBearing(dir + 180);
     const built = buildSideUnits({ side, sideSetup: ss, anchor, facingDeg: facing, axisDeg: axis, factory, seed, setup: cfg });
     sideUnits[side] = built.units;
-    batteries.push(...buildSideBatteries(side, built.units, anchor));
   }
-  const units = [...sideUnits.zsu, ...sideUnits.rf];
+  let units = [...sideUnits.zsu, ...sideUnits.rf];
 
   // Проверка уникальности идентификаторов между сторонами.
   const seenU = new Set();
@@ -2263,7 +2277,7 @@ export function buildSandboxScenario(setup, options = {}) {
     "Дистанция начала: " + dist.labelRu + ".",
   ].join(" ");
 
-  return {
+  const scenarioDraft = {
     schema: SANDBOX_SCENARIO_SCHEMA,
     version: "1.0.0",
     mode: SANDBOX_MODE,
@@ -2328,6 +2342,12 @@ export function buildSandboxScenario(setup, options = {}) {
     hiddenBonuses: false,
     summaryRu,
   };
+  // Развёртывание: шаблоны строи по эшелонам и ручные перемещения; батареи — по итоговым позициям.
+  applyDeploymentToScenario(scenarioDraft, (id, st) => resolveStructure(id, st));
+  for (const side of SANDBOX_SIDE_IDS) {
+    scenarioDraft.batteries.push(...buildSideBatteries(side, scenarioDraft.units.filter((u) => u.side === side), anchors[side]));
+  }
+  return scenarioDraft;
 }
 
 /**
@@ -2394,3 +2414,20 @@ export function applySandboxScenarioToState(state, scenario) {
 }
 
 export default generateQuickBattle;
+
+export {
+  createDeploymentPhase,
+  validateDeploymentMove,
+  moveDeploymentUnit,
+  setDeploymentTemplate,
+  getDeploymentView,
+  commitDeployment,
+  listDeploymentTemplates,
+  deploymentZone,
+  resolveSideTemplates,
+  defaultDistanceFromContactAxisM,
+  checkDeploymentNorms,
+  evaluateDeploymentNorms,
+  setDeploymentLosProvider,
+  getDeploymentLosStats,
+} from "./sandbox_deployment.js";
