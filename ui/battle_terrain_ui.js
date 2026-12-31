@@ -65,6 +65,10 @@ export function createBattleTerrainStatusUI(doc = document) {
   root.setAttribute("aria-live", "polite");
   root.setAttribute("aria-label", "Загрузка рельефа и дорог района боя");
   root.innerHTML = `
+    <button type="button" class="bt-status-toggle" data-bt="toggle" hidden>
+      <span class="bt-status-toggle-text" data-bt="summary"></span>
+      <span class="bt-status-toggle-icon" aria-hidden="true"></span>
+    </button>
     <div class="bt-status-head">
       <span class="bt-status-title">Рельеф района боя</span>
       <button type="button" class="bt-status-cancel" data-bt="cancel">Отмена</button>
@@ -110,6 +114,57 @@ export function createBattleTerrainStatusUI(doc = document) {
   let onCancel = () => {};
   root.querySelector('[data-bt="cancel"]').addEventListener("click", () => onCancel());
 
+  const toggle = root.querySelector('[data-bt="toggle"]');
+  const summary = root.querySelector('[data-bt="summary"]');
+  let expanded = false;
+  let finished = false;
+
+  function renderCollapse() {
+    const collapsed = finished && !expanded;
+    toggle.hidden = !finished;
+    toggle.setAttribute("aria-expanded", String(finished && expanded));
+    toggle.setAttribute("data-bt-expanded", String(finished && expanded));
+    root.classList.toggle("bt-status-collapsed", collapsed);
+    root.classList.toggle("bt-status-expanded", finished && expanded);
+  }
+  toggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    if (!finished) return;
+    expanded = !expanded;
+    renderCollapse();
+  });
+
+  function updateCollapse(model, active) {
+    if (!active) {
+      expanded = false;
+      finished = false;
+      renderCollapse();
+      return;
+    }
+    const busy = model.phase === "loading" || Boolean(model.weather && model.weather.phase === "loading");
+    if (busy) {
+      expanded = false;
+      finished = false;
+    } else {
+      finished = true;
+      const rows = Array.from(root.querySelectorAll(".bt-status-row")).filter((r) => !r.hidden);
+      const fallback = rows.some((r) => r.getAttribute("data-bt-state") === "fallback");
+      const loadingRows = rows.some((r) => r.getAttribute("data-bt-state") === "loading");
+      const noteText = model.noteRu || "";
+      const changed = noteText.includes("с момента сохранения");
+      const subject = model.weather ? "Местность и погода" : "Местность";
+      let text;
+      if (changed) text = "Внимание: данные изменились";
+      else if (fallback) text = subject + ": запасной вариант";
+      else if (loadingRows || noteText) text = subject + ": подробности";
+      else text = subject + ": загружено";
+      if (summary.textContent !== text) summary.textContent = text;
+      toggle.setAttribute("data-bt-warning", String(Boolean(changed || noteText || fallback)));
+      toggle.title = noteText || text;
+    }
+    renderCollapse();
+  }
+
   function setRow(kind, layer, loading) {
     const st = terrainLayerState(layer, loading);
     const row = root.querySelector('[data-bt-row="' + kind + '"]');
@@ -127,6 +182,7 @@ export function createBattleTerrainStatusUI(doc = document) {
     update(model) {
       if (!model || !model.visible) {
         root.hidden = true;
+        updateCollapse(model, false);
         return;
       }
       root.hidden = false;
@@ -165,7 +221,11 @@ export function createBattleTerrainStatusUI(doc = document) {
       const note = root.querySelector('[data-bt="note"]');
       note.textContent = model.noteRu || "";
       note.hidden = !model.noteRu;
+      updateCollapse(model, true);
     },
-    hide() { root.hidden = true; },
+    hide() {
+      root.hidden = true;
+      updateCollapse(null, false);
+    },
   };
 }

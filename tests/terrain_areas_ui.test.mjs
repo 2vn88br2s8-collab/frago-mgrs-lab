@@ -328,6 +328,20 @@ await test("2. Строки статуса «Леса и застройка», �
   try {
     await evalJs("localStorage.setItem('__bt_mode', 'ok')");
     await toDeployment(evalJs);
+    for (let i = 0; i < 60 && (await evalJs("window.__MGRS_APP__.battleWeather.getStatus().phase")) === "loading"; i++) await sleep(150);
+    const collapseInfo = () => evalJs("(() => { const root = document.getElementById('ttBattleTerrainStatus'); const b = root.querySelector('[data-bt=\"toggle\"]'); const r = root.getBoundingClientRect(); return { collapsed: root.classList.contains('bt-status-collapsed'), expanded: b ? b.getAttribute('aria-expanded') : null, summary: b ? b.textContent.trim() : '', toggleVisible: !!b && b.getBoundingClientRect().height > 0, visibleRows: Array.from(root.querySelectorAll('.bt-status-row')).filter((x) => x.getBoundingClientRect().height > 0).length, height: r.height, left: r.left, right: r.right }; })()");
+    const compact = await collapseInfo();
+    assert(compact.collapsed && compact.toggleVisible && compact.expanded === "false", "после загрузки на мобильном экране статус свёрнут: " + JSON.stringify(compact));
+    assert.equal(compact.visibleRows, 0, "в свёрнутом статусе подробные строки скрыты");
+    assert(compact.height <= 44 && compact.left >= 0 && compact.right <= 390, "свёрнутый статус — одна строка в пределах экрана: " + JSON.stringify(compact));
+    const states = await evalJs("Array.from(document.querySelectorAll('#ttBattleTerrainStatus .bt-status-row')).filter((x) => !x.hidden).map((x) => x.getAttribute('data-bt-row') + ':' + x.getAttribute('data-bt-state'))");
+    const hasFallback = states.some((x) => x.endsWith(":fallback"));
+    assert(!states.some((x) => x.endsWith(":loading")), "все строки в конечном состоянии: " + JSON.stringify(states));
+    assert.equal(compact.summary, hasFallback ? "Местность и погода: запасной вариант" : "Местность и погода: загружено", "сводка соответствует строкам статуса: " + JSON.stringify({ states, summary: compact.summary }));
+    assert(states.includes("areas:loaded"), "леса и застройка загружены до раскрытия: " + JSON.stringify(states));
+    await evalJs("document.querySelector('#ttBattleTerrainStatus [data-bt=\"toggle\"]').click()");
+    const details = await collapseInfo();
+    assert(!details.collapsed && details.expanded === "true" && details.visibleRows === 6, "нажатие раскрывает все строки статуса: " + JSON.stringify(details));
     const rows = await evalJs(rowsJs);
     console.log("      строки: " + JSON.stringify(rows));
     for (const [k, name] of [["areas", "Леса и застройка"], ["soil", "Грунт"], ["surfaces", "Покрытия"]]) {
@@ -338,6 +352,11 @@ await test("2. Строки статуса «Леса и застройка», �
     assert(rows.soil.text.includes("Грунт"), "подпись грунта: " + rows.soil.text);
     assert(rows.surfaces.text.includes("Покрытия"), "подпись покрытий: " + rows.surfaces.text);
     assert.equal(rows.areas.state, "loaded", "леса и застройка загружены");
+    await evalJs("window.__MGRS_APP__.mapLayer.render(window.__MGRS_APP__.state)");
+    assert((await collapseInfo()).expanded === "true", "раскрытый статус остаётся раскрытым");
+    await evalJs("document.querySelector('#ttBattleTerrainStatus [data-bt=\"toggle\"]').click()");
+    const compactAgain = await collapseInfo();
+    assert(compactAgain.collapsed && compactAgain.visibleRows === 0, "повторное нажатие сворачивает статус: " + JSON.stringify(compactAgain));
     const dep = await drawCounts(evalJs);
     assert(dep.zones >= 2, "зоны переданы на карту: " + JSON.stringify(dep));
     assert(dep.forest > 0 && dep.built > 0, "леса и застройка рисуются на развёртывании: " + JSON.stringify(dep));
@@ -392,6 +411,9 @@ await test("3. Восстановление заново загружает зо
     console.log("      восстановление: " + JSON.stringify({ mismatch: res.mismatch, note }));
     assert(res.mismatch && res.mismatch.areas, "несовпадение зон обнаружено: " + JSON.stringify(res.mismatch));
     assert(res.warningRu && note.includes(res.warningRu), "предупреждение показано: " + note);
+    const warningUi = await evalJs("(() => { const root = document.getElementById('ttBattleTerrainStatus'); const b = root.querySelector('[data-bt=\"toggle\"]'); const n = root.querySelector('[data-bt=\"note\"]'); const summary = root.classList.contains('bt-status-collapsed') && b ? b.textContent : ''; if (root.classList.contains('bt-status-collapsed')) b.click(); return { summary, noteVisible: getComputedStyle(n).display !== 'none' && n.getBoundingClientRect().height > 0 }; })()");
+    assert(warningUi.summary.includes("Внимание") || warningUi.summary.includes("данные изменились"), "свёрнутая сводка сообщает о несовпадении: " + JSON.stringify(warningUi));
+    assert(warningUi.noteVisible, "полное предупреждение видно после раскрытия статуса");
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
   } finally { await page.close(); }
 });
