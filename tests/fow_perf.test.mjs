@@ -27,7 +27,7 @@ const P36_B = { zone: 36, hemisphere: "N", eastingM: 301700, northingM: 5608900 
 const P37_A = { zone: 37, hemisphere: "N", eastingM: 379800, northingM: 5345000 };
 const P37_B = { zone: 37, hemisphere: "N", eastingM: 380400, northingM: 5345300 };
 
-test("1. fow_istar: losTerrain, terrainBetween, помеченный elevationAt и sampleStepM попадают в losCache", () => {
+test("1. fow_istar: terrainBetween, помеченный elevationAt и sampleStepM попадают в losCache", () => {
   clearLosCache();
   const env = createHostomelTerrainEnv();
   const obs = { id: "o1", side: "zsu", position: P36_A, optics: ["binoculars"] };
@@ -41,9 +41,11 @@ test("1. fow_istar: losTerrain, terrainBetween, помеченный elevationAt
   assert.equal(getLosCacheStats().size, s1, "повторный вызов должен попасть в кэш без роста размера");
   assert.equal(JSON.stringify(r1), JSON.stringify(r2));
 
-  // losTerrain принимается напрямую и также кэшируется
-  const r3 = evaluateDetection(obs, tgt, { losTerrain: env.losTerrain, losSampleStepM: 20 });
-  assert.equal(getLosCacheStats().size, 2, "losTerrain (dem:) не должен конфликтовать с raw elevationAt (demraw:)");
+  // По умолчанию используется исходный elevationAt; здания OSM учитываются только через явный terrainBetween
+  const ignored = evaluateDetection(obs, tgt, { losTerrain: env.losTerrain, elevationAt: env.elevationAt, losSampleStepM: 20 });
+  assert.deepStrictEqual(ignored, r1);
+  const r3 = evaluateDetection(obs, tgt, { terrainBetween: env.losTerrain, losSampleStepM: 20 });
+  assert.equal(getLosCacheStats().size, 2, "terrainBetween (dem:) не должен конфликтовать с raw elevationAt (demraw:)");
   const r4 = evaluateDetection(obs, tgt, { terrainBetween: env.losTerrain, sampleStepM: 20 });
   assert.equal(getLosCacheStats().size, 2, "terrainBetween с тем же losTerrain должен попасть в ту же запись кэша");
   assert.equal(JSON.stringify(r3), JSON.stringify(r4));
@@ -52,7 +54,7 @@ test("1. fow_istar: losTerrain, terrainBetween, помеченный elevationAt
   const obs37 = { id: "o37", side: "zsu", position: P37_A, optics: ["binoculars"] };
   const tgt37 = { id: "t37", side: "rf", position: P37_B };
   const raw37 = evaluateDetection(obs37, tgt37, { elevationAt: env.elevationAt, sampleStepM: 20 });
-  const rep37 = evaluateDetection(obs37, tgt37, { losTerrain: env.losTerrain, sampleStepM: 20 });
+  const rep37 = evaluateDetection(obs37, tgt37, { terrainBetween: env.losTerrain, sampleStepM: 20 });
   assert.equal(getLosCacheStats().size, 4, "записи demraw: и dem: в зоне 37U изолированы");
   assert.equal(typeof raw37.hasLOS, "boolean");
   assert.equal(typeof rep37.hasLOS, "boolean");
@@ -124,4 +126,68 @@ test("4. Гигиена: без Math.random, запрещённой аббрев
       assert.equal(/\b(document|window)\./.test(txt), false, rel + " без DOM");
     }
   }
+});
+
+test("5. fow_istar: здания OSM не меняют исходный рельеф FOW без явного terrainBetween", () => {
+  const oPos = { zone: 36, hemisphere: "N", eastingM: 302000, northingM: 5606500 };
+  const tPos = { zone: 36, hemisphere: "N", eastingM: 302400, northingM: 5606500 };
+  const polygon = [
+    { x: 302180, y: 5606485 }, { x: 302210, y: 5606485 },
+    { x: 302210, y: 5606515 }, { x: 302180, y: 5606515 },
+  ];
+  const env = createHostomelTerrainEnv({ osmBuildings: [{ id: "b1", polygon, tags: { height: "18 m" } }] });
+  const obs = { id: "o", side: "zsu", position: oPos, optics: ["binoculars"] };
+  const tgt = { id: "t", side: "rf", position: tPos };
+  clearLosCache();
+  const original = evaluateDetection(obs, tgt, { elevationAt: (e, n) => env.elevationAt(e, n) });
+  const cached = evaluateDetection(obs, tgt, { elevationAt: env.elevationAt, losTerrain: env.losTerrain });
+  const explicit = evaluateDetection(obs, tgt, { terrainBetween: env.losTerrain, elevationAt: env.elevationAt });
+  assert.equal(original.hasLOS, true);
+  assert.deepStrictEqual(cached, original);
+  assert.equal(explicit.hasLOS, false);
+});
+
+function cloneViaView(payload) {
+  const unit = { id: "u1", side: "zsu", position: P36_A, payload };
+  return buildIntelViewForSide({ intel: createIntelState(), units: [unit] }, "zsu").ownUnits[0].payload;
+}
+
+test("6. fow_istar: clone сохраняет собственное свойство __proto__ как JSON.parse", () => {
+  const payload = JSON.parse('{"__proto__":{"polluted":true,"nested":[1,2]},"items":[{"__proto__":{"x":3}},{"__proto__":null}]}');
+  const expected = JSON.parse(JSON.stringify(payload));
+  const actual = cloneViaView(payload);
+  assert.deepStrictEqual(actual, expected);
+  assert.deepStrictEqual(Object.keys(actual), Object.keys(expected));
+  for (const [i, obj] of [actual, ...actual.items].entries()) {
+    const ref = [expected, ...expected.items][i];
+    assert.equal(Object.getPrototypeOf(obj), Object.prototype);
+    assert.equal(Object.hasOwn(obj, "__proto__"), true);
+    assert.deepStrictEqual(Object.getOwnPropertyDescriptor(obj, "__proto__"), Object.getOwnPropertyDescriptor(ref, "__proto__"));
+    assert.equal(obj.polluted, undefined);
+  }
+  assert.notEqual(
+    Object.getOwnPropertyDescriptor(actual, "__proto__").value,
+    Object.getOwnPropertyDescriptor(payload, "__proto__").value,
+  );
+});
+
+test("7. fow_istar: clone выбрасывает TypeError на циклах, но копирует общие ациклические ссылки", () => {
+  const obj = { name: "цикл" };
+  obj.self = obj;
+  const arr = [];
+  arr.push(arr);
+  const indirect = { a: [] };
+  indirect.a.push({ back: indirect });
+  const protoCycle = {};
+  Object.defineProperty(protoCycle, "__proto__", { value: protoCycle, writable: true, enumerable: true, configurable: true });
+  for (const value of [obj, arr, indirect, protoCycle]) {
+    assert.throws(() => JSON.stringify(value), TypeError);
+    assert.throws(() => cloneViaView(value), TypeError);
+  }
+
+  const shared = { x: 1, date: new Date(0) };
+  const payload = { left: shared, right: shared, list: [shared, shared] };
+  const actual = cloneViaView(payload);
+  assert.deepStrictEqual(actual, JSON.parse(JSON.stringify(payload)));
+  assert.notEqual(actual.left, actual.right);
 });

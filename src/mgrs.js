@@ -281,14 +281,14 @@ export function parseMgrs(mgrsStr) {
  * (anchor: "center"); anchor: "sw" — юго-западный угол.
  */
 export function mgrsToUtm(mgrsStr, opts = {}) {
-  const anchor = opts.anchor ?? "center";
+  const anchor = opts.anchor === "sw" ? "sw" : "center";
   const cacheKey = typeof mgrsStr === "string" ? anchor + "|" + mgrsStr : null;
   if (cacheKey !== null) {
     const hit = mgrsToUtmCache.get(cacheKey);
     if (hit !== undefined) {
       return {
-        zone: hit.zone, band: hit.band, hemisphere: hit.hemisphere,
-        eastingM: hit.eastingM, northingM: hit.northingM, precisionM: hit.precisionM,
+        zone: hit.zone, hemisphere: hit.hemisphere, eastingM: hit.eastingM, northingM: hit.northingM,
+        band: hit.band, precisionM: hit.precisionM, square: hit.square,
       };
     }
   }
@@ -333,8 +333,8 @@ export function mgrsToUtm(mgrsStr, opts = {}) {
     }
     mgrsToUtmCache.set(cacheKey, out);
     return {
-      zone: out.zone, band: out.band, hemisphere: out.hemisphere,
-      eastingM: out.eastingM, northingM: out.northingM, precisionM: out.precisionM,
+      zone: out.zone, hemisphere: out.hemisphere, eastingM: out.eastingM, northingM: out.northingM,
+      band: out.band, precisionM: out.precisionM, square: out.square,
     };
   }
   return out;

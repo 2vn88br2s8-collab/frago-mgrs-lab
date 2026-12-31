@@ -36,29 +36,47 @@ const r3 = (v) => Math.round(v * 1000) / 1000;
 const r4 = (v) => Math.round(v * 10000) / 10000;
 const levelRank = (l) => Math.max(0, CONTACT_LEVELS.indexOf(l));
 function clone(v) {
+  // Отдельная обёртка: clone также передаётся в Array.prototype.map.
+  return cloneJson(v, null);
+}
+
+function cloneJson(v, ancestors) {
   if (v === null || v === undefined) return v;
   const t = typeof v;
   if (t === "number") return Number.isFinite(v) ? v : null;
   if (t === "string" || t === "boolean") return v;
   if (t !== "object") return undefined;
-  if (typeof v.toJSON === "function") return clone(v.toJSON());
-  if (Array.isArray(v)) {
-    const len = v.length;
-    const out = new Array(len);
-    for (let i = 0; i < len; i++) {
-      const c = clone(v[i]);
-      out[i] = c === undefined ? null : c;
+  if (typeof v.toJSON === "function") return cloneJson(v.toJSON(), ancestors);
+  if (ancestors === null) ancestors = [];
+  else if (ancestors.includes(v)) throw new TypeError("Converting circular structure to JSON");
+  ancestors.push(v);
+  try {
+    if (Array.isArray(v)) {
+      const len = v.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const c = cloneJson(v[i], ancestors);
+        out[i] = c === undefined ? null : c;
+      }
+      return out;
+    }
+    const out = {};
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const c = cloneJson(v[k], ancestors);
+      if (c !== undefined) {
+        if (k === "__proto__") {
+          Object.defineProperty(out, k, { value: c, writable: true, enumerable: true, configurable: true });
+        } else {
+          out[k] = c;
+        }
+      }
     }
     return out;
+  } finally {
+    ancestors.pop();
   }
-  const out = {};
-  const keys = Object.keys(v);
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    const c = clone(v[k]);
-    if (c !== undefined) out[k] = c;
-  }
-  return out;
 }
 
 // ------------------------------------------------------------------ стороны и позиции
@@ -496,7 +514,6 @@ export function smokeTransmittanceAlong(observerPos, targetPos, smokeClouds, opt
 
 function losTerrainFor(observer, target, env) {
   if (typeof env.terrainBetween === "function") return env.terrainBetween(observer, target);
-  if (typeof env.losTerrain === "function") return env.losTerrain(observer, target);
   if (env.terrain !== undefined) return env.terrain;
   if (typeof env.elevationAt === "function") {
     const a = enOf(unitPos(observer)); const b = enOf(unitPos(target));
