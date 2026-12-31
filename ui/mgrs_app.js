@@ -112,7 +112,7 @@ import {
   getEngineeringView,
   startSquadObstacle,
   toGrid,
-  ENGINEERING_RULES,
+  buildEngineeringOrderPayload,
 } from "../src/engineering.js";
 import { openEngineeringPanel } from "./engineering_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
@@ -949,7 +949,7 @@ export function initMgrsHud() {
   }
 
   let engineeringPanel = null;
-  function openSquadEngineeringPanel(unit) {
+  function openSquadEngineeringPanel(unit, mode = "now") {
     if (!unit || !checkControllable(unit)) {
       showFlash("Управление отрядами РФ запрещено");
       return null;
@@ -969,8 +969,26 @@ export function initMgrsHud() {
       container: document.body,
       unit,
       engineeringState: state,
-      mode: "now",
+      mode: mode === "chain" ? "chain" : "now",
       onConfirm: (request) => {
+        if (mode === "chain") {
+          const payload = buildEngineeringOrderPayload(request);
+          const res = enqueueChainedOrder(state, unitId, payload, { labelRu: payload.labelRu });
+          const name = (state.units.find((u) => u.id === unitId) || unit).name;
+          if (!res || res.ok === false) {
+            const reason = (res && (res.reasonRu || res.reason)) || "Заграждение не поставлено в цепочку приказов.";
+            addLog("инженерка", name + ": " + reason);
+            showFlash(reason);
+            return res || { ok: false, reasonRu: reason };
+          }
+          addLog("приказ", name + ": следующий приказ в цепочке — " + payload.labelRu + ".");
+          showFlash("Следующий приказ добавлен в цепочку");
+          invalidateQueuedRoutesCache(unitId);
+          syncActiveRouteForUnit(selectedUnit());
+          persistHistory();
+          renderAll();
+          return res;
+        }
         const live = state.units.find((u) => u.id === unitId) || unit;
         return applySquadObstacle(live, request);
       },
@@ -979,8 +997,8 @@ export function initMgrsHud() {
     return engineeringPanel;
   }
 
-  // Движок не задаёт дальность разминирования. Ограничение интерфейса: не дальше
-  // наибольшего удаления, на котором отделение само ставит заграждения (50 м), от края поля.
+  // Расстояние до края минного поля: только для выбора ближайшего поля.
+  // Допустимость разминирования (обнаружение и дальность) проверяет движок.
   function minefieldDistanceM(mf, unit) {
     if (!unit || !unit.position) return Infinity;
     try {
@@ -1046,20 +1064,27 @@ export function initMgrsHud() {
     if (kind === "breach" || kind === "def_breach") {
       const mfs = state.engineering.minefields || [];
       const side = unit.side || state.playerSide || "zsu";
-      const reachM = ENGINEERING_RULES.geometry.maxDistanceM;
       let targetMf = null;
       let bestDistance = Infinity;
+      let unknownMf = null;
+      let unknownDistance = Infinity;
       for (const m of mfs) {
         if (!m || m.breached) continue;
         const det = m.detectedBy;
         const known = m.side === side || (Array.isArray(det) ? det.includes(side) : Boolean(det && det[side]));
-        if (!known) continue;
         const d = minefieldDistanceM(m, unit);
-        if (d <= reachM && d < bestDistance) {
-          targetMf = m;
-          bestDistance = d;
+        if (known) {
+          if (!targetMf || d < bestDistance) {
+            targetMf = m;
+            bestDistance = d;
+          }
+        } else if (!unknownMf || d < unknownDistance) {
+          unknownMf = m;
+          unknownDistance = d;
         }
       }
+      // Нет известного поля: передаём ближайшее неизвестное движку, он отклонит приказ.
+      if (!targetMf) targetMf = unknownMf;
       if (!targetMf) {
         const reasonRu = "Нет обнаруженного минного поля рядом";
         addLog("инженерка", reasonRu);
@@ -1072,7 +1097,7 @@ export function initMgrsHud() {
         minefieldId: targetMf.id,
         start: unit.position,
         end: { lat: (mfCenter.lat ?? unit.position.lat) + 0.0004, lon: (mfCenter.lon ?? unit.position.lon) + 0.0004 },
-        side: "zsu",
+        side,
       }, unit);
       if (res.ok) {
         addLog("инженерка", `${unit.name}: начато разминирование / проделывание прохода.`);
@@ -1084,6 +1109,10 @@ export function initMgrsHud() {
           textRu: `${unit.name}: разминирование минного поля`,
         });
         showFlash(`${unit.shortName || unit.name}: разминирование начато`);
+      } else {
+        const reasonRu = res.reasonRu || res.reason || "Нет обнаруженного минного поля рядом";
+        addLog("инженерка", reasonRu);
+        showFlash(reasonRu);
       }
       renderAll();
       return res;
@@ -1707,6 +1736,10 @@ export function initMgrsHud() {
       return;
     }
     if (!checkCommsForOrder(unit).ok) return;
+    if (actionId === "def_mines") {
+      openSquadEngineeringPanel(unit, "chain");
+      return;
+    }
     if (spec.kind === "move") {
       state.pendingAction = { type: "move", queued: true, actionId, maneuverMode: spec.maneuverMode, label: item?.label || "Манёвр", unitId: unit.id };
       setPrompt(marchPromptFor(unit, formatManeuverPrompt(item && typeof item === "object" ? item : null, MANEUVER_MODE_SHORT_RU[spec.maneuverMode], { queued: true }), spec.maneuverMode));

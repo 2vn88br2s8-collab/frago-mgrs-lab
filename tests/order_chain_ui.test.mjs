@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as TE from "../src/turn_engine.js";
+import { buildEngineeringOrderPayload } from "../src/engineering.js";
 import { offsetMeters, distanceMeters, describePosition } from "../src/mgrs.js";
 import { generatePlatoon } from "../src/soldier_model.js";
 import {
@@ -128,11 +129,17 @@ test("1. chainSpecForRadialAction: манёвры, огонь по цели, м�
   assert.equal(chainSpecForRadialAction("def_combat").payload.tacticalAction, "defend");
   assert.equal(chainSpecForRadialAction("def_dig").payload.digIn, true);
   assert.equal(chainSpecForRadialAction("def_dig").payload.type, "dig_in");
-  for (const id of ["fire_jfs", "fire_smoke", "def_mines", "def_breach", "unit_front", "unit_split", "unit_info", "unit_cancel", "unknown", undefined]) {
+  for (const id of ["fire_jfs", "fire_smoke", "def_breach", "unit_front", "unit_split", "unit_info", "unit_cancel", "unknown", undefined]) {
     const s = chainSpecForRadialAction(id);
     assert.equal(s.kind, "unsupported", String(id));
     assert.equal(s.payload, null);
   }
+  const minesSpec = chainSpecForRadialAction("def_mines");
+  const minesPayload = buildEngineeringOrderPayload({ kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+  assert.equal(minesSpec.kind, "engineering");
+  assert.equal(minesSpec.payload.type, "engineering");
+  assert.deepEqual(minesSpec.payload.engineering, minesPayload.engineering);
+  assert.equal(minesSpec.labelRu, minesPayload.labelRu);
   // Сверка с таблицами основного приложения (читаем как текст).
   const app = fs.readFileSync(path.join(ROOT, "ui/mgrs_app.js"), "utf8");
   const grab = (name) => {
@@ -206,12 +213,17 @@ test("3. enqueueChainAction: мгновенные звенья и огонь п�
   assert.equal(f.ok, true, f.reason);
   assert.equal(f.entry.order.fireTargetId, "r1");
 
-  for (const id of ["fire_jfs", "fire_smoke", "def_mines", "def_breach", "unit_cancel", "maneuver_fast"]) {
+  for (const id of ["fire_jfs", "fire_smoke", "def_breach", "unit_cancel", "maneuver_fast"]) {
     const res = enqueueChainAction(state, "z1", id, {});
     assert.equal(res.ok, false, id);
     assert.equal(res.entry, null);
     assert.ok(res.reason);
   }
+  // Без подразделения инженерное звено по-прежнему отклоняется.
+  const noUnitMines = enqueueChainAction(state, "missing_unit", "def_mines", {});
+  assert.equal(noUnitMines.ok, false);
+  assert.equal(noUnitMines.entry, null);
+  assert.ok(noUnitMines.reason);
   const queued = state.orderQueue.orders.filter((o) => o.unitId === "z1" && o.status === "queued");
   assert.equal(queued.length, 6);
 });
@@ -423,6 +435,33 @@ test("10. Статика: гигиена трёх новых файлов и п�
   const css = fs.readFileSync(path.join(ROOT, "ui/order_chain_ui.css"), "utf8");
   for (const rule of ["body.ux-radial-open", "display: none !important", "min-width: 44px", "min-height: 44px", "-webkit-appearance: none", "pointer-events: auto", "box-sizing: border-box"]) {
     assert.ok(css.includes(rule), "CSS: нет правила «" + rule + "»");
+  }
+});
+
+
+test("Инженерное звено: def_mines ставится в цепочку, список показывает labelRu инженерного приказа", () => {
+  const state = makeState(31);
+  const requests = [
+    { kind: "mines", layout: "front", mineType: "at", distanceM: 40 },
+    { kind: "wire", layout: "flank_left", distanceM: 20 },
+  ];
+  for (const request of requests) {
+    const payload = buildEngineeringOrderPayload(request);
+    const res = enqueueChainAction(state, "z1", "def_mines", { engineering: request });
+    assert.equal(res.ok, true, res.reason);
+    assert.equal(res.entry.order.type, "engineering");
+    assert.deepEqual(res.entry.order.engineering, payload.engineering);
+    assert.equal(res.entry.labelRu, payload.labelRu);
+    const item = buildChainListModel(state, "z1").find((i) => !i.current && i.id === res.entry.id);
+    assert.ok(item);
+    assert.equal(item.labelRu, payload.labelRu);
+
+    // Три аргумента движка: запись получает общую подпись, интерфейс восстанавливает подпись из запроса.
+    const direct = TE.enqueueChainedOrder(state, "z1", payload);
+    assert.equal(direct.ok, true, direct.reason);
+    const directItem = buildChainListModel(state, "z1").find((i) => !i.current && i.id === direct.entry.id);
+    assert.ok(directItem);
+    assert.equal(directItem.labelRu, payload.labelRu);
   }
 });
 

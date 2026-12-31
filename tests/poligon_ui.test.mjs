@@ -336,6 +336,21 @@ test("10. Инженерные знаки: оттенки второй стор�
 });
 
 // ---------------------------------------------------------------- гигиена
+test("10a. Ничья движка (winnerSide null, result draw) показывается как «Ничья» в баннере и разборе боя", () => {
+  const st = createGameState();
+  const draw = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: null, result: "draw", reasonRu: "Время истекло.", turn: 20 } };
+  eq(PU.sandboxVictoryBannerText(draw), "Ничья · Время истекло.", "баннер показывает ничью");
+  const aar = PU.sandboxVictoryAarHtml(draw);
+  assert(aar.includes("Ничья · Время истекло."), "разбор боя показывает ничью: " + aar);
+  assert(!aar.includes("Бой завершён"), "нет общей подписи завершения");
+  const bare = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: null, result: "draw", turn: 20 } };
+  eq(PU.sandboxVictoryBannerText(bare), "Ничья", "ничья без причины");
+  const win = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: "zsu", result: "win", turn: 20 } };
+  assert(PU.sandboxVictoryBannerText(win).startsWith("Победа: "), "победа не считается ничьей");
+  const other = { ...st, sandboxVictoryResult: { status: "finished", winnerSide: null, result: null, turn: 20 } };
+  eq(PU.sandboxVictoryBannerText(other), "Бой завершён", "завершение без указания ничьей");
+});
+
 test("11. Гигиена изменённых файлов", () => {
   const needle = ["Math", "random("].join(".");
   for (const f of ["ui/mgrs_app.js", "ui/mgrs_menu_mdmp.js", "ui/mgrs_symbols_layer.js", "ui/mgrs_card_roster.js", "ui/mgrs_map_layer.js", "ui/mgrs_legend_tooltip.js", "ui/poligon_ui.js", "tests/poligon_ui.test.mjs"]) {
