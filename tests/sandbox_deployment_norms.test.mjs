@@ -111,7 +111,12 @@ test("2. Все сочетания шаблонов: фронт, интерва�
       const front = Math.min(...sq.map((x) => x.d));
       const bnF = Math.max(...sq.map((x) => x.r)) - Math.min(...sq.map((x) => x.r)) + SQ_MIN;
       assert.ok(bnF <= 5000 + TOL, "фронт батальона " + bnF + " " + tag);
-      for (const u of sc.units.filter((x) => x.side === side)) assert.ok(g.depth(u.position) - front <= 3000 + TOL, "глубина батальона " + u.id + " " + tag);
+      const fieldRoles = new Set(["depot", "transport", "repair_base"]);
+      for (const u of sc.units.filter((x) => x.side === side && !fieldRoles.has(x.structureRole))) assert.ok(g.depth(u.position) - front <= 3000 + TOL, "глубина батальона " + u.id + " " + tag);
+      for (const u of sc.units.filter((x) => x.side === side && fieldRoles.has(x.structureRole))) {
+        const d = g.depth(u.position) - front;
+        assert.ok(d >= 4000 - TOL && d <= 10000 + TOL, "полевой тыл " + u.id + " " + d + " " + tag);
+      }
 
       const byPl = new Map();
       for (const x of sq) { const k = platoonOf(x.u, sc); if (!byPl.has(k)) byPl.set(k, []); byPl.get(k).push(x); }

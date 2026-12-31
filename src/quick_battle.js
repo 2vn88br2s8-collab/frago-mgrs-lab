@@ -2787,3 +2787,15 @@ function assignDeploymentObjectives(scenario, taskCombo) {
     if (scenario.doctrineConfig) scenario.doctrineConfig.objectiveZones = union.map((o) => ({ ...clone(o), holdTurnsRequired: TASKS_DATA.victoryDefaults.doctrinal.objectiveHoldTurns, stage: "immediate" }));
   }
 }
+
+export {
+  getLogisticsNetwork,
+  getLogisticsView,
+  addLogisticsRoute,
+  updateLogisticsRoute,
+  removeLogisticsRoute,
+  detachVehicle,
+  returnVehicle,
+  createReserveGroup,
+  releaseReserveGroup,
+} from "./sandbox_logistics_network.js";

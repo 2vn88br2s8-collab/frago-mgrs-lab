@@ -135,9 +135,14 @@ function validate(sc, label, compressed = false) {
     const spread = range(frontAll) + N.squad.frontageMinM;
     assert.ok(spread >= required - 5, label + " " + side + ": spread " + spread + " < company frontages " + required);
 
-    const all = [...coords.values()];
+    const fieldRoles = new Set(["depot", "transport", "repair_base"]);
+    const all = [...coords.entries()].filter(([id]) => !fieldRoles.has(units.find((u) => u.id === id)?.structureRole)).map(([, c]) => c);
     assert.ok(range(all.map((c) => c.s)) + N.squad.frontageMinM <= N.battalion.frontageMaxM + 3, label + " battalion frontage");
     assert.ok(all.every((c) => c.d >= -2 && c.d <= N.battalion.depthMaxM + 3), label + " battalion depth " + Math.max(...all.map((c) => c.d)));
+    for (const u of units.filter((x) => fieldRoles.has(x.structureRole))) {
+      const d = coords.get(u.id)?.d;
+      assert.ok(d >= 4000 - 3 && d <= 10000 + 3, label + " field trains " + u.id + " depth " + d);
+    }
 
     const firstDepth = frontAll.length ? 0 : Infinity;
     const second = units.filter((u) => dep.echelonByUnit[u.id]?.companyEchelon === 2);

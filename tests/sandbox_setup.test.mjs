@@ -67,7 +67,7 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "f676e3d8494125c4eff122120ba23247a290eacadf2c0dd3aae0f611d711e985"
+    "treeSha256": "c1d4988157e41772d7625086513fb6b06aedd5a3ac6a9a54a72dff4a71db3112"
   },
   "zsu_mb_btr_var1": {
     "personnel": 697,
@@ -94,7 +94,7 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "1eb23fb7f2b3f5f102ea8ca7dc4a909df498625b70f333eaff2b7f591d4d7822"
+    "treeSha256": "21ddd473ca478b9b7ec601e93dde53976996f5d9282729dfaf39eb9ed85329c8"
   },
   "zsu_mb_btr_var2": {
     "personnel": 745,
@@ -122,7 +122,7 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "4f7dac6703880f06276f93ace4ee51a28f2e842263798f94172a35a3df2c87a7"
+    "treeSha256": "a3bef65ad644a6a899476748f297b91bc991cdb716ec545fabde964382ad5148"
   },
   "zsu_mb_btr_var3": {
     "personnel": 875,
@@ -152,7 +152,7 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "783ecf0b03013edff82def3baac3bc1d724d629273d8172bdf3f9e7cd16bce7a"
+    "treeSha256": "eee350944aa9524d253c0cc9d5b7cbad288472a4a0fc4482f19ab853cebe4181"
   },
   "zsu_mb_bmp_2020": {
     "personnel": 520,
@@ -171,7 +171,7 @@ const EXPECTED = {
       "ags17": 6,
       "igla": 9
     },
-    "treeSha256": "de0f526887b8805d5c619d336e28462267d93ab6c282ea5fe702254b69af55c4"
+    "treeSha256": "fcf89fac2a6f48c3947570a2e3a89349661f4ca58cc076580c25ededa9036426"
   },
   "zsu_tank_bn_2020": {
     "personnel": 160,
@@ -185,7 +185,7 @@ const EXPECTED = {
       "nsv": 27,
       "ak74": 58
     },
-    "treeSha256": "9aa6c0bc273221463f1fe25051bb3e41c731112b3f388fdc05e9b24783ce3f18"
+    "treeSha256": "1732ed1ec80e8f3f68f9c2b2e68d813d9fdf4eccb119b4e2bff359e7cc525910"
   },
   "custom_ad_hoc_btg": {
     "personnel": 88,

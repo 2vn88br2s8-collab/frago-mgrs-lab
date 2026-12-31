@@ -1,0 +1,380 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createDefaultSandboxSetup, buildSandboxScenario, summarizeStructure } from "../src/quick_battle.js";
+import {
+  getLogisticsNetwork,
+  getLogisticsView,
+  addLogisticsRoute,
+  detachVehicle,
+  returnVehicle,
+  createReserveGroup,
+  releaseReserveGroup,
+} from "../src/sandbox_logistics_network.js";
+import { deploymentFrame, toLocal } from "../src/sandbox_deployment.js";
+import { DEFAULT_REORDER_THRESHOLD } from "../src/logistics_economy.js";
+import { CASEVAC_SHUTTLE_DEFAULTS } from "../src/casevac_shuttle.js";
+import { resolveUnitSymbol, resolveEquipmentSymbol } from "../src/nato_symbol_renderer.js";
+import { symbolRequestForNode } from "../src/orbat_model.js";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const structures = JSON.parse(fs.readFileSync(path.join(ROOT, "data/sandbox_structures.json"), "utf8"));
+
+let passed = 0;
+let failed = 0;
+function test(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log("ok  " + name);
+  } catch (err) {
+    failed += 1;
+    console.log("FAIL  " + name);
+    console.log(err && err.stack ? err.stack : err);
+  }
+}
+
+function sums(structure) {
+  let personnel = 0;
+  let authorized = 0;
+  const equipment = {};
+  const weapons = {};
+  const walk = (n) => {
+    personnel += Number(n.personnel?.current) || 0;
+    authorized += Number(n.personnel?.authorized) || 0;
+    for (const e of n.equipment || []) equipment[e.id] = (equipment[e.id] || 0) + (Number(e.current) || 0);
+    for (const w of n.weapons || []) weapons[w.id] = (weapons[w.id] || 0) + (Number(w.count) || 0);
+    for (const c of n.children || []) walk(c);
+  };
+  walk(structure.root);
+  return { personnel, authorized, equipment, weapons };
+}
+
+function nodesById(structure) {
+  const out = new Map();
+  const walk = (n) => {
+    out.set(n.id, n);
+    for (const c of n.children || []) walk(c);
+  };
+  walk(structure.root);
+  return out;
+}
+
+const EXPECTED = {
+  zsu_mb_btr_var0: { personnel: 605, authorized: 605 },
+  zsu_mb_btr_var1: { personnel: 697, authorized: 697 },
+  zsu_mb_btr_var2: { personnel: 745, authorized: 745 },
+  zsu_mb_btr_var3: { personnel: 875, authorized: 875 },
+  zsu_mb_bmp_2020: { personnel: 520, authorized: 520 },
+  zsu_tank_bn_2020: { personnel: 160, authorized: 160 },
+  custom_ad_hoc_btg: { personnel: 88, authorized: 119 },
+};
+
+test("разбиение тыла сохраняет численность и технику", () => {
+  for (const st of structures.structures) {
+    const s = sums(st);
+    const exp = EXPECTED[st.id];
+    assert.equal(s.personnel, exp.personnel, st.id + " personnel");
+    assert.equal(s.authorized, exp.authorized, st.id + " authorized");
+    const summary = summarizeStructure(st);
+    assert.equal(summary.personnel, exp.personnel, st.id + " summary");
+  }
+  for (const id of ["zsu_mb_btr_var0", "zsu_mb_btr_var1", "zsu_mb_btr_var2", "zsu_mb_btr_var3"]) {
+    const st = structures.structures.find((s) => s.id === id);
+    const map = nodesById(st);
+    const vmz = map.get("rmtz_vmz");
+    const vtz = map.get("rmtz_vtz");
+    const depot = map.get("rmtz_depot");
+    const transport = map.get("rmtz_transport");
+    const repair = map.get("rmtz_repair_base");
+    assert.equal(depot.role, "depot");
+    assert.equal(transport.role, "transport");
+    assert.equal(repair.role, "repair_base");
+    assert.equal(depot.splitTag, "допущение");
+    assert.equal(transport.splitTag, "допущение");
+    assert.equal(repair.splitTag, "допущение");
+    const people = (n) => Number(n.personnel.current) || 0;
+    const veh = (n) => (n.equipment || []).reduce((a, e) => a + (Number(e.current) || 0), 0);
+    const childPeople = (n) => (n.children || []).reduce((a, c) => a + people(c), 0);
+    const childVeh = (n) => (n.children || []).reduce((a, c) => a + veh(c), 0);
+    assert.equal(people(vmz) + childPeople(vmz), 39, id + " vmz people");
+    assert.equal(veh(vmz) + childVeh(vmz), 8, id + " vmz vehicles");
+    assert.equal(people(vtz) + childPeople(vtz), 22, id + " vtz people");
+    assert.equal(veh(vtz) + childVeh(vtz), 3, id + " vtz vehicles");
+  }
+  for (const [id, nid, people, veh] of [["zsu_mb_bmp_2020", "bmp_support_group", 96, 12], ["zsu_tank_bn_2020", "tk_bn_support", 58, 10]]) {
+    const st = structures.structures.find((s) => s.id === id);
+    const n = nodesById(st).get(nid);
+    const roles = (n.children || []).map((c) => c.role).sort();
+    assert.deepEqual(roles, ["depot", "repair_base", "transport"]);
+    const peopleSum = (Number(n.personnel.current) || 0) + n.children.reduce((a, c) => a + (Number(c.personnel.current) || 0), 0);
+    const vehSum = (n.equipment || []).reduce((a, e) => a + (Number(e.current) || 0), 0)
+      + n.children.reduce((a, c) => a + (c.equipment || []).reduce((b, e) => b + (Number(e.current) || 0), 0), 0);
+    assert.equal(peopleSum, people, id);
+    assert.equal(vehSum, veh, id);
+  }
+  const btg = structures.structures.find((s) => s.id === "custom_ad_hoc_btg");
+  assert.equal(JSON.stringify(btg).includes("splitFrom"), false);
+});
+
+function build(structureId = "zsu_mb_btr_var0") {
+  const setup = createDefaultSandboxSetup();
+  setup.sides.zsu.structureId = structureId;
+  setup.sides.rf.structureId = structureId;
+  return buildSandboxScenario(setup);
+}
+
+test("узлы сети создаются, медицинский пост роты стоит за своей ротой", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu", { phase: "deployment" });
+  const kinds = new Set(net.nodes.map((n) => n.kind));
+  for (const k of ["field_trains", "battalion_ammo_point", "refuel_point", "food_point", "battalion_medical", "company_supply_point", "company_medical_post", "platoon_collection", "platoon_position"]) {
+    assert.equal(kinds.has(k), true, k);
+  }
+  assert.equal(net.nodes.find((n) => n.kind === "company_medical_post").labelUk, "Медичний пост роти");
+  assert.equal(net.nodes.find((n) => n.kind === "company_medical_post").labelRu, "Медицинский пост роты");
+  assert.equal(net.defaults.reorderThreshold, DEFAULT_REORDER_THRESHOLD);
+  const companyCarrier = net.carriers.find((c) => c.kind === "company_vehicle");
+  assert.equal(companyCarrier.litterCapacity, CASEVAC_SHUTTLE_DEFAULTS.litterCapacity);
+  const frame = deploymentFrame(sc, "zsu");
+  const posts = net.nodes.filter((n) => n.kind === "company_medical_post");
+  assert.ok(posts.length >= 3);
+  for (const post of posts) {
+    const members = sc.units.filter((u) => post.anchorUnitIds.includes(u.id));
+    const rearCompany = Math.max(...members.map((u) => toLocal(frame, u.position).depthM));
+    const postDepth = toLocal(frame, post.position).depthM;
+    assert.ok(postDepth > rearCompany + 1, post.id + " должен быть за своей ротой");
+    assert.ok(postDepth - rearCompany <= 1000, post.id + " не дальше 1 км за своей ротой");
+    const frontDepth = Math.min(...members.map((u) => toLocal(frame, u.position).depthM));
+    assert.ok(Math.abs((postDepth - frontDepth) - 1000) > 5 || postDepth > rearCompany, "пост привязан к роте");
+  }
+  const depths = posts.map((p) => toLocal(frame, p.position).depthM);
+  assert.ok(Math.max(...depths) - Math.min(...depths) > 50, "посты разных рот не стоят на одной глубине от переднего края");
+});
+
+test("плечо роты с машиной другой роты отклоняется", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const supply = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === "mr1");
+  const platoon = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === "mr1");
+  const other = net.carriers.find((c) => c.kind === "company_vehicle" && c.companyId === "mr2");
+  const own = net.carriers.find((c) => c.kind === "company_vehicle" && c.companyId === "mr1");
+  assert.ok(supply && platoon && other && own);
+  const detachedOther = detachVehicle(sc, "zsu", other.id, "supply");
+  assert.equal(detachedOther.ok, true, detachedOther.reasonRu);
+  const bad = addLogisticsRoute(sc, "zsu", {
+    from: supply.id,
+    to: platoon.id,
+    cargo: "ammo",
+    carrierIds: [other.id],
+    priority: 1,
+    mode: "on_request",
+  });
+  assert.equal(bad.ok, false);
+  assert.match(bad.reasonRu, /другой роты/);
+  const detachedOwn = detachVehicle(sc, "zsu", own.id, "supply");
+  assert.equal(detachedOwn.ok, true, detachedOwn.reasonRu);
+  const good = addLogisticsRoute(sc, "zsu", {
+    from: supply.id,
+    to: platoon.id,
+    cargo: "ammo",
+    carrierIds: [own.id],
+    priority: 1,
+    mode: "schedule",
+  });
+  assert.equal(good.ok, true, good.reasonRu);
+  assert.equal(good.network.routes.length, 1);
+  assert.equal(good.network.routes[0].thresholdFraction, DEFAULT_REORDER_THRESHOLD);
+});
+
+test("выделение и возврат машины роты", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const own = net.carriers.find((c) => c.kind === "company_vehicle" && c.companyId === "mr1");
+  const unit = sc.units.find((u) => u.id === own.unitId);
+  const before = unit.vehicle.count;
+  const d = detachVehicle(sc, "zsu", own.id, "evac", { phase: "battle" });
+  assert.equal(d.ok, true, d.reasonRu);
+  const after = d.network.carriers.find((c) => c.id === own.id);
+  assert.equal(after.detached, true);
+  assert.equal(unit.vehicleFireAssetLost, true);
+  assert.equal(unit.fireAssetVehicleCount, before - 1);
+  const both = detachVehicle(sc, "zsu", own.id, "supply");
+  assert.equal(both.ok, true);
+  assert.equal(both.network.carriers.find((c) => c.id === own.id).detachRole, "both");
+  const back = returnVehicle(sc, "zsu", own.id);
+  assert.equal(back.ok, true, back.reasonRu);
+  assert.equal(back.network.carriers.find((c) => c.id === own.id).detached, false);
+  assert.equal(unit.vehicleFireAssetLost, false);
+  assert.equal(unit.fireAssetVehicleCount, before);
+});
+
+test("бронегруппа принимает только машины, десант остаётся", () => {
+  const sc = build();
+  const squad = sc.units.find((u) => u.id === "zsu_mr1_pl1_sq1");
+  const pos = clonePos(squad.position);
+  const personnel = squad.personnelCount;
+  const res = createReserveGroup(sc, "zsu", {
+    kind: "armour_battalion",
+    memberIds: [squad.id],
+    assemblyArea: { lat: squad.position.lat, lon: squad.position.lon },
+  });
+  assert.equal(res.ok, true, res.reasonRu);
+  assert.equal(res.group.vehicleCrewSplit[0].crewOnly, true);
+  assert.equal(res.group.vehicleCrewSplit[0].dismountsStay, true);
+  assert.equal(squad.dismountsStay, true);
+  assert.equal(squad.reserved, true);
+  assert.deepEqual(clonePos(squad.position), pos);
+  assert.equal(squad.personnelCount, personnel);
+  assert.ok(res.group.suggestedCommander);
+  const bad = createReserveGroup(sc, "zsu", {
+    kind: "armour_company",
+    memberIds: ["zsu_rmtz_vmz"],
+    assemblyArea: null,
+  });
+  assert.equal(bad.ok, false);
+  const released = releaseReserveGroup(sc, "zsu", res.group.id);
+  assert.equal(released.ok, true);
+  assert.equal(squad.reserved, false);
+});
+
+function clonePos(p) {
+  return { lat: p.lat, lon: p.lon };
+}
+
+test("ЗВРез батальона меньше усиленного взвода даёт предупреждение, ЗВРез роты — нет", () => {
+  const sc = build();
+  const squad = "zsu_mr1_pl1_sq1";
+  const bn = createReserveGroup(sc, "zsu", { kind: "zvrez_battalion", memberIds: [squad], assemblyArea: null });
+  assert.equal(bn.ok, true, bn.reasonRu);
+  assert.ok(bn.warnings.length >= 1);
+  assert.match(bn.warnings[0], /усиленного взвода/);
+  const co = createReserveGroup(sc, "zsu", { kind: "zvrez_company", memberIds: ["zsu_mr2_pl1_sq1"], assemblyArea: null });
+  assert.equal(co.ok, true, co.reasonRu);
+  assert.equal(co.warnings.length, 0);
+});
+
+test("сеть сохраняется через JSON", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const own = net.carriers.find((c) => c.kind === "company_vehicle" && c.companyId === "mr1");
+  detachVehicle(sc, "zsu", own.id, "evac");
+  const supply = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === "mr1");
+  const platoon = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === "mr1");
+  const added = addLogisticsRoute(sc, "zsu", { from: supply.id, to: platoon.id, cargo: "food", carrierIds: [own.id], mode: "on_request" });
+  assert.equal(added.ok, true, added.reasonRu);
+  const raw = JSON.stringify(sc.setup.logisticsBySide);
+  const restored = JSON.parse(raw);
+  assert.deepEqual(restored.zsu.routes, added.network.routes);
+  assert.deepEqual(restored.zsu.nodes.map((n) => n.id), added.network.nodes.map((n) => n.id));
+  const again = build();
+  again.setup.logisticsBySide = restored;
+  const loaded = getLogisticsNetwork(again, "zsu");
+  assert.equal(loaded.routes.length, 1);
+  assert.equal(loaded.routes[0].cargo, "food");
+});
+
+test("сеть и резерв противника не попадают в представление другой стороны", () => {
+  const sc = build();
+  getLogisticsNetwork(sc, "rf");
+  createReserveGroup(sc, "rf", { kind: "zvrez_company", memberIds: [sc.units.find((u) => u.side === "rf" && u.structureNodeId === "mr1_pl1_sq1").id] });
+  const view = getLogisticsView(sc, "zsu");
+  const text = JSON.stringify(view);
+  assert.equal(view.side, "zsu");
+  assert.equal(text.includes("\"side\":\"rf\""), false);
+  const hidden = getLogisticsNetwork(sc, "rf", { viewerSide: "zsu" });
+  assert.equal(hidden.hidden, true);
+  assert.equal(hidden.nodes.length, 0);
+  assert.equal(hidden.reserves.length, 0);
+});
+
+
+function assertSymbol(sym, label) {
+  assert.ok(sym && typeof sym === "object", label + " symbol missing");
+  if (sym.status === "missing_in_renderer") {
+    assert.equal(sym.rendererEntry, null, label + " near match");
+    assert.ok(sym.orderDesignationUk, label + " order designation");
+    assert.equal(sym.unitClass, undefined, label + " substituted unitClass");
+    assert.equal(sym.icon, undefined, label + " substituted icon");
+    assert.equal(sym.fallback, undefined, label + " fallback");
+    return;
+  }
+  if (sym.kind === "equipment" || sym.status === "vehicle_type") {
+    if (sym.status === "vehicle_type" && !sym.equipmentClass) return;
+    const resolved = resolveEquipmentSymbol({ equipmentClass: sym.equipmentClass, profileId: sym.profileId });
+    assert.ok(resolved && resolved.symbolId, label + " equipment");
+    return;
+  }
+  const resolved = resolveUnitSymbol({ unitClass: sym.unitClass, echelon: sym.echelon });
+  assert.ok(resolved && resolved.symbolId, label + " unit");
+}
+
+test("знаки тыла, резерва и бронегруппы не подменяют отсутствующий знак Наказа №140", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  for (const n of net.nodes) assertSymbol(n.symbol, n.id);
+  for (const c of net.carriers) assertSymbol(c.symbol, c.id);
+  const squads = ["zsu_mr1_pl1_sq1", "zsu_mr2_pl2_sq1"];
+  const g = createReserveGroup(sc, "zsu", { kind: "zvrez_battalion", memberIds: squads });
+  assert.equal(g.ok, true, g.reasonRu);
+  assert.equal(g.group.symbol.status, "missing_in_renderer");
+  assertSymbol(g.group.symbol, g.group.id);
+  const armour = createReserveGroup(sc, "zsu", { kind: "armour_company", memberIds: ["zsu_mr3_pl1_sq1"] });
+  assert.equal(armour.ok, true, armour.reasonRu);
+  assert.equal(armour.group.symbol.status, "missing_in_renderer");
+  assertSymbol(armour.group.symbol, armour.group.id);
+  const medical = net.nodes.find((n) => n.kind === "battalion_medical");
+  assert.equal(medical.symbol.orderEntryId, "6.10-002");
+  assert.equal(medical.symbolSpec.icon, undefined);
+});
+
+test("выделенное движком подразделение с parentId принимается в резерв и как перевозчик роты", () => {
+  const sc = build();
+  getLogisticsNetwork(sc, "zsu");
+  const parent = sc.units.find((u) => u.id === "zsu_mr1_pl1_sq1");
+  assert.ok(parent);
+  const det = JSON.parse(JSON.stringify(parent));
+  det.id = parent.id + "-d1";
+  det.parentId = parent.id;
+  sc.units.push(det);
+  const g = createReserveGroup(sc, "zsu", { kind: "zvrez_company", memberIds: [det.id] });
+  assert.equal(g.ok, true, g.reasonRu);
+  const net = getLogisticsNetwork(sc, "zsu");
+  const carrier = net.carriers.find((c) => c.unitId === det.id);
+  assert.ok(carrier, "carrier for detachment");
+  const parentCarrier = net.carriers.find((c) => c.unitId === parent.id);
+  assert.equal(carrier.companyId, parentCarrier.companyId);
+  const detached = detachVehicle(sc, "zsu", det.id, "evac");
+  assert.equal(detached.ok, true, detached.reasonRu);
+});
+
+test("ЗВРез собирается из отделений разных взводов и рот и возвращает исходных родителей", () => {
+  const sc = build();
+  const a = sc.units.find((u) => u.id === "zsu_mr1_pl1_sq1");
+  const b = sc.units.find((u) => u.id === "zsu_mr2_pl2_sq2");
+  const parentA = a.parentNodeId;
+  const parentB = b.parentNodeId;
+  assert.notEqual(parentA, parentB);
+  const g = createReserveGroup(sc, "zsu", { kind: "zvrez_battalion", memberIds: [a.id, b.id] });
+  assert.equal(g.ok, true, g.reasonRu);
+  assert.deepEqual(g.group.memberOrigins.map((o) => o.parentNodeId).sort(), [parentA, parentB].sort());
+  assert.equal(a.reserved, true);
+  assert.equal(b.reserved, true);
+  const rel = releaseReserveGroup(sc, "zsu", g.group.id);
+  assert.equal(rel.ok, true, rel.reasonRu);
+  assert.equal(a.parentNodeId, parentA);
+  assert.equal(b.parentNodeId, parentB);
+  assert.equal(a.reserved, false);
+  assert.equal(b.reserved, false);
+
+  const c = sc.units.find((u) => u.id === "zsu_mr1_pl2_sq1");
+  const d = sc.units.find((u) => u.id === "zsu_mr1_pl3_sq1");
+  const co = createReserveGroup(sc, "zsu", { kind: "zvrez_company", memberIds: [c.id, d.id] });
+  assert.equal(co.ok, true, co.reasonRu);
+  assert.equal(co.group.memberOrigins.length, 2);
+  assert.notEqual(co.group.memberOrigins[0].parentNodeId, co.group.memberOrigins[1].parentNodeId);
+});
+
+console.log("sandbox_logistics_network: " + passed + " passed, " + failed + " failed");
+if (failed) process.exit(1);

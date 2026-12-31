@@ -1,0 +1,313 @@
+{
+  "schema": "frago-sandbox-logistics-v1",
+  "descriptionRu": "Сеть снабжения и эвакуации Полигона и группы резерва. Узлы создаются из расстановки. Числа вместимости, погрузки и порога берутся из logistics_economy.js и casevac_shuttle.js, здесь не дублируются.",
+  "nodeKinds": {
+    "field_trains": {
+      "labelRu": "Полевой тыл батальона (склады)",
+      "labelUk": "Польовий тил батальйону",
+      "level": "battalion",
+      "placementClass": "field_trains"
+    },
+    "battalion_ammo_point": {
+      "labelRu": "Пункт боевого питания батальона",
+      "labelUk": "Пункт бойового постачання батальйону",
+      "level": "battalion",
+      "placementClass": "combat_trains"
+    },
+    "refuel_point": {
+      "labelRu": "Пункт заправки",
+      "labelUk": "Пункт заправлення",
+      "level": "battalion",
+      "placementClass": "combat_trains"
+    },
+    "food_point": {
+      "labelRu": "Пункт питания",
+      "labelUk": "Продовольчий пункт",
+      "level": "battalion",
+      "placementClass": "combat_trains"
+    },
+    "battalion_medical": {
+      "labelRu": "Медицинский пункт батальона",
+      "labelUk": "Медичний пункт батальйону",
+      "level": "battalion",
+      "placementClass": "battalion_medical"
+    },
+    "company_supply_point": {
+      "labelRu": "Пункт боепитания роты",
+      "labelUk": "Пункт боєпостачання роти",
+      "level": "company",
+      "placementClass": "company_casualty"
+    },
+    "company_medical_post": {
+      "labelRu": "Медицинский пост роты",
+      "labelUk": "Медичний пост роти",
+      "level": "company",
+      "placementClass": "company_casualty"
+    },
+    "platoon_collection": {
+      "labelRu": "Место сбора раненых взвода",
+      "labelUk": "Місце збору поранених взводу",
+      "level": "platoon",
+      "placementClass": "company_casualty"
+    },
+    "platoon_position": {
+      "labelRu": "Позиция взвода",
+      "labelUk": "Позиція взводу",
+      "level": "platoon",
+      "placementClass": null
+    }
+  },
+  "placement": {
+    "companyBehindOwnCompanyM": 400,
+    "platoonCollectionBehindPlatoonM": 150,
+    "companyLateralOffsetM": 120,
+    "battalionPointSpacingM": 200,
+    "tag": "допущение",
+    "noteRu": "Медицинский пост роты и пункт боепитания роты ставятся за своей ротой, а не на фиксированном удалении от переднего края. Место сбора раненых взвода — за позицией взвода. Смещения — допущение."
+  },
+  "cargo": [
+    "ammo",
+    "fuel",
+    "food",
+    "wounded"
+  ],
+  "modes": [
+    "schedule",
+    "on_request"
+  ],
+  "detachRoles": [
+    "evac",
+    "supply"
+  ],
+  "companyVehicleCategories": [
+    "apc",
+    "ifv"
+  ],
+  "battalionTruckRoles": [
+    "logistics",
+    "transport",
+    "depot"
+  ],
+  "reserveKinds": {
+    "zvrez_company": {
+      "labelRu": "ЗВРез роты",
+      "vehiclesOnly": false,
+      "sizeRule": null
+    },
+    "zvrez_battalion": {
+      "labelRu": "ЗВРез батальона",
+      "vehiclesOnly": false,
+      "sizeRule": "reinforced_platoon"
+    },
+    "armour_company": {
+      "labelRu": "Бронегруппа роты",
+      "vehiclesOnly": true,
+      "sizeRule": null
+    },
+    "armour_battalion": {
+      "labelRu": "Бронегруппа батальона",
+      "vehiclesOnly": true,
+      "sizeRule": null
+    }
+  },
+  "battalionZvrez": {
+    "minimumRu": "не менее усиленного взвода",
+    "sourceRu": "«Загальна тактика», с. 126",
+    "reinforcedExtraPersonnel": 1,
+    "tag": "допущение",
+    "noteRu": "Усиленный взвод считается больше штатного взвода: численность штатного механизированного взвода плюс reinforcedExtraPersonnel. Порог только для предупреждения."
+  },
+  "sourcesRu": {
+    "companyMedicalPost": "СБП 3-(01_04).(58) БССВ ч. IV, с. 71 и 80: место сбора раненых взвода и медицинский пост роты.",
+    "companySupplyPoint": "СБП 3-(01_04).57 БС МР, с. 70: пункт боепостачання роти.",
+    "battalionPoints": "«Загальна тактика», с. 82 и 125: пункт боевого питания, пункт заправки, пункт питания.",
+    "evacuationGroup": "СБП 3-(01_04).57 БС МР, с. 56: группа эвакуации роты — 1–2 БМП (БТР) без десанта.",
+    "armourCommander": "«Загальна тактика», с. 137: командир бронегруппы — один из командиров взводов роты второго эшелона."
+  },
+  "symbols": {
+    "noteRu": "Знаки только по Наказу №140 від 11.09.2020. Если в src/nato_symbol_renderer.js нет точного знака этого элемента, ближайший знак не подставляется: status missing_in_renderer, обозначение приказа указано для MAPSIGNS. Рендерер не содержит ссылок на разделы приказа у своих записей.",
+    "nodes": {
+      "field_trains": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Склад батальйону (польовий тил)",
+        "orderSection": "6.8.5",
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "В каталоге приказа есть склады по номенклатуре (продовольчий склад 6.8.5-018, склад пального 6.8.5-024, склад артилерійських боєприпасів 6.8.5-022), но нет отдельного знака полевого тыла батальона, и рендерер их не рисует. Знак logistics рендерера — колесо Transportation, не знак постачання Наказу №140."
+      },
+      "battalion_ammo_point": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Пункт бойового постачання",
+        "orderSection": "6.8.3",
+        "orderEntryId": "6.8.3-002",
+        "rendererEntry": null,
+        "noteRu": "В рендерере нет знака пункта боевого постачання."
+      },
+      "refuel_point": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Пункт заправки ПММ",
+        "orderSection": "6.8.5",
+        "orderEntryId": "6.8.5-019",
+        "rendererEntry": null,
+        "noteRu": "В рендерере нет знака пункта заправки."
+      },
+      "food_point": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Продовольчий пункт",
+        "orderSection": null,
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "В перечне раздела 6 каталога приказа отдельной записи «Продовольчий пункт» не найдено; есть «Продовольчий склад» 6.8.5-018, это не тот же элемент. В рендерере знака нет."
+      },
+      "battalion_medical": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Медичний пункт батальйону",
+        "orderSection": "6.10",
+        "orderEntryId": "6.10-002",
+        "rendererEntry": null,
+        "noteRu": "В рендерере нет медицинского знака; icon medical в данных структур отображается как пехота."
+      },
+      "company_supply_point": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Пункт боєпостачання роти",
+        "orderSection": "6.8.3",
+        "orderEntryId": "6.8.3-002",
+        "rendererEntry": null,
+        "noteRu": "В приказе есть «Пункт бойового постачання». В рендерере этого знака нет."
+      },
+      "company_medical_post": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Медичний пост роти",
+        "orderSection": "6.10",
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "Обозначение МПР есть в перечне сокращений. В перечне раздела 6.10 отдельной записи «Медичний пост роти» не найдено. В рендерере медицинского знака нет."
+      },
+      "platoon_collection": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Пункт збору поранених",
+        "orderSection": "6.10",
+        "orderEntryId": "6.10-010",
+        "rendererEntry": null,
+        "noteRu": "Место сбора раненых взвода. В приказе есть «Пункт збору поранених». В рендерере этого знака нет."
+      },
+      "platoon_position": {
+        "status": "member_unit",
+        "kind": "unit",
+        "icon": "mechanized",
+        "unitClass": "mechanized",
+        "echelon": "platoon",
+        "noteRu": "Позиция взвода сохраняет знак самого взвода, это не отдельный тыловой знак."
+      }
+    },
+    "carriers": {
+      "battalion_truck": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Автомобіль",
+        "orderSection": "6.2.8",
+        "orderEntryId": "6.2.8-009",
+        "rendererEntry": null,
+        "noteRu": "Знак eq_truck рендерера описан как APP-6D Cross Country Truck и не имеет ссылки на раздел Наказу №140, поэтому как точный знак грузовика подвоза не назначается."
+      },
+      "company_vehicle": {
+        "status": "vehicle_type",
+        "kind": "equipment",
+        "noteRu": "Выделенная машина роты сохраняет знак своего типа: БМП или БТР. Это не отдельный санитарный знак."
+      },
+      "battalion_medical": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Санітарний бронетранспортер",
+        "orderSection": "6.10",
+        "orderEntryId": "6.10-013",
+        "rendererEntry": null,
+        "noteRu": "Санитарный транспорт батальона. Знак БТР не подставляется. Также в приказе есть «Санітарний автомобіль» 6.10-012."
+      }
+    },
+    "reserves": {
+      "zvrez_company": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Загальновійськовий резерв",
+        "orderSection": null,
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "Сокращение ЗВРез. Отдельного знака ЗВРез в перечне раздела 6 каталога приказа не найдено. Знак механизированного подразделения не подставляется."
+      },
+      "zvrez_battalion": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Загальновійськовий резерв",
+        "orderSection": null,
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "Сокращение ЗВРез. Отдельного знака ЗВРез в перечне раздела 6 каталога приказа не найдено. Знак механизированного подразделения не подставляется."
+      },
+      "armour_company": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Бронегрупа",
+        "orderSection": null,
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "Сокращение БнГ. Отдельного знака бронегруппы в перечне раздела 6 каталога приказа не найдено. Знак бронетанкового подразделения не подставляется."
+      },
+      "armour_battalion": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Бронегрупа",
+        "orderSection": null,
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "Сокращение БнГ. Отдельного знака бронегруппы в перечне раздела 6 каталога приказа не найдено. Знак бронетанкового подразделения не подставляется."
+      }
+    },
+    "structureRoles": {
+      "depot": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Склад батальйону",
+        "orderSection": "6.8.5",
+        "orderEntryId": null,
+        "rendererEntry": null,
+        "noteRu": "Склад, выделенный из подразделения обеспечения. Знак logistics/supply рендерера не является знаком склада Наказу №140."
+      },
+      "transport": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Автомобільний підрозділ підвезення",
+        "orderSection": "6.8.5",
+        "orderEntryId": "6.8.5-003",
+        "rendererEntry": null,
+        "noteRu": "Транспортное отделение подвоза. В приказе есть автомобильный взвод подвоза. В рендерере отдельного знака нет."
+      },
+      "repair_base": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Ремонтно-відновлювальна частина (підрозділ)",
+        "orderSection": "6.8.1",
+        "orderEntryId": "6.8.1-008",
+        "rendererEntry": null,
+        "noteRu": "Ремонтная база. В рендерере нет знака maintenance Наказу №140."
+      },
+      "medical": {
+        "status": "missing_in_renderer",
+        "order": "Наказ №140 від 11.09.2020",
+        "orderDesignationUk": "Медичний пункт батальйону",
+        "orderSection": "6.10",
+        "orderEntryId": "6.10-002",
+        "rendererEntry": null,
+        "noteRu": "Медицинский пункт батальона в структуре."
+      }
+    }
+  }
+}
