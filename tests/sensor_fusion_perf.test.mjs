@@ -24,6 +24,7 @@ import { createDefaultSandboxSetup, applySandboxScenarioToState } from "../src/q
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
 import { createGameState, resolveTurn } from "../src/turn_engine.js";
 import { planAiTurn, viewFor as aiViewFor } from "../src/ai_commander.js";
+import { offsetMeters } from "../src/mgrs.js";
 import TRACKER_PARAMS from "../data/sensor_fusion_params.json" with { type: "json" };
 
 const P1 = { lat: 50.60, lon: 30.18 };
@@ -601,36 +602,87 @@ test("6. Гигиена: без Math.random, DOM и запрещённой аб�
   }
 });
 
-test("7. Дегидратация intelView (JSON round-trip и { ...view }): planAiTurn видит столько же врагов, что и по живому view (Полигон T1 = 48)", () => {
-  const setup = createDefaultSandboxSetup();
-  setup.sides.zsu.control = "ai";
-  setup.sides.rf.control = "ai";
-  const sc = buildSandboxScenarioWithPersonnel(setup);
-  const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
-  applySandboxScenarioToState(gs, sc);
-  resolveTurn(gs, { returnFire: true });
+test("7. Дегидратация intelView (JSON round-trip и { ...view }): planAiTurn видит тот же близкий контакт, что и по живому view", () => {
+  // Минимальное состояние с ручным близким контактом: не зависит от начальной расстановки «Полигона».
+  const at = (eastM, northM = 0) => {
+    const p = offsetMeters(P1, eastM, northM);
+    return { lat: p.lat, lon: p.lon, mgrs: p.mgrs };
+  };
+  const close = [
+    { id: "rf-close-c", side: "rf", name: "Близкая цель 1", type: "t72b", position: at(40, 0) },
+    { id: "rf-close-a", side: "rf", name: "Близкая цель 2", type: "t72b", position: at(70, 30) },
+    { id: "rf-close-b", side: "rf", name: "Близкая цель 3", type: "t72b", position: at(90, -30) },
+  ];
+  for (const e of close) e.soldiers = [{ id: e.id + "-s1", alive: true }];
+  const hidden = { id: "rf-hidden-far", side: "rf", name: "Далёкая скрытая цель", type: "infantry", position: at(20000, 0) };
+  const observer = {
+    id: "zsu-observer",
+    side: "zsu",
+    name: "Наблюдатель",
+    type: "infantry",
+    position: at(0, 0),
+    soldiers: [{ id: "zsu-observer-s1", alive: true, weaponId: "ak74" }],
+    detectedEnemyIds: [...close.map((e) => e.id), hidden.id],
+  };
+  const gs = { seed: 7, turn: 1, intel: createIntelState({ seed: 7 }), units: [observer, ...close, hidden] };
+  updateFogOfWar(gs, 1, { light: "day", weather: "clear", sides: ["zsu"] });
 
-  const live = gs.intelViews.zsu;
-  const jsonCopy = JSON.parse(JSON.stringify(live));
-  const spreadCopy = { ...live };
+  const idsOf = (list) => list.map((e) => e.id);
+  const copies = (v) => [
+    ["live", v],
+    ["JSON.parse(JSON.stringify(view))", JSON.parse(JSON.stringify(v))],
+    ["{ ...view }", { ...v }],
+  ];
 
-  const liveCount = aiViewFor(gs, "zsu", { view: live }).detectedEnemies.length;
-  const jsonCount = aiViewFor(gs, "zsu", { view: jsonCopy }).detectedEnemies.length;
-  const spreadCount = aiViewFor(gs, "zsu", { view: spreadCopy }).detectedEnemies.length;
-  assert.equal(liveCount, 48, "ожидается 48 обнаруженных врагов у ЗСУ на Полигоне T1");
-  assert.equal(jsonCount, liveCount, "JSON.parse(JSON.stringify(view)) должен сохранять все контакты для ИИ");
-  assert.equal(spreadCount, liveCount, "{ ...view } должен сохранять все контакты для ИИ");
+  const live = buildIntelViewForSide(gs, "zsu", { turn: 1 });
+  const expectedIds = idsOf(live.detectedEnemies);
+  const expectedCount = expectedIds.length;
+  assert.ok(expectedCount > 0, "близкие цели должны быть обнаружены наблюдателем ЗСУ");
+  const liveAiIds = idsOf(aiViewFor(gs, "zsu", { view: live }).detectedEnemies);
+  assert.equal(liveAiIds.length, expectedCount, "ИИ должен видеть все обнаруженные контакты живого view");
 
-  const planLive = planAiTurn(gs, "zsu", { view: live });
-  const planJson = planAiTurn(gs, "zsu", { view: jsonCopy });
-  const planSpread = planAiTurn(gs, "zsu", { view: spreadCopy });
-  assert.equal(planJson.viewSummary.detectedEnemyCount, planLive.viewSummary.detectedEnemyCount);
-  assert.equal(planSpread.viewSummary.detectedEnemyCount, planLive.viewSummary.detectedEnemyCount);
-  assert.equal(planJson.orders.length, planLive.orders.length);
-  assert.equal(planSpread.orders.length, planLive.orders.length);
+  const checkKnownIds = (view, label) => {
+    const known = view.ownUnits.find((u) => u.id === observer.id).detectedEnemyIds;
+    assert.deepEqual(known, view.detectedEnemies.map((c) => c.id), label + ": ownUnits[].detectedEnemyIds — только известные стороне идентификаторы");
+    assert.ok(!JSON.stringify(view).includes(hidden.id), label + ": скрытый противник не должен утекать");
+  };
+
+  const plans = [];
+  for (const [label, v] of copies(live)) {
+    assert.ok(Array.isArray(v.detectedEnemies), label + ": detectedEnemies должен сохраняться");
+    assert.deepEqual(idsOf(v.detectedEnemies), expectedIds, label + ": те же идентификаторы в том же порядке");
+    assert.deepEqual(v.detectedEnemies, live.detectedEnemies, label + ": те же данные контактов");
+    checkKnownIds(v, label);
+
+    const ai = aiViewFor(gs, "zsu", { view: v }).detectedEnemies;
+    assert.ok(ai.length > 0, label + ": viewFor должен видеть врагов");
+    assert.equal(ai.length, expectedCount, label + ": viewFor должен видеть столько же врагов");
+    assert.deepEqual(idsOf(ai), liveAiIds, label + ": viewFor должен видеть те же идентификаторы в том же порядке");
+
+    const plan = planAiTurn(gs, "zsu", { view: v });
+    assert.ok(plan.viewSummary.detectedEnemyCount > 0, label + ": planAiTurn должен видеть врагов");
+    assert.equal(plan.viewSummary.detectedEnemyCount, expectedCount, label + ": planAiTurn должен видеть столько же врагов");
+    assert.deepEqual(plan.viewSummary.detectedEnemyIds, liveAiIds, label + ": planAiTurn должен видеть те же идентификаторы в том же порядке");
+    plans.push(plan);
+  }
+  for (const plan of plans.slice(1)) assert.equal(plan.orders.length, plans[0].orders.length);
 
   // Проверка отсутствия поля soldiers в компактном detectedEnemies
-  for (const e of jsonCopy.detectedEnemies) {
+  for (const e of JSON.parse(JSON.stringify(live)).detectedEnemies) {
     assert.equal("soldiers" in e, false, "detectedEnemies не должен дублировать массив soldiers");
+  }
+
+  // Неопознанный контакт остаётся обезличенным и после копирования view
+  const anon = structuredClone(gs);
+  const anonContact = anon.intel.contacts.zsu[close[0].id];
+  assert.ok(anonContact, "близкая цель должна иметь контакт");
+  anonContact.level = "detected";
+  const anonLive = buildIntelViewForSide(anon, "zsu", { turn: 1 });
+  const anonIds = idsOf(anonLive.detectedEnemies);
+  assert.ok(anonIds.includes(anonContact.contactId));
+  for (const [label, v] of copies(anonLive)) {
+    assert.deepEqual(idsOf(v.detectedEnemies), anonIds, label + ": обезличенный контакт сохраняется");
+    checkKnownIds(v, label);
+    assert.ok(!JSON.stringify(v).includes(close[0].id), label + ": Actual ID неопознанного контакта не должен утекать");
   }
 });
