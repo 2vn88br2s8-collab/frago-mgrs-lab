@@ -99,6 +99,7 @@ const specialists = [
   { name: "poligon_ui", file: "./poligon_ui.test.mjs" },
   { name: "poligon_engine", file: "./poligon_engine.test.mjs" },
   { name: "terrain_perf", file: "./terrain_perf.test.mjs" },
+  { name: "fow_perf", file: "./fow_perf.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
   { name: "poligon_ai", file: "./poligon_ai.test.mjs" },
 ];
