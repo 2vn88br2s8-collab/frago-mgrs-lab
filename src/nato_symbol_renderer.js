@@ -779,6 +779,11 @@ export function renderSoldierSvg(soldier, opts = {}) {
  */
 export function renderVehicleSvg(vehicle, opts = {}) {
   opts = opts ?? {};
+  const support = n140VehicleSupportSign(vehicle);
+  if (support) {
+    const side0 = opts.affiliation ?? opts.side ?? (vehicle && typeof vehicle === "object" ? vehicle.side : undefined);
+    return renderNakaz140SupportSvg(support, { ...opts, affiliation: side0 });
+  }
   const tone = resolveSymbolTone(vehicle, opts);
   const side = opts.affiliation ?? opts.side ?? (vehicle && typeof vehicle === "object" ? vehicle.side : undefined);
   const symbol = resolveEquipmentSymbol(vehicle, { affiliation: side, status: opts.status });
@@ -978,6 +983,12 @@ function hqStaffSvg(frame, variant) {
  */
 export function renderUnitSvg(unit, opts = {}) {
   opts = opts ?? {};
+  // Медицинские и тыловые подразделения: точный знак Наказа №140, если ссылка его называет.
+  const support = n140UnitSupportSign(unit);
+  if (support) {
+    const side0 = opts.affiliation ?? opts.side ?? (unit && typeof unit === "object" ? unit.side : undefined);
+    return renderNakaz140SupportSvg(support, { ...opts, affiliation: side0, echelon: opts.echelon ?? (typeof unit === "object" ? unit.echelon : undefined) });
+  }
   const size = checkSize(opts);
   const side = opts.affiliation ?? opts.side ?? (unit && typeof unit === "object" ? unit.side : undefined);
   const symbol = resolveUnitSymbol(unit, { ...opts, affiliation: side });
@@ -1041,6 +1052,10 @@ export function renderActionSvg(action, opts = {}) {
  */
 export function renderTacticalSymbolSvg(target, opts = {}) {
   opts = opts ?? {};
+  if (opts.kind !== "soldier" && opts.kind !== "action") {
+    const support = resolveNakaz140SupportSign(target);
+    if (support && n140ExplicitSupportRef(target)) return renderNakaz140SupportSvg(target, opts);
+  }
   if (opts.kind === "soldier") return renderSoldierSvg(target, opts);
   if (opts.kind === "vehicle" || opts.kind === "equipment") return renderVehicleSvg(target, opts);
   if (opts.kind === "unit") return renderUnitSvg(target, opts);
@@ -1060,4 +1075,381 @@ export function renderTacticalSymbolSvg(target, opts = {}) {
     return renderVehicleSvg(target, opts);
   }
   throw new TypeError("target must be a string or object");
+}
+
+// ---------- Знаки медицинского и логистического обеспечения (Наказ №140) ----------
+//
+// Подразделения и пункты: рамка принадлежности как у остальных подразделений
+// (ЗСУ — прямоугольник, РФ — ромб). Отдельная техника (санитарный БТР, автомобиль):
+// прозрачный круг (fill="none") с контуром и значком цвета стороны.
+
+const N140_PENNANT_FILL = "#FFFFFF";
+
+/** Каталог знаков. frame: unit | pennant | circle. */
+export const NAKAZ140_SUPPORT_SIGNS = Object.freeze({
+  battalion_medical_point: Object.freeze({
+    key: "battalion_medical_point", orderCode: "6.10-002", labelUk: "Медичний пункт батальйону",
+    frame: "unit", glyph: "medical_quarters", echelon: "battalion",
+  }),
+  casualty_collection_point: Object.freeze({
+    key: "casualty_collection_point", orderCode: "6.10-010", labelUk: "Пункт збору поранених",
+    frame: "pennant", glyph: "mer_cross", echelon: null,
+  }),
+  sanitary_apc: Object.freeze({
+    key: "sanitary_apc", orderCode: "6.10-013", labelUk: "Санітарний бронетранспортер",
+    frame: "circle", glyph: "apc_cross", echelon: null,
+  }),
+  combat_supply_point: Object.freeze({
+    key: "combat_supply_point", orderCode: "6.8.3-002", labelUk: "Пункт бойового постачання",
+    frame: "pennant", glyph: "shell", echelon: null,
+  }),
+  fuel_refuel_point: Object.freeze({
+    key: "fuel_refuel_point", orderCode: "6.8.5-019", labelUk: "Пункт заправки ПММ",
+    frame: "pennant", glyph: "funnel", echelon: null,
+  }),
+  automobile_platoon: Object.freeze({
+    key: "automobile_platoon", orderCode: "6.8.5-003", labelUk: "Автомобільний взвод",
+    frame: "unit", glyph: "wheel", echelon: "platoon",
+  }),
+  repair_recovery_unit: Object.freeze({
+    key: "repair_recovery_unit", orderCode: "6.8.1-008", labelUk: "Ремонтно-відновлювальна частина (підрозділ)",
+    frame: "unit", glyph: "repair", echelon: null,
+  }),
+  automobile: Object.freeze({
+    key: "automobile", orderCode: "6.2.8-009", labelUk: "Автомобіль",
+    frame: "circle", glyph: "truck", echelon: null,
+  }),
+  medical_unit: Object.freeze({
+    key: "medical_unit", orderCode: "6.10-002", labelUk: "Медичний пункт батальйону",
+    frame: "unit", glyph: "medical_quarters", echelon: null,
+  }),
+  supply_unit: Object.freeze({
+    key: "supply_unit", orderCode: "6.8.5-007", labelUk: "Група (рота) матеріального забезпечення",
+    frame: "unit", glyph: "supply_bar", echelon: null,
+  }),
+});
+
+// Ссылки, которые принимают renderNakaz140SupportSvg и общий renderTacticalSymbolSvg.
+const N140_ALIASES = Object.freeze({
+  "6.10-002": "battalion_medical_point",
+  "6.10-010": "casualty_collection_point",
+  "6.10-013": "sanitary_apc",
+  "6.8.3-002": "combat_supply_point",
+  "6.8.5-019": "fuel_refuel_point",
+  "6.8.5-003": "automobile_platoon",
+  "6.8.1-008": "repair_recovery_unit",
+  "6.2.8-009": "automobile",
+  "6.8.5-007": "supply_unit",
+  "6.8.5-005": "supply_unit",
+  battalion_medical_point: "battalion_medical_point",
+  battalion_medical: "battalion_medical_point",
+  medical_point: "battalion_medical_point",
+  casualty_collection_point: "casualty_collection_point",
+  platoon_collection: "casualty_collection_point",
+  wounded_collection_point: "casualty_collection_point",
+  sanitary_apc: "sanitary_apc",
+  sanitary_btr: "sanitary_apc",
+  medical_apc: "sanitary_apc",
+  combat_supply_point: "combat_supply_point",
+  battalion_ammo_point: "combat_supply_point",
+  company_supply_point: "combat_supply_point",
+  fuel_refuel_point: "fuel_refuel_point",
+  refuel_point: "fuel_refuel_point",
+  automobile_platoon: "automobile_platoon",
+  motor_platoon: "automobile_platoon",
+  repair_recovery_unit: "repair_recovery_unit",
+  repair_base: "repair_recovery_unit",
+  maintenance: "repair_recovery_unit",
+  automobile: "automobile",
+  medical: "medical_unit",
+  medical_unit: "medical_unit",
+  supply: "supply_unit",
+  supply_unit: "supply_unit",
+});
+
+// Виды узлов сети тыла: только те, для которых в Наказе №140 есть знак.
+const N140_NODE_KINDS = Object.freeze({
+  battalion_medical: "battalion_medical_point",
+  platoon_collection: "casualty_collection_point",
+  battalion_ammo_point: "combat_supply_point",
+  company_supply_point: "combat_supply_point",
+  refuel_point: "fuel_refuel_point",
+});
+const N140_CARRIER_KINDS = Object.freeze({
+  battalion_truck: "automobile",
+  battalion_medical: "sanitary_apc",
+});
+const N140_STRUCTURE_ROLES = Object.freeze({
+  medical: "medical_unit",
+  transport: "automobile_platoon",
+  repair_base: "repair_recovery_unit",
+  maintenance: "repair_recovery_unit",
+});
+
+function n140Lookup(table, value) {
+  if (typeof value !== "string" || !value) return null;
+  const k = value.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(table, k) ? table[k] : null;
+}
+
+/**
+ * Определяет знак медицинского/логистического обеспечения Наказа №140.
+ * Принимает код приказа ("6.10-002"), ключ знака, вид узла/перевозчика сети тыла,
+ * роль в структуре, либо объект с полями orderEntryId, orderCode, symbolKey, signKey,
+ * unitClass, structureRole, kind, а также вложенными symbol / symbolSpec / symbolCompliance.
+ * Возвращает запись каталога или null, если точного знака нет (ближайший не подставляется).
+ */
+export function resolveNakaz140SupportSign(ref) {
+  if (typeof ref === "string") return n140Lookup(N140_ALIASES, ref) ? NAKAZ140_SUPPORT_SIGNS[n140Lookup(N140_ALIASES, ref)] : null;
+  if (!ref || typeof ref !== "object") return null;
+  const objs = [ref, ref.symbol, ref.symbolSpec, ref.symbolCompliance].filter((o) => o && typeof o === "object");
+  for (const o of objs) {
+    for (const f of [o.orderEntryId, o.orderCode, o.nakaz140Code]) {
+      const k = n140Lookup(N140_ALIASES, f);
+      if (k) return NAKAZ140_SUPPORT_SIGNS[k];
+    }
+  }
+  for (const o of objs) {
+    for (const f of [o.signKey, o.symbolKey, o.unitClass, o.unitType]) {
+      const k = n140Lookup(N140_ALIASES, f);
+      if (k) return NAKAZ140_SUPPORT_SIGNS[k];
+    }
+  }
+  const role = n140Lookup(N140_STRUCTURE_ROLES, ref.structureRole);
+  if (role) return NAKAZ140_SUPPORT_SIGNS[role];
+  if (typeof ref.kind === "string") {
+    const table = ref.unitId !== undefined || ref.carrierId !== undefined ? N140_CARRIER_KINDS : N140_NODE_KINDS;
+    const k = n140Lookup(table, ref.kind) ?? (ref.unitId !== undefined ? null : n140Lookup(N140_CARRIER_KINDS, ref.kind));
+    if (k) return NAKAZ140_SUPPORT_SIGNS[k];
+  }
+  return null;
+}
+
+function n140Side(ref, opts) {
+  let side = opts.affiliation ?? opts.side;
+  if (side === undefined && ref && typeof ref === "object") {
+    side = ref.affiliation ?? ref.side ?? (ref.symbolSpec && ref.symbolSpec.affiliation);
+  }
+  return normalizeAffiliation(side);
+}
+
+function n140Stroke(color, w) {
+  return 'fill="none" stroke="' + color + '" stroke-width="' + fmt(w) + '"' + LINE_STYLE;
+}
+
+function n140PennantSvg(glyph, ink) {
+  // Вымпел: прямоугольник, под ним полоса, ниже остриё. Остриё — точка привязки (низ знака).
+  const x0 = 21, x1 = 43, top = 3, bandTop = 36.5, bandBot = 42.5, tip = 62.5;
+  const outline = "M" + x0 + " " + top + " H" + x1 + " V" + bandBot + " L32 " + tip + " L" + x0 + " " + bandBot + " Z";
+  const parts = [];
+  parts.push('<path class="frame frame-pennant" d="' + outline + '" fill="' + N140_PENNANT_FILL + '" stroke="' + HALO
+    + '" stroke-width="' + fmt(FRAME_HALO_W) + '" stroke-opacity="' + HALO_OPACITY + '" stroke-linejoin="round"/>');
+  parts.push('<path class="frame frame-pennant" d="' + outline + '" fill="' + N140_PENNANT_FILL + '" stroke="' + ink
+    + '" stroke-width="' + fmt(FRAME_W) + '" stroke-linejoin="round"/>');
+  parts.push('<path d="M' + x0 + " " + bandTop + " H" + x1 + '" ' + n140Stroke(ink, FRAME_W) + "/>");
+  const g = [];
+  if (glyph === "mer_cross") {
+    g.push('<text x="32" y="15.2" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="9.2" fill="'
+      + ink + '">МЕР</text>');
+    g.push('<path d="M29.6 18.2 H34.4 V22.6 H38.8 V27.4 H34.4 V31.8 H29.6 V27.4 H25.2 V22.6 H29.6 Z" fill="' + ink + '" stroke="none"/>');
+  } else if (glyph === "shell") {
+    // Снаряд: купол на вертикальных стенках, основание шире стенок.
+    g.push('<path d="M26.6 31.2 V18.2 C26.6 10.2 37.4 10.2 37.4 18.2 V31.2" ' + n140Stroke(ink, 1.9) + "/>");
+    g.push('<path d="M23.4 31.2 H40.6" ' + n140Stroke(ink, 1.9) + "/>");
+  } else if (glyph === "funnel") {
+    // Воронка: перевёрнутый треугольник на вертикальной ножке.
+    g.push('<path d="M24.6 9.2 H39.4 L32 21.4 Z" ' + n140Stroke(ink, 1.9) + "/>");
+    g.push('<path d="M32 21.4 V32.4" ' + n140Stroke(ink, 1.9) + "/>");
+  }
+  parts.push('<g class="glyph glyph-n140">' + g.join("") + "</g>");
+  return parts.join("");
+}
+
+function n140UnitGlyph(glyph, frame, def) {
+  const cx = def.cx;
+  const cy = def.cy;
+  const isDiamond = frame === "hostile";
+  let x0, y0, x1, y1, w, h;
+  if (isDiamond) {
+    x0 = cx - def.dx * 0.5; x1 = cx + def.dx * 0.5;
+    y0 = cy - def.dy * 0.5; y1 = cy + def.dy * 0.5;
+    w = def.dx; h = def.dy;
+  } else {
+    w = def.w; h = def.h;
+    x0 = cx - w / 2; x1 = cx + w / 2;
+    y0 = cy - h / 2; y1 = cy + h / 2;
+  }
+  if (glyph === "medical_quarters") {
+    // Наказ №140, 6.10-002: рамка, разделённая вертикалью и горизонталью на четыре части.
+    if (isDiamond) {
+      return [
+        { type: "line", x1: cx, y1: def.top, x2: cx, y2: def.bottom },
+        { type: "line", x1: cx - def.dx, y1: cy, x2: cx + def.dx, y2: cy },
+      ];
+    }
+    return [
+      { type: "line", x1: cx, y1: y0, x2: cx, y2: y1 },
+      { type: "line", x1: x0, y1: cy, x2: x1, y2: cy },
+    ];
+  }
+  if (glyph === "supply_bar") {
+    // Наказ №140, 6.8.5-005 / 6.8.5-007: горизонтальная линия в нижней части рамки.
+    const yb = isDiamond ? cy + def.dy * 0.42 : y0 + h * 0.76;
+    if (isDiamond) {
+      const half = def.dx * (1 - Math.abs(yb - cy) / def.dy);
+      return [{ type: "line", x1: cx - half, y1: yb, x2: cx + half, y2: yb }];
+    }
+    return [{ type: "line", x1: x0, y1: yb, x2: x1, y2: yb }];
+  }
+  if (glyph === "wheel") {
+    // Наказ №140, 6.8.5-003: колесо со спицами.
+    const r = Math.min(w, h) * (isDiamond ? 0.3 : 0.27);
+    const dx60 = r * 0.866;
+    const dy60 = r * 0.5;
+    return [
+      { type: "circle", cx, cy, r, fill: "none" },
+      { type: "line", x1: cx, y1: cy - r, x2: cx, y2: cy + r },
+      { type: "line", x1: cx - dx60, y1: cy - dy60, x2: cx + dx60, y2: cy + dy60 },
+      { type: "line", x1: cx - dx60, y1: cy + dy60, x2: cx + dx60, y2: cy - dy60 },
+    ];
+  }
+  if (glyph === "repair") {
+    // Наказ №140, 6.8.1-008: горизонтальная линия с дугами-скобками на концах, раскрытыми наружу.
+    const hw = Math.min(w, h) * (isDiamond ? 0.42 : 0.36);
+    const ch = hw * 0.5;
+    const bow = hw * 0.22;
+    return [
+      { type: "line", x1: cx - hw, y1: cy, x2: cx + hw, y2: cy },
+      { type: "path", d: "M" + fmt(cx - hw) + " " + fmt(cy - ch) + " C" + fmt(cx - hw - bow) + " " + fmt(cy - ch * 0.55) + " "
+        + fmt(cx - hw - bow) + " " + fmt(cy + ch * 0.55) + " " + fmt(cx - hw) + " " + fmt(cy + ch), fill: "none" },
+      { type: "path", d: "M" + fmt(cx + hw) + " " + fmt(cy - ch) + " C" + fmt(cx + hw + bow) + " " + fmt(cy - ch * 0.55) + " "
+        + fmt(cx + hw + bow) + " " + fmt(cy + ch * 0.55) + " " + fmt(cx + hw) + " " + fmt(cy + ch), fill: "none" },
+    ];
+  }
+  return [];
+}
+
+function n140CircleGlyph(glyph, ink) {
+  const prims = [];
+  if (glyph === "apc_cross") {
+    // Наказ №140, 6.10-013: знак БТР (стойки, основание, двускатная крыша) с крестом внутри.
+    prims.push(
+      { type: "line", x1: 16, y1: 19, x2: 16, y2: 45 },
+      { type: "line", x1: 48, y1: 19, x2: 48, y2: 45 },
+      { type: "line", x1: 16, y1: 45, x2: 48, y2: 45 },
+      { type: "polyline", points: [[16, 25], [32, 18], [48, 25]] },
+    );
+    const cross = '<path d="M29.4 27.2 H34.6 V31.6 H39 V36.8 H34.6 V41.2 H29.4 V36.8 H25 V31.6 H29.4 Z" fill="' + ink + '" stroke="none"/>';
+    return glyphSvg(prims, { halo: true, strokeColor: ink, strokeWidth: ICON_W, haloWidth: ICON_HALO_W }) + cross;
+  }
+  // Наказ №140, 6.2.8-009: стойки, основание и вогнутая дуга кузова.
+  prims.push(
+    { type: "line", x1: 16, y1: 19, x2: 16, y2: 45 },
+    { type: "line", x1: 48, y1: 19, x2: 48, y2: 45 },
+    { type: "line", x1: 16, y1: 45, x2: 48, y2: 45 },
+    { type: "path", d: "M16 21 C16 32 48 32 48 21", fill: "none" },
+  );
+  return glyphSvg(prims, { halo: true, strokeColor: ink, strokeWidth: ICON_W, haloWidth: ICON_HALO_W });
+}
+
+/**
+ * SVG знака медицинского или логистического обеспечения по Наказу №140.
+ * ref: см. resolveNakaz140SupportSign. Если точного знака нет, бросает RangeError.
+ * opts: { affiliation | side, size = 64, label, echelon, status, symbolTone }
+ * echelon: для знаков подразделений; undefined — эшелон записи каталога, null — без эшелона.
+ */
+export function renderNakaz140SupportSvg(ref, opts = {}) {
+  opts = opts ?? {};
+  const sign = resolveNakaz140SupportSign(ref);
+  if (!sign) throw new RangeError("No Nakaz 140 support sign for: " + (typeof ref === "string" ? ref : JSON.stringify(ref && (ref.kind ?? ref.orderEntryId ?? ref.unitClass ?? "object"))));
+  const size = checkSize(opts);
+  const aff = n140Side(ref, opts);
+  const tone = resolveSymbolTone(ref, opts);
+  const status = statusDigit(opts.status ?? "present");
+  const parts = [];
+  const head = (extra) => svgOpen(size, ' data-symbol-id="n140_' + sign.key + '" data-order-code="' + sign.orderCode
+    + '" data-affiliation="' + aff + '"' + extra + (tone ? ' data-symbol-tone="' + tone + '"' : ""))
+    + "<title>" + escapeXml(opts.label ?? sign.labelUk) + "</title>";
+
+  if (sign.frame === "circle") {
+    const style = tone ? darkBlueCircleStyle() : AFFILIATION_TABLE[aff];
+    const c = CIRCLE_FRAMES.normal;
+    parts.push(head(' data-frame="circle"'));
+    parts.push(equipmentCircleSvg(style, "normal"));
+    const transform = "translate(" + fmt(c.cx) + " " + fmt(c.cy) + ") scale(" + fmt(c.glyphScale) + ") translate(-32 -32)";
+    parts.push('<g class="glyph" transform="' + transform + '">' + n140CircleGlyph(sign.glyph, style.ink) + "</g>");
+  } else if (sign.frame === "pennant") {
+    const style = tone ? darkBlueCircleStyle() : AFFILIATION_TABLE[aff];
+    parts.push(head(' data-frame="pennant" data-anchor="tip"'));
+    parts.push(n140PennantSvg(sign.glyph, style.ink));
+  } else {
+    const style = tone ? darkBlueUnitStyle() : AFFILIATION_TABLE[aff];
+    let ech = opts.echelon !== undefined ? opts.echelon
+      : (ref && typeof ref === "object" && ref.echelon !== undefined ? ref.echelon : sign.echelon);
+    ech = echelonOf(ech);
+    const variant = ech ? "echelon" : "normal";
+    const def = UNIT_FRAMES[style.frame][variant];
+    parts.push(head(' data-frame="' + style.frame + '"' + (ech ? ' data-echelon="' + ech + '"' : "")));
+    parts.push(unitFrameSvg(style.frame, style, variant));
+    parts.push('<g class="glyph glyph-unit glyph-n140">' + glyphSvg(n140UnitGlyph(sign.glyph, style.frame, def),
+      { halo: false, strokeColor: INK, strokeWidth: UNIT_ICON_W }) + "</g>");
+    parts.push(echelonSvg(ech, style.frame, variant));
+  }
+  parts.push(statusOverlaySvg(status));
+  parts.push("</svg>");
+  return parts.filter((s) => s !== "").join("");
+}
+
+// Какие ссылки подразделений перенаправляются на знаки Наказа №140.
+// "logistics" остаётся прежним знаком, чтобы не менять уже используемую отрисовку.
+const N140_UNIT_KEYS = new Set(["medical", "medical_unit", "supply", "supply_unit", "maintenance",
+  "battalion_medical_point", "battalion_medical", "medical_point", "automobile_platoon", "motor_platoon",
+  "repair_recovery_unit", "repair_base"]);
+
+function n140UnitSupportSign(unit) {
+  if (typeof unit === "string") {
+    const k = unit.trim().toLowerCase();
+    if (N140_UNIT_KEYS.has(k) || /^6\.[0-9]/.test(k)) return resolveNakaz140SupportSign(k) ? k : null;
+    return null;
+  }
+  if (!unit || typeof unit !== "object") return null;
+  for (const f of [unit.orderEntryId, unit.orderCode]) {
+    if (typeof f === "string" && resolveNakaz140SupportSign(f)) return f;
+  }
+  for (const f of [unit.unitClass, unit.unitType, unit.symbolKey]) {
+    if (typeof f === "string" && N140_UNIT_KEYS.has(f.trim().toLowerCase())) return f;
+  }
+  const icon = unit.symbolSpec && unit.symbolSpec.icon;
+  if (typeof icon === "string" && (icon === "medical" || icon === "supply")) return icon;
+  if (typeof unit.structureRole === "string" && n140Lookup(N140_STRUCTURE_ROLES, unit.structureRole)) return { structureRole: unit.structureRole };
+  return null;
+}
+
+function n140VehicleSupportSign(vehicle) {
+  if (typeof vehicle === "string") {
+    const k = vehicle.trim().toLowerCase();
+    if (["sanitary_apc", "sanitary_btr", "medical_apc", "automobile", "6.10-013", "6.2.8-009"].includes(k)) return k;
+    return null;
+  }
+  if (!vehicle || typeof vehicle !== "object") return null;
+  for (const f of [vehicle.orderEntryId, vehicle.orderCode, vehicle.symbol && vehicle.symbol.orderEntryId]) {
+    if (typeof f === "string" && ["6.10-013", "6.2.8-009"].includes(f.trim())) return f;
+  }
+  for (const f of [vehicle.equipmentClass, vehicle.vehicleClass, vehicle.symbolKey]) {
+    if (typeof f === "string" && ["sanitary_apc", "sanitary_btr", "medical_apc", "automobile"].includes(f.trim().toLowerCase())) return f;
+  }
+  if (typeof vehicle.kind === "string" && vehicle.unitId !== undefined && n140Lookup(N140_CARRIER_KINDS, vehicle.kind)) return vehicle;
+  return null;
+}
+
+function n140ExplicitSupportRef(target) {
+  if (typeof target === "string") return true;
+  if (!target || typeof target !== "object") return false;
+  if (n140UnitSupportSign(target)) return true;
+  if (n140VehicleSupportSign(target)) return true;
+  for (const o of [target, target.symbol, target.symbolSpec, target.symbolCompliance]) {
+    if (o && typeof o === "object" && [o.orderEntryId, o.orderCode, o.nakaz140Code, o.signKey].some((f) => typeof f === "string" && resolveNakaz140SupportSign(f))) return true;
+  }
+  if (typeof target.kind === "string" && resolveNakaz140SupportSign(target)) return true;
+  return false;
 }
