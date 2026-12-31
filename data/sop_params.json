@@ -1,0 +1,6 @@
+{
+  "schema": "frago-mgrs-sop-params-v1",
+  "tag": "допущение",
+  "requestFireSupportRepeatIntervalTurns": 3,
+  "noteRu": "Минимальный интервал в ходах перед повторным SOP-запросом огневой поддержки по тому же контакту, если контакт не сменился."
+}

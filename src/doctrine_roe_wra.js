@@ -1047,11 +1047,16 @@ export function scoreTargetPriority(doctrine, target, opts = {}) {
   const preset = TARGETING_PRIORITY_PRESETS[presetId] ?? TARGETING_PRIORITY_PRESETS.default;
 
   const t = target && typeof target === "object" ? target : {};
-  const targetClass = TARGET_CLASSES[t.targetClass]
-    ? t.targetClass
-    : (TARGET_CLASSES[t.class] ? t.class : "infantry_cover");
+  const isUnknown = t.targetClass === "unknown" || (t.targetClass === undefined && t.class === "unknown");
+  const targetClass = isUnknown
+    ? "unknown"
+    : (TARGET_CLASSES[t.targetClass] ? t.targetClass : (TARGET_CLASSES[t.class] ? t.class : "infantry_cover"));
 
-  const baseWeight = preset.weights[targetClass] ?? 50;
+  const presetWeights = Object.values(preset.weights).filter((w) => typeof w === "number");
+  const neutralWeight = presetWeights.length
+    ? round2(presetWeights.reduce((a, b) => a + b, 0) / presetWeights.length)
+    : 50;
+  const baseWeight = isUnknown ? neutralWeight : (preset.weights[targetClass] ?? 50);
   const distanceM = typeof t.distanceM === "number" && Number.isFinite(t.distanceM) ? Math.max(0, t.distanceM) : 1000;
   const distanceBonus = round2(clamp(25 - distanceM / 100, 0, 25));
 
@@ -1070,14 +1075,14 @@ export function scoreTargetPriority(doctrine, target, opts = {}) {
     presetId: preset.id,
     presetLabelRu: preset.labelRu,
     targetClass,
-    targetClassLabelRu: TARGET_CLASSES[targetClass].labelRu,
+    targetClassLabelRu: isUnknown ? "Неопознанная цель" : TARGET_CLASSES[targetClass].labelRu,
     breakdown: {
       baseWeight,
       distanceBonus,
       threatBonus,
       exposureBonus,
     },
-    reasonRu: `Пресет «${preset.labelRu}»: цель «${TARGET_CLASSES[targetClass].labelRu}» получила приоритет ${score}`,
+    reasonRu: `Пресет «${preset.labelRu}»: цель «${isUnknown ? "Неопознанная цель" : TARGET_CLASSES[targetClass].labelRu}» получила приоритет ${score}`,
   };
 }
 

@@ -18,8 +18,10 @@ import {
 } from "./mgrs.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
 import { inflictWound } from "./soldier_model.js";
+import engineeringRules from "../data/engineering_rules.json" with { type: "json" };
 
 export const ENGINEERING_CONTRACT_VERSION = "1.0.0";
+export const ENGINEERING_RULES = engineeringRules;
 
 function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -48,6 +50,7 @@ export function toMetricPoint(pos) {
   if (isNum(pos.easting) && isNum(pos.northing)) return { kind: "metric", e: pos.easting, n: pos.northing };
   if (isNum(pos.eastingM) && isNum(pos.northingM)) return { kind: "metric", e: pos.eastingM, n: pos.northingM };
   if (isNum(pos.x) && isNum(pos.y)) return { kind: "metric", e: pos.x, n: pos.y };
+  if (isNum(pos.e) && isNum(pos.n)) return { kind: "metric", e: pos.e, n: pos.n };
   for (const k of ["position", "pos", "location"]) {
     if (pos[k] !== undefined && pos[k] !== null && pos[k] !== pos) return toMetricPoint(pos[k]);
   }
@@ -118,11 +121,20 @@ function explicitSoldierPosition(s) {
   if (!s) return null;
   for (const k of ["combatPosition", "position", "pos"]) {
     const p = s[k];
-    if (p && typeof p === "object" && ((isNum(p.lat) && isNum(p.lon)) || typeof p.mgrs === "string" || p.utm)) return p;
+    if (p && typeof p === "object" && (
+      (isNum(p.lat) && isNum(p.lon)) ||
+      typeof p.mgrs === "string" ||
+      p.utm ||
+      (isNum(p.easting) && isNum(p.northing)) ||
+      (isNum(p.eastingM) && isNum(p.northingM)) ||
+      (isNum(p.x) && isNum(p.y))
+    )) return p;
     if (typeof p === "string") return p;
   }
   if (typeof s.mgrs === "string") return s.mgrs;
   if (isNum(s.lat) && isNum(s.lon)) return { lat: s.lat, lon: s.lon };
+  if (isNum(s.easting) && isNum(s.northing)) return { easting: s.easting, northing: s.northing };
+  if (isNum(s.x) && isNum(s.y)) return { x: s.x, y: s.y };
   return null;
 }
 
@@ -327,6 +339,7 @@ export function createEngineeringState(opts = {}) {
     fortifications: [],
     minefields: [],
     breaches: [],
+    obstacles: [],
     nextId: 1,
     logEntries: [],
   };
@@ -408,8 +421,105 @@ function normalizeFacingDeg(v) {
   return ((v % 360) + 360) % 360;
 }
 
+/**
+ * Единое правило определения направления фронта отделения (градусы, 0° = север, по часовой).
+ * Порядок приоритета: spec.facingDeg/azimuthDeg → unit.facingDeg → sectorBearingDeg →
+ * actionHeadingDeg → headingDeg → ambushSector / observationSector / reconSector / sector
+ * (bearingDeg или azimuthDeg) → bearingDeg → 270 для rf, 90 для остальных.
+ */
+export function resolveSquadFrontDeg(unit, spec = null) {
+  const candidates = [
+    spec?.facingDeg,
+    spec?.azimuthDeg,
+    unit?.facingDeg,
+    unit?.sectorBearingDeg,
+    unit?.actionHeadingDeg,
+    unit?.headingDeg,
+    unit?.ambushSector?.bearingDeg,
+    unit?.ambushSector?.azimuthDeg,
+    unit?.observationSector?.bearingDeg,
+    unit?.observationSector?.azimuthDeg,
+    unit?.reconSector?.bearingDeg,
+    unit?.reconSector?.azimuthDeg,
+    unit?.sector?.bearingDeg,
+    unit?.sector?.azimuthDeg,
+    unit?.bearingDeg,
+  ];
+  for (const c of candidates) {
+    if (isNum(c)) return normalizeFacingDeg(c);
+  }
+  return unit?.side === "rf" ? 270 : 90;
+}
+
+function aliveSoldierGridPoints(state, unit) {
+  if (!unit) return [];
+  const pts = [];
+  for (const s of listUnitSoldiers(unit)) {
+    if (!s || s.alive === false || s.evacuated || soldierDead(s)) continue;
+    const raw = explicitSoldierPosition(s);
+    if (!raw) continue;
+    try {
+      pts.push(toGrid(state, raw));
+    } catch { /* позиция бойца не разобрана */ }
+  }
+  return pts;
+}
+
+/**
+ * Если живые бойцы стоят вытянутой линией, возвращает ось линии { ux, uy, cx, cy, minProj, maxProj, spanM },
+ * иначе null.
+ */
+function detectElongatedSoldierLine(pts) {
+  if (!Array.isArray(pts) || pts.length < 2) return null;
+  let cx = 0, cy = 0;
+  for (const p of pts) { cx += p.e; cy += p.n; }
+  cx /= pts.length;
+  cy /= pts.length;
+  let cxx = 0, cyy = 0, cxy = 0;
+  for (const p of pts) {
+    const de = p.e - cx;
+    const dn = p.n - cy;
+    cxx += de * de;
+    cyy += dn * dn;
+    cxy += de * dn;
+  }
+  cxx /= pts.length;
+  cyy /= pts.length;
+  cxy /= pts.length;
+  const tr = cxx + cyy;
+  if (tr < 1e-6) return null;
+  const diff = cxx - cyy;
+  const disc = Math.hypot(diff, 2 * cxy);
+  const lambda1 = (tr + disc) / 2;
+  const lambda2 = Math.max(0, (tr - disc) / 2);
+  if (lambda1 <= 1e-6) return null;
+  if (lambda2 > 1e-6 && lambda1 / lambda2 < 3.0) return null;
+  let ux, uy;
+  if (Math.abs(cxy) > 1e-9) {
+    const vx = lambda1 - cyy;
+    const vy = cxy;
+    const norm = Math.hypot(vx, vy);
+    ux = vx / norm;
+    uy = vy / norm;
+  } else if (cxx >= cyy) {
+    ux = 1; uy = 0;
+  } else {
+    ux = 0; uy = 1;
+  }
+  let minProj = Infinity, maxProj = -Infinity;
+  for (const p of pts) {
+    const pr = (p.e - cx) * ux + (p.n - cy) * uy;
+    if (pr < minProj) minProj = pr;
+    if (pr > maxProj) maxProj = pr;
+  }
+  const spanM = maxProj - minProj;
+  if (spanM < 8) return null;
+  return { ux, uy, cx, cy, minProj, maxProj, spanM };
+}
+
 function buildFortLine(state, g, spec, unit) {
-  const facingDeg = normalizeFacingDeg(spec.facingDeg ?? spec.azimuthDeg ?? unit?.facingDeg ?? unit?.sector?.azimuthDeg ?? 0);
+  const hasExplicitFacing = isNum(spec?.facingDeg) || isNum(spec?.azimuthDeg);
+  let facingDeg = resolveSquadFrontDeg(unit, spec);
   const rawLine = Array.isArray(spec.line) && spec.line.length >= 2
     ? spec.line
     : (Array.isArray(spec.polyline) && spec.polyline.length >= 2 ? spec.polyline : null);
@@ -426,17 +536,61 @@ function buildFortLine(state, g, spec, unit) {
     const targetLen = isNum(spec.lengthM) && spec.lengthM > 0
       ? spec.lengthM
       : (activeSoldiers > 0 ? Math.max(30, activeSoldiers * 10) : 90);
-    const half = targetLen / 2;
-    // Фронт обороны смотрит по facingDeg (0° = север, +y), линия окопа перпендикулярна (+90° -> при 0° горизонтально вдоль X).
-    const perpRad = ((facingDeg + 90) % 360) * Math.PI / 180;
-    const dx = Math.sin(perpRad) * half;
-    const dy = Math.cos(perpRad) * half;
-    const p0 = { e: g.e - dx, n: g.n - dy };
-    const p1 = { e: g.e + dx, n: g.n + dy };
-    line = [
-      { x: r2(p0.e), y: r2(p0.n), ...describeGrid(state, p0) },
-      { x: r2(p1.e), y: r2(p1.n), ...describeGrid(state, p1) },
-    ];
+    const coverDist = isNum(spec.coverDistanceM) && spec.coverDistanceM > 0 ? spec.coverDistanceM : DEFAULT_TRENCH_COVER_DISTANCE_M;
+    const soldierAxis = !hasExplicitFacing ? detectElongatedSoldierLine(aliveSoldierGridPoints(state, unit)) : null;
+
+    if (soldierAxis) {
+      const { ux, uy, cx, cy, minProj, maxProj, spanM } = soldierAxis;
+      // Выбираем нормаль к линии бойцов в сторону фронта отделения.
+      const frontRad = (facingDeg * Math.PI) / 180;
+      const fx = Math.sin(frontRad);
+      const fy = Math.cos(frontRad);
+      const n1x = -uy, n1y = ux;
+      const n2x = uy, n2y = -ux;
+      const dot1 = n1x * fx + n1y * fy;
+      const dot2 = n2x * fx + n2y * fy;
+      const nx = dot1 >= dot2 ? n1x : n2x;
+      const ny = dot1 >= dot2 ? n1y : n2y;
+      facingDeg = normalizeFacingDeg((Math.atan2(nx, ny) * 180) / Math.PI);
+
+      // Проводим линию вдоль оси бойцов через позицию отделения или рядом с ней (<= 0.4 * coverDist),
+      // чтобы укрытие сохранялось для позиции отделения.
+      const offPerp = (cx - g.e) * nx + (cy - g.n) * ny;
+      const clampedPerp = clamp(offPerp, -coverDist * 0.4, coverDist * 0.4);
+      const offAlong = (cx - g.e) * ux + (cy - g.n) * uy;
+      const baseE = g.e + nx * clampedPerp;
+      const baseN = g.n + ny * clampedPerp;
+
+      const finalLen = isNum(spec.lengthM) && spec.lengthM > 0 ? spec.lengthM : Math.max(targetLen, spanM + 10);
+      const half = finalLen / 2;
+      // Центрируем по проекции бойцов, но гарантируем, что проекция g (0) лежит внутри отрезка.
+      let t0 = offAlong - half;
+      let t1 = offAlong + half;
+      if (t0 > 0) { t1 -= t0; t0 = 0; }
+      if (t1 < 0) { t0 -= t1; t1 = 0; }
+      if (!isNum(spec.lengthM)) {
+        t0 = Math.min(t0, offAlong + minProj - 5);
+        t1 = Math.max(t1, offAlong + maxProj + 5);
+      }
+      const p0 = { e: baseE + ux * t0, n: baseN + uy * t0 };
+      const p1 = { e: baseE + ux * t1, n: baseN + uy * t1 };
+      line = [
+        { x: r2(p0.e), y: r2(p0.n), ...describeGrid(state, p0) },
+        { x: r2(p1.e), y: r2(p1.n), ...describeGrid(state, p1) },
+      ];
+    } else {
+      const half = targetLen / 2;
+      // Фронт обороны смотрит по facingDeg (0° = север, +y), линия окопа перпендикулярна (+90° -> при 0° горизонтально вдоль X).
+      const perpRad = ((facingDeg + 90) % 360) * Math.PI / 180;
+      const dx = Math.sin(perpRad) * half;
+      const dy = Math.cos(perpRad) * half;
+      const p0 = { e: g.e - dx, n: g.n - dy };
+      const p1 = { e: g.e + dx, n: g.n + dy };
+      line = [
+        { x: r2(p0.e), y: r2(p0.n), ...describeGrid(state, p0) },
+        { x: r2(p1.e), y: r2(p1.n), ...describeGrid(state, p1) },
+      ];
+    }
   }
   const lengthM = r1(polylineLengthM(line));
   return { line, facingDeg: r1(facingDeg), lengthM };
@@ -1173,34 +1327,693 @@ export function advanceBreaching(state, opts = {}) {
   return events;
 }
 
+// ---------------------------------------------------------------------------
+// Инженерные заграждения отделения и запас (data/engineering_rules.json)
+// ---------------------------------------------------------------------------
+
+const SQUAD_OBSTACLE_KINDS = Object.freeze(["mines", "wire"]);
+const SQUAD_OBSTACLE_LAYOUTS = Object.freeze(["front", "flank_left", "flank_right", "flanks_both"]);
+const SQUAD_MINE_TYPES = Object.freeze(["ap", "at"]);
+
+const LAYOUT_LABEL_RU = Object.freeze({
+  front: "фронт",
+  flank_left: "левый фланг",
+  flank_right: "правый фланг",
+  flanks_both: "оба фланга",
+});
+
+function resolveEngState(state) {
+  if (!state || typeof state !== "object") return null;
+  if (state.engineering && typeof state.engineering === "object" && (
+    state.engineering.kind === "mgrs_engineering" ||
+    Array.isArray(state.engineering.fortifications) ||
+    Array.isArray(state.engineering.minefields)
+  )) {
+    return state.engineering;
+  }
+  return state;
+}
+
+function defaultStockValues() {
+  const d = engineeringRules?.stock?.defaultSquad || {};
+  return {
+    apMines: isNum(d.apMines) ? Math.max(0, d.apMines) : 30,
+    atMines: isNum(d.atMines) ? Math.max(0, d.atMines) : 12,
+    wireM: isNum(d.wireM) ? Math.max(0, d.wireM) : 150,
+  };
+}
+
+/** Читает инженерный запас подразделения без изменения unit. */
+export function getEngineeringStock(unit) {
+  const def = defaultStockValues();
+  const s = unit && typeof unit === "object" && unit.engineeringStock && typeof unit.engineeringStock === "object"
+    ? unit.engineeringStock
+    : null;
+  if (!s) return def;
+  return {
+    apMines: isNum(s.apMines) ? Math.max(0, r1(s.apMines)) : def.apMines,
+    atMines: isNum(s.atMines) ? Math.max(0, r1(s.atMines)) : def.atMines,
+    wireM: isNum(s.wireM) ? Math.max(0, r1(s.wireM)) : def.wireM,
+  };
+}
+
+/** Гарантирует наличие unit.engineeringStock = { apMines, atMines, wireM }. */
+export function ensureEngineeringStock(unit) {
+  const stock = getEngineeringStock(unit);
+  if (!unit || typeof unit !== "object") return stock;
+  if (!unit.engineeringStock || typeof unit.engineeringStock !== "object") {
+    unit.engineeringStock = { ...stock };
+  } else {
+    unit.engineeringStock.apMines = stock.apMines;
+    unit.engineeringStock.atMines = stock.atMines;
+    unit.engineeringStock.wireM = stock.wireM;
+  }
+  return unit.engineeringStock;
+}
+
+function makeReadOnlyFrameState(eng, posRaw) {
+  if (eng && eng.frame && eng.frame.kind === "utm") return eng;
+  const tmp = { frame: null };
+  adoptFrame(tmp, posRaw);
+  return tmp;
+}
+
+function squadFrontHalfExtents(frameState, g, unit, rightVec) {
+  const defHalf = (engineeringRules?.geometry?.defaultSquadFrontWidthM ?? 40) / 2;
+  const pts = aliveSoldierGridPoints(frameState, unit);
+  if (pts.length < 2) return { leftM: defHalf, rightM: defHalf };
+  let minP = 0, maxP = 0;
+  for (const p of pts) {
+    const pr = (p.e - g.e) * rightVec.e + (p.n - g.n) * rightVec.n;
+    if (pr < minP) minP = pr;
+    if (pr > maxP) maxP = pr;
+  }
+  if (maxP - minP < 4) return { leftM: defHalf, rightM: defHalf };
+  return {
+    leftM: clamp(-minP, 10, 60),
+    rightM: clamp(maxP, 10, 60),
+  };
+}
+
+function computeSquadObstacleSegments(frameState, g, unit, layout, distanceM) {
+  const geom = engineeringRules?.geometry || {};
+  const frontLen = geom.frontLengthM ?? 100;
+  const flankLen = geom.flankLengthM ?? 50;
+  const facingDeg = resolveSquadFrontDeg(unit);
+  const rad = (facingDeg * Math.PI) / 180;
+  const fwd = { e: Math.sin(rad), n: Math.cos(rad) };
+  const right = { e: Math.cos(rad), n: -Math.sin(rad) };
+  const { leftM, rightM } = squadFrontHalfExtents(frameState, g, unit, right);
+
+  const rawSegs = [];
+  if (layout === "front") {
+    const c = { e: g.e + fwd.e * distanceM, n: g.n + fwd.n * distanceM };
+    const half = frontLen / 2;
+    rawSegs.push({
+      slot: "front",
+      pStart: { e: c.e - right.e * half, n: c.n - right.n * half },
+      pEnd: { e: c.e + right.e * half, n: c.n + right.n * half },
+      lengthM: frontLen,
+      facingDeg,
+    });
+  }
+  if (layout === "flank_left" || layout === "flanks_both") {
+    const offset = leftM + distanceM;
+    const c = { e: g.e - right.e * offset, n: g.n - right.n * offset };
+    const half = flankLen / 2;
+    rawSegs.push({
+      slot: "flank_left",
+      pStart: { e: c.e + fwd.e * half, n: c.n + fwd.n * half },
+      pEnd: { e: c.e - fwd.e * half, n: c.n - fwd.n * half },
+      lengthM: flankLen,
+      facingDeg: normalizeFacingDeg(facingDeg - 90),
+    });
+  }
+  if (layout === "flank_right" || layout === "flanks_both") {
+    const offset = rightM + distanceM;
+    const c = { e: g.e + right.e * offset, n: g.n + right.n * offset };
+    const half = flankLen / 2;
+    rawSegs.push({
+      slot: "flank_right",
+      pStart: { e: c.e + fwd.e * half, n: c.n + fwd.n * half },
+      pEnd: { e: c.e - fwd.e * half, n: c.n - fwd.n * half },
+      lengthM: flankLen,
+      facingDeg: normalizeFacingDeg(facingDeg + 90),
+    });
+  }
+  return rawSegs.map((s) => ({
+    slot: s.slot,
+    pStart: s.pStart,
+    pEnd: s.pEnd,
+    start: describeGrid(frameState, s.pStart),
+    end: describeGrid(frameState, s.pEnd),
+    lengthM: r1(s.lengthM),
+    facingDeg: r1(s.facingDeg),
+  }));
+}
+
+function obstacleRuleKey(kind, mineType) {
+  return kind === "wire" ? "wire" : mineType;
+}
+
+function computeObstacleCostAndDuration(kind, mineType, totalLengthM) {
+  const key = obstacleRuleKey(kind, mineType);
+  const cons = engineeringRules?.consumption?.[key];
+  const inst = engineeringRules?.installation?.[key];
+  const perMeter = isNum(cons?.perMeter) ? cons.perMeter : (kind === "wire" ? 1 : 0.2);
+  const stockKey = cons?.stockKey || (kind === "wire" ? "wireM" : (mineType === "at" ? "atMines" : "apMines"));
+  const unitRu = cons?.unitRu || (kind === "wire" ? "м" : "шт.");
+  const amount = Math.ceil(totalLengthM * perMeter);
+  const cost = {
+    apMines: stockKey === "apMines" ? amount : 0,
+    atMines: stockKey === "atMines" ? amount : 0,
+    wireM: stockKey === "wireM" ? amount : 0,
+    stockKey,
+    amount,
+    unitRu,
+  };
+  const minsPer50 = isNum(inst?.minutesPer50M) ? inst.minutesPer50M : 10;
+  const minMins = isNum(inst?.minMinutes) ? inst.minMinutes : 10;
+  const durationMin = Math.max(minMins, Math.round((totalLengthM / 50) * minsPer50));
+  return { cost, durationMin, density: isNum(cons?.density) ? cons.density : 0.5 };
+}
+
+function validateSquadObstacleRequest(state, unit, request) {
+  const geom = engineeringRules?.geometry || {};
+  const minD = geom.minDistanceM ?? 20;
+  const maxD = geom.maxDistanceM ?? 50;
+  const stock = getEngineeringStock(unit);
+  const emptyCost = { apMines: 0, atMines: 0, wireM: 0, stockKey: null, amount: 0, unitRu: "" };
+
+  if (!unit || typeof unit !== "object") {
+    return { ok: false, reason: "no_unit", reasonRu: "Не выбрано подразделение.", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  if (unit.alive === false) {
+    return { ok: false, reason: "unit_destroyed", reasonRu: "Подразделение выведено из строя.", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  const posRaw = unitPosition(unit);
+  if (posRaw === null || posRaw === undefined) {
+    return { ok: false, reason: "no_position", reasonRu: "Не определена позиция подразделения.", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  if (!request || typeof request !== "object") {
+    return { ok: false, reason: "invalid_request", reasonRu: "Не задан запрос на установку заграждения.", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  const kind = request.kind;
+  if (!SQUAD_OBSTACLE_KINDS.includes(kind)) {
+    return { ok: false, reason: "invalid_kind", reasonRu: "Неверный тип заграждения (допустимо: mines или wire).", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  const layout = request.layout;
+  if (!SQUAD_OBSTACLE_LAYOUTS.includes(layout)) {
+    return { ok: false, reason: "invalid_layout", reasonRu: "Неверное расположение заграждения.", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  const mineType = kind === "mines" ? request.mineType : null;
+  if (kind === "mines" && !SQUAD_MINE_TYPES.includes(mineType)) {
+    return { ok: false, reason: "invalid_mine_type", reasonRu: "Для мин укажите тип: ПП (ap) или ПТ (at).", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+  const distanceM = request.distanceM;
+  if (!isNum(distanceM) || distanceM < minD || distanceM > maxD) {
+    return { ok: false, reason: "invalid_distance", reasonRu: "Удаление должно быть в пределах " + minD + "–" + maxD + " м.", segments: [], cost: emptyCost, stockBefore: stock, stockAfter: { ...stock }, durationMin: 0 };
+  }
+
+  const eng = resolveEngState(state);
+  const frameState = makeReadOnlyFrameState(eng, posRaw);
+  const g = toGrid(frameState, posRaw);
+  const rawSegs = computeSquadObstacleSegments(frameState, g, unit, layout, distanceM);
+  const totalLengthM = rawSegs.reduce((acc, s) => acc + s.lengthM, 0);
+  const { cost, durationMin, density } = computeObstacleCostAndDuration(kind, mineType, totalLengthM);
+  const publicSegments = rawSegs.map((s) => ({
+    start: s.start,
+    end: s.end,
+    lengthM: s.lengthM,
+    facingDeg: s.facingDeg,
+    slot: s.slot,
+  }));
+
+  const available = stock[cost.stockKey] ?? 0;
+  if (available < cost.amount) {
+    const itemNameRu = cost.stockKey === "apMines" ? "ПП мин" : cost.stockKey === "atMines" ? "ПТ мин" : "проволоки";
+    return {
+      ok: false,
+      reason: "insufficient_stock",
+      reasonRu: "Недостаточно " + itemNameRu + ": нужно " + cost.amount + " " + cost.unitRu + ", остаток " + available + " " + cost.unitRu + ".",
+      segments: publicSegments,
+      cost,
+      stockBefore: stock,
+      stockAfter: { ...stock },
+      durationMin,
+      _internal: null,
+    };
+  }
+
+  const stockAfter = {
+    apMines: r1(stock.apMines - cost.apMines),
+    atMines: r1(stock.atMines - cost.atMines),
+    wireM: r1(stock.wireM - cost.wireM),
+  };
+
+  return {
+    ok: true,
+    reason: null,
+    reasonRu: null,
+    segments: publicSegments,
+    cost,
+    stockBefore: stock,
+    stockAfter,
+    durationMin,
+    _internal: { eng, posRaw, g, rawSegs, kind, layout, mineType, distanceM, density, totalLengthM },
+  };
+}
+
+/**
+ * previewSquadObstacle(state, unit, request) → { ok, reason, reasonRu, segments, cost, stockAfter, durationMin }
+ * Чистый предпросмотр без изменения state и unit.
+ */
+export function previewSquadObstacle(state, unit, request) {
+  const res = validateSquadObstacleRequest(state, unit, request);
+  return {
+    ok: res.ok,
+    reason: res.reason,
+    reasonRu: res.reasonRu,
+    segments: res.segments,
+    cost: res.cost,
+    stockBefore: res.stockBefore,
+    stockAfter: res.stockAfter,
+    durationMin: res.durationMin,
+  };
+}
+
+/**
+ * startSquadObstacle(state, unit, request) → { ok, reason, reasonRu, objects, stock }
+ * Списывает запас в начале установки, создаёт незавершённые минные полосы (armed: false)
+ * или проволочные заграждения в state.engineering.obstacles (ready: false).
+ */
+export function startSquadObstacle(state, unit, request) {
+  const v = validateSquadObstacleRequest(state, unit, request);
+  if (!v.ok) {
+    return {
+      ok: false,
+      reason: v.reason,
+      reasonRu: v.reasonRu,
+      objects: [],
+      stock: getEngineeringStock(unit),
+    };
+  }
+  const eng = v._internal.eng;
+  if (!eng || typeof eng !== "object") {
+    return {
+      ok: false,
+      reason: "no_state",
+      reasonRu: "Не передано состояние инженерного обеспечения.",
+      objects: [],
+      stock: getEngineeringStock(unit),
+    };
+  }
+  if (!Array.isArray(eng.minefields)) eng.minefields = [];
+  if (!Array.isArray(eng.obstacles)) eng.obstacles = [];
+  if (!Array.isArray(eng.logEntries)) eng.logEntries = [];
+  if (!isNum(eng.nextId)) eng.nextId = 1;
+
+  const { posRaw, rawSegs, kind, layout, mineType, distanceM, density, totalLengthM } = v._internal;
+  adoptFrame(eng, posRaw);
+  const g = toGrid(eng, posRaw);
+  const anchorPosition = describeGrid(eng, g);
+  const side = unit.side ?? "zsu";
+
+  // Списываем запас в момент начала установки.
+  const unitStock = ensureEngineeringStock(unit);
+  unitStock.apMines = r1(Math.max(0, unitStock.apMines - v.cost.apMines));
+  unitStock.atMines = r1(Math.max(0, unitStock.atMines - v.cost.atMines));
+  unitStock.wireM = r1(Math.max(0, unitStock.wireM - v.cost.wireM));
+
+  const created = [];
+  const stripWidthM = engineeringRules?.geometry?.mineStripWidthM ?? 12;
+
+  if (kind === "mines") {
+    for (const seg of rawSegs) {
+      const segCharges = Math.max(1, Math.round(v.cost.amount * (seg.lengthM / Math.max(1, totalLengthM))));
+      const placed = placeMinefield(eng, {
+        side,
+        mineType,
+        shape: "strip",
+        start: seg.start,
+        end: seg.end,
+        widthM: stripWidthM,
+        density,
+        charges: segCharges,
+        armed: false,
+      });
+      const liveMf = eng.minefields[eng.minefields.length - 1];
+      liveMf.placedByUnitId = unit.id ?? null;
+      liveMf.progress = 0;
+      liveMf.active = true;
+      liveMf.ready = false;
+      liveMf.armed = false;
+      liveMf.durationMin = v.durationMin;
+      liveMf.anchorPosition = anchorPosition;
+      liveMf.facingDeg = seg.facingDeg;
+      liveMf.lengthM = seg.lengthM;
+      liveMf.layout = layout;
+      liveMf.slot = seg.slot;
+      liveMf.distanceM = distanceM;
+      liveMf.pausedBySuppression = false;
+      liveMf.startedTurn = eng.turn;
+      liveMf.completedTurn = null;
+      created.push(clone(liveMf));
+      void placed;
+    }
+    log(eng, eng.turn, "squad_mines_started",
+      "Инженерное обеспечение: подразделение " + (unit.id ?? "—") + " приступило к установке "
+      + (mineType === "at" ? "ПТ" : "ПП") + " мин (" + (LAYOUT_LABEL_RU[layout] || layout)
+      + ", удаление " + Math.round(distanceM) + " м, время " + v.durationMin + " мин).",
+      { unitId: unit.id ?? null, kind, mineType, layout, distanceM, objectIds: created.map((o) => o.id) });
+  } else {
+    for (const seg of rawSegs) {
+      const ob = {
+        id: "obs_" + eng.nextId++,
+        side,
+        obstacleType: "wire",
+        line: [describeGrid(eng, seg.pStart), describeGrid(eng, seg.pEnd)],
+        facingDeg: seg.facingDeg,
+        lengthM: seg.lengthM,
+        placedByUnitId: unit.id ?? null,
+        progress: 0,
+        active: true,
+        ready: false,
+        durationMin: v.durationMin,
+        anchorPosition,
+        layout,
+        slot: seg.slot,
+        distanceM,
+        pausedBySuppression: false,
+        startedTurn: eng.turn,
+        completedTurn: null,
+        detectedBy: { zsu: side === "zsu", rf: side === "rf", [side]: true },
+      };
+      eng.obstacles.push(ob);
+      created.push(clone(ob));
+    }
+    log(eng, eng.turn, "squad_wire_started",
+      "Инженерное обеспечение: подразделение " + (unit.id ?? "—") + " приступило к установке проволочного заграждения ("
+      + (LAYOUT_LABEL_RU[layout] || layout) + ", удаление " + Math.round(distanceM) + " м, время " + v.durationMin + " мин).",
+      { unitId: unit.id ?? null, kind, layout, distanceM, objectIds: created.map((o) => o.id) });
+  }
+
+  return {
+    ok: true,
+    reason: null,
+    reasonRu: null,
+    objects: created,
+    stock: getEngineeringStock(unit),
+  };
+}
+
+/**
+ * buildEngineeringOrderPayload(request) → { type: "engineering", engineering: request, labelRu }
+ * Геометрия вычисляется в момент исполнения по текущей позиции и фронту отделения.
+ */
+export function buildEngineeringOrderPayload(request = {}) {
+  const geom = engineeringRules?.geometry || {};
+  const minD = geom.minDistanceM ?? 20;
+  const maxD = geom.maxDistanceM ?? 50;
+  const defD = geom.defaultDistanceM ?? 30;
+  const kind = request?.kind === "wire" ? "wire" : "mines";
+  const layout = SQUAD_OBSTACLE_LAYOUTS.includes(request?.layout) ? request.layout : "front";
+  const distanceM = Math.round(clamp(isNum(request?.distanceM) ? request.distanceM : defD, minD, maxD));
+  const normalized = kind === "mines"
+    ? { kind, layout, mineType: request?.mineType === "at" ? "at" : "ap", distanceM }
+    : { kind, layout, distanceM };
+  const titleRu = kind === "wire"
+    ? "Проволока"
+    : (normalized.mineType === "at" ? "Мины ПТ" : "Мины ПП");
+  const layoutRu = LAYOUT_LABEL_RU[layout] || layout;
+  const labelRu = titleRu + " (" + layoutRu + ", " + distanceM + " м)";
+  return {
+    type: "engineering",
+    engineering: normalized,
+    labelRu,
+  };
+}
+
+/**
+ * hasEngineeringWork(state) учитывает fortifications, minefields, breaches, obstacles.
+ * Принимает как полное состояние игры (state.engineering), так и engineering-состояние напрямую.
+ */
+export function hasEngineeringWork(state) {
+  const eng = resolveEngState(state);
+  if (!eng || typeof eng !== "object") return false;
+  return Boolean(
+    (Array.isArray(eng.fortifications) && eng.fortifications.length > 0) ||
+    (Array.isArray(eng.minefields) && eng.minefields.length > 0) ||
+    (Array.isArray(eng.breaches) && eng.breaches.length > 0) ||
+    (Array.isArray(eng.obstacles) && eng.obstacles.length > 0)
+  );
+}
+
+function advanceSingleObstacleItem(state, item, itemKind, unit, opts, turnDurationMin) {
+  const inst = engineeringRules?.installation || {};
+  const supHalt = inst.suppressionHaltThreshold ?? DIGGING_SUPPRESSION_HALT_THRESHOLD;
+  const abandonDistM = inst.abandonDistanceM ?? 25;
+  const engMult = inst.engineerSpeedMult ?? 1.6;
+  const fireMult = inst.underFireMult ?? 0.5;
+
+  if (unit && unit.alive === false) {
+    item.active = false;
+    item.pausedBySuppression = false;
+    log(state, state.turn, "obstacle_abandoned",
+      "Инженерное обеспечение: установка " + item.id + " прекращена — подразделение выведено из строя.",
+      { objectId: item.id, kind: itemKind, unitId: item.placedByUnitId });
+    return { id: item.id, kind: itemKind, unitId: item.placedByUnitId, progress: r1(item.progress ?? 0), ready: false, abandoned: true, delta: 0 };
+  }
+
+  if (unit) {
+    const upos = unitPosition(unit);
+    if (upos && item.anchorPosition) {
+      try {
+        const ug = toGrid(state, upos);
+        const ag = gp(item.anchorPosition);
+        const d = dist(ug, ag);
+        if (d > abandonDistM) {
+          item.active = false;
+          item.pausedBySuppression = false;
+          log(state, state.turn, "obstacle_abandoned",
+            "Инженерное обеспечение: подразделение " + (item.placedByUnitId ?? "—") + " покинуло позицию (" + Math.round(d) + " м) — установка " + item.id + " остановлена (прогресс " + Math.round(item.progress ?? 0) + "%).",
+            { objectId: item.id, kind: itemKind, unitId: item.placedByUnitId, distanceM: r1(d) });
+          return { id: item.id, kind: itemKind, unitId: item.placedByUnitId, progress: r1(item.progress ?? 0), ready: false, abandoned: true, delta: 0 };
+        }
+      } catch { /* позиция не разобрана */ }
+    }
+  }
+
+  const underFire = unitUnderFireOf(unit, opts);
+  const suppression = unitSuppressionOf(unit, opts);
+  if (suppression >= supHalt) {
+    item.pausedBySuppression = true;
+    log(state, state.turn, "obstacle_paused_suppression",
+      "Инженерное обеспечение: подразделение " + (item.placedByUnitId ?? "—") + " прижато подавлением (" + Math.round(suppression) + ") — установка " + item.id + " приостановлена.",
+      { objectId: item.id, kind: itemKind, unitId: item.placedByUnitId, suppression: r1(suppression) });
+    return {
+      id: item.id,
+      kind: itemKind,
+      unitId: item.placedByUnitId,
+      progress: r1(item.progress ?? 0),
+      ready: false,
+      paused: true,
+      pauseReason: "heavy_suppression",
+      delta: 0,
+      underFire,
+      suppression: r1(suppression),
+    };
+  }
+
+  item.pausedBySuppression = false;
+  const durationMin = isNum(item.durationMin) && item.durationMin > 0 ? item.durationMin : turnDurationMin;
+  let mult = 1;
+  if (isEngineerUnit(unit) || (opts.engineerSupport && item.placedByUnitId && opts.engineerSupport === item.placedByUnitId)) {
+    mult *= engMult;
+  }
+  if (underFire) mult *= fireMult;
+  if (suppression > 0) {
+    const supFactor = clamp(1 - (suppression / supHalt) * 0.65, 0.2, 1);
+    mult *= supFactor;
+  }
+
+  const baseDelta = (turnDurationMin / durationMin) * 100;
+  const prev = isNum(item.progress) ? item.progress : 0;
+  item.progress = r1(clamp(prev + baseDelta * mult, 0, 100));
+  const delta = r1(item.progress - prev);
+  const completed = item.progress >= 100;
+  if (completed) {
+    item.progress = 100;
+    item.active = false;
+    item.ready = true;
+    item.completedTurn = state.turn;
+    if (itemKind === "mines") item.armed = true;
+    log(state, state.turn, "obstacle_completed",
+      "Инженерное обеспечение: установка " + (itemKind === "wire" ? "проволочного заграждения " : "минного поля ") + item.id + " завершена.",
+      { objectId: item.id, kind: itemKind, unitId: item.placedByUnitId });
+  }
+  return {
+    id: item.id,
+    kind: itemKind,
+    unitId: item.placedByUnitId,
+    progress: item.progress,
+    ready: Boolean(item.ready),
+    armed: itemKind === "mines" ? Boolean(item.armed) : undefined,
+    completed,
+    paused: false,
+    delta,
+    underFire,
+    suppression: r1(suppression),
+  };
+}
+
+/** Один ход установки активных заграждений (проволоки и устанавливаемых минных полос). */
+export function advanceObstacles(state, units = [], opts = {}) {
+  const eng = resolveEngState(state);
+  if (!eng || typeof eng !== "object") return [];
+  const events = [];
+  const byId = new Map();
+  for (const u of units || []) if (u && u.id !== undefined) byId.set(u.id, u);
+  const turnDurationMin = isNum(opts.turnDurationMin) && opts.turnDurationMin > 0
+    ? opts.turnDurationMin
+    : (engineeringRules?.turnDefaults?.turnDurationMin ?? 10);
+
+  for (const ob of eng.obstacles || []) {
+    if (!ob || !ob.active || ob.ready) continue;
+    const unit = ob.placedByUnitId !== null && ob.placedByUnitId !== undefined ? byId.get(ob.placedByUnitId) : null;
+    events.push(advanceSingleObstacleItem(eng, ob, "wire", unit, opts, turnDurationMin));
+  }
+  for (const mf of eng.minefields || []) {
+    if (!mf || !mf.active || mf.ready) continue;
+    const unit = mf.placedByUnitId !== null && mf.placedByUnitId !== undefined ? byId.get(mf.placedByUnitId) : null;
+    events.push(advanceSingleObstacleItem(eng, mf, "mines", unit, opts, turnDurationMin));
+  }
+  return events;
+}
+
+/**
+ * evaluateObstacleTransit(state, unit, from, to) → { crossed, speedMult, delayMin, obstacleIds }
+ * Проверяет пересечение отрезка движения from → to с готовыми проволочными заграждениями.
+ */
+export function evaluateObstacleTransit(state, unit, from, to) {
+  const none = { crossed: false, speedMult: 1, delayMin: 0, obstacleIds: [] };
+  const eng = resolveEngState(state);
+  if (!eng || !Array.isArray(eng.obstacles) || eng.obstacles.length === 0) return none;
+  if (!from || !to) return none;
+
+  const frameState = makeReadOnlyFrameState(eng, from);
+  let a, b;
+  try {
+    a = toGrid(frameState, from);
+    b = toGrid(frameState, to);
+  } catch {
+    return none;
+  }
+
+  const halfW = engineeringRules?.geometry?.wireCorridorHalfWidthM ?? 4;
+  const wt = engineeringRules?.wireTransit || {};
+  const vehicle = isVehicleUnit(unit);
+  const engineer = isEngineerUnit(unit);
+  const profile = vehicle ? (wt.vehicle || { speedMult: 0.85, delayMin: 1 })
+    : engineer ? (wt.engineer || { speedMult: 0.65, delayMin: 2 })
+    : (wt.infantry || { speedMult: 0.35, delayMin: 4 });
+  const minSpeedMult = isNum(wt.minSpeedMult) ? wt.minSpeedMult : 0.2;
+  const side = unit?.side ?? null;
+
+  const obstacleIds = [];
+  let speedMult = 1;
+  let delayMin = 0;
+
+  for (const ob of eng.obstacles) {
+    if (!ob || ob.obstacleType !== "wire") continue;
+    if (ob.ready === false) continue;
+    if (!Array.isArray(ob.line) || ob.line.length < 2) continue;
+
+    let hit = false;
+    for (let i = 0; i < ob.line.length - 1; i++) {
+      const p0 = ob.line[i];
+      const p1 = ob.line[i + 1];
+      const g0 = isNum(p0?.easting) && isNum(p0?.northing) ? gp(p0) : toGrid(frameState, p0);
+      const g1 = isNum(p1?.easting) && isNum(p1?.northing) ? gp(p1) : toGrid(frameState, p1);
+      if (segmentSegmentDistance(a, b, g0, g1) <= halfW) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) continue;
+    obstacleIds.push(ob.id);
+    if (side && ob.detectedBy && typeof ob.detectedBy === "object") {
+      ob.detectedBy[side] = true;
+    }
+    speedMult = Math.max(minSpeedMult, r3(speedMult * profile.speedMult));
+    delayMin = r1(delayMin + profile.delayMin);
+  }
+
+  if (!obstacleIds.length) return none;
+  return {
+    crossed: true,
+    speedMult,
+    delayMin,
+    obstacleIds,
+  };
+}
+
 /**
  * stepEngineeringTurn(state, context = {})
- * context: { units, movements: [{ unit | unitId, from, to, ...opts }], rng, turn, season }
- * Ход: отрывка, проделывание проходов, проверка перемещений на минные поля.
+ * context: { units, movements: [{ unit | unitId, from, to, ...opts }], rng, turn, season, turnDurationMin }
+ * Ход: отрывка, установка заграждений, проделывание проходов, проверка перемещений на минные поля и проволоку.
  */
 export function stepEngineeringTurn(state, context = {}) {
-  const holder = rngFor(state, context.rng);
-  const logStart = state.logEntries.length;
-  state.turn = isNum(context.turn) ? context.turn : state.turn + 1;
-  if (context.season) state.season = context.season;
+  const eng = resolveEngState(state);
+  const holder = rngFor(eng, context.rng);
+  const logStart = eng.logEntries.length;
+  eng.turn = isNum(context.turn) ? context.turn : eng.turn + 1;
+  if (context.season) eng.season = context.season;
   const units = context.units || [];
-  const digging = advanceDigging(state, units, context);
-  const breaching = advanceBreaching(state, context);
+  const digging = advanceDigging(eng, units, context);
+  const obstacles = advanceObstacles(eng, units, context);
+  const breaching = advanceBreaching(eng, context);
   const transits = [];
+  const obstacleTransits = [];
   for (const mv of context.movements || []) {
     const unit = mv.unit ?? units.find((u) => u && u.id === mv.unitId) ?? null;
     if (!unit) continue;
     const from = mv.from ?? unitPosition(unit);
     const to = mv.to;
     if (!from || !to) continue;
-    transits.push(evaluateMinefieldTransit(state, unit, from, to, { ...mv, rng: holder.rng, turn: state.turn }));
+    transits.push(evaluateMinefieldTransit(eng, unit, from, to, { ...mv, rng: holder.rng, turn: eng.turn }));
+    const ot = evaluateObstacleTransit(eng, unit, from, to);
+    if (ot.crossed) obstacleTransits.push({ unitId: unit.id ?? null, ...ot });
   }
-  saveRng(state, holder);
-  return { turn: state.turn, digging, breaching, transits, logEntries: clone(state.logEntries.slice(logStart)) };
+  saveRng(eng, holder);
+  return {
+    turn: eng.turn,
+    digging,
+    obstacles,
+    breaching,
+    transits,
+    obstacleTransits,
+    logEntries: clone(eng.logEntries.slice(logStart)),
+  };
 }
 
-/** Сводка инженерной обстановки для стороны (скрывает необнаруженные чужие поля). */
+/** Сводка инженерной обстановки для стороны (скрывает необнаруженные чужие поля и заграждения). */
 export function getEngineeringView(state, side, fogEnabled = true) {
-  const minefields = state.minefields.filter((mf) => !fogEnabled || !side || mf.detectedBy[side]).map(clone);
-  return { turn: state.turn, fortifications: clone(state.fortifications), minefields, breaches: clone(state.breaches) };
+  const eng = resolveEngState(state);
+  if (!eng || typeof eng !== "object") {
+    return { turn: 0, fortifications: [], minefields: [], breaches: [], obstacles: [] };
+  }
+  const minefields = (eng.minefields || [])
+    .filter((mf) => !fogEnabled || !side || mf.detectedBy?.[side])
+    .map(clone);
+  const obstacles = (eng.obstacles || [])
+    .filter((ob) => !fogEnabled || !side || !ob.detectedBy || ob.detectedBy[side] || ob.side === side)
+    .map(clone);
+  return {
+    turn: eng.turn ?? 0,
+    fortifications: clone(eng.fortifications || []),
+    minefields,
+    breaches: clone(eng.breaches || []),
+    obstacles,
+  };
 }
