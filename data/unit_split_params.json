@@ -1,0 +1,5 @@
+{
+  "schema": "frago-unit-split-params-v1",
+  "mergeMaxDistanceM": 50,
+  "noteRu": "Максимальное расстояние между выделенной группой и её отрядом для слияния, м."
+}

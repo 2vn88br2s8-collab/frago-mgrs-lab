@@ -122,6 +122,7 @@ const specialists = [
   { name: "battle_terrain_restore_ui", file: "./battle_terrain_restore_ui.test.mjs" },
   { name: "weather_ui", file: "./weather_ui.test.mjs" },
   { name: "terrain_areas_ui", file: "./terrain_areas_ui.test.mjs" },
+  { name: "unit_split_ui", file: "./unit_split_ui.test.mjs" },
   { name: "sandbox_auto_spread", file: "./sandbox_auto_spread.test.mjs" },
   { name: "sandbox_autosave_idb", file: "./sandbox_autosave_idb.test.mjs" },
   { name: "sandbox_deployment_norms", file: "./sandbox_deployment_norms.test.mjs" },
