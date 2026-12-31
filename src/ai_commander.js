@@ -36,6 +36,7 @@ import {
 } from "./victory.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
+import AI_TASK_RULES from "../data/ai_task_rules.json" with { type: "json" };
 import { submitFireMission, previewFireMission, knownContactsForSide, normalizeFireSide } from "./fire_mission_api.js";
 
 export const AI_COMMANDER_VERSION = "1.0.0";
@@ -879,11 +880,417 @@ function sectorFacing(from, to, labelRu) {
   return { azimuthDeg: r1(az), widthDeg: AI_DOCTRINE.defensiveSectorWidthDeg, labelRu: labelRu ?? "сектор обороны" };
 }
 
+
+// ------------------------------------------------------------------ задача стороны в режиме «Полигон»
+
+function taskAreaOf(state, side, task, view) {
+  const defR = AI_TASK_RULES.defaultAreaRadiusM ?? 300;
+  const fromTask = task?.area && typeof task.area === "object" ? posOf(task.area.center ?? task.area) : null;
+  if (fromTask) {
+    return {
+      id: task.area.id ?? task.areaId ?? "task_area",
+      name: task.area.name ?? task.area.nameRu ?? "район задачи",
+      center: fromTask,
+      radiusM: typeof task.area.radiusM === "number" && task.area.radiusM > 0 ? task.area.radiusM : defR,
+    };
+  }
+  const pools = [];
+  const st = state?.sideTasks?.[side];
+  if (st?.area) pools.push(st.area);
+  if (Array.isArray(state?.sandboxVictory?.areas)) pools.push(...state.sandboxVictory.areas);
+  if (task?.areaId) {
+    for (const a of pools) if (a && String(a.id) === String(task.areaId) && posOf(a.center ?? a)) {
+      return { id: a.id, name: a.name ?? a.nameRu ?? "район задачи", center: posOf(a.center ?? a), radiusM: a.radiusM ?? defR };
+    }
+  }
+  for (const a of pools) {
+    const c = a && posOf(a.center ?? a);
+    if (c) return { id: a.id ?? "task_area", name: a.name ?? a.nameRu ?? "район задачи", center: c, radiusM: a.radiusM ?? defR };
+  }
+  if (view.ao?.center) {
+    const cap = AI_TASK_RULES.aoFallbackRadiusM ?? 400;
+    return { id: "ao", name: "центр района операции", center: view.ao.center, radiusM: Math.min(cap, view.ao.radiusM ?? cap) };
+  }
+  const own = view.friendlyUnits.filter((u) => u.position);
+  const c = centroid(own);
+  if (c) return { id: "own_positions", name: "свои позиции", center: c, radiusM: defR };
+  return null;
+}
+
+function pointInRing(p, ring) {
+  if (!p || !Array.isArray(ring) || ring.length < 3) return false;
+  const pts = ring.map(posOf).filter(Boolean);
+  if (pts.length < 3) return false;
+  // локальная проверка в метрах относительно первой вершины
+  const loc = (q) => {
+    const d = dist(pts[0], q);
+    const az = azimuthDeg(pts[0], q) * Math.PI / 180;
+    return { x: Math.sin(az) * d, y: Math.cos(az) * d };
+  };
+  const P = loc(p);
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = loc(pts[i]);
+    const b = loc(pts[j]);
+    if ((a.y > P.y) !== (b.y > P.y) && P.x < ((b.x - a.x) * (P.y - a.y)) / ((b.y - a.y) || 1e-9) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+function slotBlocked(scene, p) {
+  if (!scene) return false;
+  for (const b of scene.buildings || []) if (pointInRing(p, b?.polygon ?? b?.points ?? b)) return true;
+  for (const w of scene.rivers || []) if (pointInRing(p, w?.polygon ?? w?.points ?? w)) return true;
+  return false;
+}
+
+/** Места, разнесённые по району: сетка, порядок — по углу от центра, затем по удалению. */
+function taskSlotPool(area, scene) {
+  const spacing = AI_TASK_RULES.slotSpacingM ?? 55;
+  const radius = Math.max(spacing, (area.radiusM ?? 300) * (AI_TASK_RULES.slotRadiusFraction ?? 0.8));
+  const cells = [];
+  const n = Math.ceil(radius / spacing);
+  for (let i = -n; i <= n; i++) {
+    for (let j = -n; j <= n; j++) {
+      const e = i * spacing;
+      const nn = j * spacing;
+      const d = Math.hypot(e, nn);
+      if (d <= radius) cells.push({ e, n: nn, d, ang: (Math.atan2(e, nn) * 180 / Math.PI + 360) % 360 });
+    }
+  }
+  // Разнос: сначала внешнее кольцо, затем внутренние, по углу.
+  cells.sort((a, b) => (Math.round(b.d / spacing) - Math.round(a.d / spacing)) || (a.ang - b.ang) || (a.e - b.e));
+  const out = [];
+  for (const c of cells) {
+    let p = offsetPoint(area.center, c.e, c.n);
+    if (slotBlocked(scene, p)) {
+      const nudge = AI_TASK_RULES.slotNudgeM ?? 20;
+      let alt = null;
+      for (const az of [0, 90, 180, 270]) {
+        const q = pointAlong(p, az, nudge);
+        if (!slotBlocked(scene, q) && dist(q, area.center) <= (area.radiusM ?? 300)) { alt = q; break; }
+      }
+      if (!alt) continue;
+      p = alt;
+    }
+    out.push(p);
+  }
+  if (!out.length) out.push(area.center);
+  return out;
+}
+
+function hashId(id) {
+  let h = 2166136261;
+  const s = String(id);
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+/**
+ * Устойчивое назначение мест: сохранённое на отряде место (unit.aiTaskSlot) сохраняется,
+ * остальные получают место по хэшу id с детерминированным разрешением коллизий.
+ */
+function assignTaskSlots(state, area, units, scene) {
+  const pool = taskSlotPool(area, scene);
+  const taken = new Set();
+  const result = new Map();
+  const rawById = new Map((state?.units || []).filter(Boolean).map((u) => [String(u.id), u]));
+  const pending = [];
+  for (const u of units) {
+    const saved = rawById.get(String(u.id))?.aiTaskSlot;
+    if (saved && String(saved.areaId) === String(area.id) && Number.isInteger(saved.index) && saved.index >= 0 && saved.index < pool.length && !taken.has(saved.index)) {
+      taken.add(saved.index);
+      result.set(u.id, { index: saved.index, point: pool[saved.index] });
+    } else pending.push(u);
+  }
+  for (const u of pending) {
+    let idx = hashId(u.id) % pool.length;
+    let guard = 0;
+    while (taken.has(idx) && guard < pool.length) { idx = (idx + 1) % pool.length; guard++; }
+    if (guard >= pool.length) {
+      // Мест меньше, чем отрядов: повтор внутри района со смещением, без выхода за границу.
+      const base = pool[hashId(u.id) % pool.length];
+      const k = Math.floor(pending.indexOf(u) / pool.length) + 1;
+      const toward = pointAlong(base, azimuthDeg(base, area.center), Math.min(AI_TASK_RULES.slotNudgeM ?? 20, dist(base, area.center)) * Math.min(1, k / 4));
+      result.set(u.id, { index: hashId(u.id) % pool.length, point: toward });
+      continue;
+    }
+    taken.add(idx);
+    result.set(u.id, { index: idx, point: pool[idx] });
+  }
+  return result;
+}
+
+function routeGoal(route) {
+  if (!route || typeof route !== "object") return null;
+  const w = Array.isArray(route.waypoints) && route.waypoints.length ? route.waypoints[route.waypoints.length - 1] : null;
+  const p = Array.isArray(route.points) && route.points.length ? route.points[route.points.length - 1] : null;
+  return posOf(w) ?? posOf(p);
+}
+
+function rawUnitOf(state, id) {
+  return (state?.units || []).find((u) => u && String(u.id) === String(id)) ?? null;
+}
+
+function rawRoleOf(state, unit) {
+  const raw = rawUnitOf(state, unit.id);
+  return String(raw?.structureRole ?? raw?.role ?? unit.role ?? "").toLowerCase();
+}
+
+function isSupportRole(role) {
+  const list = Array.isArray(AI_TASK_RULES.supportRoles) ? AI_TASK_RULES.supportRoles : [];
+  return list.some((r) => role === r || role.startsWith(r + "_")) || /штаб|мином|тыл|медиц|связ/.test(role);
+}
+
+/** Устойчивое направление тыла стороны: по сектору развёртывания, иначе от района к своим. */
+function taskRearBearing(state, unit, area, ownCentroid) {
+  const raw = rawUnitOf(state, unit.id);
+  const saved = raw?.aiTaskSlot;
+  if (saved && String(saved.areaId) === String(area.id) && Number.isFinite(saved.rearDeg)) return saved.rearDeg;
+  if (raw && Number.isFinite(raw.sectorBearingDeg)) return (raw.sectorBearingDeg + 180) % 360;
+  if (ownCentroid && dist(ownCentroid, area.center) > 30) return azimuthDeg(area.center, ownCentroid);
+  return null;
+}
+
+function clampInsideArea(p, area) {
+  const r = (area.radiusM ?? 300) * (AI_TASK_RULES.slotRadiusFraction ?? 0.8);
+  return dist(p, area.center) > r ? pointAlong(area.center, azimuthDeg(area.center, p), r) : p;
+}
+
+function taskWaypointRoute(goal, mode, turn, extra = {}) {
+  return {
+    waypoints: [{ lat: goal.lat, lon: goal.lon, mgrs: goal.mgrs }],
+    points: [],
+    nextIndex: 0,
+    maneuverMode: mode,
+    assignedTurn: turn,
+    source: "ai",
+    taskGoal: { lat: goal.lat, lon: goal.lon, mgrs: goal.mgrs },
+    ...extra,
+  };
+}
+
+/** Если прошлый маршрут к той же цели не получил пути, пробуем соседнюю точку (ограниченно). */
+function adjustUnreachable(state, unit, goal, area) {
+  const raw = rawUnitOf(state, unit.id);
+  const r = raw?.route;
+  if (!r || !r.taskGoal) return { goal, tries: 0 };
+  const prevGoal = posOf(r.taskGoal);
+  if (!prevGoal || dist(prevGoal, goal) > (AI_TASK_RULES.reuseRouteGoalM ?? 40) * 3) return { goal, tries: 0 };
+  // Путь строится в фазе движения, поэтому неудачей считается только маршрут прошлого хода.
+  const failed = (r.maneuverRoute === undefined || r.maneuverRoute === null) && Number.isFinite(r.assignedTurn) && r.assignedTurn < (state?.turn ?? 0);
+  const tries = Number.isInteger(r.taskRouteTries) ? r.taskRouteTries : 0;
+  if (!failed || tries >= (AI_TASK_RULES.unreachableRetryLimit ?? 4)) return { goal, tries };
+  const off = (AI_TASK_RULES.unreachableOffsetM ?? 30) * (tries + 1);
+  const az = [0, 90, 180, 270][tries % 4];
+  let p = pointAlong(goal, az, off);
+  if (area && dist(p, area.center) > (area.radiusM ?? 300)) p = pointAlong(goal, (az + 180) % 360, off);
+  return { goal: p, tries: tries + 1 };
+}
+
+function knownContacts(view) {
+  return view.detectedEnemies.filter((e) => e && e.position && e.id !== null && e.id !== undefined);
+}
+
+/** Цель огня: только контакты в пределах дальности, LOS проверяется только для них. */
+function knownFireTarget(view, unit) {
+  const maxR = unit.status?.maxRangeM ?? 0;
+  const inRange = knownContacts(view).filter((e) => dist(unit.position, e.position) <= maxR);
+  if (!inRange.length) return null;
+  const scored = inRange.map((e) => {
+    const d = dist(unit.position, e.position);
+    const los = losBetween(view, unit.position, e.position, e);
+    return { enemy: e, d, los, score: (los ? 1000 : 0) + (e.threat ?? 1) * 25 - d / 20 };
+  }).sort((a, b) => (b.score - a.score) || String(a.enemy.id).localeCompare(String(b.enemy.id)));
+  const fireable = scored.find((s) => s.los);
+  return fireable ? fireable.enemy : null;
+}
+
+function relevantContact(view, unit, area) {
+  const nearUnit = AI_TASK_RULES.contactNearUnitM ?? 700;
+  const nearArea = AI_TASK_RULES.contactNearAreaM ?? 400;
+  let best = null;
+  for (const e of knownContacts(view)) {
+    const d = dist(unit.position, e.position);
+    const da = area ? dist(e.position, area.center) : Infinity;
+    if (d <= nearUnit || (area && da <= (area.radiusM ?? 300) + nearArea)) {
+      if (!best || d < best.d) best = { e, d };
+    }
+  }
+  return best;
+}
+
+function defenseFacingPoint(state, g, view, unit, area, task) {
+  const known = knownContacts(view);
+  if (known.length) return nearestOf(unit.position, known).x.position;
+  const raw = rawUnitOf(state, unit.id);
+  const probe = AI_TASK_RULES.facingProbeM ?? 500;
+  if (raw && typeof raw.sectorBearingDeg === "number" && Number.isFinite(raw.sectorBearingDeg)) return pointAlong(unit.position, raw.sectorBearingDeg, probe);
+  const own = view.friendlyUnits.filter((u) => u.position);
+  const c = centroid(own);
+  if (c && dist(c, area.center) > 30) return pointAlong(area.center, azimuthDeg(c, area.center), probe);
+  const dep = task?.deploySide === "right" ? 90 : 270;
+  return pointAlong(area.center, dep, probe);
+}
+
+function planAiTaskTurn(state, g, options, task) {
+  const viewOpts = { ...(options || {}), useDefaultObjectives: false };
+  if ((viewOpts.ao === undefined || viewOpts.ao === null) && !state?.ao && state?.doctrineConfig?.ao) viewOpts.ao = state.doctrineConfig.ao;
+  const view = viewFor(state, g, viewOpts);
+  if (view.ao?.center && Array.isArray(view.objectives)) {
+    view.objectives = view.objectives.filter((o) => o.center && dist(o.center, view.ao.center) <= (view.ao.radiusM ?? Infinity));
+  }
+  const type = task.type === "defense" ? "defense" : "attack";
+  const area = taskAreaOf(state, g, task, view);
+  const units = [...view.friendlyUnits].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const slotMap = area ? assignTaskSlots(state, area, units.filter((u) => u.position), view.scene) : new Map();
+  const orders = [];
+  const arrive = AI_TASK_RULES.arriveSlotM ?? 35;
+  const reuseM = AI_TASK_RULES.reuseRouteGoalM ?? 40;
+  const ownCentroid = centroid(units.filter((u) => u.position));
+
+  for (const unit of units) {
+    if (!unit.position) continue;
+    const name = unit.name ?? unit.id;
+    const base = {
+      unitId: unit.id,
+      side: g,
+      tacticalAction: null,
+      maneuverMode: unit.maneuverMode ?? "contact",
+      fireTargetId: null,
+      route: null,
+      waypoints: [],
+      targetObjectiveId: area?.id ?? null,
+      sector: null,
+      role: "hold",
+      reason: "",
+      taskType: type,
+      taskSlot: null,
+    };
+    if (unit.status.readyCount <= 0) {
+      orders.push({ ...base, role: "incapable", reason: name + ": нет боеспособных бойцов — подразделение не получает задач." });
+      continue;
+    }
+    if (unit.status.shouldWithdraw) {
+      const threats = knownContacts(view);
+      const near = nearestOf(unit.position, threats);
+      const fb = fallbackPoint(view, unit, near?.x ?? null);
+      const existing = unit.route;
+      const goal = posOf(existing?.taskGoal) ?? routeGoal(existing);
+      let route;
+      if (existing && existing.maneuverMode === "withdraw" && goal && dist(goal, fb.point) <= reuseM * 3) route = deepClone(existing);
+      else route = taskWaypointRoute(fb.point, "withdraw", view.turn);
+      orders.push({ ...base, tacticalAction: "withdraw", maneuverMode: "withdraw", route, waypoints: route ? route.waypoints : [], role: "withdraw", reason: name + ": отход — " + unit.status.withdrawReasons.join(", ") + "." });
+      continue;
+    }
+    if (!area) {
+      orders.push({ ...base, tacticalAction: "defend", role: "overwatch", reason: name + ": район задачи не определён — наблюдение на месте." });
+      continue;
+    }
+    const assigned = slotMap.get(unit.id);
+    let slot = assigned?.point ?? area.center;
+    const support = isSupportRole(rawRoleOf(state, unit));
+    const rearDeg = support ? taskRearBearing(state, unit, area, ownCentroid) : null;
+    if (rearDeg !== null) {
+      slot = pointAlong(slot, rearDeg, AI_TASK_RULES.supportTrailM ?? 250);
+      if (type === "defense") slot = clampInsideArea(slot, area);
+    }
+    base.taskSlot = assigned ? { areaId: area.id, index: assigned.index, ...(rearDeg !== null ? { rearDeg: r1(rearDeg) } : {}) } : null;
+    const fire = knownFireTarget(view, unit);
+    const contact = relevantContact(view, unit, area);
+    const dSlot = dist(unit.position, slot);
+    const inside = dist(unit.position, area.center) <= (area.radiusM ?? 300);
+    const atSlot = dSlot <= arrive;
+
+    if (type === "defense" && inside && atSlot) {
+      const face = defenseFacingPoint(state, g, view, unit, area, task);
+      orders.push({
+        ...base,
+        tacticalAction: "defend",
+        maneuverMode: "contact",
+        fireTargetId: fire ? fire.id : null,
+        sector: sectorFacing(unit.position, face, "сектор обороны"),
+        role: "defend",
+        reason: name + ": обороняет район задачи «" + area.name + "» на своей позиции, сектор наружу " + Math.round(sectorFacing(unit.position, face).azimuthDeg) + "°" + (fire ? ", огонь по обнаруженной цели " + (fire.name ?? fire.id) : "") + ".",
+      });
+      continue;
+    }
+
+    if (type === "attack" && atSlot) {
+      orders.push({
+        ...base,
+        tacticalAction: fire ? "attack_by_fire" : "defend",
+        fireTargetId: fire ? fire.id : null,
+        role: fire ? "engage" : "occupy",
+        sector: sectorFacing(unit.position, fire ? fire.position : area.center, fire ? "сектор огня" : "сектор наблюдения"),
+        reason: name + (fire ? ": удерживает район задачи и ведёт огонь по обнаруженной цели " + (fire.name ?? fire.id) : ": занял место в районе задачи «" + area.name + "»") + ".",
+      });
+      continue;
+    }
+
+    let mode;
+    if (type === "attack") {
+      if (fire) mode = AI_TASK_RULES.attackAssaultMode ?? "assault";
+      else if (contact) mode = AI_TASK_RULES.attackContactMode ?? "contact";
+      else mode = AI_TASK_RULES.attackAdvanceMode ?? "fast";
+      if (support) mode = AI_TASK_RULES.supportMoveMode ?? "fast";
+    } else {
+      mode = dist(unit.position, area.center) > (AI_TASK_RULES.defenseFarDistanceM ?? 800)
+        ? (AI_TASK_RULES.defenseFarMode ?? "fast")
+        : (AI_TASK_RULES.defenseMoveMode ?? "fast");
+    }
+    // Режим с остановкой при контакте не даёт дойти до своего места в районе.
+    if (MANEUVER_MODES[mode]?.haltOnContact && (contact || fire || (unit.detectedEnemyIds || []).length)) {
+      mode = type === "attack" && !support ? (AI_TASK_RULES.attackAssaultMode ?? "assault") : (AI_TASK_RULES.supportMoveMode ?? "fast");
+    }
+
+    const existing = unit.route;
+    const prevGoal = posOf(existing?.taskGoal) ?? routeGoal(existing);
+    let route;
+    let tries = 0;
+    if (existing && existing.taskGoal && prevGoal && dist(prevGoal, slot) <= reuseM && existing.maneuverRoute) {
+      route = deepClone(existing);
+    } else {
+      const adj = adjustUnreachable(state, unit, slot, support ? null : area);
+      tries = adj.tries;
+      if (existing && existing.taskGoal && prevGoal && dist(prevGoal, adj.goal) <= reuseM && !tries) route = deepClone(existing);
+      else route = taskWaypointRoute(adj.goal, mode, view.turn, tries ? { taskRouteTries: tries } : {});
+    }
+    const role = support ? "follow" : type === "attack" ? (contact ? "assault" : "advance") : "occupy";
+    orders.push({
+      ...base,
+      tacticalAction: type === "attack" && contact && !support ? "assault" : null,
+      maneuverMode: mode,
+      fireTargetId: fire ? fire.id : null,
+      route,
+      waypoints: route ? route.waypoints : [],
+      role,
+      reason: name + ": " + (support ? "следует за боевыми подразделениями" : type === "attack" ? (contact ? "сближение с обнаруженным противником с выходом" : "выдвижение") : "занятие позиции") + " к месту в районе задачи «" + area.name + "» (" + Math.round(dSlot) + " м)" + (fire ? ", огонь по обнаруженной цели " + (fire.name ?? fire.id) : contact ? ", известный контакт " + (contact.e.name ?? contact.e.id) : "") + ".",
+    });
+  }
+
+  return JSON.parse(JSON.stringify({
+    version: AI_COMMANDER_VERSION,
+    side: g,
+    turn: view.turn,
+    task: { type, areaId: area?.id ?? task.areaId ?? null },
+    viewSummary: {
+      friendlyCount: view.friendlyUnits.length,
+      detectedEnemyCount: view.detectedEnemies.length,
+      detectedEnemyIds: view.detectedEnemies.map((e) => e.id),
+      objectiveCount: view.objectives.length,
+    },
+    orders,
+  }));
+}
+
 /**
  * Планирует ход стороны side по честному представлению.
  */
 export function planAiTurn(state, side = "rf", options = {}) {
   const g = sideGroup(side) ?? side;
+  const task = options?.task && typeof options.task === "object" ? options.task : null;
+  if (task && (task.type === "attack" || task.type === "defense")) return planAiTaskTurn(state, g, options, task);
   const view = viewFor(state, g, options);
   const rng = options?.rng && typeof options.rng.next === "function" ? options.rng : createRng(seedFor(state, g, options));
   const orders = [];
@@ -1151,6 +1558,28 @@ function recomputeEta(state, unit) {
 /**
  * Применяет приказы ИИ только к подразделениям стороны side; подразделения игрока не изменяются.
  */
+function resolveContactTargetId(state, side, contactId) {
+  const bags = [];
+  const intel = state?.intel;
+  if (intel && typeof intel === "object") {
+    if (intel.contacts && typeof intel.contacts === "object") {
+      for (const k of Object.keys(intel.contacts)) if (sideGroup(k) === side) bags.push(intel.contacts[k]);
+    }
+    for (const k of Object.keys(intel)) if (sideGroup(k) === side) bags.push(intel[k]);
+  }
+  for (const bag of bags) {
+    const list = Array.isArray(bag) ? bag : bag && typeof bag === "object" ? (Array.isArray(bag.contacts) ? bag.contacts : Object.values(bag)) : [];
+    for (const c of list) {
+      if (!c || typeof c !== "object") continue;
+      if (String(c.contactId ?? "") === String(contactId) || String(c.id ?? "") === String(contactId)) {
+        const t = c.targetId ?? c.unitId ?? null;
+        if (t !== null && t !== undefined) return t;
+      }
+    }
+  }
+  return null;
+}
+
 export function applyAiOrders(state, planOrOrders, options = {}) {
   const plan = planOrOrders && !Array.isArray(planOrOrders) && typeof planOrOrders === "object" ? planOrOrders : null;
   const orders = Array.isArray(planOrOrders) ? planOrOrders : Array.isArray(plan?.orders) ? plan.orders : [];
@@ -1170,7 +1599,16 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
       skipped.push({ unitId: o.unitId, reason: "Подразделение не принадлежит стороне " + sideRu(side) + " — приказ ИИ отклонён." });
       continue;
     }
-    if (sideGroup(unit.side) === playerSide && isPlayerControllable(unit, playerSide)) {
+    const taskOrder = Boolean(plan?.task) || o.taskType !== undefined;
+    const unitSide = sideGroup(unit.side);
+    const controllers = state.controllers && typeof state.controllers === "object" ? state.controllers : null;
+    if (controllers) {
+      // При state.controllers сторона под ИИ определяется только им (как в движке), playerSide не учитывается.
+      if (controllers[unitSide] !== "ai") {
+        skipped.push({ unitId: o.unitId, reason: "Сторона " + sideRu(unitSide) + " не под управлением ИИ (controllers) — приказ ИИ отклонён." });
+        continue;
+      }
+    } else if (unitSide === playerSide && isPlayerControllable(unit, playerSide)) {
       skipped.push({ unitId: o.unitId, reason: "Подразделение игрока — ИИ не управляет подразделениями игрока." });
       continue;
     }
@@ -1179,21 +1617,45 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
       skipped.push({ unitId: o.unitId, reason: "Неизвестный режим манёвра: " + o.maneuverMode });
       continue;
     }
-    if (o.fireTargetId !== undefined && o.fireTargetId !== null) {
-      const t = state.units.find((u) => u && u.id === o.fireTargetId);
-      if (!t || sideGroup(t.side) === sideGroup(unit.side)) {
+    let fireTargetId = o.fireTargetId;
+    if (fireTargetId !== undefined && fireTargetId !== null) {
+      let t = state.units.find((u) => u && u.id === fireTargetId);
+      if (!t && taskOrder) {
+        const resolved = resolveContactTargetId(state, side, fireTargetId);
+        t = resolved ? state.units.find((u) => u && u.id === resolved) : null;
+        if (t) fireTargetId = resolved;
+        else {
+          fireTargetId = null;
+          t = null;
+        }
+      }
+      if (fireTargetId !== null && (!t || sideGroup(t.side) === sideGroup(unit.side))) {
         skipped.push({ unitId: o.unitId, reason: "Недопустимая цель огня." });
         continue;
       }
     }
     if (o.maneuverMode) unit.maneuverMode = o.maneuverMode;
     if (o.tacticalAction !== undefined) unit.tacticalAction = o.tacticalAction;
-    if (o.fireTargetId !== undefined) unit.fireTargetId = o.fireTargetId;
+    if (o.fireTargetId !== undefined) unit.fireTargetId = fireTargetId;
     if (o.sector !== undefined) unit.sector = o.sector ? deepClone(o.sector) : null;
     if (o.targetObjectiveId !== undefined) unit.targetObjectiveId = o.targetObjectiveId;
     const wantsRoute = (o.route !== undefined && o.route !== null) || (Array.isArray(o.waypoints) && o.waypoints.length > 0);
     if (wantsRoute) {
-      const route = normalizeRouteForUnit(state, unit, o, view);
+      let route;
+      if (taskOrder && o.route && typeof o.route === "object" && !Array.isArray(o.route) && o.route.taskGoal) {
+        route = deepClone(o.route);
+        if (!Array.isArray(route.waypoints) || !route.waypoints.length) route.waypoints = [deepClone(route.taskGoal)];
+        route.waypoints = route.waypoints.map((p) => posOf(p)).filter(Boolean);
+        route.maneuverMode = o.maneuverMode ?? route.maneuverMode ?? unit.maneuverMode;
+        if (route.maneuverRoute && route.maneuverRoute.mode && route.maneuverRoute.mode !== route.maneuverMode) {
+          // Путь тот же, меняется только режим движения по нему.
+          route.maneuverRoute.mode = route.maneuverMode;
+        }
+        if (!route.maneuverRoute) {
+          route.points = Array.isArray(route.points) ? route.points : [];
+          route.waypointsReached = 0;
+        }
+      } else route = normalizeRouteForUnit(state, unit, o, view);
       if (route) {
         unit.route = route;
         recomputeEta(state, unit);
@@ -1206,6 +1668,7 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
         unit.etaTurns = 0;
       }
     }
+    if (taskOrder && o.taskSlot && Number.isInteger(o.taskSlot.index)) unit.aiTaskSlot = { areaId: o.taskSlot.areaId ?? null, index: o.taskSlot.index, ...(Number.isFinite(o.taskSlot.rearDeg) ? { rearDeg: o.taskSlot.rearDeg } : {}) };
     unit.order = {
       maneuverMode: unit.maneuverMode,
       tacticalAction: unit.tacticalAction ?? null,
