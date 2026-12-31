@@ -1,0 +1,120 @@
+// ui/battle_terrain_ui.js — компактный статус предзагрузки рельефа и дорог района боя «Полигона».
+
+export const TERRAIN_STATE_RU = Object.freeze({
+  loading: "загрузка",
+  loaded: "загружено",
+  cache: "из кэша",
+  fallback: "запасной вариант",
+});
+
+export const TERRAIN_OFFLINE_NOTE_RU = "Офлайн: используется встроенный рельеф";
+
+export function terrainLayerState(layer, loading) {
+  if (loading || !layer) return "loading";
+  if (layer.source === "online_network") return "loaded";
+  if (layer.source === "online_cache") return "cache";
+  return "fallback";
+}
+
+export function formatBytesRu(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return Math.round(bytes) + " Б";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10240 ? 1 : 0).replace(".", ",") + " КБ";
+  return (bytes / (1024 * 1024)).toFixed(1).replace(".", ",") + " МБ";
+}
+
+function pluralRu(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
+}
+
+export function terrainLayerSizeRu(kind, layer) {
+  if (!layer) return "";
+  const parts = [];
+  const bytes = formatBytesRu(Number(layer.bytesFetched));
+  if (bytes) parts.push(bytes);
+  if (kind === "relief") {
+    const g = layer.grid;
+    if (g && Number.isFinite(g.cols) && Number.isFinite(g.rows)) {
+      const n = g.cols * g.rows;
+      parts.push(n + " " + pluralRu(n, "точка", "точки", "точек"));
+    }
+  } else {
+    const segs = Array.isArray(layer.roadSegments) ? layer.roadSegments.length : 0;
+    parts.push(segs + " " + pluralRu(segs, "сегмент", "сегмента", "сегментов"));
+  }
+  return parts.join(" · ");
+}
+
+const REASON_RU = Object.freeze({
+  offline: "нет сети",
+  aborted: "отменено",
+  network_error: "ошибка загрузки",
+  byte_cap_exceeded: "превышен объём",
+  no_cors_keyless_dem_crop_endpoint: "источник рельефа не подключён",
+});
+
+export function createBattleTerrainStatusUI(doc = document) {
+  const root = doc.createElement("section");
+  root.className = "bt-status";
+  root.id = "ttBattleTerrainStatus";
+  root.hidden = true;
+  root.setAttribute("role", "status");
+  root.setAttribute("aria-live", "polite");
+  root.setAttribute("aria-label", "Загрузка рельефа и дорог района боя");
+  root.innerHTML = `
+    <div class="bt-status-head">
+      <span class="bt-status-title">Рельеф района боя</span>
+      <button type="button" class="bt-status-cancel" data-bt="cancel">Отмена</button>
+    </div>
+    <div class="bt-status-row" data-bt-row="relief">
+      <span class="bt-status-name">Рельеф</span>
+      <span class="bt-status-state" data-bt="relief-state"></span>
+      <span class="bt-status-size" data-bt="relief-size"></span>
+      <span class="bt-status-label" data-bt="relief-label"></span>
+    </div>
+    <div class="bt-status-row" data-bt-row="roads">
+      <span class="bt-status-name">Дороги</span>
+      <span class="bt-status-state" data-bt="roads-state"></span>
+      <span class="bt-status-size" data-bt="roads-size"></span>
+      <span class="bt-status-label" data-bt="roads-label"></span>
+    </div>
+    <div class="bt-status-note" data-bt="note" hidden></div>`;
+  doc.body.appendChild(root);
+  let onCancel = () => {};
+  root.querySelector('[data-bt="cancel"]').addEventListener("click", () => onCancel());
+
+  function setRow(kind, layer, loading) {
+    const st = terrainLayerState(layer, loading);
+    const row = root.querySelector('[data-bt-row="' + kind + '"]');
+    row.setAttribute("data-bt-state", st);
+    root.querySelector('[data-bt="' + kind + '-state"]').textContent = TERRAIN_STATE_RU[st];
+    root.querySelector('[data-bt="' + kind + '-size"]').textContent = loading ? "" : terrainLayerSizeRu(kind, layer);
+    const label = !loading && layer && typeof layer.labelRu === "string" ? layer.labelRu : "";
+    const reason = !loading && layer && layer.fallbackReason ? REASON_RU[layer.fallbackReason] || "" : "";
+    root.querySelector('[data-bt="' + kind + '-label"]').textContent = [label, reason && !label.includes(reason) ? reason : ""].filter(Boolean).join(" · ");
+  }
+
+  return {
+    root,
+    setOnCancel(fn) { onCancel = typeof fn === "function" ? fn : () => {}; },
+    update(model) {
+      if (!model || !model.visible) {
+        root.hidden = true;
+        return;
+      }
+      root.hidden = false;
+      const loading = model.phase === "loading";
+      root.setAttribute("data-bt-phase", loading ? "loading" : "done");
+      setRow("relief", model.loaded && model.loaded.relief, loading);
+      setRow("roads", model.loaded && model.loaded.roads, loading);
+      root.querySelector('[data-bt="cancel"]').hidden = !loading;
+      const note = root.querySelector('[data-bt="note"]');
+      note.textContent = model.noteRu || "";
+      note.hidden = !model.noteRu;
+    },
+    hide() { root.hidden = true; },
+  };
+}

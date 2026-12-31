@@ -58,6 +58,7 @@ import {
   getUnitCombatStatus,
   buildTurnSummary,
   setMarchContactReaction,
+  attachBattleTerrain,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -125,7 +126,10 @@ import {
   commitDeployment,
   validateContactAxis,
   DEFAULT_TERRAIN_COVERAGE_BOUNDS,
+  getSandboxReliefRequest,
 } from "../src/sandbox_deployment.js";
+import { loadBattleTerrain, deserializeBattleTerrain } from "../src/battle_terrain_online.js";
+import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU } from "./battle_terrain_ui.js";
 import { getAttackerObjectives } from "../src/quick_battle.js";
 import { getVictoryStatusForSide } from "../src/victory.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
@@ -3653,6 +3657,8 @@ export function initMgrsHud() {
     renderVictoryBanner();
     syncRound2MapOverlays();
     syncPoligonObjectiveOverlay();
+    syncBattleRoadsOverlay();
+    syncDeploymentStartGate();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
     scheduleChainControlsUpdate();
@@ -4776,8 +4782,143 @@ export function initMgrsHud() {
   let deploymentSide = "zsu";
   let deploymentUi = null;
 
+
+  // ------------------------------------------------------------------ Предзагрузка рельефа и дорог района боя
+  const battleTerrainPreload = {
+    phase: "idle", // idle | loading | done
+    controller: null,
+    loaded: null,
+    offline: false,
+    cancelled: false,
+    noteRu: "",
+    token: 0,
+  };
+  let battleTerrainStatusUi = null;
+
+  function ensureBattleTerrainStatusUi() {
+    if (!battleTerrainStatusUi && typeof document !== "undefined") {
+      battleTerrainStatusUi = createBattleTerrainStatusUI(document);
+      battleTerrainStatusUi.setOnCancel(() => cancelBattleTerrainPreload());
+    }
+    return battleTerrainStatusUi;
+  }
+
+  function syncBattleTerrainStatus() {
+    const ui = ensureBattleTerrainStatusUi();
+    if (!ui) return;
+    const visible = battleTerrainPreload.phase !== "idle" && Boolean(deploymentPhase);
+    ui.update({
+      visible,
+      phase: battleTerrainPreload.phase,
+      loaded: battleTerrainPreload.loaded,
+      noteRu: battleTerrainPreload.noteRu,
+    });
+    syncDeploymentStartGate();
+  }
+
+  function syncDeploymentStartGate() {
+    if (typeof document === "undefined") return;
+    const waiting = Boolean(deploymentPhase) && battleTerrainPreload.phase === "loading";
+    for (const sel of ['[data-dep="start"]', '[data-dep="start-mini"]']) {
+      const btn = document.querySelector(sel);
+      if (!btn) continue;
+      btn.disabled = waiting;
+      btn.setAttribute("aria-disabled", String(waiting));
+      btn.classList.toggle("dep-start-waiting", waiting);
+      const text = waiting ? "Ждём рельеф…" : "Начать бой";
+      if (btn.textContent !== text) btn.textContent = text;
+    }
+  }
+
+  function battleTerrainRoadsOf(loaded) {
+    if (!loaded) return null;
+    if (loaded.roads && Array.isArray(loaded.roads.roadSegments)) return loaded.roads.roadSegments;
+    return null;
+  }
+
+  function syncBattleRoadsOverlay() {
+    if (typeof mapLayer.setBattleRoadsOverlay !== "function") return;
+    let segments = null;
+    if (deploymentPhase) {
+      segments = battleTerrainRoadsOf(battleTerrainPreload.loaded);
+    } else if (state && state.mode === "poligon" && state.terrainSnapshot) {
+      try {
+        segments = battleTerrainRoadsOf(deserializeBattleTerrain(state.terrainSnapshot));
+      } catch (_) {
+        segments = null;
+      }
+    }
+    mapLayer.setBattleRoadsOverlay(segments && segments.length ? segments : null);
+  }
+
+  function resetBattleTerrainPreload() {
+    if (battleTerrainPreload.controller) {
+      try { battleTerrainPreload.controller.abort(); } catch (_) { /* уже завершено */ }
+    }
+    battleTerrainPreload.token += 1;
+    battleTerrainPreload.phase = "idle";
+    battleTerrainPreload.controller = null;
+    battleTerrainPreload.loaded = null;
+    battleTerrainPreload.offline = false;
+    battleTerrainPreload.cancelled = false;
+    battleTerrainPreload.noteRu = "";
+  }
+
+  function startBattleTerrainPreload(scenario) {
+    resetBattleTerrainPreload();
+    const token = battleTerrainPreload.token;
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    battleTerrainPreload.offline = offline;
+    battleTerrainPreload.phase = "loading";
+    battleTerrainPreload.noteRu = offline ? TERRAIN_OFFLINE_NOTE_RU : "";
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    battleTerrainPreload.controller = controller;
+    syncBattleTerrainStatus();
+    let request = null;
+    try {
+      request = getSandboxReliefRequest(scenario);
+    } catch (_) {
+      request = null;
+    }
+    const finish = (loaded, noteRu) => {
+      if (token !== battleTerrainPreload.token) return;
+      battleTerrainPreload.phase = "done";
+      battleTerrainPreload.loaded = loaded || null;
+      battleTerrainPreload.controller = null;
+      if (noteRu) battleTerrainPreload.noteRu = noteRu;
+      syncBattleTerrainStatus();
+      syncBattleRoadsOverlay();
+      if (typeof mapLayer.render === "function") mapLayer.render(state);
+    };
+    if (!request) {
+      finish(null, "Рельеф района боя недоступен: используется встроенный рельеф");
+      return;
+    }
+    Promise.resolve()
+      .then(() => loadBattleTerrain(request, { offline, signal: controller ? controller.signal : undefined }))
+      .then((loaded) => {
+        let note = offline ? TERRAIN_OFFLINE_NOTE_RU : "";
+        if (battleTerrainPreload.cancelled && token === battleTerrainPreload.token) {
+          note = "Загрузка отменена: используется запасной вариант";
+        }
+        finish(loaded, note);
+      })
+      .catch(() => {
+        // Ошибка не блокирует бой: запасной вариант — встроенный рельеф.
+        finish(null, battleTerrainPreload.cancelled ? "Загрузка отменена: используется запасной вариант" : "Ошибка загрузки: используется встроенный рельеф");
+      });
+  }
+
+  function cancelBattleTerrainPreload() {
+    if (battleTerrainPreload.phase !== "loading" || !battleTerrainPreload.controller) return;
+    battleTerrainPreload.cancelled = true;
+    try { battleTerrainPreload.controller.abort(); } catch (_) { /* уже завершено */ }
+  }
+
   function closePoligonDeployment() {
     deploymentPhase = null;
+    if (battleTerrainPreload.phase === "loading") resetBattleTerrainPreload();
+    if (battleTerrainStatusUi) battleTerrainStatusUi.hide();
     if (typeof document !== "undefined" && document.body) {
       document.body.classList.remove("deployment-active");
     }
@@ -4904,9 +5045,11 @@ export function initMgrsHud() {
 
   function commitPoligonDeployment() {
     if (!deploymentPhase) return null;
+    if (battleTerrainPreload.phase === "loading") return null;
+    const terrainLoaded = battleTerrainPreload.loaded;
     const { scenario: committed } = commitDeployment(deploymentPhase);
     closePoligonDeployment();
-    return commitPoligonBattleState(committed);
+    return commitPoligonBattleState(committed, terrainLoaded);
   }
 
   function openPoligonDeployment(built) {
@@ -5180,7 +5323,9 @@ export function initMgrsHud() {
     closeContactAxisStep();
     const built = buildSandboxScenarioWithPersonnel(setup);
     if (!built || !Array.isArray(built.units)) return null;
-    return openPoligonDeployment(built);
+    const opened = openPoligonDeployment(built);
+    startBattleTerrainPreload(built);
+    return opened;
   }
 
   function openContactAxisStep(setup, built) {
@@ -5267,7 +5412,7 @@ export function initMgrsHud() {
     return commitPoligonBattleState(built);
   }
 
-  function commitPoligonBattleState(built) {
+  function commitPoligonBattleState(built, battleTerrain = null) {
     const next = buildPoligonLiveState(built);
     for (const k of Object.keys(state)) {
       if (k === "rng") continue;
@@ -5275,6 +5420,10 @@ export function initMgrsHud() {
     }
     Object.assign(state, next);
     if (!state.rng || typeof state.rng.getState !== "function") state.rng = createRng(state.seed ?? 20220224);
+    if (battleTerrain) {
+      try { attachBattleTerrain(state, battleTerrain); } catch (_) { /* запасной вариант: встроенный рельеф */ }
+    }
+    battleTerrainPreload.phase = "idle";
     state.deploymentActive = false;
     state.pendingAction = null;
     setPrompt(null);
@@ -5647,6 +5796,16 @@ export function initMgrsHud() {
       getSides: () => ({ ...contactAxisSides }),
       getModel: () => contactAxisModel(),
       getOverlay: () => (typeof mapLayer.getContactAxisOverlay === "function" ? mapLayer.getContactAxisOverlay() : null),
+    },
+    battleTerrain: {
+      getStatus: () => ({
+        phase: battleTerrainPreload.phase,
+        offline: battleTerrainPreload.offline,
+        cancelled: battleTerrainPreload.cancelled,
+        noteRu: battleTerrainPreload.noteRu,
+        loaded: battleTerrainPreload.loaded,
+      }),
+      cancel: () => cancelBattleTerrainPreload(),
     },
     deployment: {
       isActive: () => Boolean(deploymentPhase),

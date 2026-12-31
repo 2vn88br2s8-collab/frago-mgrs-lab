@@ -113,6 +113,7 @@ const specialists = [
   { name: "company_aggregation", file: "./company_aggregation.test.mjs" },
   { name: "contact_axis_ui", file: "./contact_axis_ui.test.mjs" },
   { name: "poligon_fow_ui", file: "./poligon_fow_ui.test.mjs" },
+  { name: "battle_terrain_ui", file: "./battle_terrain_ui.test.mjs" },
   { name: "sandbox_deployment_norms", file: "./sandbox_deployment_norms.test.mjs" },
   { name: "sandbox_side_tasks", file: "./sandbox_side_tasks.test.mjs" },
   { name: "sandbox_objectives", file: "./sandbox_objectives.test.mjs" },
