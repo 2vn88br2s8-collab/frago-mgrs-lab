@@ -2613,6 +2613,8 @@ async function verifyViewport(label, width, height) {
       }
       await sleep(300);
       await sleep(150);
+      // Перезагрузка восстанавливает автосохранение предыдущего боя; для чистой проверки начинаем сценарий по умолчанию.
+      await evalJs("window.__MGRS_APP__.history.resetCampaign()");
       await tapSel('#ttHqEdgeTab', 'HQ edge tab');
       await tapSel('[data-hq-tab="fire"]', 'HQ fire tab');
       await tapSel('[data-hq-page="fire"] [data-mci-tool="PL"]', 'PL tool');
