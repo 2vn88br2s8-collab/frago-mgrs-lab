@@ -13,11 +13,13 @@
 import { createRng } from "./rng.js";
 import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_terrain_online.js";
 import { serializeBattleWeatherRequest, battleWeatherHour, battleWeatherEnvironment } from "./environment_weather.js";
+import soilTrafficabilityParams from "../data/soil_trafficability_params.json" with { type: "json" };
 import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
   planManeuverRoute,
   stepUnitAlongRoute,
+  resolveGroundState,
   updateSoldiersWorldPositions,
   isSoldierAlive,
   worldPoint,
@@ -530,6 +532,56 @@ function moverClass(unit) {
  * сезон грунта, погода/состояние грунта и параметры маршрутизации из state.
  * Сезон приводится через soilSeasonFor, чтобы «spring»/«autumn» означали распутицу.
  */
+
+/**
+ * Поля участков боевой местности для движения.
+ * Застройка — зона землепользования, а не дома: планировщик считает env.buildings
+ * непроходимыми препятствиями, поэтому полигоны застройки сюда не передаются.
+ * Стоимость застройки уже входит в soilAt/surfaceAt (urban_light).
+ */
+function soilWetnessFactor(soilClass, groundState) {
+  const table = soilTrafficabilityParams.factors ?? {};
+  const row = table[soilClass] ?? table.default ?? {};
+  const f = row[groundState];
+  return typeof f === "number" && Number.isFinite(f) ? f : 1;
+}
+
+function wrapSoilAt(state, soilAt) {
+  return (lat, lon) => {
+    const v = soilAt(lat, lon);
+    const weather = weatherForState(state);
+    const ground = resolveGroundState({
+      weather,
+      ground: state.ground,
+      groundState: state.groundState,
+      season: state.season,
+    });
+    const factor = soilWetnessFactor(v && typeof v === "object" ? v.soilClass : null, ground.state);
+    if (factor === 1 || v == null) return v;
+    if (typeof v === "number") return v * factor;
+    if (typeof v !== "object" || !v.trafficability) return v;
+    const trafficability = {};
+    for (const [season, row] of Object.entries(v.trafficability)) {
+      if (!row || typeof row !== "object") { trafficability[season] = row; continue; }
+      const scaled = {};
+      for (const [k, n] of Object.entries(row)) scaled[k] = typeof n === "number" ? n * factor : n;
+      trafficability[season] = scaled;
+    }
+    return { ...v, trafficability };
+  };
+}
+
+function applyBattleAreaFields(state, env, battle) {
+  if (typeof battle.soilAt === "function") env.soilAt = wrapSoilAt(state, battle.soilAt);
+  if (typeof battle.surfaceAt === "function") env.surfaceAt = battle.surfaceAt;
+  if (Array.isArray(battle.forests) && battle.forests.length) env.forests = battle.forests;
+  if (Array.isArray(battle.coverAreas) && battle.coverAreas.length && !env.coverAreas) env.coverAreas = battle.coverAreas;
+  // env.buildings намеренно не копируется: застройка остаётся стоимостью, не препятствием.
+  if (Array.isArray(battle.buildings) && battle.buildings.length) {
+    env.builtUpAreas = battle.buildings;
+  }
+}
+
 function maneuverEnv(state, extra = {}) {
   const env = { ...sceneForPath(state) };
   const sc = state.scene && typeof state.scene === "object" ? state.scene : {};
@@ -545,6 +597,7 @@ function maneuverEnv(state, extra = {}) {
   if (state.terrainRequest) {
     const battle = battleTerrainEnvFor(state);
     if (battle && Array.isArray(battle.roadSegments) && battle.roadSegments.length) env.roadSegments = battle.roadSegments;
+    if (battle) applyBattleAreaFields(state, env, battle);
   }
   return { ...env, ...extra };
 }
