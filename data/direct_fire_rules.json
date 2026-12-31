@@ -10,6 +10,7 @@
     "suppressionTempoFloor": 0.5,
     "nearMissSuppressionFraction": 0.6,
     "maxBurstsPerTurn": 24,
+    "combatDebugLogMaxEntries": 10,
     "roeRateCaps": {
       "weapons_free": "rapid",
       "weapons_tight": "sustained",

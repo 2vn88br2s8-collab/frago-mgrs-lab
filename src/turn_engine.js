@@ -77,6 +77,7 @@ import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from
 import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import sopParams from "../data/sop_params.json" with { type: "json" };
+import directFireRules from "../data/direct_fire_rules.json" with { type: "json" };
 import {
   createEngineeringState,
   startDigging,
@@ -3765,8 +3766,12 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     knownThreatsBySide: knownBySide,
     // Скрытый для сторон журнал Actual — только для отладки и итогового разбора после боя.
     onCombatDebug: (entry) => {
-      if (!Array.isArray(state.combatDebugLog)) state.combatDebugLog = [];
-      state.combatDebugLog.push({ turn: state.turn, ...entry });
+      const cap = Math.max(0, Math.floor(Number(directFireRules.defaults?.combatDebugLogMaxEntries ?? 20)));
+      state.combatDebugLog = (Array.isArray(state.combatDebugLog) ? state.combatDebugLog : []).filter((e) => e && e.turn === state.turn);
+      if (cap > 0) {
+        state.combatDebugLog.push({ turn: state.turn, ...entry });
+        state.combatDebugLog = state.combatDebugLog.slice(-cap);
+      }
     },
   });
   const buildPairCtx = (u, target) => {
@@ -4464,6 +4469,8 @@ export function resolveTurn(state, options = {}) {
 
   const terrainEnv = getTerrainEnv(state, options);
   const resolvingTurn = state.turn;
+  // Отладочный журнал боя хранит только текущий ход и ограничен combatDebugLogMaxEntries.
+  if (Object.prototype.hasOwnProperty.call(state, "combatDebugLog")) delete state.combatDebugLog;
   const logEntries = [];
   const phases = [];
   state._turnMeta = { aiPlan: null, aiApplied: null, fireSupportReport: null, engineeringReport: null };

@@ -663,3 +663,76 @@ test("burst: side-facing combat log reports fire at the last known position; act
     assert.match(res.debugLogEntries[0].text, /цель dead фактически уже уничтожена/);
   }
 });
+
+test("engine: combat debug log keeps only the capped current turn and does not leak into reports or side views", async () => {
+  const { buildIntelViewForSide } = await import("../src/fow_istar.js");
+  const { viewFor } = await import("../src/ai_commander.js");
+  const { buildKnownStateSnapshot } = await import("../src/comms_ew.js");
+  const { buildTurnSummary, serializeGameState } = await import("../src/turn_engine.js");
+  const cap = DIRECT_FIRE_RULES.defaults.combatDebugLogMaxEntries;
+  assert.ok(Number.isInteger(cap) && cap > 0 && cap <= 50);
+  engineUid = 0;
+  const shooters = ["z1", "z2", "z3", "z4"];
+  const targets = ["r1", "r3", "r4", "r5"];
+  const units = [
+    ...shooters.map((id, i) => engineSquad(id, "zsu", i * 5, 0, Array(8).fill("machine_gunner"))),
+    engineSquad("r2", "rf", 40, 110),
+    ...targets.map((id) => engineSquad(id, "rf", 0, 100, ["rifleman"])),
+  ];
+  const st = engineState(units, 5);
+  resolveTurn(st);
+
+  const r2 = unitOf(st, "r2");
+  for (const s of r2.soldiers) { s.alive = false; s.statuses.casualtyStatus = "dead"; }
+  r2.destroyed = true;
+  for (const id of targets) killOnFirstWound(unitOf(st, id).soldiers[0]);
+  shooters.forEach((id, i) => {
+    unitOf(st, id).holdFire = false;
+    setUnitFireTarget(st, id, targets[i]);
+  });
+  st.combatDebugLog = Array.from({ length: cap + 15 }, (_, i) => ({ turn: 1, kind: "debug", text: "old " + i }));
+
+  const report = resolveTurn(st);
+  const wasteLogs = turnLogs(st, 2).filter((x) => x.includes("огонь по последней известной позиции"));
+  assert.ok(wasteLogs.length > cap, "scenario must generate more debug entries than the cap, got " + wasteLogs.length);
+  assert.equal(st.combatDebugLog.length, cap);
+  assert.ok(st.combatDebugLog.every((e) => e.turn === 2), "only the current turn is retained");
+  const retained = st.combatDebugLog;
+  wasteLogs.slice(-cap).forEach((line, i) => {
+    const shooter = st.units.flatMap((u) => u.soldiers).find((s) => s.id === retained[i].shooterId);
+    assert.ok(shooter && line.includes(shooter.shortName), "the most recent debug entries must be retained: " + line);
+  });
+  const saved = serializeGameState(st);
+  assert.equal(saved.combatDebugLog.length, cap);
+
+  const hidden = /target_already_destroyed|wastedBursts|wastedRounds|combatDebugLog|debugLogEntries|фактически уже уничтожена|израсходовано впустую/;
+  const views = {
+    report,
+    lastTurnReport: st.lastTurnReport,
+    log: st.log,
+    engagements: report.engagements,
+    units: st.units,
+    intel: st.intel,
+    sideIntel: st.sideIntel,
+  };
+  for (const side of ["zsu", "rf"]) {
+    views["turnSummary-" + side] = buildTurnSummary(st, report, side);
+    views["intelView-" + side] = buildIntelViewForSide(st, side);
+    views["aiView-" + side] = viewFor(st, side);
+  }
+  views.knownState = buildKnownStateSnapshot({}, st, 2);
+  for (const [name, view] of Object.entries(views)) {
+    const json = JSON.stringify(view) ?? "";
+    assert.equal(hidden.test(json), false, name + " must not expose Actual wasted-fire data: " + (json.match(hidden)?.[0] ?? ""));
+  }
+
+  for (const u of st.units) u.holdFire = true;
+  for (const id of shooters) unitOf(st, id).fireTargetId = null;
+  resolveTurn(st);
+  assert.equal(st.combatDebugLog, undefined, "a turn without wasted fire clears the previous debug log");
+
+  // An oversized log loaded from an older save is also removed on the next turn.
+  st.combatDebugLog = Array.from({ length: cap + 15 }, (_, i) => ({ turn: 2, kind: "debug", text: "legacy " + i }));
+  resolveTurn(st);
+  assert.equal(st.combatDebugLog, undefined);
+});
