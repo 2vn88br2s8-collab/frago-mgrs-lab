@@ -407,6 +407,18 @@ await test("4. Офлайн при восстановлении: локальн�
     assert.equal(res.reqs.length, 0, "офлайн без запросов: " + JSON.stringify(res.reqs));
     assert.equal(res.pending, false, "локальные данные подключены");
     assert(done.note.includes("Использованы локальные данные"), "пометка о локальных данных: " + done.note);
+    await evalJs("Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true })");
+    await setMode(evalJs, "ok");
+    await evalJs("Object.defineProperty(window, '__BATTLE_TERRAIN_FETCH__', { configurable: true, get() { window.__btHardErrors = (window.__btHardErrors || 0) + 1; throw new Error('hard restore error'); } })");
+    try {
+      await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + ")");
+      await evalJs("window.__MGRS_APP__.battleTerrain.whenRestored()");
+      await sleep(300);
+    } finally {
+      await evalJs("delete window.__BATTLE_TERRAIN_FETCH__");
+    }
+    const hard = await evalJs("({ errors: window.__btHardErrors || 0, pending: window.__MGRS_APP__.battleTerrain.pending(), endDisabled: document.querySelector('[data-tt=\"endBtn\"]').disabled, note: document.querySelector('#ttBattleTerrainStatus [data-bt=\"note\"]')?.textContent || '', local: window.__MGRS_APP__.battleTerrain.getStatus().loaded?.relief?.source === 'local_terrain_dem' })");
+    assert(hard.errors > 0 && hard.local && hard.pending === false && hard.endDisabled === false && hard.note.includes("Использованы локальные данные"), "ошибка восстановления: локальные данные, следующий ход доступен: " + JSON.stringify(hard));
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
   } finally { await page.close(); }
 });

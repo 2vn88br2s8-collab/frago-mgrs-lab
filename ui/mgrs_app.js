@@ -5047,6 +5047,7 @@ export function initMgrsHud() {
     const request = state.terrainRequest;
     syncBattleTerrainStatus();
     syncNextTurnGate();
+    let localFallbackOnly = false;
     const finish = (result, noteRu) => {
       if (token !== battleTerrainPreload.token) return null;
       const loaded = result && result.loaded ? result.loaded : null;
@@ -5067,6 +5068,11 @@ export function initMgrsHud() {
         if (attached && attached.attached) rememberBattleTerrainRoads(loaded);
       }
       const notes = [];
+      if (!(attached && attached.attached) && localFallbackOnly && isBattleTerrainPending(state)) {
+        // Локальная загрузка по сохранённым параметрам тоже невозможна: используется встроенный рельеф.
+        attachBattleTerrain(state, null);
+        rememberBattleTerrainRoads(null);
+      }
       if (noteRu) notes.push(noteRu);
       if (result && result.warningRu) notes.push(result.warningRu);
       const fallback = !loaded || Boolean(result && result.fallbackLabelRu) || !(attached && attached.attached);
@@ -5083,19 +5089,38 @@ export function initMgrsHud() {
       renderAll();
       return { result, attached, reason };
     };
+    const finishWithLocalData = async (noteRu) => {
+      if (token !== battleTerrainPreload.token) return null;
+      let local = null;
+      try {
+        local = await restoreBattleTerrain(request, { offline: true });
+      } catch (_) {
+        local = null;
+      }
+      if (token !== battleTerrainPreload.token) return null;
+      localFallbackOnly = true;
+      const labeled = local ? { ...local, fallbackLabelRu: BATTLE_TERRAIN_FALLBACK_LABEL_RU } : null;
+      return finish(labeled, noteRu);
+    };
     battleTerrainRestorePromise = Promise.resolve()
       .then(() => restoreBattleTerrain(request, {
         offline,
         signal: controller ? controller.signal : undefined,
         ...(typeof window !== "undefined" && typeof window.__BATTLE_TERRAIN_FETCH__ === "function" ? { fetchImpl: window.__BATTLE_TERRAIN_FETCH__ } : {}),
       }))
-      .then((result) => finish(result, battleTerrainPreload.cancelled ? "Загрузка отменена" : ""))
-      .catch((err) => {
-        // Отмена прерывает запрос: местность берётся из локальных данных, чтобы бой можно было продолжить.
-        if (battleTerrainPreload.cancelled && token === battleTerrainPreload.token) {
-          return restoreBattleTerrain(request, { offline: true }).then((result) => finish(result, "Загрузка отменена"), () => finish(null, "Загрузка отменена"));
+      .then((result) => {
+        if (token !== battleTerrainPreload.token) return null;
+        const noteRu = battleTerrainPreload.cancelled ? "Загрузка отменена" : "";
+        if (!result || !result.loaded) return finishWithLocalData(noteRu || "Ошибка загрузки");
+        const done = finish(result, noteRu);
+        if (done && token === battleTerrainPreload.token && isBattleTerrainPending(state)) {
+          return finishWithLocalData(noteRu || "Ошибка загрузки");
         }
-        return finish(null, "Ошибка загрузки");
+        return done;
+      })
+      .catch(() => {
+        if (token !== battleTerrainPreload.token) return null;
+        return finishWithLocalData(battleTerrainPreload.cancelled ? "Загрузка отменена" : "Ошибка загрузки");
       });
     return battleTerrainRestorePromise;
   }
