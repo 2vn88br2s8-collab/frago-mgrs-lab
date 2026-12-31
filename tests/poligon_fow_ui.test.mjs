@@ -54,8 +54,8 @@ await test("1. Статика: гигиена, кэш r12, регистраци�
     assert(!txt.includes("ОО" + "ВТ"), f + ": лишняя О в аббревиатуре");
   }
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
-  assert(html.includes('href="ui/contact_axis_ui.css?v=20270101-r16"'), "contact_axis_ui.css подключён с r14");
-  assert(!/contact_axis_ui\.css\?v=(?!20270101-r16)/.test(html), "версия кэша не поднята");
+  assert(html.includes('href="ui/contact_axis_ui.css?v=20270101-r17"'), "contact_axis_ui.css подключён с r14");
+  assert(!/contact_axis_ui\.css\?v=(?!20270101-r17)/.test(html), "версия кэша не поднята");
   const css = fs.readFileSync(path.join(ROOT, "ui/contact_axis_ui.css"), "utf8");
   assert(css.includes("-webkit-overflow-scrolling: touch"), "iOS scroll");
   assert(css.includes("overscroll-behavior: contain"), "overscroll-behavior");
