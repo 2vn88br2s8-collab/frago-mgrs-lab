@@ -7,7 +7,7 @@ import {
   toUtm, utmToLatLon, latLonToUtm, describePosition, latitudeBand,
 } from "./mgrs.js";
 import { findPath } from "./mgrs_pathfinding.js";
-import { getSoilAtLatLon, SOIL_DATA } from "./theater_soil_map.js";
+import { getSoilAtLatLon, getSoilLiteAtLatLon, SOIL_DATA } from "./theater_soil_map.js";
 import { createRng, hashSeed } from "./rng.js";
 import { createPhysicalEntity, computeMaxSpeedMps } from "./physics_model.js";
 
@@ -334,7 +334,7 @@ export function sampleSoil(samples, profileId, env = {}, unit = {}) {
   for (const s of samples) {
     let v = typeof env.soilAt === "function" ? env.soilAt(s.lat, s.lon) : null;
     if (typeof v === "number" && Number.isFinite(v)) { factors.push(v); continue; }
-    if (!v || typeof v !== "object" || !v.trafficability) v = getSoilAtLatLon(s.lat, s.lon);
+    if (!v || typeof v !== "object" || !v.trafficability) v = getSoilLiteAtLatLon(s.lat, s.lon);
     const t = v.trafficability?.[season]?.[cls];
     factors.push(typeof t === "number" ? t : 1);
     if (v.soilClass) classes.push(v.soilClass);
@@ -1040,7 +1040,7 @@ function classifyPoint(lat, lon, env = {}, fallbackSurface = null) {
     traffic = v; numeric = true;
     soilClass = env.soilClass ?? null;
   } else {
-    if (!v || typeof v !== "object" || !v.trafficability) v = getSoilAtLatLon(lat, lon);
+    if (!v || typeof v !== "object" || !v.trafficability) v = getSoilLiteAtLatLon(lat, lon);
     soilClass = v.soilClass ?? null;
     traffic = v.trafficability ?? null;
   }
@@ -1335,12 +1335,13 @@ function decorateSegmentGeometry(seg, zone, hemi) {
   const a = seg.path[0];
   const b = seg.path[seg.path.length - 1];
   const mid = segmentMidpoint(seg.path) ?? a;
-  seg.from = worldPoint(zone, hemi, a.e, a.n);
-  seg.to = worldPoint(zone, hemi, b.e, b.n);
+  const pts = seg.path.map((g) => worldPoint(zone, hemi, g.e, g.n));
+  seg.from = { ...pts[0] };
+  seg.to = { ...pts[pts.length - 1] };
   const mll = utmToLatLon(zone, hemi, mid.e, mid.n);
   seg.mid = { lat: mll.lat, lon: mll.lon, e: mid.e, n: mid.n };
   seg.distanceM = polylineLength(seg.path);
-  seg.points = seg.path.map((g) => worldPoint(zone, hemi, g.e, g.n));
+  seg.points = pts;
   return seg;
 }
 

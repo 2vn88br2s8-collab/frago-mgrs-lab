@@ -492,21 +492,79 @@ function makeElevationModel(control, features) {
     return z;
   };
 
-  return (e, n) => {
-    let sw = 0;
-    let sz = 0;
-    let z = NaN;
-    for (let i = 0; i < len; i++) {
-      const de = e - ce[i];
-      const dn = n - cn[i];
-      const d2 = de * de + dn * dn;
-      if (d2 < 1e-8) { z = cz[i]; break; }
-      const w = 1 / Math.pow(d2, SHEPARD_POWER / 2);
-      sw += w;
-      sz += w * cz[i];
+  const rwyLenSq = RWY_DX * RWY_DX + RWY_DY * RWY_DY;
+  const rwyOuter = RUNWAY_HALF_WIDTH_M + RUNWAY_BLEND_M;
+  const halfPow = SHEPARD_POWER / 2;
+  const isCubic = halfPow === 1.5;
+  const evalShepard = isCubic
+    ? (e, n) => {
+        let sw = 0;
+        let sz = 0;
+        for (let i = 0; i < len; i++) {
+          const de = e - ce[i];
+          const dn = n - cn[i];
+          const d2 = de * de + dn * dn;
+          if (d2 < 1e-8) return cz[i];
+          const w = 1 / (d2 * Math.sqrt(d2));
+          sw += w;
+          sz += w * cz[i];
+        }
+        return sz / sw;
+      }
+    : (e, n) => {
+        let sw = 0;
+        let sz = 0;
+        for (let i = 0; i < len; i++) {
+          const de = e - ce[i];
+          const dn = n - cn[i];
+          const d2 = de * de + dn * dn;
+          if (d2 < 1e-8) return cz[i];
+          const w = 1 / Math.pow(d2, halfPow);
+          sw += w;
+          sz += w * cz[i];
+        }
+        return sz / sw;
+      };
+  const applyRiverRail = (e, n, z) => {
+    if (useRiver && e >= irpinMinE && e <= irpinMaxE && n >= irpinMinN && n <= irpinMaxN) {
+      if (imBits[(((n - imMinN) * imInv) | 0) * imW + (((e - imMinE) * imInv) | 0)]) {
+        const dr = distToPackedPolyline(e, n, IRPIN_PACKED);
+        if (dr < IRPIN_MAX_DIST) {
+          const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
+          const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
+          z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-((dr / RIVER_CUT_SIGMA_M) ** 2));
+        }
+      }
     }
-    if (z !== z) z = sz / sw;
-    return applyFeatures(e, n, z);
+    if (useRail && e >= railMinE && e <= railMaxE && n >= railMinN && n <= railMaxN) {
+      if (rmBits[(((n - rmMinN) * rmInv) | 0) * rmW + (((e - rmMinE) * rmInv) | 0)]) {
+        const dr = distToPackedPolyline(e, n, RAIL_PACKED);
+        if (dr < RAIL_MAX_DIST) {
+          const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
+          const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
+          const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
+          z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-((dr / RAIL_EMBANKMENT_SIGMA_M) ** 2));
+        }
+      }
+    }
+    return z;
+  };
+  return (e, n) => {
+    if (e >= RWY_MIN_E && e <= RWY_MAX_E && n >= RWY_MIN_N && n <= RWY_MAX_N) {
+      const d = pointSegDistXY(e, n, RWY15, RWY33);
+      if (d <= RUNWAY_HALF_WIDTH_M) {
+        const t = clamp(((e - RWY15.e) * RWY_DX + (n - RWY15.n) * RWY_DY) / rwyLenSq, 0, 1);
+        return applyRiverRail(e, n, evalShepard(RWY15.e + RWY_DX * t, RWY15.n + RWY_DY * t));
+      }
+      if (d < rwyOuter) {
+        const base = evalShepard(e, n);
+        const t = clamp(((e - RWY15.e) * RWY_DX + (n - RWY15.n) * RWY_DY) / rwyLenSq, 0, 1);
+        const axis = evalShepard(RWY15.e + RWY_DX * t, RWY15.n + RWY_DY * t);
+        const s = (d - RUNWAY_HALF_WIDTH_M) / RUNWAY_BLEND_M;
+        return applyRiverRail(e, n, axis + (base - axis) * (s * s * (3 - 2 * s)));
+      }
+    }
+    return applyRiverRail(e, n, evalShepard(e, n));
   };
 }
 
@@ -813,10 +871,25 @@ export function createHostomelTerrainEnv(options = {}) {
     };
   };
 
+  const fastDemElevFn = Object.assign((x, p) => {
+    if (p && typeof p === "object") {
+      if (typeof p.eastingM === "number" && typeof p.northingM === "number"
+          && (p.zone === undefined || p.zone === ZONE)
+          && (p.hemisphere === undefined || p.hemisphere === HEMI)) {
+        return model(p.eastingM, p.northingM);
+      }
+      const g = toAoGrid(p);
+      return model(g.e, g.n);
+    }
+    return NaN;
+  }, { _reusePointSafe: true, _evalEN: model });
+
   const env = {
     contractVersion: TERRAIN_DEM_CONTRACT_VERSION,
     kind: "hostomel_terrain_env",
     ao: "Гостомель",
+    _fastLosTerrain: { elevationAt: fastDemElevFn },
+    _hasOsmBuildings: () => osmParsed.length > 0,
     zone: ZONE,
     hemisphere: HEMI,
     elevationAt,
@@ -861,6 +934,7 @@ export function createHostomelTerrainEnv(options = {}) {
   env._zones = zones;
   Object.defineProperty(env, "_model", { value: model, enumerable: false });
   elevationAt._demCacheId = getEnvDemId(env);
+  fastDemElevFn._demCacheId = elevationAt._demCacheId;
   elevationAt._reusePointSafe = true;
   return env;
 }
@@ -1090,6 +1164,7 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
   const coverDetailsBySoldierId = {};
   const positionsBySoldierId = {};
   const gridBySoldierId = new Map();
+  const elevBySoldierId = new Map();
   const hasSmoke = Array.isArray(smokeClouds) && smokeClouds.length > 0;
   for (const s of [...A, ...D]) {
     const c = resolveSoldierCover(s, zonesEnv, eng);
@@ -1097,13 +1172,16 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
     coverBySoldierId[s.id] = c.combatCover;
     const g = toAoGrid(s.combatPosition ?? s.position);
     gridBySoldierId.set(s.id, g);
-    positionsBySoldierId[s.id] = { ...aoPoint(g.e, g.n), elevationM: r2(env.elevationAt(g.e, g.n)) };
+    const rawElev = env.elevationAt(g.e, g.n);
+    elevBySoldierId.set(s.id, rawElev);
+    positionsBySoldierId[s.id] = { ...aoPoint(g.e, g.n), elevationM: r2(rawElev) };
   }
 
   const pairs = [];
   const losByPair = {};
   const pairsByShooterId = {};
   const distanceByPair = {};
+  const obsCache = new Map();
 
   const evalPair = (sh, tg, shUnit, tgUnit, direction) => {
     const a = gridBySoldierId.get(sh.id) ?? toAoGrid(sh.combatPosition ?? sh.position);
@@ -1115,14 +1193,22 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
     if (dist <= 0.5) {
       los = { hasLOS: true, visibleFraction: 1, transmittance: 1, blockingPoint: null };
     } else {
-      const obstacles = losObstaclesAlong(zonesEnv, a, b, tg.id);
+      const obsKey = a.e + "," + a.n + "|" + b.e + "," + b.n;
+      let obstacles = obsCache.get(obsKey);
+      if (obstacles === undefined) {
+        obstacles = losObstaclesAlong(zonesEnv, a, b, tg.id);
+        obsCache.set(obsKey, obstacles);
+      }
+      const useFastTerrain = env._fastLosTerrain && typeof env._hasOsmBuildings === "function" && !env._hasOsmBuildings();
       los = computeLineOfSight({
         observer: pa,
         target: pb,
         observerStance: soldierStance(sh, shUnit),
         targetStance: soldierStance(tg, tgUnit),
-        terrain: typeof env.losTerrain === "function" ? env.losTerrain(pa, pb) : { elevationAt: (x, p) => env.elevationAt(x, p) },
-        obstacles,
+        observerGroundM: useFastTerrain ? (elevBySoldierId.get(sh.id) ?? env.elevationAt(a.e, a.n)) : undefined,
+        targetGroundM: useFastTerrain ? (elevBySoldierId.get(tg.id) ?? env.elevationAt(b.e, b.n)) : undefined,
+        terrain: useFastTerrain ? env._fastLosTerrain : (typeof env.losTerrain === "function" ? env.losTerrain(pa, pb) : { elevationAt: (x, p) => env.elevationAt(x, p) }),
+        obstacles: obstacles.length ? obstacles : undefined,
         earthCurvature: options.earthCurvature ?? true,
         sampleStepM: options.sampleStepM ?? 2,
       });
