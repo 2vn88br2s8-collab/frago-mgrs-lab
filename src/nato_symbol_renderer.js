@@ -355,6 +355,136 @@ function unitClassOf(ref) {
   return null;
 }
 
+const SUBSQUAD_ECHELONS = new Set([
+  "team", "crew", "fireteam", "fire_team", "subgroup", "sub_squad", "subsquad",
+  "weapon_crew", "weapons_crew", "uav_crew", "drone_crew", "vehicle_crew", "tank_crew",
+  "mortar_crew", "atgm_crew", "manpads_crew", "gun_crew", "weapons_team", "uav_team",
+  "buddy_team", "pair", "11",
+  "розрахунок", "екіпаж", "обслуга", "група", "вогнева_група", "розрахунок/екіпаж",
+  "расчет", "расчёт", "экипаж", "огневая_группа", "подгруппа",
+]);
+
+function normalizeSubSquadName(v) {
+  return typeof v === "string" ? v.trim().toLowerCase().replace(/[\s-]+/g, "_") : String(v);
+}
+
+function isSubSquadEchelon(v) {
+  if (v === undefined || v === null || v === "" || v === "none") return false;
+  return SUBSQUAD_ECHELONS.has(normalizeSubSquadName(v));
+}
+
+function echelonIsSet(v) {
+  return v !== undefined && v !== null && v !== "" && v !== "none";
+}
+
+// Найменші відділення: розвідувальні, протитанкові та зенітні.
+let squadMinimum = null;
+export function getSquadMinimumSoldiers() {
+  if (squadMinimum === null) {
+    const templates = JSON.parse(readFileSync(new URL("../data/ranks_roles.json", import.meta.url), "utf8")).templates;
+    let min = Infinity;
+    for (const t of Object.values(templates)) {
+      for (const sq of t.squads ?? []) {
+        if (/^sq[0-9]+$/.test(sq.squadId ?? "") && Array.isArray(sq.billets) && sq.billets.length) {
+          min = Math.min(min, sq.billets.length);
+        }
+      }
+    }
+    squadMinimum = min;
+  }
+  return squadMinimum;
+}
+
+function personnelNumber(v) {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function unitSoldierCount(o, depth = 0) {
+  if (!o || typeof o !== "object" || depth > 4) return null;
+  if (Array.isArray(o.soldiers) && o.soldiers.length) return o.soldiers.length;
+  for (const k of ["soldierCount", "soldiersCount", "personnelCount", "crewCount"]) {
+    const n = personnelNumber(o[k]);
+    if (n !== null) return n;
+  }
+  if (personnelNumber(o.personnel) !== null) return o.personnel;
+  if (o.personnel && typeof o.personnel === "object") {
+    for (const k of ["current", "authorized", "count"]) {
+      const n = personnelNumber(o.personnel[k]);
+      if (n !== null) return n;
+    }
+  }
+  for (const k of ["roster", "soldierIds", "crew", "members"]) {
+    const a = o[k];
+    if (k === "crew" && personnelNumber(a) !== null) return a;
+    if (!Array.isArray(a) || !a.length) continue;
+    let total = 0;
+    let nested = false;
+    for (const m of a) {
+      if (m && typeof m === "object" && (Array.isArray(m.soldiers) || m.personnel !== undefined
+          || m.personnelCount !== undefined || m.soldierCount !== undefined || typeof m.unitClass === "string")) {
+        nested = true;
+        const n = unitSoldierCount(m, depth + 1);
+        if (n === null) { total = null; break; }
+        total += n;
+      } else if (typeof m === "object" && m !== null) {
+        continue;
+      }
+    }
+    if (total === null) continue;
+    if (nested) {
+      // Група може складатися з підрозділів і окремих бійців.
+      for (const m of a) {
+        if (!(m && typeof m === "object" && (Array.isArray(m.soldiers) || m.personnel !== undefined
+            || m.personnelCount !== undefined || m.soldierCount !== undefined || typeof m.unitClass === "string"))) total += 1;
+      }
+      return total;
+    }
+    return a.length;
+  }
+  return personnelNumber(o.strength);
+}
+
+function explicitUnitEchelon(ref, opts) {
+  if (echelonIsSet(opts.echelon)) return opts.echelon;
+  if (!ref || typeof ref !== "object") return undefined;
+  if (echelonIsSet(ref.echelon)) return ref.echelon;
+  for (const o of [ref.symbol, ref.symbolSpec]) {
+    if (o && typeof o === "object" && echelonIsSet(o.echelon)) return o.echelon;
+  }
+  return undefined;
+}
+
+/** Наказ №140, п. 5.4.5, табл. 8: підрозділ, менший за відділення. */
+export function isSubSquadUnit(ref, opts = {}) {
+  opts = opts ?? {};
+  const o = ref && typeof ref === "object" ? ref : null;
+  const ech = explicitUnitEchelon(ref, opts);
+  if (isSubSquadEchelon(ech)) return true;
+  let count = null;
+  for (const k of ["soldierCount", "personnelCount"]) {
+    if (personnelNumber(opts[k]) !== null) { count = opts[k]; break; }
+  }
+  if (count === null) count = unitSoldierCount(o);
+  const detachment = Boolean(o && o.isDetachment === true);
+  // Виділена група успадковує ешелон батьківського підрозділу, тому її розмір визначають бійці.
+  if (echelonIsSet(ech) && !detachment) return false;
+  if (count !== null) return count < getSquadMinimumSoldiers();
+  if (echelonIsSet(ech)) return false;
+  if (detachment) return true;
+  if (o) {
+    for (const k of ["kind", "unitType", "role", "structureRole", "unitClass", "symbolKey"]) {
+      if (typeof o[k] === "string" && isSubSquadEchelon(o[k])) return true;
+    }
+  }
+  return false;
+}
+
+function subSquadEchelon(ref, opts) {
+  const e = explicitUnitEchelon(ref, opts);
+  const v = e === undefined ? "" : String(e).toLowerCase();
+  return v === "team" || v === "crew" ? v : "crew";
+}
+
 function echelonOf(value) {
   if (value === undefined || value === null || value === "" || value === "none") return null;
   const v = String(value).toLowerCase();
@@ -364,6 +494,7 @@ function echelonOf(value) {
   const ru = { team: ["расчет", "расчёт", "экипаж"], squad: ["отделение"], section: ["секция"], platoon: ["взвод"],
     company: ["рота", "батарея"], battalion: ["батальон", "дивизион"] };
   for (const [k, list] of Object.entries(ru)) if (list.includes(v)) return k;
+  if (isSubSquadEchelon(value)) return "crew";
   throw new RangeError("Unknown echelon: " + String(value));
 }
 
@@ -395,7 +526,7 @@ export function resolveUnitSymbol(ref, opts = {}) {
     throw new TypeError("unit reference must be a string or object");
   }
   const c = SYMBOLS.unitClasses[unitClass];
-  const ech = echelonOf(echelon);
+  const ech = isSubSquadUnit(ref, opts) ? echelonOf(subSquadEchelon(ref, opts)) : echelonOf(echelon);
   const aff = normalizeAffiliation(affiliation);
   const hq = isHq === true;
   const sidc = buildSidc({
@@ -919,8 +1050,7 @@ function unitIconPrims(unitClass, frame, def) {
 function echelonSvg(ech, frame, variant) {
   if (!ech) return "";
   const e = SYMBOLS.echelons[ech];
-  const def = UNIT_FRAMES[frame][variant];
-  const top = def.top;
+  const top = frame === "pennant" ? 13.5 : UNIT_FRAMES[frame][variant].top;
   const cx = 32;
   const haloS = ' stroke="' + HALO + '" stroke-width="4.4" stroke-opacity="' + HALO_OPACITY + '" stroke-linecap="round"';
   const inkS = ' stroke="' + INK + '" stroke-width="2.3" stroke-linecap="round"';
@@ -935,12 +1065,17 @@ function echelonSvg(ech, frame, variant) {
       out.push('<circle cx="' + fmt(x) + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="' + INK + '"/>');
     }
   } else if (e.kind === "team") {
-    const r = 3.1;
-    const cy = Math.max(r + 1.6, top - r - 2.8);
-    out.push('<circle cx="' + cx + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="none"' + haloS + "/>");
-    out.push('<line x1="' + fmt(cx - 4) + '" y1="' + fmt(cy + 4) + '" x2="' + fmt(cx + 4) + '" y2="' + fmt(cy - 4) + '"' + haloS + "/>");
-    out.push('<circle cx="' + cx + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="none"' + inkS + "/>");
-    out.push('<line x1="' + fmt(cx - 4) + '" y1="' + fmt(cy + 4) + '" x2="' + fmt(cx + 4) + '" y2="' + fmt(cy - 4) + '"' + inkS + "/>");
+    // Наказ №140, п. 5.4.5, табл. 8, поле 2: розрахунок/екіпаж.
+    const r = 4.5;
+    const dx = 5.9;
+    const dy = 3.0;
+    const cy = Math.max(r + 1.6, top - r - 2.6);
+    const halo = ' stroke="' + HALO + '" stroke-width="3.6" stroke-opacity="' + HALO_OPACITY + '" stroke-linecap="round"';
+    const ink = ' stroke="' + INK + '" stroke-width="1.8" stroke-linecap="round"';
+    for (const st of [halo, ink]) {
+      out.push('<circle cx="' + cx + '" cy="' + fmt(cy) + '" r="' + fmt(r) + '" fill="none"' + st + "/>");
+      out.push('<line x1="' + fmt(cx - dx) + '" y1="' + fmt(cy + dy) + '" x2="' + fmt(cx + dx) + '" y2="' + fmt(cy - dy) + '"' + st + "/>");
+    }
   } else if (e.kind === "x") {
     const yb = top - 2.2;
     const yt = Math.max(1.5, yb - 7.6);
@@ -997,7 +1132,9 @@ export function renderUnitSvg(unit, opts = {}) {
   const support = n140UnitSupportSign(unit);
   if (support) {
     const side0 = opts.affiliation ?? opts.side ?? (unit && typeof unit === "object" ? unit.side : undefined);
-    return renderNakaz140SupportSvg(support, { ...opts, affiliation: side0, echelon: opts.echelon ?? (typeof unit === "object" ? unit.echelon : undefined) });
+    const supportEchelon = isSubSquadUnit(unit, opts) ? subSquadEchelon(unit, opts)
+      : opts.echelon ?? (typeof unit === "object" ? unit.echelon : undefined);
+    return renderNakaz140SupportSvg(support, { ...opts, affiliation: side0, echelon: supportEchelon });
   }
   const size = checkSize(opts);
   const side = opts.affiliation ?? opts.side ?? (unit && typeof unit === "object" ? unit.side : undefined);
@@ -1423,15 +1560,12 @@ export function renderNakaz140SupportSvg(ref, opts = {}) {
       if (cur && typeof cur === "object") Object.assign(cur, sign.symbolCompliance);
       else ref.symbolCompliance = { ...sign.symbolCompliance };
     } catch {
-      // Замороженный объект не меняем; данные остаются в SVG.
+      // Замороженный объект не меняем; данные остаются в результате определения знака.
     }
   }
-  const complianceAttrs = byType ? ' data-symbol-compliance="by_type" data-symbol-compliance-note="'
-    + escapeXml(sign.symbolCompliance.note) + '"' : "";
   const head = (extra) => svgOpen(size, ' data-symbol-id="n140_' + sign.key + '" data-order-code="' + sign.orderCode
-    + '" data-affiliation="' + aff + '"' + complianceAttrs + extra + (tone ? ' data-symbol-tone="' + tone + '"' : ""))
-    + "<title>" + escapeXml(opts.label ?? sign.labelUk) + "</title>"
-    + (byType ? '<metadata class="symbol-compliance">' + escapeXml(JSON.stringify(sign.symbolCompliance)) + "</metadata>" : "");
+    + '" data-affiliation="' + aff + '"' + extra + (tone ? ' data-symbol-tone="' + tone + '"' : ""))
+    + "<title>" + escapeXml(opts.label ?? sign.labelUk) + "</title>";
 
   if (sign.frame === "circle") {
     const style = tone ? darkBlueCircleStyle() : AFFILIATION_TABLE[aff];
@@ -1442,14 +1576,22 @@ export function renderNakaz140SupportSvg(ref, opts = {}) {
     parts.push('<g class="glyph" transform="' + transform + '">' + n140CircleGlyph(sign.glyph, style.ink) + "</g>");
   } else if (sign.frame === "pennant") {
     const style = tone ? darkBlueCircleStyle() : AFFILIATION_TABLE[aff];
-    parts.push(head(' data-frame="pennant" data-anchor="tip"'));
-    parts.push(n140PennantSvg(sign.glyph, style.ink));
+    if (isSubSquadUnit(ref, opts)) {
+      const ech = subSquadEchelon(ref, opts);
+      parts.push(head(' data-frame="pennant" data-anchor="tip"'));
+      parts.push('<g transform="translate(32 62.5) scale(0.8235) translate(-32 -62.5)">'
+        + n140PennantSvg(sign.glyph, style.ink) + "</g>");
+      parts.push(echelonSvg(ech, "pennant", "echelon"));
+    } else {
+      parts.push(head(' data-frame="pennant" data-anchor="tip"'));
+      parts.push(n140PennantSvg(sign.glyph, style.ink));
+    }
   } else {
     const style = tone ? darkBlueUnitStyle() : AFFILIATION_TABLE[aff];
     let ech = byType && sign.echelon ? sign.echelon
       : opts.echelon !== undefined ? opts.echelon
       : (ref && typeof ref === "object" && ref.echelon !== undefined ? ref.echelon : sign.echelon);
-    ech = echelonOf(ech);
+    ech = isSubSquadUnit(ref, opts) ? subSquadEchelon(ref, opts) : echelonOf(ech);
     const variant = ech ? "echelon" : "normal";
     const def = UNIT_FRAMES[style.frame][variant];
     parts.push(head(' data-frame="' + style.frame + '"' + (ech ? ' data-echelon="' + ech + '"' : "")));
@@ -1574,7 +1716,7 @@ function n140MarkMissing(ref) {
       ref.symbolCompliance = "missing_in_order";
     }
   } catch {
-    // Замороженный объект не меняем; SVG всё равно содержит data-symbol-compliance.
+    // Замороженный объект не меняем.
   }
 }
 
@@ -1588,14 +1730,16 @@ function n140PlaceholderSvg(ref, opts) {
   const tone = resolveSymbolTone(ref, opts);
   const style = tone ? darkBlueUnitStyle() : AFFILIATION_TABLE[aff];
   const ink = tone ? DARK_BLUE_TONE_COLORS.circleInk : style.ink;
-  const def = UNIT_FRAMES[style.frame].normal;
+  const sub = isSubSquadUnit(ref, opts);
+  const variant = sub ? "echelon" : "normal";
+  const def = UNIT_FRAMES[style.frame][variant];
   const shape = frameShape(def);
   const rawSize = opts.size;
   const size = typeof rawSize === "number" && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 64;
   const lines = info.lines;
   const maxW = style.frame === "hostile" ? (lines.length > 1 ? 34 : 40) : (style.frame === "friendly" ? 46 : 28);
   const parts = [];
-  parts.push(svgOpen(size, ' data-symbol-id="n140_missing_' + key + '" data-symbol-compliance="missing_in_order"'
+  parts.push(svgOpen(size, ' data-symbol-id="n140_placeholder_' + key + '"'
     + ' data-affiliation="' + aff + '" data-frame="' + style.frame + '"'
     + (tone ? ' data-symbol-tone="' + tone + '"' : "")));
   parts.push("<title>" + escapeXml(info.label) + "</title>");
@@ -1613,7 +1757,9 @@ function n140PlaceholderSvg(ref, opts) {
       + ' textLength="' + fmt(Math.min(maxW, natural * fs)) + '" lengthAdjust="spacingAndGlyphs">'
       + escapeXml(line) + "</text>");
   });
-  parts.push('<g class="placeholder-label">' + text.join("") + "</g></svg>");
+  parts.push('<g class="placeholder-label">' + text.join("") + "</g>");
+  if (sub) parts.push(echelonSvg(subSquadEchelon(ref, opts), style.frame, variant));
+  parts.push("</svg>");
   return parts.join("");
 }
 
@@ -1632,7 +1778,7 @@ function n140MemberNetworkSvg(ref, opts) {
   if (isUnit) {
     return renderUnitSvg({
       unitClass: sym.unitClass ?? sym.icon,
-      echelon: opts.echelon ?? sym.echelon ?? ref.echelon,
+      echelon: isSubSquadUnit(ref, opts) ? subSquadEchelon(ref, opts) : opts.echelon ?? sym.echelon ?? ref.echelon,
     }, o);
   }
   const vehicle = {};

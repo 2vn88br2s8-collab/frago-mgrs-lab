@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { suite, test, assert, assertEqual, summarize } from "./harness.mjs";
 import * as R from "../src/nato_symbol_renderer.js";
+import { buildUnitSymbolDescriptor } from "../ui/mgrs_symbols_layer.js";
 import { createDefaultSandboxSetup, buildSandboxScenario } from "../src/quick_battle.js";
 import { getLogisticsNetwork, SANDBOX_LOGISTICS_DATA } from "../src/sandbox_logistics_network.js";
 
@@ -63,6 +64,10 @@ test("items without a sign in the order are not substituted", () => {
   assert(threw, "unknown sign still throws instead of substituting");
 });
 
+function assertNoCompliance(svg, context) {
+  assert(!/compliance|by_type|missing_in_order|не точна відповідність|<metadata/i.test(svg), context + " no compliance data in SVG");
+}
+
 const MISSING = {
   zvrez: "ЗВРез",
   zvrez_company: "ЗВРез",
@@ -73,7 +78,8 @@ const MISSING = {
 };
 
 function assertPlaceholder(svg, label, side, context) {
-  assert(svg.includes('data-symbol-compliance="missing_in_order"'), context + " compliance attr");
+  assertNoCompliance(svg, context);
+  assert(svg.includes('class="frame frame-'), context + " placeholder");
   assert(svg.includes("<title>" + label + "</title>"), context + " label");
   const group = /<g class="placeholder-label">(.*)<\/g>/.exec(svg);
   assert(group, context + " text label group");
@@ -109,7 +115,8 @@ test("items missing from the order render a text placeholder in every entry poin
   assertEqual(frozen.symbolCompliance, "missing_in_order");
   for (const spec of [...Object.values(SANDBOX_LOGISTICS_DATA.symbols.reserves)]) {
     const svg = R.renderNakaz140SupportSvg(spec, { side: "rf" });
-    assert(svg.includes('data-symbol-compliance="missing_in_order"'), "nested reserve symbol");
+    assertNoCompliance(svg, "nested reserve symbol");
+    assert(svg.includes("placeholder-label"), "nested reserve symbol");
   }
   const dark = R.renderUnitSvg("zvrez", { side: "rf", symbolTone: "dark_blue" });
   assert(dark.includes('data-symbol-tone="dark_blue"') && dark.includes("#003A8C"), "dark tone placeholder");
@@ -125,9 +132,7 @@ const BY_TYPE = {
 
 function assertByType(svg, code, echelon, context) {
   assert(svg.includes('data-order-code="' + code + '"'), context + " order code " + code);
-  assert(svg.includes('data-symbol-compliance="by_type"'), context + " by_type");
-  assert(svg.includes('data-symbol-compliance-note="' + BY_TYPE_NOTE + '"'), context + " compliance note");
-  assert(svg.includes(BY_TYPE_NOTE), context + " note data");
+  assertNoCompliance(svg, context);
   assert(!svg.includes("placeholder-label"), context + " not placeholder");
   if (echelon) {
     assert(svg.includes('class="echelon echelon-' + echelon + '"'), context + " echelon " + echelon);
@@ -137,7 +142,7 @@ function assertByType(svg, code, echelon, context) {
   }
 }
 
-test("by-type medical and supply nodes render the order's signs and expose compliance", () => {
+test("by-type medical and supply nodes render the order's signs and keep compliance internal", () => {
   for (const [key, [code, echelon]] of Object.entries(BY_TYPE)) {
     const resolved = R.resolveNakaz140SupportSign(key);
     assertEqual(resolved.orderCode, code, key);
@@ -297,6 +302,106 @@ test("dark_blue tone is supported", () => {
   assert(u.includes('data-symbol-tone="dark_blue"') && u.includes("#4FB3E8"), "unit tone");
   const c = R.renderNakaz140SupportSvg("6.10-013", { side: "zsu", symbolTone: "dark_blue" });
   assert(c.includes("#003A8C") && c.includes('fill="none"'), "circle tone");
+});
+
+function crewMark(svg) {
+  const m = /<g class="echelon echelon-(?:crew|team)"[^>]*>(.*?)<\/g>/.exec(svg);
+  return m ? m[1] : null;
+}
+
+test("sub-squad echelons take precedence over soldier count", () => {
+  assertEqual(R.getSquadMinimumSoldiers(), 7);
+  for (const side of ["zsu", "rf"]) {
+    for (const echelon of ["team", "crew", "fireteam", "fire_team", "fire-team", "weapon_crew", "uav_crew", "vehicle_crew", "обслуга", "11"]) {
+      const unit = { unitClass: "infantry", side, echelon, soldierCount: 12 };
+      const svg = R.renderUnitSvg(unit);
+      const mark = crewMark(svg);
+      assert(mark, side + " crew mark for " + echelon);
+      assertEqual(count(svg, /class="echelon /g), 1, echelon + " one echelon");
+      const c = /<circle cx="([^"]+)" cy="([^"]+)" r="([^"]+)" fill="none"/.exec(mark);
+      const l = /<line x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"/.exec(mark);
+      assert(c && l, echelon + " open circle and diagonal");
+      assert(Number(l[1]) < Number(c[1]) - Number(c[3]) && Number(l[3]) > Number(c[1]) + Number(c[3]), "diagonal extends beyond circle");
+      assert(Number(l[2]) > Number(l[4]), "diagonal rises from left to right");
+      assertEqual(R.resolveUnitSymbol(unit).echelonCode, "11", echelon + " code");
+    }
+    for (const echelon of ["squad", "section", "platoon", "company", "battalion"]) {
+      const svg = R.renderUnitSvg({ unitClass: "infantry", side, echelon, soldierCount: 3 });
+      assertEqual(crewMark(svg), null, echelon + " explicit echelon");
+      assert(svg.includes('class="echelon echelon-' + echelon + '"'), echelon);
+    }
+    assertEqual(crewMark(R.renderUnitSvg({ unitClass: "infantry", side, echelon: "crew" }, { echelon: "platoon" })), null, "option overrides unit");
+  }
+});
+
+test("without an echelon, fewer than seven soldiers gives the crew mark", () => {
+  const people = (n) => Array.from({ length: n }, (_, i) => ({ id: "s" + i }));
+  for (const side of ["zsu", "rf"]) {
+    for (const n of [1, 3, 6, 7, 8, 9]) {
+      const small = n < 7;
+      const units = [
+        { unitClass: "infantry", side, soldiers: people(n) },
+        { unitClass: "infantry", side, personnel: { current: n } },
+        { unitClass: "infantry", side, personnelCount: n },
+        { unitClass: "infantry", side, role: "uav_crew", soldiers: people(n) },
+      ];
+      for (const u of units) {
+        assertEqual(Boolean(crewMark(R.renderUnitSvg(u))), small, side + " count " + n);
+        const d = buildUnitSymbolDescriptor(u);
+        assertEqual(d.echelon, small ? "crew" : "squad", side + " map layer count " + n);
+        assertEqual(Boolean(crewMark(d.buildSvg())), small, side + " map layer svg " + n);
+      }
+      const det = { unitClass: "infantry", side, isDetachment: true, echelon: "squad", soldiers: people(n) };
+      const svg = R.renderUnitSvg(det);
+      assertEqual(Boolean(crewMark(svg)), small, side + " detachment " + n);
+      if (!small) assert(svg.includes('class="echelon echelon-squad"'), "full detachment remains squad");
+    }
+    assertEqual(crewMark(R.renderUnitSvg({ unitClass: "infantry", side })), null, "unknown size unchanged");
+    for (const role of ["fire_team", "weapon_crew", "uav_crew", "vehicle_crew"]) {
+      assert(crewMark(R.renderTacticalSymbolSvg({ kind: "unit", unitClass: "infantry", role, side })), role);
+    }
+  }
+});
+
+test("sub-squad placeholders and support signs carry the crew mark", () => {
+  for (const side of ["zsu", "rf"]) {
+    for (const [key, label] of Object.entries(MISSING)) {
+      for (const fn of ["renderUnitSvg", "renderTacticalSymbolSvg", "renderNakaz140SupportSvg", "renderVehicleSvg"]) {
+        const obj = { kind: key, side, soldiers: [{ id: 1 }, { id: 2 }, { id: 3 }] };
+        const svg = R[fn](obj);
+        assert(crewMark(svg), fn + " " + key);
+        assert(svg.includes("<title>" + label + "</title>") && svg.includes(">" + label + "</text>"), fn + " " + key + " label");
+        assertNoCompliance(svg, fn + " " + key);
+        assertEqual(obj.symbolCompliance, "missing_in_order");
+        assertEqual(crewMark(R[fn]({ kind: key, side, soldierCount: 7 })), null, fn + " full squad reserve");
+      }
+    }
+    const group = { kind: "zvrez_company", side, members: [
+      { unitClass: "infantry", personnelCount: 3 }, { unitClass: "infantry", personnelCount: 3 },
+    ] };
+    assert(crewMark(R.renderTacticalSymbolSvg(group)), "reserve members summed");
+    group.members.push({ unitClass: "infantry", personnelCount: 3 });
+    assertEqual(crewMark(R.renderTacticalSymbolSvg(group)), null, "larger reserve");
+
+    const refs = [
+      { unitClass: "medical" }, { unitClass: "supply" }, { kind: "company_medical_post" },
+      { kind: "food_point" }, { kind: "company_supply_point" }, { kind: "field_trains" },
+    ];
+    for (const ref of refs) {
+      for (const size of [{ echelon: "fire_team" }, { personnelCount: 4 }]) {
+        const obj = { ...ref, side, ...size };
+        for (const fn of ["renderUnitSvg", "renderTacticalSymbolSvg", "renderNakaz140SupportSvg"]) {
+          const svg = R[fn](obj);
+          assert(crewMark(svg), fn + " support " + JSON.stringify(ref) + " " + JSON.stringify(size));
+          assertEqual(count(svg, /class="echelon /g), 1, "one support echelon");
+          assertNoCompliance(svg, fn + " support");
+        }
+      }
+    }
+    const node = { kind: "platoon_position", side, personnelCount: 2, symbol: { status: "member_unit", unitClass: "mechanized" } };
+    assert(crewMark(R.renderTacticalSymbolSvg(node)), "network member unit");
+    assertEqual(crewMark(R.renderVehicleSvg({ profileId: "bmp2", side })), null, "individual vehicle unchanged");
+  }
 });
 
 test("no banned abbreviation and no randomness in renderer", () => {
