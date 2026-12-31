@@ -1026,6 +1026,8 @@ async function verifyViewport(label, width, height) {
         end: mgrsApi.offsetMeters(breacher.position, 30, 25),
         widthM: 12,
       });
+      const breachUndetected = app.orderEngineering('zsu_3sq', 'breach');
+      const breachesBeforeDetection = (app.state.engineering?.breaches || []).length;
       engApi.detectMinefield(app.state.engineering, enemyStrip.id, 'zsu');
       const breach = app.orderEngineering('zsu_3sq', 'breach');
       app.resolveTurn();
@@ -1045,6 +1047,9 @@ async function verifyViewport(label, width, height) {
         breachOk: breach?.ok,
         breachBeforeKnownOk: breachBeforeKnown?.ok,
         breachBeforeKnownReason: breachBeforeKnown?.reason,
+        breachUndetectedOk: breachUndetected?.ok,
+        breachUndetectedReason: breachUndetected?.reason,
+        breachesBeforeDetection,
         fieldsBeforeEnemy,
         mineShape: mines?.minefield?.shape,
         breachMinefieldId: (app.state.engineering?.breaches || []).find((b) => b.unitId === 'zsu_3sq')?.minefieldId ?? null,
@@ -1061,7 +1066,8 @@ async function verifyViewport(label, width, height) {
       `${label}: Wave C Engineering (dig/mines/breach) failed: ${JSON.stringify(waveCActionsCheck)}`);
 
     assert(waveCActionsCheck.mineShape === 'strip', `${label}: mines order did not create a strip minefield: ${JSON.stringify(waveCActionsCheck)}`);
-    assert(waveCActionsCheck.breachBeforeKnownOk === false && waveCActionsCheck.breachBeforeKnownReason === 'no_known_minefield' && waveCActionsCheck.fieldsBeforeEnemy === 1
+    assert(waveCActionsCheck.breachBeforeKnownOk === false && waveCActionsCheck.breachBeforeKnownReason === 'too_far' && waveCActionsCheck.fieldsBeforeEnemy === 1
+      && waveCActionsCheck.breachUndetectedOk === false && waveCActionsCheck.breachUndetectedReason === 'too_far' && waveCActionsCheck.breachesBeforeDetection === 0
       && waveCActionsCheck.breachMinefieldId === waveCActionsCheck.enemyStripId && waveCActionsCheck.mineCount === 2,
       `${label}: breach must target only a known nearby minefield: ${JSON.stringify(waveCActionsCheck)}`);
 
