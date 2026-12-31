@@ -22,7 +22,7 @@ import {
 import { createMdmpPlan, MDMP_POSTURES } from "./mdmp_campaign.js";
 import { buildDoctrineBattleConfig, createAoCircle } from "./victory.js";
 import { addBattery, createFireSupportState } from "./fire_support.js";
-import { applyDeploymentToScenario, defaultDistanceFromContactAxisM, SANDBOX_DEPLOYMENT_DATA } from "./sandbox_deployment.js";
+import { applyDeploymentToScenario, defaultDistanceFromContactAxisM, SANDBOX_DEPLOYMENT_DATA, deploymentLatLon, deploymentZone, deploymentFrame, toLocal } from "./sandbox_deployment.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
 import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
@@ -2335,6 +2335,10 @@ export function buildSandboxScenario(setup, options = {}) {
       doctrinal: {
         holdTurns: doctrinalRules.holdTurns,
         earlyObjectiveWin: doctrinalRules.combos[taskCombo].earlyObjectiveWin === true,
+        objectiveHoldTurns: doctrinalRules.objectiveHoldTurns,
+        defenderCombatPowerMinFraction: doctrinalRules.defenderCombatPowerMinFraction,
+        attackerCombatPowerMinFraction: doctrinalRules.attackerCombatPowerMinFraction,
+        contactNearAreaM: doctrinalRules.contactNearAreaM,
       },
       areas: clone(areas),
       lines: clone(lines),
@@ -2388,6 +2392,7 @@ export function buildSandboxScenario(setup, options = {}) {
   for (const side of SANDBOX_SIDE_IDS) {
     scenarioDraft.batteries.push(...buildSideBatteries(side, scenarioDraft.units.filter((u) => u.side === side), anchors[side]));
   }
+  assignDeploymentObjectives(scenarioDraft, taskCombo);
   return scenarioDraft;
 }
 
@@ -2472,3 +2477,80 @@ export {
   setDeploymentLosProvider,
   getDeploymentLosStats,
 } from "./sandbox_deployment.js";
+
+/**
+ * Цели Полигона из развёртывания (геометрия сценария, не разведданные).
+ * Район обороны стороны — передняя полоса её зоны развёртывания.
+ * attack_defense: наступающий получает район обороны обороняющегося, обороняющийся — свой район.
+ * attack_attack: обе стороны — ключевая местность между силами (район задачи на оси).
+ * defense_defense: каждая сторона — свой район обороны.
+ */
+function defensiveAreaOf(scenario, side) {
+  const O = TASKS_DATA.objectives;
+  const zone = deploymentZone(scenario, side);
+  const frame = deploymentFrame(scenario, side);
+  const eb = scenario.deployment?.sides?.[side]?.echelonByUnit || {};
+  const d0 = zone.frontDepthM;
+  let rear = d0;
+  for (const u of scenario.units) {
+    if (u.side !== side || !u.position) continue;
+    const e = eb[u.id];
+    if (!e || e.echelon !== 1 || e.level === "support") continue;
+    rear = Math.max(rear, toLocal(frame, u.position).depthM);
+  }
+  const depth = Math.min(O.defensiveAreaMaxDepthM, Math.max(O.defensiveAreaMinDepthM, rear - d0 + O.defensiveAreaRearMarginM));
+  const front = d0 - O.defensiveAreaFrontMarginM;
+  const back = d0 + depth;
+  const w = zone.halfWidthM;
+  const polygon = [
+    deploymentLatLon(scenario, side, -w, front),
+    deploymentLatLon(scenario, side, w, front),
+    deploymentLatLon(scenario, side, w, back),
+    deploymentLatLon(scenario, side, -w, back),
+  ];
+  const c = deploymentLatLon(scenario, side, 0, (front + back) / 2);
+  return {
+    id: "def_area_" + side,
+    name: "Район обороны",
+    shape: "polygon",
+    polygon,
+    center: c.mgrs,
+    radiusM: Math.round(Math.hypot(w, (back - front) / 2)),
+    ownerSide: side,
+    kind: "defensive_area",
+    frontDepthM: Math.round(front),
+    rearDepthM: Math.round(back),
+  };
+}
+
+function assignDeploymentObjectives(scenario, taskCombo) {
+  const axis = (scenario.sandboxVictory.areas || [])[0] || null;
+  const areas = {};
+  for (const side of SANDBOX_SIDE_IDS) areas[side] = defensiveAreaOf(scenario, side);
+  const objectivesBySide = {};
+  for (const side of SANDBOX_SIDE_IDS) {
+    const enemy = side === "zsu" ? "rf" : "zsu";
+    const task = scenario.sideTasks[side].type;
+    let obj;
+    if (taskCombo === "attack_attack" && axis) obj = { ...clone(axis), kind: "axis_key_terrain" };
+    else if (task === "attack") obj = areas[enemy];
+    else obj = areas[side];
+    objectivesBySide[side] = clone(obj);
+    scenario.sideTasks[side].areaId = obj.id;
+    scenario.sideTasks[side].area = clone(obj);
+    scenario.sideTasks[side].objectiveId = obj.id;
+  }
+  scenario.objectivesBySide = objectivesBySide;
+  scenario.defensiveAreas = areas;
+  const union = [];
+  for (const side of SANDBOX_SIDE_IDS) {
+    const o = objectivesBySide[side];
+    if (!union.some((x) => x.id === o.id)) union.push(clone(o));
+  }
+  scenario.objectives = union;
+  if (scenario.sandboxVictory.rules === "doctrinal") {
+    scenario.sandboxVictory.objectivesBySide = clone(objectivesBySide);
+    scenario.sandboxVictory.defensiveAreas = clone(areas);
+    if (scenario.doctrineConfig) scenario.doctrineConfig.objectiveZones = union.map((o) => ({ ...clone(o), holdTurnsRequired: TASKS_DATA.victoryDefaults.doctrinal.objectiveHoldTurns, stage: "immediate" }));
+  }
+}

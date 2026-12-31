@@ -128,6 +128,12 @@ export function toLocal(frame, pos) {
   return { acrossM: along, depthM: perp * sign };
 }
 
+/** Точка стороны по смещению вдоль оси (acrossM) и глубине от оси в тыл стороны (depthM). */
+export function deploymentLatLon(scenario, side, acrossM, depthM) {
+  const p = toLatLon(deploymentFrame(scenario, side), acrossM, depthM);
+  return { lat: p.lat, lon: p.lon, mgrs: p.mgrs };
+}
+
 export function deploymentZone(scenario, side) {
   const frame = deploymentFrame(scenario, side);
   const z = DEPLOY_DATA.zone;
