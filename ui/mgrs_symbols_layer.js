@@ -1448,7 +1448,10 @@ function drawUnitLabel(ctx, x, y, unit, aff, selected, tone = null) {
   const total = soldiers.length;
   const baseName = unit.shortName || unit.name || unit.id || "";
   if (!baseName) return;
-  const label = total > 0 ? (baseName + " (" + alive + "/" + total + ")") : String(baseName);
+  const detSuffix = /-d(\d+)$/.exec(String(unit.id || ""));
+  const suffix = detSuffix && unit.isDetachment !== false ? "-d" + detSuffix[1] : "";
+  const named = suffix && !String(baseName).endsWith(suffix) ? String(baseName) + suffix : String(baseName);
+  const label = total > 0 ? (named + " (" + alive + "/" + total + ")") : named;
 
   ctx.save();
   ctx.font = "600 11px system-ui, -apple-system, sans-serif";

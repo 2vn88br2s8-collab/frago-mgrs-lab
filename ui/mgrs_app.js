@@ -2,7 +2,20 @@
 // Волна A4: подключение реального игрового цикла (turn_engine, maneuver_modes, tccc_turn_bridge, victory)
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
-import { createRadialMenu } from "./radial_menu.js";
+import { createRadialMenu, RADIAL_SCHEMA } from "./radial_menu.js";
+import { createUnitSplitModal } from "./unit_split_ui.js";
+import {
+  isDetachmentUnit,
+  detachmentSuffixOf,
+  mergeCheck,
+  buildSplitOrder,
+  buildMergeOrder,
+  dispatchSplitOrder,
+  dispatchMergeOrder,
+  hqTreeRows,
+  queuedSplitMergeOrders,
+  turnRefusalMessages,
+} from "./unit_split_adapter.js";
 import {
   chainSpecForRadialAction,
   enqueueChainMove,
@@ -242,9 +255,7 @@ export const MANEUVER_MODE_SHORT_RU = Object.freeze({
 });
 
 /** Действия радиального меню, отложенные до Волны C (явно помечены как недоступные). */
-export const WAVE_C_PENDING_ACTIONS = Object.freeze({
-  unit_split: "Деление отряда (в разработке)",
-});
+export const WAVE_C_PENDING_ACTIONS = Object.freeze({});
 
 // Приказы неизменённого радиального меню → тактическое действие подразделения.
 const RADIAL_TO_TACTICAL_ACTION = Object.freeze({
@@ -1451,11 +1462,17 @@ export function initMgrsHud() {
     const cyc = document.getElementById("ttUnitCycler");
     if (!el || !cyc) return;
     const list = controllableUnits();
-    el.innerHTML = `<div class="tt-cycler-list-head">Отряды (${list.length})</div>` + list.map((u) => {
+    const byId = new Map(list.map((u) => [u.id, u]));
+    const tree = hqTreeRows({ units: list }, null);
+    el.innerHTML = `<div class="tt-cycler-list-head">Отряды (${list.length})</div><div class="tt-hq-tree" data-hq-tree="cycler">` + tree.map((row) => {
+      const u = byId.get(row.id);
+      if (!u) return "";
       const active = u.id === state.selectedUnitId;
-      return `<button type="button" class="tt-cycler-list-row${active ? " is-active" : ""}" role="option" aria-selected="${active}" data-cycler-pick="${esc(u.id)}">`
-        + `<span class="tt-cycler-list-name">${esc(unitPickerTitle(u))}</span><small>${esc(unitListStatusRu(u))}</small></button>`;
-    }).join("");
+      const suffix = row.suffix || detachmentSuffixOf(u);
+      const title = unitPickerTitle(u) + (suffix && !String(unitPickerTitle(u)).endsWith(suffix) ? suffix : "");
+      return `<button type="button" class="tt-cycler-list-row tt-hq-tree-row${active ? " is-active" : ""}" role="option" aria-selected="${active}" data-depth="${row.depth}" data-hq-parent="${esc(row.parentId || "")}" data-cycler-pick="${esc(u.id)}">`
+        + `<span class="tt-cycler-list-name">${esc(title)}</span><small>${esc(unitListStatusRu(u))}</small></button>`;
+    }).join("") + "</div>";
     el.hidden = false;
     cyclerListOpen = true;
     q("cycleLabel")?.setAttribute("aria-expanded", "true");
@@ -2924,6 +2941,27 @@ export function initMgrsHud() {
         handleQueuedRadialChoice(unit, actionId, item);
         return;
       }
+      if (actionId === "unit_split") {
+        ensureUnitSplitModal().open(unit);
+        return;
+      }
+      if (actionId === "unit_merge") {
+        const check = mergeCheck(state, unit);
+        if (!check.ok) {
+          showFlash(check.reasonRu);
+          addLog("приказ", `${unit.name || unit.id}: ${check.reasonRu}`);
+          return;
+        }
+        const order = buildMergeOrder(unit.id, check.parent.id);
+        const res = dispatchMergeOrder(state, order);
+        if (!res.ok) {
+          showFlash(res.error || res.reason || "Приказ на слияние не принят");
+          return;
+        }
+        showFlash("Приказ на слияние принят — выполнится в следующем ходе");
+        renderAll();
+        return;
+      }
       if (WAVE_C_PENDING_ACTIONS[actionId]) {
         const msg = `${WAVE_C_PENDING_ACTIONS[actionId]}: функция появится в Волне C.`;
         addLog("система", msg);
@@ -3004,7 +3042,11 @@ export function initMgrsHud() {
   if (typeof MutationObserver !== "undefined") {
     const radHost = document.getElementById("radialMenuHost");
     if (radHost) {
-      new MutationObserver(() => annotateWaveCRadialItems()).observe(radHost, { childList: true, subtree: true });
+      new MutationObserver(() => {
+        annotateWaveCRadialItems();
+        const u = radial.getUnit && radial.getUnit();
+        if (u) annotateMergeRadialItem(u);
+      }).observe(radHost, { childList: true, subtree: true });
       radHost.addEventListener("click", () => annotateWaveCRadialItems());
     }
     const radHostState = document.getElementById("radialMenuHost");
@@ -3082,6 +3124,46 @@ export function initMgrsHud() {
     return changed;
   }
 
+
+  let unitSplitModal = null;
+  function ensureUnitSplitModal() {
+    if (!unitSplitModal) {
+      unitSplitModal = createUnitSplitModal(document);
+      unitSplitModal.setOnSubmit((payload) => {
+        const order = buildSplitOrder(payload.unitId, payload.soldierIds, payload.vehicleIds, payload.ammoShare);
+        const res = dispatchSplitOrder(state, order);
+        if (!res.ok) {
+          showFlash(res.error || res.reason || "Приказ на деление не принят");
+          return;
+        }
+        showFlash("Приказ на деление принят — выполнится в следующем ходе");
+        renderAll();
+      });
+    }
+    return unitSplitModal;
+  }
+
+  function syncMergeRadialItem(unit) {
+    const group = RADIAL_SCHEMA.find((sec) => sec && sec.id === "unit");
+    if (!group || !Array.isArray(group.items)) return;
+    const idx = group.items.findIndex((it) => it && it.id === "unit_merge");
+    const want = isDetachmentUnit(unit);
+    if (want && idx < 0) group.items.splice(Math.min(2, group.items.length), 0, { id: "unit_merge", label: "Слить", icon: "unit" });
+    if (!want && idx >= 0) group.items.splice(idx, 1);
+  }
+
+  function annotateMergeRadialItem(unit) {
+    const host = document.getElementById("radialMenuHost");
+    if (!host) return;
+    const node = host.querySelector('[data-radial-id="unit_merge"]');
+    if (!node) return;
+    const check = mergeCheck(state, unit);
+    node.classList.toggle("radial-merge-disabled", !check.ok);
+    node.setAttribute("aria-disabled", String(!check.ok));
+    if (!check.ok) node.setAttribute("title", check.reasonRu);
+    else node.removeAttribute("title");
+  }
+
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
@@ -3097,8 +3179,10 @@ export function initMgrsHud() {
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
     lastRadialOpenedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     lastRadialOpenPos = { x: pt.x, y: pt.y };
+    syncMergeRadialItem(unit);
     radial.open(unit, pt.x, pt.y);
     annotateWaveCRadialItems();
+    annotateMergeRadialItem(unit);
     updateQueueHint();
     scheduleChainControlsUpdate();
     return true;
@@ -4628,6 +4712,8 @@ export function initMgrsHud() {
     renderAll();
     showTurnSummary(report);
     if (openDrawer === "log") renderLogDrawer();
+    const splitMergeRefusals = turnRefusalMessages(report);
+    if (splitMergeRefusals.length) showFlash(splitMergeRefusals.join(" · "));
     return { ...report, victoryStatus: state.victoryStatus, aiPlan, aiApplied, fireSupportReport, engineeringReport };
   }
 
@@ -6303,6 +6389,13 @@ export function initMgrsHud() {
     coaIstarUi,
     menuMdmpUi,
     radial,
+    unitSplit: {
+      open: (unitId) => {
+        const u = state.units.find((x) => x.id === unitId);
+        if (u) ensureUnitSplitModal().open(u);
+      },
+      orders: () => queuedSplitMergeOrders(state),
+    },
     legendTooltip,
     history: historyApi,
     hooks: { cardRoster, symbolsLayer, resolveSquadVolley },

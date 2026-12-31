@@ -79,6 +79,8 @@ import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.j
 import { submitFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
 import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from "./ai_commander.js";
 import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
+import { splitUnit, mergeNumericPool } from "./mission_planner.js";
+import unitSplitParams from "../data/unit_split_params.json" with { type: "json" };
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import sopParams from "../data/sop_params.json" with { type: "json" };
 import directFireRules from "../data/direct_fire_rules.json" with { type: "json" };
@@ -1500,7 +1502,256 @@ function checkOrderComms(state, unit, order, options = {}) {
   return null;
 }
 
+// ------------------------------------------------------------------ разделение и слияние подразделений
+
+const SPLIT_ORDER = "SPLIT_UNIT";
+const MERGE_ORDER = "MERGE_UNIT";
+
+function splitMergeType(order) {
+  if (!order || typeof order !== "object") return null;
+  const t = order.type ?? order.orderType ?? null;
+  return t === SPLIT_ORDER || t === MERGE_ORDER ? t : null;
+}
+
+function queueSplitMergeOrder(state, unitId, payload) {
+  const unit = findUnit(state, unitId);
+  if (!unit) return { ok: false, unitId, error: "Подразделение «" + unitId + "» не найдено." };
+  const g = guardPlayer(state, unitId);
+  // Мёртвое подразделение всё равно ставится в очередь: отказ фиксируется в фазе приказов.
+  if (!g.ok && unitAlive(unit)) return { ok: false, unitId, error: g.error };
+  if (!isSideHuman(state, unit.side)) return { ok: false, unitId, error: g.error };
+  if (!state.orderQueue || typeof state.orderQueue !== "object") state.orderQueue = createOrderQueue({ meta: { seed: state.seed } });
+  const res = enqueueOrder(state.orderQueue, {
+    unitId,
+    side: g.unit.side ?? null,
+    order: payload,
+    trigger: { type: "on_turn" },
+    labelRu: payload.type === SPLIT_ORDER ? "Разделение подразделения" : "Слияние подразделения",
+  }, { turn: state.turn, state, unit: g.unit });
+  return { ok: res.ok, unitId, queued: res.ok, entry: res.entry ?? null, reason: res.reason ?? null, error: res.ok ? undefined : res.reason };
+}
+
+/** Поставить в очередь приказ SPLIT_UNIT. Исполняется в фазе приказов следующего resolveTurn. */
+export function queueSplitOrder(state, spec = {}) {
+  const unitId = spec.unitId;
+  return queueSplitMergeOrder(state, unitId, {
+    type: SPLIT_ORDER,
+    unitId,
+    soldierIds: Array.isArray(spec.soldierIds) ? [...spec.soldierIds] : [],
+    ...(Array.isArray(spec.vehicleIds) ? { vehicleIds: [...spec.vehicleIds] } : {}),
+    ...(spec.ammoShare !== undefined ? { ammoShare: spec.ammoShare } : {}),
+  });
+}
+
+/** Поставить в очередь приказ MERGE_UNIT. Исполняется в фазе приказов следующего resolveTurn. */
+export function queueMergeOrder(state, spec = {}) {
+  const detachmentId = spec.detachmentId;
+  return queueSplitMergeOrder(state, detachmentId, {
+    type: MERGE_ORDER,
+    detachmentId,
+    parentId: spec.parentId,
+  });
+}
+
+function refuseSplitMerge(state, sink, orderType, unitId, code, reasonRu) {
+  const entry = { orderType, unitId, code, reasonRu };
+  if (state._turnMeta) {
+    if (!Array.isArray(state._turnMeta.splitMergeRefusals)) state._turnMeta.splitMergeRefusals = [];
+    state._turnMeta.splitMergeRefusals.push(entry);
+  }
+  addLog(state, "orders", { unitId, category: "разделение и слияние", text: reasonRu, details: entry }, sink);
+  return { ok: false, ...entry };
+}
+
+function nextDetachmentId(state, parentId) {
+  if (!state.detachmentCounters || typeof state.detachmentCounters !== "object") state.detachmentCounters = {};
+  let n = Number(state.detachmentCounters[parentId]) || 0;
+  let id;
+  do {
+    n += 1;
+    id = parentId + "-d" + n;
+  } while (findUnit(state, id));
+  state.detachmentCounters[parentId] = n;
+  return id;
+}
+
+function unitVehicleList(u) {
+  const list = [];
+  if (Array.isArray(u?.vehicles)) for (const v of u.vehicles) if (v) list.push(v);
+  if (u?.vehicle && typeof u.vehicle === "object" && u.vehicle !== u) list.push(u.vehicle);
+  return list;
+}
+
+function vehicleKey(v) {
+  return v && typeof v === "object" ? String(v.id ?? v.vehicleId ?? "") : String(v ?? "");
+}
+
+function applySplitUnit(state, payload, sink) {
+  const unitId = payload.unitId;
+  const unit = findUnit(state, unitId);
+  if (!unit || !unitAlive(unit)) {
+    return refuseSplitMerge(state, sink, SPLIT_ORDER, unitId, "split_dead_unit", "Разделение отклонено: подразделение «" + unitId + "» отсутствует или небоеспособно.");
+  }
+  const soldierIds = Array.isArray(payload.soldierIds) ? payload.soldierIds.map(String) : [];
+  const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : [];
+  if (!soldierIds.length) {
+    return refuseSplitMerge(state, sink, SPLIT_ORDER, unitId, "split_invalid_members", "Разделение отклонено: не указаны бойцы для выделенной группы подразделения «" + unitId + "».");
+  }
+  if (soldierIds.length >= soldiers.length) {
+    return refuseSplitMerge(state, sink, SPLIT_ORDER, unitId, "split_empty_parent", "Разделение отклонено: в подразделении «" + unitId + "» должен остаться хотя бы один боец.");
+  }
+  const have = new Set(soldiers.map((s) => String(s?.id)));
+  if (new Set(soldierIds).size !== soldierIds.length || soldierIds.some((id) => !have.has(id))) {
+    return refuseSplitMerge(state, sink, SPLIT_ORDER, unitId, "split_invalid_members", "Разделение отклонено: список бойцов подразделения «" + unitId + "» некорректен.");
+  }
+  const vehicleIds = Array.isArray(payload.vehicleIds) ? payload.vehicleIds.map(String) : [];
+  const vehicles = unitVehicleList(unit);
+  if (vehicleIds.some((id) => !vehicles.some((v) => vehicleKey(v) === id))) {
+    return refuseSplitMerge(state, sink, SPLIT_ORDER, unitId, "split_invalid_members", "Разделение отклонено: указанная машина не входит в подразделение «" + unitId + "».");
+  }
+  const detId = nextDetachmentId(state, unit.id);
+  let split;
+  try {
+    split = splitUnit(unit, {
+      soldierIds,
+      detachmentId: detId,
+      ...(payload.ammoShare !== undefined ? { ammoShare: payload.ammoShare } : {}),
+    });
+  } catch (e) {
+    return refuseSplitMerge(state, sink, SPLIT_ORDER, unitId, "split_invalid_members", "Разделение отклонено: " + (e?.message ?? e));
+  }
+  const parent = split.parent;
+  const detachment = split.detachment;
+  if (vehicleIds.length) {
+    const moving = [];
+    if (Array.isArray(parent.vehicles)) {
+      parent.vehicles = parent.vehicles.filter((v) => {
+        if (v && vehicleIds.includes(vehicleKey(v))) { moving.push(v); return false; }
+        return true;
+      });
+    }
+    if (parent.vehicle && typeof parent.vehicle === "object" && parent.vehicle !== parent && vehicleIds.includes(vehicleKey(parent.vehicle))) {
+      moving.push(parent.vehicle);
+      delete parent.vehicle;
+      if (parent.vehicleProfileId !== undefined) {
+        detachment.vehicleProfileId = parent.vehicleProfileId;
+        delete parent.vehicleProfileId;
+      }
+    }
+    if (Array.isArray(detachment.vehicles)) detachment.vehicles = detachment.vehicles.filter((v) => v && vehicleIds.includes(vehicleKey(v)));
+    else if (moving.length && Array.isArray(unit.vehicles)) detachment.vehicles = moving;
+    if (!Array.isArray(unit.vehicles) && moving.length === 1) detachment.vehicle = moving[0];
+  } else {
+    if (detachment.vehicle && typeof detachment.vehicle === "object" && detachment.vehicle !== detachment) delete detachment.vehicle;
+    if (Array.isArray(detachment.vehicles)) detachment.vehicles = [];
+    if (unit.vehicleProfileId !== undefined) delete detachment.vehicleProfileId;
+  }
+  const idx = state.units.indexOf(unit);
+  parent.id = unit.id;
+  state.units[idx] = parent;
+  detachment.id = detId;
+  detachment.parentId = unit.id;
+  detachment.isDetachment = true;
+  detachment.splitFromId = unit.id;
+  detachment.route = null;
+  detachment.order = null;
+  detachment.fireTargetId = null;
+  for (const s of detachment.soldiers || []) {
+    if (s && typeof s === "object" && s.originalParentId == null) s.originalParentId = unit.id;
+  }
+  const placed = initUnit(detachment, state);
+  placed.parentId = unit.id;
+  placed.isDetachment = true;
+  for (const s of placed.soldiers || []) if (s && s.originalParentId == null) s.originalParentId = unit.id;
+  state.units.splice(idx + 1, 0, placed);
+  addLog(state, "orders", {
+    unitId: unit.id, side: unit.side, category: "разделение и слияние",
+    text: split.reasonRu,
+    details: { orderType: SPLIT_ORDER, detachmentId: detId },
+  }, sink);
+  return { ok: true, detachmentId: detId };
+}
+
+function poolVehicles(parent, detachment) {
+  const extra = unitVehicleList(detachment);
+  if (!extra.length) return;
+  if (!parent.vehicle && !Array.isArray(parent.vehicles) && extra.length === 1) {
+    parent.vehicle = extra[0];
+    if (parent.vehicleProfileId === undefined && detachment.vehicleProfileId !== undefined) parent.vehicleProfileId = detachment.vehicleProfileId;
+    return;
+  }
+  if (!Array.isArray(parent.vehicles)) parent.vehicles = [];
+  if (parent.vehicle && typeof parent.vehicle === "object" && parent.vehicle !== parent) {
+    parent.vehicles.push(parent.vehicle);
+    delete parent.vehicle;
+  }
+  for (const v of extra) if (!parent.vehicles.includes(v)) parent.vehicles.push(v);
+}
+
+function removeUnitReferences(state, unitId) {
+  if (state.orderQueue && Array.isArray(state.orderQueue.orders)) {
+    state.orderQueue.orders = state.orderQueue.orders.filter((o) => o && o.unitId !== unitId);
+  }
+  for (const u of state.units || []) {
+    if (!u) continue;
+    if (u.fireTargetId === unitId) { u.fireTargetId = null; u.fireTargetSource = null; }
+    if (Array.isArray(u.detectedEnemyIds)) u.detectedEnemyIds = u.detectedEnemyIds.filter((id) => id !== unitId);
+    if (Array.isArray(u.detectedBy)) u.detectedBy = u.detectedBy.filter((id) => id !== unitId);
+  }
+  const contacts = state.intel?.contacts;
+  if (contacts && typeof contacts === "object") {
+    for (const side of Object.keys(contacts)) {
+      if (contacts[side] && typeof contacts[side] === "object") delete contacts[side][unitId];
+    }
+  }
+  if (state.intelViews && typeof state.intelViews === "object") {
+    for (const side of Object.keys(state.intelViews)) {
+      const view = state.intelViews[side];
+      if (!view || typeof view !== "object") continue;
+      for (const key of ["enemyContacts", "ownUnits"]) {
+        if (Array.isArray(view[key])) view[key] = view[key].filter((c) => c && c.id !== unitId && c.unitId !== unitId && c.targetId !== unitId && c.contactId !== unitId);
+      }
+    }
+  }
+}
+
+function applyMergeUnit(state, payload, sink) {
+  const detachmentId = payload.detachmentId;
+  const parentId = payload.parentId;
+  const detachment = findUnit(state, detachmentId);
+  const parent = findUnit(state, parentId);
+  if (!detachment || !parent || !unitAlive(detachment) || !unitAlive(parent)) {
+    return refuseSplitMerge(state, sink, MERGE_ORDER, detachmentId, "merge_dead_unit", "Слияние отклонено: выделенная группа «" + detachmentId + "» или подразделение «" + parentId + "» отсутствует либо небоеспособно.");
+  }
+  if (sideGroup(detachment.side) !== sideGroup(parent.side)) {
+    return refuseSplitMerge(state, sink, MERGE_ORDER, detachmentId, "merge_side_mismatch", "Слияние отклонено: «" + detachmentId + "» и «" + parentId + "» принадлежат разным сторонам.");
+  }
+  const maxM = Number(unitSplitParams.mergeMaxDistanceM) || 50;
+  const dist = distanceMeters(detachment.position, parent.position);
+  if (!(dist <= maxM)) {
+    return refuseSplitMerge(state, sink, MERGE_ORDER, detachmentId, "merge_too_far", "Слияние отклонено: расстояние между «" + detachmentId + "» и «" + parentId + "» больше " + maxM + " м.");
+  }
+  parent.soldiers = [...(parent.soldiers || []), ...(detachment.soldiers || [])];
+  if (parent.ammo !== undefined || detachment.ammo !== undefined) parent.ammo = mergeNumericPool(parent.ammo, detachment.ammo);
+  if (parent.resources !== undefined || detachment.resources !== undefined) parent.resources = mergeNumericPool(parent.resources, detachment.resources);
+  if (parent.supplies !== undefined || detachment.supplies !== undefined) parent.supplies = mergeNumericPool(parent.supplies, detachment.supplies);
+  if (typeof parent.strength === "number" || typeof detachment.strength === "number") parent.strength = parent.soldiers.length;
+  poolVehicles(parent, detachment);
+  state.units = state.units.filter((u) => u !== detachment);
+  removeUnitReferences(state, detachmentId);
+  addLog(state, "orders", {
+    unitId: parentId, side: parent.side, category: "разделение и слияние",
+    text: "Выделенная группа «" + detachmentId + "» влита в подразделение «" + parentId + "».",
+    details: { orderType: MERGE_ORDER, detachmentId, parentId },
+  }, sink);
+  return { ok: true, parentId, detachmentId };
+}
+
+
 export function setUnitOrder(state, unitId, order, options = {}) {
+  const splitType = splitMergeType(order);
+  if (splitType === SPLIT_ORDER) return queueSplitOrder(state, { ...order, unitId: order.unitId ?? unitId });
+  if (splitType === MERGE_ORDER) return queueMergeOrder(state, { detachmentId: order.detachmentId ?? unitId, parentId: order.parentId });
   const g = guardPlayer(state, unitId);
   if (!g.ok) return { ok: false, unitId, error: g.error };
   const commsBlock = checkOrderComms(state, g.unit, order, options);
@@ -3232,6 +3483,10 @@ function nearestDetectedEnemy(state, unit) {
 // ------------------------------------------------------------------ Фаза 2: Приказы, ИИ, Очередь, SOP
 
 function applyQueuedPayload(state, entry, sink) {
+  const earlyPayload = entry.order ?? entry.payload ?? {};
+  const queuedSplitType = splitMergeType(earlyPayload);
+  if (queuedSplitType === SPLIT_ORDER) return applySplitUnit(state, { ...earlyPayload, unitId: earlyPayload.unitId ?? entry.unitId }, sink);
+  if (queuedSplitType === MERGE_ORDER) return applyMergeUnit(state, { ...earlyPayload, detachmentId: earlyPayload.detachmentId ?? entry.unitId }, sink);
   const unit = findUnit(state, entry.unitId);
   if (!unit || !unitAlive(unit)) return { ok: false, reason: "Подразделение отсутствует или небоеспособно." };
   const payload = entry.order ?? entry.payload ?? {};
@@ -5221,6 +5476,7 @@ export function resolveTurn(state, options = {}) {
     movedUnits: moved,
     engagements: combat.engagements,
     fireRefusals: combat.fireRefusals ?? [],
+    refusals: deepClone(state._turnMeta?.splitMergeRefusals ?? []),
     casualtiesByUnit: diffUnitCasualties(preTurnCasualties, state.units),
     fireSupport: combat.fireSupport,
     fireSupportReport: state._turnMeta?.fireSupportReport ?? null,
