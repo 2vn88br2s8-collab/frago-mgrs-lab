@@ -3280,6 +3280,13 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
     const fuelL = tr.totalFuelL;
     if (fuelL > 0) u.fuelUsedL = r2((u.fuelUsedL ?? 0) + fuelL);
     const speedMps = Number(mr.effectiveSpeedMps) || (mr.etaSec > 0 ? mr.distanceM / mr.etaSec : 0);
+    // Направление последнего движения корпуса: maneuver_modes записывает его в bearingDeg при шаге по маршруту.
+    // Используется resolveVehicleHullHeading (src/squad_combat.js) для ракурса попадания по технике.
+    if (movedM > 0.01) {
+      let h = typeof u.bearingDeg === "number" && Number.isFinite(u.bearingDeg) ? u.bearingDeg : null;
+      if (h === null && tr.startPos) h = bearingDegBetween(tr.startPos, u.position);
+      if (typeof h === "number" && Number.isFinite(h)) u.lastMoveHeadingDeg = ((h % 360) + 360) % 360;
+    }
     u.lastMove = {
       movedM: r1(movedM),
       speedMps: r2(speedMps),
@@ -3648,6 +3655,24 @@ function pairKey(a, b) { return [a, b].sort().join("|"); }
 
 // ------------------------------------------------------------------ Фаза 5: Огонь, ОВгП, КБР, укрытия DEM
 
+/** Контакты Known стороны уровня detected/identified с расчётной позицией (без Actual). */
+function knownThreatsBySide(state) {
+  const out = { zsu: [], rf: [] };
+  for (const side of ["zsu", "rf"]) {
+    const contacts = state?.intel?.contacts?.[side];
+    if (!contacts || typeof contacts !== "object") continue;
+    for (const c of Object.values(contacts)) {
+      if (!c || c.expired) continue;
+      const lvl = c.level ?? c.contactLevel;
+      if (lvl !== "detected" && lvl !== "identified") continue;
+      if (!c.estimatedPosition) continue;
+      out[side].push({ id: String(c.contactId ?? c.targetId ?? ""), position: deepClone(c.estimatedPosition) });
+    }
+    out[side].sort((a, b) => a.id.localeCompare(b.id));
+  }
+  return out;
+}
+
 function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const engagements = [];
   const engagedPairs = new Set();
@@ -3676,6 +3701,9 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       if (!state.fireSupport) state.fireSupport = createFireSupportState({ seed: state.seed, turn: state.turn, turnMinutes: state.turnDurationMin });
       try { spawnLocalSmokeScreen(state.fireSupport, smokeOpts); } catch { /* ignore */ }
     },
+    // Known каждой стороны (обнаруженные/опознанные контакты, расчётная позиция) — для ориентации
+    // неподвижной техники лбом к ближайшей известной угрозе. Actual-позиции противника не передаются.
+    knownThreatsBySide: knownThreatsBySide(state),
   });
   const buildPairCtx = (u, target) => {
     const base = buildBaseCtx();

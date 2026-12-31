@@ -452,6 +452,34 @@ export function resolveSquadFrontDeg(unit, spec = null) {
   return unit?.side === "rf" ? 270 : 90;
 }
 
+/**
+ * Назначенный сектор / фронт подразделения по тому же списку приоритетов, что и resolveSquadFrontDeg,
+ * но без значений по умолчанию: null, если ни одно поле направления не задано.
+ */
+export function resolveAssignedSquadFrontDeg(unit, spec = null) {
+  const candidates = [
+    spec?.facingDeg,
+    spec?.azimuthDeg,
+    unit?.facingDeg,
+    unit?.sectorBearingDeg,
+    unit?.actionHeadingDeg,
+    unit?.headingDeg,
+    unit?.ambushSector?.bearingDeg,
+    unit?.ambushSector?.azimuthDeg,
+    unit?.observationSector?.bearingDeg,
+    unit?.observationSector?.azimuthDeg,
+    unit?.reconSector?.bearingDeg,
+    unit?.reconSector?.azimuthDeg,
+    unit?.sector?.bearingDeg,
+    unit?.sector?.azimuthDeg,
+    unit?.bearingDeg,
+  ];
+  for (const c of candidates) {
+    if (isNum(c)) return normalizeFacingDeg(c);
+  }
+  return null;
+}
+
 function aliveSoldierGridPoints(state, unit) {
   if (!unit) return [];
   const pts = [];
