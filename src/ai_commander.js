@@ -1269,6 +1269,18 @@ function shouldDefenderWithdraw(unit, nearestEnemyD, defRules) {
   return { withdraw: reasons.length > 0, reasons };
 }
 
+function boundDistanceM(state, unit, mode, atkRules) {
+  const raw = rawUnitOf(state, unit.id);
+  const turnMin = Number.isFinite(state?.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : 10;
+  const hasVehicle = Boolean(raw?.vehicle || unit?.vehicle || raw?.moverClass === "wheeled" || raw?.moverClass === "tracked");
+  const baseMPerMin = hasVehicle
+    ? (atkRules.baseSpeedVehicleMPerMin ?? 200)
+    : (atkRules.baseSpeedInfantryMPerMin ?? 65);
+  const speedFactor = MANEUVER_MODES[mode]?.speedFactor ?? 0.78;
+  const util = atkRules.boundUtilization ?? 0.85;
+  return Math.max(120, Math.round(baseMPerMin * speedFactor * turnMin * util));
+}
+
 function buildSideTaskContext(state, g, view, area, units, task) {
   const atkRules = AI_TASK_RULES.attack || {};
   const initOwn = Array.isArray(state?.initialUnits)
@@ -1591,7 +1603,11 @@ function planAiTaskTurn(state, g, options, task) {
   const supEffortCenter = -ctx.effortSign * (atkRules.supportingEffortLateralM ?? 550);
   const supEffortHalfW = atkRules.supportingEffortHalfWidthM ?? 350;
   const reconLeadMinM = atkRules.reconLeadMinM ?? 250;
-  const reconAheadReady = reconUnits.length === 0 || reconFrontAlongM >= mainFrontAlongM + reconLeadMinM || assaultPhase;
+  const reconLeadTargetAheadM = atkRules.reconLeadTargetAheadM ?? 1200;
+  const projectedReconFrontAlongM = reconUnits.length > 0
+    ? Math.max(reconFrontAlongM, mainFrontAlongM + reconLeadTargetAheadM)
+    : Infinity;
+  const reconAheadReady = reconUnits.length === 0 || reconFrontAlongM >= mainFrontAlongM + reconLeadMinM || assaultPhase || (view.turn ?? 1) === 1;
 
   // Назначение разнесённой полосы движения для подразделения (без общей сетки 55 м)
   function laneAcrossFor(unit, kind) {
@@ -1737,9 +1753,17 @@ function planAiTaskTurn(state, g, options, task) {
         });
         continue;
       }
-      const maxReconAlong = ctx.axisDistToArea + (area.radiusM ?? 300) * 0.4;
-      const leadTarget = mainFrontAlongM + (atkRules.reconLeadTargetAheadM ?? 850);
-      const nextAlong = Math.min(maxReconAlong, Math.max(curProj.alongM + (atkRules.reconBoundM ?? 800), leadTarget));
+      // Разведка продолжает поиск за осью соприкосновения до вскрытия обороны противника
+      const catchingUp = curProj.alongM < mainFrontAlongM;
+      const recMode = catchingUp ? (atkRules.reconCatchupMode ?? "fast") : (atkRules.reconScreenMode ?? "stealth");
+      const recStepM = boundDistanceM(state, unit, recMode, atkRules);
+      const searchPastM = atkRules.reconSearchDepthPastAxisM ?? 3500;
+      const maxReconAlong = ctx.axisDistToArea + searchPastM;
+      const leadTarget = mainFrontAlongM + reconLeadTargetAheadM;
+      const desiredRecAlong = catchingUp
+        ? Math.min(leadTarget, curProj.alongM + recStepM * 1.4)
+        : Math.max(curProj.alongM + recStepM, leadTarget);
+      const nextAlong = Math.min(maxReconAlong, desiredRecAlong);
       const recAcross = laneAcrossFor(unit, "recon");
       const recGoal = clearPoint(view.scene, axisPoint(ctx.ownOrigin, ctx.forwardDeg, nextAlong, recAcross), null);
       if (dist(unit.position, recGoal) <= arrive) {
@@ -1756,9 +1780,6 @@ function planAiTaskTurn(state, g, options, task) {
         });
         continue;
       }
-      // Если разведка стартовала позади первой линии — быстро выдвигается вперёд, затем ведёт разведку скрытно
-      const catchingUp = curProj.alongM < mainFrontAlongM;
-      const recMode = catchingUp ? (atkRules.reconCatchupMode ?? "fast") : (atkRules.reconScreenMode ?? "stealth");
       const route = taskWaypointRoute(recGoal, recMode, view.turn);
       orders.push({
         ...base,
@@ -1838,7 +1859,7 @@ function planAiTaskTurn(state, g, options, task) {
     const isOverwatchThisTurn = !hasUnfinishedBound && (!isReserve && plInfo && plInfo.platoonSize >= 2
       ? (assaultPhase
           ? (plInfo.memberIdx % 3 === (turnIdx % 3) && Boolean(fire))
-          : (plInfo.memberIdx % 2 !== (turnIdx % 2)))
+          : ((plInfo.memberIdx + plInfo.platoonIdx) % 2 !== (turnIdx % 2)))
       : (fireSup && (hashId(unit.id) % 2 !== (turnIdx % 2))));
 
     if (isOverwatchThisTurn) {
@@ -1856,27 +1877,44 @@ function planAiTaskTurn(state, g, options, task) {
       continue;
     }
 
-    // Скачок вперёд к цели/рубежу
-    const boundM = assaultPhase ? (atkRules.assaultBoundM ?? 750) : (atkRules.approachBoundM ?? 550);
+    // Определяем режим и длину скачка из длительности хода (state.turnDurationMin) и скорости режима манёвра
+    let plannedMode;
+    if (assaultPhase || fire) plannedMode = atkRules.assaultMode ?? "assault";
+    else if (contact) plannedMode = atkRules.approachContactMode ?? "assault";
+    else plannedMode = atkRules.approachMode ?? "contact";
+    if (MANEUVER_MODES[plannedMode]?.haltOnContact && (contact || fire || contacts.length > 0 || (unit.detectedEnemyIds || []).length)) {
+      plannedMode = atkRules.assaultMode ?? "assault";
+    }
+    const rawBoundM = boundDistanceM(state, unit, plannedMode, atkRules);
+    const t1Scale = ((view.turn ?? 1) === 1 && reconUnits.length > 0 && !assaultPhase)
+      ? (atkRules.turn1MainBoundScale ?? 0.65)
+      : 1;
+    const boundM = Math.max(120, Math.round(rawBoundM * t1Scale));
+
+    // Целевой рубеж: при обнаружении противника — к вскрытой позиции противника; до контакта — к району задачи (не обгоняя разведку)
     let desiredAlong;
-    if (assaultPhase && primaryContact) {
+    if (primaryContact) {
       const eProj = axisProject(primaryContact.position, ctx.ownOrigin, ctx.forwardDeg);
-      desiredAlong = Math.min(curProj.alongM + boundM, Math.max(eProj.alongM, objGoalAlong));
+      const targetAlong = Math.max(eProj.alongM - 150, objGoalAlong);
+      desiredAlong = Math.min(curProj.alongM + boundM, targetAlong);
     } else {
       desiredAlong = Math.min(objGoalAlong, curProj.alongM + boundM);
-      // При выдвижении без контакта главные силы не обгоняют разведку
       if (reconUnits.length > 0 && !assaultPhase) {
-        desiredAlong = Math.min(desiredAlong, reconFrontAlongM - reconLeadMinM);
+        const capAlong = (view.turn ?? 1) === 1
+          ? projectedReconFrontAlongM - reconLeadMinM
+          : reconFrontAlongM - reconLeadMinM;
+        desiredAlong = Math.min(desiredAlong, capAlong);
       }
     }
 
-    // Если расстояние до итоговой точки меньше одного скачка — идём прямо на итоговую точку
+    // Если расстояние до итоговой точки меньше одного скачка и контактов нет — идём на итоговую точку
     let goal;
-    if (desiredAlong >= objGoalAlong - arrive && !assaultPhase) {
+    if (!primaryContact && desiredAlong >= objGoalAlong - arrive && !assaultPhase) {
       goal = finalGoal;
     } else {
       const stepAlong = Math.max(curProj.alongM, desiredAlong);
-      const frac = Math.min(1, Math.max(0.25, (stepAlong - curProj.alongM) / Math.max(1, objGoalAlong - curProj.alongM)));
+      const denom = Math.max(1, Math.abs((primaryContact ? stepAlong : objGoalAlong) - curProj.alongM));
+      const frac = Math.min(1, Math.max(0.3, (stepAlong - curProj.alongM) / denom));
       const stepAcross = curProj.acrossM + (targetAcross - curProj.acrossM) * frac;
       goal = clearPoint(view.scene, axisPoint(ctx.ownOrigin, ctx.forwardDeg, stepAlong, stepAcross), null);
     }
@@ -1896,13 +1934,7 @@ function planAiTaskTurn(state, g, options, task) {
       continue;
     }
 
-    let mode;
-    if (assaultPhase || fire) mode = atkRules.assaultMode ?? "assault";
-    else if (contact) mode = atkRules.approachContactMode ?? "contact";
-    else mode = atkRules.approachMode ?? "stealth";
-    if (MANEUVER_MODES[mode]?.haltOnContact && (contact || fire || (unit.detectedEnemyIds || []).length)) {
-      mode = atkRules.assaultMode ?? "assault";
-    }
+    const mode = plannedMode;
 
     const existing = unit.route;
     const prevGoal = posOf(existing?.taskGoal) ?? routeGoal(existing);
