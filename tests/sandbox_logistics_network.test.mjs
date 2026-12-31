@@ -27,7 +27,7 @@ function test(name, fn) {
   try {
     fn();
     passed += 1;
-    console.log("ok  " + name);
+    console.log("PASS  " + name);
   } catch (err) {
     failed += 1;
     console.log("FAIL  " + name);
