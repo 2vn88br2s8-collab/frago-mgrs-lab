@@ -13,6 +13,8 @@ import {
   dispatchSplitOrder,
   dispatchMergeOrder,
   hqTreeRows,
+  queuedSplitMergeOrders,
+  turnRefusalMessages,
 } from "./unit_split_adapter.js";
 import {
   chainSpecForRadialAction,
@@ -2953,11 +2955,10 @@ export function initMgrsHud() {
         const order = buildMergeOrder(unit.id, check.parent.id);
         const res = dispatchMergeOrder(state, order);
         if (!res.ok) {
-          showFlash(res.refusal?.reasonRu || "Слияние отклонено");
+          showFlash(res.error || res.reason || "Приказ на слияние не принят");
           return;
         }
-        addLog("приказ", `Группа ${unit.id} слита с ${res.parentId}.`);
-        showFlash(`Группа слита с ${res.parentId}`);
+        showFlash("Приказ на слияние принят — выполнится в следующем ходе");
         renderAll();
         return;
       }
@@ -3132,11 +3133,10 @@ export function initMgrsHud() {
         const order = buildSplitOrder(payload.unitId, payload.soldierIds, payload.vehicleIds, payload.ammoShare);
         const res = dispatchSplitOrder(state, order);
         if (!res.ok) {
-          showFlash(res.refusal?.reasonRu || "Деление отклонено");
+          showFlash(res.error || res.reason || "Приказ на деление не принят");
           return;
         }
-        addLog("приказ", `Отряд ${payload.unitId}: отделена группа ${res.detachmentId}.`);
-        showFlash(`Отделена группа ${res.detachmentId}`);
+        showFlash("Приказ на деление принят — выполнится в следующем ходе");
         renderAll();
       });
     }
@@ -4712,6 +4712,8 @@ export function initMgrsHud() {
     renderAll();
     showTurnSummary(report);
     if (openDrawer === "log") renderLogDrawer();
+    const splitMergeRefusals = turnRefusalMessages(report);
+    if (splitMergeRefusals.length) showFlash(splitMergeRefusals.join(" · "));
     return { ...report, victoryStatus: state.victoryStatus, aiPlan, aiApplied, fireSupportReport, engineeringReport };
   }
 
@@ -6392,7 +6394,7 @@ export function initMgrsHud() {
         const u = state.units.find((x) => x.id === unitId);
         if (u) ensureUnitSplitModal().open(u);
       },
-      orders: () => (state.pendingUnitSplitOrders || []).slice(),
+      orders: () => queuedSplitMergeOrders(state),
     },
     legendTooltip,
     history: historyApi,

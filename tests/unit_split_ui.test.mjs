@@ -150,8 +150,18 @@ const MODAL_JS = "(() => {" +
   "};" +
   "})()";
 
+async function resolveUiTurn(evalJs) {
+  const report = await evalJs("(() => { const r = window.__MGRS_APP__.resolveTurn(); return r ? { turn: r.turn, refusals: r.refusals || [], flash: document.getElementById('flash')?.textContent || '', flashVisible: !!document.getElementById('flash') && getComputedStyle(document.getElementById('flash')).display !== 'none' } : null; })()");
+  assert(report, "ход разрешён");
+  return report;
+}
+
+async function queueSplitFromModal(evalJs, unitId) {
+  await evalJs("(() => { const app = window.__MGRS_APP__; app.unitSplit.open(" + JSON.stringify(unitId) + "); const box = document.querySelector('#ttUnitSplitModal [data-us-soldier]'); box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true })); document.querySelector('#ttUnitSplitModal [data-us=\"split\"]').click(); })()");
+}
+
 try {
-  await test("2. 390×844: «Делить» открывает окно, правила кнопки «Отделить», приказ SPLIT_UNIT", async () => {
+  await test("2. 390×844: «Делить» открывает окно, правила кнопки «Отделить», очередь и исполнение SPLIT_UNIT", async () => {
     const page = await openPage(390, 844);
     const { evalJs, send } = page;
     try {
@@ -192,23 +202,25 @@ try {
 
       await evalJs("document.querySelector('#ttUnitSplitModal [data-us=\"split\"]').click()");
       await sleep(150);
-      const after = await evalJs("(() => {" +
-        "const app = window.__MGRS_APP__;" +
-        "const det = app.state.units.find((u) => u.id === 'zsu_2sq-d1');" +
-        "return {" +
-        "orders: app.unitSplit.orders()," +
-        "det: det ? { id: det.id, parentId: det.parentId, isDetachment: det.isDetachment, soldiers: det.soldiers.map((s) => s.id), original: det.soldiers.map((s) => s.originalParentId) } : null," +
-        "parentLeft: app.state.units.find((u) => u.id === 'zsu_2sq').soldiers.length," +
-        "modalOpen: !document.getElementById('ttUnitSplitModal').hidden," +
-        "};" +
-        "})()");
-      assert.equal(after.modalOpen, false, "окно закрылось");
-      assert.equal(after.orders.length, 1, "приказ записан");
-      assert.deepEqual(after.orders[0], { type: "SPLIT_UNIT", unitId: "zsu_2sq", soldierIds: [String(soldiers[0])], ammoShare: 0.25 });
-      assert(after.det && after.det.parentId === "zsu_2sq" && after.det.isDetachment === true, "группа создана: " + JSON.stringify(after.det));
+      const queued = await evalJs("(() => { const s = window.__MGRS_APP__.state; return { orders: (s.orderQueue?.orders || []).filter((e) => e.status === 'queued').map((e) => e.order), hasDet: s.units.some((u) => u.id === 'zsu_2sq-d1'), parentLeft: s.units.find((u) => u.id === 'zsu_2sq').soldiers.length, modalOpen: !document.getElementById('ttUnitSplitModal').hidden, flash: document.getElementById('flash')?.textContent || '' }; })()");
+      assert.equal(queued.modalOpen, false, "окно закрылось");
+      assert.deepEqual(queued.orders.filter((o) => o && o.type === "SPLIT_UNIT"), [{ type: "SPLIT_UNIT", unitId: "zsu_2sq", soldierIds: [String(soldiers[0])], ammoShare: 0.25 }]);
+      assert.equal(queued.hasDet, false, "до следующего хода группа не создана");
+      assert.equal(queued.parentLeft, soldiers.length, "до следующего хода состав отряда прежний");
+      assert.equal(queued.flash, "Приказ на деление принят — выполнится в следующем ходе");
+
+      const report = await resolveUiTurn(evalJs);
+      assert.deepEqual(report.refusals, []);
+      const after = await evalJs("(() => { const s = window.__MGRS_APP__.state; const i = s.units.findIndex((u) => u.id === 'zsu_2sq'); const det = s.units[i + 1]; return { det: det ? { id: det.id, parentId: det.parentId, isDetachment: det.isDetachment, splitFromId: det.splitFromId, route: det.route ?? null, soldiers: det.soldiers.map((s) => String(s.id)), original: det.soldiers.map((s) => s.originalParentId) } : null, parentLeft: s.units[i].soldiers.length, mockFields: 'pendingUnitSplitOrders' in s || 'unitSplitSeq' in s }; })()");
+      assert(after.det && after.det.id === "zsu_2sq-d1", "группа стоит сразу после родителя: " + JSON.stringify(after.det));
+      assert.equal(after.det.parentId, "zsu_2sq");
+      assert.equal(after.det.splitFromId, "zsu_2sq");
+      assert.equal(after.det.isDetachment, true);
+      assert(after.det.route === null || (Array.isArray(after.det.route) && after.det.route.length === 0), "у группы нет маршрута: " + JSON.stringify(after.det.route));
       assert.deepEqual(after.det.soldiers, [String(soldiers[0])]);
       assert.equal(after.det.original[0], "zsu_2sq", "originalParentId сохранён");
       assert.equal(after.parentLeft, soldiers.length - 1, "в отряде остались бойцы");
+      assert.equal(after.mockFields, false, "временных полей макета нет");
       assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
     } finally { await page.close(); }
   });
@@ -217,16 +229,13 @@ try {
     const page = await openPage(390, 844);
     const { evalJs } = page;
     try {
-      const split = await evalJs("(() => {" +
-        "const app = window.__MGRS_APP__;" +
-        "app.unitSplit.open('zsu_1sq');" +
-        "const box = document.querySelector('#ttUnitSplitModal [data-us-soldier]');" +
-        "box.checked = true;" +
-        "box.dispatchEvent(new Event('change', { bubbles: true }));" +
-        "document.querySelector('#ttUnitSplitModal [data-us=\"split\"]').click();" +
-        "return app.state.units.some((x) => x.id === 'zsu_1sq-d1');" +
-        "})()");
-      assert.equal(split, true, "группа zsu_1sq-d1 создана");
+      await evalJs("(() => { const s = window.__MGRS_APP__.state; s.aiEnabled = false; })()");
+      const initialIds = await evalJs("window.__MGRS_APP__.state.units.find((u) => u.id === 'zsu_1sq').soldiers.map((s) => String(s.id))");
+      await queueSplitFromModal(evalJs, "zsu_1sq");
+      await queueSplitFromModal(evalJs, "zsu_3sq");
+      assert.equal(await evalJs("window.__MGRS_APP__.state.units.some((x) => x.isDetachment)"), false, "до хода групп нет");
+      assert.deepEqual((await resolveUiTurn(evalJs)).refusals, []);
+      assert.equal(await evalJs("['zsu_1sq-d1', 'zsu_3sq-d1'].every((id) => window.__MGRS_APP__.state.units.some((x) => x.id === id))"), true, "движок создал обе группы");
 
       const labels = await evalJs("(() => {" +
         "const canvas = document.getElementById('map');" +
@@ -269,21 +278,38 @@ try {
       assert.equal(menu.disabled, "false", "рядом с родителем слияние доступно: " + JSON.stringify(menu));
       await evalJs("(" + CLICK_RADIAL + ")('Слить')");
       await sleep(120);
-      const merged = await evalJs("(() => { const app = window.__MGRS_APP__; return { orders: app.unitSplit.orders(), still: app.state.units.some((u) => u.id === 'zsu_1sq-d1') }; })()");
-      assert.equal(merged.still, false, "после слияния группа снята");
-      assert.deepEqual(merged.orders.at(-1), { type: "MERGE_UNIT", detachmentId: "zsu_1sq-d1", parentId: "zsu_1sq" });
+      const combinedIds = await evalJs("window.__MGRS_APP__.state.units.filter((u) => u.id === 'zsu_1sq' || u.id === 'zsu_1sq-d1').flatMap((u) => u.soldiers.map((s) => String(s.id))).sort()");
+      const closeDistance = await evalJs("(async () => { const m = await import('/src/mgrs.js'); const s = window.__MGRS_APP__.state; return m.distanceMeters(s.units.find((u) => u.id === 'zsu_1sq-d1').position, s.units.find((u) => u.id === 'zsu_1sq').position); })()");
+      assert(closeDistance <= 50, "расстояние для слияния: " + closeDistance);
+      const queuedMerge = await evalJs("(() => { const app = window.__MGRS_APP__; return { orders: (app.state.orderQueue?.orders || []).filter((e) => e.status === 'queued' && e.order?.type === 'MERGE_UNIT').map((e) => e.order), still: app.state.units.some((u) => u.id === 'zsu_1sq-d1'), flash: document.getElementById('flash')?.textContent || '' }; })()");
+      assert.equal(queuedMerge.still, true, "до следующего хода группа остаётся");
+      assert.deepEqual(queuedMerge.orders, [{ type: "MERGE_UNIT", detachmentId: "zsu_1sq-d1", parentId: "zsu_1sq" }]);
+      assert.equal(queuedMerge.flash, "Приказ на слияние принят — выполнится в следующем ходе");
 
-      await evalJs("(() => {" +
-        "const app = window.__MGRS_APP__;" +
-        "app.unitSplit.open('zsu_3sq');" +
-        "const box = document.querySelector('#ttUnitSplitModal [data-us-soldier]');" +
-        "box.checked = true;" +
-        "box.dispatchEvent(new Event('change', { bubbles: true }));" +
-        "document.querySelector('#ttUnitSplitModal [data-us=\"split\"]').click();" +
-        "const det = app.state.units.find((u) => u.id === 'zsu_3sq-d1');" +
-        "det.position = { lat: det.position.lat + 0.002, lon: det.position.lon };" +
-        "app.renderAll();" +
-        "})()");
+      // Второе слияние ставится в очередь, пока группа рядом; до исполнения группа отходит.
+      await openUnitMenu(evalJs, "zsu_3sq-d1");
+      assert.equal(await evalJs("document.querySelector('#radialMenuHost [data-radial-id=\"unit_merge\"]')?.getAttribute('aria-disabled')"), "false", "слияние второй группы доступно");
+      await evalJs("(" + CLICK_RADIAL + ")('Слить')");
+      await sleep(80);
+      await evalJs("(() => { const app = window.__MGRS_APP__; const det = app.state.units.find((u) => u.id === 'zsu_3sq-d1'); det.position = { lat: det.position.lat + 0.002, lon: det.position.lon }; })()");
+
+      const turn = await resolveUiTurn(evalJs);
+      const result = await evalJs("(() => { const s = window.__MGRS_APP__.state; return { near: s.units.some((u) => u.id === 'zsu_1sq-d1'), far: s.units.some((u) => u.id === 'zsu_3sq-d1'), parentCount: s.units.find((u) => u.id === 'zsu_1sq').soldiers.length, originalMarked: s.units.find((u) => u.id === 'zsu_1sq').soldiers.filter((x) => x.originalParentId === 'zsu_1sq').length }; })()");
+      assert.equal(result.near, false, "группа в пределах 50 м слита на следующем ходе");
+      assert.equal(result.originalMarked, 1, "боец группы вернулся в родительский отряд");
+      const returned = await evalJs("(() => { const s = window.__MGRS_APP__.state; return s.units.filter((u) => u.side === 'zsu').flatMap((u) => u.soldiers.map((x) => String(x.id))); })()");
+      assert.equal(new Set(returned).size, returned.length, "после слияния бойцы не повторяются");
+      const parentIds = await evalJs("window.__MGRS_APP__.state.units.find((u) => u.id === 'zsu_1sq').soldiers.map((s) => String(s.id)).sort()");
+      assert.deepEqual(parentIds, combinedIds, "родитель получил всех бойцов обеих частей");
+      assert.equal(result.far, true, "дальняя группа не слита");
+      assert.equal(turn.refusals.length, 1, "отказ движка: " + JSON.stringify(turn.refusals));
+      assert.equal(turn.refusals[0].orderType, "MERGE_UNIT");
+      assert.equal(turn.refusals[0].unitId, "zsu_3sq-d1");
+      assert.equal(turn.refusals[0].code, "merge_too_far");
+      assert(turn.refusals[0].reasonRu.length > 0);
+      assert(turn.flash.includes(turn.refusals[0].reasonRu), "отказ показан всплывающим сообщением: " + JSON.stringify(turn));
+      assert.equal(turn.flashVisible, true, "всплывающее сообщение видно");
+
       await openUnitMenu(evalJs, "zsu_3sq-d1");
       menu = await evalJs("(() => { const node = document.querySelector('#radialMenuHost [data-radial-id=\"unit_merge\"]'); return { disabled: node ? node.getAttribute('aria-disabled') : null, title: node ? node.getAttribute('title') : null }; })()");
       assert.equal(menu.disabled, "true", "дальше порога «Слить» недоступно: " + JSON.stringify(menu));

@@ -1,9 +1,8 @@
-// ui/unit_split_adapter.js — адаптер приказов деления и слияния отрядов.
-// Движковая часть ещё не подключена: здесь временная модель состояния по черновому контракту.
-// Когда появится движок, достаточно заменить dispatchSplitOrder / dispatchMergeOrder и чтение связи.
+// ui/unit_split_adapter.js — адаптер между интерфейсом и очередью приказов деления и слияния движка.
 
 import SPLIT_PARAMS from "../data/unit_split_params.json" with { type: "json" };
 import { distanceMeters } from "../src/mgrs.js";
+import { queueSplitOrder, queueMergeOrder } from "../src/turn_engine.js";
 
 export const DEFAULT_MERGE_MAX_DISTANCE_M = 50;
 
@@ -35,13 +34,13 @@ export function soldiersOf(unit) {
 }
 
 export function vehiclesOf(unit) {
-  if (Array.isArray(unit && unit.vehicles)) return unit.vehicles.filter((v) => v && (typeof v !== "object" || v.id != null));
-  if (Array.isArray(unit && unit.vehicleIds)) return unit.vehicleIds.map((id) => ({ id }));
-  return [];
+  const list = Array.isArray(unit && unit.vehicles) ? unit.vehicles.filter(Boolean) : [];
+  if (unit && unit.vehicle && typeof unit.vehicle === "object" && unit.vehicle !== unit) list.push(unit.vehicle);
+  return list;
 }
 
 export function vehicleIdOf(v) {
-  return typeof v === "object" ? String(v.id) : String(v);
+  return v && typeof v === "object" ? String(v.id ?? v.vehicleId ?? "") : String(v ?? "");
 }
 
 export function isDetachmentUnit(unit) {
@@ -113,125 +112,32 @@ export function buildMergeOrder(detachmentId, parentId) {
   return { type: "MERGE_UNIT", detachmentId, parentId };
 }
 
-function clone(v) {
-  return JSON.parse(JSON.stringify(v));
-}
-
-function nextDetachmentIndex(state, parentId) {
-  let max = 0;
-  const re = new RegExp("^" + parentId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "-d(\\d+)$");
-  for (const u of state.units || []) {
-    const m = re.exec(String(u && u.id || ""));
-    if (m) max = Math.max(max, Number(m[1]));
-  }
-  const hist = state.unitSplitSeq && Number(state.unitSplitSeq[parentId]);
-  if (Number.isFinite(hist)) max = Math.max(max, hist);
-  return max + 1;
-}
-
-function splitPool(value, share) {
-  if (typeof value === "number") {
-    const det = value * share;
-    return [value - det, det];
-  }
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const a = {};
-    const b = {};
-    for (const k of Object.keys(value)) {
-      const [x, y] = splitPool(value[k], share);
-      a[k] = x;
-      b[k] = y;
-    }
-    return [a, b];
-  }
-  return [value, value];
-}
-
-function refusal(order, unitId, code, reasonRu) {
-  return { orderType: order.type, unitId, code, reasonRu };
-}
-
-function recordOrder(state, order) {
-  if (!Array.isArray(state.pendingUnitSplitOrders)) state.pendingUnitSplitOrders = [];
-  state.pendingUnitSplitOrders.push(clone(order));
-}
-
-function recordRefusal(state, entry) {
-  if (!state.lastTurnReport || typeof state.lastTurnReport !== "object") state.lastTurnReport = {};
-  if (!Array.isArray(state.lastTurnReport.refusals)) state.lastTurnReport.refusals = [];
-  state.lastTurnReport.refusals.push(entry);
-}
-
-/** Временное исполнение SPLIT_UNIT до появления движкового обработчика. */
+/** Поставить SPLIT_UNIT в очередь движка; исполняется в фазе приказов следующего хода. */
 export function dispatchSplitOrder(state, order) {
-  recordOrder(state, order);
-  const unit = (state.units || []).find((u) => u && u.id === order.unitId);
-  const check = splitCheck(unit, order.soldierIds);
-  if (!unit || !check.ok) {
-    const entry = refusal(order, order.unitId, check.code || "no_unit", check.reasonRu || "Отряд не найден");
-    recordRefusal(state, entry);
-    return { ok: false, refusal: entry };
-  }
-  const ids = new Set(order.soldierIds.map(String));
-  const moving = unit.soldiers.filter((s) => s && ids.has(String(s.id)));
-  const staying = unit.soldiers.filter((s) => !(s && ids.has(String(s.id))));
-  const n = nextDetachmentIndex(state, unit.id);
-  if (!state.unitSplitSeq || typeof state.unitSplitSeq !== "object") state.unitSplitSeq = {};
-  state.unitSplitSeq[unit.id] = n;
-  const detId = unit.id + "-d" + n;
-  const detachment = clone(unit);
-  detachment.id = detId;
-  detachment.parentId = unit.id;
-  detachment.isDetachment = true;
-  detachment.soldiers = moving.map((s) => {
-    const c = clone(s);
-    if (c.originalParentId == null) c.originalParentId = unit.id;
-    return c;
-  });
-  const vIds = new Set((order.vehicleIds || []).map(String));
-  if (Array.isArray(unit.vehicles)) {
-    detachment.vehicles = unit.vehicles.filter((v) => vIds.has(vehicleIdOf(v))).map(clone);
-    unit.vehicles = unit.vehicles.filter((v) => !vIds.has(vehicleIdOf(v)));
-  }
-  const share = order.ammoShare;
-  if (unit.ammo !== undefined) {
-    const [pa, da] = splitPool(unit.ammo, share);
-    unit.ammo = pa;
-    detachment.ammo = da;
-  }
-  if (typeof unit.ammoPct === "number") detachment.ammoPct = unit.ammoPct;
-  unit.soldiers = staying;
-  // Смещение около 15 м, чтобы знак группы был виден отдельно и оставался в пределах слияния.
-  const lat = Number(unit.position.lat);
-  const lon = Number(unit.position.lon);
-  detachment.position = { lat, lon: lon + 15 / (111320 * Math.cos(lat * Math.PI / 180)) };
-  const idx = state.units.indexOf(unit);
-  state.units.splice(idx + 1, 0, detachment);
-  return { ok: true, order, detachmentId: detId };
+  const spec = { unitId: order.unitId, soldierIds: [...order.soldierIds], ammoShare: order.ammoShare };
+  if (Array.isArray(order.vehicleIds)) spec.vehicleIds = [...order.vehicleIds];
+  const res = queueSplitOrder(state, spec);
+  return { ...res, order };
 }
 
-/** Временное исполнение MERGE_UNIT до появления движкового обработчика. */
+/** Поставить MERGE_UNIT в очередь движка; исполняется в фазе приказов следующего хода. */
 export function dispatchMergeOrder(state, order) {
-  recordOrder(state, order);
-  const det = (state.units || []).find((u) => u && u.id === order.detachmentId);
-  const check = mergeCheck(state, det);
-  if (!check.ok || (check.parent && check.parent.id !== order.parentId)) {
-    const code = check.ok ? "wrong_parent" : check.code;
-    const reasonRu = check.ok ? "Слияние возможно только с родительским отрядом" : check.reasonRu;
-    const entry = refusal(order, order.detachmentId, code, reasonRu);
-    recordRefusal(state, entry);
-    return { ok: false, refusal: entry };
-  }
-  const parent = check.parent;
-  parent.soldiers = [...(parent.soldiers || []), ...(det.soldiers || [])];
-  if (Array.isArray(det.vehicles)) parent.vehicles = [...(parent.vehicles || []), ...det.vehicles];
-  if (det.ammo !== undefined || parent.ammo !== undefined) {
-    if (typeof parent.ammo === "number" || typeof det.ammo === "number") {
-      parent.ammo = (Number(parent.ammo) || 0) + (Number(det.ammo) || 0);
-    }
-  }
-  state.units = state.units.filter((u) => u !== det);
-  return { ok: true, order, parentId: parent.id };
+  const res = queueMergeOrder(state, { detachmentId: order.detachmentId, parentId: order.parentId });
+  return { ...res, order };
+}
+
+export function queuedSplitMergeOrders(state) {
+  const orders = state && state.orderQueue && Array.isArray(state.orderQueue.orders) ? state.orderQueue.orders : [];
+  return orders
+    .filter((e) => e && e.status === "queued" && e.order && (e.order.type === "SPLIT_UNIT" || e.order.type === "MERGE_UNIT"))
+    .map((e) => ({ ...e.order }));
+}
+
+export function turnRefusalMessages(report) {
+  const refusals = report && Array.isArray(report.refusals) ? report.refusals : [];
+  return refusals
+    .filter(Boolean)
+    .map((r) => r.reasonRu || "Приказ отклонён");
 }
 
 /** Дерево штаба: свои отряды, выделенные группы стоят сразу под родителем. */
