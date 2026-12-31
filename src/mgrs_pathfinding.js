@@ -487,7 +487,7 @@ export function findPath(req = {}) {
   expandBounds(coverLines);
 
   const span = Math.max(maxX - minX, maxY - minY, 1);
-  const margin = req.marginM ?? (elevationAt ? Math.max(80, span * 0.5) : Math.max(30, span * 0.15));
+  const margin = req.marginM ?? (elevationAt ? Math.max(80, span * 0.5) : (req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle && Array.isArray(req.roadSegments) && req.roadSegments.length ? Math.max(80, span * 0.5) : Math.max(30, span * 0.15)));
   minX -= margin; minY -= margin; maxX += margin; maxY += margin;
   if (req.bounds) {
     const b = req.bounds;
@@ -778,14 +778,15 @@ export function findPath(req = {}) {
         }
       }
     }
-    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel, _ab: [a, b] };
+    if (req.roadSegments && (req.preferRoads === true || req.avoidRoads === true)) return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel, roadA: a, roadB: b };
+    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel };
   }
 
 
-  // --- дороги боевой местности (roadSegments): только при явном предпочтении/избегании дорог.
-  // Без roadSegments или без флагов preferRoads/avoidRoads поведение не меняется.
+  // --- дороги боевой местности: учитываются только при явной подсказке маршрута.
   const roadLines = [];
-  if (Array.isArray(req.roadSegments) && (req.preferRoads === true || req.avoidRoads === true)) {
+  const wantRoads = Array.isArray(req.roadSegments) && ((req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle) || req.avoidRoads === true);
+  if (wantRoads) {
     for (const rs of req.roadSegments) {
       if (!rs) continue;
       let line = null;
@@ -794,53 +795,95 @@ export function findPath(req = {}) {
         if (Array.isArray(pts) && pts.length >= 2) line = convertPtsToLocal(pts, toLocal);
       } catch { line = null; }
       if (!line || line.length < 2) continue;
-      const halfW = (Number(rs.widthM) > 0 ? Number(rs.widthM) : 8) / 2 + 1.5;
-      roadLines.push({ line, halfW, ...computeBounds(line) });
+      const halfW = (Number(rs.widthM) > 0 ? Number(rs.widthM) : 8) / 2;
+      for (let i = 0; i + 1 < line.length; i++) {
+        const a = line[i], b = line[i + 1];
+        if (!Number.isFinite(a.x + a.y + b.x + b.y)) continue;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        let t0 = 0, t1 = 1;
+        const w = halfW + 0.5;
+        let inside = true;
+        for (const [pp, qq] of [[-dx, a.x - minX + w], [dx, maxX + w - a.x], [-dy, a.y - minY + w], [dy, maxY + w - a.y]]) {
+          if (Math.abs(pp) < 1e-12) { if (qq < 0) { inside = false; break; } }
+          else {
+            const t = qq / pp;
+            if (pp < 0) { if (t > t1) { inside = false; break; } if (t > t0) t0 = t; }
+            else { if (t < t0) { inside = false; break; } if (t < t1) t1 = t; }
+          }
+        }
+        if (!inside) continue;
+        const ca = { x: a.x + dx * t0, y: a.y + dy * t0 };
+        const cb = { x: a.x + dx * t1, y: a.y + dy * t1 };
+        roadLines.push({ a: ca, b: cb, halfW, surface: rs.surface ?? rs.roadClass ?? rs.kind ?? "asphalt", ...computeBounds([ca, cb]) });
+      }
     }
   }
-  const roadsActive = roadLines.length > 0;
-  const preferRoads = roadsActive && req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle;
-  const avoidRoads = roadsActive && req.avoidRoads === true;
-  let roadFactor = 1;
+  const preferRoads = roadLines.length > 0 && req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle;
+  const avoidRoads = roadLines.length > 0 && req.avoidRoads === true;
+  const roadFactors = new Map();
   if (preferRoads) {
-    let f = 0.5; // допущение: если профиль скорости недоступен, дорога считается вдвое быстрее бездорожья
-    try {
-      const ent = createPhysicalEntity({ profileId: mover.id });
-      const vr = computeMaxSpeedMps(ent, "asphalt", 0, { gait: req.gait ?? "walk" });
-      const vo = computeMaxSpeedMps(ent, "dirt", 0, { gait: req.gait ?? "walk" });
-      if (vr > 0 && vo > 0 && vo < vr) f = vo / vr;
-    } catch { /* оставляем допущение */ }
-    roadFactor = Math.max(0.25, Math.min(0.95, f));
-  } else if (avoidRoads) {
-    // допущение: у зоны контакта открытая дорога штрафуется, чтобы предпочтение укрытий было сильнее дороги
-    roadFactor = 1.5;
+    let ent = null;
+    try { ent = createPhysicalEntity({ profileId: mover.id }); } catch { ent = null; }
+    for (const r of roadLines) {
+      if (!roadFactors.has(r.surface)) {
+        let f = 0.5; // допущение: при отсутствии данных профиля дорога вдвое быстрее бездорожья
+        try {
+          const hard = ["asphalt", "paved", "road", "concrete", "highway", "bridge"].includes(String(r.surface).toLowerCase());
+          const vr = ent ? computeMaxSpeedMps(ent, hard ? "asphalt" : r.surface, 0, { gait: req.gait ?? "walk" }) : 0;
+          const vo = ent ? computeMaxSpeedMps(ent, "dirt", 0, { gait: req.gait ?? "walk" }) : 0;
+          if (vr > 0 && vo > 0) f = Math.min(0.9, vo / vr);
+        } catch { /* оставляем допущение */ }
+        roadFactors.set(r.surface, Math.max(0.25, Math.min(0.95, f)));
+      }
+      r.factor = roadFactors.get(r.surface);
+    }
+  }
+  const roadFactor = preferRoads ? Math.min(...roadFactors.values()) : 1;
+  const roadGridM = Math.max(50, Math.min(500, Math.max(maxX - minX, maxY - minY) / 20));
+  const roadGrid = new Map();
+  for (const r of roadLines) {
+    for (let ix = Math.floor((r.minX - r.halfW) / roadGridM); ix <= Math.floor((r.maxX + r.halfW) / roadGridM); ix++) {
+      for (let iy = Math.floor((r.minY - r.halfW) / roadGridM); iy <= Math.floor((r.maxY + r.halfW) / roadGridM); iy++) {
+        const k = ix + "," + iy;
+        let arr = roadGrid.get(k);
+        if (!arr) { arr = []; roadGrid.set(k, arr); }
+        arr.push(r);
+      }
+    }
   }
   const roadProbe = { x: 0, y: 0 };
-  const onRoadPt = (p) => {
-    for (let i = 0; i < roadLines.length; i++) {
-      const r = roadLines[i];
+  const roadAt = (p) => {
+    const arr = roadGrid.get(Math.floor(p.x / roadGridM) + "," + Math.floor(p.y / roadGridM));
+    if (!arr) return null;
+    for (let i = 0; i < arr.length; i++) {
+      const r = arr[i];
       if (p.x < r.minX - r.halfW || p.x > r.maxX + r.halfW || p.y < r.minY - r.halfW || p.y > r.maxY + r.halfW) continue;
-      if (polylineWithin(p, r.line, r.halfW)) return true;
+      if (pointSegCmp(p.x, p.y, r.a, r.b, r.halfW + 1e-6, true)) return r;
     }
-    return false;
+    return null;
   };
-  const roadCostFactor = (a, b, len) => {
-    if (len < EPS) return 1;
-    const n = Math.max(1, Math.ceil(len / 4));
-    let on = 0;
+  const edgeCost = (info) => {
+    const c = preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time;
+    if ((!preferRoads && !avoidRoads) || !info.ok || !(info.len > 0)) return c;
+    if (info.roadCost !== undefined) return info.roadCost;
+    const a = info.roadA, b = info.roadB;
+    const n = Math.max(2, Math.ceil(info.len / Math.max(2, Math.min(4, cell))));
+    let roadSum = 0, openRoad = 0;
     for (let i = 0; i < n; i++) {
       const t = (i + 0.5) / n;
       roadProbe.x = a.x + (b.x - a.x) * t;
       roadProbe.y = a.y + (b.y - a.y) * t;
-      if (onRoadPt(roadProbe)) on++;
+      const r = roadAt(roadProbe);
+      if (!r) continue;
+      if (preferRoads) roadSum += 1 - r.factor;
+      else if (!inCover(roadProbe)) openRoad++;
     }
-    return 1 + (roadFactor - 1) * (on / n);
-  };
-  const baseEdgeCost = (info) => (preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time);
-  const edgeCost = (info) => {
-    const c = baseEdgeCost(info);
-    if ((!preferRoads && !avoidRoads) || !info.ok || !(info.len > 0) || !info._ab) return c;
-    return c * roadCostFactor(info._ab[0], info._ab[1], info.len);
+    // допущение: у зоны контакта открытая дорога дороже обычной открытой местности на 50%.
+    const cost = preferRoads
+      ? c - ((info.time - info.extraTime) * roadSum) / n
+      : c + 0.5 * (info.time / n) * openRoad;
+    info.roadCost = cost;
+    return cost;
   };
 
   let pts = null;
@@ -968,22 +1011,37 @@ export function findPath(req = {}) {
     }
 
 
-    // узлы дорог: вершины и промежуточные точки вдоль дорог, чтобы маршрут мог идти по дороге
+    // узлы дорог: вершины, проекции начала и цели и промежуточные точки вдоль дорог
     if (preferRoads) {
-      const step = Math.max(cell, 4);
+      const addRoadNode = (a) => {
+        const p = { x: a.x, y: a.y, tag: "road" };
+        if (p.x < minX - EPS || p.x > maxX + EPS || p.y < minY - EPS || p.y > maxY + EPS) return;
+        if (blockedByBuilding(p)) return;
+        if (inWater(p) && !onCrossing(p)) return;
+        validNodes.push(p);
+      };
+      const totalRoadM = roadLines.reduce((sum, r) => sum + Math.hypot(r.b.x - r.a.x, r.b.y - r.a.y), 0);
+      const step = Math.max(cell, 4, totalRoadM / 4000);
       for (const r of roadLines) {
-        for (let i = 0; i + 1 < r.line.length; i++) {
-          const a = r.line[i]; const b = r.line[i + 1];
-          const L = Math.hypot(b.x - a.x, b.y - a.y);
-          const n = Math.max(1, Math.ceil(L / step));
-          for (let k = i === 0 ? 0 : 1; k <= n; k++) {
-            const t = k / n;
-            const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, tag: "road" };
-            if (p.x < minX - EPS || p.x > maxX + EPS || p.y < minY - EPS || p.y > maxY + EPS) continue;
-            if (blockedByBuilding(p)) continue;
-            if (inWater(p) && !onCrossing(p)) continue;
-            validNodes.push(p);
+        const a = r.a, b = r.b;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const L = Math.hypot(dx, dy);
+        const n = Math.max(1, Math.ceil(L / step));
+        for (let k = 0; k <= n; k++) addRoadNode({ x: a.x + dx * k / n, y: a.y + dy * k / n });
+        if (L > EPS) {
+          for (const e of [S, Gt]) {
+            const t = Math.max(0, Math.min(1, ((e.x - a.x) * dx + (e.y - a.y) * dy) / (L * L)));
+            addRoadNode({ x: a.x + dx * t, y: a.y + dy * t });
           }
+        }
+      }
+      for (let i = 0; i < roadLines.length; i++) {
+        const r = roadLines[i];
+        for (let j = i + 1; j < roadLines.length; j++) {
+          const q = roadLines[j];
+          if (r.maxX < q.minX || q.maxX < r.minX || r.maxY < q.minY || q.maxY < r.minY) continue;
+          const t = intersectionT(r.a, r.b, q.a, q.b);
+          if (t !== null && Number.isFinite(t)) addRoadNode({ x: r.a.x + (r.b.x - r.a.x) * t, y: r.a.y + (r.b.y - r.a.y) * t });
         }
       }
     }
