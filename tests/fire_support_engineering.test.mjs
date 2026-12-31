@@ -464,6 +464,11 @@ test("разминирование: проход проделывается за
   const es = eng.createEngineeringState({ seed: 8 });
   eng.placeMinefield(es, { side: "zsu", mineType: "mixed", start: at(400, 500), end: at(600, 500), widthM: 80, density: 1 });
   const sappers = { id: "sap", side: "rf", role: "engineers", position: at(500, 450) };
+  const undetected = eng.startBreaching(es, { minefieldId: es.minefields[0].id, start: at(500, 440), end: at(500, 560), widthM: 10 }, sappers);
+  assertEqual(undetected.ok, false);
+  assertEqual(undetected.reason, "minefield_not_detected");
+  assertEqual(es.breaches.length, 0);
+  es.minefields[0].detectedBy = { rf: true };
   const b = eng.startBreaching(es, { minefieldId: es.minefields[0].id, start: at(500, 440), end: at(500, 560), widthM: 10 }, sappers);
   assert(b.ok, b.reason);
   let turns = 0;
