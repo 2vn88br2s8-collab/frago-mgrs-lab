@@ -1,0 +1,15 @@
+{
+  "schema": "frago-sandbox-save-v1",
+  "autosave": {
+    "dbName": "frago_mgrs_autosave_v1",
+    "dbVersion": 1,
+    "smallSaveMaxBytes": 1500000,
+    "quotaMessageRu": "Автосохранение не удалось: недостаточно места в хранилище браузера",
+    "failedMessageRu": "Автосохранение не удалось: хранилище браузера недоступно",
+    "sources": {
+      "smallSaveMaxBytes": "допущение",
+      "dbName": "допущение"
+    },
+    "rationaleRu": "Автосохранение хранится в IndexedDB. В localStorage пишется только небольшое автосохранение не больше smallSaveMaxBytes (размер строки JSON в байтах UTF-8); для большого автосохранения там остаётся только указатель на запись IndexedDB. Порог выбран с запасом ниже обычной квоты localStorage около 5 МБ, которая считается в символах UTF-16."
+  }
+}

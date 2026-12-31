@@ -39,6 +39,14 @@ import {
   loadFromStorage,
   createAutosaveScheduler,
 } from "../src/save_history.js";
+import {
+  createAutosaveStorage,
+  parseAutosavePointer,
+  AUTOSAVE_RECORD_FORMAT,
+  stripOnlineTerrainFromSaveJson,
+  historyStoreWithoutOnlineTerrain,
+} from "../src/save_compact.js";
+import SANDBOX_SAVE_DATA from "../data/sandbox_save.json" with { type: "json" };
 import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
 import {
   createGameState,
@@ -4162,18 +4170,55 @@ export function initMgrsHud() {
     historyStore.snapshots[idx] = { ...historyStore.snapshots[idx], state: live };
   }
 
+  // Автосохранение: IndexedDB — основное хранилище, localStorage — только для небольших записей
+  // или как указатель на запись IndexedDB (src/save_compact.js, data/sandbox_save.json).
+  function getIndexedDb() {
+    try { return typeof indexedDB !== "undefined" ? indexedDB : null; } catch { return null; }
+  }
+  const autosaveStorage = createAutosaveStorage({
+    indexedDB: getIndexedDb(),
+    fallbackStorage: getStorage(),
+    config: { ...SANDBOX_SAVE_DATA, autosave: { ...(SANDBOX_SAVE_DATA.autosave || {}), storageKey: DEFAULT_STORAGE_KEY } },
+  });
+  let autosaveBattleSeq = 0;
+  let autosaveEpoch = 0;
+  let autosaveRestorePending = false;
+  let lastAutosaveFailureRu = null;
+
+  /** Метка партии для автосохранения: хранится в meta истории и переживает перезагрузку вместе с ней. */
+  function ensureAutosaveBattleId() {
+    if (!historyStore) return null;
+    if (!historyStore.meta || typeof historyStore.meta !== "object") historyStore.meta = {};
+    if (!historyStore.meta.autosaveBattleId) {
+      autosaveBattleSeq += 1;
+      historyStore.meta.autosaveBattleId = [state.mode || "battle", historyStore.meta.seed ?? "", historyStore.meta.createdAt ?? "", autosaveBattleSeq].join("|");
+    }
+    return historyStore.meta.autosaveBattleId;
+  }
+
   function persistHistoryNow() {
-    const storage = getStorage();
-    if (!storage || !historyStore) return;
+    if (!historyStore || autosaveRestorePending) return undefined;
     try { syncCurrentTurnSnapshot(); } catch {}
+    const epoch = autosaveEpoch;
+    let json;
     try {
-      const res = saveToStorage(historyStore, storage, DEFAULT_STORAGE_KEY);
-      if (res && !res.ok && res.error && typeof console !== "undefined" && console.warn) {
-        console.warn("[autosave]", res.error);
-      } else if (res && res.warning && typeof console !== "undefined" && console.warn) {
-        console.warn("[autosave]", res.warning);
+      json = exportSaveJson(historyStore);
+    } catch (err) {
+      if (typeof console !== "undefined" && console.warn) console.warn("[autosave]", err);
+      return undefined;
+    }
+    const battleId = ensureAutosaveBattleId();
+    return autosaveStorage.write({ json, battleId }).then((res) => {
+      if (epoch !== autosaveEpoch) return res;
+      if (res && !res.ok) {
+        if (typeof console !== "undefined" && console.warn) console.warn("[autosave]", res.error || res.messageRu);
+        if (lastAutosaveFailureRu !== res.messageRu) showFlash(res.messageRu);
+        lastAutosaveFailureRu = res.messageRu;
+      } else if (res && res.ok) {
+        lastAutosaveFailureRu = null;
       }
-    } catch {}
+      return res;
+    });
   }
 
   const autosaveScheduler = createAutosaveScheduler({
@@ -4184,7 +4229,7 @@ export function initMgrsHud() {
   });
 
   function persistHistory() {
-    if (!getStorage() || !historyStore) return;
+    if (!historyStore) return;
     autosaveScheduler.schedule();
   }
 
@@ -4269,11 +4314,12 @@ export function initMgrsHud() {
 
   function historyExportSaveJson() {
     syncCurrentTurnSnapshot();
-    return exportSaveJson(historyStore);
+    // Онлайн-данные (рельеф, дороги, подложка) в экспорт JSON не пишутся: только state.terrainRequest.
+    return stripOnlineTerrainFromSaveJson(exportSaveJson(historyStore));
   }
 
   function historyImportSaveJson(jsonText) {
-    const imported = importSaveJson(jsonText);
+    const imported = importSaveJson(stripOnlineTerrainFromSaveJson(jsonText));
     historyStore = imported;
     const snap = rewindToTurn(historyStore, historyStore.currentTurn);
     applySnapshotState(snap);
@@ -4318,6 +4364,7 @@ export function initMgrsHud() {
     const snap0 = serializeGameState(fresh);
     if (fresh.rng && typeof fresh.rng.getState === "function") snap0.rngState = fresh.rng.getState();
     historyStore = createHistoryStore(snap0, { seed: 20220224, summary: "Старт партии" });
+    autosaveEpoch += 1; autosaveRestorePending = false; // новая партия: незавершённое восстановление автосохранения отменяется
     const snap = rewindToTurn(historyStore, historyStore.currentTurn);
     applySnapshotState(snap);
     persistHistory();
@@ -4335,6 +4382,7 @@ export function initMgrsHud() {
     const snap0 = serializeGameState(fresh);
     if (fresh.rng && typeof fresh.rng.getState === "function") snap0.rngState = fresh.rng.getState();
     historyStore = createHistoryStore(snap0, { seed: 20220224, summary: "Старт партии" });
+    autosaveEpoch += 1; autosaveRestorePending = false; // новая партия: незавершённое восстановление автосохранения отменяется
     const snap = rewindToTurn(historyStore, historyStore.currentTurn);
     applySnapshotState(snap);
     persistHistory();
@@ -4668,6 +4716,7 @@ export function initMgrsHud() {
 
     const snap0 = snapshotPayload();
     historyStore = createHistoryStore(snap0, { seed: state.seed ?? 20220224, summary: "Старт быстрого боя" });
+    autosaveEpoch += 1; autosaveRestorePending = false; // новая партия: незавершённое восстановление автосохранения отменяется
     persistHistory();
 
     refreshIntelAndSensors();
@@ -5452,6 +5501,7 @@ export function initMgrsHud() {
 
     const snap0 = snapshotPayload();
     historyStore = createHistoryStore(snap0, { seed: state.seed ?? 20220224, summary: "Старт «Полигона»" });
+    autosaveEpoch += 1; autosaveRestorePending = false; // новая партия: незавершённое восстановление автосохранения отменяется
     persistHistory();
 
     refreshIntelAndSensors();
@@ -5478,7 +5528,8 @@ export function initMgrsHud() {
     renderAll,
     closeDrawer: () => { if (openDrawer) setDrawer(null); },
     setFowEnabled: (on) => setFowEnabled(on),
-    getHistoryStore: () => historyStore,
+    // «Сохранить бой» получает историю без онлайн-данных (рельеф и дороги боя подгружаются заново).
+    getHistoryStore: () => historyStoreWithoutOnlineTerrain(historyStore, (store, turn) => { const cur = store.currentTurn; try { return rewindToTurn(store, turn); } finally { store.currentTurn = cur; } }),
     getStorage,
     assignFireTarget: (unitId, targetId, o) => setFireTarget(unitId, targetId, o),
   });
@@ -5541,18 +5592,73 @@ export function initMgrsHud() {
   window.addEventListener("beforeunload", persistLiveOnLeave);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") persistLiveOnLeave(); });
 
-  // Восстановление автосохранения из localStorage или запись стартового снимка хода 1.
-  const loadedSave = loadFromStorage(getStorage(), DEFAULT_STORAGE_KEY);
-  if (loadedSave.ok && loadedSave.store) {
-    historyStore = loadedSave.store;
+  // Восстановление автосохранения (IndexedDB или localStorage) или запись стартового снимка хода 1.
+  function applyRestoredAutosave(store, battleId) {
+    historyStore = store;
+    if (battleId) {
+      if (!historyStore.meta || typeof historyStore.meta !== "object") historyStore.meta = {};
+      historyStore.meta.autosaveBattleId = battleId;
+    }
     applySnapshotState(rewindToTurn(historyStore, historyStore.currentTurn));
     // Раскрытая карточка — состояние экрана, а не партии: после перезагрузки карточка свёрнута, как и раньше.
     if (state.sheetExpanded) { state.sheetExpanded = false; renderAll(); }
-  } else {
+  }
+
+  function startFreshHistoryAfterRestore() {
     refreshIntelAndSensors();
     historyStore = createHistoryStore(snapshotPayload(), { seed: 20220224, summary: "Старт партии" });
     persistHistory();
     renderAll();
+  }
+
+  function readLocalAutosaveRaw() {
+    const storage = getStorage();
+    try { return storage ? storage.getItem(DEFAULT_STORAGE_KEY) : null; } catch { return null; }
+  }
+
+  const localAutosaveRaw = readLocalAutosaveRaw();
+  const localAutosavePointer = parseAutosavePointer(localAutosaveRaw);
+  let localSyncStore = null;
+  let localSyncBattleId = null;
+  if (!localAutosavePointer && typeof localAutosaveRaw === "string" && localAutosaveRaw) {
+    let text = localAutosaveRaw;
+    try {
+      const wrapped = JSON.parse(localAutosaveRaw);
+      if (wrapped && wrapped.format === AUTOSAVE_RECORD_FORMAT && typeof wrapped.json === "string") {
+        text = wrapped.json;
+        localSyncBattleId = wrapped.battleId ?? null;
+      }
+    } catch { /* повреждённая запись — обработает loadFromStorage */ }
+    // Старые автосохранения могли содержать онлайн-данные: при восстановлении они убираются.
+    try { localSyncStore = importSaveJson(stripOnlineTerrainFromSaveJson(text)); } catch { localSyncStore = null; }
+  }
+
+  if (localSyncStore) {
+    applyRestoredAutosave(localSyncStore, localSyncBattleId);
+  } else if (localAutosavePointer || getIndexedDb()) {
+    // Запись лежит в IndexedDB: читаем асинхронно, до этого автосохранение не перезаписывается.
+    autosaveRestorePending = true;
+    const epochAtStart = autosaveEpoch;
+    historyStore = createHistoryStore(snapshotPayload(), { seed: 20220224, summary: "Старт партии" });
+    autosaveStorage.read().then((res) => {
+      autosaveRestorePending = false;
+      if (epochAtStart !== autosaveEpoch) return;
+      if (res && res.ok && res.json) {
+        try {
+          applyRestoredAutosave(importSaveJson(res.json), res.battleId);
+          renderAll();
+          return;
+        } catch (err) {
+          if (typeof console !== "undefined" && console.warn) console.warn("[autosave]", err);
+        }
+      }
+      startFreshHistoryAfterRestore();
+    }, () => {
+      autosaveRestorePending = false;
+      if (epochAtStart === autosaveEpoch) startFreshHistoryAfterRestore();
+    });
+  } else {
+    startFreshHistoryAfterRestore();
   }
 
   const historyApi = {
