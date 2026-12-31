@@ -4,6 +4,8 @@
 import * as natoRenderer from "../src/nato_symbol_renderer.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
 import { resolveSquadFrontDeg } from "../src/engineering.js";
+import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
+import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 
 export const SYMBOLS_LAYER_CONTRACT_VERSION = "1.0.0";
 
@@ -1481,6 +1483,170 @@ function drawUnitLabel(ctx, x, y, unit, aff, selected, tone = null) {
  * @param {object} viewport { zoom, dpr?, worldToScreen(lat, lon), width, height }
  * @param {object} [options] { selectedUnitId, showLabels, showIndividualSoldiers, onAssetReady }
  */
+
+// ---------------------------------------------------------------------------
+// Агрегация своих рот ниже порога масштаба (data/ui_display_params.json)
+// ---------------------------------------------------------------------------
+
+const COMPANY_AGGREGATION_ZOOM_BELOW = finiteNum(UI_DISPLAY_PARAMS.companyAggregationZoomBelow, 14);
+
+const ROLE_TO_UNIT_CLASS = Object.freeze({
+  mechanized: "mechanized",
+  infantry: "infantry",
+  recon: "reconnaissance",
+  reconnaissance: "reconnaissance",
+  mortar: "mortar",
+  antitank: "atgm",
+  atgm: "atgm",
+  air_defense: "air_defense",
+  logistics: "logistics",
+  maintenance: "logistics",
+  artillery: "artillery",
+  armor: "armor",
+  fire_support: "infantry",
+  engineer: "infantry",
+});
+
+let orbatIndexCache = null;
+
+function indexStructureRoot(root, parentId, byId) {
+  if (!root || typeof root !== "object" || !root.id) return;
+  byId.set(root.id, {
+    id: root.id,
+    echelon: root.echelon || null,
+    role: root.role || null,
+    shortName: root.shortName || root.name || root.id,
+    parentId: parentId || null,
+  });
+  for (const child of root.children || []) indexStructureRoot(child, root.id, byId);
+}
+
+function orbatIndex(extraStructures) {
+  if (!orbatIndexCache) {
+    const byId = new Map();
+    for (const s of STRUCTURES_DATA.structures || []) indexStructureRoot(s.root, null, byId);
+    orbatIndexCache = byId;
+  }
+  if (!extraStructures) return orbatIndexCache;
+  const byId = new Map(orbatIndexCache);
+  const list = Array.isArray(extraStructures) ? extraStructures : Object.values(extraStructures);
+  for (const s of list) if (s && s.root) indexStructureRoot(s.root, null, byId);
+  return byId;
+}
+
+function companyOfUnit(unit, index) {
+  if (!unit || !unit.structureNodeId) return null;
+  let id = unit.structureNodeId;
+  const seen = new Set();
+  while (id && !seen.has(id)) {
+    seen.add(id);
+    const node = index.get(id);
+    if (!node) return null;
+    if (node.echelon === "company") return node;
+    id = node.parentId;
+  }
+  return null;
+}
+
+function unitIsLiving(unit) {
+  if (!unit || unit.alive === false || unit.destroyed === true) return false;
+  const soldiers = getUnitSoldiers(unit);
+  if (soldiers.length > 0 && soldiers.every((s) => !s || s.alive === false)) return false;
+  return true;
+}
+
+function dominantUnitClass(units, companyRole) {
+  const counts = new Map();
+  for (const u of units) {
+    const role = u.structureRole || u.role;
+    if (role === "hq" || role === "staff") continue;
+    const cls = ROLE_TO_UNIT_CLASS[role] || null;
+    if (!cls) continue;
+    counts.set(cls, (counts.get(cls) || 0) + 1);
+  }
+  let best = null;
+  let bestN = 0;
+  for (const [cls, n] of counts) {
+    if (n > bestN || (n === bestN && best && cls < best)) {
+      best = cls;
+      bestN = n;
+    }
+  }
+  if (best) return best;
+  return ROLE_TO_UNIT_CLASS[companyRole] || "infantry";
+}
+
+export function companyAggregationZoomBelow() {
+  return COMPANY_AGGREGATION_ZOOM_BELOW;
+}
+
+/**
+ * Группы своих рот для масштаба ниже порога.
+ * Противник не группируется: известные контакты не несут принадлежности к роте.
+ * units — уже отфильтрованный список видимых знаков.
+ */
+export function buildCompanyAggregation(units, zoom, options = {}) {
+  const threshold = finiteNum(options.companyAggregationZoomBelow, COMPANY_AGGREGATION_ZOOM_BELOW);
+  const playerSide = options.playerSide || "zsu";
+  const list = Array.isArray(units) ? units : [];
+  if (!(finiteNum(zoom, 14) < threshold)) {
+    return { active: false, threshold, units: list, aggregates: [], hiddenIds: new Set() };
+  }
+  const index = orbatIndex(options.customStructures);
+  const groups = new Map();
+  for (const unit of list) {
+    if (!unit || unit.side !== playerSide) continue;
+    const company = companyOfUnit(unit, index);
+    if (!company) continue;
+    const key = company.id;
+    if (!groups.has(key)) groups.set(key, { company, members: [] });
+    groups.get(key).members.push(unit);
+  }
+  const hiddenIds = new Set();
+  const aggregates = [];
+  for (const { company, members } of groups.values()) {
+    for (const m of members) if (m.id != null) hiddenIds.add(m.id);
+    const living = members.filter(unitIsLiving);
+    if (!living.length) continue;
+    let lat = 0;
+    let lon = 0;
+    for (const m of living) {
+      lat += m.position.lat;
+      lon += m.position.lon;
+    }
+    lat /= living.length;
+    lon /= living.length;
+    const sample = living[0];
+    aggregates.push({
+      id: "company-agg:" + playerSide + ":" + company.id,
+      isCompanyAggregate: true,
+      companyId: company.id,
+      side: playerSide,
+      faction: sample.faction,
+      symbolTone: sample.symbolTone,
+      echelon: "company",
+      unitClass: dominantUnitClass(living, company.role),
+      structureRole: company.role,
+      shortName: company.shortName,
+      name: company.shortName,
+      position: { lat, lon },
+      subunitIds: living.map((m) => m.id),
+      subunitPositions: living.map((m) => ({ lat: m.position.lat, lon: m.position.lon })),
+    });
+  }
+  const kept = list.filter((u) => !u || u.id == null || !hiddenIds.has(u.id));
+  return { active: true, threshold, units: kept.concat(aggregates), aggregates, hiddenIds };
+}
+
+function displayUnitsForSymbols(units, viewport, options = {}) {
+  const zoom = finiteNum(viewport && viewport.zoom, 14);
+  return buildCompanyAggregation(units, zoom, {
+    playerSide: options.playerSide || "zsu",
+    customStructures: options.customStructures,
+    companyAggregationZoomBelow: options.companyAggregationZoomBelow,
+  }).units;
+}
+
 export function renderSymbols(ctx, units, viewport, options = {}) {
   if (!ctx || !viewport || typeof viewport.worldToScreen !== "function") return;
   const selectedId = options.selectedUnitId || null;
@@ -1499,7 +1665,8 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
 
   drawnCombatStatuses.clear();
   drawnCombatStatusRects.length = 0;
-  for (const unit of units || []) {
+  const displayUnits = displayUnitsForSymbols(units, viewport, options);
+  for (const unit of displayUnits) {
     if (!unit || !unit.position) continue;
     const pt = viewport.worldToScreen(unit.position.lat, unit.position.lon);
     if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
@@ -1600,7 +1767,7 @@ export function renderSymbols(ctx, units, viewport, options = {}) {
  * полями soldier / soldierId — бойцы остаются частью ОШС отделения.
  * Минимальный радиус принудительно >= 24 px для комфортных мобильных тапов.
  */
-export function hitTestSymbols(screenX, screenY, units, viewport, radiusPx = DEFAULT_HIT_RADIUS_PX) {
+export function hitTestSymbols(screenX, screenY, units, viewport, radiusPx = DEFAULT_HIT_RADIUS_PX, options = {}) {
   if (!viewport || typeof viewport.worldToScreen !== "function") return [];
   const rawRadius = (radiusPx && typeof radiusPx === "object") ? radiusPx.radiusPx : radiusPx;
   const effectiveRadius = Math.max(MIN_HIT_RADIUS_PX, finiteNum(rawRadius, DEFAULT_HIT_RADIUS_PX));
@@ -1608,8 +1775,9 @@ export function hitTestSymbols(screenX, screenY, units, viewport, radiusPx = DEF
   const zoom = finiteNum(viewport.zoom, 14);
   const checkSoldiers = zoom >= SOLDIER_EXPAND_MIN_ZOOM;
   const hits = [];
+  const displayUnits = displayUnitsForSymbols(units, viewport, options || {});
 
-  for (const unit of units || []) {
+  for (const unit of displayUnits) {
     if (!unit || !unit.position) continue;
     const pt = viewport.worldToScreen(unit.position.lat, unit.position.lon);
     if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;

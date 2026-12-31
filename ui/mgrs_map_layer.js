@@ -3079,7 +3079,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
         showLabels: true,
         showIndividualSoldiers: zoom >= 16,
         combatStatusByUnitId: combatStatusState && lastState !== combatStatusState ? null : combatStatuses,
-        playerSide: combatStatusPlayerSide || lastState?.playerSide || "zsu",
+        playerSide: (deploymentOverlay && deploymentOverlay.side) || combatStatusPlayerSide || lastState?.playerSide || "zsu",
+        customStructures: lastState?.sandboxSetup?.customStructures,
         linkBadgeState: lastState,
       });
     }
@@ -3287,7 +3288,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   function hitTest(sx, sy, type) {
     if (!symbolsLayer || typeof symbolsLayer.hitTestSymbols !== "function") return [];
-    const hits = symbolsLayer.hitTestSymbols(sx, sy, visibleUnitsOf(lastState), getViewport(), hitRadiusFor(type));
+    const hits = symbolsLayer.hitTestSymbols(sx, sy, visibleUnitsOf(lastState), getViewport(), hitRadiusFor(type), {
+      playerSide: (deploymentOverlay && deploymentOverlay.side) || combatStatusPlayerSide || lastState?.playerSide || "zsu",
+      customStructures: lastState?.sandboxSetup?.customStructures,
+    });
     return Array.isArray(hits) ? hits : [];
   }
 

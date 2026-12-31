@@ -3241,6 +3241,16 @@ export function initMgrsHud() {
         return;
       }
 
+      const aggregateHit = hitUnits.find((h) => h && h.unit && h.unit.isCompanyAggregate);
+      if (aggregateHit && !state.pendingAction) {
+        const pts = Array.isArray(aggregateHit.unit.subunitPositions) ? aggregateHit.unit.subunitPositions : [];
+        if (pts.length && typeof mapLayer.fitBounds === "function") {
+          mapLayer.fitBounds(pts, { top: 88, bottom: 120, left: 36, right: 36 });
+        }
+        hideMapInfo();
+        return;
+      }
+
       if (hitUnits.length === 1) {
         const hit = hitUnits[0].unit;
         if (!checkControllable(hit)) {
@@ -4085,7 +4095,10 @@ export function initMgrsHud() {
     getUnitAtPoint(canvasX, canvasY, meta) {
       if (radial.isOpen() || openDrawer || (preTurnModal && !preTurnModal.hidden)) return null;
       const radius = (meta?.pointerType === "touch" || meta?.pointerType === "pen") ? 28 : 22;
-      const hits = symbolsLayer.hitTestSymbols(canvasX, canvasY, state.units || [], mapLayer.getViewport(), radius);
+      const hits = symbolsLayer.hitTestSymbols(canvasX, canvasY, state.units || [], mapLayer.getViewport(), radius, {
+        playerSide: state.playerSide || "zsu",
+        customStructures: state.sandboxSetup?.customStructures,
+      });
       return Array.isArray(hits) && hits.length ? hits[0] : null;
     },
     getLayerFlags() {
@@ -4685,7 +4698,7 @@ export function initMgrsHud() {
     gs.lastFriendlyUnitId = first ? first.id : null;
     gs.sheetExpanded = false;
     gs.pendingAction = null;
-    gs.scenarioName = "Полигон · " + (scenario.sector?.nameRu || scenario.location?.nameRu || "район");
+    gs.scenarioName = "Полигон";
     gs.initialUnitsSnapshot = serializeGameState({ units: gs.units }).units;
     gs.victoryStatus = null;
 
@@ -4843,6 +4856,7 @@ export function initMgrsHud() {
       delete state[k];
     }
     state.mode = "poligon";
+    state.scenarioName = "Полигон";
     state.deploymentActive = true;
     state.turn = 0;
     state.playerSide = deploymentSide;
@@ -4880,7 +4894,7 @@ export function initMgrsHud() {
 
     if (typeof mapLayer.setDeploymentDragHandler === "function") {
       mapLayer.setDeploymentDragHandler({
-        canDragUnit: (u) => Boolean(deploymentPhase && u && u.side === deploymentSide),
+        canDragUnit: (u) => Boolean(deploymentPhase && u && u.side === deploymentSide && !u.isCompanyAggregate),
         onDragMove: (u, worldPos) => {
           if (!deploymentPhase || !u || !worldPos) return;
           const chk = validateDeploymentMove(deploymentPhase, deploymentSide, u.id, worldPos);
