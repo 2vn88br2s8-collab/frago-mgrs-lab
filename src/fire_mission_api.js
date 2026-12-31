@@ -18,6 +18,8 @@ import {
   getBattery,
   requestFireMission,
   checkFriendlySafety,
+  dangerCloseDistances,
+  unitProtectionClass,
   computeSalvoCepM,
   applyIndirectFireImpacts,
   batteryThroughput,
@@ -359,8 +361,8 @@ function evaluateFireChecks(state, fs, side, targetPoint, req, def, units, batte
       safetyRangeM = gridDist(bg, target);
     } catch { safetyRangeM = 8000; }
   }
-  const safetyRaw = checkFriendlySafety(fs, side, target, units, safetyRangeM);
-  const safety = { dangerClose: Boolean(safetyRaw.dangerClose), units: safetyRaw.units ?? [], safeDistProtectedM: safetyRaw.safeDistProtectedM, safeDistOpenM: safetyRaw.safeDistOpenM };
+  const safetyRaw = checkFriendlySafety(fs, side, target, units, safetyRangeM, { assetId: battery?.assetId, ammoType: req?.ammoType ?? req?.ammo });
+  const safety = { dangerClose: Boolean(safetyRaw.dangerClose), units: safetyRaw.units ?? [], safeDistProtectedM: safetyRaw.safeDistProtectedM, safeDistOpenM: safetyRaw.safeDistOpenM, friendlyProximity: safetyRaw.friendlyProximity ?? [] };
   let nearest = null;
   for (const f of safety.units) if (nearest === null || f.distanceM < nearest) nearest = f.distanceM;
   // ближайшее своё подразделение вообще (для доктрины)
@@ -388,7 +390,9 @@ function evaluateFireChecks(state, fs, side, targetPoint, req, def, units, batte
     reasonRu: doctrineRaw.reasonRu ?? null,
   };
   if (!doctrine.allowed) {
-    if (doctrine.requiresConfirmation && dangerApproved) { /* подтверждено */ }
+    const dangerCloseStatus = doctrine.zoneStatus === "danger_close" || doctrine.zoneStatus === "friendly_in_zone";
+    if (dangerCloseStatus) { /* близость своих — предупреждение, огонь не запрещается */ }
+    else if (doctrine.requiresConfirmation && dangerApproved && dangerCloseStatus) { /* не используется */ }
     else if (doctrine.requiresConfirmation) { needsClearance = true; reasons.push(doctrine.reasonRu); }
     else { blocked = true; reasons.push(doctrine.reasonRu); }
   }
@@ -489,6 +493,86 @@ function pickBattery(fs, side, req) {
  *   firstSalvoTurn, safety: { dangerClose, units }, fscm, doctrine, batteryChecks, roundsPlanned,
  *   roundsAllowedThisTurn, dispersionRadiusM }.
  */
+
+function pointSegmentDistanceM(p, a, b) {
+  const vx = b.e - a.e, vy = b.n - a.n;
+  const len2 = vx * vx + vy * vy;
+  let t = len2 > 0 ? ((p.e - a.e) * vx + (p.n - a.n) * vy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(p.e - (a.e + t * vx), p.n - (a.n + t * vy));
+}
+
+function routePointsOf(unit) {
+  const route = unit?.route;
+  if (!route || typeof route !== "object") return [];
+  if (Array.isArray(route.points) && route.points.length) return route.points;
+  if (Array.isArray(route.maneuverRoute?.points) && route.maneuverRoute.points.length) return route.maneuverRoute.points;
+  if (Array.isArray(route.waypoints) && route.waypoints.length) return route.waypoints;
+  return [];
+}
+
+function routeDangerWarnings(state, fs, side, targetGrid, ringRadiusM, opts = {}) {
+  const warnings = [];
+  if (!targetGrid) return warnings;
+  for (const u of gameUnits(state)) {
+    if (!u || normalizeFireSide(u.side) !== side || u.alive === false) continue;
+    const pts = routePointsOf(u);
+    if (pts.length < 2) continue;
+    const grids = [];
+    for (const pt of pts) {
+      try { grids.push(toGrid(fs, pt?.position ?? pt)); } catch { grids.push(null); }
+    }
+    for (let i = 0; i < grids.length - 1; i++) {
+      if (!grids[i] || !grids[i + 1]) continue;
+      const d = pointSegmentDistanceM(targetGrid, grids[i], grids[i + 1]);
+      const protectionClass = unitProtectionClass(u);
+      const distRow = dangerCloseDistances(opts.assetId, opts.ammoType, protectionClass);
+      const ring = distRow.warningDistanceM;
+      if (d <= ring) {
+        const name = u.shortName || u.name || u.id;
+        const level = d <= distRow.highRiskDistanceM ? "high_risk" : "warning";
+        warnings.push({
+          unitId: u.id,
+          unitName: name,
+          segmentIndex: i,
+          minDistanceM: r1(d),
+          ringRadiusM: r1(ring),
+          protectionClass,
+          warningDistanceM: distRow.warningDistanceM,
+          highRiskDistanceM: distRow.highRiskDistanceM,
+          level,
+          kind: "route_crosses_danger_ring",
+          reasonRu: "Маршрут: «" + name + "» проходит через зону разрывов (" + Math.round(d) + " м от цели, кольцо " + Math.round(ring) + " м).",
+        });
+      }
+    }
+  }
+  return warnings;
+}
+
+
+function proximityWarningList(safety, request) {
+  const approved = request?.dangerCloseApproved === true || request?.clearance?.dangerCloseApproved === true;
+  if (approved) return [];
+  const out = [];
+  for (const u of safety?.units || []) {
+    if (!u?.level) continue;
+    const name = u.unitName || u.id;
+    out.push({
+      code: "danger_close_warning",
+      level: u.level,
+      unitId: u.unitId ?? u.id,
+      unitName: name,
+      protectionClass: u.protectionClass,
+      distanceM: u.distanceM,
+      warningDistanceM: u.warningDistanceM,
+      highRiskDistanceM: u.highRiskDistanceM,
+      reasonRu: (u.level === "high_risk" ? "Высокий риск: " : "Предупреждение: ") + "своё подразделение «" + name + "» в " + Math.round(u.distanceM) + " м от цели.",
+    });
+  }
+  return out;
+}
+
 export function previewFireMission(state, request = {}) {
   const fs = fsOf(state);
   const reasons = [];
@@ -571,6 +655,10 @@ export function previewFireMission(state, request = {}) {
     roundsPlanned: salvos * roundsPerSalvo,
     roundsAllowedThisTurn,
     throughput: tp,
+    routeWarnings: routeDangerWarnings(state, fs, side, tg, 0, { assetId: battery.assetId, ammoType }),
+    friendlyProximity: checks.safety?.friendlyProximity ?? [],
+    proximityWarnings: proximityWarningList(checks.safety, request),
+    needsConfirmation: Boolean(checks.doctrine?.requiresConfirmation && (checks.doctrine?.zoneStatus === "danger_close" || checks.doctrine?.zoneStatus === "friendly_in_zone")),
   };
 }
 
@@ -971,12 +1059,19 @@ export function planFireZone(state, request = {}) {
     return 0;
   };
   const fscmReasons = [];
+  const zoneProximityWarnings = new Map();
+  let zoneNeedsConfirmation = false;
   for (const p of zoneCheckPoints(zone)) {
     const chk = evaluateFireChecks(state, fs, side, p, request, FIRE_SUPPORT_ASSETS[getBattery(fs, batteryIds[0]).assetId], units, getBattery(fs, batteryIds[0]));
     if (!worstCheck || (chk.blocked && !worstCheck.blocked) || (chk.needsClearance && !worstCheck.blocked && !worstCheck.needsClearance)) worstCheck = chk;
     if (chk.fscm && (!fscmWorst || fscmRank(chk.fscm) > fscmRank(fscmWorst))) fscmWorst = chk.fscm;
     if (chk.doctrine && (!doctrineWorst || doctrineRank(chk.doctrine) > doctrineRank(doctrineWorst))) doctrineWorst = chk.doctrine;
     if (fscmRank(chk.fscm) > 0 && chk.fscm.reason && !fscmReasons.includes(chk.fscm.reason)) fscmReasons.push(chk.fscm.reason);
+    for (const w of proximityWarningList(chk.safety, request)) {
+      const prev = zoneProximityWarnings.get(w.unitId);
+      if (!prev || w.distanceM < prev.distanceM) zoneProximityWarnings.set(w.unitId, w);
+    }
+    if (chk.doctrine?.requiresConfirmation && (chk.doctrine?.zoneStatus === "danger_close" || chk.doctrine?.zoneStatus === "friendly_in_zone")) zoneNeedsConfirmation = true;
   }
   if (worstCheck && (worstCheck.blocked || worstCheck.needsClearance)) {
     delete fz.zones[zone.id];
@@ -1012,7 +1107,7 @@ export function planFireZone(state, request = {}) {
   });
   zone.fscm = fscmWorst ?? null;
   fz.links[zone.id] = { batteryIds: batteryIds.slice(), requesterUnitId: request.requesterUnitId ?? null, taiId: request.taiId ?? null, plannedTurn: state.turn ?? fz.turn };
-  return { ok: true, zoneId: zone.id, reasons, fscm: zone.fscm, batteryChecks, schedule: zone.lastTotSchedule ?? null, zone: clone(zone) };
+  return { ok: true, zoneId: zone.id, reasons, fscm: zone.fscm, batteryChecks, schedule: zone.lastTotSchedule ?? null, zone: clone(zone), proximityWarnings: [...zoneProximityWarnings.values()], needsConfirmation: zoneNeedsConfirmation };
 }
 
 /** triggerFireZone(state, zoneId, { side }) — команда на открытие огня зоны. */

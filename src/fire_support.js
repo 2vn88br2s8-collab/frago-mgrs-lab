@@ -14,6 +14,7 @@
 // Чистый ES-модуль без DOM. Состояние — обычный JSON. Случайность — только
 // детерминированный ГПСЧ ./rng.js, состояние которого хранится в state.rng.
 
+import DANGER_CLOSE_PARAMS from "../data/danger_close_params.json" with { type: "json" };
 import { createRng } from "./rng.js";
 import {
   toUtm, describePosition, utmToLatLon, latLonToUtm, utmToMgrs, latitudeBand,
@@ -221,9 +222,9 @@ const AMMO_ALIASES = {
 
 // Безопасные удаления от своих (метры; в wargamer-lab — в гексах ~100 м).
 export const SAFETY_DISTANCES_M = Object.freeze({
-  standard: Object.freeze({ protectedM: 300, openM: 500 }),
-  longRange: Object.freeze({ protectedM: 500, openM: 700 }),
-  longRangeThresholdM: 10000,
+  standard: Object.freeze({ protectedM: DANGER_CLOSE_PARAMS.safety.standard.protectedM, openM: DANGER_CLOSE_PARAMS.safety.standard.openM }),
+  longRange: Object.freeze({ protectedM: DANGER_CLOSE_PARAMS.safety.longRange.protectedM, openM: DANGER_CLOSE_PARAMS.safety.longRange.openM }),
+  longRangeThresholdM: DANGER_CLOSE_PARAMS.safety.longRangeThresholdM,
 });
 
 export const COUNTER_BATTERY = Object.freeze({ safeTurnsOnPosition: 2, warningTurn: 3, criticalTurn: 4 });
@@ -370,10 +371,41 @@ function unitIsProtected(u) {
 }
 
 /** Безопасные удаления: свои подразделения ближе допустимого — «опасно близко». */
-export function checkFriendlySafety(state, side, targetGrid, units, rangeM = 8000) {
-  const lr = rangeM > SAFETY_DISTANCES_M.longRangeThresholdM;
-  const cfg = lr ? SAFETY_DISTANCES_M.longRange : SAFETY_DISTANCES_M.standard;
+export function munitionDangerClass(assetId, ammoType) {
+  const ammo = String(ammoType ?? "he").toLowerCase();
+  if (ammo === "smoke" || ammo === "дым") return "smoke";
+  if (ammo === "illum" || ammo === "illuminate" || ammo === "illumination") return "illum";
+  const id = String(assetId ?? "");
+  return DANGER_CLOSE_PARAMS.assetClassMap[id] ?? "mortar_120";
+}
+
+export function unitProtectionClass(u) {
+  if (!u) return "personnel_open";
+  const soldiers = listUnitSoldiers(u);
+  const dismounted = u.dismounted === true || (soldiers.length > 0 && soldiers.every((s) => s && (s.dismounted === true || s.mounted === false) && s.inVehicle !== true));
+  const hasVehicle = Boolean((u.vehicle && u.vehicle !== u) || u.isVehicle || u.kind === "vehicle" || u.vehicleProfileId || u.vehicleType);
+  if (hasVehicle && !dismounted) {
+    const armor = unitVehicleArmorMm(u);
+    return armor !== null && armor <= 0 ? "soft_vehicle" : "armored_vehicle";
+  }
+  const covered = u.dugIn === true || u.posture === "dug_in" || u.inCover === true || Boolean(u.cover)
+    || soldiers.some((s) => s && ((s.posture ?? s.stance ?? s.physics?.posture) === "dug_in" || s.cover));
+  return covered ? "personnel_covered" : "personnel_open";
+}
+
+export function dangerCloseDistances(assetId, ammoType, protectionClass) {
+  const cls = munitionDangerClass(assetId, ammoType);
+  const row = DANGER_CLOSE_PARAMS.munitionClasses[cls] ?? DANGER_CLOSE_PARAMS.munitionClasses.mortar_120;
+  const cell = row[protectionClass] ?? row.personnel_open;
+  return { munitionClass: cls, warningDistanceM: cell.warningDistanceM, highRiskDistanceM: cell.highRiskDistanceM };
+}
+
+export function checkFriendlySafety(state, side, targetGrid, units, rangeM = 8000, opts = {}) {
   const near = [];
+  const proximity = [];
+  let maxWarn = 0;
+  let maxProt = 0;
+  let maxOpen = 0;
   for (const u of units || []) {
     if (!u || u.side !== side || u.alive === false) continue;
     const p = unitPosition(u);
@@ -381,11 +413,35 @@ export function checkFriendlySafety(state, side, targetGrid, units, rangeM = 800
     let g;
     try { g = toGrid(state, p); } catch { continue; }
     const d = dist(g, targetGrid);
-    const prot = unitIsProtected(u);
-    const req = prot ? cfg.protectedM : cfg.openM;
-    if (d < req) near.push({ id: u.id ?? null, distanceM: r1(d), protected: prot, requiredM: req });
+    const protectionClass = unitProtectionClass(u);
+    const distRow = dangerCloseDistances(opts.assetId, opts.ammoType, protectionClass);
+    maxWarn = Math.max(maxWarn, distRow.warningDistanceM);
+    if (protectionClass === "personnel_open") maxOpen = Math.max(maxOpen, distRow.warningDistanceM);
+    else maxProt = Math.max(maxProt, distRow.warningDistanceM);
+    const level = d <= distRow.highRiskDistanceM ? "high_risk" : (d <= distRow.warningDistanceM ? "warning" : null);
+    const item = {
+      id: u.id ?? null,
+      unitId: u.id ?? null,
+      unitName: u.shortName || u.name || u.id || null,
+      distanceM: r1(d),
+      protected: protectionClass !== "personnel_open",
+      requiredM: distRow.warningDistanceM,
+      protectionClass,
+      warningDistanceM: distRow.warningDistanceM,
+      highRiskDistanceM: distRow.highRiskDistanceM,
+      level,
+      munitionClass: distRow.munitionClass,
+    };
+    proximity.push(item);
+    if (level) near.push(item);
   }
-  return { dangerClose: near.length > 0, safeDistProtectedM: cfg.protectedM, safeDistOpenM: cfg.openM, units: near };
+  return {
+    dangerClose: near.length > 0,
+    safeDistProtectedM: maxProt || maxWarn,
+    safeDistOpenM: maxOpen || maxWarn,
+    units: near,
+    friendlyProximity: proximity,
+  };
 }
 
 /**

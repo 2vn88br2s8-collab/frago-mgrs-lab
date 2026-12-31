@@ -138,6 +138,7 @@ const specialists = [
   { name: "state_dedup", file: "./state_dedup.test.mjs" },
   { name: "unit_split_engine", file: "./unit_split_engine.test.mjs" },
   { name: "sandbox_logistics_network", file: "./sandbox_logistics_network.test.mjs" },
+  { name: "fire_clearance_engine", file: "./fire_clearance_engine.test.mjs" },
   { name: "sandbox_support_placement", file: "./sandbox_support_placement.test.mjs" },
   { name: "poligon_posture_ai", file: "./poligon_posture_ai.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },

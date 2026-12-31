@@ -76,7 +76,7 @@ import {
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
 import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./combat_ballistics_bridge.js";
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
-import { submitFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
+import { submitFireMission, previewFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
 import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from "./ai_commander.js";
 import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
 import { splitUnit, mergeNumericPool } from "./mission_planner.js";
@@ -2205,6 +2205,9 @@ export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
   for (const k of ["target", "batteryId", "ammoType", "fireMode", "task", "taiId", "zoneId", "sector", "minefieldId", "clearance", "salvos", "roundsPerSalvo", "delayTurns"]) {
     if (payload[k] !== undefined) cleanPayload[k] = deepClone(payload[k]);
   }
+  if (payload.dangerCloseApproved === true) {
+    cleanPayload.clearance = { ...(cleanPayload.clearance && typeof cleanPayload.clearance === "object" ? cleanPayload.clearance : {}), dangerCloseApproved: true };
+  }
   if (payload.marchContactReaction !== undefined && payload.marchContactReaction !== null) {
     if (payload.marchContactReaction !== "breakthrough" && payload.marchContactReaction !== "engage") {
       return { ok: false, entry: null, reason: "Некорректная реакция марша на контакт: " + payload.marchContactReaction };
@@ -3577,7 +3580,21 @@ function applyQueuedPayload(state, entry, sink) {
         roundsPerSalvo: payload.roundsPerSalvo,
         delayTurns: payload.delayTurns,
       };
+      const approved = payload.clearance?.dangerCloseApproved === true || payload.dangerCloseApproved === true;
+      if (approved) req.dangerCloseApproved = true;
+      const preview = previewFireMission(state, req);
       const sub = submitFireMission(state, req);
+      if (!approved) {
+        for (const w of preview?.proximityWarnings || []) {
+          addLog(state, "orders", {
+            unitId: unit.id,
+            side: unit.side,
+            category: "огневая поддержка",
+            text: w.reasonRu,
+            details: { chainOrderId: entry.id, code: "danger_close_warning", level: w.level, targetUnitId: w.unitId },
+          }, sink);
+        }
+      }
       addLog(state, "orders", {
         unitId: unit.id,
         side: unit.side,
@@ -3585,7 +3602,7 @@ function applyQueuedPayload(state, entry, sink) {
         text: sub.ok
           ? (unit.name ?? unit.id) + ": заявка ОВгП из цепочки принята (" + (sub.missionIds?.join(", ") || sub.zoneId || "ok") + ")."
           : (unit.name ?? unit.id) + ": заявка ОВгП из цепочки отклонена — " + (sub.reason || "не выполнена") + ".",
-        details: { chainOrderId: entry.id, ok: sub.ok, missionIds: sub.missionIds ?? [], reason: sub.reason ?? null },
+        details: { chainOrderId: entry.id, ok: sub.ok, missionIds: sub.missionIds ?? [], reason: sub.reason ?? null, code: sub.code ?? null },
       }, sink);
     } catch { /* ignore */ }
   }
