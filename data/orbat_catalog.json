@@ -1,0 +1,695 @@
+{
+  "schema": "frago-orbat-catalog-v1",
+  "descriptionRu": "Справочник редактора ОШС: роли, эшелоны, вооружение и техника, доступные для выбора. Каждый образец вооружения и техники имеет профиль расчёта combatProfileId.",
+  "roles": [
+    {
+      "id": "mechanized",
+      "labelRu": "Механизированное"
+    },
+    {
+      "id": "hq",
+      "labelRu": "Управление"
+    },
+    {
+      "id": "staff",
+      "labelRu": "Штаб"
+    },
+    {
+      "id": "mortar",
+      "labelRu": "Миномётное"
+    },
+    {
+      "id": "recon",
+      "labelRu": "Разведка"
+    },
+    {
+      "id": "fire_support",
+      "labelRu": "Огневая поддержка"
+    },
+    {
+      "id": "antitank",
+      "labelRu": "Противотанковое"
+    },
+    {
+      "id": "air_defense",
+      "labelRu": "Противовоздушная оборона"
+    },
+    {
+      "id": "engineer",
+      "labelRu": "Инженерное"
+    },
+    {
+      "id": "signal",
+      "labelRu": "Связь"
+    },
+    {
+      "id": "logistics",
+      "labelRu": "Обеспечение"
+    },
+    {
+      "id": "maintenance",
+      "labelRu": "Ремонт и восстановление"
+    },
+    {
+      "id": "medical",
+      "labelRu": "Медицинское"
+    },
+    {
+      "id": "uav_strike",
+      "labelRu": "Ударные БпАК"
+    },
+    {
+      "id": "uav",
+      "labelRu": "БпАК"
+    },
+    {
+      "id": "uav_recon",
+      "labelRu": "Разведывательные БпАК"
+    },
+    {
+      "id": "ugv",
+      "labelRu": "Наземные роботизированные комплексы"
+    },
+    {
+      "id": "armor",
+      "labelRu": "Танковое"
+    },
+    {
+      "id": "ad_hoc_assault",
+      "labelRu": "Сводная штурмовая группа"
+    },
+    {
+      "id": "assault",
+      "labelRu": "Штурмовое"
+    }
+  ],
+  "echelons": [
+    {
+      "id": "fireteam",
+      "labelRu": "Экипаж / подгруппа"
+    },
+    {
+      "id": "squad",
+      "labelRu": "Отделение"
+    },
+    {
+      "id": "section",
+      "labelRu": "Секция"
+    },
+    {
+      "id": "platoon",
+      "labelRu": "Взвод"
+    },
+    {
+      "id": "company",
+      "labelRu": "Рота"
+    },
+    {
+      "id": "battalion",
+      "labelRu": "Батальон"
+    },
+    {
+      "id": "task_force",
+      "labelRu": "Тактическая группа"
+    }
+  ],
+  "attachmentStatuses": [
+    {
+      "id": "organic",
+      "labelRu": "Штатное"
+    },
+    {
+      "id": "attached",
+      "labelRu": "Приданное"
+    },
+    {
+      "id": "opcon",
+      "labelRu": "В оперативном подчинении"
+    },
+    {
+      "id": "tacon",
+      "labelRu": "В тактическом подчинении"
+    },
+    {
+      "id": "detached",
+      "labelRu": "Откомандировано"
+    },
+    {
+      "id": "ad_hoc",
+      "labelRu": "Сводное (нештатное)"
+    }
+  ],
+  "mobilityModes": [
+    {
+      "id": "foot",
+      "labelRu": "Пешком"
+    },
+    {
+      "id": "wheeled",
+      "labelRu": "Колёсная"
+    },
+    {
+      "id": "tracked",
+      "labelRu": "Гусеничная"
+    },
+    {
+      "id": "mixed",
+      "labelRu": "Смешанная"
+    },
+    {
+      "id": "ugv",
+      "labelRu": "Наземный робот"
+    }
+  ],
+  "weaponRoles": [
+    {
+      "id": "primary",
+      "labelRu": "Основное"
+    },
+    {
+      "id": "secondary",
+      "labelRu": "Дополнительное"
+    },
+    {
+      "id": "support",
+      "labelRu": "Поддержки"
+    },
+    {
+      "id": "anti_armor",
+      "labelRu": "Противотанковое"
+    },
+    {
+      "id": "indirect",
+      "labelRu": "Непрямой наводкой"
+    },
+    {
+      "id": "anti_air",
+      "labelRu": "Зенитное"
+    },
+    {
+      "id": "uav",
+      "labelRu": "БпАК"
+    },
+    {
+      "id": "ugv",
+      "labelRu": "НРК"
+    }
+  ],
+  "weapons": [
+    {
+      "id": "ak74",
+      "name": "АК-74 / АК-74М, 5,45 мм",
+      "category": "small_arms",
+      "massKg": 3.6,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 450,
+        "roundKg": 0.0105,
+        "carryBk": 1
+      },
+      "points": 2,
+      "combatProfileId": "ak74",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "svd",
+      "name": "СВД, 7,62 мм",
+      "category": "small_arms",
+      "massKg": 4.3,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 100,
+        "roundKg": 0.0218,
+        "carryBk": 1
+      },
+      "points": 6,
+      "combatProfileId": "svd",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "rpg7_pg7vl",
+      "name": "РПГ-7В, выстрел ПГ-7ВЛ",
+      "category": "at_unguided",
+      "massKg": 6.3,
+      "ammoLoad": {
+        "unitName": "выстрел",
+        "bkRounds": 20,
+        "roundKg": 2.05,
+        "carryBk": 0.2
+      },
+      "points": 10,
+      "combatProfileId": "rpg7_pg7vl",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "rpk74",
+      "name": "5,45-мм ручной пулемёт РПК-74",
+      "category": "small_arms",
+      "massKg": 5,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 1500,
+        "roundKg": 0.0105,
+        "carryBk": 0.3
+      },
+      "points": 4,
+      "combatProfileId": "rpk74",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "pm_pistol",
+      "name": "9-мм пистолет ПМ (штаб / офицеры)",
+      "category": "small_arms",
+      "massKg": 0.8,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 16,
+        "roundKg": 0.01,
+        "carryBk": 1
+      },
+      "points": 1,
+      "combatProfileId": "pm_pistol",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "nsv",
+      "name": "НСВ-12,7 «Утёс» / «Корд», 12,7 мм",
+      "category": "hmg",
+      "massKg": 25,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 300,
+        "roundKg": 0.135,
+        "carryBk": 1
+      },
+      "points": 14,
+      "combatProfileId": "nsv",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "pkm",
+      "name": "ПКМ / ПКТ, 7,62 мм",
+      "category": "small_arms",
+      "massKg": 7.5,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 1500,
+        "roundKg": 0.0218,
+        "carryBk": 0.3
+      },
+      "points": 8,
+      "combatProfileId": "pkm",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "ags17",
+      "name": "АГС-17 / АГС-30, 30 мм",
+      "category": "agl",
+      "massKg": 31,
+      "ammoLoad": {
+        "unitName": "граната",
+        "bkRounds": 300,
+        "roundKg": 0.35,
+        "carryBk": 1
+      },
+      "points": 16,
+      "combatProfileId": "ags17",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "igla",
+      "name": "ПЗРК 9К38 «Игла»",
+      "category": "manpads",
+      "massKg": 17,
+      "ammoLoad": {
+        "unitName": "ракета",
+        "bkRounds": 2,
+        "roundKg": 10.6,
+        "carryBk": 1
+      },
+      "points": 26,
+      "combatProfileId": "igla",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "fagot",
+      "name": "ПТРК 9К111 «Фагот»",
+      "category": "atgm",
+      "massKg": 22.5,
+      "ammoLoad": {
+        "unitName": "ракета",
+        "bkRounds": 8,
+        "roundKg": 13.42,
+        "carryBk": 1
+      },
+      "points": 24,
+      "combatProfileId": "fagot",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "javelin",
+      "name": "FGM-148 Javelin",
+      "category": "atgm",
+      "massKg": 22.3,
+      "ammoLoad": {
+        "unitName": "ракета",
+        "bkRounds": 4,
+        "roundKg": 15.9,
+        "carryBk": 1
+      },
+      "points": 36,
+      "combatProfileId": "javelin",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "mortar82",
+      "name": "82-мм миномёт (2Б14 «Поднос»)",
+      "category": "mortar",
+      "massKg": 42,
+      "ammoLoad": {
+        "unitName": "мина",
+        "bkRounds": 120,
+        "roundKg": 3.14,
+        "carryBk": 0.5
+      },
+      "points": 30,
+      "combatProfileId": "mortar82",
+      "profileExact": true,
+      "tag": "допущение"
+    },
+    {
+      "id": "kpvt_145",
+      "name": "14,5-мм пулемёт КПВТ (на БТР-70/80)",
+      "category": "hmg",
+      "massKg": 0,
+      "ammoLoad": {
+        "unitName": "патрон",
+        "bkRounds": 500,
+        "roundKg": 0.2,
+        "carryBk": 1
+      },
+      "points": 15,
+      "combatProfileId": "kpvt_14_5",
+      "profileExact": false,
+      "profileNoteRu": "вооружение машины: профиль 14,5-мм КПВТ",
+      "tag": "допущение"
+    },
+    {
+      "id": "2a42",
+      "name": "30-мм пушка 2А42 (БМП-2, БМД-2) / 2А72 (БТР-82А, БМД-4М)",
+      "category": "autocannon",
+      "massKg": 0,
+      "ammoLoad": {
+        "unitName": "выстрел",
+        "bkRounds": 300,
+        "roundKg": 0.858,
+        "carryBk": 1
+      },
+      "points": 25,
+      "combatProfileId": "2a42_30mm",
+      "profileExact": false,
+      "profileNoteRu": "вооружение машины: профиль 30-мм пушки 2А42",
+      "tag": "допущение"
+    },
+    {
+      "id": "tank125",
+      "name": "125-мм танковая пушка 2А46 (справочно)",
+      "category": "tank_gun",
+      "massKg": 0,
+      "ammoLoad": {
+        "unitName": "выстрел",
+        "bkRounds": 40,
+        "roundKg": 23,
+        "carryBk": 1
+      },
+      "points": 65,
+      "combatProfileId": "2a46_125mm",
+      "profileExact": false,
+      "profileNoteRu": "вооружение машины: профиль 125-мм пушки 2А46",
+      "tag": "допущение"
+    },
+    {
+      "id": "mortar120",
+      "name": "120-мм миномёт (2Б11 / 2С12)",
+      "category": "mortar",
+      "massKg": 210,
+      "ammoLoad": {
+        "unitName": "мина",
+        "bkRounds": 80,
+        "roundKg": 16.8,
+        "carryBk": 0.6
+      },
+      "points": 45,
+      "combatProfileId": "mortar82",
+      "profileExact": false,
+      "profileNoteRu": "120-мм миномёт: ближайший профиль 82-мм миномёта; как батарея — mortar_120 в огневой поддержке",
+      "tag": "допущение"
+    },
+    {
+      "id": "mortar60",
+      "name": "60-мм миномёт (М60-16 «Камертон» / M224)",
+      "category": "mortar",
+      "massKg": 18,
+      "ammoLoad": {
+        "unitName": "мина",
+        "bkRounds": 24,
+        "roundKg": 1.5,
+        "carryBk": 0.5
+      },
+      "points": 22,
+      "combatProfileId": "mortar82",
+      "profileExact": false,
+      "profileNoteRu": "60-мм миномёт: ближайший профиль 82-мм миномёта",
+      "tag": "допущение"
+    },
+    {
+      "id": "spg9",
+      "name": "73-мм станковый гранатомёт СПГ-9 «Копьё»",
+      "category": "at_unguided",
+      "massKg": 47.5,
+      "ammoLoad": {
+        "unitName": "выстрел",
+        "bkRounds": 12,
+        "roundKg": 4.4,
+        "carryBk": 0.5
+      },
+      "points": 18,
+      "combatProfileId": "rpg7_pg7vl",
+      "profileExact": false,
+      "profileNoteRu": "станковый гранатомёт: ближайший противотанковый профиль РПГ-7 (ПГ-7ВЛ)",
+      "tag": "допущение"
+    },
+    {
+      "id": "nlaw",
+      "name": "NLAW",
+      "category": "atgm",
+      "massKg": 12.5,
+      "ammoLoad": {
+        "unitName": "ракета",
+        "bkRounds": 4,
+        "roundKg": 12.5,
+        "carryBk": 1
+      },
+      "points": 18,
+      "combatProfileId": "rpg26",
+      "profileExact": false,
+      "profileNoteRu": "одноразовый противотанковый гранатомёт: ближайший профиль РПГ-26",
+      "tag": "допущение"
+    },
+    {
+      "id": "mk19",
+      "name": "40-мм автоматический гранатомёт Mk 19",
+      "category": "agl",
+      "massKg": 35,
+      "ammoLoad": {
+        "unitName": "выстрел",
+        "bkRounds": 96,
+        "roundKg": 0.34,
+        "carryBk": 0.5
+      },
+      "points": 18,
+      "combatProfileId": "ags17",
+      "profileExact": false,
+      "profileNoteRu": "автоматический гранатомёт: ближайший профиль АГС-17",
+      "tag": "допущение"
+    },
+    {
+      "id": "fpv_strike",
+      "name": "Ударный БпАК / FPV-дрон (камикадзе / сброс)",
+      "category": "uav_strike",
+      "massKg": 2.2,
+      "ammoLoad": {
+        "unitName": "борт",
+        "bkRounds": 8,
+        "roundKg": 2.2,
+        "carryBk": 0.5
+      },
+      "points": 28,
+      "combatProfileId": "gp25",
+      "profileExact": false,
+      "profileNoteRu": "ударный FPV: ближайший осколочный профиль ГП-25",
+      "tag": "допущение"
+    },
+    {
+      "id": "uav_recon",
+      "name": "Разведывательный БпАК (мультиротор / крыло)",
+      "category": "uav_recon",
+      "massKg": 2,
+      "ammoLoad": {
+        "unitName": "вылет",
+        "bkRounds": 6,
+        "roundKg": 1.2,
+        "carryBk": 1
+      },
+      "points": 24,
+      "combatProfileId": null,
+      "profileExact": false,
+      "profileNoteRu": "разведывательный БпАК: боевого профиля нет, в расчёте огня не участвует",
+      "tag": "допущение"
+    },
+    {
+      "id": "ugv_combat",
+      "name": "Наземный роботизированный комплекс (НРК: ударный / логистический / минёр)",
+      "category": "ugv",
+      "massKg": 0,
+      "ammoLoad": {
+        "unitName": "боекомплект",
+        "bkRounds": 4,
+        "roundKg": 10,
+        "carryBk": 1
+      },
+      "points": 35,
+      "combatProfileId": "nsv",
+      "profileExact": false,
+      "profileNoteRu": "боевой НРК: ближайший профиль крупнокалиберного пулемёта НСВ-12,7",
+      "tag": "допущение"
+    }
+  ],
+  "equipment": [
+    {
+      "id": "bmp2",
+      "name": "БМП-1/2",
+      "category": "ifv",
+      "crew": 3,
+      "maxPassengers": 7,
+      "fuelTankL": 460,
+      "maxCargoKg": 400,
+      "points": 75,
+      "combatProfileId": "bmp2",
+      "profileExact": true,
+      "fuelLPerKmRoad": 1.3,
+      "fuelLPerKmOffroad": 1.69,
+      "fuelLPerHourIdle": 6,
+      "tag": "допущение"
+    },
+    {
+      "id": "btr80",
+      "name": "БТР-70/80 (или БТР-3/4)",
+      "category": "apc",
+      "crew": 3,
+      "maxPassengers": 7,
+      "fuelTankL": 300,
+      "maxCargoKg": 500,
+      "points": 55,
+      "combatProfileId": "btr80",
+      "profileExact": true,
+      "fuelLPerKmRoad": 0.65,
+      "fuelLPerKmOffroad": 0.85,
+      "fuelLPerHourIdle": 6,
+      "tag": "допущение"
+    },
+    {
+      "id": "t64bv",
+      "name": "Танк Т-64БВ (или аналог)",
+      "category": "tank",
+      "crew": 3,
+      "maxPassengers": 0,
+      "fuelTankL": 1270,
+      "maxCargoKg": 200,
+      "points": 120,
+      "combatProfileId": "t72b",
+      "profileExact": false,
+      "fuelLPerKmRoad": 2.8,
+      "fuelLPerKmOffroad": 3.6,
+      "fuelLPerHourIdle": 12,
+      "profileNoteRu": "танк: ближайший танковый профиль Т-72Б",
+      "tag": "допущение"
+    },
+    {
+      "id": "truck_cargo",
+      "name": "Грузовой автомобиль (КрАЗ/Урал)",
+      "category": "truck",
+      "crew": 2,
+      "maxPassengers": 16,
+      "fuelTankL": 250,
+      "maxCargoKg": 5000,
+      "points": 18,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "fuelLPerKmRoad": 0.4,
+      "fuelLPerKmOffroad": 0.55,
+      "fuelLPerHourIdle": 4,
+      "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320",
+      "tag": "допущение"
+    },
+    {
+      "id": "pickup_4x4",
+      "name": "Пикап / внедорожник (4×4)",
+      "category": "pickup",
+      "crew": 1,
+      "maxPassengers": 4,
+      "fuelTankL": 80,
+      "maxCargoKg": 900,
+      "points": 15,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "fuelLPerKmRoad": 0.14,
+      "fuelLPerKmOffroad": 0.2,
+      "fuelLPerHourIdle": 1.5,
+      "profileNoteRu": "пикап: ближайший профиль небронированного грузовика Урал-4320",
+      "tag": "допущение"
+    },
+    {
+      "id": "medevac_apc",
+      "name": "Санитарный транспорт / БММ",
+      "category": "medical_vehicle",
+      "crew": 2,
+      "maxPassengers": 4,
+      "fuelTankL": 160,
+      "maxCargoKg": 500,
+      "points": 20,
+      "combatProfileId": "btr80",
+      "profileExact": false,
+      "fuelLPerKmRoad": 0.3,
+      "fuelLPerKmOffroad": 0.42,
+      "fuelLPerHourIdle": 3,
+      "profileNoteRu": "санитарная машина: ближайший профиль БТР-80",
+      "tag": "допущение"
+    },
+    {
+      "id": "ugv_platform",
+      "name": "Наземный роботизированный комплекс (НРК)",
+      "category": "ugv",
+      "crew": 0,
+      "maxPassengers": 0,
+      "fuelTankL": 0,
+      "maxCargoKg": 300,
+      "points": 35,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "profileNoteRu": "НРК: ближайший профиль небронированной машины Урал-4320",
+      "tag": "допущение"
+    }
+  ]
+}
