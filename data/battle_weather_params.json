@@ -1,0 +1,11 @@
+{
+  "responseByteCap": 262144,
+  "responseByteCapNote": {
+    "tag": "допущение",
+    "rationaleRu": "Почасовой ответ онлайн-источника погоды за несколько суток занимает десятки килобайт; ответы больше 256 КиБ отклоняются."
+  },
+  "forecastWindowDays": 7,
+  "wetAccumulatedMm": 1,
+  "mudAccumulatedMm": 10,
+  "frozenTemperatureC": -5
+}

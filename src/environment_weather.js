@@ -5,6 +5,7 @@
 // Чистый ES-модуль без DOM, полностью детерминированный (src/rng.js), без сеточной привязки результата.
 
 import { createRng } from "./rng.js";
+import weatherParams from "../data/battle_weather_params.json" with { type: "json" };
 import {
   obstacleHeightAt as demObstacleHeightAt,
   computeSlopeMobility as demComputeSlopeMobility,
@@ -979,6 +980,386 @@ export function resolveEnvironmentAtPoint(x, y, baseEnv = {}, zones = []) {
     activeZones: active.map(({ z }) => z.id),
     activeZoneLabelsRu: active.map(({ z }) => z.labelRu ?? z.id),
     logEntries,
+  };
+}
+
+
+
+// ================================================================== 11. Онлайн-погода района боя
+
+export const BATTLE_WEATHER_CONTRACT_VERSION = "1.0.0";
+export const BATTLE_WEATHER_REQUEST_FORMAT = "battle_weather_request_v1";
+export const BATTLE_WEATHER_CHANGED_WARNING_RU = "Погода изменилась с момента сохранения — результат повтора может отличаться";
+export const BATTLE_WEATHER_LABELS_RU = Object.freeze({
+  loaded: "Погода: загружена",
+  builtinOffline: "Погода: встроенная (нет связи)",
+  builtinFailed: "Погода: встроенная (ошибка загрузки)",
+  builtinRange: "Погода: встроенная (дата вне доступного диапазона)",
+  builtinCap: "Погода: встроенная (ответ слишком большой)",
+});
+
+const ONLINE_FORECAST_URL = "https://api.open-meteo.com/v1/forecast";
+const ONLINE_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive";
+const HOURLY_COMMON = "temperature_2m,precipitation,cloud_cover,wind_speed_10m,wind_direction_10m,snow_depth";
+const HOURLY_FORECAST = HOURLY_COMMON + ",visibility";
+
+function weatherHash(text) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ (c & 255), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c & 255), 0x01000193) >>> 0;
+    if (c > 255) {
+      h1 = Math.imul(h1 ^ (c >>> 8), 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c >>> 8), 0x01000193) >>> 0;
+    }
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+function roundCoord(v) {
+  return Math.round(Number(v) * 1e4) / 1e4;
+}
+
+function parseStart(iso) {
+  const t = Date.parse(String(iso ?? ""));
+  if (!Number.isFinite(t)) throw new TypeError("loadBattleWeather: нужен startIso");
+  return t;
+}
+
+function ymdUtc(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function normalizeWeatherRequest(request) {
+  if (!request || typeof request !== "object") throw new TypeError("loadBattleWeather: нужен запрос {lat, lon, startIso, hours}");
+  const lat = roundCoord(request.lat);
+  const lon = roundCoord(request.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    throw new RangeError("loadBattleWeather: некорректные координаты");
+  }
+  const startMs = parseStart(request.startIso);
+  const hours = Math.max(1, Math.min(24 * 16, Math.round(Number(request.hours) || 24)));
+  return { lat, lon, startIso: new Date(startMs).toISOString(), hours, startMs };
+}
+
+/** Какой источник покрывает дату боя. */
+export function chooseBattleWeatherSource(startIso, nowMs = Date.now()) {
+  const startMs = parseStart(startIso);
+  const day = 86400000;
+  const windowDays = Number(weatherParams.forecastWindowDays) || 7;
+  if (Math.abs(startMs - nowMs) <= windowDays * day) return "forecast";
+  if (startMs < nowMs - windowDays * day) return "archive";
+  return "builtin";
+}
+
+function precipKind(mm, tempC, windMs) {
+  const p = Number(mm) || 0;
+  if (p < 0.1) return "none";
+  const snow = Number.isFinite(tempC) && tempC <= 0;
+  if (snow) return (p >= 2 || windMs >= 10) ? "blizzard" : "snow";
+  if (p < 1) return "drizzle";
+  if (p < 4) return "rain";
+  if (p < 8) return "heavy_rain";
+  return "storm";
+}
+
+/**
+ * Видимость, если источник её не отдал (архив).
+ * Оценка консервативная: берётся меньшая из оценок по осадкам и облачности,
+ * чтобы не завышать дальность обнаружения.
+ */
+function deriveVisibilityM(precipMm, cloudPct, tempC) {
+  const p = Number(precipMm) || 0;
+  const cloud = Number.isFinite(cloudPct) ? cloudPct : 50;
+  let byCloud = 20000;
+  if (cloud >= 95) byCloud = 6000;
+  else if (cloud >= 80) byCloud = 10000;
+  else if (cloud >= 50) byCloud = 15000;
+  let byPrecip = 20000;
+  if (p >= 8) byPrecip = 1500;
+  else if (p >= 4) byPrecip = 3000;
+  else if (p >= 1) byPrecip = 5000;
+  else if (p >= 0.1) byPrecip = 8000;
+  if (p >= 0.1 && Number.isFinite(tempC) && tempC <= 0) byPrecip = Math.min(byPrecip, 3000);
+  return Math.min(byCloud, byPrecip);
+}
+
+function weatherKindOf(precip, visibilityM, cloudPct) {
+  if (visibilityM > 0 && visibilityM < 1000) return "fog";
+  if (precip === "storm" || precip === "blizzard") return "storm";
+  if (precip === "snow") return "snow";
+  if (precip === "rain" || precip === "heavy_rain" || precip === "drizzle") return "rain";
+  if (visibilityM > 0 && visibilityM < 5000) return "haze";
+  if (cloudPct >= 80) return "overcast";
+  return "clear";
+}
+
+function groundOf(kind, accumulatedMm, tempC, snowDepthM) {
+  if ((Number.isFinite(tempC) && tempC <= (Number(weatherParams.frozenTemperatureC) || -5)) || snowDepthM >= 0.02 || kind === "snow" || kind === "blizzard") {
+    if (kind === "rain" || kind === "drizzle" || kind === "heavy_rain") return "mud";
+    return "frozen";
+  }
+  if (accumulatedMm >= (Number(weatherParams.mudAccumulatedMm) || 10) || kind === "heavy_rain" || kind === "storm") return "mud";
+  if (accumulatedMm >= (Number(weatherParams.wetAccumulatedMm) || 1) || kind === "drizzle" || kind === "rain") return "wet";
+  return "dry";
+}
+
+function numOrNull(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function mapHourly(payload, req) {
+  const h = payload?.hourly;
+  if (!h || !Array.isArray(h.time) || !h.time.length) throw new Error("нет почасовых данных");
+  const startHour = Math.floor(req.startMs / 3600000) * 3600000;
+  let startIdx = 0;
+  for (let i = 0; i < h.time.length; i++) {
+    const t = Date.parse(String(h.time[i]).endsWith("Z") ? h.time[i] : h.time[i] + "Z");
+    if (Number.isFinite(t) && t <= startHour) startIdx = i;
+    if (Number.isFinite(t) && t >= startHour) { startIdx = i; break; }
+  }
+  const hours = [];
+  let accumulated = 0;
+  let anyDerived = false;
+  for (let k = 0; k < req.hours; k++) {
+    const i = Math.min(h.time.length - 1, startIdx + k);
+    const tempC = numOrNull(h.temperature_2m?.[i]);
+    const precipMm = numOrNull(h.precipitation?.[i]) ?? 0;
+    const cloud = numOrNull(h.cloud_cover?.[i]);
+    const windKmhOrMs = numOrNull(h.wind_speed_10m?.[i]);
+    const windFrom = numOrNull(h.wind_direction_10m?.[i]);
+    const snowDepthM = numOrNull(h.snow_depth?.[i]) ?? 0;
+    const rawVis = numOrNull(h.visibility?.[i]);
+    const derived = !(rawVis !== null && rawVis > 0);
+    if (derived) anyDerived = true;
+    const visibilityM = derived ? deriveVisibilityM(precipMm, cloud ?? 50, tempC) : rawVis;
+    accumulated += Math.max(0, precipMm);
+    const precipitation = precipKind(precipMm, tempC ?? 15, windKmhOrMs ?? 0);
+    const kind = weatherKindOf(precipitation, visibilityM, cloud ?? 0);
+    const ground = groundOf(precipitation, accumulated, tempC, snowDepthM);
+    // Направление онлайн-источника — откуда дует ветер. Модель сноса дыма ждёт направление, куда дует.
+    const windTo = windFrom === null ? null : (windFrom + 180) % 360;
+    hours.push({
+      timeIso: String(h.time[i]),
+      temperatureC: tempC,
+      precipitationMm: precipMm,
+      accumulatedPrecipMm: Math.round(accumulated * 100) / 100,
+      precipitation,
+      cloudCoverPct: cloud,
+      visibilityM,
+      visibilityDerived: derived,
+      windSpeedMs: windKmhOrMs,
+      windDirectionFromDeg: windFrom,
+      windDirDeg: windTo,
+      snowDepthM,
+      ground,
+      kind,
+    });
+  }
+  return { hours, visibilityDerived: anyDerived };
+}
+
+function conditionLabelRu(hour) {
+  if (!hour) return "без данных";
+  if (hour.kind === "fog") return "туман";
+  const p = getPrecipitationProfile(hour.precipitation);
+  if (hour.precipitation && hour.precipitation !== "none") return p.labelRu;
+  if (hour.kind === "overcast") return "облачно";
+  if (hour.kind === "haze") return "дымка";
+  return "ясно";
+}
+
+function loadedLabelRu(hour) {
+  const km = hour && Number.isFinite(hour.visibilityM) ? Math.max(0.1, Math.round(hour.visibilityM / 100) / 10) : null;
+  const vis = km === null ? "" : ", видимость " + String(km).replace(".", ",") + " км";
+  return BATTLE_WEATHER_LABELS_RU.loaded + " (" + conditionLabelRu(hour) + vis + ")";
+}
+
+function builtinLoaded(req, reason, sourceChoice) {
+  const label = reason === "offline" ? BATTLE_WEATHER_LABELS_RU.builtinOffline
+    : reason === "out_of_range" ? BATTLE_WEATHER_LABELS_RU.builtinRange
+    : reason === "byte_cap" ? BATTLE_WEATHER_LABELS_RU.builtinCap
+    : BATTLE_WEATHER_LABELS_RU.builtinFailed;
+  const timelineHash = weatherHash("builtin|" + req.lat + "|" + req.lon + "|" + req.startIso + "|" + req.hours);
+  return {
+    format: "battle_weather_timeline_v1",
+    version: BATTLE_WEATHER_CONTRACT_VERSION,
+    source: "builtin",
+    sourceChoice,
+    fallback: true,
+    fallbackReason: reason,
+    request: { lat: req.lat, lon: req.lon, startIso: req.startIso, hours: req.hours, source: sourceChoice },
+    hours: [],
+    visibilityDerived: false,
+    timelineHash,
+    labelRu: label,
+  };
+}
+
+async function readCapped(response, cap) {
+  const declared = response?.headers && typeof response.headers.get === "function" ? Number(response.headers.get("content-length")) : NaN;
+  if (Number.isFinite(declared) && declared > cap) {
+    const err = new Error("byte cap");
+    err.code = "BYTE_CAP_EXCEEDED";
+    throw err;
+  }
+  if (response?.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const buf = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += buf.byteLength;
+      if (total > cap) {
+        await reader.cancel().catch(() => {});
+        const err = new Error("byte cap");
+        err.code = "BYTE_CAP_EXCEEDED";
+        throw err;
+      }
+      chunks.push(buf);
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    return new TextDecoder("utf-8").decode(out);
+  }
+  const text = await response.text();
+  if (new TextEncoder().encode(text).byteLength > cap) {
+    const err = new Error("byte cap");
+    err.code = "BYTE_CAP_EXCEEDED";
+    throw err;
+  }
+  return text;
+}
+
+function buildWeatherUrl(req, source) {
+  const base = source === "archive" ? ONLINE_ARCHIVE_URL : ONLINE_FORECAST_URL;
+  const url = new URL(base);
+  url.searchParams.set("latitude", String(req.lat));
+  url.searchParams.set("longitude", String(req.lon));
+  url.searchParams.set("hourly", source === "archive" ? HOURLY_COMMON : HOURLY_FORECAST);
+  url.searchParams.set("wind_speed_unit", "ms");
+  url.searchParams.set("timezone", "UTC");
+  const endMs = req.startMs + (req.hours - 1) * 3600000;
+  url.searchParams.set("start_date", ymdUtc(req.startMs));
+  url.searchParams.set("end_date", ymdUtc(endMs));
+  return url.toString();
+}
+
+/**
+ * Загружает почасовую погоду района боя одним запросом в центре АО.
+ * request: { lat, lon, startIso, hours }
+ * options: { fetchImpl, offline, signal, nowMs, byteCap }
+ */
+export async function loadBattleWeather(request, options = {}) {
+  const req = normalizeWeatherRequest(request);
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const sourceChoice = chooseBattleWeatherSource(req.startIso, nowMs);
+  if (options.offline) return builtinLoaded(req, "offline", sourceChoice);
+  if (sourceChoice === "builtin") return builtinLoaded(req, "out_of_range", sourceChoice);
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") return builtinLoaded(req, "fetch_failed", sourceChoice);
+  const cap = Number(options.byteCap) > 0 ? Number(options.byteCap) : (Number(weatherParams.responseByteCap) || 262144);
+  try {
+    const url = buildWeatherUrl(req, sourceChoice);
+    const res = await fetchImpl(url, { method: "GET", headers: { Accept: "application/json" }, signal: options.signal });
+    if (!res || res.ok === false) return builtinLoaded(req, "fetch_failed", sourceChoice);
+    const text = await readCapped(res, cap);
+    const payload = JSON.parse(text);
+    const mapped = mapHourly(payload, req);
+    const timelineHash = weatherHash(JSON.stringify(mapped.hours.map((h) => [
+      h.timeIso, h.temperatureC, h.precipitationMm, h.cloudCoverPct, h.visibilityM, h.windSpeedMs, h.windDirectionFromDeg, h.snowDepthM,
+    ])));
+    return {
+      format: "battle_weather_timeline_v1",
+      version: BATTLE_WEATHER_CONTRACT_VERSION,
+      source: "online",
+      sourceChoice,
+      fallback: false,
+      fallbackReason: null,
+      request: { lat: req.lat, lon: req.lon, startIso: req.startIso, hours: req.hours, source: sourceChoice },
+      hours: mapped.hours,
+      visibilityDerived: mapped.visibilityDerived,
+      timelineHash,
+      labelRu: loadedLabelRu(mapped.hours[0]),
+    };
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    return builtinLoaded(req, err?.code === "BYTE_CAP_EXCEEDED" ? "byte_cap" : "fetch_failed", sourceChoice);
+  }
+}
+
+/** Параметры запроса и хеш почасовых данных. Сами почасовые ряды не сохраняются. */
+export function serializeBattleWeatherRequest(loaded) {
+  if (!loaded || typeof loaded !== "object" || !loaded.request) {
+    throw new TypeError("Нет загруженной погоды для сохранения параметров");
+  }
+  const r = loaded.request;
+  return {
+    version: BATTLE_WEATHER_CONTRACT_VERSION,
+    format: BATTLE_WEATHER_REQUEST_FORMAT,
+    lat: r.lat,
+    lon: r.lon,
+    startIso: r.startIso,
+    hours: r.hours,
+    source: r.source ?? loaded.sourceChoice ?? null,
+    timelineHash: loaded.timelineHash ?? null,
+  };
+}
+
+/**
+ * Повторно загружает погоду по сохранённым параметрам и сравнивает хеш.
+ * Вызывается интерфейсом, не движком.
+ */
+export async function restoreBattleWeather(requestObj, opts = {}) {
+  const saved = requestObj;
+  if (!saved || typeof saved !== "object" || saved.format !== BATTLE_WEATHER_REQUEST_FORMAT) {
+    throw new Error("Неизвестный формат параметров погоды боя");
+  }
+  const loaded = await loadBattleWeather({
+    lat: saved.lat, lon: saved.lon, startIso: saved.startIso, hours: saved.hours,
+  }, opts);
+  const fallback = Boolean(loaded.fallback);
+  const mismatch = !fallback && saved.timelineHash != null && loaded.timelineHash !== saved.timelineHash;
+  return {
+    loaded,
+    mismatch,
+    fallback,
+    warningRu: mismatch ? BATTLE_WEATHER_CHANGED_WARNING_RU : null,
+    labelRu: loaded.labelRu,
+  };
+}
+
+/** Погода часа боя. Индекс = прошедшие часы от начала, с ограничением по краям ряда. */
+export function battleWeatherHour(loaded, elapsedMin) {
+  const hours = loaded?.hours;
+  if (!Array.isArray(hours) || !hours.length) return null;
+  const idx = Math.max(0, Math.min(hours.length - 1, Math.floor((Number(elapsedMin) || 0) / 60)));
+  return hours[idx];
+}
+
+/** Объект погоды в формате, который уже читают обнаружение и подвижность. */
+export function battleWeatherEnvironment(hour) {
+  if (!hour) return null;
+  return {
+    kind: hour.kind,
+    type: hour.kind,
+    visibilityM: hour.visibilityM,
+    temperatureC: hour.temperatureC,
+    precipitation: hour.precipitation,
+    ground: hour.ground,
+    windSpeedMs: hour.windSpeedMs,
+    windDirDeg: hour.windDirDeg,
+    windDirectionFromDeg: hour.windDirectionFromDeg,
+    cloudCoverPct: hour.cloudCoverPct,
+    snowDepthM: hour.snowDepthM,
+    accumulatedPrecipMm: hour.accumulatedPrecipMm,
+    source: "online",
   };
 }
 
