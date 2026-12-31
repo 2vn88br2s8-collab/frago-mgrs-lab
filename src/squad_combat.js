@@ -1241,6 +1241,8 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
   else delete retCtx.moraleAccuracyMult;
   if (context.defenderRoeMode !== undefined) retCtx.roeMode = context.defenderRoeMode;
   else delete retCtx.roeMode;
+  // Ответный огонь перенацеливается только по Known обороняющейся стороны.
+  retCtx.retargetUnits = Array.isArray(context.defenderRetargetUnits) ? context.defenderRetargetUnits : [];
   if (context.rng) retCtx.rng = context.rng;
   else retCtx.rng = createRng(`${context.seed ?? 1337}:return`);
   const ret = resolveOneWayVolley(targetUnit, attackerUnit, retCtx, { returnFire: true });
@@ -1292,7 +1294,10 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
   for (const sh of shooters) {
     const pool = aliveTargets();
     const vehicleTargetAlive = targetProfile && targetUnit.destroyed !== true && targetUnit.damageState?.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
-    if (pool.length === 0 && !vehicleTargetAlive) break;
+    // Подразделение, уничтоженное ранее в этом ходу, но ещё числящееся живым в Known, продолжает
+    // получать огонь впустую (см. fireAtDestroyedTarget ниже), пока есть Known-кандидаты для перенацеливания.
+    const destroyedPrimaryStillEngaged = !targetProfile && pool.length === 0 && retargetPool.some((u) => u && u !== targetUnit);
+    if (pool.length === 0 && !vehicleTargetAlive && !destroyedPrimaryStillEngaged) break;
 
     const w = weaponProfile(sh.weaponId);
     const unitDist = shooterRange(sh, targetUnit, context);
@@ -1569,12 +1574,19 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     // -------------------- Ветка 2: цель — пехота (очереди с перенацеливанием по Known) --------------------
     let curTargetUnit = targetUnit;
     let candState = buildTargetCandidates(sh, w, curTargetUnit, context);
-    if (!candState.cands.length) {
+    const primaryActuallyDestroyed = !targetProfile && (targetUnit.soldiers || []).length > 0 && !(targetUnit.soldiers || []).some(isAliveTarget);
+    if (!candState.cands.length && !(primaryActuallyDestroyed && destroyedPrimaryStillEngaged)) {
       const d = pool.length ? Math.min(...pool.map((t) => pairDistance(sh, t, targetUnit, context))) : unitDist;
       skip(sh, candState.reason, d);
       continue;
     }
 
+    let ghostPrimary = false;
+    if (!candState.cands.length) {
+      // Основная цель фактически уничтожена, но по Known ещё считается живой: стрелок ведёт по ней огонь впустую.
+      ghostPrimary = true;
+      candState = { cands: [{ soldier: (targetUnit.soldiers || [])[0] ?? null, distM: unitDist, los: { hasLOS: true }, cover: null, coverSource: "none", score: 0, weight: 1 }], reason: "target_already_destroyed", poolSize: 0 };
+    }
     let curEntry = weightedPick(candState.cands, shooterRng);
     let firstEntry = curEntry;
     const initialCandidatesCount = candState.cands.length;
@@ -1594,6 +1606,23 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     let anyArmorStopped = false;
     let lastVictim = curEntry.soldier;
     const engagedTargetIds = new Set([curTargetUnit.id]);
+    const engagedTargetUnitIds = [curTargetUnit.id];
+    let wastedBursts = 0;
+    let wastedRounds = 0;
+
+    const unitActuallyDestroyed = (u) => Boolean(u) && !vehicleProfileOf(u) && Array.isArray(u.soldiers) && u.soldiers.length > 0 && !u.soldiers.some(isAliveTarget);
+
+    // Огонь по цели, которая фактически уничтожена, но по Known считается живой: БК тратится,
+    // урона/подавления нет, стрелок останавливается с stopReason = target_already_destroyed.
+    const fireAtDestroyedTarget = () => {
+      const n = burstsLeft;
+      const spent = spendForBursts(n, true);
+      burstsFired += n;
+      wastedBursts += n;
+      wastedRounds += spent;
+      burstsLeft = 0;
+      stopReason = "target_already_destroyed";
+    };
 
     const tryRetarget = () => {
       // Сначала ищем другую живую видимую цель в текущем подразделении (если оно в Known).
@@ -1610,10 +1639,21 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
         if (!altUnit || altUnit.id === curTargetUnit.id || engagedTargetIds.has(altUnit.id)) continue;
         if (!isTargetUnitKnown(altUnit, attackerUnit.side, context)) continue;
         if (vehicleProfileOf(altUnit)) continue;
+        if (unitActuallyDestroyed(altUnit)) {
+          // По Known цель ещё жива (иначе её бы не было в списке), фактически уничтожена: огонь впустую.
+          curTargetUnit = altUnit;
+          engagedTargetIds.add(altUnit.id);
+          engagedTargetUnitIds.push(altUnit.id);
+          candState = { cands: [], reason: "target_already_destroyed", poolSize: 0 };
+          curEntry = { soldier: (altUnit.soldiers || [])[0] ?? null, distM: shooterRange(sh, altUnit, context), los: { hasLOS: true }, cover: null, coverSource: "none", score: 0, weight: 1 };
+          retargetedCount += 1;
+          return true;
+        }
         const altCands = buildTargetCandidates(sh, w, altUnit, context);
         if (altCands.cands.length > 0) {
           curTargetUnit = altUnit;
           engagedTargetIds.add(altUnit.id);
+          engagedTargetUnitIds.push(altUnit.id);
           candState = altCands;
           curEntry = weightedPick(altCands.cands, shooterRng);
           retargetedCount += 1;
@@ -1645,11 +1685,16 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
         stopReason = "no_ammo";
         break;
       }
+      if (unitActuallyDestroyed(curTargetUnit)) {
+        fireAtDestroyedTarget();
+        break;
+      }
       if (!isTargetUnitKnown(curTargetUnit, attackerUnit.side, context) || !curEntry || !isAliveTarget(curEntry.soldier) || shooterInability(curEntry.soldier) !== null) {
         if (!tryRetarget()) {
           stopReason = "target_lost";
           break;
         }
+        continue;
       }
 
       if (burstsFired === 0) firstEntry = curEntry;
@@ -1744,6 +1789,9 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       rateMode: burstPlan.rateMode,
       stopReason,
       retargetedCount,
+      engagedTargetUnitIds: [...engagedTargetUnitIds],
+      wastedBursts,
+      wastedRounds,
       hit: burstHits > 0,
       targetSoldierId: firstEntry.soldier?.id ?? null,
       targetSoldierName: firstEntry.soldier ? soldierName(firstEntry.soldier) : null,
@@ -1768,10 +1816,17 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
 
     const aimedRu = firstEntry.soldier ? ` по ${soldierName(firstEntry.soldier)} (${distR} м, укрытие: ${coverRu})` : ` по ${targetUnit.name} (${distR} м)`;
     const prefix = `${tag}${name} (${w.labelRu}, ${distR} м, ${roundsSpent} ${w.kind === "anti_armor" || w.kind === "tank_gun" || w.kind === "frag" ? "выстр." : "патр."})${aimedRu}`;
-    if (burstHits === 0) {
+    if (stopReason === "target_already_destroyed") {
+      logEntries.push({ kind: "combat", text: `${prefix}: цель ${curTargetUnit.name ?? curTargetUnit.id} фактически уже уничтожена, но по данным разведки считалась живой — ${wastedBursts} очеред. (${wastedRounds} патр.) израсходовано впустую, урона нет` });
+      if (burstHits > 0) {
+        const hitTarget = (targetUnit.soldiers || []).find((s) => s && s.id === firstVictimId) || firstEntry.soldier;
+        const vName = hitTarget ? (hitTarget.fullName || hitTarget.name || hitTarget.id) : firstVictimId;
+        logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${vName} — ${SEV_RU[firstSeverity]} ранение (${LOC_RU[firstLocation]})${anyArmorStopped ? ", бронежилет частично погасил удар" : ""}` });
+      }
+    } else if (burstHits === 0) {
       logEntries.push({ kind: "combat", text: `${prefix}: ${w.blast ? "разрыв рядом с целью" : "промах"}, цель подавлена` });
     } else {
-      const hitTarget = (curTargetUnit.soldiers || []).find((s) => s && s.id === firstVictimId) || lastVictim || firstEntry.soldier;
+      const hitTarget = [targetUnit, curTargetUnit, ...retargetPool].filter(Boolean).flatMap((u) => u.soldiers || []).find((s) => s && s.id === firstVictimId) || lastVictim || firstEntry.soldier;
       const vName = hitTarget ? (hitTarget.fullName || hitTarget.name || hitTarget.id) : firstVictimId;
       logEntries.push({
         kind: "combat",
@@ -1982,6 +2037,9 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
   else delete bCtx.moraleAccuracyMult;
   if (context.defenderRoeMode !== undefined) bCtx.roeMode = context.defenderRoeMode;
   else delete bCtx.roeMode;
+  // Ответный огонь перенацеливается только по Known обороняющейся стороны.
+  bCtx.retargetUnits = Array.isArray(context.defenderRetargetUnits) ? context.defenderRetargetUnits : [];
+  aCtx.retargetUnits = Array.isArray(context.retargetUnits) ? context.retargetUnits : [];
   if (context.defenderAllowedShooterIds) delete aCtx.allowedShooterIds;
   if (context.defenderAllowedShooterIds) bCtx.allowedShooterIds = context.defenderAllowedShooterIds;
   // Инициатива первого залпа по циклу OODA — только по явному запросу useOodaInitiative: true.

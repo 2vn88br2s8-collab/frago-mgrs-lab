@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { createSoldier } from "../src/soldier_model.js";
+import { createSoldier, inflictWound } from "../src/soldier_model.js";
+import { createGameState, setUnitFireTarget, resolveTurn } from "../src/turn_engine.js";
 import { offsetMeters } from "../src/mgrs.js";
 import { createRng } from "../src/rng.js";
 import {
@@ -395,4 +396,164 @@ test("perf: 100 full 8v8 squad burst engagements complete well under 500 ms", ()
   const elapsedMs = performance.now() - t0;
   assert.ok(totalBursts > 2500, `expected thousands of bursts processed, got ${totalBursts}`);
   assert.ok(elapsedMs < 500, `200 8v8 burst volleys took ${elapsedMs.toFixed(1)} ms (budget 500 ms)`);
+});
+
+// ------------------------------------------------------------------ 8. Engine-level retargeting through resolveTurn
+
+let engineUid = 0;
+function engineSquad(id, side, east, north, billets = ["squad_leader", "rifleman", "rifleman", "machine_gunner"]) {
+  return {
+    id, name: id, side, holdFire: true, position: pos(east, north),
+    soldiers: billets.map((b) => createSoldier({ side, billetId: b, seed: 100 + (++engineUid), id: id + "_" + b + engineUid })),
+  };
+}
+function engineState(units, seed, playerSide = "zsu") {
+  return createGameState({ seed, playerSide, aiEnabled: false, useTerrainDem: false, turnDurationMin: 10, units });
+}
+const unitOf = (st, id) => st.units.find((u) => u.id === id);
+const levelsOf = (st, side) => Object.fromEntries(Object.entries(st.intel?.contacts?.[side] ?? {}).map(([id, c]) => [id, c.level]));
+const touched = (u) => u.soldiers.some((s) => (s.statuses.wounds?.length ?? 0) > 0 || (s.statuses.suppression ?? 0) > 0);
+const shortNames = (u) => u.soldiers.map((s) => s.shortName).filter(Boolean);
+const turnLogs = (st, turn) => (st.log || []).filter((l) => l.turn === turn).map((l) => String(l.text ?? ""));
+const aimedAtAny = (lines, names) => lines.some((t) => /патр\.\) по /.test(t) && names.some((n) => t.includes(" по " + n + " ")));
+
+test("engine: attacker retargets between bursts to another identified Known enemy; detected-only enemy is never engaged", () => {
+  let sawRetarget = false;
+  for (let seed = 1; seed <= 12 && !sawRetarget; seed++) {
+    engineUid = 0;
+    const units = [
+      engineSquad("z1", "zsu", 0, 0),
+      engineSquad("r1", "rf", 0, 100, ["rifleman"]),
+      engineSquad("r2", "rf", 40, 110),
+      engineSquad("r3", "rf", -250, 300),
+    ];
+    units[0].holdFire = false;
+    inflictWound(units[1].soldiers[0], "severe", "torso", "gunshot");
+    const st = engineState(units, seed);
+    setUnitFireTarget(st, "z1", "r1");
+    resolveTurn(st);
+    const lv = levelsOf(st, "zsu");
+    assert.equal(lv.r1, "identified");
+    assert.equal(lv.r2, "identified");
+    assert.equal(lv.r3, "detected", "r3 must be detected-only for this scenario");
+    const logs = turnLogs(st, 1).filter((t) => !t.startsWith("Ответный огонь"));
+    const r2 = unitOf(st, "r2");
+    const r3 = unitOf(st, "r3");
+    assert.equal(touched(r3), false, "detected-only r3 must not be fired upon");
+    assert.equal(aimedAtAny(logs, shortNames(r3)), false, "no shot aimed at detected-only r3");
+    if (aimedAtAny(logs, shortNames(r2)) || touched(r2)) sawRetarget = true;
+  }
+  assert.ok(sawRetarget, "attacker should retarget to identified r2 after the single-soldier primary r1 is out");
+});
+
+test("engine: undetected enemy is never a retarget candidate", () => {
+  let sawRetarget = false;
+  for (let seed = 1; seed <= 12; seed++) {
+    engineUid = 0;
+    const units = [
+      engineSquad("z1", "zsu", 0, 0),
+      engineSquad("r1", "rf", 0, 100, ["rifleman"]),
+      engineSquad("r2", "rf", 40, 110),
+      engineSquad("r4", "rf", 0, 6000),
+    ];
+    units[0].holdFire = false;
+    inflictWound(units[1].soldiers[0], "severe", "torso", "gunshot");
+    const st = engineState(units, seed);
+    setUnitFireTarget(st, "z1", "r1");
+    resolveTurn(st);
+    const lv = levelsOf(st, "zsu");
+    assert.ok(lv.r4 === undefined || lv.r4 === "suspected", "r4 should be undetected, got " + lv.r4);
+    const r4 = unitOf(st, "r4");
+    assert.equal(touched(r4), false, "undetected r4 must not be fired upon");
+    const logs = turnLogs(st, 1).filter((t) => !t.startsWith("Ответный огонь"));
+    assert.equal(aimedAtAny(logs, shortNames(r4)), false);
+    if (aimedAtAny(logs, shortNames(unitOf(st, "r2")))) sawRetarget = true;
+  }
+  assert.ok(sawRetarget, "retarget to identified r2 still happens with an undetected enemy present");
+});
+
+test("engine: defender return fire retargets only within the defender side's identified Known list", () => {
+  let sawRetarget = false;
+  for (let seed = 1; seed <= 14 && !sawRetarget; seed++) {
+    engineUid = 0;
+    const units = [
+      engineSquad("z1", "zsu", 0, 0, ["rifleman"]),
+      engineSquad("r1", "rf", 0, 100),
+      engineSquad("z2", "zsu", 40, 0),
+      engineSquad("z3", "zsu", -250, -300),
+    ];
+    units[0].holdFire = false;
+    const st = engineState(units, seed);
+    setUnitFireTarget(st, "z1", "r1");
+    resolveTurn(st);
+    const lv = levelsOf(st, "rf");
+    assert.equal(lv.z2, "identified");
+    assert.equal(lv.z3, "detected", "z3 must be detected-only for rf");
+    const ret = turnLogs(st, 1).filter((t) => t.startsWith("Ответный огонь"));
+    const z3 = unitOf(st, "z3");
+    assert.equal(touched(z3), false, "detected-only z3 must not receive defender return fire");
+    assert.equal(aimedAtAny(ret, shortNames(z3)), false);
+    if (aimedAtAny(ret, shortNames(unitOf(st, "z2")))) sawRetarget = true;
+  }
+  assert.ok(sawRetarget, "defender return fire should retarget to its identified contact z2 after z1 is out");
+});
+
+test("engine: unit believed alive in Known but actually destroyed still draws fire safely (ammo spent, no damage, logged)", () => {
+  let sawWaste = false;
+  for (let seed = 1; seed <= 12 && !sawWaste; seed++) {
+    engineUid = 0;
+    const units = [
+      engineSquad("z1", "zsu", 0, 0),
+      engineSquad("r1", "rf", 0, 100, ["rifleman"]),
+      engineSquad("r2", "rf", 40, 110),
+      engineSquad("r3", "rf", -250, 300),
+    ];
+    units[0].holdFire = false;
+    const st = engineState(units, seed);
+    setUnitFireTarget(st, "z1", "r1");
+    resolveTurn(st);
+    const r2 = unitOf(st, "r2");
+    for (const s of r2.soldiers) { inflictWound(s, "severe", "torso", "gunshot"); s.statuses.casualtyStatus = "dead"; s.alive = false; }
+    r2.destroyed = true;
+    inflictWound(unitOf(st, "r1").soldiers[0], "severe", "torso", "gunshot");
+    setUnitFireTarget(st, "z1", "r1");
+    const woundsBefore = r2.soldiers.map((s) => s.statuses.wounds.length);
+    const ammoBefore = unitOf(st, "z1").soldiers.map((s) => soldierAmmoFor(s, s.weapon ?? s.equipment?.primaryWeapon ?? "ak74"));
+    resolveTurn(st);
+    const c = st.intel.contacts.zsu.r2;
+    assert.equal(c.level, "identified");
+    assert.ok(c.reportedAliveCount > 0, "Known still believes r2 alive");
+    const wasteLogs = turnLogs(st, 2).filter((t) => t.includes("цель r2 фактически уже уничтожена") && t.includes("впустую"));
+    if (wasteLogs.length > 0) {
+      sawWaste = true;
+      assert.deepEqual(unitOf(st, "r2").soldiers.map((s) => s.statuses.wounds.length), woundsBefore, "no new wounds on destroyed unit");
+      assert.match(wasteLogs[0], /израсходовано впустую, урона нет/);
+      const wastedRounds = wasteLogs.map((t) => Number((t.match(/\((\d+) патр\.\) израсходовано впустую/) || [])[1] ?? 0));
+      assert.ok(wastedRounds.some((n) => n > 0), "ammo is spent on the wasted fire: " + wasteLogs[0]);
+    }
+  }
+  assert.ok(sawWaste, "expected fire wasted on a Known-alive but actually destroyed unit");
+});
+
+test("engine: Known-destroyed contact (own-side BDA targetDestroyed) is excluded from retargeting", () => {
+  for (let seed = 1; seed <= 12; seed++) {
+    engineUid = 0;
+    const units = [
+      engineSquad("z1", "zsu", 0, 0),
+      engineSquad("r1", "rf", 0, 100, ["rifleman"]),
+      engineSquad("r2", "rf", 40, 110),
+    ];
+    units[0].holdFire = false;
+    const st = engineState(units, seed);
+    setUnitFireTarget(st, "z1", "r1");
+    resolveTurn(st);
+    if (!Array.isArray(st.sideIntel?.zsu)) st.sideIntel = { ...(st.sideIntel || {}), zsu: [] };
+    st.sideIntel.zsu.push({ kind: "bda", id: "bda|test|r2", observerId: "z1", targetId: "r2", side: "zsu", turn: 1, targetDestroyed: true, hitObserved: true });
+    inflictWound(unitOf(st, "r1").soldiers[0], "severe", "torso", "gunshot");
+    setUnitFireTarget(st, "z1", "r1");
+    resolveTurn(st);
+    const logs = turnLogs(st, 2).filter((t) => !t.startsWith("Ответный огонь"));
+    assert.equal(aimedAtAny(logs, shortNames(unitOf(st, "r2"))), false, "BDA-destroyed r2 must not be retargeted");
+    assert.equal(touched(unitOf(st, "r2")), false);
+  }
 });

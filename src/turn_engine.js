@@ -3673,6 +3673,50 @@ function knownThreatsBySide(state) {
   return out;
 }
 
+function contactObservedDestroyed(c) {
+  if (!c) return false;
+  if (c.destroyed === true || c.reportedDestroyed === true) return true;
+  const st = c.reportedStatus;
+  if (st && (st.destroyed === true || st.status === "destroyed")) return true;
+  if (typeof c.reportedAliveCount === "number" && c.reportedAliveCount <= 0) return true;
+  if (Array.isArray(c.reportedSoldiers) && c.reportedSoldiers.length > 0 && c.reportedSoldiers.every((s) => s && s.alive === false)) return true;
+  return false;
+}
+
+function sideBdaDestroyedTargets(state, side) {
+  const out = new Set();
+  const store = state?.sideIntel?.[side];
+  if (!Array.isArray(store)) return out;
+  for (const b of store) {
+    if (b && b.kind === "bda" && b.targetId != null && b.targetDestroyed === true) out.add(String(b.targetId));
+  }
+  return out;
+}
+
+/** Опознанные (identified) контакты стороны, считающиеся живыми по Known, как подразделения для перенацеливания. */
+function identifiedKnownEnemyUnits(state, side, unitByIdAll) {
+  const contacts = state?.intel?.contacts?.[side];
+  if (!contacts || typeof contacts !== "object") return [];
+  const bdaDestroyed = sideBdaDestroyedTargets(state, side);
+  const out = [];
+  const seen = new Set();
+  for (const c of Object.values(contacts)) {
+    if (!c || c.expired) continue;
+    const lvl = c.level ?? c.contactLevel;
+    if (lvl !== "identified") continue;
+    if (c.targetId == null) continue;
+    const tid = String(c.targetId);
+    if (seen.has(tid)) continue;
+    if (contactObservedDestroyed(c) || bdaDestroyed.has(tid)) continue;
+    const u = unitByIdAll.get(tid);
+    if (!u) continue;
+    seen.add(tid);
+    out.push(u);
+  }
+  out.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  return out;
+}
+
 function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const engagements = [];
   const engagedPairs = new Set();
@@ -3686,11 +3730,20 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const smokeClouds = getActiveSmokeScreens(state);
 
   const demEnvPairCache = new Map();
+  // Known каждой стороны для перенацеливания между очередями: только опознанные (identified) контакты,
+  // сопоставленные с подразделением через contact.targetId (а не contactId вида "C-zsu-1").
+  // Обнаруженные, но не опознанные (detected) контакты исключены: их личность стороне неизвестна,
+  // а targetId такого контакта — Actual-идентичность, которую нельзя использовать для выбора цели;
+  // огонь по площади по расчётной позиции detected-контакта вне рамок этой модели.
+  // knownThreatsBySide (позиции для курса корпуса техники) не меняется.
+  // Состояние «жива» берётся из Known: контакт остаётся кандидатом, пока не отмечен уничтоженным
+  // (reportedAliveCount === 0 / все reportedSoldiers мертвы / статус destroyed) или пока собственная
+  // BDA стороны не зафиксировала targetDestroyed. Actual-гибель без наблюдения не исключает цель.
   const knownBySide = knownThreatsBySide(state);
-  const unitById = new Map(units.map((u) => [String(u.id), u]));
+  const unitByIdAll = new Map(state.units.filter(Boolean).map((u) => [String(u.id), u]));
   const knownEnemyUnitsBySide = {
-    zsu: (knownBySide.zsu || []).map((k) => unitById.get(String(k.id))).filter((u) => u && unitAlive(u)),
-    rf: (knownBySide.rf || []).map((k) => unitById.get(String(k.id))).filter((u) => u && unitAlive(u)),
+    zsu: identifiedKnownEnemyUnits(state, "zsu", unitByIdAll),
+    rf: identifiedKnownEnemyUnits(state, "rf", unitByIdAll),
   };
   const buildBaseCtx = () => ({
     rng: state.rng,
@@ -3812,7 +3865,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       }
       continue;
     }
-    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy, roeMode: roe?.roeMode ?? null, retargetUnits: knownEnemyUnitsBySide[sideGroup(u.side)] || [] };
+    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy, roeMode: roe?.roeMode ?? null, retargetUnits: knownEnemyUnitsBySide[sideGroup(u.side)] || [], defenderRetargetUnits: knownEnemyUnitsBySide[sideGroup(target.side)] || [] };
     const chk = canSquadEngage(u, target, ctx);
     if (!chk.ok) {
       const mapped = classifyEngageFailure(chk.reason);
