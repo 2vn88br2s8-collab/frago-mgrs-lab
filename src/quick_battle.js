@@ -2426,4 +2426,8 @@ export {
   deploymentZone,
   resolveSideTemplates,
   defaultDistanceFromContactAxisM,
+  checkDeploymentNorms,
+  evaluateDeploymentNorms,
+  setDeploymentLosProvider,
+  getDeploymentLosStats,
 } from "./sandbox_deployment.js";

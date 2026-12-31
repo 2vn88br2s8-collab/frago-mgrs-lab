@@ -5,6 +5,9 @@
 
 import { describePosition, offsetMeters, distanceMeters, azimuthDeg } from "./mgrs.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
+import OVT from "../data/ovt_combat_profiles.json" with { type: "json" };
+import { computeLineOfSight } from "./physical_los.js";
+import { elevationAt } from "./terrain_dem.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 
 function lookupStructure(id, setup) {
@@ -87,6 +90,24 @@ export function deploymentFrame(scenario, side) {
   };
 }
 
+/** Знак оси «across» для направления вправо, если смотреть в сторону противника. */
+function rightSign(frame) {
+  const facing = norm(frame.rearBearingDeg + 180);
+  const right = norm(facing + 90);
+  const diff = Math.abs(((right - frame.axisBearingDeg + 540) % 360) - 180);
+  return diff < 90 ? 1 : -1;
+}
+
+/** Позиция по смещению вправо (rightM) и глубине от оси (depthM). */
+function toLatLonRight(frame, rightM, depthM) {
+  return toLatLon(frame, rightSign(frame) * rightM, depthM);
+}
+
+function toLocalRight(frame, pos) {
+  const l = toLocal(frame, pos);
+  return { rightM: rightSign(frame) * l.acrossM, depthM: l.depthM };
+}
+
 function toLatLon(frame, acrossM, depthM) {
   const a = bearingOffsetMeters(frame.center, frame.axisBearingDeg, acrossM);
   const b = bearingOffsetMeters(a, frame.rearBearingDeg, depthM);
@@ -155,94 +176,199 @@ function isManeuverCompany(n) {
   return (n.echelon === "company" || n.echelon === "battery") && MANEUVER.has(n.role) && subtreeHasPersonnel(n);
 }
 
-/** Разложить элементы по слотам шаблона: [{ across, depth, echelon }]. */
-function slotsFor(level, templateId, count) {
-  const lv = DEPLOY_DATA.levels[level];
-  const t = templateDef(level, templateId) || templateDef(level, "line");
-  const out = [];
-  if (count <= 0) return out;
-  if (t.echelons === 1 || count <= 2) {
-    for (let i = 0; i < count; i++) out.push({ across: (i - (count - 1) / 2) * (lv.frontageM / count), depth: 0, echelon: 1 });
-    return out;
-  }
-  const fwd = Math.min(t.forward ?? 2, count - 1);
-  for (let i = 0; i < fwd; i++) out.push({ across: (i - (fwd - 1) / 2) * (lv.frontageM / fwd), depth: 0, echelon: 1 });
-  const rear = count - fwd;
-  for (let j = 0; j < rear; j++) out.push({ across: (j - (rear - 1) / 2) * (lv.frontageM / Math.max(rear, 2)), depth: lv.secondEchelonDepthM, echelon: 2 });
-  return out;
+function isTwoEchelons(level, templates) {
+  const t = templateDef(level, templates[level]) || templateDef(level, "line");
+  return t.echelons === 2;
 }
 
 /**
- * Разложить структуру стороны.
- * Возвращает Map nodeId -> { across, depth, echelon, level } для узлов с личным составом.
+ * Разложить структуру стороны по нормам. Позиции раскладываются справа налево вдоль фронта.
+ * params: { squadFrontageM, intervalBetweenPlatoonsM, intervalBetweenCompaniesM,
+ *           platoonSecondLineDepthM, companySecondEchelonDepthM, battalionSecondEchelonDepthM, companyCpDepthM }
+ * Возвращает { placed: Map nodeId -> { across, depth, echelon, level, kind, companyId, platoonId }, companies, platoons }
+ * across — смещение вправо от центра (взгляд в сторону противника), м; depth — в тыл от первой линии, м.
  */
-export function layoutStructure(structure, templates) {
+export function layoutStructure(structure, templates, params = {}) {
+  const P = { ...DEPLOY_DATA.placement, ...params };
+  const N = DEPLOY_DATA.norms;
+  const sqF = Math.min(N.squad.frontageMaxM, Math.max(N.squad.frontageMinM, P.squadFrontageM));
+  const inPlatoonStep = sqF + N.squad.intervalInPlatoonM;
   const placed = new Map();
-  const support = [];
-  let maxDepth = 0;
-  const put = (n, across, depth, echelon, level) => {
-    placed.set(n.id, { across, depth, echelon, level });
-    if (depth > maxDepth) maxDepth = depth;
-  };
-  const putSubtree = (n, across, depth, echelon, level) => {
-    if ((Number(n.personnel?.current) || 0) > 0) put(n, across, depth, echelon, level);
-    for (const c of n.children || []) putSubtree(c, across, depth, echelon, level);
+  const companiesOut = [];
+  const platoonsOut = [];
+  const put = (n, across, depth, echelon, level, kind, companyId, platoonId) => {
+    placed.set(n.id, { across, depth, echelon, level, kind, companyId: companyId ?? null, platoonId: platoonId ?? null });
   };
 
-  const layoutPlatoon = (pl, across, depth, echelon) => {
+  // Взвод: возвращает { items, left, right } в координатах от правого края (across уменьшается влево).
+  const layoutPlatoon = (pl, companyId) => {
     const squads = (pl.children || []).filter((c) => subtreeHasPersonnel(c));
-    if ((Number(pl.personnel?.current) || 0) > 0 || !squads.length) {
-      putSubtree(pl, across, depth, echelon, "platoon");
-      return;
+    const items = [];
+    const two = isTwoEchelons("platoon", templates) && squads.length >= 3;
+    if (!squads.length) {
+      // Взвод — сам отряд (например, танковый): одна позиция.
+      const leaves = [];
+      const collect = (n) => { if ((Number(n.personnel?.current) || 0) > 0) leaves.push(n); for (const k of n.children || []) collect(k); };
+      collect(pl);
+      leaves.forEach((n, i) => items.push({ node: n, across: -i * inPlatoonStep, depth: 0, echelon: 1, kind: "squad", platoonId: pl.id }));
+    } else {
+      const forward = two ? squads.slice(0, squads.length - 1) : squads;
+      forward.forEach((sq, i) => items.push({ node: sq, across: -i * inPlatoonStep, depth: 0, echelon: 1, kind: "squad", platoonId: pl.id }));
+      if (two) {
+        const rear = squads.slice(squads.length - 1);
+        const mid = -((forward.length - 1) / 2) * inPlatoonStep;
+        rear.forEach((sq, j) => items.push({ node: sq, across: mid - j * inPlatoonStep, depth: P.platoonSecondLineDepthM, echelon: 2, kind: "squad", platoonId: pl.id }));
+      }
     }
-    const slots = slotsFor("platoon", templates.platoon, squads.length);
-    squads.forEach((sq, i) => putSubtree(sq, across + slots[i].across, depth + slots[i].depth, Math.max(echelon, slots[i].echelon), "platoon"));
+    if ((Number(pl.personnel?.current) || 0) > 0 && squads.length) {
+      // Управление взвода — за центром своих отделений, в пределах глубины взвода.
+      const f0 = items.filter((x) => x.depth === 0);
+      const c0 = (Math.max(...f0.map((x) => x.across)) + Math.min(...f0.map((x) => x.across))) / 2;
+      const maxD = Math.max(...items.map((x) => x.depth));
+      items.push({ node: pl, across: c0, depth: Math.min(maxD + 60, N.platoon.depthMaxM), echelon: 1, kind: "platoon_hq", platoonId: pl.id });
+    }
+    const fwd = items.filter((x) => x.depth === 0);
+    const right = Math.max(...fwd.map((x) => x.across)) + sqF / 2;
+    const left = Math.min(...fwd.map((x) => x.across)) - sqF / 2;
+    return { items, right, left, id: pl.id, companyId };
   };
 
-  const layoutCompany = (co, across, depth, echelon) => {
-    if ((Number(co.personnel?.current) || 0) > 0) put(co, across, depth, echelon, "company");
+  const layoutCompany = (co) => {
     const kids = (co.children || []).filter(subtreeHasPersonnel);
     const pls = kids.filter((c) => c.echelon === "platoon" && MANEUVER.has(c.role));
-    const rest = kids.filter((c) => !pls.includes(c));
-    const slots = slotsFor("company", templates.company, pls.length);
-    pls.forEach((pl, i) => layoutPlatoon(pl, across + slots[i].across, depth + slots[i].depth, Math.max(echelon, slots[i].echelon)));
-    rest.forEach((c, i) => {
-      const lv = DEPLOY_DATA.levels.company;
-      putSubtree(c, across + (i - (rest.length - 1) / 2) * DEPLOY_DATA.support.lateralStepM, depth + lv.secondEchelonDepthM * 0.6, echelon, "company");
+    const hqs = kids.filter((c) => !pls.includes(c));
+    const items = [];
+    if ((Number(co.personnel?.current) || 0) > 0) items.push({ node: co, across: 0, depth: 0, echelon: 1, kind: "squad", platoonId: null });
+    const blocks = pls.map((pl) => layoutPlatoon(pl, co.id));
+    const two = isTwoEchelons("company", templates) && blocks.length >= 3;
+    const forward = two ? blocks.slice(0, blocks.length - 1) : blocks;
+    const rear = two ? blocks.slice(blocks.length - 1) : [];
+    let cursor = 0; // правый край следующего взвода
+    let fwdRight = null;
+    let fwdLeft = null;
+    forward.forEach((b, i) => {
+      const shift = cursor - b.right;
+      b.items.forEach((it) => items.push({ ...it, across: it.across + shift }));
+      if (fwdRight === null) fwdRight = cursor;
+      fwdLeft = b.left + shift;
+      cursor = fwdLeft - P.intervalBetweenPlatoonsM;
     });
+    if (fwdRight === null) { fwdRight = sqF / 2; fwdLeft = -sqF / 2; }
+    const center = (fwdRight + fwdLeft) / 2;
+    rear.forEach((b) => {
+      // Второй эшелон роты — за промежутком между передовыми взводами, ближе к центру роты.
+      const bc = (b.right + b.left) / 2;
+      b.items.forEach((it) => items.push({ ...it, across: it.across + (center - bc), depth: it.depth + P.companySecondEchelonDepthM, echelon: 2, rearPlatoon: true }));
+    });
+    // КСП роты — за центром передовых взводов.
+    const hqLeaves = [];
+    for (const h of hqs) {
+      const collect = (n) => { if ((Number(n.personnel?.current) || 0) > 0) hqLeaves.push(n); for (const k of n.children || []) collect(k); };
+      collect(h);
+    }
+    hqLeaves.forEach((n, i) => items.push({ node: n, across: center + (i - (hqLeaves.length - 1) / 2) * DEPLOY_DATA.support.lateralStepM, depth: P.companyCpDepthM, echelon: 1, kind: "cp", platoonId: null }));
+    items.forEach((it) => { it.companyId = co.id; });
+    return { id: co.id, items, right: fwdRight, left: fwdLeft, blocks: blocks.map((b) => b.id) };
   };
 
+  const support = [];
   const root = structure.root;
-  if ((Number(root.personnel?.current) || 0) > 0) put(root, 0, 0, 1, "battalion");
   const kids = (root.children || []).filter(subtreeHasPersonnel);
   const companies = kids.filter(isManeuverCompany);
   if (companies.length) {
-    const slots = slotsFor("battalion", templates.battalion, companies.length);
-    companies.forEach((co, i) => layoutCompany(co, slots[i].across, slots[i].depth, slots[i].echelon));
+    const blocks = companies.map(layoutCompany);
+    const two = isTwoEchelons("battalion", templates) && blocks.length >= 3;
+    const forward = two ? blocks.slice(0, blocks.length - 1) : blocks;
+    const rear = two ? blocks.slice(blocks.length - 1) : [];
+    let cursor = 0;
+    let fwdRight = null;
+    let fwdLeft = null;
+    forward.forEach((b) => {
+      const shift = cursor - b.right;
+      b.items.forEach((it) => placed.set(it.node.id, { across: it.across + shift, depth: it.depth, echelon: it.echelon, level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
+      if (fwdRight === null) fwdRight = cursor;
+      fwdLeft = b.left + shift;
+      cursor = fwdLeft - P.intervalBetweenCompaniesM;
+      companiesOut.push({ id: b.id, echelon: 1 });
+    });
+    const center = ((fwdRight ?? 0) + (fwdLeft ?? 0)) / 2;
+    // Второй эшелон роты передней линии сдвигаем к центру батальона, чтобы между ротами сохранялся интервал.
+    const rearShift = new Map();
+    (forward.length === 2 ? forward : []).forEach((b) => {
+      const items = b.items.filter((it) => it.rearPlatoon);
+      if (!items.length) return;
+      const xs = items.map((it) => placed.get(it.node.id).across);
+      const c = (Math.max(...xs) + Math.min(...xs)) / 2;
+      const half = (Math.max(...xs) - Math.min(...xs)) / 2;
+      const sign = c > center ? 1 : -1;
+      const target = center + sign * (half + P.intervalBetweenCompaniesM / 2);
+      rearShift.set(b.id, target - c);
+    });
+    if (forward.length >= 3) {
+      const centers = forward.map((b) => {
+        const xs = b.items.filter((it) => !it.rearPlatoon && it.kind === "squad" && it.depth === 0).map((it) => placed.get(it.node.id).across);
+        return { b, c: xs.length ? (Math.max(...xs) + Math.min(...xs)) / 2 : 0 };
+      });
+      for (const { b, c } of centers) {
+        if (Math.abs(c - center) < 1) continue;
+        const items = b.items.filter((it) => it.rearPlatoon);
+        if (!items.length) continue;
+        const dir = c > center ? -1 : 1;
+        for (const it of items) placed.get(it.node.id).across += dir * P.intervalBetweenCompaniesM;
+      }
+    }
+    for (const b of forward) {
+      const sh = rearShift.get(b.id);
+      if (sh === undefined) continue;
+      for (const it of b.items) if (it.rearPlatoon) placed.get(it.node.id).across += sh;
+    }
+    rear.forEach((b) => {
+      const bc = (b.right + b.left) / 2;
+      b.items.forEach((it) => placed.set(it.node.id, { across: it.across + (center - bc), depth: it.depth + P.battalionSecondEchelonDepthM, echelon: Math.max(2, it.echelon), level: it.kind === "cp" ? "company" : "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
+      companiesOut.push({ id: b.id, echelon: 2 });
+    });
     for (const c of kids) if (!companies.includes(c)) support.push(c);
+    if ((Number(root.personnel?.current) || 0) > 0) support.unshift(root);
+    // Центрировать: середина фронта батальона в 0.
+    for (const v of placed.values()) v.across -= center;
+    var bnRight = (fwdRight ?? 0) - center;
+    var bnLeft = (fwdLeft ?? 0) - center;
   } else {
-    // Нет рот: корень — рота или меньше.
-    if (root.echelon === "platoon") layoutPlatoon(root, 0, 0, 1);
-    else layoutCompany(root, 0, 0, 1);
-    return placed;
+    const b = root.echelon === "platoon" ? null : layoutCompany(root);
+    if (b) {
+      const center = (b.right + b.left) / 2;
+      b.items.forEach((it) => placed.set(it.node.id, { across: it.across - center, depth: it.depth, echelon: it.echelon, level: "platoon", kind: it.kind, companyId: it.companyId, platoonId: it.platoonId }));
+    } else {
+      const pb = layoutPlatoon(root, null);
+      const center = (pb.right + pb.left) / 2;
+      pb.items.forEach((it) => placed.set(it.node.id, { across: it.across - center, depth: it.depth, echelon: it.echelon, level: "platoon", kind: it.kind, companyId: null, platoonId: it.platoonId }));
+    }
   }
-  // Обеспечение — за последним эшелоном боевых подразделений, рядами.
-  const combatMaxDepth = maxDepth;
+
+  // Обеспечение — за последним эшелоном, в пределах глубины батальона.
+  let combatMax = 0;
+  for (const v of placed.values()) if (v.kind === "squad" && v.depth > combatMax) combatMax = v.depth;
   const rows = new Map();
   for (const c of support) {
     const extra = DEPLOY_DATA.support.depthBehindLastEchelonM[c.role] ?? DEPLOY_DATA.support.defaultDepthBehindLastEchelonM;
     if (!rows.has(extra)) rows.set(extra, []);
     rows.get(extra).push(c);
   }
+  const bnDepthMax = N.battalion.depthMaxM;
   for (const [extra, list] of rows) {
     list.forEach((c, i) => {
       const base = (i - (list.length - 1) / 2) * DEPLOY_DATA.support.lateralStepM * 2;
       const leaves = [];
       const collect = (n) => { if ((Number(n.personnel?.current) || 0) > 0) leaves.push(n); for (const k of n.children || []) collect(k); };
       collect(c);
-      leaves.forEach((n, j) => put(n, base + (j - (leaves.length - 1) / 2) * DEPLOY_DATA.support.lateralStepM, combatMaxDepth + extra, 3, "support"));
+      leaves.forEach((n, j) => placed.set(n.id, {
+        across: base + (j - (leaves.length - 1) / 2) * DEPLOY_DATA.support.lateralStepM,
+        depth: Math.min(combatMax + extra, bnDepthMax),
+        echelon: 3, level: "support", kind: "support", companyId: null, platoonId: null,
+      }));
     });
   }
+  adjustIntervals(placed, structure);
   return placed;
 }
 
@@ -286,15 +412,17 @@ export function applyDeploymentToScenario(scenario, getStructure) {
     const frame = deploymentFrame(scenario, side);
     const templates = resolveSideTemplates(setup, side);
     const structure = structureFor(setup, side, getStructure);
-    const placed = layoutStructure(structure, templates);
     const units = scenario.units.filter((u) => u.side === side);
     const echelonByUnit = {};
-    for (const u of units) {
-      const p = placed.get(u.structureNodeId);
-      if (!p) continue;
-      moveUnit(u, toLatLon(frame, p.across, frame.distanceFromContactAxisM + p.depth));
-      echelonByUnit[u.id] = { echelon: p.echelon, level: p.level };
-    }
+    const placeWith = (placed) => {
+      for (const u of units) {
+        const p = placed.get(u.structureNodeId);
+        if (!p) continue;
+        moveUnit(u, toLatLonRight(frame, p.across, frame.distanceFromContactAxisM + p.depth));
+        echelonByUnit[u.id] = { echelon: p.echelon, level: p.level };
+      }
+    };
+    const search = searchPlacement(scenario, side, structure, templates, placeWith);
     const manual = setup.deployment?.[side]?.positions || {};
     const rejected = [];
     for (const [unitId, pos] of Object.entries(manual)) {
@@ -312,6 +440,8 @@ export function applyDeploymentToScenario(scenario, getStructure) {
       zone: deploymentZone(scenario, side),
       echelonByUnit,
       rejectedManualMoves: rejected,
+      placementParams: search.params,
+      candidatesTried: search.tried,
     };
   }
   scenario.units = [...scenario.units.filter((u) => u.side === "zsu"), ...scenario.units.filter((u) => u.side === "rf")];
@@ -351,7 +481,7 @@ function findUnit(phase, unitId) {
  * → { ok, reasonRu, unitId, side, position, local: { acrossM, depthM } | null }
  */
 export function validateDeploymentMove(phase, side, unitId, position) {
-  const fail = (reasonRu) => ({ ok: false, reasonRu, unitId, side, position: position ?? null, local: null });
+  const fail = (reasonRu) => ({ ok: false, reasonRu, unitId, side, position: position ?? null, local: null, warnings: [], normViolations: [] });
   if (!SIDES.includes(side)) return fail("Неизвестная сторона.");
   const u = findUnit(phase, unitId);
   if (!u) return fail("Отряд не найден.");
@@ -359,8 +489,9 @@ export function validateDeploymentMove(phase, side, unitId, position) {
   if (!position || !Number.isFinite(position.lat) || !Number.isFinite(position.lon)) return fail("Нужна позиция { lat, lon }.");
   const chk = zoneContains(phase.scenario, side, position);
   const local = { acrossM: r1(chk.local.acrossM), depthM: r1(chk.local.depthM) };
-  if (!chk.inside) return { ok: false, reasonRu: "Позиция вне зоны развёртывания стороны.", unitId, side, position: { lat: position.lat, lon: position.lon }, local };
-  return { ok: true, reasonRu: null, unitId, side, position: { lat: r6(position.lat), lon: r6(position.lon) }, local };
+  if (!chk.inside) return { ok: false, reasonRu: "Позиция вне зоны развёртывания стороны.", unitId, side, position: { lat: position.lat, lon: position.lon }, local, warnings: [], normViolations: [] };
+  const norms = checkDeploymentNorms(phase, side, unitId, position);
+  return { ok: true, reasonRu: null, unitId, side, position: { lat: r6(position.lat), lon: r6(position.lon) }, local, warnings: norms.warnings, normViolations: norms.violations };
 }
 
 /**
@@ -398,12 +529,14 @@ export function setDeploymentTemplate(phase, side, level, templateId) {
   const frame = deploymentFrame({ ...next.scenario, setup }, side);
   const templates = resolveSideTemplates(setup, side);
   const structure = lookupStructure(setup.sides[side].structureId, setup);
-  const placed = layoutStructure(structure, templates);
-  for (const u of next.scenario.units) {
-    if (u.side !== side) continue;
-    const p = placed.get(u.structureNodeId);
-    if (p) moveUnit(u, toLatLon(frame, p.across, frame.distanceFromContactAxisM + p.depth));
-  }
+  const placeWith = (placed) => {
+    for (const u of next.scenario.units) {
+      if (u.side !== side) continue;
+      const p = placed.get(u.structureNodeId);
+      if (p) moveUnit(u, toLatLonRight(frame, p.across, frame.distanceFromContactAxisM + p.depth));
+    }
+  };
+  searchPlacement(next.scenario, side, structure, templates, placeWith);
   next.scenario.setup = clone(setup);
   return next;
 }
@@ -443,6 +576,7 @@ export function getDeploymentView(phase, side) {
     templates: { battalion: t.battalion, company: t.company, platoon: t.platoon },
     posture: t.posture,
     availableTemplates: listDeploymentTemplates(),
+    norms: (() => { const n = evaluateDeploymentNorms(sc, side); return { ok: n.ok, violations: n.violations, observation: n.checks.observation, cover: n.checks.cover }; })(),
     contactAxis: { center: clone(sc.location.center), axisBearingDeg: sc.location.axisBearingDeg },
     enemy: {
       side: enemy,
@@ -475,4 +609,346 @@ export function commitDeployment(phase) {
   scenario.forces.zsu.units = scenario.units.filter((u) => u.side === "zsu");
   scenario.forces.rf.units = scenario.units.filter((u) => u.side === "rf");
   return { setup, scenario };
+}
+
+// ---------------------------------------------------------------------------
+// Нормы, наблюдение и огневая связь
+// ---------------------------------------------------------------------------
+
+let losProvider = null;
+let losCalls = 0;
+const losCache = new Map();
+const LOS_CACHE_LIMIT = 20000;
+let defaultElev = null;
+
+/**
+ * Поставщик LOS для развёртывания: fn(observerPos, targetPos) → boolean.
+ * null — реальная местность (модель рельефа по умолчанию + computeLineOfSight).
+ */
+export function setDeploymentLosProvider(fn) {
+  if (fn !== null && fn !== undefined && typeof fn !== "function") throw new TypeError("setDeploymentLosProvider: ожидается функция или null.");
+  losProvider = fn || null;
+  losCache.clear();
+}
+
+export function getDeploymentLosStats() {
+  return { calls: losCalls, cached: losCache.size };
+}
+
+function realLos(a, b) {
+  if (!defaultElev) defaultElev = elevationAt;
+  const res = computeLineOfSight({
+    observer: a,
+    target: b,
+    terrain: { elevationAt: (x, y) => defaultElev(x, y) },
+    observerGroundM: defaultElev(a),
+    targetGroundM: defaultElev(b),
+    observerStance: "prone",
+    targetStance: "prone",
+  });
+  return Boolean(res.hasLOS);
+}
+
+function posKey(p) {
+  const q = DEPLOY_DATA.placement.search.losCachePrecisionM;
+  return p.lat.toFixed(6) + "," + p.lon.toFixed(6) + "/" + q;
+}
+
+/** Взаимное наблюдение: LOS в обе стороны, с кэшем. */
+export function mutualObservation(a, b) {
+  const ka = posKey(a), kb = posKey(b);
+  const key = (losProvider ? "p|" : "r|") + (ka < kb ? ka + "|" + kb : kb + "|" + ka);
+  if (losCache.has(key)) return losCache.get(key);
+  const fn = losProvider || realLos;
+  losCalls += 1;
+  let ok = false;
+  try { ok = Boolean(fn(a, b)) && Boolean(fn(b, a)); } catch { ok = false; }
+  if (losCache.size >= LOS_CACHE_LIMIT) losCache.clear();
+  losCache.set(key, ok);
+  return ok;
+}
+
+function effectiveRangeOf(unit) {
+  let best = 0;
+  for (const w of unit.weapons || []) {
+    if (!(Number(w.count) > 0)) continue;
+    const prof = OVT.weapons[w.combatProfileId] || OVT.weapons[w.id];
+    if (prof && Number.isFinite(prof.effectiveRangeM)) best = Math.max(best, prof.effectiveRangeM);
+  }
+  return best;
+}
+
+const SQUAD_ECHELONS = new Set(["squad", "platoon", "fireteam", "section"]);
+
+function isSquadUnit(u, units = null) {
+  if (!(u.structureRole && MANEUVER.has(u.structureRole) && SQUAD_ECHELONS.has(u.echelon))) return false;
+  // Управление взвода (сам взвод с отделениями) — не позиция отделения.
+  if (u.echelon === "platoon" && units && units.some((x) => x.parentNodeId === u.structureNodeId && x.echelon === "squad")) return false;
+  return true;
+}
+
+/**
+ * Проверка норм развёртывания стороны по текущим позициям.
+ * units — отряды стороны с полями structureNodeId, echelon, structureRole, position, weapons.
+ * meta — echelonByUnit из scenario.deployment (необязательно).
+ * → { ok, violations: [{ code, unitIds, valueM?, limitM?, reasonRu }], checks: { observation: [...], cover: [...] } }
+ */
+export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
+  const frame = deploymentFrame(scenario, side);
+  const N = DEPLOY_DATA.norms;
+  const units = (unitsOverride || scenario.units.filter((u) => u.side === side));
+  const structure = lookupStructure(scenario.setup.sides[side].structureId, scenario.setup);
+  const parentOf = new Map();
+  const nodeOf = new Map();
+  walkNodes(structure.root, (n, parent) => { nodeOf.set(n.id, n); if (parent) parentOf.set(n.id, parent.id); });
+  const ancestorAt = (nodeId, echelons) => {
+    let cur = nodeId;
+    while (cur) {
+      const n = nodeOf.get(cur);
+      if (n && echelons.includes(n.echelon)) return cur;
+      cur = parentOf.get(cur);
+    }
+    return null;
+  };
+  const loc = new Map();
+  for (const u of units) loc.set(u.id, toLocalRight(frame, u.position));
+  const squads = units.filter((u) => isSquadUnit(u, units));
+  const violations = [];
+  const observation = [];
+  const cover = [];
+  const add = (code, unitIds, reasonRu, valueM, limitM) => violations.push({ code, unitIds, reasonRu, ...(valueM !== undefined ? { valueM: r1(valueM) } : {}), ...(limitM !== undefined ? { limitM } : {}) });
+  if (!squads.length) return { ok: true, violations, checks: { observation, cover } };
+
+  const frontDepth = Math.min(...squads.map((u) => loc.get(u.id).depthM));
+  const rights = squads.map((u) => loc.get(u.id).rightM);
+  const bnFront = Math.max(...rights) - Math.min(...rights) + N.squad.frontageMinM;
+  if (bnFront > N.battalion.frontageMaxM + 1) add("battalion_frontage", squads.map((u) => u.id), "Фронт батальона " + Math.round(bnFront) + " м больше " + N.battalion.frontageMaxM + " м.", bnFront, N.battalion.frontageMaxM);
+  for (const u of units) {
+    const d = loc.get(u.id).depthM - frontDepth;
+    if (d > N.battalion.depthMaxM + 1) add("battalion_depth", [u.id], (u.shortName || u.id) + ": глубина " + Math.round(d) + " м от передовых отделений больше " + N.battalion.depthMaxM + " м.", d, N.battalion.depthMaxM);
+  }
+
+  // Группы: роты и взводы.
+  const byCompany = new Map();
+  const byPlatoon = new Map();
+  for (const u of squads) {
+    const co = ancestorAt(u.structureNodeId, ["company", "battery"]);
+    const pl = u.echelon === "platoon" ? u.structureNodeId : ancestorAt(u.structureNodeId, ["platoon"]);
+    if (co) { if (!byCompany.has(co)) byCompany.set(co, []); byCompany.get(co).push(u); }
+    if (pl) { if (!byPlatoon.has(pl)) byPlatoon.set(pl, []); byPlatoon.get(pl).push(u); }
+  }
+  const span = (list) => Math.max(...list.map((u) => loc.get(u.id).rightM)) - Math.min(...list.map((u) => loc.get(u.id).rightM));
+
+  for (const [pl, list] of byPlatoon) {
+    const f = span(list) + N.squad.frontageMinM;
+    if (list.length > 1 && f < N.platoon.frontageMinM - 1) add("platoon_frontage_min", list.map((u) => u.id), "Взвод " + pl + ": фронт " + Math.round(f) + " м меньше " + N.platoon.frontageMinM + " м.", f, N.platoon.frontageMinM);
+    if (f > N.platoon.frontageMaxM + 1) add("platoon_frontage_max", list.map((u) => u.id), "Взвод " + pl + ": фронт " + Math.round(f) + " м больше " + N.platoon.frontageMaxM + " м.", f, N.platoon.frontageMaxM);
+    const depths = list.map((u) => loc.get(u.id).depthM);
+    const dep = Math.max(...depths) - Math.min(...depths);
+    if (dep > N.platoon.depthMaxM + 1) add("platoon_depth", list.map((u) => u.id), "Взвод " + pl + ": глубина " + Math.round(dep) + " м больше " + N.platoon.depthMaxM + " м.", dep, N.platoon.depthMaxM);
+    // Интервал между отделениями одного взвода в одной линии.
+    const sorted = [...list].sort((a, b) => loc.get(b.id).rightM - loc.get(a.id).rightM);
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const a = sorted[i], b = sorted[i + 1];
+      if (Math.abs(loc.get(a.id).depthM - loc.get(b.id).depthM) > 1) continue;
+      const gap = loc.get(a.id).rightM - loc.get(b.id).rightM - N.squad.frontageMinM;
+      if (gap < N.squad.intervalInPlatoonM - 1) add("squad_interval", [a.id, b.id], "Отделения " + (a.shortName || a.id) + " и " + (b.shortName || b.id) + " одного взвода: интервал " + Math.round(gap) + " м меньше " + N.squad.intervalInPlatoonM + " м.", gap, N.squad.intervalInPlatoonM);
+    }
+  }
+
+  for (const [co, list] of byCompany) {
+    const f = span(list) + N.squad.frontageMinM;
+    if (f > N.company.frontageMaxM + 1) add("company_frontage", list.map((u) => u.id), "Рота " + co + ": фронт " + Math.round(f) + " м больше " + N.company.frontageMaxM + " м.", f, N.company.frontageMaxM);
+    const depths = list.map((u) => loc.get(u.id).depthM);
+    const dep = Math.max(...depths) - Math.min(...depths);
+    if (dep > N.company.depthMaxM + 1) add("company_depth", list.map((u) => u.id), "Рота " + co + ": глубина " + Math.round(dep) + " м больше " + N.company.depthMaxM + " м.", dep, N.company.depthMaxM);
+    const coFront = Math.min(...depths);
+    const fwd = list.filter((u) => loc.get(u.id).depthM <= coFront + 1);
+    for (const cp of units.filter((u) => ancestorAt(u.structureNodeId, ["company", "battery"]) === co && (u.structureRole === "hq" || u.isHq))) {
+      const d = Math.min(...fwd.map((s) => distanceMeters(cp.position, s.position)));
+      if (d > N.company.cpMaxDistanceM + 1) add("company_cp", [cp.id], "КСП роты " + co + " в " + Math.round(d) + " м от передовых отделений, больше " + N.company.cpMaxDistanceM + " м.", d, N.company.cpMaxDistanceM);
+    }
+  }
+
+  // Интервалы между отделениями разных взводов одной линии и взаимное наблюдение соседей по фронту.
+  const lineKey = (u) => Math.round(loc.get(u.id).depthM / 25);
+  const lines = new Map();
+  for (const u of squads) {
+    const k = lineKey(u);
+    if (!lines.has(k)) lines.set(k, []);
+    lines.get(k).push(u);
+  }
+  for (const list of lines.values()) {
+    const sorted = [...list].sort((a, b) => loc.get(b.id).rightM - loc.get(a.id).rightM);
+    for (let i = 0; i < sorted.length - 1; i++) {
+      const a = sorted[i], b = sorted[i + 1];
+      const plA = a.echelon === "platoon" ? a.structureNodeId : ancestorAt(a.structureNodeId, ["platoon"]);
+      const plB = b.echelon === "platoon" ? b.structureNodeId : ancestorAt(b.structureNodeId, ["platoon"]);
+      const gap = loc.get(a.id).rightM - loc.get(b.id).rightM - N.squad.frontageMinM;
+      if (plA !== plB) {
+        if (gap < N.platoon.intervalBetweenPlatoonsMinM - 1) add("platoon_interval_min", [a.id, b.id], "Соседние отделения разных взводов: интервал " + Math.round(gap) + " м меньше " + N.platoon.intervalBetweenPlatoonsMinM + " м.", gap, N.platoon.intervalBetweenPlatoonsMinM);
+        if (gap > N.platoon.intervalBetweenPlatoonsMaxM + 1) add("platoon_interval_max", [a.id, b.id], "Соседние отделения разных взводов: интервал " + Math.round(gap) + " м больше " + N.platoon.intervalBetweenPlatoonsMaxM + " м.", gap, N.platoon.intervalBetweenPlatoonsMaxM);
+      }
+      const seen = mutualObservation(a.position, b.position);
+      observation.push({ a: a.id, b: b.id, ok: seen });
+      if (!seen) add("observation", [a.id, b.id], "Соседние отделения " + (a.shortName || a.id) + " и " + (b.shortName || b.id) + " не видят друг друга.");
+    }
+  }
+
+  // Вторая линия: видит и достаёт огнём поддерживаемые отделения первой линии.
+  for (const u of squads) {
+    const du = loc.get(u.id).depthM;
+    if (du <= frontDepth + 50) continue;
+    const pl = u.echelon === "platoon" ? u.structureNodeId : ancestorAt(u.structureNodeId, ["platoon"]);
+    const co = ancestorAt(u.structureNodeId, ["company", "battery"]);
+    let supported = squads.filter((s) => s.id !== u.id && loc.get(s.id).depthM < du - 50 && (s.echelon === "platoon" ? s.structureNodeId : ancestorAt(s.structureNodeId, ["platoon"])) === pl);
+    if (!supported.length) supported = squads.filter((s) => s.id !== u.id && loc.get(s.id).depthM < du - 50 && ancestorAt(s.structureNodeId, ["company", "battery"]) === co);
+    if (!supported.length) supported = squads.filter((s) => s.id !== u.id && loc.get(s.id).depthM <= frontDepth + 50);
+    const range = effectiveRangeOf(u);
+    let seenAny = false;
+    let coverAny = false;
+    for (const s of supported) {
+      const seen = mutualObservation(u.position, s.position);
+      const d = distanceMeters(u.position, s.position);
+      if (seen) seenAny = true;
+      if (seen && d <= range) coverAny = true;
+    }
+    cover.push({ unitId: u.id, observes: seenAny, covers: coverAny, effectiveRangeM: range });
+    if (!seenAny) add("second_line_observation", [u.id], (u.shortName || u.id) + " во второй линии не видит первую линию.");
+    else if (!coverAny) add("second_line_cover", [u.id], (u.shortName || u.id) + " во второй линии не достаёт первую линию огнём (дальность основного вооружения " + range + " м).");
+  }
+  return { ok: violations.length === 0, violations, checks: { observation, cover } };
+}
+
+function walkNodes(n, fn, parent = null) {
+  fn(n, parent);
+  for (const c of n.children || []) walkNodes(c, fn, n);
+}
+
+/**
+ * Подогнать интервалы между соседними позициями разных взводов в одной линии:
+ * если интервал больше нормы, внешняя группа (взвод второй линии роты) сдвигается к центру.
+ */
+function adjustIntervals(placed, structure) {
+  const N = DEPLOY_DATA.norms;
+  const parentOf = new Map();
+  const nodeOf = new Map();
+  walkNodes(structure.root, (n, p) => { nodeOf.set(n.id, n); if (p) parentOf.set(n.id, p.id); });
+  const anc = (id, echs) => { let c = id; while (c) { const n = nodeOf.get(c); if (n && echs.includes(n.echelon)) return c; c = parentOf.get(c); } return null; };
+  const isSq = (id) => {
+    const n = nodeOf.get(id);
+    if (!n || !MANEUVER.has(n.role) || !SQUAD_ECHELONS.has(n.echelon)) return false;
+    if (n.echelon === "platoon" && (n.children || []).some((c) => c.echelon === "squad")) return false;
+    return true;
+  };
+  for (let iter = 0; iter < 6; iter++) {
+    let changed = false;
+    const lines = new Map();
+    for (const [id, p] of placed) {
+      if (!isSq(id) || p.kind !== "squad") continue;
+      const k = Math.round(p.depth / 25);
+      if (!lines.has(k)) lines.set(k, []);
+      lines.get(k).push(id);
+    }
+    for (const ids of lines.values()) {
+      ids.sort((a, b) => placed.get(b).across - placed.get(a).across);
+      for (let i = 0; i < ids.length - 1; i++) {
+        const a = ids[i], b = ids[i + 1];
+        const pa = placed.get(a), pb = placed.get(b);
+        const plA = anc(a, ["platoon"]) ?? a, plB = anc(b, ["platoon"]) ?? b;
+        if (plA === plB) continue;
+        const gap = pa.across - pb.across - N.squad.frontageMinM;
+        if (gap <= N.platoon.intervalBetweenPlatoonsMaxM + 0.5) continue;
+        const excess = gap - N.platoon.intervalBetweenPlatoonsMaxM;
+        // Сдвигаем группу второй линии (echelon 2 на уровне роты) к соседу.
+        const moveGroup = (anchorId, dir) => {
+          const p0 = placed.get(anchorId);
+          const pl = anc(anchorId, ["platoon"]) ?? anchorId;
+          for (const [id, p] of placed) {
+            if ((anc(id, ["platoon"]) ?? id) === pl && Math.abs(p.depth - p0.depth) < 400 && p.kind !== "support") p.across += dir * excess;
+          }
+        };
+        if (pa.echelon >= 2 && Math.abs(pa.across) >= Math.abs(pb.across)) moveGroup(a, -1);
+        else if (pb.echelon >= 2) moveGroup(b, 1);
+        else if (pa.echelon >= 2) moveGroup(a, -1);
+        else continue;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+}
+
+/**
+ * Предупреждения о нарушении норм при ручном перемещении. Ничего не меняет и не отклоняет.
+ * → { warnings: [reasonRu], violations: [...] }
+ */
+export function checkDeploymentNorms(phase, side, unitId, position) {
+  if (!SIDES.includes(side)) return { warnings: [], violations: [] };
+  const units = phase.scenario.units.filter((u) => u.side === side).map((u) => (u.id === unitId && position && Number.isFinite(position.lat)
+    ? { ...u, position: { lat: position.lat, lon: position.lon } }
+    : u));
+  const res = evaluateDeploymentNorms(phase.scenario, side, units);
+  const mine = res.violations.filter((v) => v.unitIds.includes(unitId));
+  return { warnings: mine.map((v) => v.reasonRu), violations: mine };
+}
+
+function candidateParams() {
+  const P = DEPLOY_DATA.placement;
+  const N = DEPLOY_DATA.norms;
+  const S = P.search;
+  const base = {
+    squadFrontageM: P.squadFrontageM,
+    intervalBetweenPlatoonsM: P.intervalBetweenPlatoonsM,
+    intervalBetweenCompaniesM: P.intervalBetweenCompaniesM,
+    platoonSecondLineDepthM: P.platoonSecondLineDepthM,
+    companySecondEchelonDepthM: P.companySecondEchelonDepthM,
+    battalionSecondEchelonDepthM: P.battalionSecondEchelonDepthM,
+    companyCpDepthM: P.companyCpDepthM,
+  };
+  const out = [base];
+  const variants = [];
+  for (let d = S.frontStepM; d <= N.platoon.intervalBetweenPlatoonsMaxM; d += S.frontStepM) {
+    for (const sgn of [-1, 1]) {
+      const v = base.intervalBetweenPlatoonsM + sgn * d;
+      if (v >= N.platoon.intervalBetweenPlatoonsMinM && v <= N.platoon.intervalBetweenPlatoonsMaxM) variants.push({ intervalBetweenPlatoonsM: v });
+    }
+  }
+  for (let d = S.depthStepM; d <= N.platoon.depthMaxM; d += S.depthStepM) {
+    for (const sgn of [-1, 1]) {
+      const v = base.platoonSecondLineDepthM + sgn * d;
+      if (v >= 50 && v <= N.platoon.depthMaxM) variants.push({ platoonSecondLineDepthM: v });
+    }
+  }
+  for (let d = S.depthStepM; d <= N.company.depthMaxM; d += S.depthStepM) {
+    for (const sgn of [-1, 1]) {
+      const v = base.companySecondEchelonDepthM + sgn * d;
+      if (v >= 100 && v <= N.company.depthMaxM) variants.push({ companySecondEchelonDepthM: v });
+    }
+  }
+  for (let d = S.frontStepM; d <= 300; d += S.frontStepM) {
+    for (const sgn of [-1, 1]) {
+      const v = base.intervalBetweenCompaniesM + sgn * d;
+      if (v >= N.platoon.intervalBetweenPlatoonsMinM && v <= N.platoon.intervalBetweenPlatoonsMaxM) variants.push({ intervalBetweenCompaniesM: v });
+    }
+  }
+  for (const v of variants) out.push({ ...base, ...v });
+  return out.slice(0, S.maxCandidates);
+}
+
+/** Детерминированный перебор: первый вариант без нарушений; иначе вариант с наименьшим числом нарушений. */
+function searchPlacement(scenario, side, structure, templates, placeWith) {
+  const cands = candidateParams();
+  let best = null;
+  let tried = 0;
+  for (const params of cands) {
+    tried += 1;
+    const placed = layoutStructure(structure, templates, params);
+    placeWith(placed);
+    const res = evaluateDeploymentNorms(scenario, side);
+    if (res.ok) return { params, tried, violations: [] };
+    if (!best || res.violations.length < best.count) best = { params, count: res.violations.length, placed };
+  }
+  if (best) placeWith(best.placed);
+  return { params: best ? best.params : cands[0], tried, violations: best ? best.count : 0 };
 }
