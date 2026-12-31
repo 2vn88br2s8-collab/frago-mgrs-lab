@@ -374,12 +374,12 @@ test("5. Фронт отделения в слое знаков берётся �
   assert(resolveSquadFrontDeg({ side: "rf" }) === 270 && resolveSquadFrontDeg({ side: "zsu" }) === 90, "значения по умолчанию");
 });
 
-test("6. index.html подключает стиль панели и все локальные ресурсы с версией 20261231-r10", () => {
+test("6. index.html подключает стиль панели и все локальные ресурсы с версией 20261231-r11", () => {
   const html = read("index.html");
-  assert(html.includes('"ui/engineering_ui.css?v=20261231-r10"'), "стиль инженерной панели подключён");
+  assert(html.includes('"ui/engineering_ui.css?v=20261231-r11"'), "стиль инженерной панели подключён");
   const refs = [...html.matchAll(/(?:href|src)="([^"]+)"/g)].map((m) => m[1]).filter((u) => !/^(https?:)?\/\//.test(u) && !u.startsWith("data:"));
   assert(refs.length >= 9, "локальные ресурсы найдены: " + refs.length);
-  for (const u of refs) assert(u.includes("?v=20261231-r10"), "версия кэша: " + u);
+  for (const u of refs) assert(u.includes("?v=20261231-r11"), "версия кэша: " + u);
   assert(!html.includes("20261231-r9"), "прежней версии нет");
 });
 
