@@ -2327,7 +2327,7 @@ function applySupportPlacement(placed, structure) {
     x.p.anchorAcross = null;
     x.p.supportClass = "mortar";
   });
-  const escorts = mortars.filter((x) => !x.cls.firing).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  const escorts = mortars.filter((x) => !x.cls.firing && x.node.role !== "recon").sort((a, b) => String(a.id).localeCompare(String(b.id)));
   escorts.forEach((x, i) => {
     const host = firing.length ? firing[Math.min(i, firing.length - 1)] : null;
     x.p.across = host ? host.p.across : 0;
