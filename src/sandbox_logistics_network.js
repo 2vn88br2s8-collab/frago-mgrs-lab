@@ -538,6 +538,78 @@ function legCompany(a, b) {
   return { level: "invalid", reasonRu: "Неизвестная пара узлов маршрута." };
 }
 
+function companyLegRule() {
+  return LOGISTICS_DATA.companyLegRule.ruleRu;
+}
+
+function battalionArmourOf(network, carrier) {
+  if (!carrier || carrier.kind !== "company_vehicle") return null;
+  return (network.reserves || []).find((g) =>
+    LOGISTICS_DATA.reserveKinds[g.kind]?.servesAnyCompany === true && g.memberIds.includes(carrier.unitId)) || null;
+}
+
+function knownCompany(network, companyId) {
+  return network.nodes.some((n) => n.companyId && n.companyId === companyId);
+}
+
+function syncArmourAvailability(obj, network, group, unitId) {
+  const detached = network.carriers.filter((c) => c.unitId === unitId && c.detached);
+  const others = (group.unavailableCarriers || []).filter((c) => c.unitId !== unitId);
+  const all = [...others, ...detached.map((c) => ({
+    carrierId: c.id,
+    unitId: c.unitId,
+    detachRole: c.detachRole,
+    servedCompanyId: c.servedCompanyId ?? null,
+  }))];
+  if (all.length) group.unavailableCarriers = all;
+  else delete group.unavailableCarriers;
+  const u = findUnit(obj, unitId);
+  if (u) {
+    if (detached.length) u.armourGroupCombatUnavailable = true;
+    else delete u.armourGroupCombatUnavailable;
+  }
+  markFireAsset(obj, unitId, detached.length);
+  for (const part of group.vehicleCrewSplit || []) {
+    if (part.unitId !== unitId) continue;
+    if (detached.length) part.availableVehicleCount = Math.max(0, part.vehicleCount - detached.length);
+    else delete part.availableVehicleCount;
+  }
+}
+
+function bindRouteCarriers(network, spec) {
+  const leg = legCompany(nodeById(network, spec.from), nodeById(network, spec.to));
+  if (leg.level !== "company" && leg.level !== "medical_optional") return false;
+  let used = false;
+  for (const cid of spec.carrierIds || []) {
+    const c = resolveCarrier(network, cid);
+    const group = c ? battalionArmourOf(network, c) : null;
+    if (!group) continue;
+    used = true;
+    if (!c.servedCompanyId) c.servedCompanyId = leg.companyId;
+    c.armourGroupId = group.id;
+    for (const e of group.unavailableCarriers || []) {
+      if (e.carrierId === c.id) {
+        e.servedCompanyId = c.servedCompanyId;
+        e.detachRole = c.detachRole;
+      }
+    }
+  }
+  return used;
+}
+
+function clearBattalionArmourDetachment(obj, network, group, carrier) {
+  carrier.detached = false;
+  carrier.detachRole = null;
+  delete carrier.servedCompanyId;
+  delete carrier.armourGroupId;
+  network.detached = network.detached.filter((id) => id !== carrier.id);
+  const otherDetached = network.carriers.some((c) => c.unitId === carrier.unitId && c.detached);
+  for (const r of network.routes) {
+    r.carrierIds = r.carrierIds.filter((x) => x !== carrier.id && (otherDetached || x !== carrier.unitId));
+  }
+  syncArmourAvailability(obj, network, group, carrier.unitId);
+}
+
 function validateRoute(network, spec, existingId = null) {
   const from = nodeById(network, spec.from);
   const to = nodeById(network, spec.to);
@@ -552,16 +624,24 @@ function validateRoute(network, spec, existingId = null) {
   for (const cid of carrierIds) {
     const c = resolveCarrier(network, cid);
     if (!c) return "Перевозчик " + cid + " не найден.";
+    const bnArmour = (leg.level === "company" || leg.level === "medical_optional") ? battalionArmourOf(network, c) : null;
+    if (bnArmour) {
+      if (!c.detached) return "Машина бронегруппы батальона должна быть выделена для эвакуации или снабжения. " + companyLegRule();
+      if (c.servedCompanyId && c.servedCompanyId !== leg.companyId) {
+        return "Машина бронегруппы батальона уже выделена другой роте (" + c.servedCompanyId + "). Сначала верните её в бронегруппу. " + companyLegRule();
+      }
+      continue;
+    }
     if (leg.level === "company") {
-      if (c.kind !== "company_vehicle") return "Плечо роты обслуживают только машины этой роты.";
-      if (c.companyId !== leg.companyId) return "Машина другой роты не может обслуживать плечо этой роты.";
+      if (c.kind !== "company_vehicle") return "Плечо роты обслуживают только машины этой роты. " + companyLegRule();
+      if (c.companyId !== leg.companyId) return "Машина другой роты не может обслуживать плечо этой роты. " + companyLegRule();
       if (!c.detached) return "Машина роты должна быть выделена для эвакуации или снабжения.";
     } else if (leg.level === "battalion") {
       if (c.kind !== "battalion_truck") return "Плечо батальон ↔ пункт снабжения роты обслуживают машины обеспечения батальона.";
     } else if (leg.level === "medical_optional") {
       const companyOk = c.kind === "company_vehicle" && c.companyId === leg.companyId && c.detached;
       const medicalOk = c.kind === "battalion_medical";
-      if (c.kind === "company_vehicle" && c.companyId !== leg.companyId) return "Машина другой роты не может обслуживать плечо этой роты.";
+      if (c.kind === "company_vehicle" && c.companyId !== leg.companyId) return "Машина другой роты не может обслуживать плечо этой роты. " + companyLegRule();
       if (!companyOk && !medicalOk) return "Плечо медицинский пост роты ↔ медицинский пункт батальона: выделенная машина этой роты или санитарный транспорт батальона.";
     }
   }
@@ -603,7 +683,9 @@ export function addLogisticsRoute(obj, side, spec = {}, opts = {}) {
   const id = spec.id ? String(spec.id) : nextRouteId(network);
   if (network.routes.some((r) => r.id === id)) return fail("Маршрут с таким id уже есть.", clone(network));
   network.routes.push(normalizeRoute(network, spec, id));
+  const armourException = bindRouteCarriers(network, spec);
   writeStore(obj, side, network);
+  if (armourException) return ok("Маршрут добавлен. " + companyLegRule(), clone(network));
   return ok("Маршрут добавлен.", clone(network));
 }
 
@@ -616,6 +698,7 @@ export function updateLogisticsRoute(obj, side, routeId, patch = {}, opts = {}) 
   const reason = validateRoute(network, next, routeId);
   if (reason) return fail(reason, clone(network));
   Object.assign(route, normalizeRoute(network, next, route.id));
+  bindRouteCarriers(network, next);
   writeStore(obj, side, network);
   return ok("Маршрут обновлён.", clone(network));
 }
@@ -654,16 +737,47 @@ export function detachVehicle(obj, side, vehicleUnitId, role, opts = {}) {
   let carrier = network.carriers.find((c) => c.id === vehicleUnitId);
   if (!carrier) carrier = network.carriers.find((c) => c.unitId === vehicleUnitId && c.kind === "company_vehicle" && !c.detached);
   if (!carrier) carrier = network.carriers.find((c) => c.unitId === vehicleUnitId && c.kind === "company_vehicle");
-  if (!carrier || carrier.kind !== "company_vehicle") return fail("Выделить можно только машину роты.", clone(network));
+  if (!carrier || carrier.kind !== "company_vehicle") return fail("Выделить можно только машину роты. " + companyLegRule(), clone(network));
+  const group = battalionArmourOf(network, carrier);
+  const requested = opts.servedCompanyId ?? null;
+  if (requested !== null) {
+    if (!knownCompany(network, requested)) return fail("Обслуживаемая рота не найдена: " + requested + ".", clone(network));
+    if (!group && requested !== carrier.companyId) {
+      return fail("Машина другой роты не может обслуживать плечо этой роты. " + companyLegRule(), clone(network));
+    }
+    if (carrier.detached && carrier.servedCompanyId && carrier.servedCompanyId !== requested) {
+      return fail("Машина уже выделена роте " + carrier.servedCompanyId + ". Сначала верните её. " + companyLegRule(), clone(network));
+    }
+  }
   if (carrier.detached) {
-    if (carrier.detachRole !== role && carrier.detachRole !== "both") carrier.detachRole = "both";
+    let changed = false;
+    if (carrier.detachRole !== role && carrier.detachRole !== "both") {
+      carrier.detachRole = "both";
+      changed = true;
+    }
+    if (requested !== null && !carrier.servedCompanyId) {
+      carrier.servedCompanyId = requested;
+      changed = true;
+    }
+    if (group && changed) syncArmourAvailability(obj, network, group, carrier.unitId);
     writeStore(obj, side, network);
-    return ok("Машина уже выделена и может использоваться и для эвакуации, и для снабжения.", clone(network));
+    return ok("Машина уже выделена и может использоваться и для эвакуации, и для снабжения." + (group ? " " + companyLegRule() : ""), clone(network));
   }
   carrier.detached = true;
   carrier.detachRole = role;
+  if (group) {
+    carrier.servedCompanyId = requested;
+    carrier.armourGroupId = group.id;
+  } else if (requested !== null) {
+    carrier.servedCompanyId = requested;
+  }
   if (!network.detached.includes(carrier.id)) network.detached.push(carrier.id);
   markFireAsset(obj, carrier.unitId, detachedCountOf(network, carrier.unitId));
+  if (group) {
+    syncArmourAvailability(obj, network, group, carrier.unitId);
+    writeStore(obj, side, network);
+    return ok("Машина бронегруппы батальона выделена и на время выделения недоступна для боевой задачи бронегруппы. " + companyLegRule(), clone(network));
+  }
   writeStore(obj, side, network);
   return ok("Машина роты выделена. Её отделение теряет эту машину как огневое средство, пока она выделена.", clone(network));
 }
@@ -674,8 +788,15 @@ export function returnVehicle(obj, side, vehicleUnitId, opts = {}) {
   let carrier = network.carriers.find((c) => c.id === vehicleUnitId && c.detached);
   if (!carrier) carrier = network.carriers.find((c) => c.unitId === vehicleUnitId && c.detached);
   if (!carrier) return fail("Выделенная машина не найдена.", clone(network));
+  const group = battalionArmourOf(network, carrier);
+  if (group) {
+    clearBattalionArmourDetachment(obj, network, group, carrier);
+    writeStore(obj, side, network);
+    return ok("Машина возвращена в бронегруппу батальона и снова доступна для её боевой задачи.", clone(network));
+  }
   carrier.detached = false;
   carrier.detachRole = null;
+  delete carrier.servedCompanyId;
   network.detached = network.detached.filter((id) => id !== carrier.id);
   for (const r of network.routes) r.carrierIds = r.carrierIds.filter((id) => id !== carrier.id && id !== carrier.unitId);
   markFireAsset(obj, carrier.unitId, detachedCountOf(network, carrier.unitId));
@@ -794,6 +915,34 @@ export function createReserveGroup(obj, side, spec = {}, opts = {}) {
       u.dismountsStay = true;
     }
   }
+  if (LOGISTICS_DATA.reserveKinds[kind].servesAnyCompany === true) {
+    for (const u of members) {
+      if (isCompanyCombatVehicle(u) && !network.carriers.some((c) => c.unitId === u.id)) {
+        for (let i = 0; i < vehicleCount(u); i++) {
+          network.carriers.push({
+            id: u.id + "#" + i,
+            unitId: u.id,
+            index: i,
+            side,
+            level: "battalion",
+            companyId: null,
+            kind: "company_vehicle",
+            battalionArmourOnly: true,
+            symbol: companyVehicleSymbol(u),
+            detached: false,
+            detachRole: null,
+            ...carrierParams(u, "company"),
+          });
+        }
+      }
+      const existing = network.carriers.filter((c) => c.unitId === u.id && c.detached);
+      for (const c of existing) {
+        c.servedCompanyId = c.servedCompanyId || c.companyId || null;
+        c.armourGroupId = group.id;
+      }
+      if (existing.length) syncArmourAvailability(obj, network, group, u.id);
+    }
+  }
   writeStore(obj, side, network);
   return ok(warnings[0] || "Группа создана.", clone(network), { warnings, group: clone(group) });
 }
@@ -803,6 +952,16 @@ export function releaseReserveGroup(obj, side, groupId, opts = {}) {
   if (opts.viewerSide && opts.viewerSide !== side) return fail("Резерв другой стороны недоступен.", visible(obj, side, opts, network));
   const group = network.reserves.find((g) => g.id === groupId);
   if (!group) return fail("Группа не найдена.", clone(network));
+  if (LOGISTICS_DATA.reserveKinds[group.kind]?.servesAnyCompany === true) {
+    for (const id of group.memberIds) {
+      for (const c of network.carriers.filter((x) => x.unitId === id && x.detached)) {
+        clearBattalionArmourDetachment(obj, network, group, c);
+      }
+      const u = findUnit(obj, id);
+      if (u) delete u.armourGroupCombatUnavailable;
+    }
+    network.carriers = network.carriers.filter((c) => !(c.battalionArmourOnly && group.memberIds.includes(c.unitId)));
+  }
   for (const id of group.memberIds) {
     const u = findUnit(obj, id);
     if (!u) continue;

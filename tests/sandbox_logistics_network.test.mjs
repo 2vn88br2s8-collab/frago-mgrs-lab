@@ -376,5 +376,116 @@ test("ЗВРез собирается из отделений разных вз�
   assert.notEqual(co.group.memberOrigins[0].parentNodeId, co.group.memberOrigins[1].parentNodeId);
 });
 
+test("машина бронегруппы батальона обслуживает подвоз другой роты", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const c = net.carriers.find((x) => x.kind === "company_vehicle" && x.companyId === "mr2");
+  const g = createReserveGroup(sc, "zsu", { kind: "armour_battalion", memberIds: [c.unitId] });
+  assert.equal(g.ok, true, g.reasonRu);
+  const d = detachVehicle(sc, "zsu", c.id, "supply", { servedCompanyId: "mr1" });
+  assert.equal(d.ok, true, d.reasonRu);
+  assert.match(d.reasonRu, /Правило:.*бронегруппы батальона/);
+  const supply = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === "mr1");
+  const platoon = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === "mr1");
+  const route = addLogisticsRoute(sc, "zsu", { from: supply.id, to: platoon.id, cargo: "ammo", carrierIds: [c.id] });
+  assert.equal(route.ok, true, route.reasonRu);
+  assert.match(route.reasonRu, /Правило:.*бронегруппы батальона/);
+  const assigned = route.network.carriers.find((x) => x.id === c.id);
+  assert.equal(assigned.companyId, "mr2");
+  assert.equal(assigned.servedCompanyId, "mr1");
+  assert.equal(assigned.detachRole, "supply");
+  assert.equal(assigned.armourGroupId, g.group.id);
+  const unit = sc.units.find((u) => u.id === c.unitId);
+  assert.equal(unit.armourGroupCombatUnavailable, true);
+  assert.equal(unit.vehicleFireAssetLost, true);
+  const group = route.network.reserves.find((x) => x.id === g.group.id);
+  assert.deepEqual(group.unavailableCarriers.map((x) => x.carrierId), [c.id]);
+  assert.equal(group.vehicleCrewSplit[0].availableVehicleCount, group.vehicleCrewSplit[0].vehicleCount - 1);
+
+  const hidden = getLogisticsNetwork(sc, "zsu", { viewerSide: "rf" });
+  assert.equal(hidden.hidden, true);
+  assert.deepEqual([hidden.carriers, hidden.routes, hidden.reserves, hidden.detached], [[], [], [], []]);
+  const otherView = JSON.stringify(getLogisticsView(sc, "rf"));
+  assert.equal(otherView.includes("servedCompanyId"), false);
+  assert.equal(otherView.includes(c.id), false);
+  const rejected = detachVehicle(sc, "zsu", c.id, "evac", { viewerSide: "rf", servedCompanyId: "mr1" });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.network.hidden, true);
+});
+
+test("обычная машина роты A и машина бронегруппы роты A не обслуживают роту B", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const a = net.carriers.filter((x) => x.kind === "company_vehicle" && x.companyId === "mr1");
+  assert.ok(a.length >= 2);
+  const companyGroup = createReserveGroup(sc, "zsu", { kind: "armour_company", memberIds: [a[1].unitId] });
+  assert.equal(companyGroup.ok, true, companyGroup.reasonRu);
+  for (const c of [a[0], a[1]]) {
+    const refused = detachVehicle(sc, "zsu", c.id, "supply", { servedCompanyId: "mr2" });
+    assert.equal(refused.ok, false);
+    assert.match(refused.reasonRu, /Правило:.*только машины этой роты/);
+    assert.equal(detachVehicle(sc, "zsu", c.id, "supply").ok, true);
+    for (const companyId of ["mr2", "mr1"]) {
+      const supply = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === companyId);
+      const platoon = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === companyId);
+      const route = addLogisticsRoute(sc, "zsu", { from: supply.id, to: platoon.id, cargo: "fuel", carrierIds: [c.id] });
+      assert.equal(route.ok, companyId === "mr1", route.reasonRu);
+      if (!route.ok) assert.match(route.reasonRu, /Правило:.*только машины этой роты/);
+    }
+  }
+});
+
+test("возврат машины восстанавливает её в бронегруппе батальона, роспуск группы освобождает машину", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const c = net.carriers.find((x) => x.kind === "company_vehicle" && x.companyId === "mr2");
+  const unit = sc.units.find((u) => u.id === c.unitId);
+  const parent = unit.parentNodeId;
+  const g = createReserveGroup(sc, "zsu", { kind: "armour_battalion", memberIds: [c.unitId] });
+  assert.equal(g.ok, true, g.reasonRu);
+  const collect = net.nodes.find((n) => n.kind === "platoon_collection" && n.companyId === "mr3");
+  const post = net.nodes.find((n) => n.kind === "company_medical_post" && n.companyId === "mr3");
+  const bnMed = net.nodes.find((n) => n.kind === "battalion_medical");
+  assert.equal(detachVehicle(sc, "zsu", c.id, "evac", { phase: "battle" }).ok, true);
+  const evac = addLogisticsRoute(sc, "zsu", { from: collect.id, to: post.id, cargo: "wounded", carrierIds: [c.id] });
+  assert.equal(evac.ok, true, evac.reasonRu);
+  assert.equal(evac.network.carriers.find((x) => x.id === c.id).servedCompanyId, "mr3");
+  const onward = addLogisticsRoute(sc, "zsu", { from: post.id, to: bnMed.id, cargo: "wounded", carrierIds: [c.id] });
+  assert.equal(onward.ok, true, onward.reasonRu);
+
+  const back = returnVehicle(sc, "zsu", c.id);
+  assert.equal(back.ok, true, back.reasonRu);
+  const returned = back.network.carriers.find((x) => x.id === c.id);
+  assert.equal(returned.detached, false);
+  assert.equal(returned.detachRole, null);
+  assert.equal(returned.servedCompanyId, undefined);
+  const group = back.network.reserves.find((x) => x.id === g.group.id);
+  assert.deepEqual(group.memberIds, [c.unitId]);
+  assert.equal(group.unavailableCarriers, undefined);
+  assert.equal(group.vehicleCrewSplit[0].availableVehicleCount, undefined);
+  assert.equal(unit.reserveAssignment, g.group.id);
+  assert.equal(unit.armourGroupCombatUnavailable, undefined);
+  assert.equal(unit.vehicleFireAssetLost, false);
+  assert.ok(back.network.routes.every((r) => !r.carrierIds.includes(c.id)));
+
+  assert.equal(detachVehicle(sc, "zsu", c.id, "evac", { servedCompanyId: "mr3" }).ok, true);
+  assert.equal(addLogisticsRoute(sc, "zsu", { from: collect.id, to: post.id, cargo: "wounded", carrierIds: [c.id] }).ok, true);
+  const released = releaseReserveGroup(sc, "zsu", g.group.id);
+  assert.equal(released.ok, true, released.reasonRu);
+  const restored = released.network.carriers.find((x) => x.id === c.id);
+  assert.equal(restored.detached, false);
+  assert.equal(restored.servedCompanyId, undefined);
+  assert.equal(restored.companyId, "mr2");
+  assert.equal(released.network.detached.includes(c.id), false);
+  assert.ok(released.network.routes.every((r) => !r.carrierIds.includes(c.id)));
+  assert.equal(unit.reserved, false);
+  assert.equal(unit.reserveAssignment, undefined);
+  assert.equal(unit.parentNodeId, parent);
+  assert.equal(unit.armourGroupCombatUnavailable, undefined);
+  assert.equal(unit.vehicleFireAssetLost, false);
+  assert.equal(detachVehicle(sc, "zsu", c.id, "evac").ok, true);
+  assert.equal(addLogisticsRoute(sc, "zsu", { from: collect.id, to: post.id, cargo: "wounded", carrierIds: [c.id] }).ok, false);
+});
+
 console.log("sandbox_logistics_network: " + passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);
