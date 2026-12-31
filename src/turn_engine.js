@@ -77,6 +77,7 @@ import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from
 import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
 import sopParams from "../data/sop_params.json" with { type: "json" };
+import directFireRules from "../data/direct_fire_rules.json" with { type: "json" };
 import {
   createEngineeringState,
   startDigging,
@@ -3673,6 +3674,50 @@ function knownThreatsBySide(state) {
   return out;
 }
 
+function contactObservedDestroyed(c) {
+  if (!c) return false;
+  if (c.destroyed === true || c.reportedDestroyed === true) return true;
+  const st = c.reportedStatus;
+  if (st && (st.destroyed === true || st.status === "destroyed")) return true;
+  if (typeof c.reportedAliveCount === "number" && c.reportedAliveCount <= 0) return true;
+  if (Array.isArray(c.reportedSoldiers) && c.reportedSoldiers.length > 0 && c.reportedSoldiers.every((s) => s && s.alive === false)) return true;
+  return false;
+}
+
+function sideBdaDestroyedTargets(state, side) {
+  const out = new Set();
+  const store = state?.sideIntel?.[side];
+  if (!Array.isArray(store)) return out;
+  for (const b of store) {
+    if (b && b.kind === "bda" && b.targetId != null && b.targetDestroyed === true) out.add(String(b.targetId));
+  }
+  return out;
+}
+
+/** Опознанные (identified) контакты стороны, считающиеся живыми по Known, как подразделения для перенацеливания. */
+function identifiedKnownEnemyUnits(state, side, unitByIdAll) {
+  const contacts = state?.intel?.contacts?.[side];
+  if (!contacts || typeof contacts !== "object") return [];
+  const bdaDestroyed = sideBdaDestroyedTargets(state, side);
+  const out = [];
+  const seen = new Set();
+  for (const c of Object.values(contacts)) {
+    if (!c || c.expired) continue;
+    const lvl = c.level ?? c.contactLevel;
+    if (lvl !== "identified") continue;
+    if (c.targetId == null) continue;
+    const tid = String(c.targetId);
+    if (seen.has(tid)) continue;
+    if (contactObservedDestroyed(c) || bdaDestroyed.has(tid)) continue;
+    const u = unitByIdAll.get(tid);
+    if (!u) continue;
+    seen.add(tid);
+    out.push(u);
+  }
+  out.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+  return out;
+}
+
 function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const engagements = [];
   const engagedPairs = new Set();
@@ -3686,6 +3731,21 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const smokeClouds = getActiveSmokeScreens(state);
 
   const demEnvPairCache = new Map();
+  // Known каждой стороны для перенацеливания между очередями: только опознанные (identified) контакты,
+  // сопоставленные с подразделением через contact.targetId (а не contactId вида "C-zsu-1").
+  // Обнаруженные, но не опознанные (detected) контакты исключены: их личность стороне неизвестна,
+  // а targetId такого контакта — Actual-идентичность, которую нельзя использовать для выбора цели;
+  // огонь по площади по расчётной позиции detected-контакта вне рамок этой модели.
+  // knownThreatsBySide (позиции для курса корпуса техники) не меняется.
+  // Состояние «жива» берётся из Known: контакт остаётся кандидатом, пока не отмечен уничтоженным
+  // (reportedAliveCount === 0 / все reportedSoldiers мертвы / статус destroyed) или пока собственная
+  // BDA стороны не зафиксировала targetDestroyed. Actual-гибель без наблюдения не исключает цель.
+  const knownBySide = knownThreatsBySide(state);
+  const unitByIdAll = new Map(state.units.filter(Boolean).map((u) => [String(u.id), u]));
+  const knownEnemyUnitsBySide = {
+    zsu: identifiedKnownEnemyUnits(state, "zsu", unitByIdAll),
+    rf: identifiedKnownEnemyUnits(state, "rf", unitByIdAll),
+  };
   const buildBaseCtx = () => ({
     rng: state.rng,
     turn: state.turn,
@@ -3703,7 +3763,16 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     },
     // Known каждой стороны (обнаруженные/опознанные контакты, расчётная позиция) — для ориентации
     // неподвижной техники лбом к ближайшей известной угрозе. Actual-позиции противника не передаются.
-    knownThreatsBySide: knownThreatsBySide(state),
+    knownThreatsBySide: knownBySide,
+    // Скрытый для сторон журнал Actual — только для отладки и итогового разбора после боя.
+    onCombatDebug: (entry) => {
+      const cap = Math.max(0, Math.floor(Number(directFireRules.defaults?.combatDebugLogMaxEntries ?? 20)));
+      state.combatDebugLog = (Array.isArray(state.combatDebugLog) ? state.combatDebugLog : []).filter((e) => e && e.turn === state.turn);
+      if (cap > 0) {
+        state.combatDebugLog.push({ turn: state.turn, ...entry });
+        state.combatDebugLog = state.combatDebugLog.slice(-cap);
+      }
+    },
   });
   const buildPairCtx = (u, target) => {
     const base = buildBaseCtx();
@@ -3806,7 +3875,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       }
       continue;
     }
-    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy };
+    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy, roeMode: roe?.roeMode ?? null, retargetUnits: knownEnemyUnitsBySide[sideGroup(u.side)] || [], defenderRetargetUnits: knownEnemyUnitsBySide[sideGroup(target.side)] || [] };
     const chk = canSquadEngage(u, target, ctx);
     if (!chk.ok) {
       const mapped = classifyEngageFailure(chk.reason);
@@ -3847,6 +3916,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       const eng = resolveSquadEngagement(p.u, p.target, {
         ...p.ctx,
         defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy,
+        defenderRoeMode: defenderRoe?.roeMode ?? null,
         returnFire: true,
         firedSoldierIds,
         fireIntensity,
@@ -3864,7 +3934,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       };
       ooda = eng.ooda ?? null;
     } else {
-      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
+      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
     }
     underFire.add(p.target.id);
     const ret = res.returnFire;
@@ -4399,6 +4469,8 @@ export function resolveTurn(state, options = {}) {
 
   const terrainEnv = getTerrainEnv(state, options);
   const resolvingTurn = state.turn;
+  // Отладочный журнал боя хранит только текущий ход и ограничен combatDebugLogMaxEntries.
+  if (Object.prototype.hasOwnProperty.call(state, "combatDebugLog")) delete state.combatDebugLog;
   const logEntries = [];
   const phases = [];
   state._turnMeta = { aiPlan: null, aiApplied: null, fireSupportReport: null, engineeringReport: null };

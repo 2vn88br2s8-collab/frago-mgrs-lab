@@ -44,8 +44,8 @@ function vehicleHitLogs(state) {
 
 test("stationary T-72B with a detected RPG team to the south faces south; RPG hits deflect", () => {
   const state = makeState([
-    tank("rf_tank", "rf", 0, 150),
-    rpg("zsu_rpg", "zsu", 0, 0),
+    tank("rf_tank", "rf", 0, 50, { doctrine: { roe: "weapons_hold" } }),
+    { ...rpg("zsu_rpg", "zsu", 0, 0), soldiers: [1, 2].map((i) => ({ ...rpgTeam("zsu_rpg")[0], id: "zsu_rpg_s" + i })) },
   ], 12);
   setUnitFireTarget(state, "zsu_rpg", "rf_tank");
   let hits = 0;

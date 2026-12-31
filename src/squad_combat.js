@@ -13,6 +13,8 @@ import { createRng } from "./rng.js";
 import { distanceMeters, toUtm } from "./mgrs.js";
 import { resolveAssignedSquadFrontDeg } from "./engineering.js";
 import VEHICLE_HEADING_PARAMS from "../data/vehicle_heading_params.json" with { type: "json" };
+import DIRECT_FIRE_RULES from "../data/direct_fire_rules.json" with { type: "json" };
+export { DIRECT_FIRE_RULES };
 import {
   inflictWound, refreshSoldierMedicalState,
   computeSoldierTraining, computeUnitOodaSeconds, canOperateWeaponWithoutPenalty, ownWeaponIds,
@@ -127,6 +129,7 @@ export const SKIP_REASON_RU = Object.freeze({
   no_target: "живых целей не осталось",
   already_fired: "боевой ресурс ствола уже израсходован в этом ходу (1 ствол = 1 ресурс за ход)",
   not_assigned: "ствол распределён на другое атакующее отделение",
+  target_not_known: "цель не входит в Known стороны",
 });
 
 // ------------------------------------------------------------------ состояние бойца
@@ -999,6 +1002,178 @@ const STRUCTURAL_FAIL = /Нет стрелка|по своим|Нет боесп
  * Выбирает для стрелка конкретного живого бойца цели: индивидуальная дистанция,
  * индивидуальная LOS, приоритет открытых и опасных целей, взвешенный детерминированный выбор.
  */
+
+// ------------------------------------------------------------------ очереди и темп огня (data/direct_fire_rules.json)
+
+/** Точное биномиальное распределение B(n, p) с одним обращением к детерминированному RNG. */
+export function sampleBinomial(n, p, rng) {
+  if (!(n > 0) || !(p > 0)) return 0;
+  if (p >= 1) return n;
+  const u = rng.next();
+  const q = 1 - p;
+  let prob = Math.pow(q, n);
+  let cdf = prob;
+  if (u <= cdf) return 0;
+  const ratio = p / q;
+  for (let k = 1; k <= n; k++) {
+    prob *= ((n - k + 1) / k) * ratio;
+    cdf += prob;
+    if (u <= cdf) return k;
+  }
+  return n;
+}
+
+export function directFireRuleFor(weaponId) {
+  if (!weaponId) return null;
+  const k = String(weaponId).toLowerCase().trim();
+  const weapons = DIRECT_FIRE_RULES.weapons || {};
+  const id = weapons[k] ? k : ROF_ALIASES[k];
+  return id && weapons[id] ? { weaponId: id, ...weapons[id] } : null;
+}
+
+/**
+ * План очередей бойца/орудия на ход по data/direct_fire_rules.json с учётом длительности хода,
+ * интенсивности огня, ROE, собственного подавления, штрафа нештатного оружия и остатка БК.
+ */
+export function resolveBurstPlan(weaponId, opts = {}) {
+  const defs = DIRECT_FIRE_RULES.defaults || {};
+  const stopThr = defs.suppressionStopThreshold ?? SUPPRESSION_FIRE_THRESHOLD;
+  const rapidCap = defs.suppressionRapidCap ?? 30;
+  const tempoFloor = defs.suppressionTempoFloor ?? 0.5;
+  const sup = typeof opts.suppression === "number" && Number.isFinite(opts.suppression) ? Math.max(0, opts.suppression) : 0;
+  const intensity = fireIntensityOf(opts.fireIntensity);
+  const turnDurationMin = typeof opts.turnDurationMin === "number" && opts.turnDurationMin > 0 ? opts.turnDurationMin : (defs.turnDurationMin ?? TURN_DURATION_MIN);
+  const duty = typeof opts.contactDutyFactor === "number" && opts.contactDutyFactor >= 0 ? opts.contactDutyFactor : (defs.contactDutyFactor ?? CONTACT_DUTY_FACTOR);
+  const rofMult = typeof opts.rofMult === "number" && opts.rofMult > 0 ? opts.rofMult : 1;
+  const calibrated = opts.calibratedAmmo !== false;
+  const rule = directFireRuleFor(weaponId);
+  const w = weaponProfile(weaponId);
+  const roundsPerBurst = Math.max(1, Math.round(rule?.roundsPerBurst ?? w.rounds ?? 1));
+  const maxBursts = Math.max(1, Math.round(rule?.maxBurstsPerTurn ?? defs.maxBurstsPerTurn ?? 24));
+
+  // Режим темпа: устойчивый (sustained) vs беглый (rapid) по интенсивности, ROE и подавлению.
+  let rateMode = (defs.intensityRateMode && defs.intensityRateMode[intensity.id]) || (intensity.id === "intensive" ? "rapid" : "sustained");
+  const roeKey = typeof opts.roeMode === "string" ? opts.roeMode.toLowerCase().trim() : null;
+  if (roeKey && defs.roeRateCaps && defs.roeRateCaps[roeKey] === "sustained") rateMode = "sustained";
+  if (sup >= rapidCap) rateMode = "sustained";
+
+  const baseSustained = rule?.sustainedRpm ?? (w.rounds / Math.max(0.01, (defs.turnDurationMin ?? TURN_DURATION_MIN) * (defs.contactDutyFactor ?? CONTACT_DUTY_FACTOR)));
+  const baseRapid = rule?.rapidRpm ?? baseSustained * 2;
+  const refRoundsRaw = calibrated && rule
+    ? baseSustained * (defs.turnDurationMin ?? TURN_DURATION_MIN) * (defs.contactDutyFactor ?? CONTACT_DUTY_FACTOR)
+    : w.rounds;
+  const refRounds = Math.max(1, Math.round(refRoundsRaw));
+  const refBursts = clamp(Math.ceil(refRounds / roundsPerBurst), 1, maxBursts);
+
+  if (sup >= stopThr) {
+    return {
+      weaponId: rule?.weaponId ?? weaponId,
+      rounds: 0,
+      burstCount: 0,
+      roundsPerBurst,
+      refBursts,
+      rateMode: "sustained",
+      stopReason: "suppressed",
+    };
+  }
+
+  let effectiveRpm;
+  if (intensity.id === "economical") effectiveRpm = baseSustained * intensity.ammoFactor;
+  else if (rateMode === "rapid") effectiveRpm = baseRapid;
+  else effectiveRpm = baseSustained;
+
+  const supTempo = 1 - (1 - tempoFloor) * clamp(sup / stopThr, 0, 1);
+  let rawRounds;
+  if (calibrated && rule) {
+    rawRounds = effectiveRpm * turnDurationMin * duty * supTempo * rofMult;
+  } else {
+    rawRounds = w.rounds * intensity.ammoFactor * supTempo * rofMult;
+  }
+  let rounds = rawRounds > 0 ? Math.max(1, Math.round(rawRounds)) : 0;
+  if (typeof rule?.barrelLimit === "number") {
+    rounds = Math.min(rounds, Math.round(rule.barrelLimit * turnDurationMin / (defs.turnDurationMin ?? TURN_DURATION_MIN)));
+  }
+  if (typeof opts.remainingAmmo === "number") {
+    rounds = Math.min(rounds, Math.max(0, Math.floor(opts.remainingAmmo)));
+  }
+  const burstCount = rounds > 0 ? clamp(Math.ceil(rounds / roundsPerBurst), 1, maxBursts) : 0;
+  return {
+    weaponId: rule?.weaponId ?? weaponId,
+    rounds,
+    burstCount,
+    roundsPerBurst,
+    refBursts,
+    rateMode,
+    stopReason: rounds <= 0 ? "no_ammo" : null,
+  };
+}
+
+function normSideKey(side) {
+  const s = String(side ?? "zsu").trim().toLowerCase();
+  if (["rf", "rus", "russia", "red", "hostile"].includes(s)) return "rf";
+  if (["zsu", "ua", "ukr", "ukraine", "blue", "friendly"].includes(s)) return "zsu";
+  return s;
+}
+
+function knownTargetSetFor(side, context) {
+  if (!context || typeof context !== "object") return null;
+  if (context.knownTargetIds instanceof Set) return context.knownTargetIds;
+  if (Array.isArray(context.knownTargetIds)) return new Set(context.knownTargetIds.map(String));
+  const bySide = context.knownTargetIdsBySide;
+  if (bySide && typeof bySide === "object") {
+    const k = normSideKey(side);
+    const v = bySide[k] ?? bySide[side];
+    if (v instanceof Set) return v;
+    if (Array.isArray(v)) return new Set(v.map(String));
+  }
+  return null;
+}
+
+function isTargetUnitKnown(targetUnit, attackerSide, context) {
+  const set = knownTargetSetFor(attackerSide, context);
+  if (!set) return true;
+  return set.has(String(targetUnit?.id ?? ""));
+}
+
+function buildTargetCandidates(sh, w, targetUnit, context, includeDead = false) {
+  const pool = (targetUnit.soldiers || []).filter(includeDead ? Boolean : isAliveTarget);
+  const maxR = maxRangeFor(sh, context);
+  const minR = w.minRangeM ?? 0;
+  const cands = [];
+  let anyInRange = false;
+  let anyTooFar = false;
+  let anyTooClose = false;
+  let anyLosBlocked = false;
+  for (const t of pool) {
+    const d = pairDistance(sh, t, targetUnit, context);
+    if (d > maxR) { anyTooFar = true; continue; }
+    if (d < minR) { anyTooClose = true; continue; }
+    anyInRange = true;
+    const los = checkPairLos(sh, t, targetUnit, context, w);
+    if (!los.hasLOS) { anyLosBlocked = true; continue; }
+    const { cover, source } = resolveSoldierCover(t, targetUnit, context);
+    const exposure = exposureOf(t, targetUnit, cover);
+    const threat = threatOf(t);
+    const rangeScore = clamp(1.2 - d / Math.max(200, maxR) * 0.6, 0.5, 1.2);
+    const vis = typeof los.visibleFraction === "number" && los.visibleFraction > 0 ? clamp(los.visibleFraction, 0.2, 1) : 1;
+    const score = exposure * threat * rangeScore * (0.6 + 0.4 * vis);
+    cands.push({ soldier: t, distM: d, los, cover, coverSource: source, exposure, threat, score, weight: Math.max(1e-4, score) ** 2.2 });
+  }
+  let reason = "no_visible_target";
+  if (pool.length === 0) reason = "no_target";
+  else if (!anyInRange && anyTooFar && !anyTooClose) reason = "out_of_range";
+  else if (!anyInRange && anyTooClose && !anyTooFar) reason = "too_close";
+  else if (anyInRange && anyLosBlocked) reason = "los_blocked";
+  return { cands, reason, poolSize: pool.length };
+}
+
+function perBurstHitProb(pTurn, refBursts) {
+  if (!(pTurn > 0)) return 0;
+  if (pTurn >= 1) return 1;
+  if (!(refBursts > 1)) return pTurn;
+  return 1 - Math.pow(1 - pTurn, 1 / refBursts);
+}
+
 function selectIndividualTarget(sh, w, targetUnit, context, rng) {
   const pool = (targetUnit.soldiers || []).filter(isAliveTarget);
   const maxR = maxRangeFor(sh, context);
@@ -1064,11 +1239,16 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
   const retCtx = { ...context, returnFire: false };
   if (typeof context.defenderMoraleAccuracyMult === "number") retCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
   else delete retCtx.moraleAccuracyMult;
+  if (context.defenderRoeMode !== undefined) retCtx.roeMode = context.defenderRoeMode;
+  else delete retCtx.roeMode;
+  // Ответный огонь перенацеливается только по Known обороняющейся стороны.
+  retCtx.retargetUnits = Array.isArray(context.defenderRetargetUnits) ? context.defenderRetargetUnits : [];
   if (context.rng) retCtx.rng = context.rng;
   else retCtx.rng = createRng(`${context.seed ?? 1337}:return`);
   const ret = resolveOneWayVolley(targetUnit, attackerUnit, retCtx, { returnFire: true });
   result.returnFire = ret;
   result.logEntries = [...result.logEntries, ...ret.logEntries];
+  if (ret.debugLogEntries?.length) result.debugLogEntries = [...(result.debugLogEntries || []), ...ret.debugLogEntries];
   return result;
 }
 
@@ -1091,6 +1271,8 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
   const skipped = [];
   const casualties = [];
   const logEntries = [];
+  const debugLogEntries = [];
+  const destroyedDuringVolley = new Set();
   let hits = 0;
   let ammoSpent = 0;
   let suppressionAccum = 0;
@@ -1108,10 +1290,17 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
   const intensity = fireIntensityOf(context.fireIntensity);
   const calibratedAmmo = context.calibratedAmmo !== false;
 
+  const nearMissSupFrac = DIRECT_FIRE_RULES.defaults?.nearMissSuppressionFraction ?? 0.6;
+  const visMult = typeof context.visibilityMult === "number" && Number.isFinite(context.visibilityMult) ? clamp(context.visibilityMult, 0.1, 1.5) : 1;
+  const retargetPool = Array.isArray(context.retargetUnits) ? context.retargetUnits : [];
+
   for (const sh of shooters) {
     const pool = aliveTargets();
     const vehicleTargetAlive = targetProfile && targetUnit.destroyed !== true && targetUnit.damageState?.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
-    if (pool.length === 0 && !vehicleTargetAlive) break;
+    // Подразделение, уничтоженное ранее в этом ходу, но ещё числящееся живым в Known, продолжает
+    // получать огонь впустую (см. fireAtDestroyedTarget ниже), пока есть Known-кандидаты для перенацеливания.
+    const destroyedPrimaryStillEngaged = !targetProfile && pool.length === 0 && retargetPool.some((u) => u && u !== targetUnit);
+    if (pool.length === 0 && !vehicleTargetAlive && !destroyedPrimaryStillEngaged) break;
 
     const w = weaponProfile(sh.weaponId);
     const unitDist = shooterRange(sh, targetUnit, context);
@@ -1122,52 +1311,33 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     const why = staticSkip(sh);
     if (why) { skip(sh, why, unitDist); continue; }
 
-    let victim = null;
-    let dist;
-    let los;
-    let coverProfile = null;
-    let coverSource = "none";
-    let selection = null;
+    // Отдельный детерминированный fork RNG на каждого стрелка (из state.rng).
+    const shooterRng = typeof rng.fork === "function"
+      ? rng.fork(`burst|${context.turn ?? 0}|${attackerUnit.id ?? "atk"}|${targetUnit.id ?? "tgt"}|${sid ?? sh.weaponId}|${sh.weaponId}`)
+      : rng;
 
-    if (armor) {
-      // Цель — техника: корпус как единая цель, экипаж внутри брони.
-      dist = pairDistance(sh, null, targetUnit, context);
-      if (dist > maxRangeFor(sh, context)) { skip(sh, "out_of_range", dist); continue; }
-      if (dist < (w.minRangeM ?? 0)) { skip(sh, "too_close", dist); continue; }
-      los = checkPairLos(sh, null, targetUnit, context, w);
-      if (!los.hasLOS) { skip(sh, "los_blocked", dist); continue; }
-      victim = pool.length ? pool[Math.floor(rng.next() * pool.length) % pool.length] : null;
-    } else {
-      selection = selectIndividualTarget(sh, w, targetUnit, context, rng);
-      if (!selection.chosen) {
-        const d = pool.length ? Math.min(...pool.map((t) => pairDistance(sh, t, targetUnit, context))) : unitDist;
-        skip(sh, selection.reason, d);
-        continue;
-      }
-      victim = selection.chosen.soldier;
-      dist = selection.chosen.distM;
-      los = selection.chosen.los;
-      coverProfile = selection.chosen.cover;
-      coverSource = selection.chosen.coverSource;
+    if (!isTargetUnitKnown(targetUnit, attackerUnit.side, context)) {
+      skip(sh, "target_not_known", unitDist);
+      continue;
     }
-    const distR = Math.round(dist);
-    const name = soldierName(sh.soldier);
 
-    let wantRounds = w.rounds;
-    const ttx = calibratedAmmo ? combatRofFor(sh.weaponId) : null;
-    if (ttx) {
-      const remaining = sh.vehicle ? vehicleAmmoFor(sh.unit, sh.weaponId) : soldierAmmoFor(sh.soldier, sh.weaponId);
-      wantRounds = Math.max(1, computeTurnAmmoExpenditure(sh.weaponId, {
-        fireIntensity: intensity.id, turnDurationMin: context.turnDurationMin, contactDutyFactor: context.contactDutyFactor, remainingAmmo: remaining,
-      }).rounds);
-    }
     const handling = sh.vehicle ? { checked: false, nonOrganic: false, withoutPenalty: true, accuracyMult: 1, rofMult: 1 } : nonOrganicWeaponCheck(sh.soldier, sh.weaponId, sh.unit, context);
-    if (handling.rofMult !== 1) wantRounds = Math.max(1, Math.round(wantRounds * handling.rofMult));
-    const rounds = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, wantRounds) : spendAmmo(sh.soldier, sh.weaponId, wantRounds);
-    ammoSpent += rounds;
-    if (firedSet && sid != null && !firedSet.has(sid)) { firedSet.add(sid); firedNow.push(sh.soldier.id); }
+    const remainingBefore = sh.vehicle ? vehicleAmmoFor(sh.unit, sh.weaponId) : soldierAmmoFor(sh.soldier, sh.weaponId);
+    const burstPlan = resolveBurstPlan(sh.weaponId, {
+      fireIntensity: intensity.id,
+      roeMode: context.roeMode ?? null,
+      suppression: suppressionOf(sh.soldier, sh.unit),
+      turnDurationMin: context.turnDurationMin,
+      contactDutyFactor: context.contactDutyFactor,
+      remainingAmmo: remainingBefore,
+      rofMult: handling.rofMult,
+      calibratedAmmo,
+    });
+    if (burstPlan.burstCount <= 0 || burstPlan.rounds <= 0) {
+      skip(sh, burstPlan.stopReason || "no_ammo", unitDist);
+      continue;
+    }
 
-    const victimStance = victim ? stanceOf(victim, targetUnit) : "mounted";
     const shooterTraining = soldierTrainingModifiers(sh.soldier);
     const moraleModMult = typeof context?.moraleAccuracyMult === "number" && context.moraleAccuracyMult >= 0 ? context.moraleAccuracyMult : 1;
     let vehAccMult = 1;
@@ -1179,34 +1349,478 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
           : (attackerVehMod.opticsRangeMult <= 0.5 ? 0.35 : attackerVehMod.opticsRangeMult < 1 ? 0.75 : 1);
       }
     }
-    const pHit = vehAccMult <= 0 ? 0 : clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult * moraleModMult * vehAccMult, 0.01, 0.95);
-    const hit = rng.next() < pHit;
-    const preparedMul = preparedDefenseSuppressionFactor(victim, targetUnit, armor ? null : coverProfile, w);
-    const coverMul = (coverProfile ? coverProfile.suppression : 1) * preparedMul * intensity.suppressionFactor;
-    const sevMul = coverProfile ? coverProfile.severity : 1;
-    const coverId = armor ? "armor" : (coverProfile ? coverProfile.id : null);
-    const coverRu = armor ? "броня" : (coverProfile ? coverProfile.labelRu : "без указанного укрытия");
+    const resistOf = (v) => 1 / soldierTrainingModifiers(v).suppressionResistMult;
+    const name = soldierName(sh.soldier);
 
+    // -------------------- Ветка 1: цель — техника (мост баллистики) --------------------
+    if (armor) {
+      const dist = pairDistance(sh, null, targetUnit, context);
+      if (dist > maxRangeFor(sh, context)) { skip(sh, "out_of_range", dist); continue; }
+      if (dist < (w.minRangeM ?? 0)) { skip(sh, "too_close", dist); continue; }
+      const los = checkPairLos(sh, null, targetUnit, context, w);
+      if (!los.hasLOS) { skip(sh, "los_blocked", dist); continue; }
+      const victim = pool.length ? pool[Math.floor(shooterRng.next() * pool.length) % pool.length] : null;
+      const distR = Math.round(dist);
+      const pTurn = vehAccMult <= 0 ? 0 : clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, "mounted", context, los, null) * shooterTraining.accuracyMult * handling.accuracyMult * moraleModMult * vehAccMult * visMult, 0.01, 0.95);
+      const pBurst = perBurstHitProb(pTurn, burstPlan.refBursts);
+      const kHits = sampleBinomial(burstPlan.burstCount, pBurst, shooterRng);
+
+      let burstsFired = 0;
+      let actualHits = 0;
+      let stopReason = "turn_complete";
+      let totalVehDmg = 0;
+      let lastAvRes = null;
+      let decisiveAvRes = null;
+      let firstVictimId = null;
+      let firstSeverity = null;
+      const allCrewCasualties = [];
+      const allStrayHits = [];
+
+      const missedBursts = burstPlan.burstCount - kHits;
+      const supPerBurst = (w.suppression + (w.blast ? 3 : 0)) / Math.max(1, burstPlan.refBursts);
+      const preparedMul = preparedDefenseSuppressionFactor(victim, targetUnit, null, w);
+      const coverMul = preparedMul * intensity.suppressionFactor;
+
+      const hullHeading = resolveVehicleHullHeading(targetUnit, context);
+      const targetHeadingDeg = hullHeading.headingDeg;
+      const weaponSpec = { weaponId: sh.weaponId, ...w };
+
+      if (kHits === 0) {
+        burstsFired = burstPlan.burstCount;
+        const missAv = resolveAntiVehicleEngagementShot({
+          attackerUnit,
+          shooter: sh.soldier ?? attackerUnit,
+          attackerPos: shooterPos(sh.soldier, sh.unit),
+          targetUnit,
+          targetPos: unitAnchor(targetUnit),
+          targetHeadingDeg,
+          weaponSpec,
+          ammoType: context.ammoType ?? null,
+          rangeM: dist,
+          hitRollPassed: false,
+          nearbyUnits: context.nearbyUnits ?? [],
+          weather: context.weather ?? null,
+          rng: typeof shooterRng.fork === "function" ? shooterRng.fork("av|miss") : shooterRng,
+          onSpawnSmoke: context.onSpawnSmoke ?? null,
+        });
+        lastAvRes = missAv;
+        if (Array.isArray(missAv.strayHits) && missAv.strayHits.length) allStrayHits.push(...missAv.strayHits);
+        const sup = supPerBurst * nearMissSupFrac * burstsFired * coverMul;
+        const vr = victim ? resistOf(victim) : 1;
+        suppressionAccum += sup * vr;
+        if (victim) { addSuppression(victim, sup * 0.5 * vr); addMoraleLoss(victim, 1 * coverMul); }
+        moraleLossAccum += 1 * coverMul;
+      } else {
+        // Промахнувшиеся очереди дают подавление от близких разрывов/очередей.
+        if (missedBursts > 0) {
+          const missSup = supPerBurst * nearMissSupFrac * missedBursts * coverMul;
+          const vr = victim ? resistOf(victim) : 1;
+          suppressionAccum += missSup * vr;
+          if (victim) addSuppression(victim, missSup * 0.4 * vr);
+        }
+        const soldiersById = new Map((targetUnit.soldiers || []).filter(Boolean).map((s) => [s.id, s]));
+
+        for (let hi = 0; hi < kHits; hi++) {
+          if (targetUnit.destroyed || targetUnit.damageState?.destroyed || (typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0)) {
+            stopReason = "target_lost";
+            break;
+          }
+          burstsFired += 1;
+          const shotRng = typeof shooterRng.fork === "function"
+            ? shooterRng.fork(`av|${hi}`)
+            : shooterRng;
+          const avRes = resolveAntiVehicleEngagementShot({
+            attackerUnit,
+            shooter: sh.soldier ?? attackerUnit,
+            attackerPos: shooterPos(sh.soldier, sh.unit),
+            targetUnit,
+            targetPos: unitAnchor(targetUnit),
+            targetHeadingDeg,
+            weaponSpec,
+            ammoType: context.ammoType ?? null,
+            rangeM: dist,
+            hitRollPassed: true,
+            nearbyUnits: context.nearbyUnits ?? [],
+            weather: context.weather ?? null,
+            rng: shotRng,
+            onSpawnSmoke: context.onSpawnSmoke ?? null,
+          });
+          lastAvRes = avRes;
+          if (!decisiveAvRes || avRes.hullPenetrated) decisiveAvRes = avRes;
+          if (Array.isArray(avRes.strayHits) && avRes.strayHits.length) allStrayHits.push(...avRes.strayHits);
+          totalVehDmg += avRes.vehicleDamage ?? 0;
+
+          if (avRes.intercepted) {
+            const sup = w.suppression * 0.5;
+            suppressionAccum += sup;
+            for (const c of pool) addSuppression(c, sup * 0.3 * resistOf(c));
+          } else if (avRes.result === "dud" || avRes.result === "miss") {
+            suppressionAccum += w.suppression * 0.4;
+          } else {
+            actualHits += 1;
+            hits += 1;
+            if (!avRes.hullPenetrated) {
+              const sup = w.suppression + 4;
+              const avgR = pool.length ? pool.reduce((a, c) => a + resistOf(c), 0) / pool.length : 1;
+              suppressionAccum += sup * avgR;
+              for (const c of pool) addSuppression(c, sup * 0.4 * resistOf(c));
+              moraleLossAccum += 2;
+            } else {
+              suppressionAccum += w.suppression + 6;
+              moraleLossAccum += avRes.ignited ? 10 : 5;
+              const crewList = Array.isArray(avRes.crewCasualties) ? avRes.crewCasualties : [];
+              for (const cc of crewList) {
+                allCrewCasualties.push(cc);
+                const member = soldiersById.get(cc.soldierId) ?? victim;
+                if (!member || isDead(member)) continue;
+                const loc = LOCATIONS.includes(cc.location) ? cc.location : "torso";
+                applyWound(member, cc.severity, loc, "shrapnel");
+                addSuppression(member, 20 * resistOf(member));
+                addMoraleLoss(member, 8);
+                if (!firstVictimId) { firstVictimId = member.id; firstSeverity = cc.severity; }
+                casualties.push({ shooterId: sh.soldier?.id ?? null, victimId: member.id, victimName: member.fullName || member.name || member.id, severity: cc.severity, location: loc, crew: true });
+                logEntries.push({ kind: "medical", text: `${tag}Экипаж ${armor.labelRu}: ${soldierName(member)} — ${SEV_RU[cc.severity]} ранение (${LOC_RU[loc]}), помощь не оказана` });
+              }
+            }
+          }
+        }
+        burstsFired = Math.min(burstPlan.burstCount, burstsFired + missedBursts);
+      }
+
+      const wantRounds = burstsFired >= burstPlan.burstCount
+        ? burstPlan.rounds
+        : Math.min(burstPlan.rounds, burstsFired * burstPlan.roundsPerBurst);
+      const rounds = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, wantRounds) : spendAmmo(sh.soldier, sh.weaponId, wantRounds);
+      ammoSpent += rounds;
+      if (firedSet && sid != null && !firedSet.has(sid)) { firedSet.add(sid); firedNow.push(sh.soldier.id); }
+      if (stopReason === "turn_complete" && (sh.vehicle ? vehicleAmmoFor(sh.unit, sh.weaponId) : soldierAmmoFor(sh.soldier, sh.weaponId)) <= 0 && burstPlan.rounds < Math.round(burstPlan.refBursts * burstPlan.roundsPerBurst)) {
+        stopReason = "no_ammo";
+      }
+
+      const repAv = decisiveAvRes || lastAvRes;
+      const shot = {
+        shooterId: sh.soldier?.id ?? null,
+        shooterName: name,
+        weaponId: sh.weaponId,
+        weaponLabelRu: w.labelRu,
+        rounds,
+        rangeM: distR,
+        distM: distR,
+        pHit: r3(pTurn),
+        pBurst: r3(pBurst),
+        burstsFired,
+        burstHits: actualHits,
+        rateMode: burstPlan.rateMode,
+        stopReason,
+        retargetedCount: 0,
+        hit: actualHits > 0,
+        targetSoldierId: victim?.id ?? null,
+        targetSoldierName: victim ? soldierName(victim) : null,
+        targetCover: "armor",
+        targetCoverSource: "vehicle",
+        victimId: firstVictimId,
+        severity: firstSeverity,
+        result: repAv ? repAv.result : "miss",
+        returnFire: isReturn,
+        trainingAccuracyMult: r3(shooterTraining.accuracyMult),
+        trainingTier: shooterTraining.trainingTier,
+      };
+      if (handling.checked) {
+        shot.nonOrganicWeapon = handling.nonOrganic;
+        shot.weaponHandlingPenalty = !handling.withoutPenalty;
+        shot.weaponHandlingAccuracyMult = handling.accuracyMult;
+        shot.weaponHandlingRofMult = handling.rofMult;
+      }
+      if (repAv) {
+        shot.armorMm = repAv.armorMm;
+        shot.penetrationMm = repAv.penetrationMm;
+        shot.penetrated = repAv.hullPenetrated;
+        shot.vehicleDamage = totalVehDmg;
+        shot.vehicleIntegrity = Math.round(targetUnit.damageState?.hullHp ?? targetUnit.integrity ?? repAv.vehicleIntegrity);
+        shot.intercepted = repAv.intercepted;
+        shot.defenseResult = repAv.defenseResult;
+        shot.ballisticResult = repAv.ballisticResult;
+        shot.vehicleHit = repAv.hitResult;
+        shot.aspect = repAv.aspect;
+        shot.obliquityDeg = repAv.obliquityDeg;
+        shot.effectiveArmorMm = repAv.effectiveArmorMm;
+        shot.eraBonusMm = repAv.eraBonusMm;
+        shot.hullPenetrated = repAv.hullPenetrated;
+        shot.ignited = repAv.ignited;
+        shot.missionKill = Boolean(targetUnit.damageState?.missionKill ?? repAv.missionKill);
+        shot.crewCasualties = allCrewCasualties;
+        shot.strayHits = allStrayHits;
+        shot.targetHeadingDeg = hullHeading.headingDeg;
+        shot.targetHeadingSource = hullHeading.source;
+      }
+
+      const prefix = `${tag}${name} (${w.labelRu}, ${distR} м, ${rounds} ${w.kind === "anti_armor" || w.kind === "tank_gun" || w.kind === "frag" ? "выстр." : "патр."})`;
+      const ASPECT_RU = { front: "лоб", side: "борт", rear: "корма", top: "крыша" };
+      if (!repAv) {
+        logEntries.push({ kind: "combat", text: `${prefix}: ${w.blast ? "разрыв рядом с целью" : "промах"}, цель подавлена` });
+      } else if (repAv.intercepted) {
+        logEntries.push({ kind: "combat", text: `${prefix}: перехват/срыв наведения защитой ${armor.labelRu}` });
+      } else if (repAv.result === "dud" || repAv.result === "miss") {
+        logEntries.push({ kind: "combat", text: `${prefix}: ${repAv.result === "dud" ? "боеприпас не сработал по " : "промах по "}${armor.labelRu}` });
+      } else if (!repAv.hullPenetrated) {
+        const aspRu = ASPECT_RU[repAv.aspect] ?? repAv.aspect ?? "лоб";
+        logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${armor.labelRu} (${aspRu}) — броня не пробита (пробитие ${repAv.penetrationMm} мм против ${Math.round(repAv.armorMm)} мм), экипаж подавлен` });
+      } else {
+        const aspRu = ASPECT_RU[repAv.aspect] ?? repAv.aspect ?? "лоб";
+        const killedText = targetUnit.destroyed ? " — техника уничтожена" : (repAv.ignited ? " — пожар" : "");
+        logEntries.push({ kind: "combat", text: `${prefix}: пробитие брони ${armor.labelRu} (${aspRu}, пробитие ${repAv.penetrationMm} мм против ${Math.round(repAv.armorMm)} мм), повреждение ${totalVehDmg}%, целостность ${shot.vehicleIntegrity}%${killedText}` });
+      }
+      shots.push(shot);
+      continue;
+    }
+
+    // -------------------- Ветка 2: цель — пехота (очереди с перенацеливанием по Known) --------------------
+    let curTargetUnit = targetUnit;
+    let candState = buildTargetCandidates(sh, w, curTargetUnit, context);
+    const primaryActuallyDestroyed = !targetProfile && (targetUnit.soldiers || []).length > 0 && !(targetUnit.soldiers || []).some(isAliveTarget);
+    if (!candState.cands.length && !(primaryActuallyDestroyed && destroyedPrimaryStillEngaged)) {
+      const d = pool.length ? Math.min(...pool.map((t) => pairDistance(sh, t, targetUnit, context))) : unitDist;
+      skip(sh, candState.reason, d);
+      continue;
+    }
+
+    if (!candState.cands.length) {
+      // Основная цель фактически уничтожена. Если она погибла в этом же залпе, стрелок переходит к следующей Known-цели;
+      // если стрелок не видел её гибели и по Known она ещё жива, огонь ведётся впустую.
+      const ghostCands = buildTargetCandidates(sh, w, targetUnit, context, true);
+      if (destroyedDuringVolley.has(targetUnit)) {
+        candState = { cands: [{ soldier: (targetUnit.soldiers || [])[0] ?? null, distM: unitDist, los: { hasLOS: true }, cover: null, coverSource: "none", score: 0, weight: 1 }], reason: "target_lost", poolSize: 0 };
+      } else if (ghostCands.cands.length) {
+        candState = { cands: [ghostCands.cands[0]], reason: "target_already_destroyed", poolSize: 0 };
+      } else {
+        skip(sh, ghostCands.reason, unitDist);
+        continue;
+      }
+    }
+    let curEntry = weightedPick(candState.cands, shooterRng);
+    let firstEntry = curEntry;
+    const initialCandidatesCount = candState.cands.length;
+
+    let burstsLeft = burstPlan.burstCount;
+    let roundsBudget = burstPlan.rounds;
+    let burstsFired = 0;
+    let roundsSpent = 0;
+    let burstHits = 0;
+    let retargetedCount = 0;
+    let stopReason = "turn_complete";
+    let firstPTurn = null;
+    let firstPBurst = null;
+    let firstVictimId = null;
+    let firstSeverity = null;
+    let firstLocation = null;
+    let anyArmorStopped = false;
+    let lastVictim = curEntry.soldier;
+    const engagedTargetIds = new Set([curTargetUnit.id]);
+    const engagedTargetUnitIds = [curTargetUnit.id];
+    let wastedBursts = 0;
+    let wastedRounds = 0;
+
+    const unitActuallyDestroyed = (u) => Boolean(u) && !vehicleProfileOf(u) && Array.isArray(u.soldiers) && u.soldiers.length > 0 && !u.soldiers.some(isAliveTarget);
+
+    // Огонь по цели, которая фактически уничтожена, но по Known считается живой: БК тратится,
+    // урона/подавления нет, стрелок останавливается с stopReason = target_already_destroyed.
+    const fireAtDestroyedTarget = () => {
+      const n = burstsLeft;
+      const spent = spendForBursts(n, true);
+      burstsFired += n;
+      wastedBursts += n;
+      wastedRounds += spent;
+      burstsLeft = 0;
+      stopReason = "target_already_destroyed";
+    };
+
+    const tryRetarget = () => {
+      // Сначала ищем другую живую видимую цель в текущем подразделении (если оно в Known).
+      if (isTargetUnitKnown(curTargetUnit, attackerUnit.side, context)) {
+        const aliveCands = candState.cands.filter((c) => isAliveTarget(c.soldier) && shooterInability(c.soldier) === null);
+        if (aliveCands.length > 0) {
+          curEntry = weightedPick(aliveCands, shooterRng);
+          retargetedCount += 1;
+          return true;
+        }
+      }
+      // Затем — среди других Known-подразделений противника, если передан retargetPool.
+      for (const altUnit of retargetPool) {
+        if (!altUnit || altUnit.id === curTargetUnit.id || engagedTargetIds.has(altUnit.id)) continue;
+        if (!isTargetUnitKnown(altUnit, attackerUnit.side, context)) continue;
+        if (vehicleProfileOf(altUnit)) continue;
+        if (unitActuallyDestroyed(altUnit)) {
+          if (destroyedDuringVolley.has(altUnit)) continue;
+          // По Known цель ещё жива (иначе её бы не было в списке), фактически уничтожена: огонь впустую,
+          // только если она проходит те же проверки дальности и LOS, что и живая цель.
+          const ghostCands = buildTargetCandidates(sh, w, altUnit, context, true);
+          if (!ghostCands.cands.length) continue;
+          curTargetUnit = altUnit;
+          engagedTargetIds.add(altUnit.id);
+          engagedTargetUnitIds.push(altUnit.id);
+          candState = { cands: [], reason: "target_already_destroyed", poolSize: 0 };
+          curEntry = ghostCands.cands[0];
+          retargetedCount += 1;
+          return true;
+        }
+        const altCands = buildTargetCandidates(sh, w, altUnit, context);
+        if (altCands.cands.length > 0) {
+          curTargetUnit = altUnit;
+          engagedTargetIds.add(altUnit.id);
+          engagedTargetUnitIds.push(altUnit.id);
+          candState = altCands;
+          curEntry = weightedPick(altCands.cands, shooterRng);
+          retargetedCount += 1;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const spendForBursts = (nBursts, isFinal) => {
+      if (roundsBudget <= 0) return 0;
+      const want = isFinal ? roundsBudget : Math.min(roundsBudget, nBursts * burstPlan.roundsPerBurst);
+      const spent = sh.vehicle ? spendVehicleAmmo(sh.unit, sh.weaponId, want) : spendAmmo(sh.soldier, sh.weaponId, want);
+      roundsBudget = Math.max(0, roundsBudget - spent);
+      roundsSpent += spent;
+      ammoSpent += spent;
+      return spent;
+    };
+
+    const supPerBurst = (w.suppression + (w.blast ? 3 : 0)) / Math.max(1, burstPlan.refBursts);
+
+    while (burstsLeft > 0) {
+      if (suppressionOf(sh.soldier, sh.unit) >= SUPPRESSION_FIRE_THRESHOLD) {
+        stopReason = "suppressed";
+        break;
+      }
+      const curAmmo = sh.vehicle ? vehicleAmmoFor(sh.unit, sh.weaponId) : soldierAmmoFor(sh.soldier, sh.weaponId);
+      if (curAmmo <= 0 || roundsBudget <= 0) {
+        stopReason = "no_ammo";
+        break;
+      }
+      if (unitActuallyDestroyed(curTargetUnit) && !destroyedDuringVolley.has(curTargetUnit)) {
+        fireAtDestroyedTarget();
+        break;
+      }
+      if (!isTargetUnitKnown(curTargetUnit, attackerUnit.side, context) || !curEntry || !isAliveTarget(curEntry.soldier) || shooterInability(curEntry.soldier) !== null) {
+        if (!tryRetarget()) {
+          stopReason = "target_lost";
+          break;
+        }
+        continue;
+      }
+
+      if (burstsFired === 0) firstEntry = curEntry;
+      const victim = curEntry.soldier;
+      lastVictim = victim;
+      const dist = curEntry.distM;
+      const los = curEntry.los;
+      const coverProfile = curEntry.cover;
+      const victimStance = stanceOf(victim, curTargetUnit);
+      const pTurn = vehAccMult <= 0 ? 0 : clamp(hitProbability(sh, w, Math.max(10, dist), curTargetUnit, victimStance, context, los, coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult * moraleModMult * vehAccMult * visMult, 0.01, 0.95);
+      const pBurst = perBurstHitProb(pTurn, burstPlan.refBursts);
+      if (firstPTurn === null) { firstPTurn = pTurn; firstPBurst = pBurst; }
+
+      const preparedMul = preparedDefenseSuppressionFactor(victim, curTargetUnit, coverProfile, w);
+      const coverMul = (coverProfile ? coverProfile.suppression : 1) * preparedMul * intensity.suppressionFactor;
+      const sevMul = coverProfile ? coverProfile.severity : 1;
+      const coverId = coverProfile ? coverProfile.id : null;
+      const vr = resistOf(victim);
+
+      // Аналитическая биномиальная выборка по оставшейся пачке очередей по текущей цели.
+      const kHits = sampleBinomial(burstsLeft, pBurst, shooterRng);
+      if (kHits === 0) {
+        // Все оставшиеся очереди — близкие промахи с подавлением цели.
+        spendForBursts(burstsLeft, true);
+        const sup = supPerBurst * nearMissSupFrac * burstsLeft * coverMul;
+        suppressionAccum += sup * vr;
+        addSuppression(victim, sup * 0.5 * vr);
+        addMoraleLoss(victim, 1 * coverMul);
+        moraleLossAccum += 1 * coverMul;
+        burstsFired += burstsLeft;
+        burstsLeft = 0;
+        break;
+      }
+
+      // Есть попадание в текущей пачке: определяем номер очереди первого попадания,
+      // начисляем подавление за предшествующие промахи и применяем ранение.
+      const maxSpan = Math.max(1, Math.floor(burstsLeft / kHits));
+      const hitStep = clamp(1 + Math.floor(shooterRng.next() * maxSpan), 1, burstsLeft);
+      const priorMisses = hitStep - 1;
+      const isFinalBatch = hitStep >= burstsLeft;
+      spendForBursts(hitStep, isFinalBatch);
+      burstsFired += hitStep;
+      burstsLeft -= hitStep;
+
+      if (priorMisses > 0) {
+        const missSup = supPerBurst * nearMissSupFrac * priorMisses * coverMul;
+        suppressionAccum += missSup * vr;
+        addSuppression(victim, missSup * 0.5 * vr);
+      }
+
+      burstHits += 1;
+      hits += 1;
+      const bodyArmorMm = typeof victim.armorMm === "number" ? victim.armorMm : (victim.equipment?.armor ? 4 : 0);
+      const stopped = w.kind === "small_arms" && bodyArmorMm > (w.penetrationMm ?? 0) && shooterRng.next() < 0.5;
+      if (stopped) anyArmorStopped = true;
+      const severity = rollSeverity(shooterRng, w, stopped, sevMul);
+      const location = LOCATIONS[Math.floor(shooterRng.next() * LOCATIONS.length) % LOCATIONS.length];
+      applyWound(victim, severity, location, w.blast ? "shrapnel" : "gunshot");
+      if (unitActuallyDestroyed(curTargetUnit)) destroyedDuringVolley.add(curTargetUnit);
+      addSuppression(victim, (15 + w.suppression) * coverMul * vr);
+      addMoraleLoss(victim, (severity === "severe" ? 12 : severity === "moderate" ? 8 : 5) * coverMul);
+      suppressionAccum += (w.suppression + 6) * coverMul * vr;
+      moraleLossAccum += 3 * coverMul;
+      if (!firstVictimId) { firstVictimId = victim.id; firstSeverity = severity; firstLocation = location; }
+      casualties.push({
+        shooterId: sh.soldier?.id ?? null,
+        victimId: victim.id,
+        victimName: victim.fullName || victim.name || victim.id,
+        severity,
+        location,
+        targetCover: coverId,
+      });
+    }
+
+    if (firedSet && sid != null && !firedSet.has(sid)) { firedSet.add(sid); firedNow.push(sh.soldier.id); }
+
+    const distR = Math.round(firstEntry.distM);
+    const firstCover = firstEntry.cover;
+    const coverId = firstCover ? firstCover.id : null;
+    const coverRu = firstCover ? firstCover.labelRu : "без указанного укрытия";
     const shot = {
       shooterId: sh.soldier?.id ?? null,
       shooterName: name,
       weaponId: sh.weaponId,
       weaponLabelRu: w.labelRu,
-      rounds,
+      rounds: roundsSpent,
       rangeM: distR,
       distM: distR,
-      pHit: r3(pHit),
-      hit,
-      targetSoldierId: victim?.id ?? null,
-      targetSoldierName: victim ? soldierName(victim) : null,
+      pHit: r3(firstPTurn ?? 0),
+      pBurst: r3(firstPBurst ?? 0),
+      burstsFired,
+      burstHits,
+      rateMode: burstPlan.rateMode,
+      stopReason,
+      retargetedCount,
+      engagedTargetUnitIds: [...engagedTargetUnitIds],
+      wastedBursts,
+      wastedRounds,
+      hit: burstHits > 0,
+      targetSoldierId: firstEntry.soldier?.id ?? null,
+      targetSoldierName: firstEntry.soldier ? soldierName(firstEntry.soldier) : null,
       targetCover: coverId,
-      targetCoverSource: armor ? "vehicle" : coverSource,
-      victimId: null,
-      severity: null,
-      result: hit ? "hit" : "miss",
+      targetCoverSource: firstEntry.coverSource,
+      victimId: firstVictimId,
+      severity: firstSeverity,
+      location: firstLocation,
+      result: burstHits > 0 ? (anyArmorStopped ? "armor_stopped" : "hit") : "miss",
       returnFire: isReturn,
       trainingAccuracyMult: r3(shooterTraining.accuracyMult),
       trainingTier: shooterTraining.trainingTier,
+      targetScore: r3(firstEntry.score),
+      visibleCandidates: initialCandidatesCount,
     };
     if (handling.checked) {
       shot.nonOrganicWeapon = handling.nonOrganic;
@@ -1214,162 +1828,29 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       shot.weaponHandlingAccuracyMult = handling.accuracyMult;
       shot.weaponHandlingRofMult = handling.rofMult;
     }
-    const resistOf = (v) => 1 / soldierTrainingModifiers(v).suppressionResistMult;
-    if (selection) {
-      shot.targetScore = r3(selection.chosen.score);
-      shot.visibleCandidates = selection.candidates;
-    }
 
-    const aimedRu = victim ? ` по ${soldierName(victim)} (${distR} м, укрытие: ${coverRu})` : ` по ${targetUnit.name} (${distR} м)`;
-    const prefix = `${tag}${name} (${w.labelRu}, ${distR} м, ${rounds} ${w.kind === "anti_armor" || w.kind === "tank_gun" || w.kind === "frag" ? "выстр." : "патр."})${armor ? "" : aimedRu}`;
-
-    if (!hit) {
-      const sup = (w.suppression * 0.6 + (w.blast ? 3 : 0)) * coverMul;
-      const vr = victim ? resistOf(victim) : 1;
-      suppressionAccum += sup * vr;
-      if (victim) { addSuppression(victim, sup * 0.5 * vr); addMoraleLoss(victim, 1 * coverMul); }
-      moraleLossAccum += 1 * coverMul;
+    const aimedRu = firstEntry.soldier ? ` по ${soldierName(firstEntry.soldier)} (${distR} м, укрытие: ${coverRu})` : ` по ${targetUnit.name} (${distR} м)`;
+    const prefix = `${tag}${name} (${w.labelRu}, ${distR} м, ${roundsSpent} ${w.kind === "anti_armor" || w.kind === "tank_gun" || w.kind === "frag" ? "выстр." : "патр."})${aimedRu}`;
+    if (stopReason === "target_already_destroyed") {
+      logEntries.push({ kind: "combat", text: `${prefix}: огонь по последней известной позиции ${curTargetUnit.name ?? curTargetUnit.id} — видимого эффекта нет` });
+      const debugEntry = { kind: "debug", shooterUnitId: attackerUnit.id ?? null, shooterId: sh.soldier?.id ?? null, targetUnitId: curTargetUnit.id ?? null, wastedBursts, wastedRounds, text: `${prefix}: цель ${curTargetUnit.name ?? curTargetUnit.id} фактически уже уничтожена, но по данным разведки считалась живой — ${wastedBursts} очеред. (${wastedRounds} патр.) израсходовано впустую, урона нет` };
+      debugLogEntries.push(debugEntry);
+      if (typeof context.onCombatDebug === "function") context.onCombatDebug(debugEntry);
+      if (burstHits > 0) {
+        const hitTarget = (targetUnit.soldiers || []).find((s) => s && s.id === firstVictimId) || firstEntry.soldier;
+        const vName = hitTarget ? (hitTarget.fullName || hitTarget.name || hitTarget.id) : firstVictimId;
+        logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${vName} — ${SEV_RU[firstSeverity]} ранение (${LOC_RU[firstLocation]})${anyArmorStopped ? ", бронежилет частично погасил удар" : ""}` });
+      }
+    } else if (burstHits === 0) {
       logEntries.push({ kind: "combat", text: `${prefix}: ${w.blast ? "разрыв рядом с целью" : "промах"}, цель подавлена` });
-      shots.push(shot);
-      continue;
-    }
-
-    if (armor) {
-      const shotRng = typeof rng.fork === "function"
-        ? rng.fork(`av|${attackerUnit.id ?? "atk"}|${targetUnit.id ?? "tgt"}|${context.turn ?? 0}|${sh.soldier?.id ?? sh.weaponId}|${shots.length}`)
-        : rng;
-      const hullHeading = resolveVehicleHullHeading(targetUnit, context);
-      const targetHeadingDeg = hullHeading.headingDeg;
-      const weaponSpec = { weaponId: sh.weaponId, ...w };
-      const avRes = resolveAntiVehicleEngagementShot({
-        attackerUnit,
-        shooter: sh.soldier ?? attackerUnit,
-        attackerPos: shooterPos(sh.soldier, sh.unit),
-        targetUnit,
-        targetPos: unitAnchor(targetUnit),
-        targetHeadingDeg,
-        weaponSpec,
-        ammoType: context.ammoType ?? null,
-        rangeM: dist,
-        hitRollPassed: true,
-        nearbyUnits: context.nearbyUnits ?? [],
-        weather: context.weather ?? null,
-        rng: shotRng,
-        onSpawnSmoke: context.onSpawnSmoke ?? null,
+    } else {
+      const hitTarget = [targetUnit, curTargetUnit, ...retargetPool].filter(Boolean).flatMap((u) => u.soldiers || []).find((s) => s && s.id === firstVictimId) || lastVictim || firstEntry.soldier;
+      const vName = hitTarget ? (hitTarget.fullName || hitTarget.name || hitTarget.id) : firstVictimId;
+      logEntries.push({
+        kind: "combat",
+        text: `${prefix}: попадание в ${vName} — ${SEV_RU[firstSeverity]} ранение (${LOC_RU[firstLocation]})${anyArmorStopped ? ", бронежилет частично погасил удар" : ""}`,
       });
-
-      // Legacy shot fields (совместимость с журналом, реплеем и UI)
-      shot.armorMm = avRes.armorMm;
-      shot.penetrationMm = avRes.penetrationMm;
-      shot.penetrated = avRes.penetrated;
-      shot.vehicleDamage = avRes.vehicleDamage;
-      shot.vehicleIntegrity = avRes.vehicleIntegrity;
-      shot.result = avRes.result;
-      // Расширенные поля баллистики техники
-      shot.intercepted = avRes.intercepted;
-      shot.defenseResult = avRes.defenseResult;
-      shot.ballisticResult = avRes.ballisticResult;
-      shot.vehicleHit = avRes.hitResult;
-      shot.aspect = avRes.aspect;
-      shot.obliquityDeg = avRes.obliquityDeg;
-      shot.effectiveArmorMm = avRes.effectiveArmorMm;
-      shot.eraBonusMm = avRes.eraBonusMm;
-      shot.hullPenetrated = avRes.hullPenetrated;
-      shot.ignited = avRes.ignited;
-      shot.missionKill = avRes.missionKill;
-      shot.crewCasualties = avRes.crewCasualties;
-      shot.strayHits = avRes.strayHits;
-      shot.targetHeadingDeg = targetHeadingDeg;
-      shot.targetHeadingSource = hullHeading.source;
-
-      const ASPECT_RU = { front: "лоб", side: "борт", rear: "корма", top: "крыша" };
-      const aspRu = ASPECT_RU[avRes.aspect] ?? avRes.aspect ?? "лоб";
-
-      if (avRes.intercepted) {
-        const sup = w.suppression * 0.5;
-        suppressionAccum += sup;
-        for (const c of pool) addSuppression(c, sup * 0.3 * resistOf(c));
-        logEntries.push({ kind: "combat", text: `${prefix}: перехват/срыв наведения защитой ${armor.labelRu}` });
-        shots.push(shot);
-        continue;
-      }
-
-      if (avRes.result === "dud" || avRes.result === "miss") {
-        const sup = w.suppression * 0.4;
-        suppressionAccum += sup;
-        logEntries.push({ kind: "combat", text: `${prefix}: ${avRes.result === "dud" ? "боеприпас не сработал по " : "промах по "}${armor.labelRu}` });
-        shots.push(shot);
-        continue;
-      }
-
-      hits += 1;
-
-      if (!avRes.hullPenetrated) {
-        const sup = w.suppression + 4;
-        const avgR = pool.length ? pool.reduce((a, c) => a + resistOf(c), 0) / pool.length : 1;
-        suppressionAccum += sup * avgR;
-        for (const c of pool) addSuppression(c, sup * 0.4 * resistOf(c));
-        moraleLossAccum += 2;
-        logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${armor.labelRu} (${aspRu}) — броня не пробита (пробитие ${avRes.penetrationMm} мм против ${Math.round(avRes.armorMm)} мм), экипаж подавлен` });
-        shots.push(shot);
-        continue;
-      }
-
-      suppressionAccum += w.suppression + 6;
-      moraleLossAccum += avRes.ignited ? 10 : 5;
-      const killedText = targetUnit.destroyed ? " — техника уничтожена" : (avRes.ignited ? " — пожар" : "");
-      logEntries.push({ kind: "combat", text: `${prefix}: пробитие брони ${armor.labelRu} (${aspRu}, пробитие ${avRes.penetrationMm} мм против ${Math.round(avRes.armorMm)} мм), повреждение ${avRes.vehicleDamage}%, целостность ${avRes.vehicleIntegrity}%${killedText}` });
-
-      const crewList = Array.isArray(avRes.crewCasualties) ? avRes.crewCasualties : [];
-      const soldiersById = new Map((targetUnit.soldiers || []).filter(Boolean).map((s) => [s.id, s]));
-      for (const cc of crewList) {
-        const member = soldiersById.get(cc.soldierId) ?? victim;
-        if (!member || isDead(member)) continue;
-        const loc = LOCATIONS.includes(cc.location) ? cc.location : "torso";
-        applyWound(member, cc.severity, loc, "shrapnel");
-        addSuppression(member, 20 * resistOf(member));
-        addMoraleLoss(member, 8);
-        if (!shot.victimId) {
-          shot.victimId = member.id;
-          shot.severity = cc.severity;
-        }
-        casualties.push({ shooterId: shot.shooterId, victimId: member.id, victimName: member.fullName || member.name || member.id, severity: cc.severity, location: loc, crew: true });
-        logEntries.push({ kind: "medical", text: `${tag}Экипаж ${armor.labelRu}: ${soldierName(member)} — ${SEV_RU[cc.severity]} ранение (${LOC_RU[loc]}), помощь не оказана` });
-      }
-      shots.push(shot);
-      continue;
     }
-
-    hits += 1;
-
-    if (!victim) { shots.push(shot); continue; }
-
-    const bodyArmorMm = typeof victim.armorMm === "number" ? victim.armorMm : (victim.equipment?.armor ? 4 : 0);
-    const stopped = w.kind === "small_arms" && bodyArmorMm > (w.penetrationMm ?? 0) && rng.next() < 0.5;
-    const severity = rollSeverity(rng, w, stopped, sevMul);
-    const location = LOCATIONS[Math.floor(rng.next() * LOCATIONS.length) % LOCATIONS.length];
-    applyWound(victim, severity, location, w.blast ? "shrapnel" : "gunshot");
-    addSuppression(victim, (15 + w.suppression) * coverMul * resistOf(victim));
-    addMoraleLoss(victim, (severity === "severe" ? 12 : severity === "moderate" ? 8 : 5) * coverMul);
-    suppressionAccum += (w.suppression + 6) * coverMul * resistOf(victim);
-    moraleLossAccum += 3 * coverMul;
-    shot.victimId = victim.id;
-    shot.severity = severity;
-    shot.location = location;
-    shot.result = stopped ? "armor_stopped" : "hit";
-    casualties.push({
-      shooterId: shot.shooterId,
-      victimId: victim.id,
-      victimName: victim.fullName || victim.name || victim.id,
-      severity,
-      location,
-      targetCover: coverId,
-    });
-    const vName = victim.fullName || victim.name || victim.id;
-    logEntries.push({
-      kind: "combat",
-      text: `${prefix}: попадание в ${vName} — ${SEV_RU[severity]} ранение (${LOC_RU[location]})${stopped ? ", бронежилет частично погасил удар" : ""}`,
-    });
     shots.push(shot);
   }
 
@@ -1416,6 +1897,7 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     fireIntensity: intensity.id,
     firedSoldierIds: firedNow,
     logEntries,
+    ...(debugLogEntries.length ? { debugLogEntries } : {}),
   };
 }
 
@@ -1572,6 +2054,11 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
   const bCtx = { ...context, returnFire: false, rng, fireIntensity: context.defenderFireIntensity ?? context.fireIntensity };
   if (typeof context.defenderMoraleAccuracyMult === "number") bCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
   else delete bCtx.moraleAccuracyMult;
+  if (context.defenderRoeMode !== undefined) bCtx.roeMode = context.defenderRoeMode;
+  else delete bCtx.roeMode;
+  // Ответный огонь перенацеливается только по Known обороняющейся стороны.
+  bCtx.retargetUnits = Array.isArray(context.defenderRetargetUnits) ? context.defenderRetargetUnits : [];
+  aCtx.retargetUnits = Array.isArray(context.retargetUnits) ? context.retargetUnits : [];
   if (context.defenderAllowedShooterIds) delete aCtx.allowedShooterIds;
   if (context.defenderAllowedShooterIds) bCtx.allowedShooterIds = context.defenderAllowedShooterIds;
   // Инициатива первого залпа по циклу OODA — только по явному запросу useOodaInitiative: true.
@@ -1644,6 +2131,8 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
     logEntries,
     summary: { text: summary, attackerShots: attackerVolley.shots.length, returnFireShots: returnFireVolley.shots.length, attackerHits: attackerVolley.hits, returnFireHits: returnFireVolley.hits },
   };
+  const debugEntries = [...(attackerVolley.debugLogEntries || []), ...(returnFireVolley.debugLogEntries || [])];
+  if (debugEntries.length) out.debugLogEntries = debugEntries;
   if (ooda) {
     out.ooda = ooda;
     out.firstShooterId = ooda.firstShooterId;
