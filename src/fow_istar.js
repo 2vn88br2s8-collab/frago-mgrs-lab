@@ -514,6 +514,7 @@ export function smokeTransmittanceAlong(observerPos, targetPos, smokeClouds, opt
 
 function losTerrainFor(observer, target, env) {
   if (typeof env.terrainBetween === "function") return env.terrainBetween(observer, target);
+  if (env.battleTerrain && typeof env.battleTerrain.terrainBetween === "function") return env.battleTerrain.terrainBetween(observer, target);
   if (env.terrain !== undefined) return env.terrain;
   if (typeof env.elevationAt === "function") {
     const a = enOf(unitPos(observer)); const b = enOf(unitPos(target));
