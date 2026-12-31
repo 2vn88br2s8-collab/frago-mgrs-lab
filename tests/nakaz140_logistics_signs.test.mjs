@@ -2,6 +2,8 @@
 import { readFileSync } from "node:fs";
 import { suite, test, assert, assertEqual, summarize } from "./harness.mjs";
 import * as R from "../src/nato_symbol_renderer.js";
+import { createDefaultSandboxSetup, buildSandboxScenario } from "../src/quick_battle.js";
+import { getLogisticsNetwork, SANDBOX_LOGISTICS_DATA } from "../src/sandbox_logistics_network.js";
 
 const CODES = {
   "6.10-002": "battalion_medical_point",
@@ -53,15 +55,159 @@ test("sandbox node kinds and carriers resolve to their codes", () => {
 });
 
 test("items without a sign in the order are not substituted", () => {
-  for (const kind of ["company_medical_post", "food_point", "field_trains"]) {
-    assertEqual(R.resolveNakaz140SupportSign({ kind }), null, kind);
-  }
   for (const role of ["zvrez_company", "armour_company"]) {
     assertEqual(R.resolveNakaz140SupportSign({ kind: role }), null, role);
   }
   let threw = false;
-  try { R.renderNakaz140SupportSvg({ kind: "food_point" }); } catch { threw = true; }
-  assert(threw, "unknown sign throws instead of substituting");
+  try { R.renderNakaz140SupportSvg({ kind: "completely_unknown_item" }); } catch { threw = true; }
+  assert(threw, "unknown sign still throws instead of substituting");
+});
+
+const MISSING = {
+  zvrez: "ЗВРез",
+  zvrez_company: "ЗВРез",
+  zvrez_battalion: "ЗВРез",
+  armour_group: "Бронегруппа",
+  armour_company: "Бронегруппа",
+  armour_battalion: "Бронегруппа",
+};
+
+function assertPlaceholder(svg, label, side, context) {
+  assert(svg.includes('data-symbol-compliance="missing_in_order"'), context + " compliance attr");
+  assert(svg.includes("<title>" + label + "</title>"), context + " label");
+  const group = /<g class="placeholder-label">(.*)<\/g>/.exec(svg);
+  assert(group, context + " text label group");
+  const texts = [...group[1].matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map((m) => m[1]).join(" ");
+  assertEqual(texts, label, context + " visible text");
+  const placeholders = svg.replace(/<text[^>]*>[^<]*<\/text>/g, "");
+  assert(!placeholders.includes('class="glyph'), context + " no sign glyph");
+  assert(!svg.includes("data-order-code"), context + " no order code");
+  assertEqual(count(svg, /<(line|polyline|circle) /g), 0, context + " no glyph primitives");
+  assertEqual(count(svg, /class="frame /g), 1, context + " one plain frame");
+  const ink = side === "rf" ? "#CC1111" : "#0055CC";
+  assert(svg.includes('stroke="' + ink + '"'), context + " side colour frame");
+}
+
+test("items missing from the order render a text placeholder in every entry point", () => {
+  for (const [key, label] of Object.entries(MISSING)) {
+    assertEqual(R.resolveNakaz140SupportSign(key), null, key + " is not an order sign");
+    for (const side of ["zsu", "rf"]) {
+      for (const fn of ["renderUnitSvg", "renderTacticalSymbolSvg", "renderNakaz140SupportSvg", "renderVehicleSvg"]) {
+        const context = fn + " " + key + " " + side;
+        assertPlaceholder(R[fn](key, { side }), label, side, context + " string");
+        const obj = { kind: key, side, unitClass: "infantry", structureRole: "medical" };
+        assertPlaceholder(R[fn](obj), label, side, context + " object");
+        assertEqual(obj.symbolCompliance, "missing_in_order", context + " object compliance");
+      }
+    }
+  }
+  const existing = { unitClass: "zvrez", side: "rf", symbolCompliance: { status: "missing_in_renderer", orderSection: null } };
+  R.renderUnitSvg(existing);
+  assertEqual(existing.symbolCompliance.status, "missing_in_order", "structured compliance");
+  const frozen = Object.freeze({ kind: "armour_group", side: "zsu", symbolCompliance: "missing_in_order" });
+  assertPlaceholder(R.renderTacticalSymbolSvg(frozen), "Бронегруппа", "zsu", "frozen");
+  assertEqual(frozen.symbolCompliance, "missing_in_order");
+  for (const spec of [...Object.values(SANDBOX_LOGISTICS_DATA.symbols.reserves)]) {
+    const svg = R.renderNakaz140SupportSvg(spec, { side: "rf" });
+    assert(svg.includes('data-symbol-compliance="missing_in_order"'), "nested reserve symbol");
+  }
+  const dark = R.renderUnitSvg("zvrez", { side: "rf", symbolTone: "dark_blue" });
+  assert(dark.includes('data-symbol-tone="dark_blue"') && dark.includes("#003A8C"), "dark tone placeholder");
+});
+
+const BY_TYPE_NOTE = "знак за типом, не точна відповідність";
+const BY_TYPE = {
+  company_medical_post: ["6.10-002", "company"],
+  food_point: ["6.8.5-018", null],
+  company_supply_point: ["6.8.3-002", null],
+  field_trains: ["6.8.5-005", "battalion"],
+};
+
+function assertByType(svg, code, echelon, context) {
+  assert(svg.includes('data-order-code="' + code + '"'), context + " order code " + code);
+  assert(svg.includes('data-symbol-compliance="by_type"'), context + " by_type");
+  assert(svg.includes('data-symbol-compliance-note="' + BY_TYPE_NOTE + '"'), context + " compliance note");
+  assert(svg.includes(BY_TYPE_NOTE), context + " note data");
+  assert(!svg.includes("placeholder-label"), context + " not placeholder");
+  if (echelon) {
+    assert(svg.includes('class="echelon echelon-' + echelon + '"'), context + " echelon " + echelon);
+    const eg = svg.split('class="echelon echelon-' + echelon + '"')[1].split("</g>")[0];
+    const xs = new Set([...eg.matchAll(/<line x1="([^"]+)" y1="[^"]+" x2="([^"]+)"/g)].map((m) => m[1]));
+    assertEqual(xs.size, echelon === "company" ? 1 : 2, context + " vertical echelon strokes");
+  }
+}
+
+test("by-type medical and supply nodes render the order's signs and expose compliance", () => {
+  for (const [key, [code, echelon]] of Object.entries(BY_TYPE)) {
+    const resolved = R.resolveNakaz140SupportSign(key);
+    assertEqual(resolved.orderCode, code, key);
+    assertEqual(resolved.symbolCompliance.status, "by_type", key);
+    assertEqual(resolved.symbolCompliance.note, BY_TYPE_NOTE, key);
+    for (const side of ["zsu", "rf"]) {
+      for (const fn of ["renderUnitSvg", "renderTacticalSymbolSvg", "renderNakaz140SupportSvg", "renderVehicleSvg"]) {
+        const context = fn + " " + key + " " + side;
+        assertByType(R[fn](key, { side }), code, echelon, context);
+        const obj = { kind: key, side, symbolSpec: { status: "missing_in_renderer" } };
+        assertByType(R[fn](obj), code, echelon, context + " object");
+        assertEqual(obj.symbolCompliance.status, "by_type", context);
+        assertEqual(obj.symbolCompliance.note, BY_TYPE_NOTE, context);
+      }
+    }
+  }
+  for (const [supplyType, code, frame] of [["food", "6.8.5-018", "pennant"], ["ammo", "6.8.3-002", "pennant"], ["fuel", "6.8.5-019", "pennant"]]) {
+    const svg = R.renderTacticalSymbolSvg({ kind: "supply_point", supplyType, side: "zsu" });
+    assert(svg.includes('data-order-code="' + code + '"'), supplyType);
+    assertEqual(svg.includes("frame-pennant"), supplyType !== "food", supplyType + " frame " + frame);
+  }
+  const food = R.renderTacticalSymbolSvg("food_point", { side: "zsu" });
+  const fg = food.split('class="glyph glyph-unit glyph-n140">')[1].split("</g>")[0];
+  assertEqual(count(fg, /<line /g), 1, "food lower line");
+  assertEqual(count(fg, /<path d="[^"]+ Z"/g), 1, "food closed crescent");
+  assert(!R.renderTacticalSymbolSvg("6.8.5-018").includes('data-symbol-compliance="by_type"'), "direct food storage code is exact");
+  const frozen = Object.freeze({ kind: "field_trains", side: "rf" });
+  assertByType(R.renderUnitSvg(frozen), "6.8.5-005", "battalion", "frozen by-type");
+});
+
+test("default sandbox logistics network renders every node and carrier without throwing", () => {
+  const scenario = buildSandboxScenario(createDefaultSandboxSetup());
+  let total = 0;
+  for (const side of ["zsu", "rf"]) {
+    const net = getLogisticsNetwork(scenario, side, { phase: "deployment" });
+    assert(net.nodes.length > 0, side + " has nodes");
+    assert(net.carriers.length > 0, side + " has carriers");
+    const nodes = net.nodes.map((o) => ["node", o]);
+    const carriers = net.carriers.map((o) => ["carrier", o]);
+    for (const [type, obj] of [...nodes, ...carriers]) {
+      const context = side + " " + type + " " + obj.kind + " " + obj.id;
+      const svg = R.renderTacticalSymbolSvg(obj, { size: 64 });
+      const direct = R.renderNakaz140SupportSvg(obj, { size: 64 });
+      for (const out of [svg, direct]) {
+        assert(typeof out === "string" && out.startsWith("<svg"), context + " svg");
+        assert(out.includes('data-affiliation="' + (side === "rf" ? "hostile" : "friendly") + '"'), context + " side");
+      }
+      if (Object.prototype.hasOwnProperty.call(MISSING, obj.kind)) {
+        assertPlaceholder(svg, MISSING[obj.kind], side, context);
+        assertEqual(obj.symbolCompliance, "missing_in_order", context + " object compliance");
+      } else if (Object.prototype.hasOwnProperty.call(BY_TYPE, obj.kind)) {
+        assertByType(svg, BY_TYPE[obj.kind][0], BY_TYPE[obj.kind][1], context);
+        assertByType(direct, BY_TYPE[obj.kind][0], BY_TYPE[obj.kind][1], context);
+        assertEqual(R.resolveNakaz140SupportSign(obj).symbolCompliance.status, "by_type", context);
+      } else if (obj.symbol && obj.symbol.orderEntryId) {
+        assert(svg.includes('data-order-code="' + obj.symbol.orderEntryId + '"'), context + " order sign");
+      } else if (obj.kind === "platoon_position") {
+        assert(svg.includes('data-unit-class="mechanized"'), context + " member unit sign");
+      } else if (obj.kind === "company_vehicle") {
+        assert(svg.includes("frame-circle"), context + " vehicle sign");
+      }
+      total += 1;
+    }
+    console.log("network " + side + ": " + net.nodes.length + " nodes, " + net.carriers.length + " carriers rendered");
+    for (const [kind, symbol] of Object.entries(SANDBOX_LOGISTICS_DATA.symbols.reserves)) {
+      const reserve = { kind, side, symbol: structuredClone(symbol) };
+      assertPlaceholder(R.renderTacticalSymbolSvg(reserve), MISSING[kind], side, side + " reserve " + kind);
+    }
+  }
+  assert(total > 0);
 });
 
 test("medical units use the quartered medical frame, not infantry diagonals", () => {
