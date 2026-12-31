@@ -243,6 +243,7 @@ function attachDamageMetadata(ds, meta) {
 function syncUnitWithDamageState(unit, ds) {
   if (!unit || !ds) return;
   const hp = Math.round(clamp(ds.hullHp, 0, 100));
+  if (Array.isArray(ds.crew)) ds.crew = ds.crew.map((m) => (m && typeof m === "object" ? (m.id ?? null) : m));
   unit.damageState = ds;
   unit.integrity = hp;
   unit.destroyed = Boolean(ds.destroyed);
@@ -284,9 +285,10 @@ export function ensureVehicleDamageState(unit, ovtProfile = null) {
     const armorMm = isNum(unit.armorMm) ? unit.armorMm
       : isNum(profile?.armorMm) ? profile.armorMm
         : 30;
-    const crew = Array.isArray(unit.soldiers) ? unit.soldiers
+    const crewSrc = Array.isArray(unit.soldiers) ? unit.soldiers
       : Array.isArray(unit.crew) ? unit.crew
         : undefined;
+    const crew = Array.isArray(crewSrc) ? crewSrc.map((m) => (m && typeof m === "object" ? (m.id ?? null) : m)) : undefined;
     ds = createVehicleDamageState({
       id: unit.id ?? null,
       name: unit.name ?? profile?.labelRu ?? "машина",
