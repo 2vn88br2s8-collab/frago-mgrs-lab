@@ -914,6 +914,8 @@ export function resolveSquadVolley(attackerUnit, targetUnit, context = {}) {
   const result = resolveOneWayVolley(attackerUnit, targetUnit, context);
   if (!context.returnFire) return result;
   const retCtx = { ...context, returnFire: false };
+  if (typeof context.defenderMoraleAccuracyMult === "number") retCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
+  else delete retCtx.moraleAccuracyMult;
   if (context.rng) retCtx.rng = context.rng;
   else retCtx.rng = createRng(`${context.seed ?? 1337}:return`);
   const ret = resolveOneWayVolley(targetUnit, attackerUnit, retCtx, { returnFire: true });
@@ -1017,7 +1019,8 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
 
     const victimStance = victim ? stanceOf(victim, targetUnit) : "mounted";
     const shooterTraining = soldierTrainingModifiers(sh.soldier);
-    const pHit = clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult, 0.01, 0.95);
+    const moraleModMult = typeof context?.moraleAccuracyMult === "number" && context.moraleAccuracyMult >= 0 ? context.moraleAccuracyMult : 1;
+    const pHit = clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult * moraleModMult, 0.01, 0.95);
     const hit = rng.next() < pHit;
     const preparedMul = preparedDefenseSuppressionFactor(victim, targetUnit, armor ? null : coverProfile, w);
     const coverMul = (coverProfile ? coverProfile.suppression : 1) * preparedMul * intensity.suppressionFactor;
@@ -1343,6 +1346,8 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
   const rng = context.rng || createRng(context.seed ?? 1337);
   const aCtx = { ...context, returnFire: false, rng, fireIntensity: context.attackerFireIntensity ?? context.fireIntensity };
   const bCtx = { ...context, returnFire: false, rng, fireIntensity: context.defenderFireIntensity ?? context.fireIntensity };
+  if (typeof context.defenderMoraleAccuracyMult === "number") bCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
+  else delete bCtx.moraleAccuracyMult;
   if (context.defenderAllowedShooterIds) delete aCtx.allowedShooterIds;
   if (context.defenderAllowedShooterIds) bCtx.allowedShooterIds = context.defenderAllowedShooterIds;
   // Инициатива первого залпа по циклу OODA — только по явному запросу useOodaInitiative: true.
