@@ -630,3 +630,457 @@ export function createAutosaveScheduler({
     },
   };
 }
+
+
+// ---------------------------------------------------------------------------
+// Автосохранение в IndexedDB. Онлайн-данные (рельеф, дороги, подложка) в сохранения
+// не пишутся: остаётся только state.terrainRequest (параметры запроса и хэши).
+// ---------------------------------------------------------------------------
+
+export const AUTOSAVE_POINTER_FORMAT = "frago-autosave-pointer-v1";
+export const AUTOSAVE_RECORD_FORMAT = "frago-autosave-idb-v1";
+const AUTOSAVE_STORES = Object.freeze({ current: "current" });
+const AUTOSAVE_CURRENT_KEY = "autosave";
+
+function fnv1a(str, seed) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+/** Детерминированный 64-битный хэш строки (два FNV-1a с разными начальными значениями). */
+export function stableHash64(str) {
+  const s = String(str);
+  return fnv1a(s, 0x811c9dc5).toString(16).padStart(8, "0") + fnv1a(s, 0x811c9dc5 ^ 0x5bd1e995).toString(16).padStart(8, "0");
+}
+
+function utf8Bytes(str) {
+  return new TextEncoder().encode(String(str)).length;
+}
+
+function isDelMarker(v) {
+  return Boolean(v && typeof v === "object" && v[TYPE_KEY] === "Del");
+}
+
+function unwrapReplace(v) {
+  return v && typeof v === "object" && v[TYPE_KEY] === "Replace" ? v.v : v;
+}
+
+/** Полный снимок рельефа боя (а не частичная дельта и не метка удаления). */
+function fullTerrainSnapshot(v) {
+  const t = unwrapReplace(v);
+  if (!t || typeof t !== "object" || isDelMarker(t)) return null;
+  return t.format || t.relief || t.roads ? t : null;
+}
+
+/**
+ * Параметры запроса онлайн-данных боя и хэши содержимого, без самих данных.
+ * Существующий state.terrainRequest (если движок его ведёт) сохраняется, из него
+ * удаляются поля с данными, недостающие хэши дописываются.
+ */
+export function terrainRequestFromSnapshot(snapshot, existing = null) {
+  const snap = snapshot && typeof snapshot === "object" ? snapshot : null;
+  const base = existing && typeof existing === "object" && !Array.isArray(existing) ? { ...existing } : {};
+  for (const k of ["relief", "roads", "grid", "roadSegments", "compactRoads", "elevations", "elevationsInt16B64", "tiles", "basemap"]) {
+    if (k in base && base[k] && typeof base[k] === "object") {
+      const v = base[k];
+      if (k === "relief" || k === "roads") {
+        if (base[k + "Source"] === undefined && typeof v.source === "string") base[k + "Source"] = v.source;
+      }
+      delete base[k];
+    }
+  }
+  if (!snap) return Object.keys(base).length ? base : null;
+  const relief = snap.relief && typeof snap.relief === "object" ? snap.relief : {};
+  const roads = snap.roads && typeof snap.roads === "object" ? snap.roads : {};
+  const out = {
+    ...base,
+    bbox: base.bbox ?? snap.bbox ?? null,
+    resolutionM: base.resolutionM ?? snap.resolutionM ?? null,
+    cols: base.cols ?? snap.cols ?? null,
+    rows: base.rows ?? snap.rows ?? null,
+    layers: base.layers ?? ["relief", "roads"],
+    reliefProviderId: base.reliefProviderId ?? relief.providerId ?? null,
+    reliefProviderVersion: base.reliefProviderVersion ?? relief.providerVersion ?? null,
+    roadsProviderId: base.roadsProviderId ?? roads.providerId ?? null,
+    reliefHash: base.reliefHash ?? stableHash64(JSON.stringify([snap.bbox, snap.cols, snap.rows, snap.resolutionM, relief])),
+    roadsHash: base.roadsHash ?? stableHash64(JSON.stringify(roads)),
+  };
+  return out;
+}
+
+function stripRoadsFromEnv(holder, hadBattleTerrain) {
+  const envRaw = holder.maneuverEnv;
+  if (!envRaw || typeof envRaw !== "object") return;
+  const env = unwrapReplace(envRaw);
+  if (!env || typeof env !== "object") return;
+  if ((env.battleTerrainRoads === true || hadBattleTerrain) && Object.prototype.hasOwnProperty.call(env, "roadSegments") && !isDelMarker(env.roadSegments)) {
+    delete env.roadSegments;
+  }
+}
+
+/**
+ * Убирает онлайн-данные из JSON сохранения (история ходов или запись боя):
+ * state.terrainSnapshot и копию дорог боя в maneuverEnv.roadSegments. В базовое состояние
+ * записывается state.terrainRequest. Возвращает новую строку JSON.
+ */
+export function stripOnlineTerrainFromSaveJson(json) {
+  const payload = JSON.parse(json);
+  let found = null;
+  let hadBattleTerrain = false;
+  const holders = [];
+  const collect = (holder) => {
+    if (!holder || typeof holder !== "object") return;
+    holders.push(holder);
+    const t = fullTerrainSnapshot(holder.terrainSnapshot);
+    if (t && !found) found = t;
+    const env = unwrapReplace(holder.maneuverEnv);
+    if (env && typeof env === "object" && env.battleTerrainRoads === true) hadBattleTerrain = true;
+  };
+  if (Array.isArray(payload?.snapshots)) {
+    for (const snap of payload.snapshots) {
+      if (!snap || typeof snap !== "object") continue;
+      if (snap.state !== undefined) collect(snap.state);
+      if (snap.delta !== undefined) collect(snap.delta);
+      if (snap.state === undefined && snap.delta === undefined) collect(snap);
+    }
+  } else {
+    collect(payload);
+  }
+  if (!found && !hadBattleTerrain) return json;
+  for (const holder of holders) {
+    if (Object.prototype.hasOwnProperty.call(holder, "terrainSnapshot") && !isDelMarker(holder.terrainSnapshot)) {
+      delete holder.terrainSnapshot;
+    }
+    stripRoadsFromEnv(holder, hadBattleTerrain || Boolean(found));
+  }
+  const first = holders[0];
+  if (first && found && !(first.terrainRequest && typeof first.terrainRequest === "object")) {
+    first.terrainRequest = terrainRequestFromSnapshot(found, null);
+  } else if (first && first.terrainRequest) {
+    first.terrainRequest = terrainRequestFromSnapshot(found, first.terrainRequest);
+  }
+  return JSON.stringify(payload);
+}
+
+/** Копия состояния без онлайн-данных (для ручного сохранения через историю ходов). */
+export function stripOnlineTerrainFromState(state) {
+  if (!state || typeof state !== "object") return state;
+  const had = Boolean(fullTerrainSnapshot(state.terrainSnapshot)) || state.maneuverEnv?.battleTerrainRoads === true;
+  if (!had && !state.terrainRequest) return state;
+  const out = { ...state };
+  const snap = fullTerrainSnapshot(state.terrainSnapshot);
+  if (snap) out.terrainRequest = terrainRequestFromSnapshot(snap, state.terrainRequest || null);
+  delete out.terrainSnapshot;
+  if (state.maneuverEnv && typeof state.maneuverEnv === "object" && state.maneuverEnv.battleTerrainRoads === true && state.maneuverEnv.roadSegments) {
+    out.maneuverEnv = { ...state.maneuverEnv };
+    delete out.maneuverEnv.roadSegments;
+  }
+  return out;
+}
+
+/**
+ * Представление истории ходов без онлайн-данных для «Сохранить бой».
+ * Исходное хранилище не меняется; снимки разворачиваются в полные состояния.
+ */
+export function historyStoreWithoutOnlineTerrain(store, reconstruct) {
+  if (!store || !Array.isArray(store.snapshots)) return store;
+  const snapshots = store.snapshots.map((snap, idx) => {
+    const st = typeof reconstruct === "function" ? reconstruct(store, snap.turn) : snap.state;
+    return {
+      turn: snap.turn,
+      simTime: snap.simTime,
+      zsuReady: snap.zsuReady,
+      rfReady: snap.rfReady,
+      summary: snap.summary,
+      eventsCount: snap.eventsCount,
+      recordedAt: snap.recordedAt,
+      state: stripOnlineTerrainFromState(st),
+      idx,
+    };
+  });
+  for (const s of snapshots) delete s.idx;
+  return { schemaVersion: store.schemaVersion, meta: store.meta, currentTurn: store.currentTurn, snapshots };
+}
+
+function requestToPromise(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB request failed"));
+  });
+}
+
+function openAutosaveDb(idb, dbName, dbVersion) {
+  return new Promise((resolve, reject) => {
+    let req;
+    try {
+      req = idb.open(dbName, dbVersion);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      for (const name of Object.values(AUTOSAVE_STORES)) {
+        if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+    req.onblocked = () => reject(new Error("IndexedDB blocked"));
+  });
+}
+
+function idbTx(db, storeNames, mode, fn) {
+  return new Promise((resolve, reject) => {
+    let tx;
+    try {
+      tx = db.transaction(storeNames, mode);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const stores = {};
+    for (const n of storeNames) stores[n] = tx.objectStore(n);
+    let result;
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
+    try {
+      result = fn(stores);
+      if (result && typeof result.then === "function") {
+        result.then((v) => { result = v; }, (err) => { try { tx.abort(); } catch {} reject(err); });
+      }
+    } catch (err) {
+      try { tx.abort(); } catch {}
+      reject(err);
+    }
+  });
+}
+
+export function isStorageQuotaError(err) {
+  if (!err) return false;
+  if (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
+  if (err.code === 22 || err.code === 1014) return true;
+  return /quota|квот/i.test(String(err.message || ""));
+}
+
+export function makeAutosavePointer(battleId, savedAt) {
+  return JSON.stringify({ format: AUTOSAVE_POINTER_FORMAT, battleId, savedAt });
+}
+
+export function parseAutosavePointer(raw) {
+  if (typeof raw !== "string" || !raw.includes(AUTOSAVE_POINTER_FORMAT)) return null;
+  try {
+    const v = JSON.parse(raw);
+    return v && v.format === AUTOSAVE_POINTER_FORMAT ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Хранилище автосохранения: IndexedDB — основное, fallbackStorage — только для небольших записей.
+ * Все обращения к браузерным хранилищам передаются снаружи.
+ *
+ * fallbackStorage:
+ *  - небольшое автосохранение (<= smallSaveMaxBytes) — полная самодостаточная запись с battleId;
+ *  - большое — только указатель {format, battleId, savedAt} на запись в IndexedDB.
+ * Если запись не удалась, прежнее автосохранение (в том числе другой партии) удаляется.
+ */
+export function createAutosaveStorage({
+  indexedDB = null,
+  fallbackStorage = null,
+  config = {},
+  demCacheIdOf = null,
+} = {}) {
+  const cfg = config && config.autosave ? config.autosave : config || {};
+  const dbName = cfg.dbName || "frago_mgrs_autosave_v1";
+  const dbVersion = Number(cfg.dbVersion) || 1;
+  const threshold = Number.isFinite(cfg.smallSaveMaxBytes) ? cfg.smallSaveMaxBytes : 1500000;
+  const quotaMessageRu = cfg.quotaMessageRu || "Автосохранение не удалось: недостаточно места в хранилище браузера";
+  const failedMessageRu = cfg.failedMessageRu || "Автосохранение не удалось: хранилище браузера недоступно";
+  let dbPromise = null;
+  let writeChain = Promise.resolve();
+  let seq = 0;
+
+  const db = () => {
+    if (!indexedDB || typeof indexedDB.open !== "function") return Promise.resolve(null);
+    if (!dbPromise) {
+      dbPromise = openAutosaveDb(indexedDB, dbName, dbVersion).catch(() => null);
+    }
+    return dbPromise;
+  };
+
+  const lsGet = () => {
+    try { return fallbackStorage && typeof fallbackStorage.getItem === "function" ? fallbackStorage.getItem(cfg.storageKey || "frago_mgrs_save_history_v1") : null; } catch { return null; }
+  };
+  const lsSet = (value) => {
+    if (!fallbackStorage || typeof fallbackStorage.setItem !== "function") return { ok: false, error: null };
+    try {
+      fallbackStorage.setItem(cfg.storageKey || "frago_mgrs_save_history_v1", value);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err };
+    }
+  };
+  const lsRemove = () => {
+    try { if (fallbackStorage && typeof fallbackStorage.removeItem === "function") fallbackStorage.removeItem(cfg.storageKey || "frago_mgrs_save_history_v1"); } catch {}
+  };
+
+  async function idbRead() {
+    const d = await db();
+    if (!d) return { available: false, current: null };
+    const current = await idbTx(d, [AUTOSAVE_STORES.current], "readonly", (s) => requestToPromise(s[AUTOSAVE_STORES.current].get(AUTOSAVE_CURRENT_KEY)));
+    return { available: true, current: current || null };
+  }
+
+  async function idbWrite(record) {
+    const d = await db();
+    if (!d) return { ok: false, unavailable: true };
+    try {
+      await idbTx(d, [AUTOSAVE_STORES.current], "readwrite", (s) => {
+        s[AUTOSAVE_STORES.current].put(record, AUTOSAVE_CURRENT_KEY);
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err, quota: isStorageQuotaError(err) };
+    }
+  }
+
+  async function idbClearCurrent() {
+    const d = await db();
+    if (!d) return;
+    try {
+      await idbTx(d, [AUTOSAVE_STORES.current], "readwrite", (s) => s[AUTOSAVE_STORES.current].delete(AUTOSAVE_CURRENT_KEY));
+    } catch {}
+  }
+
+  async function clearAll() {
+    lsRemove();
+    await idbClearCurrent();
+  }
+
+  async function writeNow({ json, battleId }) {
+    const savedAt = ++seq;
+    json = stripOnlineTerrainFromSaveJson(json);
+    const bytes = utf8Bytes(json);
+    const record = {
+      format: AUTOSAVE_RECORD_FORMAT,
+      battleId,
+      savedAt,
+      json,
+      bytes,
+    };
+    // Пока идёт запись, прежний указатель не должен вести на запись другой партии.
+    const prevRaw = lsGet();
+    const prevPointer = parseAutosavePointer(prevRaw);
+    if (prevPointer && prevPointer.battleId !== battleId) lsRemove();
+
+    const idbRes = await idbWrite(record);
+    const small = utf8Bytes(json) <= threshold;
+    let lsOk = false;
+    if (small) {
+      const wrapped = JSON.stringify({ format: AUTOSAVE_RECORD_FORMAT, battleId, savedAt, json });
+      const r = lsSet(wrapped);
+      lsOk = r.ok;
+      if (!r.ok && !idbRes.ok) {
+        await clearAll();
+        return { ok: false, quota: isStorageQuotaError(r.error), messageRu: isStorageQuotaError(r.error) ? quotaMessageRu : failedMessageRu, error: r.error };
+      }
+      if (!r.ok && idbRes.ok) lsSet(makeAutosavePointer(battleId, savedAt));
+    } else if (idbRes.ok) {
+      lsSet(makeAutosavePointer(battleId, savedAt));
+    }
+    if (idbRes.ok || lsOk) {
+      if (!idbRes.ok && lsOk) {
+        // IndexedDB недоступна: небольшое автосохранение лежит в fallbackStorage.
+      }
+      if (!small && idbRes.ok) {
+        const check = lsGet();
+        const p = parseAutosavePointer(check);
+        if (!p || p.battleId !== battleId) lsRemove();
+      }
+      return { ok: true, backend: idbRes.ok ? "indexedDB" : "fallbackStorage", bytes, battleId };
+    }
+    await clearAll();
+    const quota = Boolean(idbRes.quota);
+    return { ok: false, quota, messageRu: quota ? quotaMessageRu : failedMessageRu, error: idbRes.error || null };
+  }
+
+  async function readNow({ expectedBattleId = null } = {}) {
+    const raw = lsGet();
+    const pointer = parseAutosavePointer(raw);
+    let lsRecord = null;
+    if (!pointer && typeof raw === "string" && raw) {
+      try {
+        const v = JSON.parse(raw);
+        if (v && v.format === AUTOSAVE_RECORD_FORMAT && typeof v.json === "string") lsRecord = v;
+        else if (v && typeof v === "object") lsRecord = { legacy: true, json: raw, battleId: null };
+      } catch {
+        lsRecord = null;
+      }
+    }
+    let idb = { available: false, current: null };
+    try { idb = await idbRead(); } catch { idb = { available: false, current: null }; }
+
+    let chosen = null;
+    let source = null;
+    if (pointer) {
+      // Указатель: действительно только если запись IndexedDB принадлежит той же партии.
+      if (idb.current && idb.current.battleId === pointer.battleId) {
+        chosen = idb.current;
+        source = "indexedDB";
+      } else {
+        return { ok: false, empty: !idb.current, stale: Boolean(idb.current), source: "indexedDB", json: null };
+      }
+    } else if (lsRecord && !lsRecord.legacy) {
+      // Небольшое автосохранение: fallbackStorage записан последним и самодостаточен.
+      chosen = lsRecord;
+      source = "fallbackStorage";
+    } else if (lsRecord && lsRecord.legacy) {
+      chosen = lsRecord;
+      source = "fallbackStorage";
+    } else if (idb.current) {
+      chosen = idb.current;
+      source = "indexedDB";
+    }
+    if (!chosen) return { ok: false, empty: true, json: null };
+
+    if (expectedBattleId !== null && chosen.battleId !== null && chosen.battleId !== undefined && chosen.battleId !== expectedBattleId) {
+      return { ok: false, stale: true, json: null, battleId: chosen.battleId };
+    }
+    // Старые автосохранения могли содержать онлайн-данные: при чтении они тоже убираются.
+    const json = stripOnlineTerrainFromSaveJson(chosen.json);
+    return { ok: true, json, battleId: chosen.battleId ?? null, source, legacy: Boolean(chosen.legacy) };
+  }
+
+  return {
+    /** Ставит запись в очередь; возвращает Promise результата. */
+    write(args) {
+      const run = () => writeNow(args).catch(async (err) => {
+        await clearAll();
+        return { ok: false, quota: isStorageQuotaError(err), messageRu: isStorageQuotaError(err) ? quotaMessageRu : failedMessageRu, error: err };
+      });
+      const p = writeChain.then(run, run);
+      writeChain = p.then(() => undefined, () => undefined);
+      return p;
+    },
+    read(opts) {
+      return writeChain.then(() => readNow(opts || {}), () => readNow(opts || {}));
+    },
+    clear() {
+      const p = writeChain.then(clearAll, clearAll);
+      writeChain = p.then(() => undefined, () => undefined);
+      return p;
+    },
+    /** Есть ли в fallbackStorage указатель на IndexedDB (тогда синхронное восстановление невозможно). */
+    localPointer() {
+      return parseAutosavePointer(lsGet());
+    },
+    messages: { quotaMessageRu, failedMessageRu },
+  };
+}
