@@ -97,3 +97,77 @@ test("a vehicle fire is stepped and logged once per turn", () => {
   assert.equal(vf.length, 1, "vehicle fire result must be recorded once");
   assert.equal(u.vehicle.damageState, u.damageState, "both references stay on one damage state");
 });
+
+test("a soldier who escapes wounded and later dies of the wound keeps a death cause", () => {
+  const st = burningState(5, { intensity: 85, hullHp: 5 });
+  TE.resolveTurn(st);
+  const s = st.units[0].soldiers.find((x) => x.id.endsWith("sq1_2"));
+  assert.equal(s.alive, false);
+  assert.equal(s.dismounted, true, "seed 5 soldier escaped the vehicle wounded");
+  assert.ok(s.deathCause, "later death in the same turn must keep a cause, got " + s.deathCause);
+  assert.equal(s.deathCause, "hemorrhagic_shock");
+  const wound = (s.statuses?.wounds || []).find((w) => w.cause === "vehicle_fire");
+  assert.ok(wound, "the wound that led to death keeps cause vehicle_fire");
+});
+
+function mountState() {
+  const far = offsetMeters(ANCHOR, 0, 6000);
+  return TE.createGameState({
+    seed: 7,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "z1", side: "zsu", position: { ...ANCHOR }, vehicleProfileId: "btr80", soldiers: squad("zsu", ANCHOR, 11) },
+      { id: "r1", name: "r1", side: "rf", position: { lat: far.lat, lon: far.lon }, soldiers: squad("rf", far, 12) },
+    ],
+  });
+}
+
+const CREW = new Set(["driver_mechanic", "gunner_operator", "vehicle_commander_bmp", "vehicle_commander_btr", "btr_driver"]);
+
+test("defend and dig-in dismount infantry and leave the crew mounted", () => {
+  const st = mountState();
+  const u = st.units[0];
+  const res = TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+  assert.equal(res.ok, true, res.error);
+  for (const s of u.soldiers) {
+    if (CREW.has(s.billetId)) assert.equal(s.mounted, true, s.billetId + " stays mounted");
+    else assert.equal(s.dismounted, true, s.billetId + " dismounts on defend");
+  }
+  const st2 = mountState();
+  const dug = TE.setUnitOrder(st2, "z1", { type: "dig_in", digIn: true });
+  assert.equal(dug.ok, true, dug.error);
+  for (const s of st2.units[0].soldiers) {
+    if (CREW.has(s.billetId)) assert.equal(s.mounted, true, s.billetId + " stays mounted on dig-in");
+    else assert.equal(s.dismounted, true, s.billetId + " dismounts on dig-in");
+  }
+});
+
+test("a march order mounts the squad again", () => {
+  const st = mountState();
+  TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+  const dest = offsetMeters(ANCHOR, 80, 0);
+  const moved = TE.setUnitRoute(st, "z1", [dest]);
+  assert.equal(moved.ok, true, moved.error);
+  for (const s of st.units[0].soldiers) {
+    assert.equal(s.mounted, true, s.billetId + " is mounted after march");
+    assert.equal(s.dismounted, false);
+  }
+});
+
+test("vehicle fire spares infantry dismounted by a defend order", () => {
+  const st = mountState();
+  TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+  const u = st.units[0];
+  u.holdFire = true;
+  st.units[1].holdFire = true;
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 1, fire: { active: true, intensity: 90 } });
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", damageState: ds };
+  TE.resolveTurn(st);
+  for (const s of u.soldiers) {
+    if (CREW.has(s.billetId)) continue;
+    const burned = (s.statuses?.wounds || []).some((w) => w.cause === "vehicle_fire");
+    assert.equal(burned, false, s.billetId + " was dismounted and must not be burned");
+    assert.notEqual(s.deathCause, "vehicle_fire", s.billetId + " was dismounted and must not die in the vehicle fire");
+  }
+});

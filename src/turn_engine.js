@@ -736,6 +736,7 @@ export function createGameState(options = {}) {
   };
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
   state.units = rawUnits.map((u) => initUnit(u, state));
+  applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
   state.events = [];
   state.casevac = createDefaultCasevac(state);
@@ -1272,6 +1273,7 @@ export function setUnitOrder(state, unitId, order, options = {}) {
     // recomputeEta сам перепланирует остаток, если route.maneuverMode отличается от нового режима.
     recomputeEta(state, u);
   }
+  syncMountIntent(u, o);
   addLog(state, "command", {
     unitId: u.id, side: u.side, category: "приказ",
     text: (u.name ?? u.id) + ": приказ принят — режим «" + modeOf(u).labelRu + "»" + (u.tacticalAction ? ", действие «" + u.tacticalAction + "»" : "") + (o.halt ? ", остановка" : "") + ".",
@@ -1428,6 +1430,7 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
   const mr = built.route;
   u.route = makeUnitRouteObject(state, u, wps, mr, null, marchRx);
   recomputeEta(state, u);
+  syncMountIntent(u, { type: "march" });
   addLog(state, "command", {
     unitId: u.id, side: u.side, category: "маршрут",
     text: (u.name ?? u.id) + ": маршрут задан — " + Math.round(u.route.totalM) + " м до " + wps[wps.length - 1].mgrs + ", режим «" + modeOf(u).labelRu + "», ETA ≈ " + u.etaMin + " мин (" + u.etaTurns + " ход.).",
@@ -2166,6 +2169,80 @@ function breakEmconAfterCombat(state, sink) {
  * Если признаков нет, подразделение на технике считается находящимся в машине,
  * пока unit.dismounted !== true — то же правило, что у инженерных мин.
  */
+
+/** Экипаж машины по должности (billetId): механик-водитель, наводчик-оператор, командир машины. */
+const VEHICLE_CREW_BILLETS = new Set([
+  "driver_mechanic", "gunner_operator", "vehicle_commander_bmp", "vehicle_commander_btr", "btr_driver",
+]);
+
+function isVehicleCrewSoldier(s) {
+  const id = String(s?.billetId ?? s?.role ?? s?.crewRole ?? "");
+  return VEHICLE_CREW_BILLETS.has(id);
+}
+
+function unitHasVehicleForMount(u) {
+  return Boolean(vehicleProfileOf(u) || (u?.vehicle && u.vehicle !== u));
+}
+
+function setSoldierMountedFlag(s, mounted) {
+  s.mounted = mounted;
+  s.dismounted = !mounted;
+  s.inVehicle = mounted;
+}
+
+/**
+ * dismount: пехота спешивается, экипаж остаётся в машине.
+ * mount: все живые бойцы подразделения на технике считаются в машине.
+ */
+function applyMountIntent(u, intent) {
+  if (!u || !unitHasVehicleForMount(u)) return;
+  for (const s of u.soldiers || []) {
+    if (!s || soldierDead(s)) continue;
+    if (intent === "dismount") setSoldierMountedFlag(s, isVehicleCrewSoldier(s));
+    else if (intent === "mount") setSoldierMountedFlag(s, true);
+  }
+  u.mountIntent = intent;
+}
+
+const DISMOUNT_ACTIONS = new Set(["defend", "assault", "attack", "ambush", "block", "dig_in", "attack_by_fire", "support_by_fire", "suppress"]);
+
+function mountIntentOf(u, payload = null) {
+  const p = payload && typeof payload === "object" ? payload : null;
+  if (p && (p.dismount === true || p.type === "dismount" || p.action === "dismount")) return "dismount";
+  if (p && (p.mount === true || p.type === "mount" || p.action === "mount" || p.type === "march")) return "mount";
+  const act = u.tacticalAction;
+  const typ = p?.type ?? p?.tacticalAction ?? p?.action;
+  const assaulting = act === "assault" || act === "attack" || typ === "assault" || typ === "attack";
+  if (assaulting) return "dismount";
+  if (p && p.type === "move" && Array.isArray(p.waypoints) && p.waypoints.length) return "mount";
+  if (u.dugIn === true || u.posture === "dug_in") return "dismount";
+  if (DISMOUNT_ACTIONS.has(typ) || p?.digIn === true) return "dismount";
+  if (u.route) return "mount";
+  if (DISMOUNT_ACTIONS.has(act)) return "dismount";
+  if (u.lastSopAction === "dig_in" && !u.route) return "dismount";
+  if (u.route) return "mount";
+  return null;
+}
+
+function syncMountIntent(u, payload = null) {
+  const intent = mountIntentOf(u, payload);
+  if (!intent || u.mountIntent === intent) return;
+  applyMountIntent(u, intent);
+}
+
+/** Начальная посадка: оборона/засада в плане MDMP или уже окопавшееся подразделение — пехота спешена. */
+function applyInitialMountPosture(state, options = {}) {
+  const plans = options?.mdmpConfig?.plans ?? null;
+  for (const u of state.units || []) {
+    if (!u) continue;
+    const side = sideGroup(u.side);
+    const posture = plans?.[side]?.posture ?? u.scenarioPosture ?? null;
+    const defensive = u.dugIn === true || u.posture === "dug_in" || u.tacticalAction === "defend"
+      || posture === "defend" || posture === "ambush";
+    if (defensive) applyMountIntent(u, "dismount");
+  }
+}
+
 function soldierMountedInVehicle(s, unit) {
   if (!s) return false;
   if (s.dismounted === true || s.mounted === false || s.inVehicle === false) return false;
@@ -2891,6 +2968,7 @@ function applyQueuedPayload(state, entry, sink) {
     source: "queue",
     orderId: entry.id,
   };
+  syncMountIntent(unit, payload);
   recordAar(state, {
     type: "order_issued",
     side: unit.side,
@@ -3074,6 +3152,7 @@ function phaseOrders(state, sink, options = {}) {
     if (u.haltedBySop && u.route) {
       addLog(state, "orders", { unitId: u.id, side: u.side, category: "SOP", text: (u.name ?? u.id) + ": " + u.haltedBySop + "." }, sink);
     }
+    syncMountIntent(u);
     out.push({
       unitId: u.id,
       maneuverMode: u.maneuverMode,
@@ -4479,6 +4558,12 @@ function phaseTccc(state, sink, options = {}) {
         });
       }
       mirrorTcccFields(s, needs);
+      // Смерть от ухудшения раны в TCCC пишет причину только в таймлайн (casualty.deathCause).
+      // Переносим её на бойца, если своей причины ещё нет.
+      if (soldierDead(s) && !s.deathCause && c.deathCause) {
+        s.deathCause = c.deathCause;
+        if (s.deathTurn == null) s.deathTurn = state.turn;
+      }
     }
 
     // Восстановление усталости на месте и подсчёт личного БК.
