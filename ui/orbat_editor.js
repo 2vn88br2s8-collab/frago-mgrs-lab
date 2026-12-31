@@ -145,6 +145,8 @@ export function openOrbatEditor(options = {}) {
   container.appendChild(root);
 
   let closed = false;
+  let session = 0;
+  let lastRender = null;
   let messageTimer = null;
   const win0 = doc.defaultView;
 
@@ -276,7 +278,7 @@ export function openOrbatEditor(options = {}) {
     const s = state.structure;
     const kind = state.origin?.kind === "custom" || (typeof s.id === "string" && s.id.startsWith("user_")) ? "пользовательский" : "копия встроенного";
     return `<div class="obe-structure-meta" data-obe="structure-meta">
-      <label class="obe-field"><span>Название штата <small class="obe-kind">· ${esc(kind)}${state.dirty ? " · не сохранено" : ""}</small></span><textarea rows="1" data-field="structure.name" data-obe="structure-name">${esc(s.name)}</textarea></label>
+      <label class="obe-field"><span>Название штата <small class="obe-kind">${esc(kind)}${state.dirty ? " · не сохранено" : ""}</small></span><textarea rows="1" data-field="structure.name" data-obe="structure-name">${esc(s.name)}</textarea></label>
       <label class="obe-field"><span>Вариант (подпись)</span><textarea rows="1" data-field="structure.variantLabel" data-obe="structure-variant">${esc(s.variantLabel || "")}</textarea></label>
     </div>`;
   }
@@ -305,34 +307,73 @@ export function openOrbatEditor(options = {}) {
   }
 
   function renderTree() {
+    const key = state.view === "node" ? "node:" + state.selectedId : "tree";
+    const same = lastRender && lastRender.session === session && lastRender.key === key;
+    const newMessage = Boolean(state.message && (!lastRender || lastRender.message !== state.message));
+    const selectors = [".obe-body", ".obe-pane-tree", ".obe-pane-node"];
+    const savedScroll = same ? selectors.map((q) => root.querySelector(q)?.scrollTop || 0) : null;
+    lastRender = { session, key, message: state.message };
     const total = computeRollup(state.structure.root);
     root.innerHTML = `
       ${structureBarHtml()}
-      ${messageHtml()}
       ${tabsHtml()}
       <div class="obe-body">
         <section class="obe-pane obe-pane-tree" data-obe="tree-pane">
+          ${state.view === "tree" ? messageHtml() : ""}
           ${structureMetaHtml()}
           <div class="obe-pane-head"><span class="obe-muted">Подразделений: ${total.nodeCount}</span>
             <button type="button" class="obe-btn" data-act="add-child" data-id="${esc(state.selectedId || state.structure.root.id)}">+ Подчинённое к выбранному</button></div>
           <ul class="obe-tree">${treeLevelHtml(state.structure.root)}</ul>
           ${summaryHtml()}
         </section>
-        <section class="obe-pane obe-pane-node" data-obe="node-pane">${nodeHtml()}</section>
+        <section class="obe-pane obe-pane-node" data-obe="node-pane">${state.view === "node" ? messageHtml() : ""}${nodeHtml()}</section>
       </div>
       ${promptHtml()}`;
     bindFileInput();
+    wrapSelects();
     autosizeName();
+    if (savedScroll) {
+      selectors.forEach((q, i) => {
+        const el = root.querySelector(q);
+        if (el) el.scrollTop = newMessage ? 0 : savedScroll[i];
+      });
+    }
+  }
+
+  function fitTextarea(t) {
+    if (!t || !t.getClientRects().length) return;
+    t.style.height = "auto";
+    const cs = doc.defaultView.getComputedStyle(t);
+    const borders = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    t.style.height = Math.max(44, t.scrollHeight + borders) + "px";
+  }
+
+  // Выбранное значение списка показывается с переносом строк, а сам список остаётся над ним прозрачным.
+  function syncSelect(sel) {
+    const wrap = sel.closest(".obe-select-wrap");
+    if (!wrap) return;
+    const opt = sel.selectedOptions && sel.selectedOptions[0];
+    let text = opt ? opt.textContent.trim() : "";
+    if (sel.dataset.field === "parent") text = text.replace(/^(?:— )+/, "");
+    wrap.querySelector(".obe-select-text").textContent = text;
+  }
+
+  function wrapSelects() {
+    for (const sel of root.querySelectorAll('[data-obe="node-pane"] select')) {
+      const wrap = doc.createElement("span");
+      wrap.className = "obe-select-wrap";
+      const text = doc.createElement("span");
+      text.className = "obe-select-text";
+      text.setAttribute("aria-hidden", "true");
+      sel.parentNode.insertBefore(wrap, sel);
+      wrap.appendChild(text);
+      wrap.appendChild(sel);
+      syncSelect(sel);
+    }
   }
 
   function autosizeName() {
-    const ta = root.querySelector('[data-obe="structure-name"]');
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = Math.max(44, ta.scrollHeight + 2) + "px";
-    for (const t of root.querySelectorAll('textarea[data-role="title"], textarea[data-equipment="name"]')) { t.style.height = "auto"; t.style.height = Math.max(44, t.scrollHeight + 2) + "px"; if (t.scrollHeight > t.clientHeight + 1) t.style.height = (t.scrollHeight + 2) + "px"; }
-    const tv = root.querySelector('[data-obe="structure-variant"]');
-    if (tv) { tv.style.height = "auto"; tv.style.height = Math.max(44, tv.scrollHeight + 2) + "px"; }
+    for (const t of root.querySelectorAll("textarea")) fitTextarea(t);
   }
 
   // ---------------- Свойства узла ----------------
@@ -426,8 +467,8 @@ export function openOrbatEditor(options = {}) {
         <button type="button" class="obe-btn obe-danger-outline" data-act="del-node"${isRoot ? " disabled" : ""}>Удалить</button>
       </div>
       <section class="obe-block"><h3 class="obe-subtitle">Подразделение</h3>
-        <label class="obe-field"><span>Название</span><input type="text" data-field="name" value="${esc(node.name)}" /></label>
-        <label class="obe-field"><span>Краткое название</span><input type="text" data-field="shortName" value="${esc(node.shortName || "")}" /></label>
+        <label class="obe-field"><span>Название</span><textarea rows="1" data-field="name">${esc(node.name)}</textarea></label>
+        <label class="obe-field"><span>Краткое название</span><textarea rows="1" data-field="shortName">${esc(node.shortName || "")}</textarea></label>
         <label class="obe-field"><span>Эшелон</span><select data-field="echelon">${optionsHtml(ORBAT_CATALOG.echelons, node.echelon)}</select></label>
         <label class="obe-field"><span>Роль</span><select data-field="role">${optionsHtml(ORBAT_CATALOG.roles, node.role)}</select></label>
         <div class="obe-grid-2">
@@ -479,6 +520,7 @@ export function openOrbatEditor(options = {}) {
   }
 
   function openStructure(structure, origin) {
+    session += 1;
     state.structure = structure;
     state.origin = origin;
     state.selectedId = structure.root?.id ?? null;
@@ -663,6 +705,7 @@ export function openOrbatEditor(options = {}) {
 
   function onChange(ev) {
     const el = ev.target;
+    if (el.tagName === "SELECT") syncSelect(el);
     const s = state.structure;
     if (!s) return;
     if (el.dataset.field === "structure.name" || el.dataset.field === "structure.variantLabel") {
@@ -738,11 +781,14 @@ export function openOrbatEditor(options = {}) {
 
   function onInput(ev) {
     const el = ev.target;
-    if (el.dataset && (el.dataset.obe === "structure-name" || el.dataset.obe === "structure-variant" || el.dataset.role === "title" || el.dataset.equipment === "name")) {
-      el.style.height = "auto";
-      el.style.height = Math.max(44, el.scrollHeight + 2) + "px";
-    }
+    if (el.tagName === "TEXTAREA") fitTextarea(el);
+    else if (el.tagName === "SELECT") syncSelect(el);
   }
+
+  function onRefit() { if (!closed) autosizeName(); }
+  const styleLink = Array.from(doc.querySelectorAll('link[rel="stylesheet"]')).find((l) => l.getAttribute("data-orbat-editor-css") !== null || l.href === ORBAT_EDITOR_CSS_URL);
+  if (styleLink) styleLink.addEventListener("load", onRefit);
+  if (win0) win0.addEventListener("resize", onRefit);
 
   root.addEventListener("click", onClick);
   root.addEventListener("change", onChange);
@@ -754,6 +800,8 @@ export function openOrbatEditor(options = {}) {
     if (closed) return;
     closed = true;
     if (messageTimer) { win0?.clearTimeout(messageTimer); messageTimer = null; }
+    if (styleLink) styleLink.removeEventListener("load", onRefit);
+    if (win0) win0.removeEventListener("resize", onRefit);
     root.removeEventListener("click", onClick);
     root.removeEventListener("change", onChange);
     root.removeEventListener("keydown", onKey);

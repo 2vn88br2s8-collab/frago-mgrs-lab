@@ -351,8 +351,20 @@ try {
       })()`);
     }
     console.log("  INFO  высота шапки: " + JSON.stringify(headerHeights));
-    check(headerHeights.tree.view === "tree" && headerHeights.tree.h <= 130, label + ": закреплённая шапка на вкладке дерева не выше 130 px: " + headerHeights.tree.h);
-    check(headerHeights.node.view === "node" && headerHeights.node.h <= 130, label + ": закреплённая шапка на вкладке свойств не выше 130 px: " + headerHeights.node.h);
+    check(headerHeights.tree.view === "tree" && headerHeights.tree.h <= 120, label + ": закреплённая шапка на вкладке дерева не выше 120 px: " + headerHeights.tree.h);
+    check(headerHeights.node.view === "node" && headerHeights.node.h <= 120, label + ": закреплённая шапка на вкладке свойств не выше 120 px: " + headerHeights.node.h);
+
+    // После прокрутки сверху остаются только панель действий и вкладки с непрозрачным фоном.
+    for (const [view, act] of [["tree", "view-tree"], ["node", "view-node"]]) {
+      await evalJs("document.querySelector('[data-act=\"" + act + "\"]').click()");
+      await sleep(80);
+      const pinned = await evalJs(JSON.parse("\"(() => {\\n  const el = document.querySelector(\\\".obe-overlay\\\");\\n  const body = el.querySelector(\\\".obe-body\\\");\\n  const er = el.getBoundingClientRect();\\n  const before = body.getBoundingClientRect().top;\\n  body.scrollTop = 80;\\n  const parts = [...el.children].filter(c => {\\n    const st = getComputedStyle(c);\\n    return c !== body && st.display !== \\\"none\\\" && st.position !== \\\"absolute\\\" && c.getBoundingClientRect().height > 0;\\n  });\\n  const bars = [el.querySelector(\\\".obe-structure-bar\\\"), el.querySelector(\\\".obe-tabs\\\")];\\n  const opaque = bars.map(b => {\\n    const r = b.getBoundingClientRect();\\n    const st = getComputedStyle(b);\\n    const m = st.backgroundColor.match(/^rgba?\\\\((.*)\\\\)$/);\\n    const vals = m ? m[1].split(\\\",\\\").map(Number) : [];\\n    return {\\n      alpha: vals.length === 3 ? 1 : (vals.length === 4 ? vals[3] : 0),\\n      full: Math.abs(r.left - er.left) <= 1 && Math.abs(r.right - er.right) <= 1,\\n      opacity: Number(st.opacity)\\n    };\\n  });\\n  const tabs = bars[1].getBoundingClientRect();\\n  const hit = document.elementFromPoint(er.left + 3, tabs.top + tabs.height / 2);\\n  const result = {\\n    view: el.dataset.view,\\n    h: body.getBoundingClientRect().top - er.top,\\n    stable: Math.abs(body.getBoundingClientRect().top - before) < 1,\\n    parts: parts.map(p => p.className),\\n    opaque,\\n    covered: Boolean(hit && hit.closest(\\\".obe-tabs\\\"))\\n  };\\n  body.scrollTop = 0;\\n  return result;\\n})()\""));
+      check(pinned.view === view && pinned.h > 0 && pinned.h <= 120 && pinned.stable &&
+        JSON.stringify(pinned.parts) === JSON.stringify(["obe-structure-bar", "obe-tabs"]),
+        label + ": при прокрутке закреплены только действия и вкладки " + JSON.stringify(pinned));
+      check(pinned.opaque.every((o) => o.alpha === 1 && o.opacity === 1 && o.full) && pinned.covered,
+        label + ": закреплённая шапка и вкладки закрывают всю ширину непрозрачным фоном " + JSON.stringify(pinned.opaque));
+    }
     const nameFit = await evalJs(`(() => {
       const ta = document.querySelector('[data-obe="structure-name"]');
       if (!ta) return null;
@@ -376,6 +388,23 @@ try {
     check(props.name === "Управление" && props.roles === 1, label + ": свойства показывают узел и его должности");
     check(props.small.length === 0, label + ": кнопки свойств не меньше 44 px " + JSON.stringify(props.small));
     check(props.scrollW <= 390, label + ": свойства без горизонтальной прокрутки (" + props.scrollW + ")");
+
+
+    // Длинные названия не обрезаются: должность растёт при вводе, списки переносят текст.
+    await evalJs("(() => {\n  const set = (selector, value) => {\n    const el = document.querySelector(selector);\n    el.value = value;\n    el.dispatchEvent(new Event(\"input\", { bubbles: true }));\n    el.dispatchEvent(new Event(\"change\", { bubbles: true }));\n  };\n  window.__restore = {\n    role: document.querySelector('[data-role=\"title\"][data-index=\"0\"]').value,\n    weapon: document.querySelector('[data-role=\"weaponId\"]').value,\n    equipment: document.querySelector('[data-equipment=\"name\"]').value,\n    parent: document.querySelector('[data-field=\"parent\"]').value,\n    parentName: document.querySelector('[data-field=\"parent\"]').selectedOptions[0].textContent.replace(/^(?:— )+/, \"\").trim()\n  };\n  const parentName = \"Батальон с очень длинным названием для проверки переноса строк в списке подчинения\";\n  const target = [...document.querySelectorAll(\".obe-node\")].find(n => n.dataset.nodeId === window.__restore.parent);\n  target.querySelector(\".obe-node-main\").click();\n  set('[data-field=\"name\"]', parentName);\n  document.querySelector('[data-act=\"view-tree\"]').click();\n  document.querySelector('.obe-node[data-node-id=\"fx_hq\"] .obe-node-main').click();\n\n  const role = document.querySelector('[data-role=\"title\"][data-index=\"0\"]');\n  role.value = \"Заступники КБ (озброєння, тил, артилерія та ін.)\";\n  role.dispatchEvent(new Event(\"input\", { bubbles: true }));\n  window.__inputRole = { clipped: role.scrollHeight > role.clientHeight + 1 || role.scrollWidth > role.clientWidth + 1, height: role.getBoundingClientRect().height };\n  role.dispatchEvent(new Event(\"change\", { bubbles: true }));\n\n  const weapons = [...document.querySelector('[data-role=\"weaponId\"]').options].filter(o => o.value);\n  weapons.sort((a, b) => b.textContent.length - a.textContent.length);\n  set('[data-role=\"weaponId\"]', weapons[0].value);\n  set('[data-equipment=\"name\"]', \"Бронетранспортёр с дополнительным оборудованием и средствами связи подразделения\");\n  return true;\n})()");
+    await sleep(100);
+    const longFit = await evalJs("(() => {\n  const p = document.querySelector('[data-obe=\"node-pane\"]');\n  const pr = p.getBoundingClientRect();\n  const clipped = [];\n  for (const e of p.querySelectorAll(\"textarea, input:not([type=checkbox]), button, .obe-select-text, .obe-item-name, .obe-node-head-text\")) {\n    const r = e.getBoundingClientRect();\n    if (!r.width || !r.height) continue;\n    let bad = r.left < pr.left - 1 || r.right > pr.right + 1;\n    if (e.tagName === \"INPUT\" && e.type !== \"number\") {\n      const st = getComputedStyle(e);\n      const ctx = document.createElement(\"canvas\").getContext(\"2d\");\n      ctx.font = st.font;\n      const avail = e.clientWidth - parseFloat(st.paddingLeft) - parseFloat(st.paddingRight);\n      if (ctx.measureText(e.value).width > avail + 1) bad = true;\n    } else if (e.tagName !== \"INPUT\") {\n      if (e.scrollHeight > e.clientHeight + 1 || e.scrollWidth > e.clientWidth + 1) bad = true;\n    }\n    if (bad) clipped.push((e.value || e.textContent || e.tagName).trim());\n  }\n  const selects = [...p.querySelectorAll(\"select\")];\n  const selectBad = [];\n  for (const sel of selects) {\n    const wrap = sel.closest(\".obe-select-wrap\");\n    let expected = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.trim() : \"\";\n    if (sel.dataset.field === \"parent\") expected = expected.replace(/^(?:— )+/, \"\");\n    const visible = wrap ? wrap.querySelector(\".obe-select-text\") : null;\n    if (!visible || visible.textContent.trim() !== expected) selectBad.push(expected);\n    else {\n      const r = visible.getBoundingClientRect();\n      if (r.height === 0 || r.right > pr.right + 1 || visible.scrollWidth > visible.clientWidth + 1 || visible.scrollHeight > visible.clientHeight + 1) selectBad.push(expected);\n    }\n  }\n  const role = p.querySelector('[data-role=\"title\"][data-index=\"0\"]');\n  const weapon = p.querySelector('[data-role=\"weaponId\"]');\n  const row = weapon.closest(\".obe-role\");\n  const wr = weapon.getBoundingClientRect();\n  const rr = row.getBoundingClientRect();\n  const rs = getComputedStyle(row);\n  const inner = rr.width - parseFloat(rs.paddingLeft) - parseFloat(rs.paddingRight) - parseFloat(rs.borderLeftWidth) - parseFloat(rs.borderRightWidth);\n  const count = row.querySelector('[data-role=\"count\"]').getBoundingClientRect();\n  return {\n    clipped, selectBad, selects: selects.length,\n    role: role.value, roleHeight: role.getBoundingClientRect().height,\n    roleClipped: role.scrollHeight > role.clientHeight + 1 || role.scrollWidth > role.clientWidth + 1,\n    weaponWidth: wr.width, inner, separate: wr.top >= Math.max(count.bottom, role.getBoundingClientRect().bottom) - 1,\n    parent: (p.querySelector('[data-field=\"parent\"]')?.selectedOptions[0]?.textContent || \"\").trim(),\n    scrollW: p.scrollWidth, clientW: p.clientWidth\n  };\n})()");
+    const inputRole = await evalJs("window.__inputRole");
+    check(longFit.role === "Заступники КБ (озброєння, тил, артилерія та ін.)" && !longFit.roleClipped && longFit.roleHeight > 44 && !inputRole.clipped && inputRole.height > 44,
+      label + ": длинное название должности видно целиком при вводе и после смены вкладки " + JSON.stringify({ role: longFit.role, height: longFit.roleHeight, inputRole }));
+    check(longFit.separate && longFit.weaponWidth >= longFit.inner - 2,
+      label + ": вооружение должности занимает отдельную строку во всю ширину " + JSON.stringify({ width: longFit.weaponWidth, inner: longFit.inner, separate: longFit.separate }));
+    check(longFit.parent === "Батальон с очень длинным названием для проверки переноса строк в списке подчинения" && longFit.selects > 0 && longFit.selectBad.length === 0,
+      label + ": выбранные значения всех списков свойств показаны целиком " + JSON.stringify({ parent: longFit.parent, selects: longFit.selects, bad: longFit.selectBad }));
+    check(longFit.clipped.length === 0 && longFit.scrollW <= longFit.clientW + 1,
+      label + ": на вкладке свойств нет обрезанных названий и полей " + JSON.stringify(longFit.clipped));
+    await evalJs("(() => {\n  const o = window.__restore;\n  const set = (selector, value) => {\n    const el = document.querySelector(selector);\n    el.value = value;\n    el.dispatchEvent(new Event(\"input\", { bubbles: true }));\n    el.dispatchEvent(new Event(\"change\", { bubbles: true }));\n  };\n  set('[data-role=\"title\"][data-index=\"0\"]', o.role);\n  set('[data-role=\"weaponId\"]', o.weapon);\n  set('[data-equipment=\"name\"]', o.equipment);\n  [...document.querySelectorAll(\".obe-node\")].find(n => n.dataset.nodeId === o.parent).querySelector(\".obe-node-main\").click();\n  set('[data-field=\"name\"]', o.parentName);\n  document.querySelector('[data-act=\"view-tree\"]').click();\n  document.querySelector('.obe-node[data-node-id=\"fx_hq\"] .obe-node-main').click();\n  return true;\n})()");
+    await sleep(100);
 
     await evalJs(`(() => { const i = document.querySelector('[data-field="personnel.current"]'); i.value = "3"; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
     await evalJs(`document.querySelector('[data-act="add-weapon"]').click()`);
@@ -469,6 +498,14 @@ try {
     check(userCloseAsk.prompt && userCloseAsk.overlay, label + ": «×» при несохранённых правках по-прежнему спрашивает " + JSON.stringify(userCloseAsk));
     await evalJs(`document.querySelector('[data-act="prompt-stay"]').click()`);
     await sleep(100);
+
+    await evalJs('document.querySelector(".obe-overlay").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))');
+    await sleep(100);
+    const escapeAsk = await evalJs("({ prompt: Boolean(document.querySelector('[data-obe=\"prompt\"]')), overlay: Boolean(document.querySelector(\".obe-overlay\")), closed: window.__closed })");
+    check(escapeAsk.prompt && escapeAsk.overlay && escapeAsk.closed === 1, label + ": Escape при несохранённых правках спрашивает, а не закрывает " + JSON.stringify(escapeAsk));
+    if (escapeAsk.prompt) await evalJs('document.querySelector(\'[data-act="prompt-stay"]\').click()');
+    await sleep(100);
+
     await evalJs(`window.__ed.close()`);
     await sleep(100);
     const progClose = await evalJs(`({ prompt: Boolean(document.querySelector('[data-obe="prompt"]')), gone: !document.querySelector(".obe-overlay"), closed: window.__closed })`);
