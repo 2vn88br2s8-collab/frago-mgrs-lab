@@ -284,6 +284,37 @@ function run() {
     assertEqual(JSON.stringify(copy.vehicleCasevac), JSON.stringify(state.vehicleCasevac));
   });
 
+  suite("Интеграция с turn_engine");
+  test("vehicleCasevacApi содержит три функции для registerVehicleCasevacApi", () => {
+    const api = VC.vehicleCasevacApi;
+    assert(api && typeof api === "object");
+    for (const k of ["collectVehicleCasualties", "stepVehicleCasevacTurn", "isInVehicleCasevac"]) {
+      assertEqual(typeof api[k], "function", k);
+      assertEqual(api[k], VC[k], k + " — та же функция");
+    }
+  });
+
+  test("уничтоженная машина после спешивания движком: пассажир с ранением vehicle_destroyed собран, погибший с deathCause учтён, ранее спешенный — нет", () => {
+    const p = soldier("p1", "rifleman", "moderate", { mounted: false, dismounted: true, inVehicle: false });
+    p.statuses.wounds[0].cause = "vehicle_destroyed";
+    const dead = soldier("p3", "rifleman", "severe", { mounted: false, dismounted: true, inVehicle: false, alive: false, deathCause: "vehicle_destroyed" });
+    dead.statuses.casualtyStatus = "dead";
+    const early = soldier("p2", "rifleman", "severe", { mounted: false, dismounted: true, inVehicle: false });
+    const drv = soldier("drv", "driver_mechanic", "severe", { mounted: false, dismounted: true, inVehicle: false });
+    const veh = bmp("bmp1", "zsu", { x: 0, y: 3000 }, [drv, p, dead, early], { vehicleLost: true, vehicleOccupantsResolved: true });
+    const state = { turn: 3, playerSide: "zsu", units: [veh] };
+    const woundsBefore = JSON.stringify(veh.soldiers.map((x) => x.statuses.wounds.map((w) => w.id)));
+    const r = VC.collectVehicleCasualties(state, veh, { turnNumber: 3, vehicleState: "destroyed" });
+    assert(r.ok, r.reasonRu);
+    const ids = r.collected.map((c) => c.soldierId).sort();
+    assertEqual(JSON.stringify(ids), JSON.stringify(["drv", "p1"]), "собраны экипаж и пассажир из машины");
+    assert(r.dead.some((d) => d.soldierId === "p3"), "погибший учтён");
+    assert(!VC.isInVehicleCasevac(state, "p2"), "ранее спешенный не собран");
+    assertEqual(JSON.stringify(veh.soldiers.map((x) => x.statuses.wounds.map((w) => w.id))), woundsBefore, "новые ранения не создаются");
+    const out = VC.stepVehicleCasevacTurn(state, { turnMinutes: 5, turnNumber: 3, rng: createRng(1).fork("vehicle_casevac") });
+    assert(Array.isArray(out.events));
+  });
+
   suite("Видимость и гигиена");
   test("представление стороны не раскрывает другую сторону", () => {
     const { state, veh } = world({ carriers: [evacCarrier("evac1#0", "evac1", "zsu", "evac")] });

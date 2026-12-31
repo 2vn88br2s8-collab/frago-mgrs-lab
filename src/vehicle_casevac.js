@@ -268,8 +268,24 @@ function soldierMounted(s, unit) {
   return true;
 }
 
-function billetOf(s) {
-  return String(s?.billetId ?? s?.role ?? s?.crewRole ?? "");
+/**
+ * turn_engine спешивает живых бойцов потерянной машины до вызова collectVehicleCasualties.
+ * Поэтому для уничтоженной машины пассажиром считается и спешенный боец, если есть след
+ * потери машины: ранение с cause "vehicle_destroyed", deathCause "vehicle_destroyed"
+ * или pendingVehicleLossResolution. Спешенный ранее боец без такого следа не берётся.
+ */
+function vehicleLossTrace(s) {
+  if (!s) return false;
+  if (s.deathCause === "vehicle_destroyed" || s.pendingVehicleLossResolution === true) return true;
+  return soldierWounds(s).some((w) => w && w.cause === "vehicle_destroyed");
+}
+
+function passengerEligible(s, unit, vs) {
+  if (soldierMounted(s, unit)) return true;
+  if (vs !== "destroyed") return false;
+  if (vehicleLossTrace(s)) return true;
+  // Спешен движком при потере машины: своей позиции нет или она рядом с машиной.
+  return false;
 }
 
 // ------------------------------------------------------------------ состояние
@@ -477,12 +493,12 @@ export function collectVehicleCasualties(state, unit, { turnNumber = null, vehic
   for (const c of crew) push(resolveSoldierRef(c, pools), "crew", unit);
   for (const s of own) {
     if (crewSet.has(s) || (s.id != null && crewIds.has(s.id))) continue;
-    if (!soldierMounted(s, unit)) continue;
+    if (!passengerEligible(s, unit, vs)) continue;
     push(s, "passenger", unit);
   }
   for (const pu of passengerUnitsOf(state, unit)) {
     for (const s of unitSoldiers(pu)) {
-      if (!soldierMounted(s, pu)) continue;
+      if (!passengerEligible(s, pu, vs) && !soldierMounted(s, unit)) continue;
       push(s, "passenger", pu);
     }
   }
@@ -490,7 +506,7 @@ export function collectVehicleCasualties(state, unit, { turnNumber = null, vehic
     if (Array.isArray(unit[key])) for (const p of unit[key]) {
       if (p && typeof p === "object" && Array.isArray(p.soldiers)) continue;
       const s = resolveSoldierRef(p, pools);
-      if (s && soldierMounted(s, unit)) push(s, "passenger", unit);
+      if (s && passengerEligible(s, unit, vs)) push(s, "passenger", unit);
     }
   }
 
@@ -1150,3 +1166,10 @@ export function isInVehicleCasevac(state, soldierId) {
   const has = (arr) => Array.isArray(arr) && arr.some((c) => c && c.soldierId === soldierId);
   return has(vc.casualties) || has(vc.delivered) || has(vc.lost);
 }
+
+/** Готовый объект для registerVehicleCasevacApi(api) в src/turn_engine.js (OPORD). */
+export const vehicleCasevacApi = Object.freeze({
+  collectVehicleCasualties,
+  stepVehicleCasevacTurn,
+  isInVehicleCasevac,
+});
