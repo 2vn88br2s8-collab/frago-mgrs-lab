@@ -1080,11 +1080,128 @@ export function updateFogOfWar(state, turn, env = {}) {
 
 // ------------------------------------------------------------------ честная проекция стороны
 
+function compactPosition(p) {
+  if (!p || typeof p !== "object") return null;
+  const out = {};
+  if (typeof p.lat === "number") out.lat = p.lat;
+  if (typeof p.lon === "number") out.lon = p.lon;
+  if (typeof p.mgrs === "string") out.mgrs = p.mgrs;
+  if (typeof p.eastingM === "number") out.eastingM = p.eastingM;
+  if (typeof p.northingM === "number") out.northingM = p.northingM;
+  if (p.zone !== undefined) out.zone = p.zone;
+  if (p.hemisphere !== undefined) out.hemisphere = p.hemisphere;
+  return out;
+}
+
+function compactSoldier(s) {
+  const m = s.statuses || s.medical || null;
+  const out = { id: s.id };
+  if (s.alive === false || s.dead === true) out.alive = false;
+  if (s.billetId !== undefined) out.billetId = s.billetId;
+  const wid = s.weaponId ?? s.loadout?.primaryWeaponId ?? s.primaryWeaponId ?? s.equipment?.primaryWeapon?.weaponId;
+  if (wid !== undefined) out.weaponId = wid;
+  const sec = s.secondaryWeaponId ?? s.loadout?.secondaryWeaponId;
+  if (sec !== undefined) out.secondaryWeaponId = sec;
+  if (Array.isArray(s.extraWeapons) && s.extraWeapons.length) out.extraWeapons = s.extraWeapons.slice();
+  if (s.ammo !== undefined) out.ammo = (s.ammo && typeof s.ammo === "object") ? { ...s.ammo } : s.ammo;
+  if (s.combat?.ammo && typeof s.combat.ammo === "object") out.combat = { ammo: { ...s.combat.ammo } };
+  if (m) {
+    const st = {};
+    if (m.casualtyStatus && m.casualtyStatus !== "healthy") st.casualtyStatus = m.casualtyStatus;
+    if (m.consciousness && m.consciousness !== "conscious") st.consciousness = m.consciousness;
+    let wl = m.woundLevel ?? m.worstWound ?? null;
+    if (!wl && Array.isArray(m.wounds) && m.wounds.length) {
+      const order = { none: 0, light: 1, moderate: 2, severe: 3 };
+      let worst = "none";
+      for (let i = 0; i < m.wounds.length; i++) {
+        const lv = m.wounds[i]?.severity ?? m.wounds[i]?.woundLevel ?? "none";
+        if ((order[lv] ?? 0) > (order[worst] ?? 0)) worst = lv;
+      }
+      if (worst !== "none") wl = worst;
+    }
+    if (wl && wl !== "none") st.woundLevel = wl;
+    if (m.combatEffectiveness === 0) st.combatEffectiveness = 0;
+    if (typeof m.fatigue === "number" && m.fatigue !== 0) st.fatigue = m.fatigue;
+    if (typeof m.morale === "number" && m.morale !== 100) st.morale = m.morale;
+    if (typeof m.suppression === "number" && m.suppression !== 0) st.suppression = m.suppression;
+    if (Object.keys(st).length > 0) out.statuses = st;
+  }
+  return out;
+}
+
 function ownUnitProjection(u) {
-  const c = clone(u);
-  try { c.worldPosition = worldPosition(unitPos(u)); } catch { /* позиция может отсутствовать */ }
-  c.contactLevel = "own";
-  return c;
+  const out = {
+    id: u.id,
+    side: u.side,
+    contactLevel: "own",
+  };
+  if (u.name !== undefined) out.name = u.name;
+  if (u.type !== undefined) out.type = u.type;
+  if (u.kind !== undefined) out.kind = u.kind;
+  if (u.role !== undefined) out.role = u.role;
+  if (u.structureRole !== undefined) out.structureRole = u.structureRole;
+  if (u.echelon !== undefined) out.echelon = u.echelon;
+  if (u.isHq === true) out.isHq = true;
+  const vp = u.vehicleProfileId ?? u.vehicle?.profileId ?? u.vehicle?.type ?? null;
+  if (vp !== null) out.vehicleProfileId = vp;
+  if (u.vehicleType !== undefined) out.vehicleType = u.vehicleType;
+  if (u.position !== undefined) out.position = typeof u.position === "object" && u.position !== null ? compactPosition(u.position) : u.position;
+  try {
+    const wp = worldPosition(unitPos(u));
+    out.worldPosition = wp;
+    out.mgrs = u.mgrs ?? u.position?.mgrs ?? wp?.mgrs ?? null;
+  } catch {
+    if (u.mgrs !== undefined) out.mgrs = u.mgrs;
+  }
+  if (u.maneuverMode !== undefined) out.maneuverMode = u.maneuverMode;
+  if (u.tacticalAction !== undefined) out.tacticalAction = u.tacticalAction;
+  if (u.fireTargetId !== undefined) out.fireTargetId = u.fireTargetId;
+  if (u.cover !== undefined) out.cover = u.cover;
+  if (u.stance !== undefined) out.stance = u.stance;
+  if (u.posture !== undefined) out.posture = u.posture;
+  if (u.dugIn !== undefined) out.dugIn = !!u.dugIn;
+  if (u.alive !== undefined) out.alive = u.alive;
+  if (u.destroyed === true) out.destroyed = true;
+  if (typeof u.integrity === "number") out.integrity = u.integrity;
+  if (typeof u.hp === "number") out.hp = u.hp;
+  if (typeof u.suppression === "number") out.suppression = u.suppression;
+  if (typeof u.morale === "number") out.morale = u.morale;
+  if (u.moraleState !== undefined) out.moraleState = u.moraleState;
+  if (typeof u.fatigue === "number") out.fatigue = u.fatigue;
+  if (typeof u.fuelPct === "number") out.fuelPct = u.fuelPct;
+  if (u.radioSilence !== undefined) out.radioSilence = !!u.radioSilence;
+  if (u.ammo !== undefined) out.ammo = (u.ammo && typeof u.ammo === "object") ? { ...u.ammo } : u.ammo;
+  if (typeof u.ammoInitial === "number") out.ammoInitial = u.ammoInitial;
+  if (u.combat?.ammo && typeof u.combat.ammo === "object") out.combat = { ammo: { ...u.combat.ammo } };
+  if (u.weaponId !== undefined) out.weaponId = u.weaponId;
+  if (Array.isArray(u.weapons) && u.weapons.length) {
+    out.weapons = u.weapons.map((w) => (typeof w === "string" ? w : (w?.weaponId ?? w?.id ?? w)));
+  }
+  if (Array.isArray(u.soldiers)) {
+    const compact = [];
+    let aliveCount = 0;
+    for (let i = 0; i < u.soldiers.length; i++) {
+      const s = u.soldiers[i];
+      if (!s) continue;
+      const cs = compactSoldier(s);
+      compact.push(cs);
+      if (cs.alive !== false && cs.statuses?.casualtyStatus !== "dead") aliveCount++;
+    }
+    out.soldiers = compact;
+    out.soldierCount = compact.length;
+    out.aliveCount = aliveCount;
+  } else {
+    if (typeof u.soldierCount === "number") out.soldierCount = u.soldierCount;
+    if (typeof u.aliveCount === "number") out.aliveCount = u.aliveCount;
+  }
+  if (Array.isArray(u.detectedEnemyIds)) out.detectedEnemyIds = u.detectedEnemyIds.slice();
+  if (Array.isArray(u.optics)) out.optics = u.optics.slice();
+  if (u.optic !== undefined) out.optic = u.optic;
+  if (u.route && Array.isArray(u.route.waypoints)) {
+    out.route = { waypoints: u.route.waypoints.map((w) => compactPosition(w) ?? w) };
+  }
+  if (u.sector !== undefined && u.sector !== null) out.sector = clone(u.sector);
+  return out;
 }
 
 function contactProjection(c) {
@@ -1131,6 +1248,37 @@ function contactProjection(c) {
  * Совместима с представлением для ИИ-командира (поля side, turn, ownUnits/friendlyUnits, enemyContacts/enemies/contacts)
  * и с рендером карты.
  */
+/**
+ * Восстанавливает неперечисляемые геттеры-алиасы совместимости (friendlyUnits, enemies, contacts, detectedEnemies)
+ * после загрузки intelView из JSON, не дублируя массивы при сериализации.
+ */
+export function hydrateIntelView(view) {
+  if (!view || typeof view !== "object") return view;
+  const defineAlias = (prop, getter) => {
+    const desc = Object.getOwnPropertyDescriptor(view, prop);
+    if (!desc || desc.configurable) {
+      Object.defineProperty(view, prop, {
+        enumerable: false,
+        configurable: true,
+        get: getter,
+      });
+    }
+  };
+  defineAlias("friendlyUnits", function () { return this.ownUnits; });
+  defineAlias("enemies", function () { return this.enemyContacts; });
+  defineAlias("contacts", function () { return this.enemyContacts; });
+  defineAlias("detectedEnemies", function () {
+    const list = Array.isArray(this.enemyContacts) ? this.enemyContacts : [];
+    return list.filter((c) => c && (c.contactLevel === "detected" || c.contactLevel === "identified"));
+  });
+  return view;
+}
+
+/**
+ * Честная проекция обстановки для стороны side: свои — компактная проекция, противник — только по уровню контакта.
+ * Совместима с представлением для ИИ-командира (поля side, turn, ownUnits/friendlyUnits, enemyContacts/enemies/contacts)
+ * и с рендером карты. Алиасы friendlyUnits/enemies/contacts/detectedEnemies неперечисляемы и не дублируются в JSON.
+ */
 export function buildIntelViewForSide(state, side, env = {}) {
   const intel = intelOf(state);
   const s = normalizeSide(side);
@@ -1142,26 +1290,29 @@ export function buildIntelViewForSide(state, side, env = {}) {
     .map(contactProjection);
   const zones = (intel?.zones ?? []).filter((z) => z.side === s).map(clone);
   const log = (intel?.logEntries ?? []).filter((l) => l.side === s).map(clone);
-  return {
+  let suspected = 0; let detected = 0; let identified = 0;
+  for (let i = 0; i < contacts.length; i++) {
+    const lvl = contacts[i].contactLevel;
+    if (lvl === "suspected") suspected++;
+    else if (lvl === "detected") detected++;
+    else if (lvl === "identified") identified++;
+  }
+  const view = {
     side: s,
     turn: env.turn ?? state?.turn ?? intel?.turn ?? 0,
     ownUnits: own,
-    friendlyUnits: own,
     enemyContacts: contacts,
-    enemies: contacts,
-    contacts,
-    // Для src/ai_commander.js (options.view): только подтверждённые контакты detected/identified с position.
-    detectedEnemies: contacts.filter((c) => c.contactLevel === "detected" || c.contactLevel === "identified"),
     istarZones: zones,
     logEntries: log,
     summary: {
       ownTotal: own.length,
       contactsTotal: contacts.length,
-      suspected: contacts.filter((c) => c.contactLevel === "suspected").length,
-      detected: contacts.filter((c) => c.contactLevel === "detected").length,
-      identified: contacts.filter((c) => c.contactLevel === "identified").length,
+      suspected,
+      detected,
+      identified,
     },
   };
+  return hydrateIntelView(view);
 }
 
 export const viewFor = buildIntelViewForSide;
