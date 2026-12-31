@@ -89,6 +89,8 @@ const specialists = [
   { name: "sandbox_personnel", file: "./sandbox_personnel.test.mjs" },
   { name: "sandbox_personnel_wiring", file: "./sandbox_personnel_wiring.test.mjs" },
   { name: "symbol_tone", file: "./symbol_tone.test.mjs" },
+  { name: "orbat_editor", file: "./orbat_editor.test.mjs" },
+  { name: "orbat_poligon_wiring", file: "./orbat_poligon_wiring.test.mjs" },
 ];
 
 function parseCounts(text) {

@@ -3,6 +3,7 @@
 // quick_battle.js не импортирует sandbox_personnel.js, sandbox_personnel.js не импортирует quick_battle.js.
 // Личности (ФИО, позывные, характеристики) создаются заново для каждого боя от seed партии
 // и не хранятся в данных штатов.
+import "./poligon_structures.js";
 import { createPersonnelGenerator } from "./sandbox_personnel.js";
 import { buildSandboxScenario } from "./quick_battle.js";
 

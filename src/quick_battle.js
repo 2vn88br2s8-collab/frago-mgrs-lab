@@ -2268,7 +2268,11 @@ export function buildSandboxScenario(setup, options = {}) {
     version: "1.0.0",
     mode: SANDBOX_MODE,
     seed,
-    setup: clone(cfg),
+    // Копии выбранных пользовательских штатов хранятся в настройке сценария,
+    // чтобы сценарий можно было собрать снова без хранилища редактора ОШС.
+    setup: SANDBOX_SIDE_IDS.some((side) => !SANDBOX_STRUCTURES.some((b) => b.id === cfg.sides[side].structureId))
+      ? withCustomStructureCopies(clone(cfg))
+      : clone(cfg),
     playerSide: humanSide || "zsu",
     controllers,
     sideProfiles,
