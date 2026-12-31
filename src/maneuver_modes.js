@@ -431,6 +431,29 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
     coverLines: env.coverLines ?? [],
   };
   if (typeof env.elevationAt === "function") req.elevationAt = env.elevationAt;
+  // Боевая местность: дороги и рельеф; подсказки ИИ задают предпочтение для этой фазы движения.
+  const nestedTerrain = [env.terrainEnv, env.battleTerrain, env.battleTerrainEnv].find((c) => c && typeof c === "object") ?? null;
+  if (nestedTerrain || Array.isArray(env.roadSegments)) {
+    const be = {
+      elevationAt: typeof env.elevationAt === "function" ? env.elevationAt : nestedTerrain?.elevationAt,
+      roadSegments: Array.isArray(env.roadSegments) ? env.roadSegments : (Array.isArray(nestedTerrain?.roadSegments) ? nestedTerrain.roadSegments : []),
+    };
+    if (typeof be.elevationAt === "function") req.elevationAt = be.elevationAt;
+    req.roadSegments = be.roadSegments;
+    const hint = unit?.route && typeof unit.route === "object" ? unit.route : null;
+    const matchesHint = Boolean(hint && (typeof hint.preferRoads === "boolean" || typeof hint.avoidRoads === "boolean") &&
+      [...(Array.isArray(hint.waypoints) ? hint.waypoints : []), hint.taskGoal].some((p) => {
+        if (!p) return false;
+        try {
+          const g = toZoneGrid(normalizePositionUtm(p), zone, hemi);
+          return Math.hypot(g.e - goalG.e, g.n - goalG.n) <= 1;
+        } catch { return false; }
+      }));
+    const prefer = env.avoidRoads === true ? false : env.preferRoads === true ? true : matchesHint ? (hint.avoidRoads === true ? false : hint.preferRoads === true) : cls !== "infantry";
+    const avoid = env.avoidRoads === true || (matchesHint && hint.avoidRoads === true);
+    if (avoid) { req.avoidRoads = true; req.preferCover = true; }
+    else if (prefer && cls !== "infantry") req.preferRoads = true;
+  }
   if (env.bounds) req.bounds = env.bounds;
   if (env.cellM) req.cellM = env.cellM;
   if (env.gait) req.gait = env.gait;

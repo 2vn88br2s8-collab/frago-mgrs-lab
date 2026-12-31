@@ -8,6 +8,31 @@ globalThis.fetch = async () => {
   throw new Error("Несанкционированный сетевой вызов через globalThis.fetch в офлайн-тесте");
 };
 
+// Поддельные хранилища браузера: любое обращение фиксируется.
+const storageAccess = [];
+function installStorageSpy(name, value) {
+  Object.defineProperty(globalThis, name, {
+    configurable: true,
+    get() {
+      storageAccess.push(name + ":get-global");
+      return value;
+    },
+  });
+}
+function spyMethods(name, methods) {
+  const obj = { length: 0 };
+  for (const m of methods) {
+    obj[m] = (...args) => {
+      storageAccess.push(name + "." + m);
+      return null;
+    };
+  }
+  return obj;
+}
+installStorageSpy("localStorage", spyMethods("localStorage", ["setItem", "getItem", "removeItem", "clear", "key"]));
+installStorageSpy("sessionStorage", spyMethods("sessionStorage", ["setItem", "getItem", "removeItem", "clear", "key"]));
+installStorageSpy("indexedDB", spyMethods("indexedDB", ["open", "deleteDatabase", "databases"]));
+
 const BT = await import("../src/battle_terrain_online.js");
 const TP = await import("../src/terrain_providers.js");
 const D = await import("../src/sandbox_deployment.js");
@@ -182,10 +207,10 @@ await test("1. Запрос рельефа и дорог строго по bbox 
     return makeStreamResponse([JSON.stringify(makeOverpassPayload(req.bbox))]);
   };
 
-  const storage = BT.createMemoryTerrainStorage();
+
   const loaded = await BT.loadBattleTerrain(req, {
     fetchImpl: mockFetch,
-    storage,
+
     demEndpoint: "https://dem.mock/crop",
     demProviderId: "fabdem",
     demProviderVersion: "1.2",
@@ -217,10 +242,10 @@ await test("2. Потоковый лимит байт (streaming abort и Conten
     return makeStreamResponse(["{}"], { headers: { "Content-Length": "999999" } });
   };
 
-  const storage = BT.createMemoryTerrainStorage();
+
   const loaded = await BT.loadBattleTerrain(req, {
     fetchImpl: mockFetch,
-    storage,
+
     demEndpoint: "https://dem.mock/crop",
     byteCap: { dem: 500, roads: 1024 },
   });
@@ -241,7 +266,7 @@ await test("2. Потоковый лимит байт (streaming abort и Conten
   await assert.rejects(
     () => BT.loadBattleTerrain(req, {
       fetchImpl: mockFetch,
-      storage,
+
       demEndpoint: "https://dem.mock/crop",
       byteCap: { dem: 500, roads: 1024 },
       throwOnByteCap: true,
@@ -250,102 +275,39 @@ await test("2. Потоковый лимит байт (streaming abort и Conten
   );
 });
 
-await test("3. Кэш: формат ключей, попадание без сети и покрытие меньшего района большим", async () => {
-  const storage = BT.createMemoryTerrainStorage();
-  const reqLarge = makeRequest(BBOX_MAIN, 11, 9, 120);
+await test("3. Загрузка и восстановление ничего не записывают в хранилища браузера", async () => {
+  const req = makeRequest(BBOX_MAIN, 9, 7, 180);
   let netCalls = 0;
-
   const mockFetch = async (url) => {
     netCalls++;
     if (String(url).startsWith("https://dem.mock/crop")) {
-      const dem = makeSyntheticDem(BBOX_MAIN, reqLarge.cols, reqLarge.rows);
+      const dem = makeSyntheticDem(BBOX_MAIN, req.cols, req.rows);
       return makeStreamResponse([JSON.stringify({ ...dem, providerId: "copernicus_glo30", providerVersion: "2023" })]);
     }
     return makeStreamResponse([JSON.stringify(makeOverpassPayload(BBOX_MAIN))]);
   };
-
-  const first = await BT.loadBattleTerrain(reqLarge, {
-    fetchImpl: mockFetch,
-    storage,
-    demEndpoint: "https://dem.mock/crop",
-    demProviderId: "copernicus_glo30",
-    demProviderVersion: "2023",
-  });
-  assert.equal(netCalls, 2);
-
-  // Проверка точного формата ключей кэша
-  const expectedDemKey = BT.buildDemCacheKey("copernicus_glo30", "2023", BBOX_MAIN, 120);
-  const expectedRoadsKey = BT.buildRoadsCacheKey(BBOX_MAIN, reqLarge.roads.highways, reqLarge.roads.tags);
-  assert.match(expectedDemKey, /^dem|v1|copernicus_glo30|2023|48.200000,37.300000,48.250000,37.360000|120$/);
-  assert.match(expectedRoadsKey, /^roads|v1|osm|48.200000,37.300000,48.250000,37.360000|[0-9a-f]{8}$/);
-  assert.equal(first.relief.cacheKey, expectedDemKey);
-  assert.equal(first.roads.cacheKey, expectedRoadsKey);
-
-  // Повторный запрос того же района -> 0 сетевых вызовов
-  const second = await BT.loadBattleTerrain(reqLarge, {
-    fetchImpl: mockFetch,
-    storage,
-    demEndpoint: "https://dem.mock/crop",
-    demProviderId: "copernicus_glo30",
-    demProviderVersion: "2023",
-  });
-  assert.equal(netCalls, 2, "точное попадание в кэш не должно обращаться к сети");
-  assert.equal(second.relief.source, "online_cache");
-  assert.equal(second.relief.fromCache, true);
-  assert.equal(second.roads.source, "online_cache");
-  assert.equal(second.roads.fromCache, true);
-
-  // Меньший район с шагом 180 м (>= 120 м) удовлетворяется большим кэшем без сети
-  const reqSmall = makeRequest(BBOX_SUB, 7, 5, 180);
-  const sub = await BT.loadBattleTerrain(reqSmall, {
-    fetchImpl: mockFetch,
-    storage,
-    demEndpoint: "https://dem.mock/crop",
-    demProviderId: "copernicus_glo30",
-    demProviderVersion: "2023",
-  });
-  assert.equal(netCalls, 2, "меньший район должен браться из большего кэша без сети");
-  assert.equal(sub.relief.source, "online_cache");
-  assert.equal(sub.relief.croppedFromLarger, true);
-  assert.equal(sub.relief.grid.cols, 7);
-  assert.equal(sub.relief.grid.rows, 5);
-  assert.equal(sub.roads.source, "online_cache");
-  assert.equal(sub.roads.croppedFromLarger, true);
-  assert.ok(sub.roads.roadSegments.length >= 2);
-  for (const seg of sub.roads.roadSegments) {
-    for (const p of seg.points) {
-      assert.ok(p.lat >= BBOX_SUB.latMin - 1e-6 && p.lat <= BBOX_SUB.latMax + 1e-6);
-      assert.ok(p.lon >= BBOX_SUB.lonMin - 1e-6 && p.lon <= BBOX_SUB.lonMax + 1e-6);
-    }
-  }
-
-  // Более мелкий шаг (60 м < 120 м) НЕ удовлетворяется грубым кэшем
-  const reqFiner = makeRequest(BBOX_SUB, 13, 11, 60);
-  await BT.loadBattleTerrain(reqFiner, {
-    fetchImpl: async (url) => {
-      netCalls++;
-      if (String(url).startsWith("https://dem.mock/crop")) {
-        const dem = makeSyntheticDem(BBOX_SUB, reqFiner.cols, reqFiner.rows);
-        return makeStreamResponse([JSON.stringify({ ...dem, providerId: "copernicus_glo30", providerVersion: "2023" })]);
-      }
-      throw new Error("дороги должны были взяться из кэша");
-    },
-    storage,
-    demEndpoint: "https://dem.mock/crop",
-    demProviderId: "copernicus_glo30",
-    demProviderVersion: "2023",
-  });
-  assert.equal(netCalls, 3, "более детальный DEM идёт в сеть, а дороги остаются из кэша");
+  const before = storageAccess.length;
+  const first = await BT.loadBattleTerrain(req, { fetchImpl: mockFetch, demEndpoint: "https://dem.mock/crop" });
+  const saved = BT.serializeBattleTerrainRequest(first);
+  const second = await BT.loadBattleTerrain(req, { fetchImpl: mockFetch, demEndpoint: "https://dem.mock/crop" });
+  const restored = await BT.restoreBattleTerrain(saved, { fetchImpl: mockFetch });
+  BT.createBattleTerrainEnv(restored.loaded).elevationAt({ lat: 48.22, lon: 37.33 });
+  assert.equal(netCalls, 6, "каждая загрузка и каждое восстановление заново запрашивают оба слоя");
+  assert.equal(first.relief.source, "online_network");
+  assert.equal(second.relief.source, "online_network");
+  assert.equal(restored.loaded.roads.source, "online_network");
+  assert.deepEqual(restored.mismatch, {});
+  assert.deepEqual(storageAccess.slice(before), [], "хранилище браузера не должно открываться или записываться");
 });
 
-await test("4. Офлайн-откат по слоям, порядок кэш -> локальный откат, русские подписи без чужих брендов", async () => {
+await test("4. Офлайн-откат по слоям на локальные данные, русские подписи без чужих брендов", async () => {
   const req = makeRequest(BBOX_MAIN, 5, 5, 180);
   let called = 0;
   const failFetch = async () => { called++; throw new Error("сеть недоступна"); };
 
-  // Пустой кэш + offline: true -> откат обоих слоёв
-  const storage = BT.createMemoryTerrainStorage();
-  const off = await BT.loadBattleTerrain(req, { offline: true, fetchImpl: failFetch, storage });
+  // offline: true -> откат обоих слоёв
+
+  const off = await BT.loadBattleTerrain(req, { offline: true, fetchImpl: failFetch });
   assert.equal(called, 0);
   assert.equal(off.relief.source, "local_terrain_dem");
   assert.equal(off.relief.fallbackReason, "offline");
@@ -361,7 +323,7 @@ await test("4. Офлайн-откат по слоям, порядок кэш ->
 
   // Без настроенного DEM-провайдера рельеф откатывается, а дороги всё равно грузятся
   const partial = await BT.loadBattleTerrain(req, {
-    storage: BT.createMemoryTerrainStorage(),
+
     fetchImpl: async () => makeStreamResponse([JSON.stringify(makeOverpassPayload(BBOX_MAIN))]),
   });
   // Загрузчик рельефа по умолчанию теперь запрашивает тайлы; ответ не PNG приводит к откату слоя.
@@ -371,7 +333,7 @@ await test("4. Офлайн-откат по слоям, порядок кэш ->
   assert.ok(partial.roads.roadSegments.length >= 2);
 });
 
-await test("5. Компактная сериализация и детерминизм после save/load (бит-в-бит)", async () => {
+await test("5. Восстановление по параметрам запроса и детерминизм (бит-в-бит)", async () => {
   const req = makeRequest(BBOX_MAIN, 9, 7, 180);
   BT.setDemCropFetcher(async (r) => ({
     ...makeSyntheticDem(r.bbox, r.cols, r.rows),
@@ -381,13 +343,18 @@ await test("5. Компактная сериализация и детермин
 
   try {
     const loaded = await BT.loadBattleTerrain(req, {
-      storage: BT.createMemoryTerrainStorage(),
+
       fetchImpl: async () => makeStreamResponse([JSON.stringify(makeOverpassPayload(BBOX_MAIN))]),
     });
 
-    const compact = BT.serializeBattleTerrain(loaded);
-    const json = JSON.stringify(compact);
-    const reloaded = BT.deserializeBattleTerrain(JSON.parse(json));
+    const savedRequest = BT.serializeBattleTerrainRequest(loaded);
+    const json = JSON.stringify(savedRequest);
+    const restored = await BT.restoreBattleTerrain(JSON.parse(json), {
+      fetchImpl: async () => makeStreamResponse([JSON.stringify(makeOverpassPayload(BBOX_MAIN))]),
+    });
+    assert.deepEqual(restored.mismatch, {});
+    assert.deepEqual(restored.fallback, {});
+    const reloaded = restored.loaded;
 
     const envA = BT.createBattleTerrainEnv(loaded);
     const envB = BT.createBattleTerrainEnv(reloaded);
@@ -427,7 +394,7 @@ await test("6. Очистка тегов и преобразование дор�
   BT.setRoadAreaFetcher(async () => { customUsed = true; return raw; });
   try {
     const loaded = await BT.loadBattleTerrain(req, {
-      storage: BT.createMemoryTerrainStorage(),
+
       fetchImpl: async () => { throw new Error("рельеф в этом тесте не загружается"); },
     });
     assert.equal(customUsed, true);
@@ -683,7 +650,7 @@ await test("10. Декодирование высот тайла и билине
   }
 });
 
-await test("11. Загрузка по умолчанию: ключ кэша, подпись, общий лимит байт и отказ тайла", async () => {
+await test("11. Загрузка по умолчанию: провайдер, подпись, общий лимит байт и отказ тайла", async () => {
   const bbox = { latMin: 48.28, latMax: 48.32, lonMin: 37.25, lonMax: 37.28 };
   const req = makeRequest(bbox, 5, 4, 180);
   const plan = BT.planTerrariumTiles(req);
@@ -699,30 +666,29 @@ await test("11. Загрузка по умолчанию: ключ кэша, п�
     assert.equal(init.method, "POST");
     return makeStreamResponse([JSON.stringify(makeOverpassPayload(bbox))]);
   };
-  const storage = BT.createMemoryTerrainStorage();
-  const loaded = await BT.loadBattleTerrain(req, { fetchImpl: okFetch, storage });
+
+  const loaded = await BT.loadBattleTerrain(req, { fetchImpl: okFetch });
   assert.equal(loaded.relief.source, "online_network");
   assert.equal(loaded.relief.providerId, "terrarium");
   assert.equal(loaded.relief.providerVersion, "z10-v1");
-  assert.equal(loaded.relief.cacheKey, "dem|v1|terrarium|z10-v1|48.280000,37.250000,48.320000,37.280000|180");
+  assert.equal(loaded.request.zoom, 10);
   assert.match(loaded.relief.labelRu, /^Рельеф: загружен \(≈\d+ м\)$/);
   assert.equal(tileUrls.length, plan.tiles.length);
   assert.ok(loaded.relief.grid.elevations.every((z) => Math.abs(z - 142.25) < 0.11));
   assert.equal(loaded.roads.source, "online_network");
 
   const againUrls = [];
-  const cached = await BT.loadBattleTerrain(req, {
-    storage,
+  const again = await BT.loadBattleTerrain(req, {
     fetchImpl: async (url) => { againUrls.push(String(url)); return okFetch(url, { method: "POST" }); },
   });
-  assert.equal(cached.relief.source, "online_cache");
-  assert.equal(cached.relief.providerVersion, "z10-v1");
-  assert.ok(!againUrls.some((u) => u.includes("/terrarium/")), "кэш рельефа не должен запрашивать тайлы");
+  assert.equal(again.relief.source, "online_network");
+  assert.equal(again.relief.providerVersion, "z10-v1");
+  assert.equal(againUrls.filter((u) => u.includes("/terrarium/")).length, plan.tiles.length, "новый бой заново загружает тайлы");
 
-  const snap = BT.serializeBattleTerrain(loaded);
-  assert.equal(snap.relief.providerId, "terrarium");
-  assert.equal(snap.relief.providerVersion, "z10-v1");
-  const back = BT.deserializeBattleTerrain(JSON.parse(JSON.stringify(snap)));
+  const savedRequest = BT.serializeBattleTerrainRequest(loaded);
+  assert.deepEqual(savedRequest.provider, { id: "terrarium", version: "z10-v1" });
+  assert.equal(savedRequest.zoom, 10);
+  const back = (await BT.restoreBattleTerrain(JSON.parse(JSON.stringify(savedRequest)), { fetchImpl: okFetch })).loaded;
   const envA = BT.createBattleTerrainEnv(loaded);
   const envB = BT.createBattleTerrainEnv(back);
   assert.equal(envB.elevationAt({ lat: 48.30, lon: 37.265 }), envA.elevationAt({ lat: 48.30, lon: 37.265 }));
@@ -740,7 +706,7 @@ await test("11. Загрузка по умолчанию: ключ кэша, п�
   };
   const capped = await BT.loadBattleTerrain(req, {
     fetchImpl: capFetch,
-    storage: BT.createMemoryTerrainStorage(),
+
     byteCap: { dem: one + 10, roads: 4e6 },
   });
   assert.equal(capped.relief.source, "local_terrain_dem");
@@ -757,14 +723,14 @@ await test("11. Загрузка по умолчанию: ключ кэша, п�
     }
     return makeStreamResponse([JSON.stringify(makeOverpassPayload(bbox))]);
   };
-  const failed = await BT.loadBattleTerrain(req, { fetchImpl: failFetch, storage: BT.createMemoryTerrainStorage() });
+  const failed = await BT.loadBattleTerrain(req, { fetchImpl: failFetch });
   assert.equal(failed.relief.source, "local_terrain_dem");
   assert.equal(failed.relief.fallbackReason, "network_error");
   assert.equal(failed.roads.source, "online_network");
 
   BT.setDemCropFetcher(async (r) => ({ ...makeSyntheticDem(r.bbox, r.cols, r.rows), providerId: "proxy", providerVersion: "1" }), { providerId: "proxy", providerVersion: "1" });
   try {
-    const custom = await BT.loadBattleTerrain(req, { storage: BT.createMemoryTerrainStorage(), fetchImpl: okFetch });
+    const custom = await BT.loadBattleTerrain(req, { fetchImpl: okFetch });
     assert.equal(custom.relief.providerId, "proxy");
   } finally {
     BT.setDemCropFetcher(null);
@@ -772,6 +738,133 @@ await test("11. Загрузка по умолчанию: ключ кэша, п�
   assert.equal(BT.getDemCropFetcherInfo().providerId, "terrarium");
 });
 
+await test("12. Сериализуется только запрос: без сетки высот и точек дорог; повтор загружает те же URL и тело", async () => {
+  const bbox = { latMin: 48.28, latMax: 48.32, lonMin: 37.25, lonMax: 37.28 };
+  const req = makeRequest(bbox, 12, 10, 180);
+  const png1 = await terrariumTilePng((x, y) => 120 + x * 0.25 + y * 0.125);
+  const png2 = await terrariumTilePng((x, y) => 150 + x * 0.25 + y * 0.125);
+  const overpass = "https://roads.mock/interpreter";
+  const record = (calls, change = {}) => async (url, init = {}) => {
+    calls.push({
+      url: String(url),
+      method: init.method || "GET",
+      body: init.body ?? null,
+      headers: init.headers ? { ...init.headers } : null,
+      cache: init.cache,
+    });
+    if (String(url).includes("/terrarium/")) {
+      if (change.failRelief) return pngResponse(png1, { status: 500 });
+      return pngResponse(change.relief ? png2 : png1);
+    }
+    const roads = makeOverpassPayload(bbox);
+    if (change.roads) {
+      roads.elements[0].geometry = roads.elements[0].geometry.map((p) => ({ lat: p.lat + 0.001, lon: p.lon }));
+    }
+    return makeStreamResponse([JSON.stringify(roads)]);
+  };
+
+  const firstCalls = [];
+  const loaded = await BT.loadBattleTerrain(req, { fetchImpl: record(firstCalls), overpassUrl: overpass });
+  const saved = BT.serializeBattleTerrainRequest(loaded);
+  const json = JSON.stringify(saved);
+  assert.ok(Buffer.byteLength(json) < 1500, "сохранённый запрос должен быть небольшим: " + Buffer.byteLength(json));
+  assert.deepEqual(saved, BT.serializeBattleTerrainRequest(loaded), "контрольные суммы детерминированы");
+  assert.equal(saved.version, BT.BATTLE_TERRAIN_CONTRACT_VERSION);
+  assert.deepEqual(saved.bbox, bbox);
+  assert.equal(saved.resolutionM, req.resolutionM);
+  assert.equal(saved.cols, req.cols);
+  assert.equal(saved.rows, req.rows);
+  assert.deepEqual(saved.provider, { id: "terrarium", version: "z10-v1" });
+  assert.equal(saved.zoom, 10);
+  assert.deepEqual(saved.roads, { classes: req.roads.highways, tags: req.roads.tags });
+  assert.deepEqual(saved.sources, { relief: "online_network", roads: "online_network" });
+  assert.match(saved.reliefHash, /^fnv1a-[0-9a-f]{16}$/);
+  assert.match(saved.roadsHash, /^fnv1a-[0-9a-f]{16}$/);
+
+  const forbiddenKeys = new Set(["grid", "elevations", "elevationsInt16B64", "points", "geometry", "roadSegments", "compactRoads", "tiles"]);
+  const walk = (v, path) => {
+    if (!v || typeof v !== "object") return;
+    if (Array.isArray(v)) {
+      assert.ok(["$.roads.classes", "$.roads.tags"].includes(path), "лишний массив в сохранённом запросе: " + path);
+      assert.ok(v.every((x) => typeof x === "string"));
+      return;
+    }
+    for (const [k, child] of Object.entries(v)) {
+      assert.ok(!forbiddenKeys.has(k), "данные местности в сохранённом запросе: " + path + "." + k);
+      walk(child, path + "." + k);
+    }
+  };
+  walk(saved, "$");
+
+  const restoreCalls = [];
+  const restored = await BT.restoreBattleTerrain(JSON.parse(json), { fetchImpl: record(restoreCalls) });
+  assert.ok(firstCalls.some((c) => c.url === overpass && c.method === "POST" && typeof c.body === "string"));
+  assert.equal(firstCalls.filter((c) => c.url.includes("/terrarium/10/")).length, BT.planTerrariumTiles(req).tiles.length);
+  assert.deepEqual(restoreCalls, firstCalls, "восстановление должно повторить URL, метод, заголовки и тело");
+  assert.ok(restoreCalls.every((c) => c.cache === "no-store"));
+  assert.deepEqual(restored.mismatch, {});
+  assert.deepEqual(restored.fallback, {});
+  assert.equal(restored.warningRu, null);
+  assert.deepEqual([...restored.loaded.relief.grid.elevations], [...loaded.relief.grid.elevations]);
+  assert.deepEqual(restored.loaded.roads.roadSegments, loaded.roads.roadSegments);
+
+  const reliefChanged = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { relief: true }) });
+  assert.deepEqual(reliefChanged.mismatch, { relief: true });
+  assert.deepEqual(reliefChanged.fallback, {});
+  assert.equal(reliefChanged.warningRu, "Рельеф/дороги изменились с момента сохранения — результат повтора может отличаться");
+
+  const roadsChanged = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { roads: true }) });
+  assert.deepEqual(roadsChanged.mismatch, { roads: true });
+  assert.deepEqual(roadsChanged.fallback, {});
+  assert.equal(roadsChanged.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
+
+  let offlineCalls = 0;
+  const offline = await BT.restoreBattleTerrain(saved, {
+    offline: true,
+    fetchImpl: async () => { offlineCalls++; throw new Error("офлайн"); },
+  });
+  assert.equal(offlineCalls, 0);
+  assert.equal(offline.loaded.relief.source, "local_terrain_dem");
+  assert.equal(offline.loaded.roads.source, "empty_roads");
+  assert.deepEqual(offline.loaded.roads.roadSegments, []);
+  assert.deepEqual(offline.fallback, { relief: true, roads: true });
+  assert.deepEqual(offline.mismatch, { relief: true, roads: true });
+  assert.equal(offline.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
+  assert.equal(offline.fallbackLabelRu, TP.BATTLE_TERRAIN_FALLBACK_LABEL_RU);
+  assert.equal(TP.restoreBattleTerrain, BT.restoreBattleTerrain);
+  assert.equal(TP.serializeBattleTerrainRequest, BT.serializeBattleTerrainRequest);
+
+  const tileFailed = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { failRelief: true }) });
+  assert.deepEqual(tileFailed.fallback, { relief: true });
+  assert.deepEqual(tileFailed.mismatch, { relief: true });
+  assert.equal(tileFailed.loaded.roads.source, "online_network");
+
+  const offlineSaved = BT.serializeBattleTerrainRequest(offline.loaded);
+  assert.deepEqual(offlineSaved.sources, { relief: "local_terrain_dem", roads: "empty_roads" });
+  assert.deepEqual(offlineSaved.provider, { id: "terrarium", version: "z10-v1" });
+  const onlineAgainCalls = [];
+  await BT.restoreBattleTerrain(offlineSaved, { fetchImpl: record(onlineAgainCalls) });
+  assert.deepEqual(onlineAgainCalls, firstCalls, "после офлайна повтор использует исходные параметры запроса");
+});
+
+await test("13. Удалены прежние функции хранения и подписи кэша", () => {
+  const removed = [
+    "createMemoryTerrainStorage", "buildDemCacheKey", "buildRoadsCacheKey", "hashRoadFilter",
+    "serializeBattleTerrain", "deserializeBattleTerrain", "BATTLE_TERRAIN_COMPACT_FORMAT",
+  ];
+  for (const name of removed) {
+    assert.equal(name in BT, false, name);
+    assert.equal(name in TP, false, name);
+  }
+  const labels = JSON.stringify(BT.BATTLE_TERRAIN_LABELS_RU);
+  assert.ok(!labels.includes("кэш"));
+  assert.ok(!labels.includes("сохранён"));
+  for (const label of [BT.BATTLE_TERRAIN_CHANGED_WARNING_RU, BT.BATTLE_TERRAIN_FALLBACK_LABEL_RU]) {
+    assert.ok(!/(fabdem|copernicus|overpass|openstreetmap|osm|mapbox|google|aws|s3|meteo|terrarium)/i.test(label));
+  }
+});
+
+assert.deepEqual(storageAccess, [], 'browser storage unused');
 assert.equal(globalNetworkCalls, 0, "globalThis.fetch ни разу не вызывался");
 console.log(`\nИтого: ${passed}/${passed + failed}`);
 if (failed > 0) process.exit(1);

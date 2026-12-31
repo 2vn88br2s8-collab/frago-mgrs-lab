@@ -808,10 +808,22 @@ function planRoute(view, unit, goal, maneuverMode) {
   if (!unit.position || !goal) return null;
   const attempts = [goal];
   for (const r of [15, 30, 60]) for (const az of [0, 90, 180, 270, 45, 135, 225, 315]) attempts.push(pointAlong(goal, az, r));
+  const fc = roadContextOf(view);
+  const be = fc ? battleTerrainOf(fc.state) : null;
+  const pref = be ? roadPreferenceFor(fc.state, view, unit, genericAttacker(fc.state, view.side, maneuverMode)) : null;
+  const env = pathScene(view);
+  let terrainEnv = null;
+  if (be) {
+    terrainEnv = { ...env };
+    if (be.elevationAt) terrainEnv.elevationAt = be.elevationAt;
+    terrainEnv.roadSegments = be.roadSegments;
+    if (pref?.preferRoads) terrainEnv.preferRoads = true;
+    if (pref?.avoidRoads) { terrainEnv.avoidRoads = true; terrainEnv.preferCover = true; }
+  }
   for (const gp of attempts) {
     let res;
     try {
-      res = findPath({ start: unit.position, goal: gp, profileId: profileFor(unit), ...pathScene(view) });
+      res = findPath({ start: unit.position, goal: gp, profileId: profileFor(unit), ...(terrainEnv ?? env) });
     } catch {
       res = null;
     }
@@ -832,9 +844,117 @@ function planRoute(view, unit, goal, maneuverMode) {
       etaTurns: 0,
       assignedTurn: view.turn,
       source: "ai",
+      ...(pref ?? {}),
     };
   }
   return null;
+}
+
+// ------------------------------------------------------------------ дороги и рельеф боевой местности
+
+/**
+ * Боевая местность (createBattleTerrainEnv): state.maneuverEnv, вложенное окружение местности
+ * или снимок state.terrainSnapshot. Нет местности — null, планы не меняются.
+ */
+function battleTerrainOf(state) {
+  if (!state || typeof state !== "object") return null;
+  const me = state.maneuverEnv && typeof state.maneuverEnv === "object" ? state.maneuverEnv : null;
+  let elevationAt = null;
+  let roadSegments = null;
+  for (const c of [me, me?.terrainEnv, me?.battleTerrain, me?.battleTerrainEnv, state.battleTerrainEnv, state.battleTerrain, state.terrainEnv]) {
+    if (!c || typeof c !== "object") continue;
+    if (!elevationAt && typeof c.elevationAt === "function") elevationAt = c.elevationAt;
+    if (!roadSegments && Array.isArray(c.roadSegments)) roadSegments = c.roadSegments;
+  }
+  if (!elevationAt && !roadSegments) return null;
+  return { elevationAt, roadSegments: roadSegments ?? [] };
+}
+
+function roadContextOf(view) {
+  const fc = firingContext.get(view);
+  return fc ?? null;
+}
+
+function genericAttackAreas(state, g, view) {
+  const fc = firingContext.get(view);
+  if (fc && Object.prototype.hasOwnProperty.call(fc, "roadArea")) return fc.roadArea ? [fc.roadArea] : [];
+  if (fc?.roadGenericAreas) return fc.roadGenericAreas;
+  const areas = [];
+  const st = state?.sideTasks?.[g];
+  if (state?.mode === "poligon" || st) {
+    const task = st ?? { type: "attack" };
+    const a = poligonTaskArea(state, g, task, view);
+    if (a && a.id !== "own_positions") areas.push(a);
+  } else {
+    for (const o of view.objectives || []) {
+      if (!o) continue;
+      const a = areaFromObjective(o, "objective");
+      if (a) areas.push(a);
+    }
+  }
+  if (fc) fc.roadGenericAreas = areas;
+  return areas;
+}
+
+/**
+ * Дороги — для техники при выдвижении к рубежу перехода в атаку и при перегруппировке.
+ * Наступающий у зоны контакта (Known противник или АО ближе roadAvoidNearContactM) выбирает укрытия.
+ */
+function roadPreferenceFor(state, view, unit, attacker) {
+  const be = battleTerrainOf(state);
+  if (!be || !unit?.position) return null;
+  const vehicle = Boolean(vehicleProfileOf(unit));
+  const nearM = AI_TASK_RULES.roadAvoidNearContactM;
+  if (attacker) {
+    let near = knownContacts(view).some((e) => e.knownDestroyed !== true && dist(unit.position, e.position) <= nearM);
+    if (!near) {
+      for (const a of genericAttackAreas(state, view.side, view)) {
+        if (distanceToTaskArea(unit.position, a) <= nearM) { near = true; break; }
+      }
+    }
+    if (near) return { preferRoads: false, avoidRoads: true };
+  }
+  return vehicle && be.roadSegments.length ? { preferRoads: true, avoidRoads: false } : null;
+}
+
+function genericAttacker(state, side, mode = null) {
+  if (mode === "withdraw") return false;
+  const t = state?.sideTasks?.[side];
+  if (t) return t.type === "attack";
+  return true;
+}
+
+/** Помечает маршруты подсказкой для фазы движения; путь строится один раз, в фазе движения. */
+function tagRoadPreferences(state, g, view, orders, attacker) {
+  const be = battleTerrainOf(state);
+  if (!be) return;
+  const byId = new Map((view.friendlyUnits || []).filter(Boolean).map((u) => [String(u.id), u]));
+  for (const o of orders || []) {
+    if (!o || !o.route || typeof o.route !== "object" || Array.isArray(o.route)) continue;
+    const unit = byId.get(String(o.unitId));
+    const mode = o.maneuverMode ?? o.route.maneuverMode;
+    const pref = roadPreferenceFor(state, view, unit, attacker && mode !== "withdraw");
+    const route = o.route;
+    const changed = Boolean(route.preferRoads) !== Boolean(pref?.preferRoads) || Boolean(route.avoidRoads) !== Boolean(pref?.avoidRoads);
+    if (pref?.avoidRoads && route.maneuverRoute && changed && (route.preferRoads || route.taskGoal)) {
+      // Вход в зону контакта: оставшийся путь построит фаза движения уже с учётом укрытий.
+      const rest = Array.isArray(route.waypoints) ? route.waypoints.slice(route.waypointsReached ?? 0) : [];
+      const goal = route.taskGoal ?? rest[rest.length - 1] ?? routeGoal(route);
+      if (goal) {
+        route.waypoints = rest.length ? rest : [deepClone(goal)];
+        route.waypointsReached = 0;
+        delete route.maneuverRoute;
+        route.points = [];
+        route.nextIndex = 0;
+      }
+    }
+    delete route.preferRoads;
+    delete route.avoidRoads;
+    if (pref) {
+      route.preferRoads = pref.preferRoads;
+      route.avoidRoads = pref.avoidRoads;
+    }
+  }
 }
 
 // ------------------------------------------------------------------ вспомогательное
@@ -1800,6 +1920,7 @@ function planAiTaskTurn(state, g, options, task) {
   const type = task.type === "defense" ? "defense" : "attack";
   const poligon = state?.mode === "poligon" || Boolean(state?.sideTasks);
   const area = poligon && state?.sideTasks?.[g] ? poligonTaskArea(state, g, task, view) : taskAreaOf(state, g, task, view);
+  if (type === "attack" && firingContext.has(view) && battleTerrainOf(state)) firingContext.get(view).roadArea = area ?? null;
   const units = [...view.friendlyUnits].sort((a, b) => String(a.id).localeCompare(String(b.id)));
   const orders = [];
   const arrive = AI_TASK_RULES.arriveSlotM ?? 40;
@@ -2016,6 +2137,7 @@ function planAiTaskTurn(state, g, options, task) {
       });
     }
 
+    tagRoadPreferences(state, g, view, orders, false);
     return JSON.parse(JSON.stringify({
       version: AI_COMMANDER_VERSION,
       side: g,
@@ -2451,6 +2573,7 @@ function planAiTaskTurn(state, g, options, task) {
     });
   }
 
+  tagRoadPreferences(state, g, view, orders, type === "attack");
   return JSON.parse(JSON.stringify({
     version: AI_COMMANDER_VERSION,
     side: g,
@@ -2675,6 +2798,7 @@ export function planAiTurn(state, side = "rf", options = {}) {
     },
     orders,
   };
+  tagRoadPreferences(state, g, view, orders, genericAttacker(state, g));
   return JSON.parse(JSON.stringify(plan));
 }
 
