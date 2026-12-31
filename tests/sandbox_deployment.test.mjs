@@ -123,7 +123,7 @@ test("5. Взвод: два эшелона — 2 отделения вперед
   const s1 = L("mr1_pl1_sq1"), s2 = L("mr1_pl1_sq2"), s3 = L("mr1_pl1_sq3");
   assert.ok(Math.abs(s1.depthM - s2.depthM) <= 10);
   assert.ok(s3.depthM - s1.depthM >= 150, "третье отделение сзади: " + (s3.depthM - s1.depthM));
-  assert.ok(Math.abs(s1.acrossM - s2.acrossM) >= 100, "передние отделения разнесены");
+  assert.ok(Math.abs(s1.acrossM - s2.acrossM) >= 99, "передние отделения разнесены (шаг 100 м по нормам, допуск 1 м на округление координат)");
   assert.ok(Math.abs(s3.acrossM - (s1.acrossM + s2.acrossM) / 2) <= 30, "отделение второго эшелона между передними");
 
   const line = build(withTemplates({ battalion: "line", company: "line", platoon: "line" }));
@@ -250,7 +250,7 @@ test("9. Все отряды стоят в зоне своей стороны; �
   }
   const data = JSON.parse(fs.readFileSync(path.join(ROOT, "data/sandbox_deployment.json"), "utf8"));
   for (const k of ["start", "zone", "support", "postureTemplates"]) assert.equal(data[k].tag, "допущение", k);
-  for (const lvl of ["battalion", "company", "platoon"]) assert.equal(data.levels[lvl].tag, "допущение", lvl);
+  for (const lvl of ["squad", "platoon", "company", "battalion"]) assert.equal(data.norms[lvl].source, "user requirement", lvl);
 });
 
 test("10. Гигиена: без недетерминированной случайности и запрещённого сокращения", () => {
