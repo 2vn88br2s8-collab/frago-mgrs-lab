@@ -45,6 +45,7 @@ import { getSoilAtLatLon } from "./theater_soil_map.js";
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import AI_TASK_RULES from "../data/ai_task_rules.json" with { type: "json" };
 import { submitFireMission, previewFireMission, knownContactsForSide, normalizeFireSide } from "./fire_mission_api.js";
+import * as SandboxDeployment from "./sandbox_deployment.js";
 
 export const AI_COMMANDER_VERSION = "1.0.0";
 
@@ -1079,13 +1080,11 @@ function taskAreaOf(state, side, task, view) {
   add(st?.area);
   add(state?.objectivesBySide?.[side]);
   add(state?.scenario?.objectivesBySide?.[side]);
-  add(state?.sandboxVictory?.objectivesBySide?.[side]);
-  for (const bag of [state?.defensiveAreas, state?.scenario?.defensiveAreas, state?.sandboxVictory?.defensiveAreas]) {
-    if (bag && typeof bag === "object") Object.values(bag).forEach(add);
+  for (const bag of [state?.defensiveAreas, state?.scenario?.defensiveAreas]) {
+    if (bag && typeof bag === "object") add(bag[side]);
   }
   const defaultPools = [];
   if (st?.area) defaultPools.push(st.area);
-  if (Array.isArray(state?.sandboxVictory?.areas)) defaultPools.push(...state.sandboxVictory.areas);
   const same = (id) => pools.find((a) => id !== undefined && id !== null && String(a.id) === String(id) && hasAreaPolygon(a)) ?? null;
 
   if (task?.area && typeof task.area === "object") {
@@ -1111,7 +1110,7 @@ function taskAreaOf(state, side, task, view) {
       }
     }
   }
-  const sideObjective = state?.objectivesBySide?.[side] ?? state?.scenario?.objectivesBySide?.[side] ?? state?.sandboxVictory?.objectivesBySide?.[side];
+  const sideObjective = state?.objectivesBySide?.[side] ?? state?.scenario?.objectivesBySide?.[side];
   if (!st?.area && sideObjective) {
     const norm = normalizeTaskArea(sideObjective, "task_area", defR);
     if (norm) return norm;
@@ -1505,6 +1504,190 @@ function boundDistanceM(state, unit, mode, atkRules) {
   return Math.max(120, Math.round(baseMPerMin * speedFactor * turnMin * util));
 }
 
+
+// ------------------------------------------------------------------ район задачи Полигона по оси и опорным пунктам
+
+
+function polygonCentroidOf(polygon) {
+  const pts = (polygon || []).map(posOf).filter(Boolean);
+  if (pts.length < 3) return null;
+  const o = pts[0];
+  const loc = pts.map((p) => localEN(o, p));
+  let a2 = 0; let ce = 0; let cn = 0;
+  for (let i = 0, j = loc.length - 1; i < loc.length; j = i++) {
+    const f = loc[j].e * loc[i].n - loc[i].e * loc[j].n;
+    a2 += f;
+    ce += (loc[j].e + loc[i].e) * f;
+    cn += (loc[j].n + loc[i].n) * f;
+  }
+  if (Math.abs(a2) < 1e-6) return centroid(pts.map((position) => ({ position })));
+  return offsetPoint(o, ce / (3 * a2), cn / (3 * a2));
+}
+
+function convexHullOf(points) {
+  const pts = [];
+  const seen = new Set();
+  for (const q of points) {
+    const p = posOf(q);
+    if (!p) continue;
+    const k = p.lat.toFixed(7) + "," + p.lon.toFixed(7);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    pts.push(p);
+  }
+  if (pts.length < 3) return pts;
+  const o = pts[0];
+  const loc = pts.map((p) => ({ p, ...localEN(o, p) })).sort((a, b) => a.e - b.e || a.n - b.n);
+  const cross = (a, b, c) => (b.e - a.e) * (c.n - a.n) - (b.n - a.n) * (c.e - a.e);
+  const lower = [];
+  for (const pt of loc) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], pt) <= 0) lower.pop();
+    lower.push(pt);
+  }
+  const upper = [];
+  for (let i = loc.length - 1; i >= 0; i--) {
+    const pt = loc[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], pt) <= 0) upper.pop();
+    upper.push(pt);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper).map((x) => x.p);
+}
+
+function axisMidpointOf(state) {
+  const axis = Array.isArray(state?.contactAxis) ? state.contactAxis : (Array.isArray(state?.sandboxSetup?.contactAxis) ? state.sandboxSetup.contactAxis : null);
+  if (!axis || axis.length < 2 || typeof SandboxDeployment.validateContactAxis !== "function") return null;
+  try {
+    const v = SandboxDeployment.validateContactAxis(axis);
+    return v?.ok && v.midpoint ? posOf(v.midpoint) : null;
+  } catch {
+    return null;
+  }
+}
+
+function areaFromObjective(o, fallbackId) {
+  if (!o || typeof o !== "object") return null;
+  const polygon = Array.isArray(o.polygon) ? o.polygon.map(posOf).filter(Boolean) : null;
+  let center = posOf(o.center ?? o.centre) ?? (polygon && polygon.length >= 3 ? polygonCentroidOf(polygon) : posOf(o));
+  if (!center) return null;
+  const out = {
+    id: o.id ?? fallbackId,
+    name: o.name ?? o.nameRu ?? o.labelRu ?? "район задачи",
+    center,
+    radiusM: typeof o.radiusM === "number" && o.radiusM > 0 ? o.radiusM : (AI_TASK_RULES.defaultAreaRadiusM ?? 300),
+  };
+  if (polygon && polygon.length >= 3) out.polygon = polygon;
+  if (Array.isArray(o.frontLine)) out.frontLine = o.frontLine;
+  if (Array.isArray(o.rearLine)) out.rearLine = o.rearLine;
+  if (Number.isFinite(o.rearBearingDeg)) out.rearBearingDeg = o.rearBearingDeg;
+  if (o.ownerSide !== undefined) out.ownerSide = o.ownerSide;
+  if (o.kind !== undefined) out.kind = o.kind;
+  return out;
+}
+
+/**
+ * Район задачи стороны в Полигоне.
+ * Наступающий против обороны — огрублённый «Объект 1» из getAttackerObjectives(state.scenario, side).
+ * Обороняющийся — свои опорные пункты sideTasks[side].strongpoints (точные).
+ * Встречный бой — круг в середине оси.
+ */
+function poligonTaskArea(state, g, task, view) {
+  const enemy = opposingSide(g);
+  const enemyType = state?.sideTasks?.[enemy]?.type ?? null;
+  const type = task?.type === "defense" ? "defense" : "attack";
+  if (type === "attack" && enemyType === "attack") {
+    const base = taskAreaOf(state, g, task, view);
+    const mid = axisMidpointOf(state);
+    if (!mid) return base;
+    const radiusM = base && !hasAreaPolygon(base) && base.radiusM ? base.radiusM : 600;
+    return { id: base?.id ?? "axis_midpoint", name: base?.name ?? "середина оси", center: mid, radiusM, kind: "axis_key_terrain" };
+  }
+  if (type === "attack") {
+    const fn = SandboxDeployment.getAttackerObjectives;
+    if (typeof fn === "function") {
+      const res = state?.scenario ? fn(state.scenario, g) : [];
+      const list = Array.isArray(res) ? res : [];
+      // Первая цель — «Объект 1»: все ВОП первого эшелона.
+      const first = list.find((o) => o && (o.id === "obj_1" || o.number === 1)) ?? list[0];
+      const area = areaFromObjective(first, "attacker_objective");
+      if (area) return area;
+    } else {
+      // Совместимость только при отсутствии экспорта: открытые огрублённые данные своей задачи.
+      const ownObjectives = state?.sideTasks?.[g]?.objectives;
+      if (Array.isArray(ownObjectives) && ownObjectives.length) {
+        const first = ownObjectives.find((o) => o && (o.id === "obj_1" || o.number === 1)) ?? ownObjectives[0];
+        const area = areaFromObjective(first, "attacker_objective");
+        if (area) return area;
+      }
+    }
+    // Старые состояния без сценария или пустой список целей: только центр и радиус своей задачи.
+    const src = task?.area && typeof task.area === "object" ? task.area : state?.sideTasks?.[g]?.area;
+    const center = posOf(src?.center ?? src?.centre);
+    if (center) {
+      return {
+        id: src.id ?? task?.areaId ?? "task_area",
+        name: src.name ?? src.nameRu ?? src.labelRu ?? "район задачи",
+        center,
+        radiusM: typeof src.radiusM === "number" && src.radiusM > 0 ? src.radiusM : (AI_TASK_RULES.defaultAreaRadiusM ?? 300),
+        ...(src.kind !== undefined ? { kind: src.kind } : {}),
+      };
+    }
+    if (view.ao?.center) {
+      const cap = AI_TASK_RULES.aoFallbackRadiusM ?? 400;
+      return { id: "ao", name: "центр района операции", center: view.ao.center, radiusM: Math.min(cap, view.ao.radiusM ?? cap) };
+    }
+    const own = view.friendlyUnits.filter((u) => u.position);
+    const c = centroid(own);
+    return c ? { id: "own_positions", name: "свои позиции", center: c, radiusM: AI_TASK_RULES.defaultAreaRadiusM ?? 300 } : null;
+  }
+  // Оборона: свои опорные пункты.
+  const own = state?.sideTasks?.[g]?.strongpoints;
+  const spsAll = Array.isArray(own) ? own.filter((sp) => sp && Array.isArray(sp.polygon) && sp.polygon.length >= 3) : [];
+  // Район обороны стороны строится по взводным опорным пунктам и КСП рот;
+  // ротные опорные пункты шире этого района, поэтому в оболочку не входят.
+  const platoons = spsAll.filter((sp) => sp.kind === "platoon" || !spsAll.some((x) => x.kind === "platoon"));
+  const sps = platoons.length ? platoons : spsAll;
+  if (sps.length) {
+    const hull = convexHullOf([
+      ...sps.flatMap((sp) => sp.polygon),
+      ...spsAll.flatMap((sp) => (Array.isArray(sp.cpArea?.polygon) ? sp.cpArea.polygon : [])),
+    ]);
+    if (hull.length >= 3) {
+      const src = state?.sideTasks?.[g]?.area ?? task?.area ?? null;
+      // Центр и радиус своего района сохраняются, если район задан: на прямой оси поведение прежнее.
+      const srcCenter = posOf(src?.center ?? src?.centre);
+      const center = srcCenter ?? polygonCentroidOf(hull) ?? centroid(hull.map((position) => ({ position })));
+      let radiusM = 0;
+      for (const q of hull) radiusM = Math.max(radiusM, dist(center, q));
+      if (srcCenter && typeof src.radiusM === "number" && src.radiusM > 0) radiusM = src.radiusM;
+      const out = {
+        id: src?.id ?? task?.areaId ?? ("strongpoints_" + g),
+        name: src?.name ?? "район обороны",
+        center,
+        radiusM: Math.max(1, Math.round(radiusM)),
+        polygon: hull,
+        ownerSide: g,
+        kind: "defensive_area",
+      };
+      const lines = src && sideGroup(src.ownerSide) === g ? src : null;
+      if (lines && Array.isArray(lines.frontLine)) out.frontLine = lines.frontLine;
+      if (lines && Array.isArray(lines.rearLine)) out.rearLine = lines.rearLine;
+      if (lines && Number.isFinite(lines.rearBearingDeg)) out.rearBearingDeg = lines.rearBearingDeg;
+      return out;
+    }
+  }
+  const area = taskAreaOf(state, g, task, view);
+  if (area && hasAreaPolygon(area)) {
+    const c = polygonCentroidOf(area.polygon);
+    if (c && !posOf(state?.sideTasks?.[g]?.area?.center ?? task?.area?.center)) area.center = c;
+    const src = state?.sideTasks?.[g]?.area;
+    if (src && Array.isArray(src.frontLine)) area.frontLine = src.frontLine;
+    if (src && Array.isArray(src.rearLine)) area.rearLine = src.rearLine;
+  }
+  return area;
+}
+
 function buildSideTaskContext(state, g, view, area, units, task) {
   const atkRules = AI_TASK_RULES.attack || {};
   const initOwn = Array.isArray(state?.initialUnits)
@@ -1524,10 +1707,22 @@ function buildSideTaskContext(state, g, view, area, units, task) {
     if (rawWithSec) forwardDeg = rawWithSec.sectorBearingDeg;
     else forwardDeg = task?.deploySide === "right" ? 270 : 90;
   }
-  // Своя полоса обороны задаётся углами: передний край (0, 1), тыльный край (2, 3).
-  if (task?.type === "defense" && hasAreaPolygon(area) && area.kind === "defensive_area" && area.polygon.length === 4 && sideGroup(area.ownerSide) === g) {
-    const front = centroid([{ position: area.polygon[0] }, { position: area.polygon[1] }]);
-    const back = centroid([{ position: area.polygon[2] }, { position: area.polygon[3] }]);
+  // Своя полоса обороны: передний и тыльный края — ломаные frontLine/rearLine
+  // (смещённые вдоль гнутой оси). Для прежнего четырёхугольника без ломаных —
+  // передний край (0, 1), тыльный край (2, 3).
+  if (task?.type === "defense" && hasAreaPolygon(area) && area.kind === "defensive_area" && sideGroup(area.ownerSide) === g) {
+    const linePts = (line) => (Array.isArray(line) ? line.map(posOf).filter(Boolean) : []);
+    const frontLine = linePts(area.frontLine);
+    const rearLine = linePts(area.rearLine);
+    let front = null;
+    let back = null;
+    if (frontLine.length && rearLine.length) {
+      front = centroid(frontLine.map((position) => ({ position })));
+      back = centroid(rearLine.map((position) => ({ position })));
+    } else if (area.polygon.length === 4) {
+      front = centroid([{ position: area.polygon[0] }, { position: area.polygon[1] }]);
+      back = centroid([{ position: area.polygon[2] }, { position: area.polygon[3] }]);
+    }
     if (front && back && dist(front, back) > 1) forwardDeg = azimuthDeg(back, front);
   }
   const rearDeg = (forwardDeg + 180) % 360;
@@ -1603,7 +1798,8 @@ function planAiTaskTurn(state, g, options, task) {
     view.detectedEnemies = view.detectedEnemies.filter((e) => e.knownDestroyed !== true);
   }
   const type = task.type === "defense" ? "defense" : "attack";
-  const area = taskAreaOf(state, g, task, view);
+  const poligon = state?.mode === "poligon" || Boolean(state?.sideTasks);
+  const area = poligon && state?.sideTasks?.[g] ? poligonTaskArea(state, g, task, view) : taskAreaOf(state, g, task, view);
   const units = [...view.friendlyUnits].sort((a, b) => String(a.id).localeCompare(String(b.id)));
   const orders = [];
   const arrive = AI_TASK_RULES.arriveSlotM ?? 40;

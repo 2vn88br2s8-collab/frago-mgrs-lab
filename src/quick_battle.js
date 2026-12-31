@@ -2461,6 +2461,17 @@ export function applySandboxScenarioToState(state, scenario) {
   state.sideProfiles = clone(scenario.sideProfiles);
   state.controllers = clone(scenario.controllers);
   state.sideTasks = clone(scenario.sideTasks);
+  // Только открытые огрублённые цели наступающих: без опорных пунктов и условий победы.
+  const coarseObjectives = {};
+  for (const side of Object.keys(state.sideTasks || {})) {
+    const t = state.sideTasks[side];
+    const c = scenario.attackerObjectivesBySide?.[side] ?? (t?.type === "attack" ? t.objectives : null);
+    if (t?.type === "attack" && Array.isArray(c)) coarseObjectives[side] = clone(c);
+  }
+  state.scenario = {
+    sideTasks: Object.fromEntries(Object.entries(state.sideTasks || {}).map(([side, t]) => [side, { type: t?.type }])),
+    attackerObjectivesBySide: coarseObjectives,
+  };
   state.sandboxVictory = clone(scenario.sandboxVictory);
   state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
   state.sandboxSetup = clone(scenario.setup);
