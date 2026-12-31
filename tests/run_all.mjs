@@ -82,6 +82,13 @@ const specialists = [
   { name: "combat_status_ui", file: "./combat_status_ui.test.mjs" },
   { name: "combat_status_perf", file: "./combat_status_perf.test.mjs" },
   { name: "combat_status_wiring", file: "./combat_status_wiring.test.mjs" },
+  { name: "sandbox_setup", file: "./sandbox_setup.test.mjs" },
+  { name: "sandbox_victory", file: "./sandbox_victory.test.mjs" },
+  { name: "sandbox_poligon_ui", file: "./sandbox_poligon_ui.test.mjs" },
+  { name: "sandbox_stage1", file: "./sandbox_stage1.test.mjs" },
+  { name: "sandbox_personnel", file: "./sandbox_personnel.test.mjs" },
+  { name: "sandbox_personnel_wiring", file: "./sandbox_personnel_wiring.test.mjs" },
+  { name: "symbol_tone", file: "./symbol_tone.test.mjs" },
 ];
 
 function parseCounts(text) {

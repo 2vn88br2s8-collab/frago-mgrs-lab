@@ -16,6 +16,7 @@ import {
   WEATHER_PRESETS,
   TIME_OF_DAY_PRESETS,
 } from "../src/quick_battle.js";
+import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
 import {
   SANDBOX_LAYOUTS,
   SANDBOX_START_DISTANCES,
@@ -25,7 +26,6 @@ import {
   validateSandboxSetup,
   serializeSandboxSetup,
   deserializeSandboxSetup,
-  buildSandboxScenario,
   listSandboxStructures,
   summarizeStructure,
 } from "../src/quick_battle.js";
@@ -759,7 +759,9 @@ export function buildPoligonScreenHtml(ui) {
 
 /**
  * Экран «Полигон». opts: { mount, seed, personnelFactory, onLaunch }.
- * personnelFactory передаётся в buildSandboxScenario (генератор личного состава PERSONNEL).
+ * personnelFactory передаётся в buildSandboxScenarioWithPersonnel (генератор личного состава PERSONNEL).
+ * Без personnelFactory используется генератор по умолчанию из src/sandbox_personnel_factory.js;
+ * personnelFactory: null оставляет отряды без бойцов (personnelPending: true).
  */
 export function createPoligonModal(opts = {}) {
   const mount = opts.mount || document.body;
@@ -914,7 +916,7 @@ export function createPoligonModal(opts = {}) {
       setMsg(check.ok ? "Бюджет сил превышен." : check.errors.join(" "));
       return null;
     }
-    const scenario = buildSandboxScenario(setup, opts.personnelFactory ? { personnelFactory: opts.personnelFactory } : {});
+    const scenario = buildSandboxScenarioWithPersonnel(setup, opts.personnelFactory !== undefined ? { personnelFactory: opts.personnelFactory } : {});
     if (typeof opts.onLaunch === "function") opts.onLaunch(scenario, setup);
     close();
     return scenario;
