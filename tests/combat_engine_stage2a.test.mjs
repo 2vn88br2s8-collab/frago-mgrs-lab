@@ -920,24 +920,23 @@ test("7e. Классификация реальных identified БМП (afv -> 
   assert.equal(ranked[0].target.id, "near_unk", "два неопознанных контакта упорядочены по дистанции под пресетом infantry");
   // И на уровне движка: два неопознанных (detected) контакта с разными Actual-классами (танк ближе, пехота дальше)
   // под пресетом infantry выбирается ближайший по дистанции (танк), а не пехота из Actual!
-  const posNear = offsetMeters(ANCHOR, 160, 0);
-  const posFar = offsetMeters(ANCHOR, 260, 0);
+  const posNear = offsetMeters(ANCHOR, 180, 0);
+  const posFar = offsetMeters(ANCHOR, 300, 0);
   const stUnkRank = TE.createGameState({
     seed: 2755,
     aiEnabled: false,
+    weather: "fog", // в тумане оба контакта остаются неопознанными (не identified)
     units: [
       { id: "z1", name: "ЗСУ", side: "zsu", position: posZ, soldiers: makeSquad("zsu", posZ, 90, "z1") },
       { id: "r_tank_near", name: "Танк-близко", side: "rf", profileId: "t72b", type: "vehicle", sizeClass: "tank", position: posNear, soldiers: makeSquad("rf", posNear, 91, "rtn"), holdFire: true },
       { id: "r_inf_far", name: "Пехота-дальше", side: "rf", type: "infantry", position: posFar, soldiers: makeSquad("rf", posFar, 92, "rif"), holdFire: true },
     ],
   });
-  stUnkRank.intel.turn = 1;
-  stUnkRank.intel.contacts.zsu = {
-    r_tank_near: { targetId: "r_tank_near", contactId: "c_tn", level: "detected", confidence: 0.4, lastSeenTurn: 1, lastSeenPos: posNear, reportedPos: posNear, errorRadiusM: 30, reportedType: "unknown", reportedClass: "unknown", reportedSizeClass: "unknown" },
-    r_inf_far: { targetId: "r_inf_far", contactId: "c_if", level: "detected", confidence: 0.4, lastSeenTurn: 1, lastSeenPos: posFar, reportedPos: posFar, errorRadiusM: 30, reportedType: "unknown", reportedClass: "unknown", reportedSizeClass: "unknown" },
-  };
   TE.setSideDoctrine(stUnkRank, "zsu", { roe: "weapons_free", targetingPriority: "infantry" });
   const engUnk = TE.resolveTurn(stUnkRank).engagements.find((e) => e.attackerId === "z1");
+  assert.deepEqual(stUnkRank.units[0].detectedEnemyIds.slice().sort(), ["r_inf_far", "r_tank_near"], "z1 обнаружил оба контакта");
+  assert.notEqual(stUnkRank.intel.contacts.zsu.r_tank_near?.level, "identified", "ближний танк не опознан");
+  assert.notEqual(stUnkRank.intel.contacts.zsu.r_inf_far?.level, "identified", "дальняя пехота не опознана");
   assert.ok(engUnk, "z1 открыл огонь по одному из неопознанных контактов при weapons_free");
   assert.equal(engUnk.targetId, "r_tank_near", "под пресетом infantry два неопознанных контакта с разными Actual-классами ранжируются по дистанции");
 
