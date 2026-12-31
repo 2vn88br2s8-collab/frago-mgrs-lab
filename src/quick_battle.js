@@ -2798,4 +2798,16 @@ export {
   returnVehicle,
   createReserveGroup,
   releaseReserveGroup,
+  syncLogisticsCarrierLosses,
+  pickupImmobilizedCargo,
 } from "./sandbox_logistics_network.js";
+
+export {
+  classifyVehicleState,
+  transferCargoFromImmobilized,
+  requestRepair,
+  advanceRepair,
+  recrewVehicle,
+  crewSizeFor,
+  VEHICLE_RECOVERY_DATA,
+} from "./vehicle_recovery.js";

@@ -6,6 +6,7 @@ import LOGISTICS_DATA from "../data/sandbox_logistics.json" with { type: "json" 
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import { CARRIER_TYPES, DEFAULT_REORDER_THRESHOLD } from "./logistics_economy.js";
 import { CASEVAC_SHUTTLE_DEFAULTS } from "./casevac_shuttle.js";
+import { classifyVehicleState, transferCargoFromImmobilized } from "./vehicle_recovery.js";
 import { deploymentFrame, deploymentLatLon, toLocal } from "./sandbox_deployment.js";
 
 const SIDES = ["zsu", "rf"];
@@ -481,9 +482,11 @@ function ensure(obj, side, opts = {}) {
   if (stored) {
     stored.phase = phase;
     syncDetachmentCarriers(obj, side, stored);
+    syncCarrierLosses(obj, side, stored);
     return stored;
   }
   const network = generateNetwork(obj, side, phase);
+  syncCarrierLosses(obj, side, network);
   writeStore(obj, side, network);
   return network;
 }
@@ -682,7 +685,13 @@ export function addLogisticsRoute(obj, side, spec = {}, opts = {}) {
   if (reason) return fail(reason, clone(network));
   const id = spec.id ? String(spec.id) : nextRouteId(network);
   if (network.routes.some((r) => r.id === id)) return fail("Маршрут с таким id уже есть.", clone(network));
-  network.routes.push(normalizeRoute(network, spec, id));
+  const created = normalizeRoute(network, spec, id);
+  created.status = "действует";
+  network.routes.push(created);
+  for (const cid of created.carrierIds) {
+    const c = resolveCarrier(network, cid);
+    if (c && !c.cargo) c.cargo = { kind: created.cargo, routeId: created.id, lost: false, availableForPickup: false };
+  }
   const armourException = bindRouteCarriers(network, spec);
   writeStore(obj, side, network);
   if (armourException) return ok("Маршрут добавлен. " + companyLegRule(), clone(network));
@@ -983,6 +992,110 @@ export function releaseReserveGroup(obj, side, groupId, opts = {}) {
   network.reserves = network.reserves.filter((g) => g.id !== groupId);
   writeStore(obj, side, network);
   return ok("Группа распущена.", clone(network));
+}
+
+
+function carrierVehicleUnit(obj, carrier) {
+  return findUnit(obj, carrier.unitId);
+}
+
+function carrierState(obj, carrier) {
+  const u = carrierVehicleUnit(obj, carrier);
+  return u ? classifyVehicleState(u) : "operational";
+}
+
+function routeCargoRecord(route) {
+  return { kind: route.cargo, routeId: route.id, lost: false, availableForPickup: false };
+}
+
+function markRouteDisrupted(route, carrier, reasonRu) {
+  route.status = "сорван";
+  route.disruptedBy = carrier.id;
+  route.disruptedReasonRu = reasonRu;
+  route.carrierIds = route.carrierIds.filter((id) => id !== carrier.id && id !== carrier.unitId);
+}
+
+function syncCarrierLosses(obj, side, network) {
+  if (!Array.isArray(network.carriers)) return;
+  for (const route of network.routes || []) {
+    if (!route.status) route.status = "действует";
+  }
+  for (const carrier of network.carriers) {
+    const state = carrierState(obj, carrier);
+    carrier.vehicleState = state;
+    const routes = (network.routes || []).filter((r) => r.carrierIds.includes(carrier.id) || r.carrierIds.includes(carrier.unitId));
+    if (state === "destroyed") {
+      if (carrier.cargo && carrier.cargo.lost !== true) carrier.cargo.lost = true;
+      carrier.cargoLost = true;
+      carrier.cargoAvailableForPickup = false;
+      carrier.operational = false;
+      for (const route of routes) {
+        route.cargoLost = true;
+        markRouteDisrupted(route, carrier, "Перевозчик уничтожен: плечо сорвано, груз потерян.");
+      }
+      continue;
+    }
+    if (state === "immobilized") {
+      if (!carrier.cargo && routes[0]) carrier.cargo = routeCargoRecord(routes[0]);
+      const hasCargo = carrier.cargo && carrier.cargo.lost !== true && cargoPresent(carrier.cargo);
+      carrier.cargoAvailableForPickup = Boolean(hasCargo);
+      if (carrier.cargo && hasCargo) carrier.cargo.availableForPickup = true;
+      carrier.operational = false;
+      continue;
+    }
+    if (state === "crew_lost") {
+      carrier.operational = false;
+      carrier.cargoAvailableForPickup = false;
+      continue;
+    }
+    if (carrier.operational === false && carrier.vehicleState === "operational") carrier.operational = true;
+    if (carrier.operational === undefined) carrier.operational = true;
+    carrier.cargoAvailableForPickup = false;
+  }
+}
+
+function cargoPresent(cargo) {
+  if (!cargo) return false;
+  if (typeof cargo.amountKg === "number") return cargo.amountKg > 0;
+  if (typeof cargo.amount === "number") return cargo.amount > 0;
+  if (Array.isArray(cargo.items)) return cargo.items.length > 0;
+  return Boolean(cargo.kind) && cargo.transferredTo == null;
+}
+
+export function syncLogisticsCarrierLosses(obj, side, opts = {}) {
+  const network = ensure(obj, side, opts);
+  if (opts.viewerSide && opts.viewerSide !== side) return fail("Сеть другой стороны недоступна.", visible(obj, side, opts, network));
+  syncCarrierLosses(obj, side, network);
+  writeStore(obj, side, network);
+  return ok("Состояние перевозчиков обновлено.", clone(network));
+}
+
+export function pickupImmobilizedCargo(obj, side, fromCarrierId, toCarrierId, opts = {}) {
+  const network = ensure(obj, side, opts);
+  if (opts.viewerSide && opts.viewerSide !== side) return fail("Сеть другой стороны недоступна.", visible(obj, side, opts, network));
+  syncCarrierLosses(obj, side, network);
+  const from = resolveCarrier(network, fromCarrierId);
+  const to = resolveCarrier(network, toCarrierId);
+  if (!from || !to) return fail("Перевозчик не найден.", clone(network));
+  const fromUnit = carrierVehicleUnit(obj, from);
+  const toUnit = carrierVehicleUnit(obj, to);
+  if (!fromUnit || !toUnit) return fail("Подразделение перевозчика не найдено.", clone(network));
+  if (from.vehicleState !== "immobilized") return fail("Груз забирают только с обездвиженной, но не уничтоженной машины.", clone(network));
+  if (!from.cargo || !cargoPresent(from.cargo)) return fail("На обездвиженной машине нет груза для передачи.", clone(network));
+  if (to.vehicleState !== "operational") return fail("Машина-приёмщик не может двигаться или не имеет экипажа.", clone(network));
+  const fromPos = fromUnit.position;
+  const toPos = toUnit.position;
+  const holderFrom = { id: from.id, side, position: fromPos, cargo: from.cargo };
+  const holderTo = { id: to.id, side, position: toPos, cargo: to.cargo || null, capacityKg: to.capacityKg };
+  const proxyFrom = { ...holderFrom, vehicleLost: fromUnit.vehicleLost, vehicle: fromUnit.vehicle, damageState: fromUnit.damageState, stage: fromUnit.stage };
+  const proxyTo = { ...holderTo, vehicleLost: toUnit.vehicleLost, vehicle: toUnit.vehicle, damageState: toUnit.damageState, stage: toUnit.stage, soldiers: toUnit.soldiers, crew: toUnit.crew, crewAlive: toUnit.crewAlive };
+  const res = transferCargoFromImmobilized(proxyFrom, proxyTo);
+  if (!res.ok) return fail(res.reasonRu, clone(network));
+  from.cargo = proxyFrom.cargo;
+  to.cargo = proxyTo.cargo;
+  from.cargoAvailableForPickup = false;
+  writeStore(obj, side, network);
+  return ok(res.reasonRu, clone(network), { cargo: res.cargo });
 }
 
 export function getLogisticsView(obj, viewerSide, opts = {}) {

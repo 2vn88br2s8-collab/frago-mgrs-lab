@@ -11,6 +11,8 @@ import {
   returnVehicle,
   createReserveGroup,
   releaseReserveGroup,
+  syncLogisticsCarrierLosses,
+  pickupImmobilizedCargo,
 } from "../src/sandbox_logistics_network.js";
 import { deploymentFrame, toLocal } from "../src/sandbox_deployment.js";
 import { DEFAULT_REORDER_THRESHOLD } from "../src/logistics_economy.js";
@@ -485,6 +487,76 @@ test("возврат машины восстанавливает её в бро�
   assert.equal(unit.vehicleFireAssetLost, false);
   assert.equal(detachVehicle(sc, "zsu", c.id, "evac").ok, true);
   assert.equal(addLogisticsRoute(sc, "zsu", { from: collect.id, to: post.id, cargo: "wounded", carrierIds: [c.id] }).ok, false);
+});
+
+test("уничтоженный перевозчик снимается с маршрута, плечо сорвано, груз потерян", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const own = net.carriers.find((c) => c.kind === "company_vehicle" && c.companyId === "mr1");
+  detachVehicle(sc, "zsu", own.id, "supply");
+  const supply = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === "mr1");
+  const platoon = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === "mr1");
+  const added = addLogisticsRoute(sc, "zsu", { from: supply.id, to: platoon.id, cargo: "ammo", carrierIds: [own.id] });
+  assert.equal(added.ok, true, added.reasonRu);
+  const u = sc.units.find((x) => x.id === own.unitId);
+  u.damageState = { hullHp: 0 };
+  const synced = syncLogisticsCarrierLosses(sc, "zsu");
+  assert.equal(synced.ok, true, synced.reasonRu);
+  const carrier = synced.network.carriers.find((c) => c.id === own.id);
+  const route = synced.network.routes.find((r) => r.id === added.network.routes[0].id);
+  assert.equal(carrier.vehicleState, "destroyed");
+  assert.equal(carrier.cargoLost, true);
+  assert.equal(route.status, "сорван");
+  assert.equal(route.cargoLost, true);
+  assert.equal(route.carrierIds.includes(own.id), false);
+  const hidden = getLogisticsNetwork(sc, "zsu", { viewerSide: "rf" });
+  assert.equal(hidden.hidden, true);
+  assert.equal(hidden.routes.length, 0);
+  assert.equal(JSON.stringify(getLogisticsView(sc, "rf")).includes("сорван"), false);
+});
+
+test("обездвиженный перевозчик сохраняет груз, доступный для перегрузки", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const own = net.carriers.filter((c) => c.kind === "company_vehicle" && c.companyId === "mr1");
+  assert.ok(own.length >= 2);
+  detachVehicle(sc, "zsu", own[0].id, "supply");
+  const supply = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === "mr1");
+  const platoon = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === "mr1");
+  const added = addLogisticsRoute(sc, "zsu", { from: supply.id, to: platoon.id, cargo: "food", carrierIds: [own[0].id] });
+  assert.equal(added.ok, true, added.reasonRu);
+  const u = sc.units.find((x) => x.id === own[0].unitId);
+  u.stage = "immobilized";
+  const synced = syncLogisticsCarrierLosses(sc, "zsu");
+  const carrier = synced.network.carriers.find((c) => c.id === own[0].id);
+  assert.equal(carrier.vehicleState, "immobilized");
+  assert.equal(carrier.cargoAvailableForPickup, true);
+  assert.equal(carrier.cargo.kind, "food");
+  assert.notEqual(carrier.cargo.lost, true);
+  const route = synced.network.routes[0];
+  assert.notEqual(route.status, "сорван");
+  const receiver = sc.units.find((x) => x.id === own[1].unitId);
+  receiver.position = { lat: u.position.lat, lon: u.position.lon };
+  const picked = pickupImmobilizedCargo(sc, "zsu", own[0].id, own[1].id);
+  assert.equal(picked.ok, true, picked.reasonRu);
+  const after = picked.network.carriers.find((c) => c.id === own[1].id);
+  assert.equal(after.cargo.kind, "food");
+  assert.equal(picked.network.carriers.find((c) => c.id === own[0].id).cargoAvailableForPickup, false);
+});
+
+test("перевозчик с погибшим экипажем не считается действующим", () => {
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu");
+  const truck = net.carriers.find((c) => c.kind === "battalion_truck");
+  const u = sc.units.find((x) => x.id === truck.unitId);
+  u.soldiers = [
+    { id: "t1", billetId: "driver_mechanic", alive: false },
+    { id: "t2", billetId: "btr_driver", dead: true },
+  ];
+  const synced = syncLogisticsCarrierLosses(sc, "zsu");
+  const carrier = synced.network.carriers.find((c) => c.id === truck.id);
+  assert.equal(carrier.vehicleState, "crew_lost");
+  assert.equal(carrier.operational, false);
 });
 
 console.log("sandbox_logistics_network: " + passed + " passed, " + failed + " failed");
