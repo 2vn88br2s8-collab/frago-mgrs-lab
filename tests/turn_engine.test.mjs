@@ -1007,11 +1007,34 @@ test("Повреждения и пожар техники: вторичный п
   const d = TE.createGameState({ seed: 3, units: isolatedUnits(), aiEnabled: false });
   d.units[0].damageState = createVehicleDamageState({ id: "bmp2", name: "БМП-2", hullHp: 4, fire: { active: true, intensity: 95 } });
   d.units[0].firefighting = false;
-  for (let i = 0; i < 3 && !d.units[0].destroyed; i++) TE.resolveTurn(d);
+  for (let i = 0; i < 3 && !d.units[0].vehicleLost; i++) TE.resolveTurn(d);
   assert.equal(d.units[0].damageState.destroyed, true);
-  assert.equal(d.units[0].destroyed, true);
+  assert.equal(d.units[0].vehicleLost, true);
+  assert.ok(d.units[0].soldiers.some((s) => s && s.alive !== false && s.dead !== true && s.statuses?.casualtyStatus !== "dead" && s.statuses?.consciousness !== "dead"));
+  assert.notEqual(d.units[0].destroyed, true);
+  {
+    const aliveOrder = TE.setUnitOrder(d, d.units[0].id, { tacticalAction: "defend" });
+    assert.equal(aliveOrder.ok, true, "отделение с живой пехотой остаётся боеспособным: " + aliveOrder.error);
+  }
   assert.ok(d.log.some((l) => /уничтожена пожаром/.test(l.text)));
 });
+
+test("Пожар техники: подразделение только из экипажа небоеспособно после уничтожения машины", () => {
+  const units = isolatedUnits();
+  units[0].vehicleProfileId = "bmp2";
+  units[0].soldiers = units[0].soldiers.filter((s) => ["driver_mechanic", "gunner_operator", "vehicle_commander_bmp", "vehicle_commander_btr", "btr_driver"].includes(s.billetId));
+  assert.ok(units[0].soldiers.length > 0, "есть экипаж");
+  const d = TE.createGameState({ seed: 3, units, aiEnabled: false });
+  d.units[0].damageState = createVehicleDamageState({ id: "bmp2", name: "БМП-2", hullHp: 4, fire: { active: true, intensity: 95 } });
+  d.units[0].firefighting = false;
+  for (let i = 0; i < 3 && !d.units[0].vehicleLost; i++) TE.resolveTurn(d);
+  assert.equal(d.units[0].damageState.destroyed, true);
+  assert.equal(d.units[0].vehicleLost, true);
+  const order = TE.setUnitOrder(d, d.units[0].id, { tacticalAction: "defend" });
+  assert.equal(order.ok, false, "подразделение только из экипажа не принимает приказы после потери машины");
+  assert.match(String(order.error), /небоеспособно/);
+});
+
 
 test("Сериализация: JSON round-trip состояния с интеграционными полями", () => {
   const st = TE.createGameState({ seed: 9, units: contactUnits(), aiEnabled: false, hq: [{ id: "hq_z", side: "zsu", position: { lat: HQ_FAR.lat, lon: HQ_FAR.lon } }] });
