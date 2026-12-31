@@ -1380,3 +1380,183 @@ export function evaluateBattalionRating(state, side, doctrineConfig, initialUnit
     summaryRu: "Оценка батальона: " + totalScore + "/100 (" + grade + " — " + gradeLabelRu + "). Доверие " + (trustDelta >= 0 ? "+" : "") + trustDelta + ", приданные средства " + (attachmentsDelta >= 0 ? "+" : "") + attachmentsDelta + ", снабжение " + (supplyDelta >= 0 ? "+" : "") + supplyDelta + "%.",
   };
 }
+
+
+// ---------------------------------------------------------------------------
+// Полигон: победа по условиям, выбранным до боя
+// ---------------------------------------------------------------------------
+
+function sbSide(side) {
+  return side === "rf" ? "rf" : side === "zsu" ? "zsu" : null;
+}
+
+function sbOther(side) {
+  return side === "rf" ? "zsu" : "rf";
+}
+
+function sbLabel(state, side) {
+  const p = state && state.sideProfiles && state.sideProfiles[side];
+  return (p && p.labelRu) || sideLabel(side);
+}
+
+function sbPersonnel(units, side, onlyAlive) {
+  let n = 0;
+  for (const u of units || []) {
+    if (!u || sbSide(u.side) !== side) continue;
+    if (onlyAlive && !isAliveUnit(u)) continue;
+    if (Array.isArray(u.soldiers) && u.soldiers.length) {
+      n += onlyAlive ? unitPersonnel(u) : u.soldiers.length;
+    } else if (Number.isFinite(u.personnelCount)) {
+      n += u.personnelCount;
+    }
+  }
+  return n;
+}
+
+function sbLossFraction(state, side, initialUnits) {
+  const init = sbPersonnel(initialUnits && initialUnits.length ? initialUnits : state.initialUnits, side, false);
+  if (!(init > 0)) return computeSideLossFraction(state.units, side, initialUnits);
+  const cur = sbPersonnel((state.units || []).filter((u) => isAliveUnit(u)), side, true);
+  return clamp((init - cur) / init, 0, 1);
+}
+
+function sbDistToLineM(pos, line) {
+  const p = toMetricPoint(pos);
+  let best = Infinity;
+  for (let i = 0; i < line.points.length - 1; i++) {
+    const a = toMetricPoint(line.points[i]);
+    const b = toMetricPoint(line.points[i + 1]);
+    const d = distPointSegment(p.e, p.n, a.e, a.n, b.e, b.n);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function sbSideOfLine(pos, line) {
+  const p = toMetricPoint(pos);
+  const a = toMetricPoint(line.points[0]);
+  const b = toMetricPoint(line.points[line.points.length - 1]);
+  const cross = (b.e - a.e) * (p.n - a.n) - (b.n - a.n) * (p.e - a.e);
+  return cross > 0 ? 1 : cross < 0 ? -1 : 0;
+}
+
+/**
+ * Победа Полигона по условиям state.sandboxVictory.
+ * Условия: hold_area (удержание района), losses (потери), reach_line (выход на рубеж).
+ * Возвращает { status: "in_progress"|"finished", result, progress, turn }.
+ */
+export function evaluateSandboxVictory(state) {
+  const cfg = state && state.sandboxVictory;
+  const turn = (state && state.turn) || 1;
+  if (!cfg || !Array.isArray(cfg.conditions)) {
+    return { status: "in_progress", result: null, progress: [], turn, error: "Нет state.sandboxVictory." };
+  }
+  const units = (state && state.units) || [];
+  const initialUnits = (state.initialUnitsSnapshot && state.initialUnitsSnapshot.length)
+    ? state.initialUnitsSnapshot
+    : (state.initialUnits || []);
+  const maxTurns = Math.max(1, Number(cfg.maxTurns) || 20);
+  const combine = cfg.combine === "all" ? "all" : "any";
+  const areas = new Map((cfg.areas || []).map((a) => [a.id, a]));
+  const lines = new Map((cfg.lines || []).map((l) => [l.id, l]));
+
+  if (!state.sandboxVictoryState || typeof state.sandboxVictoryState !== "object") {
+    state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
+  }
+  const vs = state.sandboxVictoryState;
+  if (!vs.hold) vs.hold = {};
+  const newTurn = vs.lastUpdatedTurn !== turn;
+
+  const progress = [];
+  for (const c of cfg.conditions) {
+    const side = sbSide(c.side);
+    const key = String(c.id ?? (c.side + "_" + c.type));
+    const p = { id: key, side, type: c.type, met: false, failed: false };
+    if (c.type === "hold_area") {
+      const area = areas.get(c.areaId);
+      const ctrl = area ? evaluateZoneControl(area, units) : { controller: null, status: "empty" };
+      const required = Math.max(1, Number(c.holdTurns) || 1);
+      const h = vs.hold[key] || { streak: 0, held: false, enemyTaken: false };
+      if (newTurn) {
+        if (ctrl.controller === side) h.streak += 1;
+        else h.streak = 0;
+        if (h.streak >= required) h.held = true;
+        if (ctrl.controller === sbOther(side)) h.enemyTaken = true;
+      }
+      vs.hold[key] = h;
+      p.controller = ctrl.controller;
+      p.streak = h.streak;
+      p.holdTurns = required;
+      if (c.untilEnd) {
+        // Оборона: район не должен быть у противника к сроку.
+        p.met = turn >= maxTurns && ctrl.controller !== sbOther(side) && ctrl.controller !== "contested";
+        p.failed = ctrl.controller === sbOther(side) && turn >= maxTurns;
+      } else {
+        p.met = h.streak >= required;
+      }
+    } else if (c.type === "losses") {
+      const target = c.target === "own" ? side : sbOther(side);
+      const frac = sbLossFraction(state, target, initialUnits);
+      const thr = Number.isFinite(c.maxLossFraction) ? c.maxLossFraction : 0.4;
+      p.target = target;
+      p.lossFraction = Math.round(frac * 1000) / 1000;
+      p.threshold = thr;
+      p.met = frac + 1e-9 >= thr;
+    } else if (c.type === "reach_line") {
+      const line = lines.get(c.lineId);
+      const own = units.filter((u) => u && sbSide(u.side) === side && isCapableUnit(u));
+      let reached = 0;
+      if (line && Array.isArray(line.points) && line.points.length >= 2) {
+        const tol = Number.isFinite(c.toleranceM) ? c.toleranceM : 150;
+        const ref = line.referencePoint ? sbSideOfLine(line.referencePoint, line) : null;
+        for (const u of own) {
+          const pos = unitPosition(u);
+          if (!pos) continue;
+          const near = sbDistToLineM(pos, line) <= tol;
+          const crossed = ref !== null && ref !== 0 && sbSideOfLine(pos, line) === -ref;
+          if (near || crossed) reached += 1;
+        }
+      }
+      const frac = own.length ? reached / own.length : 0;
+      const need = Number.isFinite(c.minFraction) ? c.minFraction : 0.5;
+      p.reachedFraction = Math.round(frac * 1000) / 1000;
+      p.minFraction = need;
+      p.met = frac + 1e-9 >= need && reached > 0;
+      if (Number.isFinite(c.byTurn) && turn > c.byTurn && !p.met) p.failed = true;
+    }
+    progress.push(p);
+  }
+  if (newTurn) vs.lastUpdatedTurn = turn;
+
+  const sideMet = {};
+  for (const side of ["zsu", "rf"]) {
+    const own = progress.filter((p) => p.side === side);
+    if (!own.length) { sideMet[side] = false; continue; }
+    sideMet[side] = combine === "all" ? own.every((p) => p.met) : own.some((p) => p.met);
+  }
+
+  let result = null;
+  const deadline = turn >= maxTurns;
+  if (sideMet.zsu && sideMet.rf) {
+    result = { winner: "draw", code: "sandbox_both_met", reasonRu: "Обе стороны выполнили свои условия победы." };
+  } else if (sideMet.zsu || sideMet.rf) {
+    const w = sideMet.zsu ? "zsu" : "rf";
+    const ids = progress.filter((p) => p.side === w && p.met).map((p) => p.id);
+    result = { winner: w, code: "sandbox_conditions_met", conditionIds: ids, reasonRu: sbLabel(state, w) + " выполнила условия победы: " + ids.join(", ") + "." };
+  } else if (deadline) {
+    result = { winner: "draw", code: "sandbox_deadline", reasonRu: "Срок боя (ход " + maxTurns + ") истёк, ни одна сторона не выполнила свои условия." };
+  }
+  if (result) {
+    result.lossesPct = {
+      zsu: Math.round(sbLossFraction(state, "zsu", initialUnits) * 1000) / 10,
+      rf: Math.round(sbLossFraction(state, "rf", initialUnits) * 1000) / 10,
+    };
+  }
+  return {
+    status: result ? "finished" : "in_progress",
+    result,
+    progress,
+    turn,
+    maxTurns,
+  };
+}

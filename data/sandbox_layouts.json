@@ -1,0 +1,57 @@
+{
+  "schema": "frago-sandbox-layouts-v1",
+  "layouts": [
+    {
+      "id": "gostomel",
+      "nameRu": "Гостомель",
+      "center": {
+        "lat": 50.60385,
+        "lon": 30.19215
+      },
+      "aoCenterMgrs": "36UUB0129709498",
+      "aoProfile": "hostomel_5km",
+      "aoRadiusM": 5000,
+      "axisBearingDeg": 143,
+      "anchors": {
+        "zsu": {
+          "lat": 50.6025,
+          "lon": 30.1895
+        },
+        "rf": {
+          "lat": 50.6052,
+          "lon": 30.1948
+        }
+      },
+      "defaults": {
+        "seed": 20220224,
+        "timeOfDay": "day",
+        "startClock": "11:00",
+        "season": "summer",
+        "weather": "clear",
+        "maxTurns": 33
+      },
+      "tag": "допущение",
+      "noteRu": "Центр — середина между исходными якорями сторон стартовой партии Гостомеля; ось расстановки — вдоль линии между якорями."
+    },
+    {
+      "id": "pokrovsk",
+      "nameRu": "Покровский участок",
+      "center": {
+        "lat": 48.25,
+        "lon": 37.38
+      },
+      "sectorId": "pokrovsk",
+      "aoRadiusM": 3250,
+      "axisBearingDeg": 215,
+      "defaults": {
+        "seed": 20260101,
+        "timeOfDay": "day",
+        "startClock": "11:00",
+        "season": "summer",
+        "weather": "clear",
+        "maxTurns": 20
+      },
+      "tag": "допущение"
+    }
+  ]
+}
