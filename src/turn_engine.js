@@ -871,6 +871,7 @@ function ensureWaveBCState(state) {
   }
   if (!Array.isArray(state.initialUnits) || !state.initialUnits.length) {
     state.initialUnits = deepClone(state.units || []);
+    compactInitialUnits(state);
   }
   if (!state.unitEntities || typeof state.unitEntities !== "object") state.unitEntities = {};
   if (!state.aar || typeof state.aar !== "object" || !Array.isArray(state.aar.events)) {
@@ -963,8 +964,10 @@ export function createGameState(options = {}) {
   state.units = rawUnits.map((u) => initUnit(u, state));
   applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
+  compactInitialUnits(state);
   state.events = [];
   state.casevac = createDefaultCasevac(state);
+  linkCasevacUnits(state);
   addLog(state, "init", {
     category: "система",
     text: "Партия создана: ход " + state.turn + ", " + state.clock + ", сезон «" + state.season + "» (грунт: " + soilSeasonFor(state.season) + "), подразделений: " + state.units.length + ".",
@@ -989,14 +992,54 @@ function casevacUnitsArray(state) {
 
 /** Привязывает челночное состояние к актуальным подразделениям мира (после загрузки ссылки расходятся). */
 function linkCasevacUnits(state) {
-  if (state?.casevac && typeof state.casevac === "object") state.casevac.units = casevacUnitsArray(state);
+  if (state?.casevac && typeof state.casevac === "object") {
+    // Runtime alias of state.units. Non-enumerable so JSON.stringify(live state) does not
+    // write a second full copy of every unit and soldier. serializeGameState also drops it.
+    Object.defineProperty(state.casevac, "units", {
+      value: casevacUnitsArray(state),
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   return state?.casevac ?? null;
+}
+
+const INITIAL_SOLDIER_KEEP = ["id", "alive", "status", "side", "ammo", "personalAmmo", "rounds", "ammoStart", "startingAmmo", "initialAmmo", "ammoInitial"];
+
+function compactInitialSoldier(s) {
+  if (!s || typeof s !== "object") return s;
+  const out = {};
+  for (const k of INITIAL_SOLDIER_KEEP) {
+    if (s[k] !== undefined) out[k] = s[k];
+  }
+  if (s.medical && typeof s.medical === "object" && s.medical.deceased !== undefined) out.medical = { deceased: s.medical.deceased };
+  if (s.equipment && typeof s.equipment === "object" && s.equipment.ammo !== undefined) out.equipment = { ammo: s.equipment.ammo };
+  if (s.loadout && typeof s.loadout === "object" && s.loadout.ammo !== undefined) out.loadout = { ammo: s.loadout.ammo };
+  if (s.combat && typeof s.combat === "object") out.combat = s.combat;
+  return out;
+}
+
+function compactInitialUnit(u) {
+  if (!u || typeof u !== "object") return u;
+  for (const key of ["soldiers", "roster"]) {
+    if (Array.isArray(u[key])) u[key] = u[key].map(compactInitialSoldier);
+  }
+  if (Array.isArray(u.personnel)) u.personnel = u.personnel.map(compactInitialSoldier);
+  return u;
+}
+
+/** Drop duplicated soldier bodies from the initial-unit copy; keep ids and fields read by victory, AAR and AI. */
+function compactInitialUnits(state) {
+  if (!state || !Array.isArray(state.initialUnits)) return;
+  for (const u of state.initialUnits) compactInitialUnit(u);
 }
 
 /** После загрузки: casevac.units и vehicle.damageState снова ссылаются на подразделения и каноническое состояние повреждений. */
 function relinkLoadedState(state) {
   if (!state || typeof state !== "object") return;
   if (state.casevac && typeof state.casevac === "object") linkCasevacUnits(state);
+  compactInitialUnits(state);
   for (const u of state.units || []) {
     if (!u || typeof u !== "object") continue;
     if (u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u) {
@@ -5262,6 +5305,7 @@ export function serializeGameState(state) {
     delete snap._battleWeather;
     delete snap.battleWeather;
     if (snap.casevac && typeof snap.casevac === "object") delete snap.casevac.units;
+    compactInitialUnits(snap);
     for (const u of snap.units || []) {
       if (!u || typeof u !== "object") continue;
       compactDamageCrew(u.damageState);
