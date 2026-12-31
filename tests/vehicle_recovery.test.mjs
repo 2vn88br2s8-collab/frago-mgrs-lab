@@ -157,5 +157,31 @@ test("параметры без источника помечены допуще
   }
 });
 
+test("обездвиженной машине с погибшим экипажем назначается экипаж, уничтоженной — нет", () => {
+  const sc = build();
+  const veh = unit(sc, "zsu_mr2_pl2_sq1");
+  const donor = unit(sc, "zsu_mr3_pl3_sq1");
+  veh.vehicle = { ...veh.vehicle, type: "bmp2", category: "ifv" };
+  veh.soldiers = [
+    { id: "im-a", billetId: "driver_mechanic", alive: false },
+    { id: "im-b", billetId: "gunner_operator", alive: false },
+    { id: "im-c", billetId: "vehicle_commander_bmp", alive: false },
+  ];
+  veh.damageState = { components: { mobility: { status: "destroyed" } } };
+  assert.equal(classifyVehicleState(veh), "immobilized");
+  donor.soldiers = Array.from({ length: 4 }, (_, i) => ({ id: "imr-" + i, billetId: "rifleman", alive: true }));
+  donor.personnelCount = 4;
+  const group = createReserveGroup(sc, "zsu", { kind: "zvrez_battalion", memberIds: [donor.id] });
+  assert.equal(group.ok, true, group.reasonRu);
+  const res = recrewVehicle(veh, donor, sc);
+  assert.equal(res.ok, true, res.reasonRu);
+  assert.equal(res.moved, 3);
+  assert.equal(classifyVehicleState(veh), "immobilized");
+  const again = recrewVehicle(veh, donor, sc);
+  assert.equal(again.ok, false);
+  const wreck = { ...veh, id: "wreck", vehicleLost: true, soldiers: veh.soldiers.map((s) => ({ ...s, alive: false })) };
+  assert.equal(recrewVehicle(wreck, donor, sc).ok, false);
+});
+
 console.log("vehicle_recovery: " + passed + " passed, " + failed + " failed");
 if (failed) process.exit(1);

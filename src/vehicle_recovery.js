@@ -257,7 +257,8 @@ export function recrewVehicle(vehicle, donor, context = null, opts = {}) {
   if (!vehicle || !donor) return fail("Нужны машина и резервное подразделение.");
   const state = classifyVehicleState(vehicle);
   if (state === "destroyed") return fail("Уничтоженной машине экипаж не назначается.", { state });
-  if (state !== "crew_lost") return fail("Замена экипажа нужна, когда экипаж погиб.", { state });
+  // Обездвиженной машине с погибшим экипажем тоже можно назначить экипаж: после ремонта она сразу готова.
+  if (!crewLost(vehicle)) return fail("Замена экипажа нужна, когда экипаж погиб.", { state });
   if (vehicle.side && donor.side && vehicle.side !== donor.side) return fail("Резерв другой стороны.");
   if (!donorIsReserve(donor, context)) return fail("Замену экипажа дают только солдаты ЗВРез или назначенного резерва.");
   const size = crewSizeFor(vehicle);
