@@ -69,7 +69,7 @@ const baseUrl = "http://127.0.0.1:" + server.address().port + "/index.html";
 
 const STUB = [
   "(() => {",
-  "  const log = { calls: [], unexpected: [], mode: 'hang', release: null };",
+  "  const log = { calls: [], unexpected: [], mode: (() => { try { return localStorage.getItem('__bt_mode') || 'hang'; } catch { return 'hang'; } })(), release: null };",
   "  const nativeFetch = window.fetch.bind(window);\n  window.__BT_FETCH__ = log;",
   "  const roadsPayload = (bbox) => {",
   "    const lat = (bbox.latMin + bbox.latMax) / 2;",
@@ -300,12 +300,12 @@ await test("2. 390×844: загрузка → загружено, «Начать
     assert.equal(roads.on, true, "слой дорог включён по умолчанию");
 
     await startBattle(evalJs);
-    const battle = await evalJs("(() => { const app = window.__MGRS_APP__; const snap = app.state.terrainSnapshot; return { deployment: app.deployment.isActive(), format: snap && snap.format, reliefSource: snap && snap.relief && snap.relief.source, hasGrid: !!(snap && snap.relief && snap.relief.grid), roadsSource: snap && snap.roads && snap.roads.source, roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length, statusHidden: document.getElementById('ttBattleTerrainStatus').hidden }; })()");
+    const battle = await evalJs("(() => { const app = window.__MGRS_APP__; const req = app.state.terrainRequest; return { deployment: app.deployment.isActive(), format: req && req.format, reliefSource: req && req.sources && req.sources.relief, hasGrid: !!(req && req.relief && req.relief.grid), hasSnapshot: !!app.state.terrainSnapshot, pending: app.battleTerrain.pending(), roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length, statusHidden: document.getElementById('ttBattleTerrainStatus').hidden }; })()");
     assert.equal(battle.deployment, false, "бой начат");
-    assert.equal(battle.format, "battle_terrain_compact_v1", "снимок рельефа боя подключён: " + JSON.stringify(battle));
+    assert.equal(battle.format, "battle_terrain_request_v1", "параметры запроса местности подключены: " + JSON.stringify(battle));
     assert.equal(battle.reliefSource, "online_network");
-    assert(battle.hasGrid, "сетка рельефа в снимке");
-    assert.equal(battle.roadsSource, "online_network");
+    assert(!battle.hasGrid && !battle.hasSnapshot, "в состоянии нет сетки рельефа");
+    assert.equal(battle.pending, false, "местность подключена во время выполнения");
     assert(battle.roadsOnMap > 0, "дороги на карте боя");
     assert.equal(battle.statusHidden, true, "статус скрыт после начала боя");
 
@@ -328,38 +328,24 @@ await test("2. 390×844: загрузка → загружено, «Начать
     assert.equal(await evalJs("window.__MGRS_APP__.mapLayer.getLayerFlags().battleRoads"), true, "повторное включение");
 
     await sleep(2600);
-    const saves = await evalJs("(async () => { const app = window.__MGRS_APP__; const auto = localStorage.getItem('frago_mgrs_save_history_v1') || ''; const json = app.exportSaveJson(); const panels = await import('/ui/tactical_panels.js'); const manual = panels.createManualBattleRecording({ snapshots: [{ turn: app.state.turn, state: JSON.parse(JSON.stringify(app.state)) }] }, {}); return { autoHas: auto.includes('battle_terrain_compact_v1'), jsonHas: json.includes('battle_terrain_compact_v1'), manualHas: JSON.stringify(manual).includes('battle_terrain_compact_v1') }; })()");
-    if (!saves.autoHas) {
-      const autoInfo = await evalJs("(() => { const raw = localStorage.getItem('frago_mgrs_save_history_v1') || ''; return { len: raw.length, summary: raw ? JSON.parse(raw).meta.summary : null }; })()");
-      console.log("      AUTOSAVE GAP: localStorage не содержит снимок рельефа; запись " + autoInfo.len + " Б, summary=" + autoInfo.summary + "; экспорт JSON " + (saves.jsonHas ? "содержит" : "не содержит") + " снимок");
-    } else {
-      assert(saves.autoHas, "автосохранение содержит снимок рельефа боя");
-    }
-    assert(saves.jsonHas, "экспорт JSON содержит снимок рельефа боя");
-    assert(saves.manualHas, "«Сохранить бой» содержит снимок рельефа боя");
+    const saves = await evalJs("(async () => { const app = window.__MGRS_APP__; const auto = localStorage.getItem('frago_mgrs_save_history_v1') || ''; const json = app.exportSaveJson(); return { autoHas: auto.includes('battle_terrain_compact_v1') || auto.includes('grid'), jsonHas: json.includes('battle_terrain_compact_v1') || json.includes('terrainSnapshot'), jsonReq: json.includes('battle_terrain_request_v1') }; })()");
+    assert(!saves.autoHas, "автосохранение не содержит данных рельефа");
+    assert(!saves.jsonHas, "экспорт JSON не содержит снимка рельефа боя");
+    assert(saves.jsonReq, "экспорт JSON содержит параметры запроса местности");
 
     await evalJs("window.__BT_SAVED_JSON__ = window.__MGRS_APP__.exportSaveJson()");
     const savedJson = await evalJs("window.__BT_SAVED_JSON__");
-    const before = page.external.length;
-    await setMode(evalJs, "reject");
+    await evalJs("localStorage.setItem('__bt_mode', 'ok')");
     await page.navigate();
     await sleep(1500);
-    const restored = await evalJs("(() => { const app = window.__MGRS_APP__; return { mode: app.state.mode, format: app.state.terrainSnapshot && app.state.terrainSnapshot.format, calls: window.__BT_FETCH__.calls.slice(), roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length }; })()");
-    if (restored.format !== "battle_terrain_compact_v1") {
-      const imported = await evalJs("(() => { const app = window.__MGRS_APP__; const json = " + JSON.stringify(savedJson) + "; if (!json) return { ok: false }; app.importSaveJson(json); return { ok: true, mode: app.state.mode, format: app.state.terrainSnapshot && app.state.terrainSnapshot.format, calls: window.__BT_FETCH__.calls.slice(), roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length }; })()");
-      console.log("      reload restore: " + JSON.stringify({ mode: restored.mode, format: restored.format }) + "; import JSON: " + JSON.stringify(imported));
-      assert(imported && imported.format === "battle_terrain_compact_v1", "импорт JSON восстанавливает снимок рельефа: " + JSON.stringify(imported));
-      const extImported = (imported.calls || []).filter((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u)));
-      assert.equal(extImported.length, 0, "импорт сохранения без внешнего fetch: " + (imported.calls || []).join(", "));
-    } else {
-      assert.equal(restored.mode, "poligon", "бой восстановлен");
-      assert.equal(restored.format, "battle_terrain_compact_v1", "снимок восстановлен из автосохранения");
-    }
-    const restoredExternal = restored.calls.filter((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u)));
-    assert.equal(restoredExternal.length, 0, "восстановление без внешнего fetch: " + restored.calls.join(", "));
-    if (restored.format === "battle_terrain_compact_v1") assert(restored.roadsOnMap > 0, "дороги восстановлены из снимка");
-    const ext = page.external.slice(before).filter((u) => !/tile\.opentopomap\.org/.test(u));
-    assert.equal(ext.length, 0, "после перезагрузки нет внешних запросов: " + ext.join(", "));
+    await setMode(evalJs, "ok");
+    await installDem(evalJs);
+    const restored = await evalJs("(async () => { const app = window.__MGRS_APP__; if (app.state.mode !== 'poligon') app.importSaveJson(" + JSON.stringify(savedJson) + "); await app.battleTerrain.whenRestored(); return { mode: app.state.mode, format: app.state.terrainRequest && app.state.terrainRequest.format, pending: app.battleTerrain.pending(), calls: window.__BT_FETCH__.calls.slice(), roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length }; })()");
+    assert.equal(restored.mode, "poligon", "бой восстановлен");
+    assert.equal(restored.format, "battle_terrain_request_v1", "параметры запроса восстановлены");
+    assert.equal(restored.pending, false, "местность заново подключена после восстановления");
+    assert(restored.calls.some((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u))), "восстановление заново запрашивает местность: " + restored.calls.join(", "));
+    assert(restored.roadsOnMap > 0, "дороги снова на карте после восстановления");
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
     console.log("      подложка (заблокирована): " + page.external.filter((u) => /tile\.opentopomap/.test(u)).length + ", прочие внешние: " + page.externalNonTiles().length);
     assert.equal(page.externalNonTiles().length, 0, "нет реальных внешних запросов кроме подложки: " + page.externalNonTiles().join(", "));
@@ -368,7 +354,7 @@ await test("2. 390×844: загрузка → загружено, «Начать
   }
 });
 
-await test("3. Из кэша: повторная загрузка берёт рельеф и дороги из кэша", async () => {
+await test("3. Повторная загрузка: без кэша рельеф и дороги загружаются заново", async () => {
   const page = await openPage(390, 844);
   const { evalJs } = page;
   try {
@@ -382,10 +368,10 @@ await test("3. Из кэша: повторная загрузка берёт р�
     await launchToDeployment(evalJs, "default");
     assert(await waitPhase(evalJs, "done"), "вторая загрузка завершена");
     const second = await statusDom(evalJs);
-    assert.equal(second.relief.state, "cache", "рельеф из кэша: " + JSON.stringify(second.relief));
-    assert.equal(second.relief.text, "из кэша");
-    assert.equal(second.roads.state, "cache", "дороги из кэша: " + JSON.stringify(second.roads));
-    assert.equal(second.roads.text, "из кэша");
+    assert.equal(second.relief.state, "loaded", "рельеф загружен заново, кэша нет: " + JSON.stringify(second.relief));
+    assert.equal(second.relief.text, "загружено");
+    assert.equal(second.roads.state, "loaded", "дороги загружены заново, кэша нет: " + JSON.stringify(second.roads));
+    assert.equal(second.roads.text, "загружено");
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
   } finally {
     await page.close();
@@ -408,9 +394,10 @@ await test("4. Отмена ведёт к запасному варианту, �
     assert.equal(cancelled.relief.state, "fallback", "рельеф: запасной вариант");
     assert(!cancelled.start.disabled && cancelled.start.text === "Начать бой", "после отмены «Начать бой» доступна");
     await startBattle(evalJs);
-    const battle = await evalJs("(() => ({ dep: window.__MGRS_APP__.deployment.isActive(), snap: window.__MGRS_APP__.state.terrainSnapshot || null }))()");
+    const battle = await evalJs("(() => ({ dep: window.__MGRS_APP__.deployment.isActive(), req: window.__MGRS_APP__.state.terrainRequest || null, pending: window.__MGRS_APP__.battleTerrain.pending() }))()");
     assert.equal(battle.dep, false, "бой начат после отмены");
-    assert(battle.snap && battle.snap.format === "battle_terrain_compact_v1", "снимок запасного варианта подключён");
+    assert(battle.req && battle.req.format === "battle_terrain_request_v1", "параметры запроса запасного варианта подключены: " + JSON.stringify(battle));
+    assert.equal(battle.pending, false, "запасной вариант подключён");
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
   } finally {
     await page.close();
