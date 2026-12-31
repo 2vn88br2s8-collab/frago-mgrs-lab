@@ -2474,7 +2474,7 @@ async function verifyViewport(label, width, height) {
       `${label}: inline OOB / clean contacts failed ${JSON.stringify(polishCheck)}`);
     assert(polishCheck.hqTabText === '' && polishCheck.hqTabAria === 'HQ' && polishCheck.hqTabHasSvg && polishCheck.hqTabOnRight && polishCheck.hqTabNoOverlap,
       `${label}: right-edge HQ chevron tab failed ${JSON.stringify(polishCheck)}`);
-    assert(polishCheck.hqOpen && polishCheck.hqOnRight && polishCheck.hqHasLabelInHeader && polishCheck.hqTabsText === 'Резерв,ОгВП,ISTAR' && polishCheck.hqClosedByX && polishCheck.hqClosedByBackdrop,
+    assert(polishCheck.hqOpen && polishCheck.hqOnRight && polishCheck.hqHasLabelInHeader && polishCheck.hqTabsText === 'Резерв,ОВгП,ISTAR,Доктрина' && polishCheck.hqClosedByX && polishCheck.hqClosedByBackdrop,
       `${label}: right-side HQ drawer failed ${JSON.stringify(polishCheck)}`);
     assert(polishCheck.drawerGeo.p1DotsOk && polishCheck.drawerGeo.p2DotsOk && polishCheck.drawerGeo.p1CapsOk && polishCheck.drawerGeo.p2CapsOk && polishCheck.drawerGeo.p1NoScroll && polishCheck.drawerGeo.p2NoScroll,
       `${label}: #ttLayersDrawer zero-clipping failed ${JSON.stringify(polishCheck.drawerGeo)}`);

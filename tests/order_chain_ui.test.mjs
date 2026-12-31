@@ -129,7 +129,17 @@ test("1. chainSpecForRadialAction: манёвры, огонь по цели, м�
   assert.equal(chainSpecForRadialAction("def_combat").payload.tacticalAction, "defend");
   assert.equal(chainSpecForRadialAction("def_dig").payload.digIn, true);
   assert.equal(chainSpecForRadialAction("def_dig").payload.type, "dig_in");
-  for (const id of ["fire_jfs", "fire_smoke", "def_breach", "unit_front", "unit_split", "unit_info", "unit_cancel", "unknown", undefined]) {
+  assert.deepEqual(chainSpecForRadialAction("fire_jfs"), {
+    kind: "fire_support",
+    payload: { type: "fire_support", ammoType: "he", fireMode: "unplanned", task: "suppress", delayTurns: 0 },
+    labelRu: "ОВгП",
+  });
+  assert.deepEqual(chainSpecForRadialAction("fire_smoke"), {
+    kind: "smoke",
+    payload: { type: "smoke", ammoType: "smoke", fireMode: "unplanned", task: "suppress", delayTurns: 0 },
+    labelRu: "Дымовая завеса",
+  });
+  for (const id of ["def_breach", "unit_front", "unit_split", "unit_info", "unit_cancel", "unknown", undefined]) {
     const s = chainSpecForRadialAction(id);
     assert.equal(s.kind, "unsupported", String(id));
     assert.equal(s.payload, null);
