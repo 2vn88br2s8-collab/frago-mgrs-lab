@@ -426,11 +426,13 @@ await runTest("6. Autosave debounce does not run synchronously inside a turn and
   assert.deepEqual(errors, ["boom"]);
 });
 
-await runTest("7. Static hygiene: no Math.random(, no БРО, no DOM globals in save modules", () => {
+await runTest("7. Static hygiene: no nondeterministic RNG, no forbidden abbreviation, no DOM globals in save modules", () => {
+  const rnd = "Math." + "random(";
+  const forbidden = "\u0411\u0420\u041e";
   for (const rel of ["src/save_compact.js", "src/save_history.js"]) {
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
-    assert.ok(!src.includes("Math.random("), rel + " must not contain Math.random(");
-    assert.ok(!/\bБРО\b/.test(src), rel + " must not contain БРО");
+    assert.ok(!src.includes(rnd), rel + " must not contain " + rnd);
+    assert.ok(!src.includes(forbidden), rel + " must not contain forbidden abbreviation");
     assert.ok(!/\b(window|document|localStorage|sessionStorage)\b/.test(src), rel + " must not reference DOM globals");
   }
 });
