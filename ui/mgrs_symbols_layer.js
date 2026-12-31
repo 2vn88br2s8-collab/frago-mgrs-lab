@@ -195,6 +195,10 @@ function isVehicleUnit(unit) {
 
 function inferEchelon(unit) {
   if (!unit || typeof unit !== "object") return "squad";
+  if (natoRenderer.isSubSquadUnit(unit)) {
+    const e = typeof unit.echelon === "string" ? unit.echelon.toLowerCase() : "";
+    return e === "team" || e === "crew" ? e : "crew";
+  }
   if (unit.echelon) return String(unit.echelon).toLowerCase();
   const text = ((unit.id || "") + " " + (unit.shortName || "") + " " + (unit.name || "")).toLowerCase();
   if (/баталь|bn|battalion/.test(text)) return "battalion";
@@ -338,7 +342,7 @@ export function buildUnitSymbolDescriptor(unit, opts = {}) {
           { side, size: pixelSize, echelon, hq, halo: true, symbolTone: tone }
         );
       } catch {
-        return natoRenderer.renderUnitSvg("infantry", { side, size: pixelSize, echelon: "squad", halo: true, symbolTone: tone });
+        return natoRenderer.renderUnitSvg("infantry", { side, size: pixelSize, echelon: echelon === "team" || echelon === "crew" ? echelon : "squad", halo: true, symbolTone: tone });
       }
     },
   };
