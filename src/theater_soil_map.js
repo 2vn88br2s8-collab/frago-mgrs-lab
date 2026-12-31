@@ -259,6 +259,31 @@ function buildSoilRecord(entry) {
   };
 }
 
+const FROZEN_LITE = Object.fromEntries(
+  Object.entries(DATA.soilClasses).map(([k, v]) => [
+    k,
+    Object.freeze({
+      soilClass: k,
+      trafficability: Object.freeze({
+        dry: Object.freeze({ ...v.trafficability.dry }),
+        wet_rasputitsa: Object.freeze({ ...v.trafficability.wet_rasputitsa }),
+        frozen: Object.freeze({ ...v.trafficability.frozen }),
+      }),
+    }),
+  ])
+);
+
+/** Быстрое read-only чтение класса грунта и проходимости без выделения полного buildSoilRecord. */
+export function getSoilLiteAtLatLon(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new TypeError("lat/lon must be finite numbers");
+  const overlay = overlayAt(lat, lon);
+  if (overlay) return FROZEN_LITE[overlay.soilClass];
+  const river = riverAt(lat, lon);
+  if (river) return FROZEN_LITE.river_floodplain_alluvial;
+  const { region } = regionAt(lat, lon);
+  return FROZEN_LITE[region.soilClass];
+}
+
 export function getSoilAtLatLon(lat, lon) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new TypeError("lat/lon must be finite numbers");
   const key = lat + "," + lon;
