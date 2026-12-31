@@ -66,7 +66,10 @@
       "overrunDistanceM": 250,
       "overrunReadyRatio": 0.65,
       "fallbackDistanceM": 450
-    }
+    },
+    "patrolMode": "stealth",
+    "patrolFrontDistanceM": 3000,
+    "patrolRationaleRu": "допущение: при обороне обеих сторон разведка скрытно выходит к переднему краю своей зоны развёртывания (около 3 км от оси) и дальше не идёт; прочие подразделения удерживают позиции."
   },
   "attack": {
     "tag": "допущение",
@@ -74,7 +77,6 @@
     "baseSpeedVehicleMPerMin": 200,
     "baseSpeedInfantryMPerMin": 115,
     "boundUtilization": 0.85,
-    "turn1MainBoundScale": 0.65,
     "reconLeadTargetAheadM": 1200,
     "reconSearchDepthPastAxisM": 3500,
     "reconCatchupMode": "fast",
@@ -93,11 +95,12 @@
     "platoonSpacingM": 210,
     "squadSpacingM": 95,
     "reserveFractionFallback": 0.25,
-    "reserveMinCommitTurn": 4,
     "reserveCommitDistanceM": 1200,
     "reserveCommitLossRatio": 0.85,
     "supportMaxLagM": 3800,
     "supportTrailBehindMainM": 1800,
-    "supportStepM": 550
+    "supportStepM": 550,
+    "boundTrailGapM": 80,
+    "boundTrailGapRationaleRu": "допущение: отделение считается отставшим во взводном перекате, если оно более чем на 80 м позади переднего отделения взвода; иначе взвод на одном рубеже и вперёд идёт половина отделений."
   }
 }
