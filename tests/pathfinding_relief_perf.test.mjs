@@ -245,3 +245,46 @@ test("точка дальше 9 км от опорной точки перево
     }
   }
 });
+
+test("растр coverAreas в WeakMap даёт тот же маршрут с укрытием и работает быстро на крупной карте", () => {
+  const zone = 36, hemisphere = "N";
+  const baseE = 300000, baseN = 5608000;
+  const coverAreas = [
+    {
+      id: "forest_corridor",
+      polygon: [
+        { zone, hemisphere, eastingM: baseE + 50, northingM: baseN + 40 },
+        { zone, hemisphere, eastingM: baseE + 750, northingM: baseN + 40 },
+        { zone, hemisphere, eastingM: baseE + 750, northingM: baseN + 160 },
+        { zone, hemisphere, eastingM: baseE + 50, northingM: baseN + 160 },
+      ],
+    },
+    {
+      id: "forest_distant",
+      polygon: [
+        { zone, hemisphere, eastingM: baseE + 12000, northingM: baseN + 10000 },
+        { zone, hemisphere, eastingM: baseE + 14000, northingM: baseN + 10000 },
+        { zone, hemisphere, eastingM: baseE + 14000, northingM: baseN + 12000 },
+        { zone, hemisphere, eastingM: baseE + 12000, northingM: baseN + 12000 },
+      ],
+    },
+  ];
+  const elev = (e, n) => 120 + 5 * Math.sin((e - baseE) / 400);
+  elev._demCacheId = 900001;
+  elev._demResolutionM = 75;
+  const start = { zone, hemisphere, eastingM: baseE, northingM: baseN };
+  const goal = { zone, hemisphere, eastingM: baseE + 800, northingM: baseN };
+
+  const t0 = performance.now();
+  const rOpen = findPath({ start, goal, profileId: "btr80", preferCover: false, coverAreas, elevationAt: elev });
+  const rCov1 = findPath({ start, goal, profileId: "btr80", preferCover: true, coverAreas, elevationAt: elev });
+  const rCov2 = findPath({ start, goal, profileId: "btr80", preferCover: true, coverAreas, elevationAt: elev });
+  const ms = performance.now() - t0;
+
+  assert.equal(rOpen.found, true);
+  assert.equal(rCov1.found, true);
+  assert.equal(rCov2.found, true);
+  assert.ok(rCov1.exposedDistanceM < rOpen.exposedDistanceM, "preferCover должен использовать лесную полосу для снижения открытого участка");
+  assert.deepEqual(rCov2.points, rCov1.points, "повторный вызов через WeakMap должен быть бит-в-бит детерминирован");
+  assert.ok(ms < 1500, `поиск с coverAreas и DEM должен быть быстрым (получено ${ms.toFixed(1)} мс)`);
+});

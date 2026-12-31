@@ -641,12 +641,14 @@ export async function restoreBattleTerrain(requestObj, opts = {}) {
   if (typeof saved.areasHash === "string") {
     const areasHash = areasContentHash(loaded);
     if (loaded.areas?.fallback === true) fallback.areas = true;
-    if (fallback.areas || areasHash !== saved.areasHash) mismatch.areas = true;
+    const areasSourceChanged = typeof saved.sources?.areas === "string" && loaded.areas?.source !== saved.sources.areas;
+    if (areasHash !== saved.areasHash || areasSourceChanged) mismatch.areas = true;
   }
   if (typeof saved.soilHash === "string") {
     const soilHash = soilContentHash(loaded);
     if (loaded.soil?.source !== "online_network") fallback.soil = true;
-    if (fallback.soil || soilHash !== saved.soilHash) mismatch.soil = true;
+    const soilSourceChanged = typeof saved.sources?.soil === "string" && loaded.soil?.source !== saved.sources.soil;
+    if (soilHash !== saved.soilHash || soilSourceChanged) mismatch.soil = true;
   }
   if (typeof saved.surfacesHash === "string" && surfacesContentHash(loaded) !== saved.surfacesHash) mismatch.surfaces = true;
   const changed = Boolean(mismatch.relief || mismatch.roads || mismatch.areas || mismatch.soil || mismatch.surfaces);
@@ -1235,6 +1237,84 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     return inside;
   }
 
+  // O(1) пространственный индекс для roadSurfaceNear и полигонального fallback landCoverAt.
+  const midLatRad = ((bbox.latMin + bbox.latMax) * 0.5) * Math.PI / 180;
+  const approxMLat = 111320;
+  const approxMLon = Math.max(1000, 111320 * Math.cos(midLatRad));
+  const roadGridN = 64;
+  const roadGridSpanLon = Math.max(1e-9, bbox.lonMax - bbox.lonMin);
+  const roadGridSpanLat = Math.max(1e-9, bbox.latMax - bbox.latMin);
+  const roadBuckets = roadSegments.length ? new Array(roadGridN * roadGridN) : null;
+  if (roadBuckets) {
+    const cellHalfDiagM = 0.5 * Math.hypot((roadGridSpanLon / roadGridN) * approxMLon, (roadGridSpanLat / roadGridN) * approxMLat);
+    for (let si = 0; si < roadSegments.length; si++) {
+      const seg = roadSegments[si];
+      const half = (Number(seg.widthM) > 0 ? Number(seg.widthM) : 5) / 2 + 1;
+      const padLon = (half + 2) / approxMLon;
+      const padLat = (half + 2) / approxMLat;
+      const pts = seg.points;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const p0 = pts[i]; const p1 = pts[i + 1];
+        const minLon = Math.min(p0.lon, p1.lon) - padLon;
+        const maxLon = Math.max(p0.lon, p1.lon) + padLon;
+        const minLat = Math.min(p0.lat, p1.lat) - padLat;
+        const maxLat = Math.max(p0.lat, p1.lat) + padLat;
+        const c0 = Math.max(0, Math.floor(((minLon - bbox.lonMin) / roadGridSpanLon) * roadGridN));
+        const c1 = Math.min(roadGridN - 1, Math.floor(((maxLon - bbox.lonMin) / roadGridSpanLon) * roadGridN));
+        const r0 = Math.max(0, Math.floor(((minLat - bbox.latMin) / roadGridSpanLat) * roadGridN));
+        const r1 = Math.min(roadGridN - 1, Math.floor(((maxLat - bbox.latMin) / roadGridSpanLat) * roadGridN));
+        const ax = (p0.lon - bbox.lonMin) * approxMLon, ay = (p0.lat - bbox.latMin) * approxMLat;
+        const bx = (p1.lon - bbox.lonMin) * approxMLon, by = (p1.lat - bbox.latMin) * approxMLat;
+        const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+        const limSq = (half + cellHalfDiagM + 2) ** 2;
+        for (let r = r0; r <= r1; r++) {
+          const cy = ((r + 0.5) / roadGridN) * roadGridSpanLat * approxMLat;
+          const rowOff = r * roadGridN;
+          for (let c = c0; c <= c1; c++) {
+            const cx = ((c + 0.5) / roadGridN) * roadGridSpanLon * approxMLon;
+            let t = l2 > 0 ? ((cx - ax) * dx + (cy - ay) * dy) / l2 : 0;
+            if (t < 0) t = 0; else if (t > 1) t = 1;
+            const rx = cx - (ax + dx * t), ry = cy - (ay + dy * t);
+            if (rx * rx + ry * ry > limSq) continue;
+            const gi = rowOff + c;
+            let arr = roadBuckets[gi];
+            if (!arr) { arr = []; roadBuckets[gi] = arr; }
+            arr.push(si, i);
+          }
+        }
+      }
+    }
+  }
+
+  // Пространственный индекс полигонов при отсутствии растра coverGrid (Overpass-откат).
+  const zoneGridN = 64;
+  const zoneBuckets = !coverGrid && (buildings.length || forests.length) ? new Array(zoneGridN * zoneGridN) : null;
+  if (zoneBuckets) {
+    const ordered = [...buildings.map((z) => ({ kind: "building", z })), ...forests.map((z) => ({ kind: "forest", z }))];
+    for (let zi = 0; zi < ordered.length; zi++) {
+      const poly = ordered[zi].z.polygon;
+      if (!poly || poly.length < 3) continue;
+      let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+      for (const p of poly) {
+        if (p.lat < minLat) minLat = p.lat; if (p.lat > maxLat) maxLat = p.lat;
+        if (p.lon < minLon) minLon = p.lon; if (p.lon > maxLon) maxLon = p.lon;
+      }
+      const c0 = Math.max(0, Math.floor(((minLon - bbox.lonMin) / roadGridSpanLon) * zoneGridN));
+      const c1 = Math.min(zoneGridN - 1, Math.floor(((maxLon - bbox.lonMin) / roadGridSpanLon) * zoneGridN));
+      const r0 = Math.max(0, Math.floor(((minLat - bbox.latMin) / roadGridSpanLat) * zoneGridN));
+      const r1 = Math.min(zoneGridN - 1, Math.floor(((maxLat - bbox.latMin) / roadGridSpanLat) * zoneGridN));
+      for (let r = r0; r <= r1; r++) {
+        const rowOff = r * zoneGridN;
+        for (let c = c0; c <= c1; c++) {
+          const gi = rowOff + c;
+          let arr = zoneBuckets[gi];
+          if (!arr) { arr = []; zoneBuckets[gi] = arr; }
+          arr.push(ordered[zi]);
+        }
+      }
+    }
+  }
+
   /** Класс земного покрова в точке: forest | building | open. */
   function landCoverAt(lat, lon) {
     if (coverGrid && inBbox(coverGrid.bbox, lat, lon)) {
@@ -1243,26 +1323,41 @@ export function createBattleTerrainEnv(loaded, options = {}) {
       if (AREAS.isBuiltupClass(v)) return "building";
       return "open";
     }
+    if (zoneBuckets && inBbox(bbox, lat, lon)) {
+      const c = Math.min(zoneGridN - 1, Math.max(0, Math.floor(((lon - bbox.lonMin) / roadGridSpanLon) * zoneGridN)));
+      const r = Math.min(zoneGridN - 1, Math.max(0, Math.floor(((lat - bbox.latMin) / roadGridSpanLat) * zoneGridN)));
+      const arr = zoneBuckets[r * zoneGridN + c];
+      if (!arr) return "open";
+      for (let i = 0; i < arr.length; i++) {
+        if (pointInZone(lat, lon, arr[i].z)) return arr[i].kind;
+      }
+      return "open";
+    }
     for (const z of buildings) if (pointInZone(lat, lon, z)) return "building";
     for (const z of forests) if (pointInZone(lat, lon, z)) return "forest";
     return "open";
   }
 
   function roadSurfaceNear(lat, lon) {
+    if (!roadBuckets || !inBbox(bbox, lat, lon)) return null;
+    const c = Math.min(roadGridN - 1, Math.max(0, Math.floor(((lon - bbox.lonMin) / roadGridSpanLon) * roadGridN)));
+    const r = Math.min(roadGridN - 1, Math.max(0, Math.floor(((lat - bbox.latMin) / roadGridSpanLat) * roadGridN)));
+    const arr = roadBuckets[r * roadGridN + c];
+    if (!arr) return null;
     const mLat = 111320;
     const mLon = 111320 * Math.cos(lat * Math.PI / 180);
-    for (const seg of roadSegments) {
+    for (let k = 0; k < arr.length; k += 2) {
+      const seg = roadSegments[arr[k]];
+      const i = arr[k + 1];
       const half = (Number(seg.widthM) > 0 ? Number(seg.widthM) : 5) / 2 + 1;
       const pts = seg.points;
-      for (let i = 0; i + 1 < pts.length; i++) {
-        const ax = (pts[i].lon - lon) * mLon, ay = (pts[i].lat - lat) * mLat;
-        const bx = (pts[i + 1].lon - lon) * mLon, by = (pts[i + 1].lat - lat) * mLat;
-        const dx = bx - ax, dy = by - ay;
-        const l2 = dx * dx + dy * dy;
-        let t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
-        t = Math.max(0, Math.min(1, t));
-        if (Math.hypot(ax + dx * t, ay + dy * t) <= half) return seg.surface;
-      }
+      const ax = (pts[i].lon - lon) * mLon, ay = (pts[i].lat - lat) * mLat;
+      const bx = (pts[i + 1].lon - lon) * mLon, by = (pts[i + 1].lat - lat) * mLat;
+      const dx = bx - ax, dy = by - ay;
+      const l2 = dx * dx + dy * dy;
+      let t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
+      t = Math.max(0, Math.min(1, t));
+      if (Math.hypot(ax + dx * t, ay + dy * t) <= half) return seg.surface;
     }
     return null;
   }
