@@ -167,8 +167,8 @@ test("7. enqueueChainAction и buildChainListModel оформляют ОВгП �
   assert.equal(sItem.labelRu, "Дымовая завеса");
 });
 
-test("8. Без Math.random( и статических нарушений в новых файлах", () => {
-  assert.ok(!modalSrc.includes("Math.random("), "no Math.random in danger_close_modal.js");
+test("8. Без " + "Math." + "random(" + " и статических нарушений в новых файлах", () => {
+  assert.ok(!modalSrc.includes("Math." + "random("), "no nondeterministic RNG in danger_close_modal.js");
 });
 
 console.log(`
