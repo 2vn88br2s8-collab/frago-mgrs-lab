@@ -1,4 +1,6 @@
-import { suite, test, assert, assertEqual, assertNear, assertThrows } from "./harness.mjs";
+import assertNode from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+import { suite, test, assert, assertEqual, assertNear, assertThrows, summarize } from "./harness.mjs";
 import * as M from "../src/mgrs.js";
 
 // Эталоны получены независимо: mgrs 1.5/1.7 (Geotrans, NGA) и pyproj 3.8 (PROJ), WGS-84.
@@ -29,8 +31,41 @@ const REF = [
   { lat: 50.6035, lon: 32.0001, mgrs: "36UVB2924106211" },
 ];
 
+// Независимый некэшируемый эталон преобразования MGRS -> UTM.
+function uncachedMgrsToUtm(mgrsStr, opts = {}) {
+  const p = M.parseMgrs(mgrsStr);
+  const cols = ["ABCDEFGH", "JKLMNPQR", "STUVWXYZ"][(p.zone - 1) % 3];
+  const colIdx = cols.indexOf(p.column);
+  if (colIdx < 0) throw new RangeError("Invalid column: " + p.column);
+  const rowIdx = ["ABCDEFGHJKLMNPQRSTUV", "FGHJKLMNPQRSTUVABCDE"][(p.zone - 1) % 2].indexOf(p.row);
+  const mult = 10 ** (5 - p.digits);
+  const eOff = p.digits ? Number(p.eastingDigits) * mult : 0;
+  const nOff = p.digits ? Number(p.northingDigits) * mult : 0;
+  const south = -80 + 8 * "CDEFGHJKLMNPQRSTUVWX".indexOf(p.band);
+  M.clearMgrsCaches();
+  const bandSouth = M.latLonToUtm(south, M.centralMeridianDeg(p.zone), { zone: p.zone });
+  const nBand = Math.floor(bandSouth.northingM / 100000) * 100000;
+  let northingM = rowIdx * 100000 + nOff;
+  while (northingM < nBand - 100000) northingM += 2000000;
+  let eastingM = (colIdx + 1) * 100000 + eOff;
+  if (opts.anchor !== "sw") {
+    eastingM += p.precisionM / 2;
+    northingM += p.precisionM / 2;
+  }
+  return {
+    zone: p.zone,
+    hemisphere: south >= 0 ? "N" : "S",
+    eastingM,
+    northingM,
+    band: p.band,
+    precisionM: p.precisionM,
+    square: p.column + p.row,
+  };
+}
+
 export function run() {
   suite("mgrs");
+  const startIndex = summarize().results.length;
 
   test("WGS-84 -> UTM совпадает с PROJ до миллиметра", () => {
     for (const r of REF.filter((x) => x.e !== undefined)) {
@@ -172,4 +207,107 @@ export function run() {
     const h2 = M.gridCellToMgrs(4, 5, { grid: "hex" });
     assertNear(M.distanceMeters(h1, h2), 100, 0.01);
   });
+  test("Кэш MGRS -> UTM: полный результат, порядок полей и изоляция мутаций", () => {
+    const same = (actual, expected, label) => {
+      assertNode.deepStrictEqual(actual, expected, label);
+      assertNode.deepStrictEqual(Object.keys(actual), Object.keys(expected), label + ": порядок полей");
+      assertNode.notStrictEqual(actual, expected, label + ": отдельный объект");
+    };
+    const mutate = (obj) => {
+      for (const k of Object.keys(obj)) obj[k] = null;
+      obj.extra = true;
+    };
+    M.clearMgrsCaches();
+    const known = {
+      zone: 36, hemisphere: "N", eastingM: 301297.5, northingM: 5609498.5,
+      band: "U", precisionM: 1, square: "UB",
+    };
+    same(M.mgrsToUtm("36UUB0129709498"), known, "36UUB0129709498 первый вызов");
+    same(M.mgrsToUtm("36UUB0129709498"), known, "36UUB0129709498 вызов из кэша");
+    for (const r of REF) {
+      for (const precision of [1, 10, 100, 1000, 100000]) {
+        const g = M.latLonToMgrs(r.lat, r.lon, precision);
+        for (const opts of [{}, { anchor: "center" }, { anchor: "sw" }]) {
+          const expected = uncachedMgrsToUtm(g, opts);
+          const label = g + " " + (opts.anchor ?? "default");
+          M.clearMgrsCaches();
+          const first = M.mgrsToUtm(g, opts);
+          same(first, expected, label + " первый вызов");
+          const cached = M.mgrsToUtm(g, opts);
+          same(cached, expected, label + " вызов из кэша");
+          assertNode.notStrictEqual(first, cached);
+          mutate(first);
+          const afterFirst = M.mgrsToUtm(g, opts);
+          same(afterFirst, expected, label + " после изменения первого результата");
+          mutate(cached);
+          mutate(afterFirst);
+          same(M.mgrsToUtm(g, opts), expected, label + " после изменения кэшированного результата");
+        }
+        const expected = uncachedMgrsToUtm(g);
+        same(M.toUtm(g), expected, g + " toUtm строка");
+      }
+    }
+  });
+
+  test("Кэши и быстрые пути latLonToUtm, utmToLatLon и toUtm возвращают полные независимые объекты", () => {
+    const check = (call, expected, label) => {
+      M.clearMgrsCaches();
+      const first = call();
+      const cached = call();
+      for (const actual of [first, cached]) {
+        assertNode.deepStrictEqual(actual, expected, label);
+        assertNode.deepStrictEqual(Object.keys(actual), Object.keys(expected), label + ": порядок полей");
+      }
+      assertNode.notStrictEqual(first, cached, label);
+      for (const k of Object.keys(first)) first[k] = null;
+      assertNode.deepStrictEqual(call(), expected, label + ": изменение первого результата");
+      for (const k of Object.keys(cached)) cached[k] = null;
+      assertNode.deepStrictEqual(call(), expected, label + ": изменение повторного результата");
+    };
+    for (const r of REF) {
+      const label = r.lat + "," + r.lon;
+      M.clearMgrsCaches();
+      const u = M.latLonToUtm(r.lat, r.lon);
+      const zone = M.utmZoneFor(r.lat, r.lon);
+      const expectedU = {
+        zone,
+        hemisphere: r.lat >= 0 ? "N" : "S",
+        eastingM: u.eastingM,
+        northingM: u.northingM,
+        band: M.latitudeBand(r.lat),
+      };
+      if (r.e !== undefined) {
+        assertNear(u.eastingM, r.e, 0.001, label);
+        assertNear(u.northingM, r.n, 0.001, label);
+      }
+      check(() => M.latLonToUtm(r.lat, r.lon), expectedU, label + " latLonToUtm");
+
+      M.clearMgrsCaches();
+      const ll = M.utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM);
+      assertNear(ll.lat, r.lat, 1e-8, label);
+      assertNear(ll.lon, r.lon, 1e-8, label);
+      check(() => M.utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM),
+        { lat: ll.lat, lon: ll.lon }, label + " utmToLatLon");
+
+      const input = { utm: { ...u, square: "ignored" } };
+      check(() => M.toUtm(input), M.toUtm({ ...u }), label + " toUtm");
+      const noHemi = { zone: u.zone, eastingM: u.eastingM, northingM: u.northingM };
+      check(() => M.toUtm({ utm: { ...noHemi } }),
+        { zone: u.zone, hemisphere: "N", eastingM: u.eastingM, northingM: u.northingM },
+        label + " toUtm без полушария");
+    }
+  });
+
+  return summarize().results.slice(startIndex);
+
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const results = run();
+  for (const r of results) {
+    console.log((r.ok ? "PASS" : "FAIL") + " [" + r.suite + "] " + r.name + (r.ok ? "" : "\n" + r.error));
+  }
+  const passed = results.filter((r) => r.ok).length;
+  console.log(passed + "/" + results.length);
+  if (passed !== results.length) process.exitCode = 1;
 }

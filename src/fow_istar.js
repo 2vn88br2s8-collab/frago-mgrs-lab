@@ -35,7 +35,49 @@ const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const r3 = (v) => Math.round(v * 1000) / 1000;
 const r4 = (v) => Math.round(v * 10000) / 10000;
 const levelRank = (l) => Math.max(0, CONTACT_LEVELS.indexOf(l));
-const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+function clone(v) {
+  // Отдельная обёртка: clone также передаётся в Array.prototype.map.
+  return cloneJson(v, null);
+}
+
+function cloneJson(v, ancestors) {
+  if (v === null || v === undefined) return v;
+  const t = typeof v;
+  if (t === "number") return Number.isFinite(v) ? v : null;
+  if (t === "string" || t === "boolean") return v;
+  if (t !== "object") return undefined;
+  if (typeof v.toJSON === "function") return cloneJson(v.toJSON(), ancestors);
+  if (ancestors === null) ancestors = [];
+  else if (ancestors.includes(v)) throw new TypeError("Converting circular structure to JSON");
+  ancestors.push(v);
+  try {
+    if (Array.isArray(v)) {
+      const len = v.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const c = cloneJson(v[i], ancestors);
+        out[i] = c === undefined ? null : c;
+      }
+      return out;
+    }
+    const out = {};
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const c = cloneJson(v[k], ancestors);
+      if (c !== undefined) {
+        if (k === "__proto__") {
+          Object.defineProperty(out, k, { value: c, writable: true, enumerable: true, configurable: true });
+        } else {
+          out[k] = c;
+        }
+      }
+    }
+    return out;
+  } finally {
+    ancestors.pop();
+  }
+}
 
 // ------------------------------------------------------------------ стороны и позиции
 
@@ -475,8 +517,20 @@ function losTerrainFor(observer, target, env) {
   if (env.terrain !== undefined) return env.terrain;
   if (typeof env.elevationAt === "function") {
     const a = enOf(unitPos(observer)); const b = enOf(unitPos(target));
-    const D = Math.hypot(b.e - a.e, b.n - a.n);
-    return { elevationAt: (x) => env.elevationAt(a.e + (b.e - a.e) * (x / D), a.n + (b.n - a.n) * (x / D)) };
+    const de = b.e - a.e; const dn = b.n - a.n;
+    const D = Math.hypot(de, dn);
+    const srcFn = env.elevationAt;
+    if (typeof srcFn._demCacheId === "number" && a.zone === b.zone && a.hemisphere === b.hemisphere) {
+      const fn = (x, p) => {
+        if (p && typeof p === "object") return srcFn(p.eastingM, p.northingM);
+        return srcFn(a.e + de * (x / D), a.n + dn * (x / D));
+      };
+      fn._demCacheId = srcFn._demCacheId;
+      fn._demCacheMode = "raw";
+      fn._reusePointSafe = true;
+      return { elevationAt: fn };
+    }
+    return { elevationAt: (x) => srcFn(a.e + de * (x / D), a.n + dn * (x / D)) };
   }
   return undefined;
 }
@@ -580,7 +634,7 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
       obstacles: env.obstacles,
       earthCurvature: env.earthCurvature ?? distanceM > 3000,
       refractionK: env.refractionK,
-      sampleStepM: env.sampleStepM,
+      sampleStepM: env.sampleStepM ?? env.losSampleStepM,
     });
   } catch (e) {
     result.reason = "LOS не рассчитана: " + e.message;
@@ -942,14 +996,48 @@ export function stepIntelForSide(intelState, side, units, turn, env = {}) {
   const all = Array.isArray(units) ? units : [];
   const observers = all.filter((u) => u && normalizeSideSafe(u.side) === s && isAliveUnit(u) && u.canObserve !== false);
   const enemies = all.filter((u) => u && normalizeSideSafe(u.side) && normalizeSideSafe(u.side) !== s && isAliveUnit(u));
+  const cond = resolveConditions(env);
+  const illumNight = cond.illuminated && cond.light === "night";
+  const hasActiveIllum = (env.fireSupport?.illuminationZones?.length ?? 0) > 0
+    || (Array.isArray(env.illuminationZones) && env.illuminationZones.length > 0);
+  const obsMeta = observers.map((o) => {
+    let pos = null;
+    try { pos = unitPos(o); } catch { /* ignore */ }
+    const hasGmti = Boolean(gmtiRadarOfObserver(o));
+    const optics = observerOpticsList(o);
+    let maxCutRangeM = 0;
+    if (!hasGmti && !hasActiveIllum) {
+      for (let k = 0; k < optics.length; k++) {
+        const dev = OPTICS_DEVICES[optics[k]];
+        let lk = dev.light[cond.light] ?? 1;
+        if (illumNight && dev.band === "visual") lk = Math.max(lk, 0.55);
+        // rangeK === 0 при 0.7 * (d / (maxRangeM * max(0.05, lk))) >= 1
+        const cut = (dev.maxRangeM * Math.max(0.05, lk)) / 0.7;
+        if (cut > maxCutRangeM) maxCutRangeM = cut;
+      }
+    }
+    return { u: o, pos, hasGmti, optics, maxCutRangeM };
+  });
   const observations = [];
   const observedKeys = new Set();
   for (const t of enemies) {
+    let tPos = null;
+    try { tPos = unitPos(t); } catch { /* ignore */ }
     let bestLevel = "none";
     let bestScore = 0;
     let bestEval = null;
     const by = [];
-    for (const o of observers) {
+    for (let oi = 0; oi < obsMeta.length; oi++) {
+      const om = obsMeta[oi];
+      const o = om.u;
+      if (!om.hasGmti && om.pos !== null && tPos !== null) {
+        let d;
+        try { d = distanceMeters(om.pos, tPos); } catch { continue; }
+        if (d > 0.5 && !hasActiveIllum && d >= om.maxCutRangeM) {
+          // У всех оптических приборов наблюдателя rangeK === 0 -> score === 0 -> level === "none".
+          continue;
+        }
+      }
       let ev;
       try { ev = evaluateDetection(o, t, env, env.rng ?? null); } catch { continue; }
       if (ev.level !== "none") by.push(o.id ?? null);

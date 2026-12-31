@@ -16,6 +16,30 @@ const DEG = Math.PI / 180;
 
 // Радиус спрямляющей сферы
 const A_RECT = (A / (1 + N_)) * (1 + (N_ * N_) / 4 + (N_ ** 4) / 64);
+const K0_A_RECT = K0 * A_RECT;
+const SQRT_N = Math.sqrt(N_);
+const TWO_SQRT_N = (2 * SQRT_N) / (1 + N_);
+const ECC = Math.sqrt(F * (2 - F));
+const ONE_MINUS_E2 = 1 - ECC * ECC;
+
+// Ограниченный кэш разбора строк MGRS и одноэлементные кэши последнего вызова без строковых ключей.
+const MGRS_CACHE_MAX = 8192;
+const mgrsToUtmCache = new Map();
+let lastLlLat = NaN, lastLlLon = NaN, lastLlZone = 0, lastLlRes = null;
+let lastUtmZone = 0, lastUtmHemi = "", lastUtmE = NaN, lastUtmN = NaN, lastUtmLat = 0, lastUtmLon = 0;
+
+export function clearMgrsCaches() {
+  mgrsToUtmCache.clear();
+  lastLlLat = NaN; lastLlRes = null;
+  lastUtmZone = 0; lastUtmHemi = "";
+}
+
+export function getMgrsCacheStats() {
+  return {
+    mgrsToUtm: mgrsToUtmCache.size,
+    maxSize: MGRS_CACHE_MAX,
+  };
+}
 
 // Коэффициенты рядов Krüger
 const ALPHA = [
@@ -95,53 +119,61 @@ export function latLonToUtm(lat, lon, opts = {}) {
   if (lat < -80 || lat > 84) throw new RangeError(`Latitude ${lat} is outside UTM range [-80, 84]`);
   const zone = opts.zone ?? utmZoneFor(lat, lon);
   if (!Number.isInteger(zone) || zone < 1 || zone > 60) throw new RangeError(`Invalid UTM zone: ${zone}`);
+  if (lastLlRes !== null && zone === lastLlZone && lat === lastLlLat && lon === lastLlLon) {
+    return { zone: lastLlRes.zone, hemisphere: lastLlRes.hemisphere, eastingM: lastLlRes.eastingM, northingM: lastLlRes.northingM, band: lastLlRes.band };
+  }
   const lon0 = centralMeridianDeg(zone);
   let dLon = lon - lon0;
   dLon = ((dLon + 180) % 360 + 360) % 360 - 180;
   const phi = lat * DEG;
   const lam = dLon * DEG;
 
-  const sqrtN = Math.sqrt(N_);
-  const twoSqrtN = (2 * sqrtN) / (1 + N_);
-  const t = Math.sinh(Math.atanh(Math.sin(phi)) - twoSqrtN * Math.atanh(twoSqrtN * Math.sin(phi)));
+  const sinPhi = Math.sin(phi);
+  const t = Math.sinh(Math.atanh(sinPhi) - TWO_SQRT_N * Math.atanh(TWO_SQRT_N * sinPhi));
   const xiPrime = Math.atan2(t, Math.cos(lam));
   const etaPrime = Math.atanh(Math.sin(lam) / Math.sqrt(1 + t * t));
 
   let xi = xiPrime;
   let eta = etaPrime;
   for (let j = 1; j <= 6; j++) {
-    xi += ALPHA[j - 1] * Math.sin(2 * j * xiPrime) * Math.cosh(2 * j * etaPrime);
-    eta += ALPHA[j - 1] * Math.cos(2 * j * xiPrime) * Math.sinh(2 * j * etaPrime);
+    const a = ALPHA[j - 1];
+    const twoJXi = 2 * j * xiPrime;
+    const twoJEta = 2 * j * etaPrime;
+    xi += a * Math.sin(twoJXi) * Math.cosh(twoJEta);
+    eta += a * Math.cos(twoJXi) * Math.sinh(twoJEta);
   }
-  let eastingM = FALSE_EASTING + K0 * A_RECT * eta;
-  let northingM = K0 * A_RECT * xi;
+  const eastingM = FALSE_EASTING + K0_A_RECT * eta;
+  let northingM = K0_A_RECT * xi;
   const hemisphere = lat >= 0 ? "N" : "S";
   if (hemisphere === "S") northingM += FALSE_NORTHING_SOUTH;
-  return {
-    zone,
-    hemisphere,
-    eastingM,
-    northingM,
-    band: latitudeBand(lat),
-  };
+  const band = latitudeBand(lat);
+  lastLlZone = zone; lastLlLat = lat; lastLlLon = lon;
+  lastLlRes = { zone, hemisphere, eastingM, northingM, band };
+  return { zone, hemisphere, eastingM, northingM, band };
 }
 
 /** UTM -> широта/долгота (градусы). */
 export function utmToLatLon(zone, hemisphere, eastingM, northingM) {
   if (!Number.isInteger(zone) || zone < 1 || zone > 60) throw new RangeError(`Invalid UTM zone: ${zone}`);
-  const hemi = String(hemisphere).toUpperCase();
+  const hemi = hemisphere === "N" || hemisphere === "S" ? hemisphere : String(hemisphere).toUpperCase();
   if (hemi !== "N" && hemi !== "S") throw new RangeError(`Invalid hemisphere: ${hemisphere}`);
   assertFinite(eastingM, "eastingM");
   assertFinite(northingM, "northingM");
+  if (zone === lastUtmZone && hemi === lastUtmHemi && eastingM === lastUtmE && northingM === lastUtmN) {
+    return { lat: lastUtmLat, lon: lastUtmLon };
+  }
   const x = eastingM - FALSE_EASTING;
   const y = hemi === "S" ? northingM - FALSE_NORTHING_SOUTH : northingM;
-  const xi = y / (K0 * A_RECT);
-  const eta = x / (K0 * A_RECT);
+  const xi = y / K0_A_RECT;
+  const eta = x / K0_A_RECT;
   let xiPrime = xi;
   let etaPrime = eta;
   for (let j = 1; j <= 6; j++) {
-    xiPrime -= BETA[j - 1] * Math.sin(2 * j * xi) * Math.cosh(2 * j * eta);
-    etaPrime -= BETA[j - 1] * Math.cos(2 * j * xi) * Math.sinh(2 * j * eta);
+    const b = BETA[j - 1];
+    const twoJXi = 2 * j * xi;
+    const twoJEta = 2 * j * eta;
+    xiPrime -= b * Math.sin(twoJXi) * Math.cosh(twoJEta);
+    etaPrime -= b * Math.cos(twoJXi) * Math.sinh(twoJEta);
   }
   const sinhEta = Math.sinh(etaPrime);
   const sinXi = Math.sin(xiPrime);
@@ -149,13 +181,13 @@ export function utmToLatLon(zone, hemisphere, eastingM, northingM) {
   const tauPrime = sinXi / Math.sqrt(sinhEta * sinhEta + cosXi * cosXi);
   // Итерация Ньютона для tau (tan широты) из конформного tau'
   let tau = tauPrime;
-  const e = Math.sqrt(F * (2 - F));
-  const sigma = (ti) => Math.sinh(e * Math.atanh((e * ti) / Math.sqrt(1 + ti * ti)));
   for (let i = 0; i < 8; i++) {
-    const sig = sigma(tau);
-    const tauA = tau * Math.sqrt(1 + sig * sig) - sig * Math.sqrt(1 + tau * tau);
+    const tau2 = tau * tau;
+    const sqrt1Tau2 = Math.sqrt(1 + tau2);
+    const sig = Math.sinh(ECC * Math.atanh((ECC * tau) / sqrt1Tau2));
+    const tauA = tau * Math.sqrt(1 + sig * sig) - sig * sqrt1Tau2;
     const dTau = ((tauPrime - tauA) / Math.sqrt(1 + tauA * tauA)) *
-      ((1 + (1 - e * e) * tau * tau) / ((1 - e * e) * Math.sqrt(1 + tau * tau)));
+      ((1 + ONE_MINUS_E2 * tau2) / (ONE_MINUS_E2 * sqrt1Tau2));
     tau += dTau;
     if (Math.abs(dTau) < 1e-15) break;
   }
@@ -163,6 +195,8 @@ export function utmToLatLon(zone, hemisphere, eastingM, northingM) {
   const lam = Math.atan2(sinhEta, cosXi);
   let lon = centralMeridianDeg(zone) + lam / DEG;
   lon = ((lon + 180) % 360 + 360) % 360 - 180;
+  lastUtmZone = zone; lastUtmHemi = hemi; lastUtmE = eastingM; lastUtmN = northingM;
+  lastUtmLat = lat; lastUtmLon = lon;
   return { lat, lon };
 }
 
@@ -247,6 +281,17 @@ export function parseMgrs(mgrsStr) {
  * (anchor: "center"); anchor: "sw" — юго-западный угол.
  */
 export function mgrsToUtm(mgrsStr, opts = {}) {
+  const anchor = opts.anchor === "sw" ? "sw" : "center";
+  const cacheKey = typeof mgrsStr === "string" ? anchor + "|" + mgrsStr : null;
+  if (cacheKey !== null) {
+    const hit = mgrsToUtmCache.get(cacheKey);
+    if (hit !== undefined) {
+      return {
+        zone: hit.zone, hemisphere: hit.hemisphere, eastingM: hit.eastingM, northingM: hit.northingM,
+        band: hit.band, precisionM: hit.precisionM, square: hit.square,
+      };
+    }
+  }
   const p = parseMgrs(mgrsStr);
   const cols = columnLettersForZone(p.zone);
   const colIdx = cols.indexOf(p.column);
@@ -273,7 +318,7 @@ export function mgrsToUtm(mgrsStr, opts = {}) {
     eastingM += p.precisionM / 2;
     northingM += p.precisionM / 2;
   }
-  return {
+  const out = {
     zone: p.zone,
     hemisphere,
     eastingM,
@@ -282,6 +327,17 @@ export function mgrsToUtm(mgrsStr, opts = {}) {
     precisionM: p.precisionM,
     square: p.column + p.row,
   };
+  if (cacheKey !== null) {
+    if (mgrsToUtmCache.size >= MGRS_CACHE_MAX) {
+      mgrsToUtmCache.delete(mgrsToUtmCache.keys().next().value);
+    }
+    mgrsToUtmCache.set(cacheKey, out);
+    return {
+      zone: out.zone, hemisphere: out.hemisphere, eastingM: out.eastingM, northingM: out.northingM,
+      band: out.band, precisionM: out.precisionM, square: out.square,
+    };
+  }
+  return out;
 }
 
 /** Широта/долгота -> MGRS. */
@@ -302,7 +358,13 @@ export function mgrsToLatLon(mgrsStr, opts = {}) {
 export function toUtm(pos) {
   if (typeof pos === "string") return mgrsToUtm(pos);
   if (!pos || typeof pos !== "object") throw new TypeError("Position required");
-  if (pos.utm && typeof pos.utm === "object") return toUtm(pos.utm);
+  const u = pos.utm;
+  if (u && typeof u === "object") {
+    if (!u.utm && !u.pose && typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+      return { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+    }
+    return toUtm(u);
+  }
   if (pos.pose && typeof pos.pose === "object") return toUtm(pos.pose);
   if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && pos.zone !== undefined) {
     return {
