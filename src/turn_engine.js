@@ -3583,15 +3583,17 @@ function applyQueuedPayload(state, entry, sink) {
       const approved = payload.clearance?.dangerCloseApproved === true || payload.dangerCloseApproved === true;
       if (approved) req.dangerCloseApproved = true;
       const preview = previewFireMission(state, req);
-      const doctrineDanger = preview?.doctrine?.zoneStatus === "danger_close" || preview?.doctrine?.zoneStatus === "friendly_in_zone";
-      let sub;
-      // Блокирует только подтверждение доктрины (danger_close / friendly_in_zone).
-      // safety.dangerClose — предупреждение по кольцу 300/500 м и само по себе заявку не отклоняет.
-      if (doctrineDanger && !approved) {
-        const reasonRu = "Заявка ОВгП из цепочки отклонена: опасно близко к своим подразделениям, нет подтверждения dangerCloseApproved.";
-        sub = { ok: false, missionIds: [], reason: reasonRu, code: "danger_close_not_approved", reasons: [reasonRu] };
-      } else {
-        sub = submitFireMission(state, req);
+      const sub = submitFireMission(state, req);
+      if (!approved) {
+        for (const w of preview?.proximityWarnings || []) {
+          addLog(state, "orders", {
+            unitId: unit.id,
+            side: unit.side,
+            category: "огневая поддержка",
+            text: w.reasonRu,
+            details: { chainOrderId: entry.id, code: "danger_close_warning", level: w.level, targetUnitId: w.unitId },
+          }, sink);
+        }
       }
       addLog(state, "orders", {
         unitId: unit.id,

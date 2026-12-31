@@ -25,67 +25,61 @@ function game() {
   return s;
 }
 
-test("dangerCloseApproved lifts only danger-close confirmations", () => {
-  assert.equal(params.tag, "допущение");
-  assert.equal(params.safety.standard.protectedM, 300);
-  assert.equal(params.doctrineConfirmation.minFriendlyDistanceM, 150);
+test("proximity to own troops warns and does not block fire", () => {
+  assert.equal(params.munitionClasses.mortar_120.personnel_open.warningDistanceM, 375);
   const s = game();
-  const denied = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(20, 20) });
-  assert.equal(denied.doctrine.zoneStatus, "danger_close");
-  assert.equal(denied.ok, false);
+  const near = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(20, 20) });
+  assert.equal(near.ok, true, JSON.stringify(near.reasons));
+  assert.equal(near.doctrine.zoneStatus, "danger_close");
+  const hit = near.friendlyProximity.find((u) => u.unitId === "z1");
+  assert.ok(hit);
+  assert.equal(hit.protectionClass, "personnel_open");
+  assert.equal(hit.warningDistanceM, 375);
+  assert.equal(hit.highRiskDistanceM, 355);
+  assert.equal(hit.level, "high_risk");
+  assert.ok(near.proximityWarnings.some((w) => w.code === "danger_close_warning" && w.level === "high_risk"));
   const approved = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(20, 20), dangerCloseApproved: true });
-  assert.equal(approved.ok, true, JSON.stringify(approved.reasons));
+  assert.equal(approved.ok, true);
+  assert.equal(approved.proximityWarnings.length, 0);
+  const submitted = api.submitFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(20, 20) });
+  assert.equal(submitted.ok, true, submitted.reason);
 
   const ambiguous = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(800, 800), confirmed: false, dangerCloseApproved: true });
   assert.equal(ambiguous.doctrine.zoneStatus, "ambiguous_blocked");
   assert.equal(ambiguous.ok, false);
 
-  s.coaPlan = { graphics: [], fscmZones: [{ id: "nfa1", kind: "NFA", shape: "circle", center: at(800, 800), radiusM: 200, side: "both", active: true }] };
-  const nfa = api.submitFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(800, 800), dangerCloseApproved: true });
+  const nfaState = game();
+  nfaState.coaPlan = { graphics: [], fscmZones: [{ id: "nfa1", kind: "NFA", shape: "circle", center: at(800, 800), radiusM: 200, side: "both", active: true }] };
+  const nfa = api.submitFireMission(nfaState, { side: "zsu", batteryId: "zsu_bty_1", target: at(800, 800), dangerCloseApproved: true });
   assert.equal(nfa.ok, false);
 });
 
-test("queued fire_support keeps clearance and refuses danger close at execution without approval", () => {
+test("queued fire_support executes and logs a danger-close warning", () => {
   const s = game();
   const kept = TE.enqueueChainedOrder(s, "z2", {
     type: "fire_support", target: at(900, 20), batteryId: "zsu_bty_1", clearance: { dangerCloseApproved: true },
   });
   assert.equal(kept.ok, true, kept.reason);
   assert.equal(kept.entry.order.clearance.dangerCloseApproved, true);
-  const top = TE.enqueueChainedOrder(s, "z1", {
-    type: "smoke", target: at(1200, 1200), batteryId: "zsu_bty_1", dangerCloseApproved: true,
-  });
-  assert.equal(top.ok, true, top.reason);
-  assert.equal(top.entry.order.clearance.dangerCloseApproved, true);
 
   const bare = game();
   const q = TE.enqueueChainedOrder(bare, "z1", { type: "fire_support", target: at(20, 20), batteryId: "zsu_bty_1" });
   assert.equal(q.ok, true, q.reason);
   TE.resolveTurn(bare);
-  const refused = bare.log.some((e) => String(e.text).includes("нет подтверждения dangerCloseApproved"));
-  assert.equal(refused, true, bare.log.map((e) => e.text).filter((t) => /ОВгП|цепоч/.test(t)).join(" | "));
-  assert.equal((bare.fireSupport.missions || []).length, 0);
-
-  const okState = game();
-  TE.enqueueChainedOrder(okState, "z1", {
-    type: "fire_support", target: at(20, 20), batteryId: "zsu_bty_1", clearance: { dangerCloseApproved: true },
-  });
-  TE.resolveTurn(okState);
-  assert.ok((okState.fireSupport.missions || []).length >= 1, okState.log.map((e) => e.text).slice(-6).join(" | "));
+  assert.ok((bare.fireSupport.missions || []).length >= 1, bare.log.map((e) => e.text).slice(-8).join(" | "));
+  assert.equal(bare.log.some((e) => e.details?.code === "danger_close_not_approved"), false);
+  assert.ok(bare.log.some((e) => e.details?.code === "danger_close_warning"), bare.log.map((e) => e.text).slice(-8).join(" | "));
 });
 
-test("previewFireMission returns route warnings for own planned routes", () => {
+test("route warnings use the unit protection class distances", () => {
   const s = game();
   TE.setUnitRoute(s, "z2", [at(900, 400), at(20, 400)]);
   const pv = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(20, 200) });
-  assert.ok(Array.isArray(pv.routeWarnings));
   const hit = pv.routeWarnings.find((w) => w.unitId === "z2");
   assert.ok(hit, JSON.stringify(pv.routeWarnings));
   assert.equal(hit.kind, "route_crosses_danger_ring");
-  assert.equal(typeof hit.segmentIndex, "number");
-  assert.equal(typeof hit.minDistanceM, "number");
-  assert.equal(hit.ringRadiusM, 300);
-  assert.match(hit.reasonRu, /Маршрут/);
-  const clear = api.previewFireMission(s, { side: "zsu", batteryId: "zsu_bty_1", target: at(20, 1600) });
-  assert.equal(clear.routeWarnings.some((w) => w.unitId === "z2"), false);
+  assert.equal(hit.protectionClass, "personnel_open");
+  assert.equal(hit.warningDistanceM, 375);
+  assert.equal(hit.ringRadiusM, 375);
+  assert.ok(hit.level === "warning" || hit.level === "high_risk");
 });

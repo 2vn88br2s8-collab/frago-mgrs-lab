@@ -1,18 +1,302 @@
 {
-  "schema": "frago-danger-close-params-v1",
+  "schema": "frago-danger-close-params-v2",
   "tag": "допущение",
+  "note": "Близость своих войск никогда не запрещает огонь: это предупреждение. warningDistanceM — дистанция предупреждения, highRiskDistanceM — более близкая дистанция высокого риска.",
+  "protectionFactors": {
+    "personnel_open": {
+      "factor": 1,
+      "tag": "источник",
+      "note": "Базовая колонка 0.1% PI, standing, максимальная дальность."
+    },
+    "personnel_covered": {
+      "factor": 0.75,
+      "tag": "допущение",
+      "note": "Опубликованные RED для неуправляемых мин и стволов даны для личного состава standing/prone, без отдельной колонки укрытия. Коэффициент 0.75 — допущение."
+    },
+    "soft_vehicle": {
+      "factor": 0.85,
+      "tag": "допущение",
+      "note": "Отдельной опубликованной дистанции для небронированной техники нет. Коэффициент 0.85 — допущение."
+    },
+    "armored_vehicle": {
+      "factor": 0.5,
+      "tag": "допущение",
+      "note": "Отдельной опубликованной дистанции для бронированной техники нет. Коэффициент 0.5 — допущение."
+    }
+  },
+  "munitionClasses": {
+    "mortar_60": {
+      "personnel_open": {
+        "warningDistanceM": 175,
+        "highRiskDistanceM": 165
+      },
+      "source": "ATP 3-09.32/MCRP 3-31.6 JFIRE, 29 Nov 2023, Table 87 Unguided Mortar REDs, M224 60-mm (all except M1061), maximum range: standing 175 m, prone 165 m, 0.1% PI. highRisk uses the closer prone column.",
+      "personnel_covered": {
+        "warningDistanceM": 131,
+        "highRiskDistanceM": 124,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 149,
+        "highRiskDistanceM": 140,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 88,
+        "highRiskDistanceM": 83,
+        "tag": "допущение"
+      }
+    },
+    "mortar_81": {
+      "personnel_open": {
+        "warningDistanceM": 220,
+        "highRiskDistanceM": 205
+      },
+      "source": "JFIRE 29 Nov 2023, Table 87, M252 81-mm (all except M821A4), maximum range: standing 220 m, prone 205 m, 0.1% PI.",
+      "personnel_covered": {
+        "warningDistanceM": 165,
+        "highRiskDistanceM": 154,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 187,
+        "highRiskDistanceM": 174,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 110,
+        "highRiskDistanceM": 103,
+        "tag": "допущение"
+      }
+    },
+    "mortar_82": {
+      "personnel_open": {
+        "warningDistanceM": 220,
+        "highRiskDistanceM": 205
+      },
+      "tag": "допущение",
+      "source": "No 82 mm row in JFIRE Table 87. Mapped to the 81 mm M252 maximum-range 0.1% PI values (standing 220 m, prone 205 m). Mapping is an assumption.",
+      "personnel_covered": {
+        "warningDistanceM": 165,
+        "highRiskDistanceM": 154,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 187,
+        "highRiskDistanceM": 174,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 110,
+        "highRiskDistanceM": 103,
+        "tag": "допущение"
+      }
+    },
+    "mortar_120": {
+      "personnel_open": {
+        "warningDistanceM": 375,
+        "highRiskDistanceM": 355
+      },
+      "source": "JFIRE 29 Nov 2023, Table 87, M120/M327 120-mm (All), maximum range: standing 375 m, prone 355 m, 0.1% PI.",
+      "personnel_covered": {
+        "warningDistanceM": 281,
+        "highRiskDistanceM": 266,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 319,
+        "highRiskDistanceM": 302,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 188,
+        "highRiskDistanceM": 178,
+        "tag": "допущение"
+      }
+    },
+    "tube_105": {
+      "personnel_open": {
+        "warningDistanceM": 540,
+        "highRiskDistanceM": 515
+      },
+      "source": "JFIRE 29 Nov 2023, Table 88 Unguided Cannon and Rocket REDs, 105-mm Howitzer HE (M1 Comp B/M760), maximum range: standing 540 m, prone 515 m, 0.1% PI.",
+      "personnel_covered": {
+        "warningDistanceM": 405,
+        "highRiskDistanceM": 386,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 459,
+        "highRiskDistanceM": 438,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 270,
+        "highRiskDistanceM": 258,
+        "tag": "допущение"
+      }
+    },
+    "tube_122": {
+      "personnel_open": {
+        "warningDistanceM": 540,
+        "highRiskDistanceM": 515
+      },
+      "tag": "допущение",
+      "source": "No 122 mm row. Mapped to 105 mm HE maximum-range 0.1% PI (standing 540 m, prone 515 m), JFIRE 2023 Table 88. Mapping is an assumption.",
+      "personnel_covered": {
+        "warningDistanceM": 405,
+        "highRiskDistanceM": 386,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 459,
+        "highRiskDistanceM": 438,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 270,
+        "highRiskDistanceM": 258,
+        "tag": "допущение"
+      }
+    },
+    "tube_152": {
+      "personnel_open": {
+        "warningDistanceM": 730,
+        "highRiskDistanceM": 710
+      },
+      "tag": "допущение",
+      "source": "No 152 mm row. Mapped to 155 mm Howitzer HE (M795/M795 IM) maximum-range 0.1% PI (standing 730 m, prone 710 m), JFIRE 2023 Table 88. Mapping is an assumption.",
+      "personnel_covered": {
+        "warningDistanceM": 548,
+        "highRiskDistanceM": 533,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 621,
+        "highRiskDistanceM": 604,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 365,
+        "highRiskDistanceM": 355,
+        "tag": "допущение"
+      }
+    },
+    "tube_155": {
+      "personnel_open": {
+        "warningDistanceM": 730,
+        "highRiskDistanceM": 710
+      },
+      "source": "JFIRE 29 Nov 2023, Table 88, 155-mm Howitzer HE (M795/M795 IM), maximum range: standing 730 m, prone 710 m, 0.1% PI.",
+      "personnel_covered": {
+        "warningDistanceM": 548,
+        "highRiskDistanceM": 533,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 621,
+        "highRiskDistanceM": 604,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 365,
+        "highRiskDistanceM": 355,
+        "tag": "допущение"
+      }
+    },
+    "mlrs_122": {
+      "personnel_open": {
+        "warningDistanceM": 1410,
+        "highRiskDistanceM": 1405
+      },
+      "tag": "допущение",
+      "source": "No 122 mm MLRS row. Proxy: JFIRE 2023 Table 88, 227-mm M26A2 DPICM rocket, maximum range, standing 1410 m, prone 1405 m, 0.1% PI. Proxy is an assumption.",
+      "personnel_covered": {
+        "warningDistanceM": 1058,
+        "highRiskDistanceM": 1054,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 1199,
+        "highRiskDistanceM": 1194,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 705,
+        "highRiskDistanceM": 703,
+        "tag": "допущение"
+      }
+    },
+    "smoke": {
+      "personnel_open": {
+        "warningDistanceM": 220,
+        "highRiskDistanceM": 205
+      },
+      "tag": "допущение",
+      "source": "No smoke RED in JFIRE Tables 87-88. Uses 81 mm mortar maximum-range 0.1% PI as an assumption.",
+      "personnel_covered": {
+        "warningDistanceM": 165,
+        "highRiskDistanceM": 154,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 187,
+        "highRiskDistanceM": 174,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 110,
+        "highRiskDistanceM": 103,
+        "tag": "допущение"
+      }
+    },
+    "illum": {
+      "personnel_open": {
+        "warningDistanceM": 220,
+        "highRiskDistanceM": 205
+      },
+      "tag": "допущение",
+      "source": "No illumination RED in JFIRE Tables 87-88. Uses 81 mm mortar maximum-range 0.1% PI as an assumption.",
+      "personnel_covered": {
+        "warningDistanceM": 165,
+        "highRiskDistanceM": 154,
+        "tag": "допущение"
+      },
+      "soft_vehicle": {
+        "warningDistanceM": 187,
+        "highRiskDistanceM": 174,
+        "tag": "допущение"
+      },
+      "armored_vehicle": {
+        "warningDistanceM": 110,
+        "highRiskDistanceM": 103,
+        "tag": "допущение"
+      }
+    }
+  },
+  "assetClassMap": {
+    "mortar_60": "mortar_60",
+    "mortar_82": "mortar_82",
+    "mortar_120": "mortar_120",
+    "howitzer_122": "tube_122",
+    "howitzer_152": "tube_152",
+    "howitzer_155": "tube_155",
+    "mlrs_122": "mlrs_122"
+  },
   "safety": {
-    "standard": { "protectedM": 300, "openM": 500 },
-    "longRange": { "protectedM": 500, "openM": 700 },
-    "longRangeThresholdM": 10000,
-    "source": "Перенесено из SAFETY_DISTANCES_M в src/fire_support.js (wargamer-lab, гексы ~100 м). Первичного норматива нет — допущение."
+    "note": "Прежние плоские 300/500/700 м больше не используются для проверки близости. Оставлены только чтобы экспорт SAFETY_DISTANCES_M не менял форму.",
+    "standard": {
+      "protectedM": 300,
+      "openM": 500
+    },
+    "longRange": {
+      "protectedM": 500,
+      "openM": 700
+    },
+    "longRangeThresholdM": 10000
   },
   "doctrineConfirmation": {
     "minFriendlyDistanceM": 150,
-    "source": "Прежний порог подтверждения доктрины в src/doctrine_roe_wra.js. Оставлен отдельно: это порог обязательного подтверждения, а 300/500 м — предупреждение о безопасном удалении. Первичного норматива нет — допущение."
-  },
-  "routeWarning": {
-    "ring": "safeDistProtectedM",
-    "source": "Предупреждение о маршруте использует кольцо безопасного удаления в укрытии из safety, но не меньше радиуса рассеивания. Допущение."
+    "note": "Порог доктрины сохранён для текста статуса; близость больше не запрещает огонь в API заявок."
   }
 }
