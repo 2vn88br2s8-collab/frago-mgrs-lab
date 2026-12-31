@@ -13,6 +13,7 @@ import {
   utmToLatLon,
   utmZoneFor,
 } from "./mgrs.js";
+import { DeterministicRng, hashSeed } from "./rng.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
 import OVT from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { computeLineOfSight } from "./physical_los.js";
@@ -598,7 +599,7 @@ export function validateContactAxis(contactAxis, opts = {}) {
       warnings.push({
         code: "strip_out_of_coverage",
         side,
-        reasonRu: "Полоса развёртывания стороны " + side.toUpperCase() + " выходит за границы покрытия карты/рельефа.",
+        reasonRu: "Полоса развёртывания стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» выходит за границы покрытия карты/рельефа.",
       });
     }
   }
@@ -901,8 +902,13 @@ export function buildSideStrongpoints(scenario, side) {
 function attackerObjectiveCfg() {
   const c = DEPLOY_DATA.attackerObjectives || {};
   return {
-    gridSnapM: Number.isFinite(c.gridSnapM) && c.gridSnapM > 0 ? c.gridSnapM : 500,
-    inflateM: Number.isFinite(c.inflateM) && c.inflateM >= 0 ? c.inflateM : 300,
+    inflateM: c.inflateM ?? 300,
+    blurMinM: c.blurMinM ?? 0,
+    blurMaxM: c.blurMaxM ?? 800,
+    resampleSpacingM: c.resampleSpacingM ?? 300,
+    smoothingIterations: c.smoothingIterations ?? 0,
+    streamKey: c.streamKey || "attacker_objective_blur",
+    label: c.label || "AO",
   };
 }
 
@@ -911,54 +917,296 @@ function gridOfLatLon(p, refZone) {
   return { e: u.eastingM, n: u.northingM };
 }
 
+/** Скруглённый контур, лежащий не ближе radiusM к выпуклой оболочке hull (CCW). */
+function roundedHullContour(hull, radiusM) {
+  const n = hull.length;
+  const step = Math.PI / 12;
+  const out = [];
+  const arc = (p, a0, sweep) => {
+    const k = Math.max(1, Math.ceil(sweep / step));
+    for (let j = 0; j <= k; j++) {
+      const a = a0 + (sweep * j) / k;
+      out.push({ e: p.e + radiusM * Math.cos(a), n: p.n + radiusM * Math.sin(a), de: Math.cos(a), dn: Math.sin(a) });
+    }
+  };
+  if (n === 1) {
+    arc(hull[0], 0, 2 * Math.PI);
+    out.pop();
+    return out;
+  }
+  for (let i = 0; i < n; i++) {
+    const prev = hull[(i - 1 + n) % n];
+    const curr = hull[i];
+    const next = hull[(i + 1) % n];
+    const a0 = Math.atan2(curr.n - prev.n, curr.e - prev.e) - Math.PI / 2;
+    const a1 = Math.atan2(next.n - curr.n, next.e - curr.e) - Math.PI / 2;
+    let sweep = a1 - a0;
+    while (sweep < -1e-9) sweep += 2 * Math.PI;
+    if (sweep < 0) sweep = 0;
+    arc(curr, a0, sweep);
+  }
+  return out;
+}
+
+/** Равномерная разбивка замкнутого контура с шагом, близким к spacingM. */
+function resampleClosedContour(contour, spacingM) {
+  const cum = [0];
+  for (let i = 0; i < contour.length; i++) {
+    const a = contour[i], b = contour[(i + 1) % contour.length];
+    cum.push(cum[i] + Math.hypot(b.e - a.e, b.n - a.n));
+  }
+  const total = cum[cum.length - 1];
+  const count = Math.max(3, Math.round(total / spacingM));
+  const out = [];
+  let i = 0;
+  for (let k = 0; k < count; k++) {
+    const s = (k * total) / count;
+    while (i < contour.length - 1 && cum[i + 1] <= s) i++;
+    const a = contour[i], b = contour[(i + 1) % contour.length];
+    const len = cum[i + 1] - cum[i];
+    const t = len > 1e-9 ? (s - cum[i]) / len : 0;
+    let de = a.de + (b.de - a.de) * t;
+    let dn = a.dn + (b.dn - a.dn) * t;
+    const dl = Math.hypot(de, dn) || 1;
+    de /= dl; dn /= dl;
+    out.push({ e: a.e + (b.e - a.e) * t, n: a.n + (b.n - a.n) * t, de, dn });
+  }
+  return out;
+}
+
+function nearestOnHull(p, hull) {
+  if (hull.length === 1) return hull[0];
+  let best = hull[0], bestD = Infinity;
+  for (let i = 0; i < hull.length; i++) {
+    const a = hull[i], b = hull[(i + 1) % hull.length];
+    const dx = b.e - a.e, dy = b.n - a.n, l = dx * dx + dy * dy;
+    const t = l ? Math.max(0, Math.min(1, ((p.e - a.e) * dx + (p.n - a.n) * dy) / l)) : 0;
+    const q = { e: a.e + t * dx, n: a.n + t * dy };
+    const d = Math.hypot(p.e - q.e, p.n - q.n);
+    if (d < bestD) { bestD = d; best = q; }
+  }
+  return best;
+}
+
+function blurContourSimple(poly) {
+  const n = poly.length;
+  const orient = (a, b, c) => (b.e - a.e) * (c.n - a.n) - (b.n - a.n) * (c.e - a.e);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const a = poly[i], b = poly[(i + 1) % n], c = poly[j], d = poly[(j + 1) % n];
+      const o1 = orient(a, b, c), o2 = orient(a, b, d), o3 = orient(c, d, a), o4 = orient(c, d, b);
+      if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return false;
+    }
+  }
+  return true;
+}
+
+/** Контур содержит всю выпуклую оболочку, и его граница не ближе clearanceM к ней. */
+function blurContourClearsHull(poly, hull, clearanceM) {
+  if (!hull.every((p) => pointInPolygon2D(p.e, p.n, poly, 0))) return false;
+  // Расстояние между двумя отрезками: минимальное из расстояний концов до другого отрезка,
+  // если отрезки не пересекаются. Пересечение исключено предыдущей проверкой, если весь hull внутри.
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i], b = poly[(i + 1) % poly.length];
+    if (hull.length === 1) {
+      if (distPointSeg2D(hull[0].e, hull[0].n, a.e, a.n, b.e, b.n).dist < clearanceM) return false;
+      continue;
+    }
+    for (let j = 0; j < hull.length; j++) {
+      const c = hull[j], d = hull[(j + 1) % hull.length];
+      const m = Math.min(
+        distPointSeg2D(c.e, c.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(d.e, d.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(a.e, a.n, c.e, c.n, d.e, d.n).dist,
+        distPointSeg2D(b.e, b.n, c.e, c.n, d.e, d.n).dist,
+      );
+      if (m < clearanceM) return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Огрублённый район приказа: сначала расширение полигона на inflateM,
- * затем ограничивающий прямоугольник в UTM, расширенный наружу до линий сетки gridSnapM.
- * Прямоугольник содержит расширенный полигон, а значит и исходные опорные пункты.
+ * Единый размытый контур всего батальона обороны.
+ * 1) выпуклая оболочка всех ВОП, РОП и КСП;
+ * 2) скруглённое расширение на inflateM;
+ * 3) равномерные вершины по периметру;
+ * 4) каждая вершина сдвигается наружу по нормали на случайные blurMinM..blurMaxM
+ *    отдельного потока ГПСЧ от seed сценария.
+ * Результат хранится в сценарии; чтение и загрузка его не пересчитывают.
  */
-function coarseObjectiveFromPolygons(polygons, number, refZone, refHemisphere) {
-  const { gridSnapM, inflateM } = attackerObjectiveCfg();
+function buildCoarseAttackerObjectives(strongpoints, seed) {
+  const list = Array.isArray(strongpoints) ? strongpoints : [];
+  const sample = list.find((s) => s && Array.isArray(s.polygon) && s.polygon.length);
+  if (!sample) return [];
+  const refZone = utmZoneFor(sample.polygon[0].lat, sample.polygon[0].lon);
+  const refHemisphere = sample.polygon[0].lat >= 0 ? "N" : "S";
+  const cfg = attackerObjectiveCfg();
   const grid = [];
-  for (const poly of polygons) {
+  const addPoly = (poly) => {
     for (const p of poly || []) {
       if (p && Number.isFinite(p.lat) && Number.isFinite(p.lon)) grid.push(gridOfLatLon(p, refZone));
     }
+  };
+  for (const s of list) {
+    if (!s) continue;
+    addPoly(s.polygon);
+    if (s.cpArea) addPoly(s.cpArea.polygon);
   }
-  if (!grid.length) return null;
-  const inflated = bufferedEnvelope2D(grid, inflateM);
-  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-  for (const g of inflated) {
-    if (g.e < minE) minE = g.e;
-    if (g.e > maxE) maxE = g.e;
-    if (g.n < minN) minN = g.n;
-    if (g.n > maxN) maxN = g.n;
+  const hull = convexHull2D(grid);
+  if (!hull.length) return [];
+
+  const rng = new DeterministicRng(hashSeed(String(seed ?? 1) + ":" + cfg.streamKey));
+  let base = resampleClosedContour(roundedHullContour(hull, cfg.inflateM), cfg.resampleSpacingM).map((p) => {
+    // Точка на расширенном контуре: ровно inflateM от выпуклой оболочки.
+    const q = nearestOnHull(p, hull);
+    const dx = p.e - q.e, dy = p.n - q.n, d = Math.hypot(dx, dy);
+    if (d < 1e-9) return p;
+    return { e: q.e + dx / d * cfg.inflateM, n: q.n + dy / d * cfg.inflateM, de: dx / d, dn: dy / d };
+  });
+  for (let it = 0; it < cfg.smoothingIterations; it++) {
+    const prev = base;
+    base = prev.map((p, i) => {
+      const a = prev[(i - 1 + prev.length) % prev.length], b = prev[(i + 1) % prev.length];
+      return { ...p, e: (a.e + 2 * p.e + b.e) / 4, n: (a.n + 2 * p.n + b.n) / 4 };
+    });
   }
-  minE = Math.floor(minE / gridSnapM) * gridSnapM;
-  maxE = Math.ceil(maxE / gridSnapM) * gridSnapM;
-  minN = Math.floor(minN / gridSnapM) * gridSnapM;
-  maxN = Math.ceil(maxN / gridSnapM) * gridSnapM;
-  if (maxE <= minE) maxE = minE + gridSnapM;
-  if (maxN <= minN) maxN = minN + gridSnapM;
-  const corners = [
-    { e: minE, n: minN },
-    { e: maxE, n: minN },
-    { e: maxE, n: maxN },
-    { e: minE, n: maxN },
-  ].map((g) => gridToLatLon(g, refZone, refHemisphere));
-  const c = gridToLatLon({ e: (minE + maxE) / 2, n: (minN + maxN) / 2 }, refZone, refHemisphere);
-  const radiusM = Math.round(Math.hypot((maxE - minE) / 2, (maxN - minN) / 2));
-  return {
-    id: "obj_" + number,
-    number,
-    labelRu: "Объект " + number,
-    labelUk: "Об'єкт " + number,
-    name: "Объект " + number,
+
+  // Одно значение ГПСЧ на вершину.
+  const draws = base.map(() => rng.next());
+  const centreGrid = {
+    e: hull.reduce((s, p) => s + p.e, 0) / hull.length,
+    n: hull.reduce((s, p) => s + p.n, 0) / hull.length,
+  };
+  const signedDistance = (p) => {
+    const q = nearestOnHull(p, hull);
+    const d = Math.hypot(p.e - q.e, p.n - q.n);
+    return hull.length >= 3 && pointInPolygon2D(p.e, p.n, hull, 0) ? -d : d;
+  };
+  const orient = (p, q, r) => (q.e - p.e) * (r.n - p.n) - (q.n - p.n) * (r.e - p.e);
+  const edgeSafe = (a, b) => {
+    if (signedDistance(a) < cfg.inflateM || signedDistance(b) < cfg.inflateM) return false;
+    if (hull.length === 1) return distPointSeg2D(hull[0].e, hull[0].n, a.e, a.n, b.e, b.n).dist >= cfg.inflateM;
+    for (let j = 0; j < hull.length; j++) {
+      const c = hull[j], d = hull[(j + 1) % hull.length];
+      const o1 = orient(a, b, c), o2 = orient(a, b, d), o3 = orient(c, d, a), o4 = orient(c, d, b);
+      if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return false;
+      const m = Math.min(
+        distPointSeg2D(c.e, c.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(d.e, d.n, a.e, a.n, b.e, b.n).dist,
+        distPointSeg2D(a.e, a.n, c.e, c.n, d.e, d.n).dist,
+        distPointSeg2D(b.e, b.n, c.e, c.n, d.e, d.n).dist,
+      );
+      if (m < cfg.inflateM) return false;
+    }
+    return true;
+  };
+
+  // Сохраняем случайный сдвиг каждой исходной вершины.
+  // Если хорда срезает обязательный отступ, добавляем только на этом участке промежуточные вершины.
+  const initial = base.map((p, i) => {
+    const extra = cfg.blurMinM + (cfg.blurMaxM - cfg.blurMinM) * draws[i];
+    return { e: p.e + p.de * extra, n: p.n + p.dn * extra, base: p, extra };
+  });
+  const repair = (a, b, depth, out) => {
+    if (edgeSafe(a, b) || depth >= 8) {
+      out.push(b);
+      return;
+    }
+    let de = a.base.de + b.base.de, dn = a.base.dn + b.base.dn;
+    const dl = Math.hypot(de, dn) || 1;
+    de /= dl; dn /= dl;
+    const midBase = { e: (a.base.e + b.base.e) / 2, n: (a.base.n + b.base.n) / 2 };
+    let q = nearestOnHull(midBase, hull);
+    if (hull.length >= 3 && pointInPolygon2D(midBase.e, midBase.n, hull, 0)) {
+      // Средняя точка хорды внутри оболочки: берём опорную точку в среднем направлении.
+      let support = -Infinity;
+      for (const h of hull) {
+        const v = h.e * de + h.n * dn;
+        if (v > support) { support = v; q = h; }
+      }
+    } else {
+      const d = Math.hypot(midBase.e - q.e, midBase.n - q.n);
+      if (d > 1e-9) { de = (midBase.e - q.e) / d; dn = (midBase.n - q.n) / d; }
+    }
+    const mb = { e: q.e + de * cfg.inflateM, n: q.n + dn * cfg.inflateM, de, dn };
+    const midPoints = (extra) => ({ e: mb.e + de * extra, n: mb.n + dn * extra, base: mb, extra });
+    // Минимальное добавочное смещение, обеспечивающее безопасные соседние хорды.
+    let chosen = null;
+    const nominal = Math.max(cfg.blurMinM, Math.min(cfg.blurMaxM, (a.extra + b.extra) / 2));
+    const options = [nominal, ...[10, 20, 40, 80, 160, 320, 640, cfg.blurMaxM].map((x) => Math.min(cfg.blurMaxM, Math.max(cfg.blurMinM, x)))];
+    for (const extra of options) {
+      const m = midPoints(extra);
+      if (edgeSafe(a, m) && edgeSafe(m, b)) { chosen = m; break; }
+    }
+    if (!chosen) chosen = midPoints(Math.max(cfg.blurMinM, Math.min(cfg.blurMaxM, Math.max(nominal, 40))));
+    repair(a, chosen, depth + 1, out);
+    repair(chosen, b, depth + 1, out);
+  };
+
+  const repaired = [initial[0]];
+  for (let i = 0; i < initial.length; i++) repair(initial[i], initial[(i + 1) % initial.length], 0, repaired);
+  repaired.pop();
+  let finalGrid = repaired.map(({ e, n }) => ({ e, n }));
+
+  for (let attempt = 1; attempt <= 4 && !(blurContourSimple(finalGrid) && blurContourClearsHull(finalGrid, hull, cfg.inflateM)); attempt++) {
+    // Если контур всё же пересекает себя, уменьшаем разброс, сохраняя направление наружу.
+    const scale = Math.pow(0.75, attempt);
+    const reduced = initial.map((p, i) => {
+      const extra = cfg.blurMinM + (cfg.blurMaxM - cfg.blurMinM) * draws[i] * scale;
+      return { e: p.base.e + p.base.de * extra, n: p.base.n + p.base.dn * extra, base: p.base, extra };
+    });
+    const out = [reduced[0]];
+    for (let i = 0; i < reduced.length; i++) repair(reduced[i], reduced[(i + 1) % reduced.length], 0, out);
+    out.pop();
+    finalGrid = out.map(({ e, n }) => ({ e, n }));
+  }
+
+  if (!(blurContourSimple(finalGrid) && blurContourClearsHull(finalGrid, hull, cfg.inflateM))) {
+    // Запасной описанный многоугольник: пересечение полуплоскостей, касательных к расширенной оболочке.
+    const limit = 100000;
+    let poly = [
+      { e: centreGrid.e - limit, n: centreGrid.n - limit },
+      { e: centreGrid.e + limit, n: centreGrid.n - limit },
+      { e: centreGrid.e + limit, n: centreGrid.n + limit },
+      { e: centreGrid.e - limit, n: centreGrid.n + limit },
+    ];
+    const count = Math.max(12, base.length);
+    for (let i = 0; i < count; i++) {
+      const angle = (2 * Math.PI * i) / count;
+      const de = Math.cos(angle), dn = Math.sin(angle);
+      const support = Math.max(...hull.map((h) => h.e * de + h.n * dn)) + cfg.inflateM + 1;
+      const next = [];
+      for (let j = 0; j < poly.length; j++) {
+        const a = poly[j], b = poly[(j + 1) % poly.length];
+        const da = a.e * de + a.n * dn - support, db = b.e * de + b.n * dn - support;
+        if (da <= 0) next.push(a);
+        if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+          const t = da / (da - db);
+          next.push({ e: a.e + (b.e - a.e) * t, n: a.n + (b.n - a.n) * t });
+        }
+      }
+      poly = next;
+    }
+    finalGrid = poly;
+  }
+
+  const polygon = finalGrid.map((g) => gridToLatLon(g, refZone, refHemisphere));
+  const c = gridToLatLon(centreGrid, refZone, refHemisphere);
+  const radiusM = Math.ceil(Math.max(...finalGrid.map((g) => Math.hypot(g.e - centreGrid.e, g.n - centreGrid.n))));
+  return [{
+    id: "obj_1",
+    number: 1,
+    labelRu: cfg.label,
+    labelUk: cfg.label,
+    name: cfg.label,
     shape: "polygon",
-    polygon: corners,
+    polygon,
     centre: c,
     center: c.mgrs,
     radiusM,
-  };
+  }];
 }
 
 function publicCoarse(area) {
@@ -966,35 +1214,12 @@ function publicCoarse(area) {
   return {
     id: area.id,
     number: area.number,
-    labelRu: area.labelRu,
-    labelUk: area.labelUk,
+    labelRu: attackerObjectiveCfg().label,
+    labelUk: attackerObjectiveCfg().label,
     polygon: clone(area.polygon),
     centre: clone(area.centre),
     radiusM: area.radiusM,
   };
-}
-
-function buildCoarseAttackerObjectives(strongpoints) {
-  const list = Array.isArray(strongpoints) ? strongpoints : [];
-  const sample = list.find((s) => Array.isArray(s.polygon) && s.polygon.length);
-  if (!sample) return [];
-  const refZone = utmZoneFor(sample.polygon[0].lat, sample.polygon[0].lon);
-  const refHemisphere = sample.polygon[0].lat >= 0 ? "N" : "S";
-  const out = [];
-  let n = 1;
-  const firstLine = list.filter((s) => s && s.kind === "platoon" && s.echelon === 1);
-  if (firstLine.length) {
-    const area = coarseObjectiveFromPolygons(firstLine.map((s) => s.polygon), n, refZone, refHemisphere);
-    if (area) { out.push(area); n += 1; }
-  }
-  const companies = list.filter((s) => s && s.kind === "company").slice().sort((a, b) => String(a.companyId).localeCompare(String(b.companyId)));
-  for (const rop of companies) {
-    const polys = [rop.polygon];
-    if (rop.cpArea && Array.isArray(rop.cpArea.polygon)) polys.push(rop.cpArea.polygon);
-    const area = coarseObjectiveFromPolygons(polys, n, refZone, refHemisphere);
-    if (area) { out.push(area); n += 1; }
-  }
-  return out;
 }
 
 function scenarioSidesTasks(scenario) {
@@ -1002,7 +1227,7 @@ function scenarioSidesTasks(scenario) {
 }
 
 /**
- * Огрублённые цели наступающего. Только районы приказа, без точных опорных пунктов.
+ * Сохранённый размытый контур всей обороны противника (один район AO). Не пересчитывается при чтении.
  * Если side не наступает против обороны, возвращает [].
  */
 export function getAttackerObjectives(scenario, side) {
@@ -1055,7 +1280,7 @@ export function assignStrongpointObjectives(scenario) {
   const defender = singleAttacker ? other(singleAttacker) : null;
   const coarseByAttacker = {};
   if (singleAttacker && defender) {
-    coarseByAttacker[singleAttacker] = buildCoarseAttackerObjectives(strongpointsBySide[defender]);
+    coarseByAttacker[singleAttacker] = buildCoarseAttackerObjectives(strongpointsBySide[defender], scenario.seed ?? scenario.setup?.seed);
   }
 
   const objectivesBySide = {};
