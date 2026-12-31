@@ -16,6 +16,12 @@ import {
   computeSoldierTraining, computeUnitOodaSeconds, canOperateWeaponWithoutPenalty, ownWeaponIds,
 } from "./soldier_model.js";
 import { computeLineOfSight } from "./physical_los.js";
+import {
+  OVT_COMBAT_PROFILES,
+  ensureVehicleDamageState,
+  resolveAntiVehicleEngagementShot,
+  getVehicleComponentModifiers,
+} from "./combat_ballistics_bridge.js";
 
 export const SQUAD_COMBAT_CONTRACT_VERSION = "1.0.0";
 
@@ -115,6 +121,7 @@ export const SKIP_REASON_RU = Object.freeze({
   aa_no_air_target: "ПЗРК — нет воздушной цели",
   no_weapon: "нет вооружения",
   vehicle_destroyed: "техника выведена из строя",
+  weapon_disabled: "основное вооружение выведено из строя",
   no_visible_target: "нет видимой цели в пределах дальности",
   no_target: "живых целей не осталось",
   already_fired: "боевой ресурс ствола уже израсходован в этом ходу (1 ствол = 1 ресурс за ход)",
@@ -372,11 +379,13 @@ function buildShooters(unit) {
   if (profile) {
     const arm = VEHICLE_ARMAMENT[profile];
     const capable = soldiers.filter(isCombatCapable);
-    const destroyed = unit.destroyed === true || unit.combat?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0);
+    const vMod = getVehicleComponentModifiers(unit);
+    const destroyed = unit.destroyed === true || unit.combat?.destroyed === true || unit.damageState?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0);
+    const mainDisabled = !destroyed && !vMod.canFireMain;
     const gunner = capable.find((s) => /gunner/.test(s.billetId || "")) ?? capable[0] ?? null;
     const commander = capable.find((s) => s !== gunner && /commander/.test(s.billetId || "")) ?? capable.find((s) => s !== gunner) ?? null;
-    if (arm.main) out.push({ soldier: gunner, weaponId: arm.main, vehicle: true, unit, role: "main", destroyed, noCrew: !gunner });
-    if (arm.coax && commander) out.push({ soldier: commander, weaponId: arm.coax, vehicle: true, unit, role: "coax", destroyed, noCrew: false });
+    if (arm.main) out.push({ soldier: gunner, weaponId: arm.main, vehicle: true, unit, role: "main", destroyed, weaponDisabled: mainDisabled, noCrew: !gunner });
+    if (arm.coax && commander) out.push({ soldier: commander, weaponId: arm.coax, vehicle: true, unit, role: "coax", destroyed, weaponDisabled: false, noCrew: false });
     if (!arm.main && !arm.coax) {
       for (const s of soldiers) for (const w of weaponsForSoldier(s)) out.push({ soldier: s, weaponId: w, vehicle: false, unit });
     }
@@ -398,6 +407,7 @@ function shooterRange(sh, targetUnit, context) {
 
 function staticSkip(sh) {
   if (sh.destroyed) return "vehicle_destroyed";
+  if (sh.weaponDisabled) return "weapon_disabled";
   if (sh.vehicle && sh.noCrew) return "dead";
   const why = shooterInability(sh.soldier);
   if (why) return why;
@@ -429,14 +439,15 @@ export function canSquadEngage(attackerUnit, targetUnit, context = {}) {
     return { ok: false, reason: "Нельзя вести огонь по своим", rangeM: 0, ableShooters: 0 };
   }
   const all = buildShooters(attackerUnit);
-  const combatCapable = all.filter((sh) => sh.soldier && isCombatCapable(sh.soldier) && !sh.destroyed);
+  const combatCapable = all.filter((sh) => sh.soldier && isCombatCapable(sh.soldier) && !sh.destroyed && !sh.weaponDisabled);
   const ableShooters = new Set(combatCapable.map((sh) => sh.soldier.id ?? sh.soldier)).size;
   if (combatCapable.length === 0) {
-    return { ok: false, reason: "Нет боеспособных бойцов", rangeM: null, ableShooters: 0 };
+    const onlyWeaponDisabled = all.some((sh) => sh.weaponDisabled && sh.soldier && isCombatCapable(sh.soldier) && !sh.destroyed);
+    return { ok: false, reason: onlyWeaponDisabled ? "Основное вооружение выведено из строя" : "Нет боеспособных бойцов", rangeM: null, ableShooters: 0 };
   }
   const targetProfile = vehicleProfileOf(targetUnit);
   const targets = (targetUnit.soldiers || []).filter(isAliveTarget);
-  const vehicleAlive = targetProfile && targetUnit.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
+  const vehicleAlive = targetProfile && targetUnit.destroyed !== true && targetUnit.damageState?.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
   if (targets.length === 0 && !vehicleAlive) {
     return { ok: false, reason: "Цель уже выведена из строя", rangeM: null, ableShooters };
   }
@@ -451,7 +462,7 @@ export function canSquadEngage(attackerUnit, targetUnit, context = {}) {
   const ready = all.filter((sh) => !staticSkip(sh));
   if (ready.length === 0) {
     const reasons = all.map(staticSkip).filter(Boolean);
-    const why = reasons.includes("no_ammo") ? "нет боекомплекта" : (reasons.includes("suppressed") ? "стрелки подавлены огнём" : "нет готовых к стрельбе бойцов");
+    const why = reasons.includes("no_ammo") ? "нет боекомплекта" : (reasons.includes("weapon_disabled") ? "основное вооружение выведено из строя" : (reasons.includes("suppressed") ? "стрелки подавлены огнём" : "нет готовых к стрельбе бойцов"));
     return { ok: false, reason: `Огонь невозможен: ${why}`, rangeM, ableShooters };
   }
   const inRange = ready.filter((sh) => {
@@ -938,6 +949,8 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
   const shooters = buildShooters(attackerUnit);
   const targetProfile = vehicleProfileOf(targetUnit);
   const armor = armorOf(targetUnit);
+  if (armor) ensureVehicleDamageState(targetUnit);
+  const attackerVehMod = vehicleProfileOf(attackerUnit) ? getVehicleComponentModifiers(attackerUnit) : null;
   const aliveTargets = () => (targetUnit.soldiers || []).filter(isAliveTarget);
 
   const shots = [];
@@ -963,7 +976,7 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
 
   for (const sh of shooters) {
     const pool = aliveTargets();
-    const vehicleTargetAlive = targetProfile && targetUnit.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
+    const vehicleTargetAlive = targetProfile && targetUnit.destroyed !== true && targetUnit.damageState?.destroyed !== true && !(typeof targetUnit.integrity === "number" && targetUnit.integrity <= 0);
     if (pool.length === 0 && !vehicleTargetAlive) break;
 
     const w = weaponProfile(sh.weaponId);
@@ -1023,7 +1036,16 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
     const victimStance = victim ? stanceOf(victim, targetUnit) : "mounted";
     const shooterTraining = soldierTrainingModifiers(sh.soldier);
     const moraleModMult = typeof context?.moraleAccuracyMult === "number" && context.moraleAccuracyMult >= 0 ? context.moraleAccuracyMult : 1;
-    const pHit = clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult * moraleModMult, 0.01, 0.95);
+    let vehAccMult = 1;
+    if (sh.vehicle && attackerVehMod) {
+      if (sh.role === "main") vehAccMult = attackerVehMod.fireAccuracyMult;
+      else if (sh.role === "coax") {
+        vehAccMult = attackerVehMod.canFireMain
+          ? attackerVehMod.fireAccuracyMult
+          : (attackerVehMod.opticsRangeMult <= 0.5 ? 0.35 : attackerVehMod.opticsRangeMult < 1 ? 0.75 : 1);
+      }
+    }
+    const pHit = vehAccMult <= 0 ? 0 : clamp(hitProbability(sh, w, Math.max(10, dist), targetUnit, victimStance, context, los, armor ? null : coverProfile) * shooterTraining.accuracyMult * handling.accuracyMult * moraleModMult * vehAccMult, 0.01, 0.95);
     const hit = rng.next() < pHit;
     const preparedMul = preparedDefenseSuppressionFactor(victim, targetUnit, armor ? null : coverProfile, w);
     const coverMul = (coverProfile ? coverProfile.suppression : 1) * preparedMul * intensity.suppressionFactor;
@@ -1078,48 +1100,114 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       continue;
     }
 
-    hits += 1;
-
     if (armor) {
-      const pen = w.penetrationMm ?? 0;
-      const penetrates = pen > 0 && pen >= armor.armorMm;
-      shot.armorMm = armor.armorMm;
-      shot.penetrationMm = pen;
-      shot.penetrated = penetrates;
-      if (!penetrates) {
-        shot.result = "deflected";
+      const shotRng = typeof rng.fork === "function"
+        ? rng.fork(`av|${attackerUnit.id ?? "atk"}|${targetUnit.id ?? "tgt"}|${context.turn ?? 0}|${sh.soldier?.id ?? sh.weaponId}|${shots.length}`)
+        : rng;
+      const targetHeadingDeg = typeof targetUnit.headingDeg === "number" ? targetUnit.headingDeg
+        : typeof targetUnit.facingDeg === "number" ? targetUnit.facingDeg
+          : typeof targetUnit.heading === "number" ? targetUnit.heading
+            : typeof targetUnit.bearingDeg === "number" ? targetUnit.bearingDeg
+              : (targetUnit.side === "rf" ? 270 : 90);
+      const weaponSpec = OVT_COMBAT_PROFILES.weapons?.[sh.weaponId] ? sh.weaponId : { weaponId: sh.weaponId, ...w };
+      const avRes = resolveAntiVehicleEngagementShot({
+        attackerUnit,
+        shooter: sh.soldier ?? attackerUnit,
+        attackerPos: shooterPos(sh.soldier, sh.unit),
+        targetUnit,
+        targetPos: unitAnchor(targetUnit),
+        targetHeadingDeg,
+        weaponSpec,
+        ammoType: context.ammoType ?? null,
+        rangeM: dist,
+        hitRollPassed: true,
+        nearbyUnits: context.nearbyUnits ?? [],
+        weather: context.weather ?? null,
+        rng: shotRng,
+        onSpawnSmoke: context.onSpawnSmoke ?? null,
+      });
+
+      // Legacy shot fields (совместимость с журналом, реплеем и UI)
+      shot.armorMm = avRes.armorMm;
+      shot.penetrationMm = avRes.penetrationMm;
+      shot.penetrated = avRes.penetrated;
+      shot.vehicleDamage = avRes.vehicleDamage;
+      shot.vehicleIntegrity = avRes.vehicleIntegrity;
+      shot.result = avRes.result;
+      // Расширенные поля баллистики техники
+      shot.intercepted = avRes.intercepted;
+      shot.defenseResult = avRes.defenseResult;
+      shot.ballisticResult = avRes.ballisticResult;
+      shot.vehicleHit = avRes.hitResult;
+      shot.aspect = avRes.aspect;
+      shot.obliquityDeg = avRes.obliquityDeg;
+      shot.effectiveArmorMm = avRes.effectiveArmorMm;
+      shot.eraBonusMm = avRes.eraBonusMm;
+      shot.hullPenetrated = avRes.hullPenetrated;
+      shot.ignited = avRes.ignited;
+      shot.missionKill = avRes.missionKill;
+      shot.crewCasualties = avRes.crewCasualties;
+      shot.strayHits = avRes.strayHits;
+
+      const ASPECT_RU = { front: "лоб", side: "борт", rear: "корма", top: "крыша" };
+      const aspRu = ASPECT_RU[avRes.aspect] ?? avRes.aspect ?? "лоб";
+
+      if (avRes.intercepted) {
+        const sup = w.suppression * 0.5;
+        suppressionAccum += sup;
+        for (const c of pool) addSuppression(c, sup * 0.3 * resistOf(c));
+        logEntries.push({ kind: "combat", text: `${prefix}: перехват/срыв наведения защитой ${armor.labelRu}` });
+        shots.push(shot);
+        continue;
+      }
+
+      if (avRes.result === "dud" || avRes.result === "miss") {
+        const sup = w.suppression * 0.4;
+        suppressionAccum += sup;
+        logEntries.push({ kind: "combat", text: `${prefix}: ${avRes.result === "dud" ? "боеприпас не сработал по " : "промах по "}${armor.labelRu}` });
+        shots.push(shot);
+        continue;
+      }
+
+      hits += 1;
+
+      if (!avRes.hullPenetrated) {
         const sup = w.suppression + 4;
         const avgR = pool.length ? pool.reduce((a, c) => a + resistOf(c), 0) / pool.length : 1;
         suppressionAccum += sup * avgR;
         for (const c of pool) addSuppression(c, sup * 0.4 * resistOf(c));
         moraleLossAccum += 2;
-        logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${armor.labelRu} — броня не пробита (пробитие ${pen} мм против ${armor.armorMm} мм), экипаж подавлен` });
+        logEntries.push({ kind: "combat", text: `${prefix}: попадание в ${armor.labelRu} (${aspRu}) — броня не пробита (пробитие ${avRes.penetrationMm} мм против ${Math.round(avRes.armorMm)} мм), экипаж подавлен` });
         shots.push(shot);
         continue;
       }
-      const dmgBase = { anti_armor: 45, tank_gun: 70, autocannon: 20, hmg: 12, frag: 8, small_arms: 4 }[w.kind] ?? 5;
-      const ratio = clamp(pen / Math.max(1, armor.armorMm), 1, 4);
-      const dmg = Math.round(dmgBase * clamp(ratio / 2, 0.6, 1.5) * (0.8 + 0.4 * rng.next()));
-      const left = damageVehicle(targetUnit, dmg);
-      shot.result = "penetrated";
-      shot.vehicleDamage = dmg;
-      shot.vehicleIntegrity = left;
+
       suppressionAccum += w.suppression + 6;
-      logEntries.push({ kind: "combat", text: `${prefix}: пробитие брони ${armor.labelRu} (пробитие ${pen} мм против ${armor.armorMm} мм), повреждение ${dmg}%, целостность ${left}%${left <= 0 ? " — техника уничтожена" : ""}` });
-      if (victim) {
-        const severity = left <= 0 ? "severe" : rollSeverity(rng, w, false);
-        const location = LOCATIONS[Math.floor(rng.next() * LOCATIONS.length) % LOCATIONS.length];
-        applyWound(victim, severity, location, "shrapnel");
-        addSuppression(victim, 20 * resistOf(victim));
-        addMoraleLoss(victim, 8);
-        shot.victimId = victim.id;
-        shot.severity = severity;
-        casualties.push({ shooterId: shot.shooterId, victimId: victim.id, victimName: victim.fullName || victim.name || victim.id, severity, location, crew: true });
-        logEntries.push({ kind: "medical", text: `${tag}Экипаж ${armor.labelRu}: ${soldierName(victim)} — ${SEV_RU[severity]} ранение (${LOC_RU[location]}), помощь не оказана` });
+      moraleLossAccum += avRes.ignited ? 10 : 5;
+      const killedText = targetUnit.destroyed ? " — техника уничтожена" : (avRes.ignited ? " — пожар" : "");
+      logEntries.push({ kind: "combat", text: `${prefix}: пробитие брони ${armor.labelRu} (${aspRu}, пробитие ${avRes.penetrationMm} мм против ${Math.round(avRes.armorMm)} мм), повреждение ${avRes.vehicleDamage}%, целостность ${avRes.vehicleIntegrity}%${killedText}` });
+
+      const crewList = Array.isArray(avRes.crewCasualties) ? avRes.crewCasualties : [];
+      const soldiersById = new Map((targetUnit.soldiers || []).filter(Boolean).map((s) => [s.id, s]));
+      for (const cc of crewList) {
+        const member = soldiersById.get(cc.soldierId) ?? victim;
+        if (!member || isDead(member)) continue;
+        const loc = LOCATIONS.includes(cc.location) ? cc.location : "torso";
+        applyWound(member, cc.severity, loc, "shrapnel");
+        addSuppression(member, 20 * resistOf(member));
+        addMoraleLoss(member, 8);
+        if (!shot.victimId) {
+          shot.victimId = member.id;
+          shot.severity = cc.severity;
+        }
+        casualties.push({ shooterId: shot.shooterId, victimId: member.id, victimName: member.fullName || member.name || member.id, severity: cc.severity, location: loc, crew: true });
+        logEntries.push({ kind: "medical", text: `${tag}Экипаж ${armor.labelRu}: ${soldierName(member)} — ${SEV_RU[cc.severity]} ранение (${LOC_RU[loc]}), помощь не оказана` });
       }
       shots.push(shot);
       continue;
     }
+
+    hits += 1;
 
     if (!victim) { shots.push(shot); continue; }
 

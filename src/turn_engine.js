@@ -70,7 +70,7 @@ import {
   ROE_MODES,
 } from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
-import { applyIndirectImpactToVehicle } from "./combat_ballistics_bridge.js";
+import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./combat_ballistics_bridge.js";
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
 import { submitFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
 import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from "./ai_commander.js";
@@ -313,6 +313,7 @@ function aiSidesForState(state) {
 
 function unitAlive(unit) {
   if (!unit || unit.destroyed === true || unit.alive === false) return false;
+  if (unit.damageState?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0)) return false;
   const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : null;
   if (soldiers && soldiers.length) return soldiers.some((s) => !soldierDead(s));
   return true;
@@ -2464,6 +2465,51 @@ function phaseComms(state, sink, terrainEnv) {
         next = { status: st, linkStatus: st === "linked" ? "ok" : st, linked: st !== "lost", hqId: best.h.id ?? null, distanceM: r1(best.d), implicit: false, quality: st === "lost" ? 0 : 1, route: [], hops: 1, relayed: false, jammed: false, reportDelayTurns: st === "degraded" ? 1 : st === "lost" ? null : 0 };
       }
     }
+    const vehCommsMod = (u.damageState || u.vehicle?.damageState) ? getVehicleComponentModifiers(u) : null;
+    if (vehCommsMod && !manualComms) {
+      if (vehCommsMod.commsStatus === "destroyed") {
+        next = {
+          ...next,
+          status: "lost",
+          linkStatus: "lost",
+          linked: false,
+          implicit: false,
+          quality: 0,
+          reportDelayTurns: null,
+          vehicleCommsDamaged: "destroyed",
+        };
+        if (state.commsNetwork?.units) {
+          state.commsNetwork.units[u.id] = {
+            ...(state.commsNetwork.units[u.id] || {}),
+            status: "lost",
+            linked: false,
+            nocomm: true,
+            reportDelayTurns: null,
+          };
+        }
+      } else if (vehCommsMod.commsStatus === "damaged" && next.status !== "lost") {
+        const delay = Math.max(next.reportDelayTurns ?? 0, 1);
+        next = {
+          ...next,
+          status: "degraded",
+          linkStatus: "degraded",
+          linked: true,
+          implicit: false,
+          quality: Math.min(next.quality ?? 0.5, 0.5),
+          reportDelayTurns: delay,
+          vehicleCommsDamaged: "damaged",
+        };
+        if (state.commsNetwork?.units) {
+          state.commsNetwork.units[u.id] = {
+            ...(state.commsNetwork.units[u.id] || {}),
+            status: "degraded",
+            linked: true,
+            nocomm: false,
+            reportDelayTurns: delay,
+          };
+        }
+      }
+    }
     if (manualComms) {
       const rawManual = manualComms.status === "lost" || manualComms.status === "degraded" ? manualComms.status : (manualComms.status === "ok" ? "ok" : "linked");
       const linkSt = rawManual === "linked" ? "ok" : rawManual;
@@ -3064,6 +3110,12 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       out.push({ unitId: u.id, movedM: 0, halted: u.haltedBySop });
       continue;
     }
+    const vehMoveMod = (u.damageState || u.vehicle?.damageState) ? getVehicleComponentModifiers(u) : null;
+    if (vehMoveMod && !vehMoveMod.canMove) {
+      recomputeEta(state, u);
+      out.push({ unitId: u.id, movedM: 0, halted: "обездвижена (повреждение ходовой/двигателя)" });
+      continue;
+    }
     trackers.set(u.id, {
       u,
       initialMr: u.route.maneuverRoute,
@@ -3076,6 +3128,7 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       prevDetected: new Set(u.detectedEnemyIds || []),
       wireDelayMin: 0,
       wireSpeedMult: 1,
+      vehSpeedMult: vehMoveMod ? vehMoveMod.speedMult : 1,
       crossedWireIds: new Set(),
     });
   }
@@ -3107,7 +3160,7 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       if (effDt <= 1e-9) continue;
       const before = posOf(u.position);
       const morMoveMul = getMoraleCombatModifiers(u).movement;
-      const step = stepUnitAlongRoute(u, mr, effDt * morMoveMul * tr.wireSpeedMult, maneuverEnv(state));
+      const step = stepUnitAlongRoute(u, mr, effDt * morMoveMul * tr.wireSpeedMult * tr.vehSpeedMult, maneuverEnv(state));
       const after = posOf(u.position);
       if (after) {
         u.mgrs = after.mgrs;
@@ -3438,7 +3491,12 @@ function phaseDetection(state, sink, terrainEnv) {
       const tMode = modeOf(tgt);
       const moving = tgt.movedThisTurn ? 1.15 : 0.85;
       const obsMul = OBSERVER_RANGE_MUL[obs.tacticalAction] ?? 1;
-      const obsOptic = obs.optic ?? (Array.isArray(obs.optics) && obs.optics[0]) ?? "naked_eye";
+      const obsVehMod = (obs.damageState || obs.vehicle?.damageState) ? getVehicleComponentModifiers(obs) : null;
+      let obsOptic = obs.optic ?? (Array.isArray(obs.optics) && obs.optics[0]) ?? "naked_eye";
+      if (obsVehMod && Array.isArray(obsVehMod.opticsAvailable) && obsVehMod.opticsAvailable.length > 0 && !obsVehMod.opticsAvailable.includes(obsOptic)) {
+        obsOptic = obsVehMod.opticsAvailable[0];
+      }
+      const obsOpticsRangeMul = obsVehMod ? obsVehMod.opticsRangeMult : 1;
       let illumMul = 1;
       try {
         const il = resolveOpticalIllumination(obs.position, tgt.position, obsOptic, {
@@ -3455,7 +3513,7 @@ function phaseDetection(state, sink, terrainEnv) {
           if (typeof sm?.transmittance === "number" && Number.isFinite(sm.transmittance)) smokeMul = sm.transmittance;
         } catch { /* fallback 1 */ }
       }
-      const range = base * tMode.stealth ** -1 * moving * obsMul * (moverClass(obs) === "infantry" ? 1 : 1.2) * illumMul * smokeMul;
+      const range = base * tMode.stealth ** -1 * moving * obsMul * (moverClass(obs) === "infantry" ? 1 : 1.2) * illumMul * smokeMul * obsOpticsRangeMul;
       const los = d <= range ? losBetween(state, obs, tgt) : false;
       const detected = d <= range && los;
       if (detected) {
@@ -3506,7 +3564,19 @@ function phaseDetection(state, sink, terrainEnv) {
   let istarTriggers = [];
   try {
     const uavObservers = state.istarTasks ? getUavObservers(state.istarTasks) : [];
-    const fowUnits = uavObservers.length ? [...state.units, ...uavObservers] : state.units;
+    const hasDegradedVehOptics = state.units.some((u) => {
+      if (!u || (!u.damageState && !u.vehicle?.damageState)) return false;
+      return getVehicleComponentModifiers(u).opticsRangeMult < 1;
+    });
+    const baseFowUnits = hasDegradedVehOptics
+      ? state.units.map((u) => {
+          if (!u || (!u.damageState && !u.vehicle?.damageState)) return u;
+          const vm = getVehicleComponentModifiers(u);
+          if (!(vm.opticsRangeMult < 1)) return u;
+          return { ...u, optics: vm.opticsAvailable, optic: vm.opticsAvailable[0] ?? "naked_eye" };
+        })
+      : state.units;
+    const fowUnits = uavObservers.length ? [...baseFowUnits, ...uavObservers] : baseFowUnits;
     updateFogOfWar(state, state.turn, {
       units: fowUnits,
       elevationAt: terrainEnv?.elevationAt,
@@ -3601,6 +3671,11 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     terrain: state.terrain ?? undefined,
     coverBySoldierId: state.coverBySoldierId && typeof state.coverBySoldierId === "object" ? { ...state.coverBySoldierId } : undefined,
     losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
+    weather: state.weather ?? null,
+    onSpawnSmoke: (smokeOpts) => {
+      if (!state.fireSupport) state.fireSupport = createFireSupportState({ seed: state.seed, turn: state.turn, turnMinutes: state.turnDurationMin });
+      try { spawnLocalSmokeScreen(state.fireSupport, smokeOpts); } catch { /* ignore */ }
+    },
   });
   const buildPairCtx = (u, target) => {
     const base = buildBaseCtx();
@@ -3783,9 +3858,11 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       });
     }
     if ((res.shots?.length ?? 0) > 0 || (ret?.shots?.length ?? 0) > 0) {
-      for (const pair of [[p.u, p.target], [p.target, p.u]]) {
-        const obsU = pair[0];
-        const tgtU = pair[1];
+      const bdaPairs = [
+        [p.u, p.target, (res.hits ?? 0) > 0],
+        [p.target, p.u, (ret?.hits ?? 0) > 0],
+      ];
+      for (const [obsU, tgtU, hitObserved] of bdaPairs) {
         const aliveAfter = (tgtU.soldiers || []).filter((x) => x && !soldierDead(x)).length;
         reportUnitIntel(state, obsU, {
           kind: "bda",
@@ -3796,6 +3873,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
           turn: state.turn,
           targetAliveCount: aliveAfter,
           targetDestroyed: !unitAlive(tgtU),
+          hitObserved,
         });
       }
     }
@@ -4513,11 +4591,13 @@ function inspectUnitShootersReadOnly(unit) {
   if (profile) {
     const arm = VEHICLE_ARMAMENT[profile];
     const capable = soldiers.filter((s) => shooterInability(s) === null);
-    const destroyed = unit.destroyed === true || unit.combat?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0);
+    const vMod = getVehicleComponentModifiers(unit);
+    const destroyed = unit.destroyed === true || unit.combat?.destroyed === true || unit.damageState?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0);
+    const mainDisabled = !destroyed && !vMod.canFireMain;
     const gunner = capable.find((s) => /gunner/.test(s.billetId || "")) ?? capable[0] ?? null;
     const commander = capable.find((s) => s !== gunner && /commander/.test(s.billetId || "")) ?? capable.find((s) => s !== gunner) ?? null;
-    if (arm?.main) shooters.push({ soldier: gunner, weaponId: arm.main, vehicle: true, destroyed, noCrew: !gunner });
-    if (arm?.coax && commander) shooters.push({ soldier: commander, weaponId: arm.coax, vehicle: true, destroyed, noCrew: false });
+    if (arm?.main) shooters.push({ soldier: gunner, weaponId: arm.main, vehicle: true, role: "main", destroyed, weaponDisabled: mainDisabled, noCrew: !gunner });
+    if (arm?.coax && commander) shooters.push({ soldier: commander, weaponId: arm.coax, vehicle: true, role: "coax", destroyed, weaponDisabled: false, noCrew: false });
     if (!arm?.main && !arm?.coax) {
       for (const s of soldiers) for (const w of soldierWeaponsReadOnly(s)) shooters.push({ soldier: s, weaponId: w, vehicle: false });
     }
@@ -4526,6 +4606,7 @@ function inspectUnitShootersReadOnly(unit) {
   }
 
   let hasCapable = false;
+  let hasWeaponDisabled = false;
   let hasUnsuppressed = false;
   let hasMoraleOk = false;
   let hasAnyAmmo = false;
@@ -4534,6 +4615,7 @@ function inspectUnitShootersReadOnly(unit) {
 
   for (const sh of shooters) {
     if (sh.destroyed || (sh.vehicle && sh.noCrew)) continue;
+    if (sh.weaponDisabled) { hasWeaponDisabled = true; continue; }
     if (shooterInability(sh.soldier) !== null) continue;
     const w = weaponProfile(sh.weaponId);
     if (w.kind === "aa") continue;
@@ -4554,7 +4636,7 @@ function inspectUnitShootersReadOnly(unit) {
       }
     }
   }
-  return { hasCapable, hasUnsuppressed, hasMoraleOk, hasAnyAmmo, hasReady, readyWeapons };
+  return { hasCapable, hasWeaponDisabled, hasUnsuppressed, hasMoraleOk, hasAnyAmmo, hasReady, readyWeapons };
 }
 
 /**
@@ -4584,7 +4666,11 @@ export function getUnitCombatStatus(state, unitId) {
   let fire = { mode, canFire: false, reason: null, reasonRu: null };
 
   if (!unitAlive(u) || !shInfo.hasCapable) {
-    fire = { mode, canFire: false, reason: "no_shooters", reasonRu: "нет боеспособных стрелков" };
+    if (unitAlive(u) && shInfo.hasWeaponDisabled) {
+      fire = { mode, canFire: false, reason: "weapon_disabled", reasonRu: "основное вооружение выведено из строя" };
+    } else {
+      fire = { mode, canFire: false, reason: "no_shooters", reasonRu: "нет боеспособных стрелков" };
+    }
   } else if (!shInfo.hasUnsuppressed) {
     fire = { mode, canFire: false, reason: "suppressed", reasonRu: "подразделение подавлено огнём" };
   } else if (!shInfo.hasMoraleOk || !getMoraleCombatModifiers(u).canFire) {
@@ -4791,7 +4877,9 @@ export function buildTurnSummary(state, report, side) {
     const bda = (c.unitId && bdaByTarget.get(c.unitId)) || (contactId && bdaByTarget.get(contactId)) || null;
     let bdaRu = null;
     if (bda) {
-      bdaRu = bda.targetDestroyed ? "цель выведена из строя (по наблюдению)" : "отмечено огневое воздействие";
+      bdaRu = bda.targetDestroyed
+        ? "цель выведена из строя (по наблюдению)"
+        : (bda.hitObserved ? "зафиксировано попадание (по наблюдению)" : "отмечено огневое воздействие");
     }
     const lvlRu = CONTACT_LEVEL_SUMMARY_RU[contactLevel] || contactLevel;
     const textRu = labelRu + " (" + lvlRu + (c.stale ? ", устаревший" : "") + ")" + (bdaRu ? " — " + bdaRu : "") + ".";
