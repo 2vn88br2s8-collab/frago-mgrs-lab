@@ -1389,7 +1389,7 @@ function splitNumericPool(pool, share, overrides = null) {
   return [deepClone(pool), deepClone(pool)];
 }
 
-function mergeNumericPool(poolA, poolB) {
+export function mergeNumericPool(poolA, poolB) {
   if (poolA === undefined || poolA === null) return deepClone(poolB);
   if (poolB === undefined || poolB === null) return deepClone(poolA);
   if (typeof poolA === "number" && typeof poolB === "number") {

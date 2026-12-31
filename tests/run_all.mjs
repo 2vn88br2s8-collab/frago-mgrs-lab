@@ -135,6 +135,7 @@ const specialists = [
   { name: "battle_weather_engine", file: "./battle_weather_engine.test.mjs" },
   { name: "terrain_areas_movement", file: "./terrain_areas_movement.test.mjs" },
   { name: "state_dedup", file: "./state_dedup.test.mjs" },
+  { name: "unit_split_engine", file: "./unit_split_engine.test.mjs" },
   { name: "sandbox_support_placement", file: "./sandbox_support_placement.test.mjs" },
   { name: "poligon_posture_ai", file: "./poligon_posture_ai.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
