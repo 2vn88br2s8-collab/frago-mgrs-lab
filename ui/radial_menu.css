@@ -573,3 +573,24 @@ body.in-battle #geo25dHud {
     padding: 5px 9px;
   }
 }
+
+.radial-sector.radial-sector-unavailable { opacity: 0.42; }
+.radial-sector.radial-sector-unavailable .sector-bg { stroke-dasharray: 3 3; }
+.radial-disabled-toast {
+  position: fixed;
+  left: 50%;
+  top: calc(env(safe-area-inset-top, 0px) + 72px);
+  transform: translateX(-50%);
+  z-index: 58;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  box-sizing: border-box;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: rgba(15, 20, 28, 0.94);
+  color: #f1f5f9;
+  font: 500 12px/1.35 system-ui, sans-serif;
+  text-align: center;
+  pointer-events: none;
+}
+.radial-disabled-toast[hidden] { display: none; }
