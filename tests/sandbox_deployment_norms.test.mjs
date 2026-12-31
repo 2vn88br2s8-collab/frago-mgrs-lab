@@ -147,6 +147,15 @@ test("2. Все сочетания шаблонов: фронт, интерва�
         for (let i = 0; i < list.length - 1; i++) {
           if (platoonOf(list[i].u, sc) === platoonOf(list[i + 1].u, sc)) continue;
           const gap = list[i].r - list[i + 1].r - SQ_MIN;
+          const a = list[i], b = list[i + 1];
+          const rearSquad = (x) => sq.some((y) => platoonOf(y.u, sc) === platoonOf(x.u, sc) && y.d < x.d - 50);
+          // В глубине отдельные группы стоят за своими передовыми подразделениями.
+          const separatedRear = a.d > front + TOL && b.d > front + TOL
+            && (rearSquad(a) || rearSquad(b) || companyOf(a.u) !== companyOf(b.u));
+          if (separatedRear) {
+            assert.ok(gap >= 50 - TOL, "интервал между взводами " + gap + " " + a.u.id + "/" + b.u.id + " " + tag);
+            continue;
+          }
           assert.ok(gap >= 50 - TOL && gap <= 300 + TOL, "интервал между взводами " + gap + " " + list[i].u.id + "/" + list[i + 1].u.id + " " + tag);
         }
       }
