@@ -281,8 +281,57 @@ test("9. Главное меню: пункт «Редактор ОШС» отк�
   assert(!menu.includes("setCustomStructureProvider"), "подключение пользовательских штатов не дублируется в интерфейсе");
 });
 
+test("10. Инженерные знаки: оттенки второй стороны ЗСУ передаются только в «Полигоне»", () => {
+  const src = read("ui/mgrs_map_layer.js");
+  const extract = (name) => {
+    const start = src.indexOf("function " + name + "(st) {");
+    assert(start >= 0, "есть " + name);
+    const end = src.indexOf("\n  }\n", start);
+    assert(end > start, "конец " + name);
+    return src.slice(start, end + 4);
+  };
+  const calls = [];
+  const deps = {
+    ctx: {},
+    layerFlags: { engineering: true, units: true },
+    engineeringViewOf: () => ({ items: [] }),
+    metersPerPixelAt: () => 1,
+    centerLat: 50.6,
+    zoom: 14,
+    projectSensorPoint: () => ({ x: 0, y: 0 }),
+    previewPointOf: () => ({ lat: 50.6, lon: 30.2 }),
+    visibleUnitsOf: () => [],
+    drawEngineeringOnCanvas: (ctx, view, options) => calls.push({ name: "drawEngineeringOnCanvas", options }),
+    drawEngineeringCoverIndicators: (ctx, view, options) => calls.push({ name: "drawEngineeringCoverIndicators", options }),
+    engineeringSideToneOptions: PU.engineeringSideToneOptions,
+  };
+  const layer = new Function(...Object.keys(deps), extract("drawEngineeringLayer") + "\n" + extract("drawEngineeringCoverLayer")
+    + "\nreturn { drawEngineeringLayer, drawEngineeringCoverLayer };")(...Object.values(deps));
+  const run = (st) => {
+    calls.length = 0;
+    layer.drawEngineeringLayer(st);
+    layer.drawEngineeringCoverLayer(st);
+    eq(calls.length, 2, "оба инженерных слоя отрисованы");
+    eq(calls[0].name, "drawEngineeringOnCanvas");
+    eq(calls[1].name, "drawEngineeringCoverIndicators");
+    return calls.map((c) => c.options);
+  };
+  for (const o of run({ mode: "poligon", sideProfiles: scenario.sideProfiles })) {
+    eq(JSON.stringify(o.sideTones), JSON.stringify({ rf: "dark_blue" }), "«Полигон»: оттенок второй стороны");
+  }
+  const outside = [
+    { units: [] },
+    { mode: "campaign", sideProfiles: { zsu: { faction: "zsu", symbolTone: "blue" } } },
+    { mode: "campaign", sideProfiles: { rf: { faction: "rf", symbolTone: "dark_blue" } } },
+    { mode: "poligon", sideProfiles: { rf: { faction: "rf" } } },
+  ];
+  for (const st of outside) {
+    for (const o of run(st)) assert(!("sideTones" in o), "sideTones передаётся только для второй стороны ЗСУ в «Полигоне»: " + JSON.stringify(st));
+  }
+});
+
 // ---------------------------------------------------------------- гигиена
-test("10. Гигиена изменённых файлов", () => {
+test("11. Гигиена изменённых файлов", () => {
   const needle = ["Math", "random("].join(".");
   for (const f of ["ui/mgrs_app.js", "ui/mgrs_menu_mdmp.js", "ui/mgrs_symbols_layer.js", "ui/mgrs_card_roster.js", "ui/mgrs_map_layer.js", "ui/mgrs_legend_tooltip.js", "ui/poligon_ui.js", "tests/poligon_ui.test.mjs"]) {
     const txt = read(f);

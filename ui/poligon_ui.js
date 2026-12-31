@@ -1,6 +1,8 @@
 // ui/poligon_ui.js — вспомогательная логика подключения «Полигона» к интерфейсу.
 // Подписи сторон, цвета, радиостанции КП и показ итога боя Полигона.
 
+import { resolveSymbolTone } from "../src/nato_symbol_renderer.js";
+
 export const POLIGON_MODE = "poligon";
 /** Светло-голубой своих сил (как FRIENDLY_COLOR). */
 export const POLIGON_BLUE_COLOR = "#93c5fd";
@@ -119,4 +121,17 @@ export function sandboxVictoryAarHtml(state, esc = (s) => String(s)) {
   return '<div class="tt-aar-section" data-aar-section="poligon-result"><h4>Итог «Полигона»</h4>'
     + '<div class="tt-aar-kv"><span>Результат</span><b>' + esc(sandboxVictoryBannerText(state)) + "</b></div>"
     + rows + "</div>";
+}
+
+/**
+ * Оттенки сторон для инженерных знаков карты.
+ * В «Полигоне», когда вторая сторона — ЗСУ: { sideTones: { rf: "dark_blue" } }.
+ * Вне «Полигона» дополнительных параметров нет.
+ */
+export function engineeringSideToneOptions(state) {
+  if (!isPoligonState(state) || !state.sideProfiles || !state.sideProfiles.rf) return {};
+  const profile = state.sideProfiles.rf;
+  if (profile.faction !== "zsu") return {};
+  const tone = resolveSymbolTone(profile, {});
+  return tone ? { sideTones: { rf: tone } } : {};
 }
