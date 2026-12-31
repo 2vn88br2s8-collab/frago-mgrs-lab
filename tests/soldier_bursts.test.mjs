@@ -523,13 +523,16 @@ test("engine: unit believed alive in Known but actually destroyed still draws fi
     const c = st.intel.contacts.zsu.r2;
     assert.equal(c.level, "identified");
     assert.ok(c.reportedAliveCount > 0, "Known still believes r2 alive");
-    const wasteLogs = turnLogs(st, 2).filter((t) => t.includes("цель r2 фактически уже уничтожена") && t.includes("впустую"));
+    const wasteLogs = turnLogs(st, 2).filter((t) => t.includes("огонь по последней известной позиции r2"));
+    assert.equal(turnLogs(st, 2).some((t) => t.includes("фактически уже уничтожена")), false, "side-facing log must not reveal Actual");
     if (wasteLogs.length > 0) {
       sawWaste = true;
       assert.deepEqual(unitOf(st, "r2").soldiers.map((s) => s.statuses.wounds.length), woundsBefore, "no new wounds on destroyed unit");
-      assert.match(wasteLogs[0], /израсходовано впустую, урона нет/);
-      const wastedRounds = wasteLogs.map((t) => Number((t.match(/\((\d+) патр\.\) израсходовано впустую/) || [])[1] ?? 0));
-      assert.ok(wastedRounds.some((n) => n > 0), "ammo is spent on the wasted fire: " + wasteLogs[0]);
+      assert.match(wasteLogs[0], /последней известной позиции r2 — видимого эффекта нет/);
+      const debug = (st.combatDebugLog || []).filter((e) => e.turn === 2 && e.targetUnitId === "r2");
+      assert.equal(debug.length, wasteLogs.length);
+      assert.ok(debug.every((e) => e.text.includes("цель r2 фактически уже уничтожена")));
+      assert.ok(debug.some((e) => e.wastedRounds > 0), "ammo is spent on the wasted fire");
     }
   }
   assert.ok(sawWaste, "expected fire wasted on a Known-alive but actually destroyed unit");
@@ -555,5 +558,108 @@ test("engine: Known-destroyed contact (own-side BDA targetDestroyed) is excluded
     const logs = turnLogs(st, 2).filter((t) => !t.startsWith("Ответный огонь"));
     assert.equal(aimedAtAny(logs, shortNames(unitOf(st, "r2"))), false, "BDA-destroyed r2 must not be retargeted");
     assert.equal(touched(unitOf(st, "r2")), false);
+  }
+});
+
+function fragileSoldier(id) {
+  const s = makeSoldier(id, "ak74", "rf");
+  return s;
+}
+
+function killOnFirstWound(s) {
+  const wounds = s.statuses.wounds;
+  const push = wounds.push.bind(wounds);
+  wounds.push = (...items) => {
+    const n = push(...items);
+    s.alive = false;
+    s.statuses.casualtyStatus = "dead";
+    return n;
+  };
+}
+
+// Deterministic rolls: first value chooses the target; subsequent values produce hits on the first burst.
+function lethalTestRng() {
+  const rng = {
+    calls: 0,
+    next() {
+      this.calls++;
+      return this.calls === 1 ? 0 : (this.calls === 2 ? 0.999 : 0);
+    },
+  };
+  return rng;
+}
+
+function deadSquad(id, east, north) {
+  const s = makeSoldier(id + "_s", "ak74", "rf");
+  s.alive = false;
+  s.statuses.casualtyStatus = "dead";
+  return makeSquad(id, "rf", east, north, [s], { destroyed: true });
+}
+
+test("burst: a target killed by the shooter's own volley is observed dead; remaining bursts retarget to the next Known candidate", () => {
+  const atk = makeSquad("atk", "zsu", 0, 0, [makeSoldier("a1", "pkm", "zsu", { ammo: 200 })]);
+  const primary = makeSquad("primary", "rf", 0, 100, [fragileSoldier("p1")]);
+  const next = makeSquad("next", "rf", 20, 100, [makeSoldier("n1", "ak74", "rf")]);
+  killOnFirstWound(primary.soldiers[0]);
+  const res = resolveSquadVolley(atk, primary, {
+    rng: lethalTestRng(), returnFire: false,
+    knownTargetIds: ["primary", "next"], retargetUnits: [next],
+  });
+  assert.equal(primary.soldiers[0].alive, false, "primary must be killed during the volley");
+  assert.equal(res.shots.length, 1);
+  assert.deepEqual(res.shots[0].engagedTargetUnitIds, ["primary", "next"]);
+  assert.equal(res.shots[0].wastedBursts, 0);
+  assert.notEqual(res.shots[0].stopReason, "target_already_destroyed");
+  assert.ok(next.soldiers[0].statuses.suppression > 0 || next.soldiers[0].statuses.wounds.length > 0, "next Known target receives the remaining fire");
+  const planned = resolveBurstPlan(res.shots[0].weaponId, { fireIntensity: "normal", turnDurationMin: 10, suppression: 0, remainingAmmo: 200 });
+  assert.equal(res.shots[0].rounds, planned.rounds, "remaining bursts continue against the new target");
+  assert.equal(res.shots[0].stopReason, "turn_complete");
+});
+
+test("burst: destroyed but believed-alive alternatives require the same range and LOS as live targets", () => {
+  const cases = [
+    { name: "visible and in range", deadEast: 20, deadNorth: 100, block: false, expectDead: true },
+    { name: "out of range", deadEast: 0, deadNorth: 5000, block: false, expectDead: false },
+    { name: "out of LOS", deadEast: 20, deadNorth: 100, block: true, expectDead: false },
+  ];
+  for (const c of cases) {
+    const atk = makeSquad("atk", "zsu", 0, 0, [makeSoldier("a1", "pkm", "zsu", { ammo: 200 })]);
+    const primary = makeSquad("primary", "rf", 0, 100, [fragileSoldier("p1")]);
+    const dead = deadSquad("dead", c.deadEast, c.deadNorth);
+    const live = makeSquad("live", "rf", -20, 100, [makeSoldier("l1", "ak74", "rf")]);
+    killOnFirstWound(primary.soldiers[0]);
+    const before = structuredClone(dead);
+    const res = resolveSquadVolley(atk, primary, {
+      rng: lethalTestRng(), returnFire: false,
+      knownTargetIds: ["primary", "dead", "live"], retargetUnits: [dead, live],
+      losByPair: c.block ? { "a1|dead_s": false } : {},
+    });
+    assert.equal(res.shots.length, 1, c.name);
+    const shot = res.shots[0];
+    if (c.expectDead) {
+      assert.deepEqual(shot.engagedTargetUnitIds, ["primary", "dead"], c.name);
+      assert.equal(shot.stopReason, "target_already_destroyed", c.name);
+      assert.ok(shot.wastedBursts > 0 && shot.wastedRounds > 0, c.name);
+    } else {
+      assert.deepEqual(shot.engagedTargetUnitIds, ["primary", "live"], c.name);
+      assert.equal(shot.wastedBursts, 0, c.name);
+    }
+    assert.deepEqual(dead, before, c.name + ": no damage to the dead unit");
+  }
+});
+
+test("burst: side-facing combat log reports fire at the last known position; actual destruction is debug-only", () => {
+  for (const useEngagement of [false, true]) {
+    const atk = makeSquad("atk", "zsu", 0, 0, [makeSoldier("a1", "pkm", "zsu", { ammo: 200 })]);
+    const primary = makeSquad("primary", "rf", 0, 100, [fragileSoldier("p1")]);
+    const dead = deadSquad("dead", 20, 100);
+    killOnFirstWound(primary.soldiers[0]);
+    const ctx = { rng: lethalTestRng(), returnFire: false, knownTargetIds: ["primary", "dead"], retargetUnits: [dead] };
+    const res = useEngagement ? resolveSquadEngagement(atk, primary, ctx) : resolveSquadVolley(atk, primary, ctx);
+    const visible = res.logEntries.map((l) => l.text).join("\n");
+    assert.match(visible, /огонь по последней известной позиции dead — видимого эффекта нет/);
+    assert.doesNotMatch(visible, /фактически уже уничтожена|израсходовано впустую/);
+    assert.ok(Array.isArray(res.debugLogEntries) && res.debugLogEntries.length === 1);
+    assert.match(res.debugLogEntries[0].text, /цель dead фактически уже уничтожена/);
   }
 });

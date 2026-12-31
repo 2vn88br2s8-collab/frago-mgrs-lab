@@ -3763,6 +3763,11 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     // Known каждой стороны (обнаруженные/опознанные контакты, расчётная позиция) — для ориентации
     // неподвижной техники лбом к ближайшей известной угрозе. Actual-позиции противника не передаются.
     knownThreatsBySide: knownBySide,
+    // Скрытый для сторон журнал Actual — только для отладки и итогового разбора после боя.
+    onCombatDebug: (entry) => {
+      if (!Array.isArray(state.combatDebugLog)) state.combatDebugLog = [];
+      state.combatDebugLog.push({ turn: state.turn, ...entry });
+    },
   });
   const buildPairCtx = (u, target) => {
     const base = buildBaseCtx();
