@@ -113,7 +113,7 @@ function el(tag, attrs = {}) {
   return node;
 }
 
-export function createRadialMenu({ onAction, onClose, renderActionIcon } = {}) {
+export function createRadialMenu({ onAction, onClose, renderActionIcon, getItems, onDisabled } = {}) {
   let backdrop = document.getElementById("radialMenuBackdrop");
   if (!backdrop) {
     backdrop = document.createElement("div");
@@ -144,11 +144,53 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon } = {}) {
     return [cx, cy];
   }
 
-  function buildSector({ r0, r1, a0, a1, id, label, icon, isOuter, isActive, onClick }) {
+  let disabledToast = null;
+  let disabledToastTimer = null;
+
+  function itemsFor(group) {
+    if (typeof getItems !== "function") return group.items;
+    const items = getItems(currentUnit, group);
+    return Array.isArray(items) ? items : group.items;
+  }
+
+  function showDisabledReason(item, unit) {
+    const reason = item.reasonRu || "Действие недоступно";
+    if (typeof onDisabled === "function") {
+      onDisabled(reason, item, unit);
+      return;
+    }
+    if (!disabledToast) {
+      disabledToast = document.createElement("div");
+      disabledToast.className = "radial-disabled-toast";
+      disabledToast.setAttribute("role", "status");
+      disabledToast.setAttribute("aria-live", "polite");
+      document.body.appendChild(disabledToast);
+    }
+    disabledToast.textContent = reason;
+    disabledToast.hidden = false;
+    if (disabledToastTimer) clearTimeout(disabledToastTimer);
+    disabledToastTimer = setTimeout(() => {
+      disabledToast.hidden = true;
+      disabledToastTimer = null;
+    }, 2600);
+  }
+
+  function buildSector({ r0, r1, a0, a1, id, label, icon, isOuter, isActive, onClick, availability }) {
     const g = el("g", {
       class: `radial-sector${isOuter ? " outer" : ""}${isActive ? " active" : ""}`,
       "data-radial-id": id,
     });
+    if (availability) {
+      g.setAttribute("aria-disabled", String(Boolean(availability.disabled)));
+      if (availability.disabled) {
+        g.setAttribute("class", g.getAttribute("class") + " radial-sector-unavailable");
+        g.setAttribute("aria-label", availability.label + ": " + (availability.reasonRu || "Действие недоступно"));
+        g.setAttribute("title", availability.reasonRu || "Действие недоступно");
+        const title = el("title", {});
+        title.textContent = availability.reasonRu || "Действие недоступно";
+        g.appendChild(title);
+      }
+    }
     const gap = isOuter ? 1.4 : 1.6;
     const path = el("path", {
       class: "sector-bg",
@@ -247,13 +289,14 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon } = {}) {
       }));
 
       // Outer sub-ring arc centered around the active inner sector
-      if (isActive && sec.items && sec.items.length) {
-        const count = sec.items.length;
+      const items = isActive ? itemsFor(sec) : sec.items;
+      if (isActive && items && items.length) {
+        const count = items.length;
         const arcPerItem = count >= 5 ? 40 : 44;
         const totalArc = count * arcPerItem;
         const midInner = (a0 + a1) / 2;
         const oStart = midInner - totalArc / 2;
-        sec.items.forEach((item, j) => {
+        items.forEach((item, j) => {
           const oa0 = oStart + j * arcPerItem;
           const oa1 = oa0 + arcPerItem;
           svg.appendChild(buildSector({
@@ -266,8 +309,20 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon } = {}) {
             icon: item.icon,
             isOuter: true,
             isActive: false,
+            ...(typeof getItems === "function" && typeof item.disabled === "boolean"
+              ? { availability: { disabled: item.disabled, reasonRu: item.reasonRu, label: item.label } }
+              : {}),
             onClick: () => {
               const u = currentUnit;
+              if (typeof getItems === "function") {
+                const current = (itemsFor(sec) || []).find((it) => it && it.id === item.id);
+                const blocked = current && current.disabled ? current : (item.disabled ? item : null);
+                if (blocked) {
+                  close(false);
+                  showDisabledReason(blocked, u);
+                  return;
+                }
+              }
               close(false);
               if (onAction) onAction(item, u);
             },

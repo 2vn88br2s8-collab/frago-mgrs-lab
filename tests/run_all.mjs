@@ -123,6 +123,7 @@ const specialists = [
   { name: "weather_ui", file: "./weather_ui.test.mjs" },
   { name: "terrain_areas_ui", file: "./terrain_areas_ui.test.mjs" },
   { name: "unit_split_ui", file: "./unit_split_ui.test.mjs" },
+  { name: "radial_per_unit", file: "./radial_per_unit.test.mjs" },
   { name: "sandbox_auto_spread", file: "./sandbox_auto_spread.test.mjs" },
   { name: "sandbox_autosave_idb", file: "./sandbox_autosave_idb.test.mjs" },
   { name: "sandbox_deployment_norms", file: "./sandbox_deployment_norms.test.mjs" },
@@ -144,6 +145,7 @@ const specialists = [
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
   { name: "poligon_ai", file: "./poligon_ai.test.mjs" },
   { name: "fire_ui_a", file: "./fire_ui_a.test.mjs" },
+  { name: "fire_ui_b", file: "./fire_ui_b.test.mjs" },
 ];
 
 function parseCounts(text) {

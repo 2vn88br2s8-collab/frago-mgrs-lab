@@ -13,6 +13,7 @@ import {
   ARTILLERY_INTENSITY_MODES,
 } from "../src/concentrated_fire.js";
 import { FIRE_MODES, FIRE_TASKS, AMMO_TYPES } from "../src/fire_support.js";
+import DANGER_CLOSE_PARAMS from "../data/danger_close_params.json" with { type: "json" };
 
 export const FIRE_MISSION_UI_VERSION = "1.0.0";
 
@@ -129,13 +130,26 @@ export function buildFireMissionPanelModel(input = {}) {
     tasks: Object.keys(FIRE_TASKS).map((k) => ({ id: k, labelRu: FIRE_TASKS[k].nameRu, active: draft.task === k })),
     delayTurns: Math.max(0, Math.round(Number(draft.delayTurns) || 0)),
     firstSalvoTurn: isNum(preview?.firstSalvoTurn) ? preview.firstSalvoTurn : null,
+    turnsToImpact: isNum(preview?.turnsToImpact) ? preview.turnsToImpact : null,
+    adjustmentTurns: isNum(preview?.adjustmentTurns) ? preview.adjustmentTurns : 0,
+    postponedTurns: isNum(preview?.postponedTurns) ? preview.postponedTurns : 0,
+    dispersionRadiusM: isNum(preview?.dispersionRadiusM) ? Math.round(preview.dispersionRadiusM) : null,
     roundsPlanned: isNum(preview?.roundsPlanned) ? preview.roundsPlanned : null,
     title: input.title || "Заявка ОВгП",
     submitLabel: input.submitLabel || "Запросить",
-    dangerClose: preview?.safety?.dangerClose === true || (Array.isArray(preview?.friendlyProximity) && preview.friendlyProximity.length > 0) || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.length > 0),
+    roundsAllowedThisTurn: isNum(preview?.roundsAllowedThisTurn) ? preview.roundsAllowedThisTurn : null,
+    rangeM: isNum(preview?.rangeM) ? Math.round(preview.rangeM) : (selected?.rangeM ?? null),
     friendlyProximity: Array.isArray(preview?.friendlyProximity) ? preview.friendlyProximity : [],
     proximityWarnings: Array.isArray(preview?.proximityWarnings) ? preview.proximityWarnings : [],
+    routeWarnings: Array.isArray(preview?.routeWarnings) ? preview.routeWarnings : [],
+    dangerClose: preview?.safety?.dangerClose === true || (Array.isArray(preview?.friendlyProximity) && preview.friendlyProximity.length > 0) || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.length > 0),
     hasHighRiskProximity: (Array.isArray(preview?.friendlyProximity) && preview.friendlyProximity.some((u) => u.level === "high_risk")) || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.some((w) => w.level === "high_risk")),
+    dcSource: (() => {
+      const bty = (Array.isArray(input.batteries) ? input.batteries : []).find((b) => (b.batteryId ?? b.id) === draft.batteryId);
+      const clsKey = draft.ammoType === "smoke" ? "smoke" : (draft.ammoType === "illum" ? "illum" : ((DANGER_CLOSE_PARAMS.assetClassMap || {})[bty?.assetId] || "mortar_120"));
+      const entry = (DANGER_CLOSE_PARAMS.munitionClasses || {})[clsKey] || null;
+      return { source: entry?.source || "", tag: entry?.tag || DANGER_CLOSE_PARAMS.tag || "допущение", note: DANGER_CLOSE_PARAMS.note || "" };
+    })(),
     fscm,
     fscmZonesRu: fscm.zones.map(zoneLabel).filter(Boolean),
     refused: Boolean(refused),
@@ -171,12 +185,54 @@ export function renderFireMissionPanelHtml(model) {
     + '<button type="button" class="chu-btn" data-fm-delay="-1" aria-label="Уменьшить задержку">−</button>'
     + '<span class="chu-stepper-val" data-fm-delay-value="' + m.delayTurns + '">' + m.delayTurns + "</span>"
     + '<button type="button" class="chu-btn" data-fm-delay="1" aria-label="Увеличить задержку">+</button></div></div>');
-  if (m.firstSalvoTurn !== null || m.roundsPlanned !== null) {
-    p.push('<div class="chu-preview" data-fm="preview">'
-      + (m.firstSalvoTurn !== null ? "Первый залп: ход " + m.firstSalvoTurn : "")
-      + (m.roundsPlanned !== null ? (m.firstSalvoTurn !== null ? " · " : "") + "снарядов: " + m.roundsPlanned : "") + "</div>");
+  if (m.firstSalvoTurn !== null || m.roundsPlanned !== null || m.dispersionRadiusM !== null || m.rangeM !== null) {
+    const kv = [];
+    if (m.turnsToImpact !== null || m.firstSalvoTurn !== null) {
+      const tStr = m.turnsToImpact !== null
+        ? ("через " + m.turnsToImpact + " ход." + (m.firstSalvoTurn !== null ? " (ход " + m.firstSalvoTurn + ")" : ""))
+        : ("ход " + m.firstSalvoTurn);
+      kv.push('<div class="fm-forecast-kv">Разрыв: <b>' + escapeHtml(tStr) + "</b></div>");
+    }
+    if (m.dispersionRadiusM !== null) kv.push('<div class="fm-forecast-kv">КВО: <b>' + m.dispersionRadiusM + " м</b></div>");
+    if (m.roundsPlanned !== null) {
+      kv.push('<div class="fm-forecast-kv">Залп: <b>' + m.roundsPlanned + " снаряд.</b>"
+        + (m.roundsAllowedThisTurn !== null ? " (лимит " + m.roundsAllowedThisTurn + ")" : "") + "</div>");
+    }
+    if (m.rangeM !== null) kv.push('<div class="fm-forecast-kv">Дальность: <b>' + m.rangeM + " м</b></div>");
+    if (m.adjustmentTurns > 0) kv.push('<div class="fm-forecast-kv">Пристрелка: <b>' + m.adjustmentTurns + " ход.</b></div>");
+    if (m.postponedTurns > 0) kv.push('<div class="fm-forecast-kv">Отложено: <b>' + m.postponedTurns + " ход.</b></div>");
+    let riskHtml = "";
+    if (m.dangerClose) {
+      const lvl = m.hasHighRiskProximity ? "high_risk" : "warning";
+      const minD = m.friendlyProximity.length ? Math.round(Math.min(...m.friendlyProximity.map((u) => Number(u.distanceM) || Infinity))) : null;
+      const warnD = m.friendlyProximity.length ? Math.round(Math.max(...m.friendlyProximity.map((u) => Number(u.warningDistanceM) || 0))) : null;
+      const txt = (m.proximityWarnings && m.proximityWarnings[0]?.reasonRu)
+        || ("Опасно близко к своим" + (Number.isFinite(minD) ? " (" + minD + " м)" : ""));
+      riskHtml = '<div class="fm-forecast-risk is-' + lvl + '" data-fm="dangerClose" data-fm-dc-level="' + lvl + '">'
+        + '<div>' + (/^(Высокий риск|Предупреждение)/i.test(txt) ? escapeHtml(txt) : ('<b>' + (lvl === "high_risk" ? "Высокий риск" : "Предупреждение") + ':</b> ' + escapeHtml(txt))) + "</div>"
+        + (warnD ? '<div style="font-size:11px;opacity:.9">Безопасное удаление (порог): ' + warnD + " м · близость не запрещает огонь</div>" : "")
+        + "</div>";
+    }
+    let routeHtml = "";
+    if (m.routeWarnings && m.routeWarnings.length) {
+      routeHtml = '<div class="fm-forecast-routes" data-fm="routeWarnings">'
+        + m.routeWarnings.map((rw) => {
+          const rl = rw.level === "high_risk" ? "high_risk" : "warning";
+          const label = rw.reasonRu || ("Маршрут «" + (rw.unitName || rw.unitId || "отряд") + "» проходит в " + Math.round(Number(rw.distanceM) || 0) + " м от цели");
+          return '<div class="fm-forecast-route is-' + rl + '" data-fm-route-level="' + rl + '">' + escapeHtml(label) + "</div>";
+        }).join("") + "</div>";
+    }
+    const srcHtml = (m.dangerClose && m.dcSource && (m.dcSource.source || m.dcSource.note))
+      ? '<details class="fm-forecast-source" data-fm="source"><summary>Источник и допущение (' + escapeHtml(m.dcSource.tag) + ')</summary>'
+        + (m.dcSource.source ? '<div>' + escapeHtml(m.dcSource.source) + "</div>" : "")
+        + (m.dcSource.note ? '<div>' + escapeHtml(m.dcSource.note) + "</div>" : "")
+        + "</details>"
+      : "";
+    p.push('<div class="fm-forecast" data-fm="forecast"><div class="fm-forecast-title">Прогноз</div>'
+      + '<div class="fm-forecast-grid">' + kv.join("") + "</div>"
+      + riskHtml + routeHtml + srcHtml + "</div>");
   }
-  if (m.dangerClose) {
+  if (m.dangerClose && m.firstSalvoTurn === null && m.roundsPlanned === null && m.dispersionRadiusM === null && m.rangeM === null) {
     const dcCls = m.hasHighRiskProximity ? "is-high-risk" : "is-warn";
     const dcText = (m.proximityWarnings && m.proximityWarnings[0]?.reasonRu) || "Опасно близко к своим подразделениям";
     p.push('<div class="chu-msg ' + dcCls + '" data-fm="dangerClose" data-fm-dc-level="' + (m.hasHighRiskProximity ? "high_risk" : "warning") + '">' + escapeHtml(dcText) + "</div>");
@@ -249,6 +305,7 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
 
   function refreshPreview() {
     st.preview = st.draft.batteryId && typeof deps.previewFireMission === "function" ? callSafe(deps.previewFireMission, stateOf(), request()) : null;
+    if (typeof options.onPreviewChange === "function") options.onPreviewChange(st.preview, request());
   }
 
   function render() {

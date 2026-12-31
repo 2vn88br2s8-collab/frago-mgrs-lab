@@ -1925,6 +1925,11 @@ export function createMgrsMapLayer(canvas, options = {}) {
    * Каждый следующий участок продолжается от конца предыдущего, время и нумерация ходов (Х1, Х2, …) сквозные.
    * Передача [] или null очищает очередь.
    */
+  let firePreviewOverlay = null;
+  function setFirePreviewOverlay(ov) {
+    firePreviewOverlay = ov && typeof ov === "object" ? ov : null;
+  }
+
   function setQueuedRoutes(list) {
     if (!Array.isArray(list) || list.length === 0) {
       queuedRoutes = [];
@@ -2497,8 +2502,99 @@ export function createMgrsMapLayer(canvas, options = {}) {
         if (typeof ctx.fillText === "function") {
           ctx.font = "700 10px system-ui, sans-serif";
           ctx.textAlign = "center";
-          ctx.fillStyle = isSmoke ? "#e2e8f0" : "#fecaca";
-          ctx.fillText(isSmoke ? "ДЫМ (заявка)" : "ОВгП", pt.x, pt.y - rPx - 4);
+          ctx.fillStyle = isSmoke ? "rgba(226, 232, 240, 0.96)" : "rgba(254, 202, 202, 0.96)";
+          const turnNum = m.impactTurn ?? m.firstSalvoTurn;
+          const lbl = isSmoke
+            ? (turnNum != null ? "ДЫМ · ход " + turnNum : "ДЫМ (заявка)")
+            : (turnNum != null ? "ОВгП · ход " + turnNum : "ОВгП");
+          ctx.fillText(lbl, pt.x, pt.y - rPx - 4);
+        }
+        ctx.restore();
+      }
+    }
+
+    // Предпросмотр заявки ОВгП: круг рассеивания (КВО), кольцо безопасного удаления (warningDistanceM),
+    // подсветка своих в зоне риска и предупреждения по маршрутам.
+    if (firePreviewOverlay && firePreviewOverlay.target) {
+      const ov = firePreviewOverlay;
+      const tPt = projectSensorPoint(ov.target);
+      if (isFiniteNum(tPt.x) && isFiniteNum(tPt.y)) {
+        const dispM = Math.max(10, Number(ov.dispersionRadiusM) || 40);
+        const dispPx = Math.max(12, Math.min(240, dispM / Math.max(0.05, mpp)));
+        const warnM = Number(ov.warningDistanceM) || 0;
+        const hasHigh = Boolean(ov.hasHighRisk);
+        const ringColor = hasHigh ? "rgba(240, 82, 79, 0.92)" : "rgba(245, 185, 66, 0.88)";
+        const ringFill = hasHigh ? "rgba(240, 82, 79, 0.12)" : "rgba(245, 185, 66, 0.10)";
+        ctx.save();
+        if (warnM > 0) {
+          const safePx = Math.max(dispPx + 10, Math.min(420, warnM / Math.max(0.05, mpp)));
+          ctx.strokeStyle = ringColor;
+          ctx.fillStyle = ringFill;
+          ctx.lineWidth = 2;
+          if (typeof ctx.setLineDash === "function") ctx.setLineDash([7, 5]);
+          ctx.beginPath();
+          ctx.arc(tPt.x, tPt.y, safePx, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          if (typeof ctx.fillText === "function") {
+            ctx.font = "600 10px system-ui, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillStyle = hasHigh ? "rgba(254, 202, 202, 0.96)" : "rgba(253, 230, 138, 0.96)";
+            ctx.fillText("безопасное удаление " + Math.round(warnM) + " м", tPt.x, tPt.y - safePx - 5);
+          }
+        }
+        // Круг рассеивания (КВО)
+        if (typeof ctx.setLineDash === "function") ctx.setLineDash([]);
+        ctx.strokeStyle = "rgba(79, 143, 247, 0.95)";
+        ctx.fillStyle = "rgba(79, 143, 247, 0.22)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(tPt.x, tPt.y, dispPx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        // Перекрестие цели
+        ctx.beginPath();
+        ctx.moveTo(tPt.x - 7, tPt.y); ctx.lineTo(tPt.x + 7, tPt.y);
+        ctx.moveTo(tPt.x, tPt.y - 7); ctx.lineTo(tPt.x, tPt.y + 7);
+        ctx.stroke();
+        if (typeof ctx.fillText === "function") {
+          ctx.font = "700 10px system-ui, sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillStyle = "rgba(230, 237, 243, 0.98)";
+          ctx.fillText("КВО " + Math.round(dispM) + " м", tPt.x, tPt.y + dispPx + 12);
+        }
+        // Подсветка своих подразделений из friendlyProximity
+        const units = Array.isArray(st.units) ? st.units : [];
+        for (const fp of Array.isArray(ov.friendlyProximity) ? ov.friendlyProximity : []) {
+          const u = units.find((x) => x && x.id === fp.unitId);
+          if (!u || !u.position) continue;
+          const uPt = projectSensorPoint(u.position);
+          if (!isFiniteNum(uPt.x) || !isFiniteNum(uPt.y)) continue;
+          const isH = fp.level === "high_risk";
+          ctx.strokeStyle = isH ? "rgba(240, 82, 79, 0.95)" : "rgba(245, 185, 66, 0.92)";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(uPt.x, uPt.y, 22, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        // Предупреждения по маршрутам (routeWarnings)
+        for (const rw of Array.isArray(ov.routeWarnings) ? ov.routeWarnings : []) {
+          const u = units.find((x) => x && x.id === rw.unitId);
+          const pts = u?.route?.points || u?.route?.waypoints;
+          if (!Array.isArray(pts) || pts.length < 2) continue;
+          const isH = rw.level === "high_risk";
+          ctx.strokeStyle = isH ? "rgba(240, 82, 79, 0.92)" : "rgba(245, 185, 66, 0.88)";
+          ctx.lineWidth = 2.4;
+          if (typeof ctx.setLineDash === "function") ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          let started = false;
+          for (const p of pts) {
+            const pp = projectSensorPoint(p);
+            if (!isFiniteNum(pp.x) || !isFiniteNum(pp.y)) continue;
+            if (!started) { ctx.moveTo(pp.x, pp.y); started = true; }
+            else ctx.lineTo(pp.x, pp.y);
+          }
+          if (started) ctx.stroke();
         }
         ctx.restore();
       }
@@ -3952,6 +4048,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setRouteTurnContext(ctxPatch) { routeTurnContext = ctxPatch && typeof ctxPatch === "object" ? { ...ctxPatch } : null; render(lastState); },
     getRouteTurnSplit() { return computeRouteTurnSplit(); },
     setQueuedRoutes,
+    setFirePreviewOverlay,
     getQueuedRouteSplit() { return computeQueuedRouteSplit(); },
     getLosBadgeRect() { return lastLosBadgeRect ? { ...lastLosBadgeRect } : null; },
     getVisibleTiles,

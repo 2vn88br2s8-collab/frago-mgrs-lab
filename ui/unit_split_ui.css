@@ -77,9 +77,6 @@
 .us-btn:disabled { opacity: 0.45; cursor: default; }
 .us-empty { color: #9aa7b5; }
 
-#radialMenuHost .radial-sector.radial-merge-disabled { opacity: 0.42; }
-#radialMenuHost .radial-sector.radial-merge-disabled .sector-bg { stroke-dasharray: 3 3; }
-
 .tt-hq-tree {
   margin-top: 10px;
   padding-top: 8px;

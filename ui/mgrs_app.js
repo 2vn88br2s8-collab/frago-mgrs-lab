@@ -2,7 +2,7 @@
 // Волна A4: подключение реального игрового цикла (turn_engine, maneuver_modes, tccc_turn_bridge, victory)
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
-import { createRadialMenu, RADIAL_SCHEMA } from "./radial_menu.js";
+import { createRadialMenu } from "./radial_menu.js";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -169,7 +169,7 @@ import {
   getSandboxReliefRequest,
 } from "../src/sandbox_deployment.js";
 import { loadBattleTerrain, restoreBattleTerrain, BATTLE_TERRAIN_FALLBACK_LABEL_RU } from "../src/battle_terrain_online.js";
-import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU } from "./battle_terrain_ui.js";
+import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU, formatRestoreMismatchRu } from "./battle_terrain_ui.js";
 import { loadBattleWeather, restoreBattleWeather, battleWeatherHour } from "../src/environment_weather.js";
 import { getAttackerObjectives } from "../src/quick_battle.js";
 import { getVictoryStatusForSide } from "../src/victory.js";
@@ -1000,6 +1000,10 @@ export function initMgrsHud() {
   let activeFmCtrl = null;
   let unitDoctrineExpanded = false;
 
+  function clearFirePreviewOnMap() {
+    if (typeof mapLayer.setFirePreviewOverlay === "function") mapLayer.setFirePreviewOverlay(null);
+  }
+
   function closeFireMissionSheet() {
     if (activeFmCtrl) {
       try { activeFmCtrl.destroy(); } catch {}
@@ -1009,6 +1013,8 @@ export function initMgrsHud() {
     if (body) body.innerHTML = "";
     fmSheetBackdrop.hidden = true;
     dangerCloseModal.close(false);
+    clearFirePreviewOnMap();
+    renderAll();
   }
   fmSheetBackdrop.addEventListener("click", (ev) => {
     if (ev.target === fmSheetBackdrop) closeFireMissionSheet();
@@ -1099,6 +1105,25 @@ export function initMgrsHud() {
           return true;
         }
         return false;
+      },
+      onPreviewChange(preview) {
+        if (typeof mapLayer.setFirePreviewOverlay === "function") {
+          const fp = Array.isArray(preview?.friendlyProximity) ? preview.friendlyProximity : [];
+          const warnM = fp.length
+            ? Math.max(...fp.map((u) => Number(u.warningDistanceM) || 0))
+            : (Number(preview?.safety?.safeDistOpenM) || 375);
+          const hasHighRisk = fp.some((u) => u.level === "high_risk")
+            || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.some((w) => w.level === "high_risk"));
+          mapLayer.setFirePreviewOverlay({
+            target,
+            dispersionRadiusM: Number(preview?.dispersionRadiusM) || 40,
+            warningDistanceM: warnM,
+            hasHighRisk,
+            friendlyProximity: fp,
+            routeWarnings: Array.isArray(preview?.routeWarnings) ? preview.routeWarnings : [],
+          });
+          renderAll();
+        }
       },
       onSubmitted(res, req) {
         if (isChain) {
@@ -3112,6 +3137,34 @@ export function initMgrsHud() {
   }
 
   const radial = createRadialMenu({
+    getItems(u, group) {
+      const unit = (u && state.units.find((x) => x.id === u.id)) || u;
+      if (group.id === "fire") {
+        const side = unit?.side || state.playerSide || "zsu";
+        const hasBatteries = Array.isArray(state.fireSupport?.batteries)
+          && state.fireSupport.batteries.some((b) => b && b.side === side);
+        return (group.items || []).map((it) => {
+          if ((it.id === "fire_jfs" || it.id === "fire_smoke") && !hasBatteries) {
+            return { ...it, disabled: true, reasonRu: "Нет доступных батарей ОВгП" };
+          }
+          return it;
+        });
+      }
+      if (group.id !== "unit" || !isDetachmentUnit(u)) return group.items;
+      const check = mergeCheck(state, unit);
+      const items = [...(group.items || [])];
+      items.splice(Math.min(2, items.length), 0, {
+        id: "unit_merge",
+        label: "Слить",
+        icon: "unit",
+        disabled: !check.ok,
+        reasonRu: check.reasonRu,
+      });
+      return items;
+    },
+    onDisabled(reasonRu) {
+      showFlash(reasonRu);
+    },
     renderActionIcon(item, u) {
       const actionKey = RADIAL_TO_TACTICAL_ACTION[item?.id];
       if (!actionKey) return null;
@@ -3220,10 +3273,29 @@ export function initMgrsHud() {
         return;
       }
       const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
+      if (actionId === "fire_prep") {
+        clearChainForNewOrder(unit.id);
+        setUnitTacticalAction(unit.id, "support_by_fire");
+        state.pendingAction = { type: "orient_prep", unitId: unit.id };
+        setPrompt((unit.shortName || unit.name) + ": Готовн. — укажите направление сектора готовности");
+        addLog("приказ", `${unit.name}: Готовн. — выберите направление сектора готовности на карте.`);
+        renderAll();
+        return;
+      }
       if (tactical === "ambush") {
         clearChainForNewOrder(unit.id);
         setUnitTacticalAction(unit.id, "ambush", { promptOrient: true });
-        addLog("приказ", `${unit.name}: ${item?.label || actionId} → Засада (выберите направление на карте).`);
+        setPrompt((unit.shortName || unit.name) + ": Скрытно — укажите направление засады");
+        addLog("приказ", `${unit.name}: Скрытно → Засада (выберите направление на карте).`);
+        return;
+      }
+      if (actionId === "def_combat") {
+        clearChainForNewOrder(unit.id);
+        setUnitTacticalAction(unit.id, "defend");
+        const msg = (unit.shortName || unit.name) + ": Бой — занять оборону";
+        showFlash(msg);
+        addLog("приказ", msg);
+        renderAll();
         return;
       }
       if (tactical) {
@@ -3242,11 +3314,7 @@ export function initMgrsHud() {
   if (typeof MutationObserver !== "undefined") {
     const radHost = document.getElementById("radialMenuHost");
     if (radHost) {
-      new MutationObserver(() => {
-        annotateWaveCRadialItems();
-        const u = radial.getUnit && radial.getUnit();
-        if (u) annotateMergeRadialItem(u);
-      }).observe(radHost, { childList: true, subtree: true });
+      new MutationObserver(() => annotateWaveCRadialItems()).observe(radHost, { childList: true, subtree: true });
       radHost.addEventListener("click", () => annotateWaveCRadialItems());
     }
     const radHostState = document.getElementById("radialMenuHost");
@@ -3343,27 +3411,6 @@ export function initMgrsHud() {
     return unitSplitModal;
   }
 
-  function syncMergeRadialItem(unit) {
-    const group = RADIAL_SCHEMA.find((sec) => sec && sec.id === "unit");
-    if (!group || !Array.isArray(group.items)) return;
-    const idx = group.items.findIndex((it) => it && it.id === "unit_merge");
-    const want = isDetachmentUnit(unit);
-    if (want && idx < 0) group.items.splice(Math.min(2, group.items.length), 0, { id: "unit_merge", label: "Слить", icon: "unit" });
-    if (!want && idx >= 0) group.items.splice(idx, 1);
-  }
-
-  function annotateMergeRadialItem(unit) {
-    const host = document.getElementById("radialMenuHost");
-    if (!host) return;
-    const node = host.querySelector('[data-radial-id="unit_merge"]');
-    if (!node) return;
-    const check = mergeCheck(state, unit);
-    node.classList.toggle("radial-merge-disabled", !check.ok);
-    node.setAttribute("aria-disabled", String(!check.ok));
-    if (!check.ok) node.setAttribute("title", check.reasonRu);
-    else node.removeAttribute("title");
-  }
-
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
@@ -3379,10 +3426,8 @@ export function initMgrsHud() {
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
     lastRadialOpenedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     lastRadialOpenPos = { x: pt.x, y: pt.y };
-    syncMergeRadialItem(unit);
     radial.open(unit, pt.x, pt.y);
     annotateWaveCRadialItems();
-    annotateMergeRadialItem(unit);
     updateQueueHint();
     scheduleChainControlsUpdate();
     return true;
@@ -3487,6 +3532,23 @@ export function initMgrsHud() {
         }
         state.pendingAction = null;
         setPrompt(null);
+        return;
+      }
+
+      if (state.pendingAction && state.pendingAction.type === "orient_prep") {
+        const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        if (unit && unit.position) {
+          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), defaultBearingForUnit(unit));
+          const distM = clampObservationRangeM(distanceMeters(unit.position, worldPos), DEFAULT_OBSERVATION_RANGE_M);
+          setUnitObservationSector(unit.id, { bearingDeg: bearing, rangeM: distM });
+          unit.fireSectorAzimuthDeg = bearing;
+          const msg = (unit.shortName || unit.name) + ": сектор готовности " + Math.round(bearing) + "°";
+          showFlash(msg);
+          addLog("приказ", msg);
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
         return;
       }
 
@@ -5209,11 +5271,19 @@ export function initMgrsHud() {
     const visible = (battleTerrainPreload.phase !== "idle" || battleWeatherPreload.phase !== "idle")
       && (Boolean(deploymentPhase) || battleTerrainPreload.restore || battleWeatherPreload.restore);
 
+    const mm = formatRestoreMismatchRu(battleTerrainPreload.restoreResult, battleWeatherPreload.restoreResult);
+    const rawNotes = [battleTerrainPreload.noteRu, battleWeatherPreload.noteRu]
+      .filter(Boolean)
+      .map((s) => (mm.noteRu ? s.replace(/Данные местности изменились с момента сохранения|Погода изменилась с момента сохранения/g, "").replace(/^\s*·\s*|\s*·\s*$/g, "").trim() : s))
+      .filter(Boolean);
+    const mergedNote = [...new Set([mm.noteRu, ...rawNotes].filter(Boolean))].join(" · ");
     ui.update({
       visible,
       phase: battleTerrainPreload.phase,
       loaded: battleTerrainPreload.loaded,
-      noteRu: [battleTerrainPreload.noteRu, battleWeatherPreload.noteRu].filter(Boolean).join(" · "),
+      noteRu: mergedNote,
+      summaryRu: mm.summaryRu,
+      restoreMismatch: mm.changedMap,
       weather: battleWeatherPreload.phase !== "idle" ? { phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded } : null,
     });
     syncBattleWeatherHud();
