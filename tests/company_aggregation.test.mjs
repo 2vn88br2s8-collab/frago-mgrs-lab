@@ -166,7 +166,10 @@ await (async () => {
     await send("Page.navigate", { url: baseUrl });
     for (let i = 0; i < 60; i++) { await sleep(150); if (await evalJs("Boolean(window.__MGRS_APP__)")) break; }
     await evalJs(`(() => { window.__MGRS_APP__.poligon.open(); document.querySelector('#ttPoligonModal [data-pg="start"]').click(); })()`);
-    for (let i = 0; i < 60; i++) { await sleep(150); if (await evalJs("Boolean(window.__MGRS_APP__.deployment?.isActive())")) break; }
+    for (let i = 0; i < 60; i++) { await sleep(150); if (await evalJs("Boolean(window.__MGRS_APP__.contactAxis?.isActive())")) {
+      await evalJs("document.querySelector('[data-axis=default]')?.click()");
+    }
+    if (await evalJs("Boolean(window.__MGRS_APP__.deployment?.isActive())")) break; }
     await sleep(500);
     const info = await evalJs(`(() => {
       const app = window.__MGRS_APP__;

@@ -2213,6 +2213,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
   }
 
   let deploymentOverlay = null;
+  let contactAxisOverlay = null;
   let deploymentDragHandler = null;
 
   function visibleUnitsOf(st) {
@@ -3072,6 +3073,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawFusedContacts(lastState);
     drawTacticalUnderUnits();
     drawDeploymentOverlay();
+    drawContactAxisOverlay();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
       symbolsLayer.renderSymbols(ctx, visibleUnitsOf(lastState), getViewport(), {
@@ -3088,6 +3090,53 @@ export function createMgrsMapLayer(canvas, options = {}) {
     if (layerFlags.units) drawUnitLinkBadges(lastState);
     drawRound2Overlays(lastState);
     drawRulerLayer();
+    ctx.restore();
+  }
+
+
+  function drawContactAxisOverlay() {
+    if (!contactAxisOverlay) return;
+    const zones = contactAxisOverlay.zones || {};
+    const points = Array.isArray(contactAxisOverlay.points) ? contactAxisOverlay.points : [];
+    const colors = {
+      zsu: { fill: "rgba(147, 197, 253, 0.16)", stroke: "rgba(147, 197, 253, 0.9)" },
+      rf: { fill: "rgba(96, 165, 250, 0.18)", stroke: "rgba(96, 165, 250, 0.95)" },
+    };
+    ctx.save();
+    for (const side of ["zsu", "rf"]) {
+      const zone = zones[side];
+      const corners = zone && Array.isArray(zone.polygon) ? zone.polygon : (zone && Array.isArray(zone.corners) ? zone.corners : []);
+      if (corners.length < 3) continue;
+      const pts = corners.map((c) => worldToScreen(c.lat, c.lon));
+      ctx.beginPath();
+      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+      ctx.closePath();
+      ctx.fillStyle = colors[side].fill;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = colors[side].stroke;
+      ctx.stroke();
+    }
+    if (points.length) {
+      const scr = points.map((c) => worldToScreen(c.lat, c.lon));
+      if (scr.length >= 2) {
+        ctx.beginPath();
+        scr.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#f8fafc";
+        ctx.setLineDash([]);
+        ctx.stroke();
+      }
+      scr.forEach((p, i) => {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 6, 0, Math.PI * 2);
+        ctx.fillStyle = i === 0 ? "#f8fafc" : "#e2e8f0";
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = "#0f172a";
+        ctx.stroke();
+      });
+    }
     ctx.restore();
   }
 
@@ -3545,6 +3594,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
     panBy,
     centerOn,
     fitBounds,
+    setContactAxisOverlay(next) {
+      contactAxisOverlay = next && typeof next === "object" ? next : null;
+    },
+    getContactAxisOverlay() { return contactAxisOverlay; },
     setDeploymentOverlay(next) {
       deploymentOverlay = next && typeof next === "object" ? next : null;
       render(lastState);
