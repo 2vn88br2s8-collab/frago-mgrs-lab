@@ -543,14 +543,14 @@ const ICON_TO_CLASS = Object.freeze({
   mortar: "mortar", grenade_launcher: "infantry", machine_gun: "infantry", antitank: "atgm", anti_tank: "atgm",
   atgm: "atgm", air_defense: "air_defense", air_defence: "air_defense", recon: "reconnaissance",
   reconnaissance: "reconnaissance", uav: "reconnaissance", engineer: "infantry", signal: "infantry",
-  supply: "logistics", logistics: "logistics", maintenance: "logistics", medical: "infantry", ugv: "logistics",
+  supply: "supply", logistics: "logistics", maintenance: "logistics", medical: "medical", ugv: "logistics",
   armor: "armor", armour: "armor", tank: "armor", artillery: "artillery",
 });
 
 const ROLE_TO_CLASS = Object.freeze({
   mechanized: "mechanized", hq: "infantry", staff: "infantry", mortar: "mortar", recon: "reconnaissance",
   fire_support: "artillery", antitank: "atgm", air_defense: "air_defense", engineer: "infantry", signal: "infantry",
-  logistics: "logistics", maintenance: "logistics", medical: "infantry", uav_strike: "reconnaissance",
+  logistics: "logistics", maintenance: "logistics", medical: "medical", uav_strike: "reconnaissance",
   uav: "reconnaissance", uav_recon: "reconnaissance", ugv: "logistics", armor: "armor",
   ad_hoc_assault: "infantry", assault: "infantry",
 });
@@ -571,5 +571,20 @@ export function symbolRequestForNode(node) {
   if (!known.includes(echelon)) echelon = undefined;
   const isHq = spec.hq === true || spec.hqStaff === true;
   const affiliation = spec.affiliation === "hostile" ? "hostile" : "friendly";
-  return { unit: { unitClass, echelon, isHq }, opts: { affiliation } };
+  const structureRole = node && (node.structureRole || node.role);
+  const compliance = node && node.symbolCompliance;
+  const orderEntryId = [
+    spec.orderEntryId, spec.orderCode, spec.nakaz140Code,
+    node && node.orderEntryId, node && node.orderCode,
+    compliance && compliance.orderEntryId,
+    node && node.symbol && node.symbol.orderEntryId,
+  ].find((v) => typeof v === "string" && v);
+  return {
+    unit: {
+      unitClass, echelon, isHq,
+      ...(typeof structureRole === "string" && structureRole ? { structureRole } : {}),
+      ...(orderEntryId ? { orderEntryId } : {}),
+    },
+    opts: { affiliation },
+  };
 }
