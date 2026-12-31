@@ -153,30 +153,27 @@ test("Линия фортификации fort.line (фронт 100 м, facingDe
     assert.ok(ops.some((o) => o.op === "stroke"), "есть штрихи " + stage);
     res[stage] = ops;
   }
-  // hasty: пунктирная линия ячеек
-  assert.ok(res.hasty.some((o) => o.op === "setLineDash" && o.args.length === 2), "hasty пунктир");
-  // facingDeg=0 (север, экран вверх): зубцы бруствера standing_trench выше линии (меньший y)
+  // hasty: достигнутая стадия рисуется сплошной (пунктир только у stage "none")
+  assert.ok(res.hasty.some((o) => o.op === "stroke"), "hasty нарисован");
+  assert.ok(res.hasty.every((o) => o.op !== "setLineDash" || o.args.length === 0), "hasty сплошной");
+  const noneSpec = V.buildEngineeringOverlaySpec([{ side: "zsu", stage: "none", active: true, progress: 5, line, facingDeg: 0 }], opts);
+  const noneCanvas = createMockCanvas();
+  V.drawEngineeringOnCanvas(noneCanvas.ctx, noneSpec, opts);
+  assert.ok(noneCanvas.ops.some((o) => o.op === "setLineDash" && o.args.length === 2), "stage none пунктир");
+  // facingDeg=0 (север, экран вверх): зубцы standing_trench — вершины ломаной вне линии окопа,
+  // все по одну сторону, со стороны противника (меньший y); ни одной вершины с тыльной стороны
   const lineY = -2000;
-  const tickEnds = [];
-  let prev = null;
-  for (const o of res.standing_trench) {
-    if (o.op === "moveTo") prev = o;
-    if (o.op === "lineTo" && prev && Math.abs(prev.x - o.x) < 1e-6 && Math.abs(prev.y - lineY) > 1 && Math.abs(o.y - lineY) > 1) tickEnds.push(o.y);
-    if (o.op === "lineTo") prev = o;
-  }
-  assert.ok(tickEnds.length > 0 && tickEnds.every((y) => y < lineY), "бруствер в сторону противника (север): " + tickEnds.join(","));
+  const offLine = (ops) => ops.filter((o) => (o.op === "moveTo" || o.op === "lineTo") && Math.abs(o.y - lineY) > 1).map((o) => o.y);
+  const north = offLine(res.standing_trench);
+  assert.ok(north.length >= 4, "зубцы standing_trench найдены: " + north.length);
+  assert.ok(north.every((y) => y < lineY), "зубцы в сторону противника (север): " + north.join(","));
   // facingDeg=180 — зубцы на юг
   const south = V.buildEngineeringOverlaySpec([{ side: "rf", stage: "standing_trench", line, facingDeg: 180 }], opts);
   const { ctx, ops } = createMockCanvas();
   V.drawEngineeringOnCanvas(ctx, south, opts);
-  const ends = [];
-  let p2 = null;
-  for (const o of ops) {
-    if (o.op === "moveTo") p2 = o;
-    if (o.op === "lineTo" && p2 && Math.abs(p2.x - o.x) < 1e-6 && Math.abs(p2.y - lineY) > 1 && Math.abs(o.y - lineY) > 1) ends.push(o.y);
-    if (o.op === "lineTo") p2 = o;
-  }
-  assert.ok(ends.length > 0 && ends.every((y) => y > lineY), "бруствер на юг при facingDeg=180");
+  const southYs = offLine(ops);
+  assert.ok(southYs.length >= 4, "зубцы при facingDeg=180 найдены: " + southYs.length);
+  assert.ok(southYs.every((y) => y > lineY), "зубцы на юг при facingDeg=180: " + southYs.join(","));
   // overhead_cover: траншея + знаки перекрытых щелей (залитые полигоны) — больше заливок, чем у standing
   const fills = (o) => o.filter((x) => x.op === "fill").length;
   assert.ok(fills(res.overhead_cover) > fills(res.standing_trench), "блиндажи вдоль линии перекрытой щели");
