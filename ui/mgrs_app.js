@@ -150,7 +150,7 @@ import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_R
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
-import { applySandboxScenarioToState } from "../src/quick_battle.js";
+import { applySandboxScenarioToState, battleStartIso, battleWeatherSourceForSetup, restoreSandboxBattleDate } from "../src/quick_battle.js";
 import {
   isPoligonState,
   isZsuFactionSide,
@@ -4295,6 +4295,7 @@ export function initMgrsHud() {
     invalidateCombatStatusCache();
     renderAll();
     if (openDrawer === "log") renderLogDrawer();
+    restoreSandboxBattleDate(state);
     maybeRefetchBattleTerrain("restore");
     maybeRefetchBattleWeather("restore");
   }
@@ -5208,16 +5209,24 @@ export function initMgrsHud() {
     return null;
   }
 
+  function battleWeatherSetupOf(scenario) {
+    return (scenario && (scenario.setup || scenario.sandboxSetup)) || contactAxisSetup || {};
+  }
+
   function battleWeatherStartIso(scenario) {
-    const setup = (scenario && (scenario.setup || scenario.sandboxSetup)) || contactAxisSetup || {};
-    const explicit = setup.time && (setup.time.startIso || setup.time.startDate);
-    if (typeof explicit === "string" && Number.isFinite(Date.parse(explicit))) return new Date(Date.parse(explicit)).toISOString();
-    const clock = String((scenario && scenario.clock) || (setup.time && setup.time.startClock) || "11:00");
-    const m = /^(\d{1,2}):(\d{2})/.exec(clock);
-    const hh = m ? Number(m[1]) : 11, mm = m ? Number(m[2]) : 0;
-    // Даты начала в настройке нет: берётся текущая дата (UTC) и время начала боя из настройки.
-    const now = new Date();
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), hh, mm)).toISOString();
+    return battleStartIso(battleWeatherSetupOf(scenario));
+  }
+
+  // Загрузчик погоды не принимает источник напрямую: выбор по дате боя передаётся через опорный момент nowMs.
+  function weatherSourceOption(setup, startIso) {
+    if (!setup || typeof setup !== "object") return {};
+    const ms = Date.parse(startIso);
+    if (!Number.isFinite(ms)) return {};
+    const source = battleWeatherSourceForSetup(setup);
+    const day = 86400000;
+    if (source === "archive") return { nowMs: ms + 8 * day };
+    if (source === "forecast") return { nowMs: ms };
+    return {};
   }
 
   function battleWeatherHours(scenario) {
@@ -5275,14 +5284,19 @@ export function initMgrsHud() {
       finish(null, "");
       return;
     }
-    const request = { lat: centre.lat, lon: centre.lon, startIso: battleWeatherStartIso(scenario), hours: battleWeatherHours(scenario) };
+    const request = { lat: centre.lat, lon: centre.lon, startIso: null, hours: battleWeatherHours(scenario) };
     battleWeatherPreload.request = request;
+    let sourceOpts = {};
     battleWeatherPreload.promise = Promise.resolve()
-      .then(() => loadBattleWeather(request, { offline, signal: controller ? controller.signal : undefined, ...weatherFetchHook() }))
+      .then(() => {
+        request.startIso = battleWeatherStartIso(scenario);
+        sourceOpts = weatherSourceOption(battleWeatherSetupOf(scenario), request.startIso);
+        return loadBattleWeather(request, { offline, signal: controller ? controller.signal : undefined, ...weatherFetchHook(), ...sourceOpts });
+      })
       .then((loaded) => finish(loaded, ""))
       .catch(() => {
         if (battleWeatherPreload.cancelled && token === battleWeatherPreload.token) {
-          return loadBattleWeather(request, { offline: true }).then((loaded) => finish(loaded, "Загрузка погоды отменена"), () => finish(null, "Загрузка погоды отменена"));
+          return loadBattleWeather(request, { offline: true, ...sourceOpts }).then((loaded) => finish(loaded, "Загрузка погоды отменена"), () => finish(null, "Загрузка погоды отменена"));
         }
         return finish(null, "Ошибка загрузки погоды: используется встроенная погода");
       });
@@ -5332,7 +5346,7 @@ export function initMgrsHud() {
       return { result, reason };
     };
     battleWeatherPreload.promise = Promise.resolve()
-      .then(() => restoreBattleWeather(request, { offline, signal: controller ? controller.signal : undefined, ...weatherFetchHook() }))
+      .then(() => restoreBattleWeather(request, { offline, signal: controller ? controller.signal : undefined, ...weatherFetchHook(), ...weatherSourceOption(state.sandboxSetup, request.startIso) }))
       .then((result) => finish(result, ""))
       .catch(() => {
         if (battleWeatherPreload.cancelled && token === battleWeatherPreload.token) {
