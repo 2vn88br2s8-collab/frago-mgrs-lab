@@ -778,15 +778,75 @@ export function findPath(req = {}) {
         }
       }
     }
-    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel };
+    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel, _ab: [a, b] };
   }
 
-  const edgeCost = (info) => (preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time);
+
+  // --- дороги боевой местности (roadSegments): только при явном предпочтении/избегании дорог.
+  // Без roadSegments или без флагов preferRoads/avoidRoads поведение не меняется.
+  const roadLines = [];
+  if (Array.isArray(req.roadSegments) && (req.preferRoads === true || req.avoidRoads === true)) {
+    for (const rs of req.roadSegments) {
+      if (!rs) continue;
+      let line = null;
+      try {
+        const pts = rs.points ?? rs.line ?? rs.polyline ?? (rs.from && rs.to ? [rs.from, rs.to] : null);
+        if (Array.isArray(pts) && pts.length >= 2) line = convertPtsToLocal(pts, toLocal);
+      } catch { line = null; }
+      if (!line || line.length < 2) continue;
+      const halfW = (Number(rs.widthM) > 0 ? Number(rs.widthM) : 8) / 2 + 1.5;
+      roadLines.push({ line, halfW, ...computeBounds(line) });
+    }
+  }
+  const roadsActive = roadLines.length > 0;
+  const preferRoads = roadsActive && req.preferRoads === true && req.avoidRoads !== true && mover.isVehicle;
+  const avoidRoads = roadsActive && req.avoidRoads === true;
+  let roadFactor = 1;
+  if (preferRoads) {
+    let f = 0.5; // допущение: если профиль скорости недоступен, дорога считается вдвое быстрее бездорожья
+    try {
+      const ent = createPhysicalEntity({ profileId: mover.id });
+      const vr = computeMaxSpeedMps(ent, "asphalt", 0, { gait: req.gait ?? "walk" });
+      const vo = computeMaxSpeedMps(ent, "dirt", 0, { gait: req.gait ?? "walk" });
+      if (vr > 0 && vo > 0 && vo < vr) f = vo / vr;
+    } catch { /* оставляем допущение */ }
+    roadFactor = Math.max(0.25, Math.min(0.95, f));
+  } else if (avoidRoads) {
+    // допущение: у зоны контакта открытая дорога штрафуется, чтобы предпочтение укрытий было сильнее дороги
+    roadFactor = 1.5;
+  }
+  const roadProbe = { x: 0, y: 0 };
+  const onRoadPt = (p) => {
+    for (let i = 0; i < roadLines.length; i++) {
+      const r = roadLines[i];
+      if (p.x < r.minX - r.halfW || p.x > r.maxX + r.halfW || p.y < r.minY - r.halfW || p.y > r.maxY + r.halfW) continue;
+      if (polylineWithin(p, r.line, r.halfW)) return true;
+    }
+    return false;
+  };
+  const roadCostFactor = (a, b, len) => {
+    if (len < EPS) return 1;
+    const n = Math.max(1, Math.ceil(len / 4));
+    let on = 0;
+    for (let i = 0; i < n; i++) {
+      const t = (i + 0.5) / n;
+      roadProbe.x = a.x + (b.x - a.x) * t;
+      roadProbe.y = a.y + (b.y - a.y) * t;
+      if (onRoadPt(roadProbe)) on++;
+    }
+    return 1 + (roadFactor - 1) * (on / n);
+  };
+  const baseEdgeCost = (info) => (preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time);
+  const edgeCost = (info) => {
+    const c = baseEdgeCost(info);
+    if ((!preferRoads && !avoidRoads) || !info.ok || !(info.len > 0) || !info._ab) return c;
+    return c * roadCostFactor(info._ab[0], info._ab[1], info.len);
+  };
 
   let pts = null;
   // Прямой маршрут без DEM: используем его, только если доказана связность исходного графа.
   // Исходное спрямление первым делом проверяет прямую старт->цель.
-  if (!elevationAt && Number.isFinite(baseSpeed) && baseSpeed > 0 && (!preferCover || !hasCover)
+  if (!preferRoads && !avoidRoads && !elevationAt && Number.isFinite(baseSpeed) && baseSpeed > 0 && (!preferCover || !hasCover)
       && Number.isFinite(cell) && cell > 0) {
     const radius = req.neighborRadiusM ?? cell * 2.9;
     const D = dist(S, Gt);
@@ -905,6 +965,27 @@ export function findPath(req = {}) {
       if (blockedByBuilding(p)) continue;
       if (inWater(p) && !onCrossing(p)) continue;
       validNodes.push(p);
+    }
+
+
+    // узлы дорог: вершины и промежуточные точки вдоль дорог, чтобы маршрут мог идти по дороге
+    if (preferRoads) {
+      const step = Math.max(cell, 4);
+      for (const r of roadLines) {
+        for (let i = 0; i + 1 < r.line.length; i++) {
+          const a = r.line[i]; const b = r.line[i + 1];
+          const L = Math.hypot(b.x - a.x, b.y - a.y);
+          const n = Math.max(1, Math.ceil(L / step));
+          for (let k = i === 0 ? 0 : 1; k <= n; k++) {
+            const t = k / n;
+            const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, tag: "road" };
+            if (p.x < minX - EPS || p.x > maxX + EPS || p.y < minY - EPS || p.y > maxY + EPS) continue;
+            if (blockedByBuilding(p)) continue;
+            if (inWater(p) && !onCrossing(p)) continue;
+            validNodes.push(p);
+          }
+        }
+      }
     }
 
     // решётка (квадратная, в метрах) — фильтрация на лету без лишних аллокаций
@@ -1059,7 +1140,7 @@ export function findPath(req = {}) {
         if (canPrune && g[j] !== Infinity && (!preferCover || (exposureWeight >= 0 && Number.isFinite(exposureWeight)))) {
           const d = dist(vNodes[i < j ? i : j], vNodes[i < j ? j : i]);
           if (d >= EPS) {
-            const lower = d / baseSpeed;
+            const lower = preferRoads ? (d / baseSpeed) * roadFactor : d / baseSpeed;
             const margin = (Math.abs(gi) + Math.abs(lower) + 1) * 1e-10;
             if (Number.isFinite(lower) && gi + lower - margin >= g[j]) continue;
           }

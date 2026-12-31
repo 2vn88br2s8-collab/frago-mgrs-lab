@@ -431,6 +431,14 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
     coverLines: env.coverLines ?? [],
   };
   if (typeof env.elevationAt === "function") req.elevationAt = env.elevationAt;
+  // Дороги боевой местности: подсказки маршрута ИИ (route.preferRoads / route.avoidRoads) или предпочтение дорог техникой.
+  if (Array.isArray(env.roadSegments) && env.roadSegments.length) {
+    req.roadSegments = env.roadSegments;
+    const hint = unit?.route && typeof unit.route === "object" ? unit.route : null;
+    if (hint?.avoidRoads === true) { req.avoidRoads = true; req.preferCover = true; }
+    else if (hint?.preferRoads === false) { /* ИИ явно не предпочитает дороги */ }
+    else if (hint?.preferRoads === true || cls !== "infantry") req.preferRoads = true;
+  }
   if (env.bounds) req.bounds = env.bounds;
   if (env.cellM) req.cellM = env.cellM;
   if (env.gait) req.gait = env.gait;

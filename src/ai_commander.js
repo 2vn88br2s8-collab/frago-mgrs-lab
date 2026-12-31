@@ -811,7 +811,19 @@ function planRoute(view, unit, goal, maneuverMode) {
   for (const gp of attempts) {
     let res;
     try {
-      res = findPath({ start: unit.position, goal: gp, profileId: profileFor(unit), ...pathScene(view) });
+      const roadExtra = {};
+      const be = battleTerrainOfView(view);
+      if (be) {
+        if (be.elevationAt) roadExtra.elevationAt = be.elevationAt;
+        if (be.roadSegments.length) {
+          roadExtra.roadSegments = be.roadSegments;
+          const fc = firingContext.get(view);
+          const pref = fc ? roadPreferenceFor(fc.state, view, unit, attackerSideOf(fc.state, view.side)) : null;
+          if (pref?.preferRoads) roadExtra.preferRoads = true;
+          if (pref?.avoidRoads) { roadExtra.avoidRoads = true; roadExtra.preferCover = true; }
+        }
+      }
+      res = findPath({ start: unit.position, goal: gp, profileId: profileFor(unit), ...pathScene(view), ...roadExtra });
     } catch {
       res = null;
     }
@@ -835,6 +847,78 @@ function planRoute(view, unit, goal, maneuverMode) {
     };
   }
   return null;
+}
+
+
+// ------------------------------------------------------------------ дороги и рельеф боевой местности
+
+/**
+ * Боевая местность (createBattleTerrainEnv): читается защитно из state.maneuverEnv,
+ * state.battleTerrainEnv или state.battleTerrain. Нет местности — null, планы не меняются.
+ */
+function battleTerrainOf(state) {
+  for (const c of [state?.maneuverEnv, state?.battleTerrainEnv, state?.battleTerrain]) {
+    if (!c || typeof c !== "object") continue;
+    const roads = Array.isArray(c.roadSegments) ? c.roadSegments : null;
+    const elev = typeof c.elevationAt === "function" ? c.elevationAt : null;
+    if (roads || elev) return { elevationAt: elev, roadSegments: roads ?? [] };
+  }
+  return null;
+}
+
+function battleTerrainOfView(view) {
+  const fc = firingContext.get(view);
+  return fc ? battleTerrainOf(fc.state) : null;
+}
+
+function isVehicleUnit(unit) {
+  return Boolean(vehicleProfileOf(unit));
+}
+
+/**
+ * Предпочтение дорог для техники: дороги — для выдвижения к рубежу перехода в атаку и перегруппировки.
+ * Наступающий вблизи зоны контакта (Known противник или район задачи/АО ближе roadAvoidNearContactM) сохраняет укрытия.
+ */
+function roadPreferenceFor(state, view, unit, attacker) {
+  const be = battleTerrainOf(state);
+  if (!be || !be.roadSegments.length || !unit?.position || !isVehicleUnit(unit)) return null;
+  const nearM = Number.isFinite(AI_TASK_RULES.roadAvoidNearContactM) ? AI_TASK_RULES.roadAvoidNearContactM : 2000;
+  if (attacker) {
+    let near = false;
+    for (const e of knownContacts(view)) if (dist(unit.position, e.position) <= nearM) { near = true; break; }
+    if (!near && view.ao && distanceToTaskArea(unit.position, view.ao) <= nearM) near = true;
+    if (!near) {
+      const task = state?.sideTasks?.[view.side];
+      const areas = [];
+      if (task?.area) areas.push(task.area);
+      if (Array.isArray(task?.objectives)) areas.push(...task.objectives);
+      for (const a of areas) {
+        const area = a && a.center ? a : a && Array.isArray(a.polygon) ? { polygon: a.polygon } : null;
+        if (area && distanceToTaskArea(unit.position, area) <= nearM) { near = true; break; }
+      }
+    }
+    if (near) return { preferRoads: false, avoidRoads: true };
+  }
+  return { preferRoads: true, avoidRoads: false };
+}
+
+function attackerSideOf(state, side) {
+  const t = state?.sideTasks?.[side];
+  return Boolean(t && t.type === "attack");
+}
+
+/** Помечает маршруты приказов подсказкой для фазы движения; без боевых дорог ничего не добавляет. */
+function tagRoadPreferences(state, g, view, orders, attacker) {
+  const be = battleTerrainOf(state);
+  if (!be || !be.roadSegments.length) return;
+  for (const o of orders || []) {
+    if (!o || !o.route || typeof o.route !== "object" || Array.isArray(o.route)) continue;
+    const unit = (view.friendlyUnits || []).find((u) => u && String(u.id) === String(o.unitId));
+    const pref = roadPreferenceFor(state, view, unit, attacker);
+    if (!pref) { delete o.route.preferRoads; delete o.route.avoidRoads; continue; }
+    o.route.preferRoads = pref.preferRoads;
+    o.route.avoidRoads = pref.avoidRoads;
+  }
 }
 
 // ------------------------------------------------------------------ вспомогательное
@@ -2016,6 +2100,7 @@ function planAiTaskTurn(state, g, options, task) {
       });
     }
 
+    tagRoadPreferences(state, g, view, orders, false);
     return JSON.parse(JSON.stringify({
       version: AI_COMMANDER_VERSION,
       side: g,
@@ -2451,6 +2536,7 @@ function planAiTaskTurn(state, g, options, task) {
     });
   }
 
+  tagRoadPreferences(state, g, view, orders, type === "attack");
   return JSON.parse(JSON.stringify({
     version: AI_COMMANDER_VERSION,
     side: g,
@@ -2675,6 +2761,7 @@ export function planAiTurn(state, side = "rf", options = {}) {
     },
     orders,
   };
+  tagRoadPreferences(state, g, view, orders, attackerSideOf(state, g));
   return JSON.parse(JSON.stringify(plan));
 }
 
