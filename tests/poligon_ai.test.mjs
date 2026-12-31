@@ -227,6 +227,40 @@ test("обеспечение обороны остаётся в районе и 
   assert(g2 && distanceMeters(g1, g2) < 1, "место обеспечения не сместилось");
 });
 
+test("controllers: сторона под ИИ получает приказы и без задачи, сторона человека — нет; без controllers прежнее поведение", () => {
+  const plainPlan = (s, side) => planAiTurn(s, side, { ao: null, objectives: [], useDefaultObjectives: false });
+  // zsu под ИИ, без задачи, playerSide = zsu и с временной подменой playerSide движком
+  for (const ps of ["zsu", "__ai_none__"]) {
+    const s = battle("zsu", 4);
+    s.playerSide = ps;
+    s.controllers = { zsu: "ai", rf: "ai" };
+    const res = applyAiOrders(s, plainPlan(s, "zsu"));
+    assert(res.applied.length === 4, ps + ": " + JSON.stringify(res.skipped));
+  }
+  // rf под человеком при controllers — приказы ИИ отклоняются
+  const h = battle("rf", 4);
+  h.playerSide = "zsu";
+  h.controllers = { zsu: "human", rf: "human" };
+  const before = JSON.stringify(h.units);
+  const rh = applyAiOrders(h, plainPlan(h, "rf"));
+  assert(rh.applied.length === 0 && rh.skipped.length === 4, JSON.stringify(rh));
+  assert(JSON.stringify(h.units) === before, "подразделения стороны человека не изменены");
+  // rf под ИИ, playerSide = rf (человек играет за РФ): приказы применяются
+  const r = battle("rf", 4);
+  r.playerSide = "rf";
+  r.controllers = { zsu: "human", rf: "ai" };
+  const rr = applyAiOrders(r, plainPlan(r, "rf"));
+  assert(rr.applied.length === 4, JSON.stringify(rr.skipped));
+  // без controllers: rf применяется, zsu (игрок) отклоняется
+  const d = battle("zsu", 4);
+  d.units.push(...battle("rf", 4).units.filter((u) => u.side === "rf"));
+  d.playerSide = "zsu";
+  const dz = applyAiOrders(d, plainPlan(d, "zsu"));
+  assert(dz.applied.length === 0, "без controllers игрок zsu не управляется ИИ");
+  const dr = applyAiOrders(d, plainPlan(d, "rf"));
+  assert(dr.applied.length === 5, JSON.stringify(dr.skipped));
+});
+
 const sum = summarize();
 for (const x of sum.results) console.log((x.ok ? "PASS " : "FAIL ") + x.suite + " :: " + x.name + (x.ok ? "" : "\n  " + x.error));
 console.log("Итого: " + sum.passed + "/" + sum.total);

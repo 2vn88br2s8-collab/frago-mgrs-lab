@@ -1600,8 +1600,15 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
       continue;
     }
     const taskOrder = Boolean(plan?.task) || o.taskType !== undefined;
-    const aiControlled = state.controllers && state.controllers[side] === "ai";
-    if (!(taskOrder && aiControlled) && sideGroup(unit.side) === playerSide && isPlayerControllable(unit, playerSide)) {
+    const unitSide = sideGroup(unit.side);
+    const controllers = state.controllers && typeof state.controllers === "object" ? state.controllers : null;
+    if (controllers) {
+      // При state.controllers сторона под ИИ определяется только им (как в движке), playerSide не учитывается.
+      if (controllers[unitSide] !== "ai") {
+        skipped.push({ unitId: o.unitId, reason: "Сторона " + sideRu(unitSide) + " не под управлением ИИ (controllers) — приказ ИИ отклонён." });
+        continue;
+      }
+    } else if (unitSide === playerSide && isPlayerControllable(unit, playerSide)) {
       skipped.push({ unitId: o.unitId, reason: "Подразделение игрока — ИИ не управляет подразделениями игрока." });
       continue;
     }
