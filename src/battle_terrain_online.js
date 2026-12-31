@@ -7,11 +7,12 @@
 // Для повтора сохраняются только параметры запроса и контрольные суммы.
 // При отказе/офлайне/превышении лимита байт — откат по каждому слою отдельно (локальный terrain_dem / пустые дороги).
 
-import { elevationAt as localDemElevationAt } from "./terrain_dem.js";
+import { elevationAt as localDemElevationAt, HOSTOMEL_TERRAIN_ZONES } from "./terrain_dem.js";
 import { buildSandboxRoadSegments } from "./sandbox_road_segments.js";
 import { latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
 import { clearLosCache } from "./physical_los.js";
 import { setBattleElevationFrame } from "./pathfinding_relief_grid.js";
+import * as AREAS from "./battle_terrain_areas.js";
 import {
   TERRARIUM_PROVIDER_ID,
   chooseTerrariumZoom,
@@ -41,7 +42,11 @@ export const BATTLE_TERRAIN_FALLBACK_LABEL_RU = "Использованы лок
 export const DEFAULT_DEM_BYTE_CAP = 2 * 1024 * 1024;
 export const DEFAULT_ROADS_BYTE_CAP = 4 * 1024 * 1024;
 export const DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter";
-export const DEFAULT_ROAD_TAGS = Object.freeze(["highway", "surface", "bridge", "lanes"]);
+export const DEFAULT_ROAD_TAGS = Object.freeze(["highway", "surface", "bridge", "lanes", "smoothness", "tracktype"]);
+export const DEFAULT_AREAS_BYTE_CAP = AREAS.DEFAULT_AREAS_BYTE_CAP;
+export const DEFAULT_LANDCOVER_BYTE_CAP = AREAS.DEFAULT_LANDCOVER_BYTE_CAP;
+export const DEFAULT_SOIL_BYTE_CAP = AREAS.DEFAULT_SOIL_BYTE_CAP;
+export const BATTLE_AREAS_LABELS_RU = AREAS.BATTLE_AREAS_LABELS_RU;
 
 // Пользовательские подписи на русском без упоминания сторонних сервисов/продуктов.
 export const BATTLE_TERRAIN_LABELS_RU = Object.freeze({
@@ -107,6 +112,29 @@ function roadsContentHash(loaded) {
       seg.points.map((pt) => [Math.round(pt.lat * 1e6), Math.round(pt.lon * 1e6)]),
     ]));
   }
+  return contentHash(parts);
+}
+
+function areasContentHash(loaded) {
+  const a = loaded?.areas;
+  const parts = ["areas", a?.source || "empty_areas", a?.method || "none"];
+  for (const z of a?.zones || []) {
+    parts.push(JSON.stringify([z.id, z.kind, (z.polygon || []).map((p) => [Math.round(p.lat * 1e6), Math.round(p.lon * 1e6)])]));
+  }
+  if (a?.coverGrid) parts.push("cover", a.coverGrid.cols + "x" + a.coverGrid.rows, Array.from(a.coverGrid.values).join(","));
+  return contentHash(parts);
+}
+
+function soilContentHash(loaded) {
+  const s = loaded?.soil;
+  const parts = ["soil", s?.source || "local_theater_soil"];
+  if (s?.grid) parts.push(s.grid.cols + "x" + s.grid.rows, Array.from(s.grid.values).join(","));
+  return contentHash(parts);
+}
+
+function surfacesContentHash(loaded) {
+  const parts = ["surfaces", loaded?.roads?.source || "empty_roads"];
+  for (const seg of loaded?.roads?.roadSegments || []) parts.push(String(seg.surface));
   return contentHash(parts);
 }
 
@@ -359,6 +387,30 @@ function normalizeRoadSegmentsPrecision(segments) {
 let customDemCropFetcher = null;
 let customDemProviderMeta = null;
 let customRoadAreaFetcher = null;
+let customAreaFetcher = null;
+let customLandCoverFetcher = null;
+let customSoilFetcher = null;
+
+/** Подключаемый загрузчик полигонов лесов и застройки (запасной источник слоя областей). */
+export function setAreaFetcher(fn) {
+  if (fn === null || fn === undefined) { customAreaFetcher = null; return; }
+  if (typeof fn !== "function") throw new TypeError("setAreaFetcher ожидает функцию или null");
+  customAreaFetcher = fn;
+}
+
+/** Подключаемый загрузчик растра земного покрова (основной источник слоя областей). */
+export function setLandCoverFetcher(fn) {
+  if (fn === null || fn === undefined) { customLandCoverFetcher = null; return; }
+  if (typeof fn !== "function") throw new TypeError("setLandCoverFetcher ожидает функцию или null");
+  customLandCoverFetcher = fn;
+}
+
+/** Подключаемый загрузчик растра почв. */
+export function setSoilFetcher(fn) {
+  if (fn === null || fn === undefined) { customSoilFetcher = null; return; }
+  if (typeof fn !== "function") throw new TypeError("setSoilFetcher ожидает функцию или null");
+  customSoilFetcher = fn;
+}
 
 /**
  * Подключаемый загрузчик вырезки ЦМР по bbox.
@@ -423,6 +475,17 @@ export function buildOverpassRoadQuery(request) {
   return `[out:json][timeout:25];way["highway"~"^(${hwPattern})$"](${bboxStr});out geom qt;`;
 }
 
+/**
+ * Один запрос Overpass: дороги и (если includeAreas) полигоны лесов и застройки.
+ * Отдельные здания не запрашиваются.
+ */
+export function buildOverpassBattleQuery(request, includeAreas = false) {
+  if (!includeAreas) return buildOverpassRoadQuery(request);
+  const roads = buildOverpassRoadQuery(request).replace("[out:json][timeout:25];", "").replace("out geom qt;", "");
+  const b = normalizeBbox(request.bbox);
+  return "[out:json][timeout:25];(" + roads + AREAS.buildOverpassAreasClause(b) + ");out geom qt;";
+}
+
 export function stripOsmRoadPayloadTags(payload, allowedTags = DEFAULT_ROAD_TAGS) {
   const allowed = new Set(Array.isArray(allowedTags) && allowedTags.length ? allowedTags : DEFAULT_ROAD_TAGS);
   const list = Array.isArray(payload) ? payload : Array.isArray(payload?.elements) ? payload.elements : [];
@@ -451,7 +514,7 @@ export function stripOsmRoadPayloadTags(payload, allowedTags = DEFAULT_ROAD_TAGS
 }
 
 async function defaultOverpassRoadFetcher(request, ctx) {
-  const query = buildOverpassRoadQuery(request);
+  const query = ctx.includeAreas ? buildOverpassBattleQuery(request, true) : buildOverpassRoadQuery(request);
   const url = ctx.overpassUrl || DEFAULT_OVERPASS_URL;
   const { bytes, byteLength } = await fetchWithByteCap(
     url,
@@ -464,7 +527,7 @@ async function defaultOverpassRoadFetcher(request, ctx) {
       },
       body: "data=" + encodeURIComponent(query),
     },
-    { fetchImpl: ctx.fetchImpl, byteCap: ctx.byteCap, signal: ctx.signal, layer: "roads" },
+    { fetchImpl: ctx.fetchImpl, byteCap: ctx.byteCap, signal: ctx.signal, layer: ctx.includeAreas ? "roads+areas" : "roads" },
   );
   const text = new TextDecoder("utf-8").decode(bytes);
   const json = JSON.parse(text);
@@ -498,9 +561,23 @@ export function serializeBattleTerrainRequest(loaded) {
     },
     reliefHash: reliefContentHash(loaded),
     roadsHash: roadsContentHash(loaded),
+    areasHash: areasContentHash(loaded),
+    soilHash: soilContentHash(loaded),
+    surfacesHash: surfacesContentHash(loaded),
+    areas: {
+      simplifyM: req.areas?.simplifyM ?? AREAS.AREAS_SIMPLIFY_M,
+      landCover: { provider: AREAS.LANDCOVER_PROVIDER_ID, version: AREAS.LANDCOVER_PROVIDER_VERSION },
+      fallbackClasses: {
+        forest: { landuse: [...AREAS.AREA_FOREST_TAGS.landuse], natural: [...AREAS.AREA_FOREST_TAGS.natural] },
+        builtup: { landuse: [...AREAS.AREA_BUILTUP_TAGS.landuse], place: [...AREAS.AREA_BUILTUP_TAGS.place] },
+      },
+    },
+    soil: { provider: AREAS.SOIL_PROVIDER_ID, version: AREAS.SOIL_PROVIDER_VERSION },
     sources: {
       relief: loaded.relief?.source || "local_terrain_dem",
       roads: loaded.roads?.source || "empty_roads",
+      areas: loaded.areas?.source || "empty_areas",
+      soil: loaded.soil?.source || "local_theater_soil",
     },
     transport: req.transport,
     ...(req.overpassUrl && req.overpassUrl !== DEFAULT_OVERPASS_URL ? { overpassUrl: req.overpassUrl } : {}),
@@ -560,15 +637,26 @@ export async function restoreBattleTerrain(requestObj, opts = {}) {
   if (loaded.roads.source !== "online_network") fallback.roads = true;
   if (fallback.relief || reliefHash !== saved.reliefHash) mismatch.relief = true;
   if (fallback.roads || roadsHash !== saved.roadsHash) mismatch.roads = true;
-  const warningRu = mismatch.relief || mismatch.roads
-    ? BATTLE_TERRAIN_CHANGED_WARNING_RU
-    : null;
+  // Старые сохранения без areasHash/soilHash сравниваются только по рельефу и дорогам.
+  if (typeof saved.areasHash === "string") {
+    const areasHash = areasContentHash(loaded);
+    if (loaded.areas?.fallback === true) fallback.areas = true;
+    if (fallback.areas || areasHash !== saved.areasHash) mismatch.areas = true;
+  }
+  if (typeof saved.soilHash === "string") {
+    const soilHash = soilContentHash(loaded);
+    if (loaded.soil?.source !== "online_network") fallback.soil = true;
+    if (fallback.soil || soilHash !== saved.soilHash) mismatch.soil = true;
+  }
+  if (typeof saved.surfacesHash === "string" && surfacesContentHash(loaded) !== saved.surfacesHash) mismatch.surfaces = true;
+  const changed = Boolean(mismatch.relief || mismatch.roads || mismatch.areas || mismatch.soil || mismatch.surfaces);
+  const warningRu = changed ? BATTLE_TERRAIN_CHANGED_WARNING_RU : null;
   return {
     loaded,
     mismatch,
     fallback,
     warningRu,
-    fallbackLabelRu: fallback.relief || fallback.roads ? BATTLE_TERRAIN_FALLBACK_LABEL_RU : null,
+    fallbackLabelRu: fallback.relief || fallback.roads || fallback.areas || fallback.soil ? BATTLE_TERRAIN_FALLBACK_LABEL_RU : null,
   };
 }
 
@@ -579,12 +667,23 @@ function resolveByteCaps(byteCap) {
     return { dem: Math.floor(byteCap), roads: Math.floor(byteCap) };
   }
   if (byteCap && typeof byteCap === "object") {
+    const pick = (v, d) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : d);
     return {
-      dem: Number.isFinite(byteCap.dem) && byteCap.dem > 0 ? Math.floor(byteCap.dem) : DEFAULT_DEM_BYTE_CAP,
-      roads: Number.isFinite(byteCap.roads) && byteCap.roads > 0 ? Math.floor(byteCap.roads) : DEFAULT_ROADS_BYTE_CAP,
+      dem: pick(byteCap.dem, DEFAULT_DEM_BYTE_CAP),
+      roads: pick(byteCap.roads, DEFAULT_ROADS_BYTE_CAP),
+      areas: pick(byteCap.areas, DEFAULT_AREAS_BYTE_CAP),
+      landcover: pick(byteCap.landcover, DEFAULT_LANDCOVER_BYTE_CAP),
+      soil: pick(byteCap.soil, DEFAULT_SOIL_BYTE_CAP),
     };
   }
-  return { dem: DEFAULT_DEM_BYTE_CAP, roads: DEFAULT_ROADS_BYTE_CAP };
+  if (typeof byteCap === "number" && Number.isFinite(byteCap) && byteCap > 0) {
+    const v = Math.floor(byteCap);
+    return { dem: v, roads: v, areas: v, landcover: v, soil: v };
+  }
+  return {
+    dem: DEFAULT_DEM_BYTE_CAP, roads: DEFAULT_ROADS_BYTE_CAP, areas: DEFAULT_AREAS_BYTE_CAP,
+    landcover: DEFAULT_LANDCOVER_BYTE_CAP, soil: DEFAULT_SOIL_BYTE_CAP,
+  };
 }
 
 /**
@@ -598,6 +697,8 @@ export async function loadBattleTerrain(request, options = {}) {
   const rows = Math.max(1, Math.round(Number(request.rows) || 2));
   const resolutionM = Math.max(1, Math.round(Number(request.resolutionM) || 180));
   const normReq = { ...request, bbox, cols, rows, resolutionM };
+  const cols_ = cols;
+  const rows_ = rows;
 
   const {
     fetchImpl = globalThis.fetch,
@@ -609,6 +710,10 @@ export async function loadBattleTerrain(request, options = {}) {
     demProviderVersion: demProviderVersionOpt,
     demEndpoint = null,
     roadAreaFetcher = customRoadAreaFetcher,
+    areaFetcher = customAreaFetcher,
+    landCoverFetcher = customLandCoverFetcher,
+    soilFetcher = customSoilFetcher,
+    areas: areasEnabled = true,
     overpassUrl = DEFAULT_OVERPASS_URL,
     throwOnByteCap = false,
   } = options;
@@ -714,6 +819,8 @@ export async function loadBattleTerrain(request, options = {}) {
 
   // ---------- 2. Слой дорожной сети ----------
   let roadsResult = null;
+  let overpassPayload = null;
+  let overpassIncludedAreas = false;
   const roadTags = normReq.roads?.tags || DEFAULT_ROAD_TAGS;
   const roadHighways = normReq.roads?.highways || [];
   if (offline) {
@@ -730,18 +837,26 @@ export async function loadBattleTerrain(request, options = {}) {
   } else {
     try {
       const fetcher = typeof roadAreaFetcher === "function" ? roadAreaFetcher : defaultOverpassRoadFetcher;
+      // Полигоны областей добавляются в тот же POST, только если основной растровый источник отключён.
+      const includeAreas = Boolean(areasEnabled) && landCoverFetcher === false && typeof areaFetcher !== "function";
       const fetched = await fetcher(normReq, {
         fetchImpl,
         signal,
-        byteCap: caps.roads,
+        byteCap: includeAreas ? caps.roads + caps.areas : caps.roads,
         overpassUrl,
-        fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: caps.roads, signal, layer: "roads" }),
+        includeAreas,
+        fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, {
+          fetchImpl, byteCap: includeAreas ? caps.roads + caps.areas : caps.roads, signal, layer: "roads",
+        }),
       });
       const rawPayload = fetched && typeof fetched === "object" && "payload" in fetched ? fetched.payload : fetched;
       const bytesFetched = Number(fetched?.bytesFetched) || 0;
-      const stripped = stripOsmRoadPayloadTags(rawPayload, roadTags);
-      const converted = buildSandboxRoadSegments(stripped, normReq);
-      const roadSegments = normalizeRoadSegmentsPrecision(converted);
+      overpassPayload = rawPayload;
+      overpassIncludedAreas = includeAreas || typeof areaFetcher !== "function" && payloadHasAreas(rawPayload);
+      const stripped = stripOsmRoadPayloadTags(rawPayload, [...new Set([...roadTags, ...AREAS.ROAD_EXTRA_TAGS])]);
+      const surfaced = AREAS.applyRoadSurfaceTags(stripped);
+      const converted = buildSandboxRoadSegments(surfaced.payload, normReq);
+      const roadSegments = AREAS.refineRoadSegmentSurfaces(normalizeRoadSegmentsPrecision(converted), surfaced.index);
       roadsResult = {
         source: "online_network",
         providerId: "osm",
@@ -765,6 +880,143 @@ export async function loadBattleTerrain(request, options = {}) {
         bytesFetched: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? err.receivedBytes : 0,
         roadSegments: [],
       };
+    }
+  }
+
+  // ---------- 3. Слой лесов и застройки ----------
+  // Основной источник — растр земного покрова; запасной — полигоны Overpass; откат — пустой слой
+  // (+ локальные зоны Гостомеля, если район боя их пересекает).
+  const simplifyM = Number(normReq.areas?.simplifyM) > 0 ? Number(normReq.areas.simplifyM) : AREAS.AREAS_SIMPLIFY_M;
+  const localHostomel = AREAS.bboxOverlapsHostomel(bbox);
+  const reasonOf = (err) => ((err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"));
+  let areasResult;
+  if (!areasEnabled) {
+    areasResult = { source: "empty_areas", method: "disabled", fallback: false, fallbackReason: "disabled", zones: [], coverGrid: null, bytesFetched: 0 };
+  } else if (offline) {
+    areasResult = { source: "empty_areas", method: "none", fallback: true, fallbackReason: "offline", zones: [], coverGrid: null, bytesFetched: 0 };
+  } else {
+    areasResult = null;
+    let rasterReason = null;
+    if (landCoverFetcher !== false) {
+      try {
+        const fn = typeof landCoverFetcher === "function" ? landCoverFetcher : AREAS.fetchLandCoverCrop;
+        const got = await fn(normReq, {
+          fetchImpl, signal, byteCap: caps.landcover,
+          fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: caps.landcover, signal, layer: "landcover" }),
+        });
+        let cols = cols_;
+        let rows = rows_;
+        let values;
+        if (got && got.values) {
+          cols = got.cols ?? cols; rows = got.rows ?? rows;
+          values = Array.from(got.values, (v) => Number(v));
+        } else if (got && (got instanceof Uint8Array || got instanceof ArrayBuffer || ArrayBuffer.isView(got))) {
+          const raster = await AREAS.decodeClassTiff(got);
+          values = AREAS.rasterToRequestGrid(raster, cols, rows);
+        } else {
+          throw new Error("Пустой ответ растра земного покрова");
+        }
+        if (values.length !== cols * rows) throw new RangeError("Размер растра земного покрова не совпадает с сеткой");
+        const bytesFetched = Number(got?.bytesFetched) || 0;
+        if (bytesFetched > caps.landcover) throw new ByteCapExceededError(caps.landcover, bytesFetched, "landcover");
+        const zones = AREAS.coverGridToZones(values, cols, rows, bbox);
+        areasResult = {
+          source: "online_network", method: "landcover_raster", fallback: false, fallbackReason: null,
+          providerId: AREAS.LANDCOVER_PROVIDER_ID, providerVersion: AREAS.LANDCOVER_PROVIDER_VERSION,
+          zones, coverGrid: { cols, rows, bbox, values }, bytesFetched,
+        };
+      } catch (err) {
+        if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
+        rasterReason = reasonOf(err);
+      }
+    } else {
+      rasterReason = "disabled";
+    }
+    if (!areasResult) {
+      try {
+        let payload = null;
+        let bytesFetched = 0;
+        if (typeof areaFetcher === "function") {
+          const got = await areaFetcher(normReq, {
+            fetchImpl, signal, byteCap: caps.areas, overpassUrl,
+            fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: caps.areas, signal, layer: "areas" }),
+          });
+          payload = got && typeof got === "object" && "payload" in got ? got.payload : got;
+          bytesFetched = Number(got?.bytesFetched) || 0;
+          if (bytesFetched > caps.areas) throw new ByteCapExceededError(caps.areas, bytesFetched, "areas");
+        } else if (overpassIncludedAreas && overpassPayload) {
+          payload = overpassPayload;
+        } else if (roadsResult.source === "online_network" || overpassPayload) {
+          // Дороги уже загружены отдельным запросом без областей — нужен запрос с областями.
+          const got = await defaultOverpassRoadFetcher(normReq, {
+            fetchImpl, signal, byteCap: caps.roads + caps.areas, overpassUrl, includeAreas: true,
+          });
+          payload = got.payload;
+          bytesFetched = got.bytesFetched;
+        } else {
+          throw new Error("Запрос областей недоступен: " + (roadsResult.fallbackReason || "нет данных"));
+        }
+        if (!payload) throw new Error("Пустой ответ областей");
+        const zones = AREAS.buildAreaZonesFromOsm(payload, normReq, { simplifyM });
+        areasResult = {
+          source: "online_network", method: "osm_areas", fallback: false, fallbackReason: null,
+          rasterFallbackReason: rasterReason,
+          providerId: "osm", providerVersion: "overpass",
+          zones, coverGrid: null, bytesFetched,
+        };
+      } catch (err) {
+        if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
+        areasResult = {
+          source: "empty_areas", method: "none", fallback: true,
+          fallbackReason: offline ? "offline" : reasonOf(err), rasterFallbackReason: rasterReason,
+          errorMessage: err?.message || String(err), zones: [], coverGrid: null, bytesFetched: 0,
+        };
+      }
+    }
+  }
+  areasResult.simplifyM = simplifyM;
+  areasResult.localHostomel = localHostomel && areasResult.fallback === true;
+  areasResult.forests = areasResult.zones.filter((z) => z.kind === "forest" || z.kind === "treeline");
+  areasResult.buildings = areasResult.zones.filter((z) => z.kind === "building");
+  areasResult.count = areasResult.zones.length;
+  areasResult.labelRu = areasResult.source === "online_network"
+    ? (areasResult.count ? BATTLE_AREAS_LABELS_RU.areas.loaded(areasResult.count) : BATTLE_AREAS_LABELS_RU.areas.empty)
+    : areasResult.localHostomel ? BATTLE_AREAS_LABELS_RU.areas.local
+      : areasResult.fallbackReason === "offline" ? BATTLE_AREAS_LABELS_RU.areas.offline
+        : areasResult.fallbackReason === "disabled" ? BATTLE_AREAS_LABELS_RU.areas.empty : BATTLE_AREAS_LABELS_RU.areas.failed;
+
+  // ---------- 4. Слой почв ----------
+  let soilResult;
+  if (offline) {
+    soilResult = { source: "local_theater_soil", fallbackReason: "offline", grid: null, bytesFetched: 0, labelRu: BATTLE_AREAS_LABELS_RU.soil.offline };
+  } else {
+    try {
+      const fn = typeof soilFetcher === "function" ? soilFetcher : AREAS.fetchSoilCrop;
+      const got = await fn(normReq, {
+        fetchImpl, signal, byteCap: caps.soil,
+        fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: caps.soil, signal, layer: "soil" }),
+      });
+      let values;
+      let cols = cols_;
+      let rows = rows_;
+      if (got && got.values) {
+        cols = got.cols ?? cols; rows = got.rows ?? rows;
+        values = Array.from(got.values, (v) => Number(v));
+      } else if (got && (got instanceof Uint8Array || got instanceof ArrayBuffer || ArrayBuffer.isView(got))) {
+        values = AREAS.rasterToRequestGrid(await AREAS.decodeClassTiff(got), cols, rows);
+      } else {
+        throw new Error("Пустой ответ растра почв");
+      }
+      if (values.length !== cols * rows) throw new RangeError("Размер растра почв не совпадает с сеткой");
+      const bytesFetched = Number(got?.bytesFetched) || 0;
+      if (bytesFetched > caps.soil) throw new ByteCapExceededError(caps.soil, bytesFetched, "soil");
+      soilResult = {
+        source: "online_network", providerId: AREAS.SOIL_PROVIDER_ID, providerVersion: AREAS.SOIL_PROVIDER_VERSION,
+        fallbackReason: null, grid: { cols, rows, bbox, values }, bytesFetched, labelRu: BATTLE_AREAS_LABELS_RU.soil.online,
+      };
+    } catch (err) {
+      if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
+      soilResult = { source: "local_theater_soil", fallbackReason: reasonOf(err), errorMessage: err?.message || String(err), grid: null, bytesFetched: 0, labelRu: BATTLE_AREAS_LABELS_RU.soil.local };
     }
   }
 
@@ -804,12 +1056,27 @@ export async function loadBattleTerrain(request, options = {}) {
         classes: (normReq.roads?.highways || []).map(String),
         tags: [...roadTags].map(String),
       },
+      areas: { simplifyM },
       overpassUrl,
       demEndpoint: typeof demEndpoint === "string" ? demEndpoint : null,
     },
     relief: reliefResult,
     roads: roadsResult,
+    areas: areasResult,
+    soil: soilResult,
+    labelsRu: {
+      areas: areasResult.labelRu,
+      soil: soilResult.labelRu,
+      surfaces: roadsResult.source === "online_network"
+        ? BATTLE_AREAS_LABELS_RU.surfaces.online(roadsResult.roadSegments.length)
+        : BATTLE_AREAS_LABELS_RU.surfaces.empty,
+    },
   };
+}
+
+function payloadHasAreas(payload) {
+  const list = Array.isArray(payload) ? payload : Array.isArray(payload?.elements) ? payload.elements : [];
+  return list.some((el) => el && el.tags && (el.tags.landuse !== undefined || el.tags.natural === "wood" || el.tags.place !== undefined) && !el.tags.highway);
 }
 
 // ------------------------------------------------------------------ синхронная среда боя createBattleTerrainEnv
@@ -908,7 +1175,128 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     return demCacheId;
   }
 
-  return {
+  // ---------- леса и застройка ----------
+  // Онлайн-зоны; при откате слоя и пересечении с Гостомелем — локальные нарисованные зоны.
+  const areasLoaded = loaded?.areas ?? null;
+  const useLocal = Boolean(areasLoaded?.localHostomel) && options.localHostomelZones !== false;
+  const onlineZones = Array.isArray(areasLoaded?.zones) ? areasLoaded.zones : [];
+  const areaZones = [...(useLocal ? AREAS.hostomelLocalAreaZones(HOSTOMEL_TERRAIN_ZONES) : []), ...onlineZones].map((z) => ({ ...z }));
+  const forests = areaZones.filter((z) => z.kind === "forest" || z.kind === "treeline");
+  const buildings = areaZones.filter((z) => z.kind === "building");
+
+  // ---------- единая поячеечная выборка: покров + почва ----------
+  const coverGrid = areasLoaded?.coverGrid ?? null;
+  const soilGrid = loaded?.soil?.grid ?? null;
+  function cellIndex(grid, lat, lon) {
+    const b = grid.bbox;
+    const u = grid.cols > 1 ? Math.round(((lon - b.lonMin) / (b.lonMax - b.lonMin)) * (grid.cols - 1)) : 0;
+    const v = grid.rows > 1 ? Math.round(((lat - b.latMin) / (b.latMax - b.latMin)) * (grid.rows - 1)) : 0;
+    const c = Math.min(grid.cols - 1, Math.max(0, u));
+    const r = Math.min(grid.rows - 1, Math.max(0, v));
+    return r * grid.cols + c;
+  }
+  function inBbox(b, lat, lon) { return lat >= b.latMin && lat <= b.latMax && lon >= b.lonMin && lon <= b.lonMax; }
+
+  function pointInZone(lat, lon, z) {
+    const poly = z.polygon;
+    if (!poly || poly.length < 3) return false;
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[i];
+      const b = poly[j];
+      if ((a.lat > lat) !== (b.lat > lat) && lon < ((b.lon - a.lon) * (lat - a.lat)) / (b.lat - a.lat) + a.lon) inside = !inside;
+    }
+    return inside;
+  }
+
+  /** Класс земного покрова в точке: forest | building | open. */
+  function landCoverAt(lat, lon) {
+    if (coverGrid && inBbox(coverGrid.bbox, lat, lon)) {
+      const v = coverGrid.values[cellIndex(coverGrid, lat, lon)];
+      if (AREAS.isForestClass(v)) return "forest";
+      if (AREAS.isBuiltupClass(v)) return "building";
+      return "open";
+    }
+    for (const z of buildings) if (pointInZone(lat, lon, z)) return "building";
+    for (const z of forests) if (pointInZone(lat, lon, z)) return "forest";
+    return "open";
+  }
+
+  function roadSurfaceNear(lat, lon) {
+    const mLat = 111320;
+    const mLon = 111320 * Math.cos(lat * Math.PI / 180);
+    for (const seg of roadSegments) {
+      const half = (Number(seg.widthM) > 0 ? Number(seg.widthM) : 5) / 2 + 1;
+      const pts = seg.points;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const ax = (pts[i].lon - lon) * mLon, ay = (pts[i].lat - lat) * mLat;
+        const bx = (pts[i + 1].lon - lon) * mLon, by = (pts[i + 1].lat - lat) * mLat;
+        const dx = bx - ax, dy = by - ay;
+        const l2 = dx * dx + dy * dy;
+        let t = l2 > 0 ? -(ax * dx + ay * dy) / l2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        if (Math.hypot(ax + dx * t, ay + dy * t) <= half) return seg.surface;
+      }
+    }
+    return null;
+  }
+
+  const LANDCOVER_SPEED = Object.freeze({
+    forest: { infantry: 0.65, wheeled: 0.24, tracked: 0.41 },
+    building: { infantry: 0.74, wheeled: 0.8, tracked: 0.65 },
+  });
+
+  /**
+   * Единая выборка для стоимости движения.
+   * groundLookup(point, opts?) → { lat, lon, landCover, surface, roadSurface, soilClass, soilSource, trafficability }
+   * trafficability — таблица сезон × класс подвижности, почва × множитель покрова.
+   */
+  function groundLookup(point, opts = {}) {
+    const ll = typeof point === "number" && typeof opts === "number"
+      ? utmToLatLon(defaultZone, defaultHemisphere, point, opts)
+      : AREAS.pointToLatLon(point, defaultZone, defaultHemisphere);
+    if (!ll) return null;
+    const { lat, lon } = ll;
+    const landCover = landCoverAt(lat, lon);
+    const roadSurface = roadSurfaceNear(lat, lon);
+    let soil = null;
+    let soilSource = "local_theater_soil";
+    if (soilGrid && inBbox(soilGrid.bbox, lat, lon)) {
+      const cls = AREAS.soilClassForWrb(soilGrid.values[cellIndex(soilGrid, lat, lon)]);
+      if (cls) { soil = AREAS.soilRecordForClass(cls); soilSource = "online_network"; }
+    }
+    if (!soil) {
+      const lite = AREAS.getSoilLiteAtLatLon(lat, lon);
+      soil = { soilClass: lite.soilClass, trafficability: lite.trafficability };
+    }
+    const mult = !roadSurface && LANDCOVER_SPEED[landCover] ? LANDCOVER_SPEED[landCover] : null;
+    const trafficability = {};
+    for (const season of ["dry", "wet_rasputitsa", "frozen"]) {
+      const src = soil.trafficability?.[season] ?? {};
+      trafficability[season] = {};
+      for (const k of ["infantry", "wheeled", "tracked"]) {
+        const base = typeof src[k] === "number" ? src[k] : 1;
+        trafficability[season][k] = Math.round(base * (mult ? mult[k] : 1) * 1000) / 1000;
+      }
+    }
+    const surface = roadSurface ?? (landCover === "forest" ? "forest" : landCover === "building" ? "urban_light" : "open_field");
+    return { lat, lon, landCover, surface, roadSurface, soilClass: soil.soilClass, soilSource, trafficability };
+  }
+
+  /** Для maneuver_modes: env.soilAt → объект с trafficability (почва × покров). */
+  function soilAt(lat, lon) {
+    const g = groundLookup({ lat, lon });
+    if (!g) return null;
+    return { soilClass: g.soilClass, trafficability: g.trafficability, landCover: g.landCover, source: g.soilSource };
+  }
+
+  /** Для maneuver_modes: env.surfaceAt → класс покрытия (дорога, иначе лес / urban_light / open_field). */
+  function surfaceAt(lat, lon) {
+    const g = groundLookup({ lat, lon });
+    return g ? g.surface : null;
+  }
+
+  const env = {
     elevationAt,
     terrain: { elevationAt },
     terrainBetween,
@@ -921,12 +1309,48 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     sources: {
       relief: loaded?.relief?.source ?? "local_terrain_dem",
       roads: loaded?.roads?.source ?? "empty_roads",
+      areas: areasLoaded?.source ?? "empty_areas",
+      soil: loaded?.soil?.source ?? "local_theater_soil",
     },
     labelsRu: {
       relief: loaded?.relief?.labelRu ?? BATTLE_TERRAIN_LABELS_RU.relief.local_terrain_dem,
       roads: loaded?.roads?.labelRu ?? BATTLE_TERRAIN_LABELS_RU.roads.empty_roads,
+      areas: areasLoaded?.labelRu ?? BATTLE_AREAS_LABELS_RU.areas.offline,
+      soil: loaded?.soil?.labelRu ?? BATTLE_AREAS_LABELS_RU.soil.local,
+      surfaces: loaded?.labelsRu?.surfaces ?? BATTLE_AREAS_LABELS_RU.surfaces.empty,
     },
+    areasMethod: areasLoaded?.method ?? "none",
+    zones: areaZones,
+    forests,
+    buildings,
+    coverAreas: [...forests].map((z) => ({ id: z.id, polygon: z.polygon, cover: "forest" })),
+    obstacles: [
+      ...buildings.map((z) => ({ id: z.id, type: "urban", polygon: z.polygon, heightM: z.heightM ?? 8 })),
+      ...forests.map((z) => ({ id: z.id, type: "forest", polygon: z.polygon, heightM: z.heightM ?? 15, density: z.density ?? 1 })),
+    ],
     invalidateLosCache,
     getDemCacheId: () => demCacheId,
   };
+  env.coverZones = env.coverAreas;
+  env.scene = { buildings, forests };
+  env.groundLookup = groundLookup;
+  // Почвы/покров подключаются к стоимости движения только если есть данные слоя;
+  // без них env не задаёт soilAt/surfaceAt и поведение прежнее.
+  if (soilGrid || coverGrid || areaZones.length) {
+    env.soilAt = soilAt;
+    env.surfaceAt = surfaceAt;
+  }
+  if (areaZones.length) {
+    const internal = areaZones.map((z) => {
+      const poly = z.polygon ? z.polygon.map((q) => ({ e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing })) : null;
+      let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+      for (const q of poly ?? []) {
+        if (q.e < minE) minE = q.e; if (q.e > maxE) maxE = q.e;
+        if (q.n < minN) minN = q.n; if (q.n > maxN) maxN = q.n;
+      }
+      return { ...z, _poly: poly, _line: null, _minE: minE, _maxE: maxE, _minN: minN, _maxN: maxN };
+    });
+    Object.defineProperty(env, "_zones", { value: internal, enumerable: false, writable: true });
+  }
+  return env;
 }
