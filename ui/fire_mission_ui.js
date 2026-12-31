@@ -130,7 +130,12 @@ export function buildFireMissionPanelModel(input = {}) {
     delayTurns: Math.max(0, Math.round(Number(draft.delayTurns) || 0)),
     firstSalvoTurn: isNum(preview?.firstSalvoTurn) ? preview.firstSalvoTurn : null,
     roundsPlanned: isNum(preview?.roundsPlanned) ? preview.roundsPlanned : null,
-    dangerClose: preview?.safety?.dangerClose === true,
+    title: input.title || "Заявка ОВгП",
+    submitLabel: input.submitLabel || "Запросить",
+    dangerClose: preview?.safety?.dangerClose === true || (Array.isArray(preview?.friendlyProximity) && preview.friendlyProximity.length > 0) || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.length > 0),
+    friendlyProximity: Array.isArray(preview?.friendlyProximity) ? preview.friendlyProximity : [],
+    proximityWarnings: Array.isArray(preview?.proximityWarnings) ? preview.proximityWarnings : [],
+    hasHighRiskProximity: (Array.isArray(preview?.friendlyProximity) && preview.friendlyProximity.some((u) => u.level === "high_risk")) || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.some((w) => w.level === "high_risk")),
     fscm,
     fscmZonesRu: fscm.zones.map(zoneLabel).filter(Boolean),
     refused: Boolean(refused),
@@ -147,7 +152,7 @@ export function renderFireMissionPanelHtml(model) {
   const m = model;
   const p = [];
   p.push('<section class="chu-panel chu-fire-mission" data-fm="panel">');
-  p.push('<h3 class="chu-title">Заявка ОВгП' + (m.targetText ? ' <small>' + escapeHtml(m.targetText) + "</small>" : "") + "</h3>");
+  p.push('<h3 class="chu-title">' + escapeHtml(m.title || "Заявка ОВгП") + (m.targetText ? ' <small>' + escapeHtml(m.targetText) + "</small>" : "") + "</h3>");
   p.push('<div class="chu-label">Батарея</div><div class="chu-battery-list" role="radiogroup">');
   if (!m.batteries.length) p.push('<div class="chu-empty">Батарей нет</div>');
   for (const b of m.batteries) {
@@ -171,7 +176,11 @@ export function renderFireMissionPanelHtml(model) {
       + (m.firstSalvoTurn !== null ? "Первый залп: ход " + m.firstSalvoTurn : "")
       + (m.roundsPlanned !== null ? (m.firstSalvoTurn !== null ? " · " : "") + "снарядов: " + m.roundsPlanned : "") + "</div>");
   }
-  if (m.dangerClose) p.push('<div class="chu-msg is-warn" data-fm="dangerClose">Опасно близко к своим подразделениям</div>');
+  if (m.dangerClose) {
+    const dcCls = m.hasHighRiskProximity ? "is-high-risk" : "is-warn";
+    const dcText = (m.proximityWarnings && m.proximityWarnings[0]?.reasonRu) || "Опасно близко к своим подразделениям";
+    p.push('<div class="chu-msg ' + dcCls + '" data-fm="dangerClose" data-fm-dc-level="' + (m.hasHighRiskProximity ? "high_risk" : "warning") + '">' + escapeHtml(dcText) + "</div>");
+  }
   if (m.fscm.kind === "blocked") {
     p.push('<div class="chu-msg is-error" role="alert" data-fm="nfaRefusal">Отказ: ' + escapeHtml(m.fscm.reasonRu)
       + (m.fscmZonesRu.length ? " (" + escapeHtml(m.fscmZonesRu.join(", ")) + ")" : "") + "</div>");
@@ -183,7 +192,7 @@ export function renderFireMissionPanelHtml(model) {
   if (m.message) p.push('<div class="chu-msg" role="status" data-fm="message">' + escapeHtml(m.message) + "</div>");
   p.push('<div class="chu-actions">');
   if (m.needsClearance && m.batteryAvailable) p.push('<button type="button" class="chu-btn chu-primary" data-fm-action="confirmClearance">Согласовать и запросить</button>');
-  p.push('<button type="button" class="chu-btn chu-primary" data-fm-action="submit"' + (m.canSubmit ? "" : " disabled") + ">Запросить</button>");
+  p.push('<button type="button" class="chu-btn chu-primary" data-fm-action="submit"' + (m.canSubmit ? "" : " disabled") + ">" + escapeHtml(m.submitLabel || "Запросить") + "</button>");
   p.push('<button type="button" class="chu-btn" data-fm-action="cancel">Отмена</button>');
   p.push("</div></section>");
   return p.join("");
@@ -209,7 +218,7 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   };
 
   function currentModel() {
-    return buildFireMissionPanelModel({ batteries: st.batteries, draft: st.draft, preview: st.preview, submitResult: st.submitResult, target: st.target, targetText: options.targetText, message: st.message });
+    return buildFireMissionPanelModel({ batteries: st.batteries, draft: st.draft, preview: st.preview, submitResult: st.submitResult, target: st.target, targetText: options.targetText, title: options.title, submitLabel: options.submitLabel, message: st.message });
   }
 
   function request(extra = {}) {
@@ -276,19 +285,26 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
       return { ok: false, reason: st.message, refused: true };
     }
     if (withClearance) st.draft.clearance = { ...(st.draft.clearance || {}), approved: true };
-    const res = callSafe(deps.submitFireMission, stateOf(), request());
-    st.submitResult = res;
-    const f = classifyFscm(res?.fscm);
-    if (res && res.ok) {
-      st.message = "Заявка ОВгП принята";
-      st.draft.clearance = undefined;
+    const executeSubmit = (extraReq = {}) => {
+      const res = callSafe(deps.submitFireMission, stateOf(), request(extraReq));
+      st.submitResult = res;
+      const f = classifyFscm(res?.fscm);
+      if (res && res.ok) {
+        st.message = options.chainMode ? "Звено добавлено в цепочку" : "Заявка ОВгП принята";
+        st.draft.clearance = undefined;
+      }
+      else if (f.kind === "clearance") st.message = "";
+      else st.message = reasonsOf(res)[0] || (f.kind === "blocked" ? f.reasonRu : "Заявка отклонена");
+      if (res && res.ok) options.onSubmitted?.(res, request(extraReq), st.preview);
+      refreshBatteries();
+      render();
+      return res;
+    };
+    if (typeof options.onSubmitIntercept === "function") {
+      const intercepted = options.onSubmitIntercept(request(), st.preview, executeSubmit);
+      if (intercepted === true) return { ok: false, pendingConfirmation: true };
     }
-    else if (f.kind === "clearance") st.message = "";
-    else st.message = reasonsOf(res)[0] || (f.kind === "blocked" ? f.reasonRu : "Заявка отклонена");
-    if (res && res.ok) options.onSubmitted?.(res);
-    refreshBatteries();
-    render();
-    return res;
+    return executeSubmit();
   }
 
   function onClick(ev) {
@@ -316,6 +332,7 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
     submit,
     getDraft: () => ({ ...st.draft }),
     getRequest: () => request(),
+    getPreview: () => st.preview,
     destroy() { container.removeEventListener?.("click", onClick); },
   };
 }

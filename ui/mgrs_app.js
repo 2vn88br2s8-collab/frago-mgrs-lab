@@ -83,6 +83,10 @@ import {
   isBattleTerrainPending,
   attachBattleWeather,
   isBattleWeatherPending,
+  setSideDoctrine,
+  setUnitDoctrine,
+  clearUnitDoctrine,
+  getEffectiveUnitDoctrine,
 } from "../src/turn_engine.js";
 import {
   MANEUVER_MODE_LIST,
@@ -129,7 +133,19 @@ import {
   addBattery,
   requestFireMission,
   advanceFireSupportTurn,
+  FIRE_SUPPORT_ASSETS,
 } from "../src/fire_support.js";
+import {
+  listFireSupportBatteries,
+  previewFireMission,
+  submitFireMission,
+  planFireZone,
+  triggerFireZone,
+  cancelFireZone,
+} from "../src/fire_mission_api.js";
+import { mountSideDoctrineSection, mountUnitDoctrineSection } from "./doctrine_ui.js";
+import { mountFireMissionPanel, mountFireZoneSection } from "./fire_mission_ui.js";
+import { createDangerCloseModal } from "./danger_close_modal.js";
 import {
   createEngineeringState,
   startDigging,
@@ -973,6 +989,156 @@ export function initMgrsHud() {
     return callArtilleryStrike(unitId, targetPos, { ammoType: "smoke", task: "smoke", smokeDurationTurns: 3 });
   }
 
+  // ---- Нижний лист «Заявка ОВгП» и модальное окно «Опасно близко» ----
+  const dangerCloseModal = createDangerCloseModal(document);
+  const fmSheetBackdrop = document.createElement("div");
+  fmSheetBackdrop.className = "fm-sheet-backdrop";
+  fmSheetBackdrop.id = "ttFireMissionSheet";
+  fmSheetBackdrop.hidden = true;
+  fmSheetBackdrop.innerHTML = '<div class="fm-sheet" role="dialog" aria-modal="true" aria-label="Заявка ОВгП"><div class="fm-sheet-handle" aria-hidden="true"></div><div class="fm-sheet-body" data-fm-sheet-body></div></div>';
+  document.body.appendChild(fmSheetBackdrop);
+  let activeFmCtrl = null;
+  let unitDoctrineExpanded = false;
+
+  function closeFireMissionSheet() {
+    if (activeFmCtrl) {
+      try { activeFmCtrl.destroy(); } catch {}
+      activeFmCtrl = null;
+    }
+    const body = fmSheetBackdrop.querySelector("[data-fm-sheet-body]");
+    if (body) body.innerHTML = "";
+    fmSheetBackdrop.hidden = true;
+    dangerCloseModal.close(false);
+  }
+  fmSheetBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === fmSheetBackdrop) closeFireMissionSheet();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !fmSheetBackdrop.hidden && !dangerCloseModal.isOpen()) closeFireMissionSheet();
+  });
+
+  function openFireMissionSheet(unitId, targetPos, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit || !checkControllable(unit)) return null;
+    if (!checkCommsForOrder(unit).ok) return null;
+    closeFireMissionSheet();
+    const isSmoke = opts.ammoType === "smoke";
+    const isChain = opts.queued === true;
+    const target = {
+      lat: Number(targetPos?.lat),
+      lon: Number(targetPos?.lon),
+      mgrs: targetPos?.mgrs || latLonToMgrs(targetPos?.lat ?? 0, targetPos?.lon ?? 0, 1),
+    };
+    const title = isChain
+      ? (isSmoke ? "Следующий приказ · Дым" : "Следующий приказ · ОВгП")
+      : (isSmoke ? "Заявка ОВгП · дым" : "Заявка ОВгП");
+    const submitLabel = isChain ? "В цепочку" : "Запросить";
+    const body = fmSheetBackdrop.querySelector("[data-fm-sheet-body]");
+    const side = unit.side || state.playerSide || "zsu";
+
+    const submitViaApi = (st, req) => {
+      if (isChain) {
+        const FM_TASK_RU = { suppress: "подавление", neutralize: "поражение", destroy: "уничтожение", harass: "беспокоящий" };
+        const payload = {
+          type: isSmoke ? "smoke" : "fire_support",
+          target: req.target,
+          batteryId: req.batteryId,
+          ammoType: isSmoke ? "smoke" : (req.ammoType || "he"),
+          fireMode: req.fireMode || "unplanned",
+          task: req.task || "suppress",
+          delayTurns: req.delayTurns || 0,
+        };
+        if (req.clearance) payload.clearance = { ...req.clearance };
+        const labelRu = isSmoke ? "Дымовая завеса" : ("ОВгП · " + (FM_TASK_RU[payload.task] || "подавление"));
+        const enq = enqueueChainedOrder(state, unit.id, payload, { labelRu });
+        if (enq && enq.ok) invalidateQueuedRoutesCache(unit.id);
+        return enq;
+      }
+      return submitFireMission(st, req);
+    };
+
+    activeFmCtrl = mountFireMissionPanel(body, {
+      getState: () => state,
+      listFireSupportBatteries,
+      previewFireMission,
+      submitFireMission: submitViaApi,
+    }, {
+      side,
+      requesterUnitId: unit.id,
+      target,
+      targetText: target.mgrs,
+      title,
+      submitLabel,
+      chainMode: isChain,
+      draft: { ammoType: isSmoke ? "smoke" : "he", ...(opts.draft || {}) },
+      onSubmitIntercept(req, preview, proceed) {
+        const hasProximity = !!(
+          (Array.isArray(preview?.friendlyProximity) && preview.friendlyProximity.length > 0)
+          || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.length > 0)
+          || preview?.safety?.dangerClose === true
+          || preview?.needsConfirmation === true
+        );
+        if (isChain) {
+          if (hasProximity) {
+            proceed({ clearance: { ...(req.clearance || {}), dangerCloseApproved: true } });
+            return true;
+          }
+          return false;
+        }
+        if (hasProximity && req.clearance?.dangerCloseApproved !== true) {
+          const bty = (state.fireSupport?.batteries || []).find((b) => b && (b.id === req.batteryId || b.batteryId === req.batteryId));
+          dangerCloseModal.open({
+            preview,
+            state,
+            batteryAssetId: bty?.assetId || null,
+            ammoType: req.ammoType,
+            onConfirm() {
+              proceed({ clearance: { ...(req.clearance || {}), dangerCloseApproved: true } });
+            },
+          });
+          return true;
+        }
+        return false;
+      },
+      onSubmitted(res, req) {
+        if (isChain) {
+          addLog("приказ", unit.name + ": следующий приказ в цепочке — " + (res.entry?.labelRu || title) + " (" + target.mgrs + ").");
+          showFlash("Звено ОВгП добавлено в цепочку");
+          closeFireMissionSheet();
+          syncActiveRouteForUnit(selectedUnit());
+          renderAll();
+          return;
+        }
+        const bty = (state.fireSupport?.batteries || []).find((b) => b && (b.id === req?.batteryId || b.batteryId === req?.batteryId));
+        const btyPos = bty?.position || { lat: 50.565, lon: 30.16 };
+        const caliberMm = (bty?.assetId && FIRE_SUPPORT_ASSETS?.[bty.assetId]?.caliberMm) || 120;
+        const cbr = trackArtilleryShot(state.sensorFusion, {
+          turn: state.turn,
+          shooterSide: side,
+          shooterUnitId: bty?.id || req?.batteryId || "zsu_bty_1",
+          shooterPos: btyPos,
+          caliberMm,
+          targetPos: target,
+        });
+        const eta = res.mission ? Math.max(0, (res.mission.impactTurn ?? res.mission.firstSalvoTurn ?? state.turn) - state.turn) : 0;
+        const kindLabel = req?.ammoType === "smoke" ? "дымовая завеса" : "артналёт";
+        addLog("огн.подд.", unit.name + ": " + kindLabel + " по " + target.mgrs + " (" + (bty?.nameRu || req?.batteryId || "батарея") + ", разрыв через " + eta + " ход.)");
+        if (cbr && cbr.detected) addLog("КБР", "Контрбатарейная РЛС засекла залп (CEP " + Math.round(cbr.cepM) + " м).");
+        addCausalEvent("fire_mission", (req?.ammoType === "smoke" ? "Дымы по " : "ОВгП по ") + target.mgrs, {
+          turn: state.turn, unitId: unit.id, targetMgrs: target.mgrs, batteryId: req?.batteryId,
+        });
+        showFlash((req?.ammoType === "smoke" ? "Дымовая завеса по " : "ОВгП по ") + target.mgrs);
+        closeFireMissionSheet();
+        renderAll();
+      },
+      onCancel() {
+        closeFireMissionSheet();
+      },
+    });
+    fmSheetBackdrop.hidden = false;
+    return activeFmCtrl;
+  }
+
   // «Мины» в радиальном меню: панель инженерных заграждений отделения, режим «сразу».
   // Общий запуск заграждения для панели и для orderEngineering.
   function applySquadObstacle(live, request) {
@@ -1796,6 +1962,14 @@ export function initMgrsHud() {
       renderAll();
       return;
     }
+    if (spec.kind === "fire_support" || spec.kind === "smoke") {
+      selectUnit(unit.id);
+      toggleSheetExpanded(false);
+      state.pendingAction = { type: spec.kind === "smoke" ? "smoke" : "artillery", queued: true, unitId: unit.id };
+      setPrompt("Следующий приказ: " + (unit.shortName || unit.name) + " — " + (spec.kind === "smoke" ? "Дымы: выберите точку завесы на карте" : "ОВгП: выберите точку на карте"));
+      renderAll();
+      return;
+    }
     const res = enqueueChainAction(state, unit.id, actionId, {});
     if (res.ok) {
       addLog("приказ", unit.name + ": следующий приказ в цепочке — " + (res.entry?.labelRu || spec.labelRu) + ".");
@@ -1988,6 +2162,7 @@ export function initMgrsHud() {
       const small = document.createElement("small");
       const parts = [];
       if (it.endMgrs) parts.push(it.endMgrs);
+      if (it.metaRu) parts.push(it.metaRu);
       if (Number.isFinite(it.etaMinutes)) parts.push("ETA ≈ " + Math.round(it.etaMinutes) + " мин" + (Number.isFinite(it.etaTurns) ? " (" + it.etaTurns + " ход.)" : ""));
       small.textContent = parts.join(" · ");
       txt.appendChild(strong);
@@ -2172,6 +2347,31 @@ export function initMgrsHud() {
       [...left.children].forEach((ch) => {
         if (ch.matches("h4, .mgrs-meta-line:not(.mgrs-cls-summary), .mgrs-fort-cover-row, .mgrs-eng-status, .eng-stock-card, .mgrs-ue-box, .mgrs-enemy-readonly")) pState.appendChild(ch);
       });
+    }
+    if (unit) {
+      const docDetails = document.createElement("details");
+      docDetails.className = "chu-unit-doctrine";
+      docDetails.setAttribute("data-ux", "unitDoctrine");
+      if (unitDoctrineExpanded) docDetails.open = true;
+      docDetails.innerHTML = '<summary class="chu-unit-doctrine-summary">Доктрина отряда</summary><div data-ux="unitDoctrineBody"></div>';
+      const docBody = docDetails.querySelector('[data-ux="unitDoctrineBody"]');
+      let mountedUnitDoc = false;
+      const ensureUnitDoc = () => {
+        if (mountedUnitDoc || !docBody) return;
+        mountedUnitDoc = true;
+        mountUnitDoctrineSection(docBody, {
+          getState: () => state,
+          getEffectiveUnitDoctrine,
+          setUnitDoctrine: (st, uid, patch) => { const r = setUnitDoctrine(st, uid, patch); renderAll(); return r; },
+          clearUnitDoctrine: (st, uid) => { const r = clearUnitDoctrine(st, uid); renderAll(); return r; },
+        }, { unitId: unit.id, readOnly: !checkControllable(unit) });
+      };
+      if (docDetails.open) ensureUnitDoc();
+      docDetails.addEventListener("toggle", () => {
+        unitDoctrineExpanded = docDetails.open;
+        if (docDetails.open) ensureUnitDoc();
+      });
+      pState.appendChild(docDetails);
     }
     // Приказы: манёвр, маршрут, действия, секторы, очередь приказов.
     if (left) {
@@ -3303,19 +3503,47 @@ export function initMgrsHud() {
         return;
       }
 
+      if (state.pendingAction && state.pendingAction.type === "fire_zone_pick") {
+        const pa = state.pendingAction;
+        pa.vertices.push({ lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs });
+        const n = pa.vertices.length;
+        setPrompt("Зона огня: вершин " + n + (n < 3 ? " (нужно ещё " + (3 - n) + ")" : " — нажмите «Готово» или добавьте вершину"));
+        const pill = document.getElementById("radialPromptPill");
+        if (pill && n >= 3 && !pill.querySelector(".hq-zone-pick-done")) {
+          const doneBtn = document.createElement("button");
+          doneBtn.type = "button";
+          doneBtn.className = "hq-zone-pick-done";
+          doneBtn.textContent = "Готово (" + n + ")";
+          doneBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const verts = pa.vertices.slice();
+            state.pendingAction = null;
+            setPrompt(null);
+            pa.onDone?.(verts);
+          });
+          pill.appendChild(doneBtn);
+        } else if (pill && n >= 3) {
+          const doneBtn = pill.querySelector(".hq-zone-pick-done");
+          if (doneBtn) doneBtn.textContent = "Готово (" + n + ")";
+        }
+        return;
+      }
+
       if (state.pendingAction && state.pendingAction.type === "artillery") {
-        const uid = state.pendingAction.unitId || selectedUnit()?.id;
+        const pending = state.pendingAction;
+        const uid = pending.unitId || selectedUnit()?.id;
         state.pendingAction = null;
         setPrompt(null);
-        callArtilleryStrike(uid, worldPos);
+        openFireMissionSheet(uid, worldPos, { ammoType: "he", queued: !!pending.queued });
         return;
       }
 
       if (state.pendingAction && state.pendingAction.type === "smoke") {
-        const uid = state.pendingAction.unitId || selectedUnit()?.id;
+        const pending = state.pendingAction;
+        const uid = pending.unitId || selectedUnit()?.id;
         state.pendingAction = null;
         setPrompt(null);
-        deploySmoke(uid, worldPos);
+        openFireMissionSheet(uid, worldPos, { ammoType: "smoke", queued: !!pending.queued });
         return;
       }
 
@@ -6724,7 +6952,7 @@ export function initMgrsHud() {
     const panel = coaIstarUi?.element;
     if (!modal || !panel) return;
     const body = modal.querySelector('[data-tp="modalBody"]');
-    const HQ_TABS = [["reserve", "Резерв"], ["fire", "ОгВП"], ["istar", "ISTAR"]];
+    const HQ_TABS = [["reserve", "Резерв"], ["fire", "ОВгП"], ["istar", "ISTAR"], ["doctrine", "Доктрина"]];
     let hqTab = "reserve";
     let syncing = false;
     const pickHost = document.createElement("div");
@@ -6854,18 +7082,53 @@ export function initMgrsHud() {
     }
     function syncHqTabs(pages) {
       const w = pages.clientWidth || 1;
-      const idx = Math.max(0, Math.min(2, Math.round(pages.scrollLeft / w)));
+      const idx = Math.max(0, Math.min(HQ_TABS.length - 1, Math.round(pages.scrollLeft / w)));
       hqTab = HQ_TABS[idx][0];
       modal.querySelectorAll(".hq-tab").forEach((b, i) => {
         b.classList.toggle("active", i === idx);
         b.setAttribute("aria-selected", String(i === idx));
       });
     }
+    let hqFireZoneCtrl = null;
+    let hqDoctrineCtrl = null;
     function placePanes() {
       const fire = body.querySelector('[data-hq-page="fire"]');
       const istar = body.querySelector('[data-hq-page="istar"]');
+      const doctrinePage = body.querySelector('[data-hq-page="doctrine"]');
       const coaPane = hqCoaPane;
       const istarPane = hqIstarPane;
+      if (fire) {
+        let fzHost = fire.querySelector('[data-ux="hqFireZones"]');
+        if (!fzHost) {
+          fzHost = document.createElement("div");
+          fzHost.setAttribute("data-ux", "hqFireZones");
+          fire.appendChild(fzHost);
+        }
+        if (!hqFireZoneCtrl) {
+          hqFireZoneCtrl = mountFireZoneSection(fzHost, {
+            getState: () => state,
+            listFireSupportBatteries,
+            planFireZone: (st, req) => { const r = planFireZone(st, req); renderAll(); return r; },
+            triggerFireZone: (st, id) => { const r = triggerFireZone(st, id); renderAll(); return r; },
+            cancelFireZone: (st, id) => { const r = cancelFireZone(st, id); renderAll(); return r; },
+            onPickGeometry(draft, ctrl) {
+              tacticalPanels?.closeModal?.();
+              state.pendingAction = {
+                type: "fire_zone_pick",
+                vertices: [],
+                onDone(verts) {
+                  const geom = draft?.type === "pzo" ? { lines: [{ points: verts }] } : { vertices: verts };
+                  ctrl.setGeometry(geom);
+                  openHq("fire");
+                },
+              };
+              setPrompt("Зона огня: укажите минимум 3 вершины на карте");
+            },
+          }, { side: state.playerSide || "zsu" });
+        } else {
+          hqFireZoneCtrl.render();
+        }
+      }
       if (fire && coaPane && coaPane.parentElement !== fire) {
         const t = document.createElement("div");
         t.className = "tp-section-title hq-coa-title";
@@ -6874,6 +7137,22 @@ export function initMgrsHud() {
         fire.appendChild(coaPane);
       }
       if (istar && istarPane && istarPane.parentElement !== istar) istar.appendChild(istarPane);
+      if (doctrinePage) {
+        let docHost = doctrinePage.querySelector('[data-ux="hqSideDoctrine"]');
+        if (!docHost) {
+          docHost = document.createElement("div");
+          docHost.setAttribute("data-ux", "hqSideDoctrine");
+          doctrinePage.appendChild(docHost);
+        }
+        if (!hqDoctrineCtrl) {
+          hqDoctrineCtrl = mountSideDoctrineSection(docHost, {
+            getState: () => state,
+            setSideDoctrine: (st, side, patch) => { const r = setSideDoctrine(st, side, patch); renderAll(); return r; },
+          }, { side: state.playerSide || "zsu" });
+        } else {
+          hqDoctrineCtrl.render();
+        }
+      }
       if (!panel.classList.contains("hq-embedded")) panel.classList.add("hq-embedded");
     }
     let hqSuspendedForPick = false;
@@ -6971,6 +7250,9 @@ export function initMgrsHud() {
     document.addEventListener("touchcancel", () => { edgeSwipe = null; }, { passive: true });
   })();
 
+  api.openFireMissionSheet = openFireMissionSheet;
+  api.closeFireMissionSheet = closeFireMissionSheet;
+  api.dangerCloseModal = dangerCloseModal;
   window.__MGRS_APP__ = api;
   return api;
 }
