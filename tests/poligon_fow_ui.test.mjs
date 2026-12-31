@@ -232,6 +232,40 @@ await test("2. Наступающий видит AO «AO» на развёрты
     assert(dep.labels.includes("AO"), "подпись AO нарисована на развёртывании: " + dep.labels.filter((t) => t === "AO").length);
     assert.equal((dep.overlay.strongpoints || []).length, 0, "наступающему не рисуются опорные пункты");
 
+    const aoFit = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const ao = app.mapLayer.getPoligonObjectiveOverlay().ao;
+      const canvas = document.getElementById('map').getBoundingClientRect();
+      const p = app.mapLayer.worldToScreen(ao.centre.lat, ao.centre.lon);
+      const rect = (id) => {
+        const el = document.getElementById(id);
+        if (!el || el.hidden || getComputedStyle(el).display === 'none') return null;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom } : null;
+      };
+      return {
+        x: p.x + canvas.left, y: p.y + canvas.top,
+        map: { left: canvas.left, right: canvas.right, top: canvas.top, bottom: canvas.bottom },
+        panel: rect('ttDeploymentPanel') || rect('ttDeploymentBar'),
+        toast: rect('flash'),
+        zoom: app.mapLayer.getViewport().zoom,
+      };
+    })()`);
+    assert(aoFit.panel, 'нижняя панель развёртывания видима');
+    assert(aoFit.toast, 'подсказка развёртывания видима после подбора масштаба');
+    const visibleMap = {
+      left: Math.max(0, aoFit.map.left),
+      right: Math.min(390, aoFit.map.right),
+      top: Math.max(0, aoFit.map.top, aoFit.toast ? aoFit.toast.bottom : 0),
+      bottom: Math.min(844, aoFit.map.bottom, aoFit.panel.top),
+    };
+    assert(aoFit.x > visibleMap.left && aoFit.x < visibleMap.right && aoFit.y > visibleMap.top && aoFit.y < visibleMap.bottom,
+      'центр AO находится на видимой карте, не под панелью и не под подсказкой: ' + JSON.stringify({ aoFit, visibleMap }));
+    for (const [name, r] of [['панель', aoFit.panel], ['подсказка', aoFit.toast]]) {
+      if (r) assert(!(aoFit.x >= r.left && aoFit.x <= r.right && aoFit.y >= r.top && aoFit.y <= r.bottom), 'центр AO не перекрыт: ' + name);
+    }
+    assert(dep.labels.includes('Зона развёртывания · 3 км от оси, глубина 15 км'), 'подпись зоны указывает отступ от оси и глубину: ' + dep.labels.filter((t) => t.startsWith('Зона развёртывания')).join(' | '));
+
     const shot = await send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(SHOTS_DIR, "deploy-attacker-ao-390x844.png"), Buffer.from(shot.data, "base64"));
 

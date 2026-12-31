@@ -4823,6 +4823,41 @@ export function initMgrsHud() {
     } : null);
   }
 
+  function poligonVisibleMapPadding(axisStep = false) {
+    const wide = typeof window !== "undefined" && window.innerWidth >= 900;
+    const pad = wide
+      ? { top: 82, bottom: 32, left: 384, right: 32 }
+      : { top: 76, bottom: axisStep ? 120 : Math.round((typeof window !== "undefined" ? window.innerHeight : 844) * 0.48), left: 24, right: 24 };
+    if (typeof document !== "undefined") {
+      const visible = (id) => {
+        const node = document.getElementById(id);
+        if (!node || node.hidden) return null;
+        const r = node.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? r : null;
+      };
+      const canvasRect = canvas.getBoundingClientRect();
+      const ids = axisStep ? ["ttContactAxisPanel", "ttContactAxisBar"] : ["ttDeploymentPanel", "ttDeploymentBar"];
+      for (const id of ids) {
+        const r = visible(id);
+        if (!r) continue;
+        if (wide) {
+          if (r.left - canvasRect.left < canvasRect.width / 2) {
+            pad.left = Math.max(pad.left, Math.ceil(r.right - canvasRect.left) + 12);
+          }
+        } else {
+          pad.bottom = Math.max(12, Math.ceil(canvasRect.bottom - r.top) + 12);
+        }
+      }
+      const toast = document.getElementById("flash");
+      if (toast && toast.textContent && getComputedStyle(toast).display !== "none" && getComputedStyle(toast).visibility !== "hidden") {
+        const r = toast.getBoundingClientRect();
+        if (r.height > 0) pad.top = Math.max(pad.top, Math.ceil(r.bottom - canvasRect.top) + 12);
+      }
+    }
+    pad.minZoom = 7;
+    return pad;
+  }
+
   function fitDeploymentZoneOnMap(zone) {
     if (!zone || !Array.isArray(zone.corners) || typeof mapLayer.fitBounds !== "function") return;
     const extra = [];
@@ -4832,10 +4867,7 @@ export function initMgrsHud() {
       for (const sp of obj.strongpoints) if (Array.isArray(sp.polygon)) extra.push(...sp.polygon);
     }
     zone = { ...zone, corners: zone.corners.concat(extra) };
-    const wide = typeof window !== "undefined" && window.innerWidth >= 900;
-    const pad = wide
-      ? { top: 82, bottom: 32, left: 384, right: 32 }
-      : { top: 76, bottom: Math.round((typeof window !== "undefined" ? window.innerHeight : 844) * 0.48), left: 20, right: 20 };
+    const pad = poligonVisibleMapPadding(false);
     mapLayer.fitBounds(zone.corners, pad);
   }
 
@@ -4972,9 +5004,9 @@ export function initMgrsHud() {
       });
     }
 
+    showFlash("Развёртывание: расставьте подразделения и нажмите «Начать бой»");
     fitDeploymentZoneOnMap(view.zone);
     renderAll();
-    showFlash("Развёртывание: расставьте подразделения и нажмите «Начать бой»");
     return state;
   }
 
@@ -5078,8 +5110,8 @@ export function initMgrsHud() {
       if (Array.isArray(poly)) pts.push(...poly);
     }
     if (pts.length < 2) return;
-    const wide = typeof window !== "undefined" && window.innerWidth >= 900;
-    mapLayer.fitBounds(pts, wide ? { top: 82, bottom: 32, left: 384, right: 32 } : { top: 76, bottom: 120, left: 20, right: 20 });
+    pts.push(...contactAxisPoints);
+    mapLayer.fitBounds(pts, poligonVisibleMapPadding(true));
   }
 
   function refreshContactAxis() {

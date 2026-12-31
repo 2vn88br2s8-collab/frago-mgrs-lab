@@ -493,6 +493,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
   let centerLat = opts.centerLat ?? DEFAULT_CENTER.lat;
   let centerLon = opts.centerLon ?? DEFAULT_CENTER.lon;
   let zoom = clamp(opts.zoom ?? 14, MIN_ZOOM, MAX_ZOOM);
+  let activeMinZoom = MIN_ZOOM;
   let width = 0;
   let height = 0;
   let dpr = 1;
@@ -643,7 +644,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   /** Масштабирование вокруг экранной точки: мировая точка под (sx, sy) остаётся на месте. */
   function zoomAt(nextZ, sx = width / 2, sy = height / 2) {
-    const clamped = clamp(nextZ, MIN_ZOOM, MAX_ZOOM);
+    const clamped = clamp(nextZ, activeMinZoom, MAX_ZOOM);
     if (Math.abs(clamped - zoom) < 1e-12) return;
     const anchor = screenToLatLon(sx, sy);
     zoom = clamped;
@@ -653,7 +654,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
   }
 
   function setZoom(nextZ) {
-    const clamped = clamp(Math.round(nextZ), MIN_ZOOM, MAX_ZOOM);
+    const clamped = clamp(Math.round(nextZ), activeMinZoom, MAX_ZOOM);
     if (clamped === zoom) return;
     zoom = clamped;
     render(lastState);
@@ -694,7 +695,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const spanX = Math.max(1e-6, (maxX - minX) * TILE_SIZE);
     const spanY = Math.max(1e-6, (maxY - minY) * TILE_SIZE);
     const scale = Math.min(availW / spanX, availH / spanY);
-    const nextZ = clamp(zRef + Math.log2(scale), MIN_ZOOM, MAX_ZOOM);
+    activeMinZoom = Number.isFinite(padding.minZoom) ? Math.min(MIN_ZOOM, padding.minZoom) : MIN_ZOOM;
+    const nextZ = clamp(zRef + Math.log2(scale), activeMinZoom, MAX_ZOOM);
     zoom = nextZ;
     const midX = (minX + maxX) / 2;
     const midY = (minY + maxY) / 2;
@@ -3050,6 +3052,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   function render(state = lastState) {
     lastState = state || lastState;
+    if (activeMinZoom < MIN_ZOOM && lastState && lastState.mode !== "poligon") {
+      activeMinZoom = MIN_ZOOM;
+      if (zoom < MIN_ZOOM) zoom = MIN_ZOOM;
+    }
     if (width === 0 || height === 0) resize();
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -3185,18 +3191,29 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   function contactAxisLabelFits(text, zone, point) {
     if (!text || !point) return false;
-    const front = Array.isArray(zone.frontLine) ? zone.frontLine : [];
-    const rear = Array.isArray(zone.rearLine) ? zone.rearLine : [];
-    if (front.length < 2 || rear.length < 2) return true;
-    const mid = (line) => line[Math.floor(line.length / 2)];
-    const a = worldToScreen(mid(front).lat, mid(front).lon);
-    const b = worldToScreen(mid(rear).lat, mid(rear).lon);
-    const depthPx = Math.hypot(a.x - b.x, a.y - b.y);
+    const corners = Array.isArray(zone.polygon) ? zone.polygon : (Array.isArray(zone.corners) ? zone.corners : []);
+    if (corners.length < 3) return false;
+    const poly = corners.map((c) => worldToScreen(c.lat, c.lon));
+    const p = worldToScreen(point.lat, point.lon);
     ctx.save();
     ctx.font = "600 11px system-ui, sans-serif";
     const w = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 7;
     ctx.restore();
-    return w + 10 <= depthPx;
+    const inside = (x, y) => {
+      let hit = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i], b = poly[j];
+        if ((a.y > y) !== (b.y > y) && x < (b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x) hit = !hit;
+      }
+      return hit;
+    };
+    const hw = w / 2 + 3, hh = 8;
+    for (const dx of [-hw, 0, hw]) {
+      for (const dy of [-hh, 0, hh]) {
+        if (!inside(p.x + dx, p.y + dy)) return false;
+      }
+    }
+    return p.x - hw >= 0 && p.x + hw <= width && p.y - hh >= 0 && p.y + hh <= height;
   }
 
   function drawContactAxisOverlay() {
@@ -3291,8 +3308,11 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const midX = (pts[0].x + pts[1].x) / 2;
     const midY = (pts[0].y + pts[1].y) / 2;
     const distM = deploymentOverlay.zone.frontDepthM;
+    const rearM = deploymentOverlay.zone.rearDepthM;
+    const fmtKm = (m) => (m >= 1000 && m % 1000 === 0 ? (m / 1000) + " км" : Math.round(m) + " м");
+    const depthM = Number.isFinite(distM) && Number.isFinite(rearM) && rearM > distM ? rearM - distM : null;
     const distLabel = Number.isFinite(distM)
-      ? (distM >= 1000 && distM % 1000 === 0 ? (distM / 1000) + " км от оси" : Math.round(distM) + " м от оси")
+      ? fmtKm(distM) + " от оси" + (depthM !== null ? ", глубина " + fmtKm(depthM) : "")
       : "";
     const tag = "Зона развёртывания" + (distLabel ? " · " + distLabel : "");
     ctx.font = "700 11px system-ui, -apple-system, sans-serif";
@@ -3354,18 +3374,42 @@ export function createMgrsMapLayer(canvas, options = {}) {
       ctx.beginPath();
       pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
       ctx.closePath();
-      ctx.clip();
-      const grad = ctx.createRadialGradient(cx, cy, radius * 0.15, cx, cy, radius * 1.05);
-      grad.addColorStop(0, "rgba(251, 191, 36, 0.34)");
-      grad.addColorStop(0.62, "rgba(251, 191, 36, 0.16)");
-      grad.addColorStop(1, "rgba(251, 191, 36, 0)");
-      ctx.fillStyle = grad;
-      ctx.shadowColor = "rgba(251, 191, 36, 0.55)";
+      ctx.lineJoin = "round";
+      ctx.shadowColor = "rgba(251, 191, 36, 0.8)";
       ctx.shadowBlur = 18;
-      ctx.fillRect(cx - radius * 1.4, cy - radius * 1.4, radius * 2.8, radius * 2.8);
+      ctx.lineWidth = 8;
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.30)";
+      ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(251, 191, 36, 0.22)";
+      ctx.fill();
+      ctx.stroke();
       ctx.restore();
+
+      ctx.save();
+      ctx.beginPath();
+      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+      ctx.closePath();
+      ctx.lineJoin = "round";
+      ctx.setLineDash([9, 5]);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#fcd34d";
+      ctx.stroke();
+      ctx.restore();
+
       const labelAt = ao.centre && Number.isFinite(ao.centre.lat) ? worldToScreen(ao.centre.lat, ao.centre.lon) : { x: cx, y: cy };
-      if (ao.labelRu) drawTacticalLabel(String(ao.labelRu), labelAt.x, labelAt.y, "#fde68a");
+      if (ao.labelRu) {
+        ctx.save();
+        ctx.font = "800 16px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "rgba(2, 6, 23, 0.85)";
+        ctx.strokeText(String(ao.labelRu), labelAt.x, labelAt.y);
+        ctx.fillStyle = "#fde68a";
+        ctx.fillText(String(ao.labelRu), labelAt.x, labelAt.y);
+        ctx.restore();
+      }
     }
     for (const sp of strongpoints) {
       const poly = Array.isArray(sp.polygon) ? sp.polygon : [];
@@ -3619,7 +3663,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
       const [a, b] = pts;
       const d = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
       const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      zoom = clamp(gesture.startZoom + Math.log2(d / gesture.startDist), MIN_ZOOM, MAX_ZOOM);
+      zoom = clamp(gesture.startZoom + Math.log2(d / gesture.startDist), activeMinZoom, MAX_ZOOM);
       anchorWorldAtScreen(gesture.anchor, mid.x, mid.y);
       render(lastState);
       notifyViewport();

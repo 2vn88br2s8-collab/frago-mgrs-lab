@@ -382,6 +382,30 @@ await test("2. 390×844: касания рисуют ось, drag не став�
     await evalJs("document.querySelector('[data-axis=collapse]')?.click()");
     await sleep(250);
     const shot = await send("Page.captureScreenshot", { format: "png" });
+    const collapsedLabels = await checkAxisLabels(evalJs, true);
+    const labelWidths = await evalJs(`(() => {
+      const ctx = document.getElementById('map').getContext('2d');
+      ctx.save(); ctx.font = '600 11px system-ui, sans-serif';
+      const out = {};
+      for (const t of ${JSON.stringify(Object.values(collapsedLabels).map((l) => l.text))}) out[t] = ctx.measureText(t).width;
+      ctx.restore();
+      return out;
+    })()`);
+    const collapsedPolys = await evalJs(`(() => {
+      const app = window.__MGRS_APP__;
+      const z = app.contactAxis.getOverlay().zones;
+      const project = (p) => { const s = app.mapLayer.worldToScreen(p.lat, p.lon); return { x: s.x, y: s.y }; };
+      return { zsu: z.zsu.polygon.map(project), rf: z.rf.polygon.map(project) };
+    })()`);
+    for (const side of ['zsu', 'rf']) {
+      const l = collapsedLabels[side], hw = labelWidths[l.text] / 2;
+      for (const dx of [-hw, hw]) for (const dy of [-6, 6]) {
+        const corner = { x: l.x + dx, y: l.y + dy };
+        assert(corner.x >= 0 && corner.x <= 390 && corner.y >= 0 && corner.y <= 844, 'подпись полностью на экране после сворачивания: ' + JSON.stringify(l));
+        assert(insideAxisPolygon(corner, collapsedPolys[side]), 'вся подпись внутри своей полосы после сворачивания: ' + JSON.stringify(l));
+      }
+    }
+
     fs.writeFileSync(path.join(SHOTS_DIR, "axis-390x844.png"), Buffer.from(shot.data, "base64"));
 
     await evalJs("document.querySelector('[data-axis=\"clear\"]').click()");
@@ -390,6 +414,9 @@ await test("2. 390×844: касания рисуют ось, drag не став�
     assert(!cleared.z, "очистка убирает полосы");
     assert.equal((await captureAxisLabels(evalJs)).labels.length, 0, 'после очистки подписей нет');
 
+    // Ранее свёрнутая панель отдалила карту; возвращаем исходный масштаб для короткой оси.
+    await evalJs("window.__MGRS_APP__.mapLayer.setZoom(11)");
+    await sleep(150);
     const shortPts = await evalJs(`(() => {
       const app = window.__MGRS_APP__;
       const vp = app.mapLayer.getViewport();
