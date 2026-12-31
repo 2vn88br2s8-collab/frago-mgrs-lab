@@ -143,6 +143,7 @@ const specialists = [
   { name: "poligon_posture_ai", file: "./poligon_posture_ai.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
   { name: "poligon_ai", file: "./poligon_ai.test.mjs" },
+  { name: "fire_ui_a", file: "./fire_ui_a.test.mjs" },
 ];
 
 function parseCounts(text) {

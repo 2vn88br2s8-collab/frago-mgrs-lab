@@ -712,7 +712,7 @@ function doctrineSource(unit, state, key) {
   if (unit?.effectiveDoctrine?.[key] != null) return unit.effectiveDoctrine[key];
   const side = unit?.side;
   const cands = [
-    state?.sideDoctrine?.[side], state?.doctrine?.[side], state?.sides?.[side]?.doctrine, state?.sides?.[side],
+    state?.doctrines?.[side], state?.sideDoctrine?.[side], state?.doctrine?.[side], state?.sides?.[side]?.doctrine, state?.sides?.[side],
     state?.doctrine, state?.doctrineConfig?.doctrine?.[side], state?.doctrineConfig?.sides?.[side],
   ];
   for (const c of cands) {

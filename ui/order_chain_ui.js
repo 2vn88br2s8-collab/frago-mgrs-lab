@@ -72,8 +72,6 @@ const INSTANT_SPECS = Object.freeze({
 });
 
 const UNSUPPORTED_LABELS_RU = Object.freeze({
-  fire_jfs: "Огневая поддержка по точке",
-  fire_smoke: "Дымовая завеса",
   def_breach: "Проход в заграждении",
   unit_front: "Направление фронта",
   unit_split: "Деление отряда",
@@ -148,6 +146,20 @@ export function chainSpecForRadialAction(actionId) {
       maneuverMode: mode,
     };
   }
+  if (id === "fire_jfs") {
+    return {
+      kind: "fire_support",
+      payload: { type: "fire_support", ammoType: "he", fireMode: "unplanned", task: "suppress", delayTurns: 0 },
+      labelRu: "ОВгП",
+    };
+  }
+  if (id === "fire_smoke") {
+    return {
+      kind: "smoke",
+      payload: { type: "smoke", ammoType: "smoke", fireMode: "unplanned", task: "suppress", delayTurns: 0 },
+      labelRu: "Дымовая завеса",
+    };
+  }
   if (id === "fire_target") {
     return {
       kind: "fire_target",
@@ -216,6 +228,18 @@ export function enqueueChainAction(state, unitId, actionId, extra = {}) {
     if (!res || !res.ok) return fail(res?.reasonRu || res?.reason || "Звено не поставлено в цепочку.");
     invalidateQueuedRoutesCache();
     return { ok: true, entry: res.entry, reason: null };
+  }
+  if (spec.kind === "fire_support" || spec.kind === "smoke") {
+    const tgt = pointOf(ex.target);
+    if (!tgt) return fail("Не выбрана точка цели на карте.");
+    payload.target = tgt;
+    if (ex.batteryId) payload.batteryId = ex.batteryId;
+    if (ex.ammoType) payload.ammoType = ex.ammoType;
+    if (ex.fireMode) payload.fireMode = ex.fireMode;
+    if (ex.task) payload.task = ex.task;
+    if (Number.isFinite(Number(ex.delayTurns))) payload.delayTurns = Math.max(0, Math.round(Number(ex.delayTurns)));
+    if (ex.clearance && typeof ex.clearance === "object") payload.clearance = { ...ex.clearance };
+    if (ex.dangerCloseApproved === true) payload.clearance = { ...(payload.clearance || {}), dangerCloseApproved: true };
   }
   if (spec.kind === "fire_target") {
     const tid = ex.fireTargetId ?? ex.targetId ?? null;
@@ -640,23 +664,44 @@ export function buildChainListModel(state, unitId) {
     const pl = payloadOf(e);
     const wps = Array.isArray(pl.waypoints) ? pl.waypoints : [];
     const isMove = wps.length > 0;
+    const isFireSupport = pl.type === "fire_support";
+    const isSmoke = pl.type === "smoke";
     let end = cursorEnd;
     if (isMove) {
       end = (link.route && routeEndPoint(link.route)) || pointOf(wps[wps.length - 1]) || cursorEnd;
       cursorEnd = end;
+    } else if (isFireSupport || isSmoke) {
+      end = pointOf(pl.target) || cursorEnd;
     }
     const etaMin = link.route ? Number(link.route.etaMin) : null;
     const etaTurns = link.route ? Number(link.route.etaTurns) : null;
+    const FM_TASK_RU = { suppress: "подавление", neutralize: "поражение", destroy: "уничтожение", harass: "беспокоящий" };
+    const FM_AMMO_RU = { he: "ОФ", smoke: "дым", illum: "освет." };
+    let fireLabel = null;
+    let metaRu = null;
+    if (isFireSupport || isSmoke) {
+      fireLabel = isSmoke ? "Дымовая завеса" : ("ОВгП · " + (FM_TASK_RU[pl.task] || "подавление"));
+      const bty = pl.batteryId && Array.isArray(state?.fireSupport?.batteries)
+        ? state.fireSupport.batteries.find((b) => b && (b.id === pl.batteryId || b.batteryId === pl.batteryId))
+        : null;
+      const metaParts = [];
+      if (bty?.nameRu || pl.batteryId) metaParts.push(bty?.nameRu || pl.batteryId);
+      if (!isSmoke && pl.ammoType) metaParts.push(FM_AMMO_RU[pl.ammoType] || pl.ammoType);
+      metaRu = metaParts.join(" · ") || null;
+    }
     items.push({
       stage: items.length + 1,
       current: false,
-      kind: isMove ? "move" : (pl.type === "fire" ? "fire_target" : "action"),
+      kind: isMove ? "move" : (isFireSupport ? "fire_support" : (isSmoke ? "smoke" : (pl.type === "fire" ? "fire_target" : "action"))),
       id: e.id ?? null,
-      labelRu: engineeringLabelOf(e, pl) || (typeof e.labelRu === "string" && e.labelRu ? e.labelRu : String(pl.type || "Приказ")),
+      labelRu: fireLabel || engineeringLabelOf(e, pl) || (typeof e.labelRu === "string" && e.labelRu ? e.labelRu : String(pl.type || "Приказ")),
+      metaRu,
       type: pl.type ?? null,
       maneuverMode: pl.maneuverMode ?? (link.route ? link.route.maneuverMode : null) ?? null,
       tacticalAction: pl.tacticalAction ?? null,
       fireTargetId: pl.fireTargetId ?? null,
+      batteryId: pl.batteryId ?? null,
+      ammoType: pl.ammoType ?? null,
       endPoint: end,
       endMgrs: end?.mgrs ?? null,
       etaMinutes: Number.isFinite(etaMin) ? etaMin : null,
