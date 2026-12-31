@@ -2567,6 +2567,8 @@ export {
   getAttackerObjectives,
   getEnemyAxisDistanceM,
   DEFAULT_TERRAIN_COVERAGE_BOUNDS,
+  getSandboxReliefRequest,
+  buildSandboxRoadSegments,
 } from "./sandbox_deployment.js";
 
 /**
