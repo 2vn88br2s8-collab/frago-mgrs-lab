@@ -2535,6 +2535,7 @@ export {
   deploymentStripPolygon,
   buildSideStrongpoints,
   assignStrongpointObjectives,
+  getAttackerObjectives,
   getEnemyAxisDistanceM,
   DEFAULT_TERRAIN_COVERAGE_BOUNDS,
 } from "./sandbox_deployment.js";
