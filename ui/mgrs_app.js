@@ -930,6 +930,23 @@ export function initMgrsHud() {
   }
 
   // «Мины» в радиальном меню: панель инженерных заграждений отделения, режим «сразу».
+  // Общий запуск заграждения для панели и для orderEngineering.
+  function applySquadObstacle(live, request) {
+    const res = startSquadObstacle(state, live, request);
+    if (!res || res.ok === false) {
+      const reason = (res && res.reasonRu) || "Заграждение не установлено.";
+      addLog("инженерка", live.name + ": " + reason);
+      showFlash(reason);
+      return res || { ok: false, reasonRu: reason };
+    }
+    const what = request && request.kind === "wire" ? "проволочное заграждение" : "минное заграждение";
+    addLog("инженерка", live.name + ": начата установка — " + what + ".");
+    showFlash((live.shortName || live.name) + ": установка начата — " + what);
+    persistHistory();
+    renderAll();
+    return res;
+  }
+
   let engineeringPanel = null;
   function openSquadEngineeringPanel(unit) {
     if (!unit || !checkControllable(unit)) {
@@ -954,17 +971,7 @@ export function initMgrsHud() {
       mode: "now",
       onConfirm: (request) => {
         const live = state.units.find((u) => u.id === unitId) || unit;
-        const res = startSquadObstacle(state, live, request);
-        if (!res || res.ok === false) {
-          showFlash((res && res.reasonRu) || "Заграждение не установлено.");
-          return res;
-        }
-        const what = request && request.kind === "wire" ? "проволочное заграждение" : "минное заграждение";
-        addLog("инженерка", `${live.name}: начата установка — ${what}.`);
-        showFlash(`${live.shortName || live.name}: установка начата — ${what}`);
-        persistHistory();
-        renderAll();
-        return res;
+        return applySquadObstacle(live, request);
       },
       onClose: () => { engineeringPanel = null; },
     });
@@ -999,29 +1006,9 @@ export function initMgrsHud() {
     }
 
     if (kind === "mines" || kind === "def_mines") {
-      const pos = targetPos || unit.position;
-      const mf = placeMinefield(state.engineering, {
-        side: "zsu",
-        type: "mixed",
-        position: { lat: pos.lat, lon: pos.lon },
-        radiusM: 60,
-        placedByUnitId: unit.id,
-      });
-      const ok = Boolean(mf && (mf.ok !== false));
-      if (ok) {
-        const mgrs = latLonToMgrs(pos.lat, pos.lon, 1);
-        addLog("инженерка", `${unit.name}: установлено минное поле в ${mgrs}.`);
-        recordCausalEvent(state.causalityLog, {
-          turn: state.turn,
-          type: "engineering",
-          side: "zsu",
-          actorUnitId: unit.id,
-          textRu: `${unit.name}: постановка минного поля в ${mgrs}`,
-        });
-        showFlash(`Минное поле установлено: ${mgrs}`);
-      }
-      renderAll();
-      return { ok, minefield: mf?.minefield || mf };
+      // Мины ставятся полосой перед фронтом отделения; точка на карте не используется.
+      const res = applySquadObstacle(unit, { kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+      return { ...res, minefield: res.ok ? (res.objects[0] || null) : null };
     }
 
     if (kind === "breach" || kind === "def_breach") {
@@ -3127,14 +3114,6 @@ export function initMgrsHud() {
         state.pendingAction = null;
         setPrompt(null);
         deploySmoke(uid, worldPos);
-        return;
-      }
-
-      if (state.pendingAction && state.pendingAction.type === "mines") {
-        const uid = state.pendingAction.unitId || selectedUnit()?.id;
-        state.pendingAction = null;
-        setPrompt(null);
-        orderEngineering(uid, "mines", worldPos);
         return;
       }
 
