@@ -29,6 +29,7 @@ import {
 } from "./engineering.js";
 import {
   checkShooterLos,
+  squadWeaponRangeCheck,
   weaponProfile,
   vehicleProfileOf,
   VEHICLE_ARMAMENT,
@@ -407,6 +408,43 @@ function threatOf(u) {
   return t;
 }
 
+/** Уничтожение цели только по данным, известным стороне. */
+function contactObservedDestroyed(c) {
+  if (!c || typeof c !== "object") return false;
+  if (c.destroyed === true || c.reportedDestroyed === true || c.knownDestroyed === true || c.targetDestroyed === true || c.alive === false) return true;
+  for (const st of [c.status, c.reportedStatus]) {
+    if (st === "destroyed") return true;
+    if (st && typeof st === "object" && !Array.isArray(st) && (st.destroyed === true || st.status === "destroyed")) return true;
+  }
+  if (typeof c.aliveCount === "number" && c.aliveCount <= 0) return true;
+  if (typeof c.reportedAliveCount === "number" && c.reportedAliveCount <= 0) return true;
+  const soldiers = Array.isArray(c.reportedSoldiers) ? c.reportedSoldiers : c.soldiers;
+  if (Array.isArray(soldiers) && soldiers.length > 0 && soldiers.every((x) => x && x.alive === false)) return true;
+  const b = c.bda;
+  if (b && typeof b === "object" && (b.targetDestroyed === true || b.destroyed === true)) return true;
+  return false;
+}
+
+/** Доставленные BDA только своей стороны. */
+function deliveredBdaDestroyed(state, g) {
+  const out = new Set();
+  const store = state?.sideIntel?.[g];
+  const list = Array.isArray(store) ? store : Array.isArray(store?.bda) ? store.bda : [];
+  for (const b of list) {
+    if (b && (b.kind === undefined || b.kind === "bda") && b.targetId != null && b.targetDestroyed === true) out.add(String(b.targetId));
+  }
+  return out;
+}
+
+function viewBdaDestroyed(external) {
+  const out = new Set();
+  for (const list of [external?.bda, external?.bdaReports]) {
+    if (!Array.isArray(list)) continue;
+    for (const b of list) if (b && b.targetId != null && b.targetDestroyed === true) out.add(String(b.targetId));
+  }
+  return out;
+}
+
 /** Наблюдаемые поля контакта — без приказов, маршрутов и скрытых резервов противника. */
 function contactView(enemy, contact, side) {
   const src = enemy || contact || {};
@@ -432,6 +470,7 @@ function contactView(enemy, contact, side) {
     visibility: contact?.visibility ?? "confirmed",
     confidence: typeof contact?.confidence === "number" ? contact.confidence : 1,
     source: contact ? "intel" : "detection",
+    ...(contact && contactObservedDestroyed(contact) ? { knownDestroyed: true } : {}),
   };
 }
 
@@ -645,6 +684,46 @@ function normalizeExternalView(view, state, side, options) {
  * Честное представление стороны: свои подразделения полностью, противник — только обнаруженные контакты.
  * options.view — готовое представление (будущий src/fow_istar.js); тогда скрытые юниты state не читаются.
  */
+const firingContext = new WeakMap();
+
+function detachedShooterUnit(u, viewUnit) {
+  const src = u ?? viewUnit;
+  if (!src) return null;
+  const copyCombat = (c) => {
+    if (!c || typeof c !== "object") return c;
+    const out = { ...c };
+    if (c.ammo && typeof c.ammo === "object") out.ammo = { ...c.ammo };
+    if (c.ammoByWeapon && typeof c.ammoByWeapon === "object") out.ammoByWeapon = { ...c.ammoByWeapon };
+    return out;
+  };
+  const out = { ...src };
+  if (src.combat !== undefined) out.combat = copyCombat(src.combat);
+  out.soldiers = (src.soldiers || []).filter(Boolean).map((x) => {
+    const c = { ...x };
+    if (x.combat !== undefined) c.combat = copyCombat(x.combat);
+    return c;
+  });
+  if (!(out.position && typeof out.position.lat === "number" && typeof out.position.lon === "number")) {
+    out.position = unitPos(out) ?? posOf(viewUnit?.position) ?? out.position;
+  }
+  return out;
+}
+
+function fireAllowedByKnowledge(view, unit, enemy) {
+  if (!enemy || enemy.knownDestroyed === true || contactObservedDestroyed(enemy)) return false;
+  const fc = firingContext.get(view);
+  if (fc?.destroyed.has(String(enemy.id))) return false;
+  if (!fc) return dist(unit.position, enemy.position) <= (unit.status?.maxRangeM ?? 0);
+  const key = String(unit.id);
+  if (!fc.shooters.has(key)) {
+    const raw = (fc.state?.units || []).find((u) => u && String(u.id) === key && sideGroup(u.side) === view.side);
+    fc.shooters.set(key, detachedShooterUnit(raw, unit));
+  }
+  const shooter = fc.shooters.get(key);
+  // Только известное положение цели; фактическое состояние противника не читается.
+  return squadWeaponRangeCheck(shooter, { id: enemy.id, side: enemy.side, position: posOf(enemy.position) });
+}
+
 export function viewFor(state, side = "rf", options = {}) {
   const g = sideGroup(side) ?? side;
   const base = options && options.view && typeof options.view === "object"
@@ -654,9 +733,16 @@ export function viewFor(state, side = "rf", options = {}) {
   const viewObjectives = options?.view && Array.isArray(options.view.objectives) && options.view.objectives.length
     ? options.view.objectives.map(objectiveView).filter((o) => o.center)
     : objectives;
+  const destroyed = deliveredBdaDestroyed(state, g);
+  for (const id of viewBdaDestroyed(options?.view)) destroyed.add(id);
+  if (destroyed.size) {
+    for (const e of base.detectedEnemies) {
+      if (destroyed.has(String(e.id))) e.knownDestroyed = true;
+    }
+  }
   const ao = aoOf(state, options);
   const scene = sceneGeometry(state || {});
-  return deepClone({
+  const result = deepClone({
     version: AI_COMMANDER_VERSION,
     side: g,
     turn: state?.turn ?? 1,
@@ -675,6 +761,8 @@ export function viewFor(state, side = "rf", options = {}) {
     scene,
     obstacles: [...(scene.obstacles || []), ...(scene.losObstacles || []), ...(scene.buildings || [])],
   });
+  firingContext.set(result, { state, destroyed, shooters: new Map() });
+  return result;
 }
 
 // ------------------------------------------------------------------ маршруты и LOS
@@ -807,7 +895,7 @@ function scoreTarget(view, unit, enemy) {
   const d = dist(unit.position, enemy.position);
   const los = losBetween(view, unit.position, enemy.position, enemy);
   const st = unit.status;
-  const inRange = d <= st.maxRangeM;
+  const inRange = fireAllowedByKnowledge(view, unit, enemy);
   const inEffective = d <= st.effectiveRangeM;
   let score = 0;
   if (los && inRange) score += 1000;
@@ -1230,8 +1318,7 @@ function knownContacts(view) {
 
 /** Цель огня: только контакты в пределах дальности, LOS проверяется только для них. */
 function knownFireTarget(view, unit) {
-  const maxR = unit.status?.maxRangeM ?? 0;
-  const inRange = knownContacts(view).filter((e) => dist(unit.position, e.position) <= maxR);
+  const inRange = knownContacts(view).filter((e) => fireAllowedByKnowledge(view, unit, e));
   if (!inRange.length) return null;
   const scored = inRange.map((e) => {
     const d = dist(unit.position, e.position);
@@ -2241,7 +2328,8 @@ export function planAiTurn(state, side = "rf", options = {}) {
 
     // 2. Боевой контакт
     if (threats.length) {
-      const scored = threats.map((e) => scoreTarget(view, unit, e)).sort((a, b) => (b.score - a.score) || String(a.enemy.id).localeCompare(String(b.enemy.id)));
+      const liveThreats = threats.filter((e) => e.knownDestroyed !== true);
+      const scored = liveThreats.map((e) => scoreTarget(view, unit, e)).sort((a, b) => (b.score - a.score) || String(a.enemy.id).localeCompare(String(b.enemy.id)));
       const fireable = scored.filter((s) => s.los && s.inRange);
       if (fireable.length) {
         const best = fireable[0];
@@ -2294,7 +2382,7 @@ export function planAiTurn(state, side = "rf", options = {}) {
         ...base,
         tacticalAction: isRecon(unit) ? "recon" : null,
         maneuverMode: mode,
-        fireTargetId: approach.los ? approach.enemy.id : null,
+        fireTargetId: approach.los && approach.inRange ? approach.enemy.id : null,
         route,
         waypoints: route ? route.waypoints : [],
         role: "approach",
@@ -2476,6 +2564,20 @@ function resolveContactTargetId(state, side, contactId) {
   return null;
 }
 
+function knownDestroyedBySide(state, side, targetId) {
+  const id = String(targetId);
+  if (deliveredBdaDestroyed(state, side).has(id)) return true;
+  const contacts = state?.intel?.contacts?.[side];
+  const list = contacts && typeof contacts === "object" ? Object.values(contacts) : [];
+  for (const c of list) {
+    if (!c || c.expired) continue;
+    const lvl = c.level ?? c.contactLevel;
+    if (lvl !== undefined && lvl !== "identified") continue;
+    if (String(c.targetId ?? c.unitId ?? c.id ?? "") === id && contactObservedDestroyed(c)) return true;
+  }
+  return false;
+}
+
 export function applyAiOrders(state, planOrOrders, options = {}) {
   const plan = planOrOrders && !Array.isArray(planOrOrders) && typeof planOrOrders === "object" ? planOrOrders : null;
   const orders = Array.isArray(planOrOrders) ? planOrOrders : Array.isArray(plan?.orders) ? plan.orders : [];
@@ -2528,6 +2630,9 @@ export function applyAiOrders(state, planOrOrders, options = {}) {
       if (fireTargetId !== null && (!t || sideGroup(t.side) === sideGroup(unit.side))) {
         skipped.push({ unitId: o.unitId, reason: "Недопустимая цель огня." });
         continue;
+      }
+      if (fireTargetId !== null && knownDestroyedBySide(state, side, fireTargetId)) {
+        fireTargetId = null;
       }
     }
     if (o.maneuverMode) unit.maneuverMode = o.maneuverMode;
