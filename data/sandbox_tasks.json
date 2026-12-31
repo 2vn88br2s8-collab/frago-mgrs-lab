@@ -1,0 +1,96 @@
+{
+  "schema": "frago-sandbox-tasks-v1",
+  "tasks": {
+    "attack": {
+      "id": "attack",
+      "labelRu": "Наступление",
+      "postureRu": "Наступает",
+      "defaultManeuverMode": "contact"
+    },
+    "defense": {
+      "id": "defense",
+      "labelRu": "Оборона",
+      "postureRu": "Обороняется",
+      "defaultManeuverMode": "contact"
+    }
+  },
+  "stage1Tasks": [
+    "attack",
+    "defense"
+  ],
+  "laterTasks": {
+    "meeting": {
+      "id": "meeting",
+      "labelRu": "Встречный бой"
+    },
+    "withdrawal": {
+      "id": "withdrawal",
+      "labelRu": "Отход"
+    }
+  },
+  "startDistances": {
+    "out_of_contact": {
+      "id": "out_of_contact",
+      "labelRu": "Вне контакта",
+      "standoffM": 3000,
+      "tag": "допущение"
+    },
+    "from_rear": {
+      "id": "from_rear",
+      "labelRu": "Выдвижение из тыла",
+      "standoffM": 4500,
+      "tag": "допущение"
+    },
+    "in_contact": {
+      "id": "in_contact",
+      "labelRu": "Уже в соприкосновении",
+      "standoffM": 400,
+      "tag": "допущение"
+    }
+  },
+  "deployment": {
+    "depthStepM": 220,
+    "lateralStepM": 160,
+    "maxLateralM": 2400,
+    "depthByRole": {
+      "recon": 0,
+      "infantry": 1,
+      "assault": 1,
+      "armor": 1,
+      "antitank": 2,
+      "fire_support": 2,
+      "air_defense": 3,
+      "hq": 3,
+      "staff": 4,
+      "mortar": 4,
+      "uav_strike": 4,
+      "uav_recon": 4,
+      "uav": 4,
+      "ugv": 3,
+      "engineer": 4,
+      "signal": 5,
+      "medical": 5,
+      "maintenance": 6,
+      "logistics": 6
+    },
+    "defaultDepthIndex": 3,
+    "tag": "допущение"
+  },
+  "budget": {
+    "modes": [
+      "equal",
+      "arbitrary"
+    ],
+    "defaultEqualPoints": 1000,
+    "pointsPerSoldier": 1,
+    "tag": "допущение",
+    "noteRu": "Очки сил равны численности личного состава структуры по штату (personnel.current)."
+  },
+  "victoryDefaults": {
+    "maxTurns": 20,
+    "holdTurns": 2,
+    "areaRadiusM": 600,
+    "lossFraction": 0.4,
+    "tag": "допущение"
+  }
+}

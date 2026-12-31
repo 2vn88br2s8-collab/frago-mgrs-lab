@@ -226,12 +226,12 @@ test("4. Кнопка «ОВТ» в главном меню вызывает onO
   eq(m.calls[0].name, "onOpenOvt");
 });
 
-test("5. «Быстрый бой» находится в MDMP и вызывает onOpenQuickBattle()", () => {
+test("5. «Полигон» находится в MDMP и вызывает onOpenQuickBattle()", () => {
   const m = mount();
   m.ctl.open("mdmp");
   const b = m.view("mdmp").querySelector('[data-mmd="quick-battle"]');
   assert(b, "кнопка в экране mdmp");
-  eq(b.textContent, "Быстрый бой");
+  eq(b.textContent, "Полигон");
   for (const v of ["main", "campaign", "tutorial"]) assert(!m.view(v).querySelector('[data-mmd="quick-battle"]'), "нет в " + v);
   b.click();
   eq(m.calls.length, 1);

@@ -525,7 +525,9 @@ async function verifyViewport(label, width, height) {
       const afterEndTurns = app.history.listTurns();
       const turnAfterEnd = app.state.turn;
       const posTurn2 = { ...app.state.units.find((u) => u.id === 'zsu_1sq').position };
-      const routeClearedOnAdvance = app.state.units.find((u) => u.id === 'zsu_1sq').route === null;
+      const unitAfterAdvance = app.state.units.find((u) => u.id === 'zsu_1sq');
+      const routeStillPresent = unitAfterAdvance.route != null;
+      const haltedBySopAfterTurn = unitAfterAdvance.haltedBySop;
       const ordersAfterAdvance = document.querySelector('[data-tt="orders"]')?.textContent?.trim();
 
       // Открываем шторку журнала с панелью «История и сохранение»
@@ -565,7 +567,8 @@ async function verifyViewport(label, width, height) {
         afterEndCount: afterEndTurns.length,
         turnAfterEnd,
         movedOnTurn2: Math.hypot(posTurn2.lat - posTurn1.lat, posTurn2.lon - posTurn1.lon) > 0.0005,
-        routeClearedOnAdvance,
+        routeStillPresent,
+        haltedBySop: haltedBySopAfterTurn,
         ordersAfterAdvance,
         drawerOverflowX,
         docOverflowX,
@@ -584,7 +587,7 @@ async function verifyViewport(label, width, height) {
       };
     })()`);
     assert(p0Check.startCount === 1 && p0Check.afterEndCount === 2 && p0Check.turnAfterEnd === 2, `${label}: P0 turn snapshot failed ${JSON.stringify(p0Check)}`);
-    assert(p0Check.movedOnTurn2 && p0Check.routeClearedOnAdvance && p0Check.ordersAfterAdvance === 'Приказы: 0/3', `${label}: P1 route execution on turn end failed ${JSON.stringify(p0Check)}`);
+    assert(p0Check.movedOnTurn2 && p0Check.routeStillPresent && /контакт/.test(String(p0Check.haltedBySop ?? '')) && p0Check.ordersAfterAdvance === 'Приказы: 1/3', `${label}: P1 route execution on turn end failed ${JSON.stringify(p0Check)}`);
     assert(p0Check.hasExportBtn && p0Check.hasImportBtn && p0Check.hasResetBtn && p0Check.rowCount === 2, `${label}: P0 history UI missing controls ${JSON.stringify(p0Check)}`);
     assert(p0Check.drawerOverflowX <= 0 && p0Check.docOverflowX <= 0 && p0Check.topbarH <= 72, `${label}: P0 overflow/header ${JSON.stringify(p0Check)}`);
     assert(p0Check.turnAfterRewind === 1 && p0Check.restoredPos1, `${label}: P0 rewind to turn 1 failed ${JSON.stringify(p0Check)}`);
@@ -1003,7 +1006,7 @@ async function verifyViewport(label, width, height) {
       `${label}: Comms lost order blocking failed: ${JSON.stringify(ueAndCommsCheck)}`);
 
     // 21. Волны B+C: ОВгП (артиллерия + КБР + дымы) и Инженерка (окопаться / мины / разминирование)
-    const waveCActionsCheck = await evalJs(`(() => {
+    const waveCActionsCheck = await evalJs(`(async () => {
       const app = window.__MGRS_APP__;
       app.history.resetCampaign();
       const arty = app.callArtilleryStrike('zsu_1sq', { lat: 50.6052, lon: 30.1948 });
@@ -1011,6 +1014,19 @@ async function verifyViewport(label, width, height) {
       const smoke = app.deploySmoke('zsu_1sq', { lat: 50.6040, lon: 30.1920 });
       const dig = app.orderEngineering('zsu_1sq', 'dig');
       const mines = app.orderEngineering('zsu_2sq', 'mines', { lat: 50.6045, lon: 30.1880 });
+      // Разминирование: только известное минное поле не дальше 50 м от отделения.
+      const engApi = await import(new URL('./src/engineering.js', location.href).href);
+      const mgrsApi = await import(new URL('./src/mgrs.js', location.href).href);
+      const breachBeforeKnown = app.orderEngineering('zsu_3sq', 'breach');
+      const fieldsBeforeEnemy = (app.state.engineering?.minefields || []).length;
+      const breacher = app.state.units.find((u) => u.id === 'zsu_3sq');
+      const enemyStrip = engApi.placeMinefield(app.state.engineering, {
+        side: 'rf', mineType: 'ap', shape: 'strip',
+        start: mgrsApi.offsetMeters(breacher.position, 30, -25),
+        end: mgrsApi.offsetMeters(breacher.position, 30, 25),
+        widthM: 12,
+      });
+      engApi.detectMinefield(app.state.engineering, enemyStrip.id, 'zsu');
       const breach = app.orderEngineering('zsu_3sq', 'breach');
       app.resolveTurn();
       const fort = (app.state.engineering?.fortifications || []).find((f) => f.unitId === 'zsu_1sq');
@@ -1027,6 +1043,12 @@ async function verifyViewport(label, width, height) {
         digOk: dig?.ok,
         minesOk: mines?.ok,
         breachOk: breach?.ok,
+        breachBeforeKnownOk: breachBeforeKnown?.ok,
+        breachBeforeKnownReason: breachBeforeKnown?.reason,
+        fieldsBeforeEnemy,
+        mineShape: mines?.minefield?.shape,
+        breachMinefieldId: (app.state.engineering?.breaches || []).find((b) => b.unitId === 'zsu_3sq')?.minefieldId ?? null,
+        enemyStripId: enemyStrip.id,
         fortProgress: fort?.progress || 0,
         mineCount,
         smokeCount,
@@ -1037,6 +1059,11 @@ async function verifyViewport(label, width, height) {
       `${label}: Wave C Fire Support (artillery/CBR/smoke) failed: ${JSON.stringify(waveCActionsCheck)}`);
     assert(waveCActionsCheck.digOk && waveCActionsCheck.minesOk && waveCActionsCheck.breachOk && waveCActionsCheck.fortProgress > 0 && waveCActionsCheck.mineCount >= 1 && waveCActionsCheck.engStatusVisible,
       `${label}: Wave C Engineering (dig/mines/breach) failed: ${JSON.stringify(waveCActionsCheck)}`);
+
+    assert(waveCActionsCheck.mineShape === 'strip', `${label}: mines order did not create a strip minefield: ${JSON.stringify(waveCActionsCheck)}`);
+    assert(waveCActionsCheck.breachBeforeKnownOk === false && waveCActionsCheck.breachBeforeKnownReason === 'no_known_minefield' && waveCActionsCheck.fieldsBeforeEnemy === 1
+      && waveCActionsCheck.breachMinefieldId === waveCActionsCheck.enemyStripId && waveCActionsCheck.mineCount === 2,
+      `${label}: breach must target only a known nearby minefield: ${JSON.stringify(waveCActionsCheck)}`);
 
     // 22. Волны B+C: Экран разбора после боя (AAR) — ОП по пунктам, рейтинг батальона, TCCC, БК, причины
     const aarCheck = await evalJs(`(() => {
@@ -1164,15 +1191,25 @@ async function verifyViewport(label, width, height) {
       await evalJs("document.getElementById('radialPromptCancel')?.click(); window.__MGRS_APP__.toggleSheetExpanded(false);");
     }
 
-    // Quick Battle UI: открытие модалки «Быстрый бой» из меню HUD, клик по карте ЛБС, запуск сценария
+    // Пункт «Полигон» в меню HUD открывает экран «Полигон». Сохранённое окно доктринального быстрого боя
+    // открывается отдельно через app.quickBattle: клик по карте ЛБС, запуск сценария
     const qbOpen = await evalJs(`(async () => {
       const app = window.__MGRS_APP__;
       app.setDrawer(null);
       document.querySelector('[data-tt="menu"]').click();
       await new Promise((r) => setTimeout(r, 120));
       const entry = document.querySelector('[data-tt="quickBattleBtn"]');
-      const entryVisible = !!entry && entry.getBoundingClientRect().width > 0 && /Быстрый бой/.test(entry.textContent);
+      const entryVisible = !!entry && entry.getBoundingClientRect().width > 0 && /Полигон/.test(entry.textContent);
       entry?.click();
+      await new Promise((r) => setTimeout(r, 200));
+      const poligonModal = document.getElementById('ttPoligonModal');
+      const poligonVisible = !!poligonModal && !poligonModal.hidden && /Полигон/.test(poligonModal.textContent)
+        && !!poligonModal.querySelector('[data-pg="start"]');
+      const poligonDrawerClosed = document.getElementById('ttLayersDrawer').hidden;
+      poligonModal?.querySelector('[data-pg="close"]')?.click();
+      await new Promise((r) => setTimeout(r, 120));
+      const poligonClosed = !poligonModal || poligonModal.hidden;
+      app.quickBattle.open();
       await new Promise((r) => setTimeout(r, 200));
       const modal = document.getElementById('ttQuickBattleModal');
       const svg = modal?.querySelector('svg.qb-flot-svg');
@@ -1180,7 +1217,9 @@ async function verifyViewport(label, width, height) {
       const topbarH = Math.round(document.querySelector('.tt-topbar').getBoundingClientRect().height);
       return {
         entryVisible,
-        drawerClosed: document.getElementById('ttLayersDrawer').hidden,
+        poligonVisible,
+        poligonClosed,
+        drawerClosed: poligonDrawerClosed && document.getElementById('ttLayersDrawer').hidden,
         modalVisible: !!modal && !modal.hidden,
         hasSvg: !!svg,
         flotLine: !!svg?.querySelector('[data-qb="flotLine"]'),
@@ -1197,7 +1236,7 @@ async function verifyViewport(label, width, height) {
         before: { mgrs: modal?.querySelector('[data-qb="sumMgrs"]')?.textContent, az: modal?.querySelector('[data-qb="sumAzimuth"]')?.textContent },
       };
     })()`);
-    assert(qbOpen.entryVisible && qbOpen.drawerClosed && qbOpen.modalVisible, `${label}: quick battle modal did not open from HUD menu ${JSON.stringify(qbOpen)}`);
+    assert(qbOpen.entryVisible && qbOpen.poligonVisible && qbOpen.poligonClosed && qbOpen.drawerClosed && qbOpen.modalVisible, `${label}: quick battle modal did not open from HUD menu ${JSON.stringify(qbOpen)}`);
     assert(qbOpen.hasSvg && qbOpen.flotLine && qbOpen.sectors === 10 && qbOpen.startVisible, `${label}: FLOT map incomplete ${JSON.stringify(qbOpen)}`);
     assert(qbOpen.tasks === 6 && qbOpen.weather === 7 && qbOpen.tod === 4, `${label}: task/weather/time selectors ${JSON.stringify(qbOpen)}`);
     assert(qbOpen.enemyAuto === true && /автоподбор/.test(qbOpen.enemyText), `${label}: enemy auto preview ${JSON.stringify(qbOpen)}`);
@@ -2152,18 +2191,23 @@ async function verifyViewport(label, width, height) {
         // Quick battle
         app.quickBattle.open();
         await sleep(100);
-        const qb = document.querySelector('.tt-qb-modal');
+        const qb = document.getElementById('ttQuickBattleModal');
         out.pointer.quickBattle = qb && !qb.hidden ? pe(qb) : 'closed';
         const qbBody = qb?.querySelector('.tt-qb-body');
         if (qbBody) { const q = getComputedStyle(qbBody); out.scroll.quickBattle = { overflowY: q.overflowY, minHeight: q.minHeight }; }
         app.quickBattle.close();
+        app.poligon.open();
+        await sleep(100);
+        const pg = document.getElementById('ttPoligonModal');
+        out.pointer.poligon = pg && !pg.hidden ? pe(pg) : 'closed';
+        app.poligon.close();
         out.pointer.sheet = pe(document.querySelector('.tt-unit-sheet'));
         out.pointer.preTurn = pe(document.getElementById('ttPreTurnModal'));
         app.history.resetCampaign();
         return out;
       })()`);
       const p = peScroll.pointer;
-      assert(["aar", "journal", "layers", "oob", "reserves", "ovt", "quickBattle", "sheet", "preTurn"].every((k) => p[k] === "auto"),
+      assert(["aar", "journal", "layers", "oob", "reserves", "ovt", "quickBattle", "poligon", "sheet", "preTurn"].every((k) => p[k] === "auto"),
         label + ": overlay pointer-events is not auto " + JSON.stringify(p));
       for (const k of ["ovt", "journal", "aar"]) {
         const s = peScroll.scroll[k];

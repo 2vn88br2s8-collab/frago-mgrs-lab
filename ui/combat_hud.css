@@ -141,3 +141,57 @@
 .chu-march-reaction-title { font-size: 12px; color: #9aa7b5; }
 .chu-march-reaction-btn { flex: 1 1 auto; min-height: 44px; min-width: 0; font-size: 12px; white-space: normal; }
 .chu-march-reaction-compact .chu-march-reaction-btn { font-size: 11.5px; }
+
+/* Подключение статуса в карточке отряда */
+.chu-card-status-host { max-width: 100%; min-width: 0; }
+.chu-card-status-host:empty { display: none; }
+.chu-card-status-peek { width: auto; max-width: 100%; margin: 0; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek {
+  position: absolute;
+  top: 0;
+  left: 10px;
+  right: 10px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  z-index: 1;
+}
+@media (max-width: 768px) {
+  .tt-unit-sheet:not(.expanded) .chu-card-status-peek { height: 18px; }
+  body.ux-radial-open .tt-unit-sheet:not(.expanded) .chu-card-status-peek { visibility: hidden; }
+}
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 56px minmax(0, 1fr);
+  align-items: center;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  gap: 0;
+  font-size: 11px;
+  line-height: 1.1;
+}
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > [data-compact-side="left"] { grid-column: 1; justify-self: start; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > [data-compact-side="right"] { grid-column: 3; justify-self: end; }
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-compact > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek .chu-status-badge { padding: 0 4px; }
+.chu-card-status-peek .chu-status { padding: 2px 6px; font-size: 11px; gap: 2px 8px; }
+.chu-card-status-expanded { margin: 6px 0; }
+.chu-turn-summary-host { position: static; width: 100%; max-width: 100%; margin: 0 0 8px; }
+#ttLogDrawer[data-log-tab="history"] .chu-turn-summary-host { display: none; }
+.chu-turn-summary-host:empty { display: none; }
+.chu-turn-summary-host .chu-turn-summary-body { max-height: 40vh; overflow-y: auto; overflow-x: hidden; }
+.chu-card-status-peek[hidden],
+.chu-card-status-host:empty,
+.tt-unit-sheet:not(.expanded) .chu-card-status-peek[hidden],
+.tt-unit-sheet:not(.expanded) .chu-card-status-host.chu-card-status-peek:empty { display: none; }
+
+.chu-turn-row[data-turn-engine-line="1"] strong { display: inline; }

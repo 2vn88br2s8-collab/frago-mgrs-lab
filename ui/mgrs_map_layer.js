@@ -17,6 +17,7 @@ import { findPath } from "../src/mgrs_pathfinding.js";
 import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
 import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPACITY } from "../src/sensor_viz.js";
 import { drawEngineeringOnCanvas, drawEngineeringCoverIndicators } from "../src/engineering_viz.js";
+import { engineeringSideToneOptions } from "./poligon_ui.js";
 import { getEngineeringView } from "../src/engineering.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
 import { drawCasevacOverlay } from "./mgrs_casevac_overlay.js";
@@ -54,6 +55,7 @@ const LOS_COLORS = {
 
 // Сторона маршрута: единый светло-голубой для ЗСУ (своих), красный для РФ (противника).
 export const ROUTE_SIDE_COLORS = Object.freeze({ zsu: "#38bdf8", rf: "#ef4444" });
+const POLIGON_DARK_BLUE_ROUTE = "#2563eb";
 const HOSTILE_SIDE_TOKENS = new Set(["rf", "hostile", "ru", "red", "enemy", "opfor"]);
 const FRIENDLY_SIDE_TOKENS = new Set(["zsu", "friendly", "ua", "ukr", "blue", "friend", "allied"]);
 const ROUTE_ARROW_LEN_PX = 11;
@@ -1204,7 +1206,13 @@ export function createMgrsMapLayer(canvas, options = {}) {
   }
 
   function routeSideColor() {
-    return ROUTE_SIDE_COLORS[activeRouteSide()] || ROUTE_SIDE_COLORS.zsu;
+    const side = activeRouteSide();
+    // «Полигон»: вторая сторона ЗСУ (оттенок dark_blue) — тёмно-синий маршрут вместо красного.
+    const prof = lastState && lastState.sideProfiles && lastState.sideProfiles[side];
+    if (side === "rf" && prof && prof.faction === "zsu") {
+      return prof.symbolTone === "dark_blue" ? POLIGON_DARK_BLUE_ROUTE : ROUTE_SIDE_COLORS.zsu;
+    }
+    return ROUTE_SIDE_COLORS[side] || ROUTE_SIDE_COLORS.zsu;
   }
 
   /** Небольшая аккуратная стрелка направления: остриё в (tipX, tipY), направление angle (рад). */
@@ -2486,6 +2494,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
         project: projectSensorPoint,
         pxPerMeter: 1 / Math.max(0.01, mpp),
         showLabels: true,
+        ...engineeringSideToneOptions(st),
       });
     } catch {
       // не ломаем рендер карты при неполной геометрии инженерного объекта
@@ -3020,7 +3029,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
         selectedUnitId: lastState.selectedUnitId || null,
         showLabels: true,
         showIndividualSoldiers: zoom >= 16,
-        combatStatusByUnitId: combatStatuses,
+        combatStatusByUnitId: combatStatusState && lastState !== combatStatusState ? null : combatStatuses,
         playerSide: combatStatusPlayerSide || lastState?.playerSide || "zsu",
         linkBadgeState: lastState,
       });
@@ -3047,6 +3056,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
   // Статусы своих подразделений для значков (getUnitCombatStatus движка), задаются через setCombatStatuses.
   let combatStatuses = null;
   let combatStatusPlayerSide = null;
+  // Состояние, для которого заданы статусы: при отрисовке другого объекта (кадр повтора) значки статуса не рисуются.
+  let combatStatusState = null;
 
   function drawUnitLinkBadges(st) {
     const units = visibleUnitsOf(st);
@@ -3117,6 +3128,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
         pxPerMeter: 1 / Math.max(0.01, mpp),
         previewPoint,
         units,
+        ...engineeringSideToneOptions(st),
       });
     } catch {
       // индикаторы укрытия не должны ломать рендер карты
@@ -3396,6 +3408,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
     setCombatStatuses(next, opts = {}) {
       combatStatuses = next && (typeof next === "object") ? next : null;
       combatStatusPlayerSide = typeof opts?.playerSide === "string" ? opts.playerSide : null;
+      if (opts && "state" in opts) combatStatusState = opts.state || null;
+      if (opts?.redraw === false) return;
       render(lastState);
     },
     getCombatStatuses() { return combatStatuses; },

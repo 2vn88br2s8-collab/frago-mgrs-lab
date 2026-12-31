@@ -35,6 +35,43 @@ export const MOBILITY_CODES = Object.freeze({
 });
 export const SIDE_AFFILIATIONS = Object.freeze({ zsu: "friendly", rf: "hostile" });
 
+/**
+ * Оттенки знаков. "dark_blue" — второй оттенок синего для режима «Полигон», где обе стороны — ЗСУ:
+ * рамка всегда дружественная; у подразделений заливка темнее обычной #80E0FF,
+ * у отдельного оружия и отдельной техники прозрачный круг сохраняется (fill="none"),
+ * а контур и значок рисуются синим темнее обычного #0055CC.
+ */
+export const SYMBOL_TONE_DARK_BLUE = "dark_blue";
+export const SYMBOL_TONES = Object.freeze([SYMBOL_TONE_DARK_BLUE]);
+export const DARK_BLUE_TONE_COLORS = Object.freeze({
+  unitFill: "#4FB3E8",
+  circleInk: "#003A8C",
+});
+
+/**
+ * Определяет оттенок знака: явно переданный opts.symbolTone имеет приоритет над obj.symbolTone.
+ * Значение opts.symbolTone === undefined считается непереданным. Неизвестные оттенки дают null
+ * (обычная отрисовка) без исключений.
+ * @returns {"dark_blue"|null}
+ */
+export function resolveSymbolTone(obj, opts = {}) {
+  opts = opts ?? {};
+  let raw;
+  if (opts && typeof opts === "object" && opts.symbolTone !== undefined) raw = opts.symbolTone;
+  else if (obj && typeof obj === "object") raw = obj.symbolTone;
+  return raw === SYMBOL_TONE_DARK_BLUE ? SYMBOL_TONE_DARK_BLUE : null;
+}
+
+/** Стиль дружественной стороны с затемнённой заливкой подразделения. */
+function darkBlueUnitStyle() {
+  return { ...AFFILIATION_TABLE.friendly, fill: DARK_BLUE_TONE_COLORS.unitFill };
+}
+
+/** Стиль дружественной стороны с затемнённым контуром/значком прозрачного круга. */
+function darkBlueCircleStyle() {
+  return { ...AFFILIATION_TABLE.friendly, ink: DARK_BLUE_TONE_COLORS.circleInk };
+}
+
 /** Эшелоны подразделений (поле B, табл. 8): код амплификатора SIDC, знак и подпись. */
 export const ECHELON_CODES = Object.freeze(Object.fromEntries(
   Object.entries(SYMBOLS.echelons ?? {}).map(([k, v]) => [k, Object.freeze({ ...v })]),
@@ -678,7 +715,8 @@ function renderEquipmentOrWeapon(symbol, opts, markers) {
   const size = checkSize(opts);
   const h = checkHeading(opts.headingDeg);
   const aff = symbol.affiliation;
-  const style = AFFILIATION_TABLE[aff];
+  const tone = opts.resolvedSymbolTone === SYMBOL_TONE_DARK_BLUE ? SYMBOL_TONE_DARK_BLUE : null;
+  const style = tone ? darkBlueCircleStyle() : AFFILIATION_TABLE[aff];
   const specFrame = symbol.geometrySpec && symbol.geometrySpec.frame;
   const frameOn = opts.showFrame ?? (specFrame !== "none");
   const mobilityOn = (opts.showMobility ?? (symbol.mobilityCode && symbol.mobilityCode !== "00")) && symbol.mobilityCode !== "00";
@@ -691,7 +729,7 @@ function renderEquipmentOrWeapon(symbol, opts, markers) {
   const haloOn = opts.halo ?? true;
   const parts = [];
   parts.push(svgOpen(size, ' data-symbol-id="' + escapeXml(symbol.symbolId) + '" data-sidc="' + sidc
-    + '" data-affiliation="' + aff + '"'));
+    + '" data-affiliation="' + aff + '"' + (tone ? ' data-symbol-tone="' + tone + '"' : "")));
   parts.push("<title>" + escapeXml(opts.label ?? symbol.labelRu ?? symbol.symbolId) + "</title>");
   if (frameOn) parts.push(equipmentCircleSvg(style, variant));
   const prims = (symbol.geometry && symbol.geometry.primitives) || [];
@@ -715,11 +753,14 @@ function renderEquipmentOrWeapon(symbol, opts, markers) {
 /**
  * SVG знака бойца в прозрачном круге цвета принадлежности.
  * Знак берётся из оружия в руках: currentWeapon / weaponId / equipment.primaryWeapon / mapSymbol.weaponId.
- * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame = true, woundMarker, medic, status, halo = true }
+ * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame = true, woundMarker, medic, status, halo = true,
+ *         symbolTone }
+ * symbolTone: "dark_blue" — дружественный прозрачный круг с более тёмным синим контуром и значком (режим «Полигон»).
  * В SVG не попадают имя, фамилия, позывной и портрет.
  */
 export function renderSoldierSvg(soldier, opts = {}) {
   opts = opts ?? {};
+  const tone = resolveSymbolTone(soldier, opts);
   const side = opts.affiliation ?? opts.side ?? (soldier && typeof soldier === "object" ? soldier.side : undefined);
   const symbol = resolveWeaponSymbol(soldier, { affiliation: side });
   const markers = [];
@@ -727,20 +768,22 @@ export function renderSoldierSvg(soldier, opts = {}) {
   if (wl !== "none") markers.push(woundMarkerSvg(wl));
   if (isMedicOf(soldier, opts)) markers.push(medicMarkerSvg());
   const label = opts.label ?? symbol.labelRu;
-  return renderEquipmentOrWeapon(symbol, { ...opts, label, showMobility: false }, markers);
+  return renderEquipmentOrWeapon(symbol, { ...opts, label, showMobility: false, resolvedSymbolTone: tone }, markers);
 }
 
 /**
  * SVG знака техники или тяжёлого вооружения в прозрачном круге цвета принадлежности
  * с амплификатором подвижности снизу.
- * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame, showMobility, status, halo = true }
+ * opts: { affiliation | side, size = 64, headingDeg = 0, label, showFrame, showMobility, status, halo = true, symbolTone }
+ * symbolTone: "dark_blue" — дружественный прозрачный круг с более тёмным синим контуром, значком и подвижностью.
  */
 export function renderVehicleSvg(vehicle, opts = {}) {
   opts = opts ?? {};
+  const tone = resolveSymbolTone(vehicle, opts);
   const side = opts.affiliation ?? opts.side ?? (vehicle && typeof vehicle === "object" ? vehicle.side : undefined);
   const symbol = resolveEquipmentSymbol(vehicle, { affiliation: side, status: opts.status });
   const label = opts.label ?? symbol.labelRu;
-  return renderEquipmentOrWeapon(symbol, { ...opts, label }, []);
+  return renderEquipmentOrWeapon(symbol, { ...opts, label, resolvedSymbolTone: tone }, []);
 }
 
 // ---------- Значки подразделений (канонические рамки APP-6D, координаты 0..64) ----------
@@ -930,7 +973,8 @@ function hqStaffSvg(frame, variant) {
 /**
  * SVG знака подразделения (каноническая рамка APP-6D, эшелон, древко штаба).
  * unit: класс строкой или объект { unitClass, echelon, isHq | hq, side }.
- * opts: { affiliation | side, echelon, isHq | hq, size = 64, label, showFrame = true, status }
+ * opts: { affiliation | side, echelon, isHq | hq, size = 64, label, showFrame = true, status, symbolTone }
+ * symbolTone: "dark_blue" — дружественный прямоугольник с более тёмной синей заливкой (режим «Полигон»).
  */
 export function renderUnitSvg(unit, opts = {}) {
   opts = opts ?? {};
@@ -938,7 +982,8 @@ export function renderUnitSvg(unit, opts = {}) {
   const side = opts.affiliation ?? opts.side ?? (unit && typeof unit === "object" ? unit.side : undefined);
   const symbol = resolveUnitSymbol(unit, { ...opts, affiliation: side });
   const aff = symbol.affiliation;
-  const style = AFFILIATION_TABLE[aff];
+  const tone = resolveSymbolTone(unit, opts);
+  const style = tone ? darkBlueUnitStyle() : AFFILIATION_TABLE[aff];
   const frameOn = opts.showFrame ?? true;
   const status = statusDigit(opts.status ?? "present");
   const variant = symbol.isHq && symbol.echelon ? "hq_echelon"
@@ -948,7 +993,8 @@ export function renderUnitSvg(unit, opts = {}) {
   const def = UNIT_FRAMES[style.frame][variant];
   const parts = [];
   parts.push(svgOpen(size, ' data-symbol-id="' + escapeXml(symbol.symbolId) + '" data-sidc="' + symbol.sidc
-    + '" data-affiliation="' + aff + '" data-unit-class="' + symbol.unitClass + '"'));
+    + '" data-affiliation="' + aff + '" data-unit-class="' + symbol.unitClass + '"'
+    + (tone ? ' data-symbol-tone="' + tone + '"' : "")));
   parts.push("<title>" + escapeXml(opts.label ?? symbol.labelRu) + "</title>");
   if (symbol.isHq) parts.push(hqStaffSvg(style.frame, variant));
   if (frameOn) parts.push(unitFrameSvg(style.frame, style, variant));
