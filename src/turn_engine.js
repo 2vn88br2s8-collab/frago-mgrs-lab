@@ -1030,7 +1030,7 @@ function compactInitialUnit(u) {
 }
 
 /** Drop duplicated soldier bodies from the initial-unit copy; keep ids and fields read by victory, AAR and AI. */
-function compactInitialUnits(state) {
+export function compactInitialUnits(state) {
   if (!state || !Array.isArray(state.initialUnits)) return;
   for (const u of state.initialUnits) compactInitialUnit(u);
 }
