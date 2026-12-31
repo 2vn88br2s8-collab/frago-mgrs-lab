@@ -30,13 +30,17 @@ const r3 = (v) => Math.round(v * 1000) / 1000;
 /** Любая позиция -> { e, n } в сетке UTM зоны 36N (AO Гостомеля). */
 export function toAoGrid(pos) {
   if (pos && typeof pos === "object" && !Array.isArray(pos)) {
-    if (typeof pos.easting === "number" && typeof pos.northing === "number" && pos.zone === undefined
-        && typeof pos.eastingM !== "number" && typeof pos.lat !== "number" && typeof pos.mgrs !== "string" && !pos.utm) {
-      return { e: pos.easting, n: pos.northing };
-    }
-    if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && pos.zone === undefined
+    if (typeof pos.eastingM === "number" && typeof pos.northingM === "number"
+        && (pos.zone === undefined || pos.zone === ZONE)
+        && (pos.hemisphere === undefined || pos.hemisphere === HEMI)
         && typeof pos.lat !== "number" && !pos.utm) {
       return { e: pos.eastingM, n: pos.northingM };
+    }
+    if (typeof pos.easting === "number" && typeof pos.northing === "number"
+        && (pos.zone === undefined || pos.zone === ZONE)
+        && (pos.hemisphere === undefined || pos.hemisphere === HEMI)
+        && typeof pos.eastingM !== "number" && typeof pos.lat !== "number" && typeof pos.mgrs !== "string" && !pos.utm) {
+      return { e: pos.easting, n: pos.northing };
     }
     if (typeof pos.x === "number" && typeof pos.y === "number" && typeof pos.lat !== "number") return { e: pos.x, n: pos.y };
     if (typeof pos.e === "number" && typeof pos.n === "number" && typeof pos.lat !== "number") return { e: pos.e, n: pos.n };
@@ -100,54 +104,118 @@ export const HOSTOMEL_DEM_CONTROL_POINTS = Object.freeze([
 // Модифицированный метод Шепарда (обратные расстояния, степень 3): точно проходит через
 // опорные точки, непрерывен и гладок всюду, без сеточных разрывов.
 const SHEPARD_POWER = 3;
-function shepard(points, e, n) {
+function packControlPoints(points) {
+  const len = points.length;
+  const ce = new Float64Array(len);
+  const cn = new Float64Array(len);
+  const cz = new Float64Array(len);
+  for (let i = 0; i < len; i++) {
+    ce[i] = points[i].eastingM;
+    cn[i] = points[i].northingM;
+    cz[i] = points[i].elevationM;
+  }
+  return { len, ce, cn, cz };
+}
+
+function shepardPacked(packed, e, n) {
+  const { len, ce, cn, cz } = packed;
   let sw = 0;
   let sz = 0;
-  for (const q of points) {
-    const d2 = (e - q.eastingM) ** 2 + (n - q.northingM) ** 2;
-    if (d2 < 1e-8) return q.elevationM;
+  for (let i = 0; i < len; i++) {
+    const de = e - ce[i];
+    const dn = n - cn[i];
+    const d2 = de * de + dn * dn;
+    if (d2 < 1e-8) return cz[i];
     const w = 1 / Math.pow(d2, SHEPARD_POWER / 2);
     sw += w;
-    sz += w * q.elevationM;
+    sz += w * cz[i];
   }
   return sz / sw;
+}
+
+function packPolyline(line, padM) {
+  const segCount = Math.max(0, line.length - 1);
+  const ax = new Float64Array(segCount);
+  const ay = new Float64Array(segCount);
+  const dx = new Float64Array(segCount);
+  const dy = new Float64Array(segCount);
+  const invL2 = new Float64Array(segCount);
+  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+  for (let i = 0; i < line.length; i++) {
+    const p = line[i];
+    if (p.e < minE) minE = p.e;
+    if (p.e > maxE) maxE = p.e;
+    if (p.n < minN) minN = p.n;
+    if (p.n > maxN) maxN = p.n;
+  }
+  for (let i = 0; i < segCount; i++) {
+    const a = line[i]; const b = line[i + 1];
+    ax[i] = a.e; ay[i] = a.n;
+    const ddx = b.e - a.e; const ddy = b.n - a.n;
+    dx[i] = ddx; dy[i] = ddy;
+    const l2 = ddx * ddx + ddy * ddy;
+    invL2[i] = l2 > 0 ? 1 / l2 : 0;
+  }
+  return { segCount, ax, ay, dx, dy, invL2, minE: minE - padM, maxE: maxE + padM, minN: minN - padM, maxN: maxN + padM };
+}
+
+function distToPackedPolylineSq(e, n, pl) {
+  const { segCount, ax, ay, dx, dy, invL2 } = pl;
+  let best = Infinity;
+  for (let i = 0; i < segCount; i++) {
+    const px = e - ax[i];
+    const py = n - ay[i];
+    const il2 = invL2[i];
+    let t = il2 > 0 ? (px * dx[i] + py * dy[i]) * il2 : 0;
+    if (t < 0) t = 0; else if (t > 1) t = 1;
+    const rx = px - t * dx[i];
+    const ry = py - t * dy[i];
+    const d2 = rx * rx + ry * ry;
+    if (d2 < best) best = d2;
+  }
+  return best;
 }
 
 // ------------------------------------------------------------------ геометрия зон
 
 function pointInPoly(p, poly) {
+  const pe = p.e; const pn = p.n;
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const a = poly[i]; const b = poly[j];
-    if ((a.n > p.n) !== (b.n > p.n)) {
-      const x = a.e + ((p.n - a.n) * (b.e - a.e)) / (b.n - a.n);
-      if (p.e < x) inside = !inside;
+    if ((a.n > pn) !== (b.n > pn)) {
+      const x = a.e + ((pn - a.n) * (b.e - a.e)) / (b.n - a.n);
+      if (pe < x) inside = !inside;
     }
   }
   return inside;
 }
 
-function pointSegDist(p, a, b) {
+function pointSegDistXY(pe, pn, a, b) {
   const dx = b.e - a.e; const dy = b.n - a.n;
   const l2 = dx * dx + dy * dy;
-  let t = l2 > 0 ? ((p.e - a.e) * dx + (p.n - a.n) * dy) / l2 : 0;
+  let t = l2 > 0 ? ((pe - a.e) * dx + (pn - a.n) * dy) / l2 : 0;
   t = clamp(t, 0, 1);
-  return Math.hypot(p.e - (a.e + t * dx), p.n - (a.n + t * dy));
+  return Math.hypot(pe - (a.e + t * dx), pn - (a.n + t * dy));
+}
+
+function pointSegDist(p, a, b) {
+  return pointSegDistXY(p.e, p.n, a, b);
 }
 
 function distToPolyline(p, line) {
   let best = Infinity;
-  for (let i = 0; i + 1 < line.length; i++) best = Math.min(best, pointSegDist(p, line[i], line[i + 1]));
+  const pe = p.e; const pn = p.n;
+  for (let i = 0; i + 1 < line.length; i++) best = Math.min(best, pointSegDistXY(pe, pn, line[i], line[i + 1]));
   return best;
 }
 
 function distToPolygonEdge(p, poly) {
   let best = Infinity;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) best = Math.min(best, pointSegDist(p, poly[j], poly[i]));
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) best = Math.min(best, pointSegDistXY(p.e, p.n, poly[j], poly[i]));
   return best;
 }
 
-/** Прямоугольник, ориентированный вдоль отрезка a->b, полуширина halfW, продление ext. */
 function orientedRect(a, b, halfW, ext = 0) {
   const L = Math.hypot(b.e - a.e, b.n - a.n) || 1;
   const ux = (b.e - a.e) / L; const uy = (b.n - a.n) / L;
@@ -315,44 +383,130 @@ const RAIL_EMBANKMENT_SIGMA_M = 11;
 const RUNWAY_HALF_WIDTH_M = 45;
 const RUNWAY_BLEND_M = 60;
 
-function runwayBlend(e, n, base, control) {
-  const p = { e, n };
-  const d = pointSegDist(p, RWY15, RWY33);
+const RWY_MAX_DIST = RUNWAY_HALF_WIDTH_M + RUNWAY_BLEND_M;
+const RWY_MAX_DIST_SQ = RWY_MAX_DIST * RWY_MAX_DIST;
+const RWY_HALF_SQ = RUNWAY_HALF_WIDTH_M * RUNWAY_HALF_WIDTH_M;
+const RWY_DX = RWY33.e - RWY15.e;
+const RWY_DY = RWY33.n - RWY15.n;
+const RWY_INV_L2 = 1 / (RWY_DX * RWY_DX + RWY_DY * RWY_DY);
+const RWY_MIN_E = Math.min(RWY15.e, RWY33.e) - RWY_MAX_DIST;
+const RWY_MAX_E = Math.max(RWY15.e, RWY33.e) + RWY_MAX_DIST;
+const RWY_MIN_N = Math.min(RWY15.n, RWY33.n) - RWY_MAX_DIST;
+const RWY_MAX_N = Math.max(RWY15.n, RWY33.n) + RWY_MAX_DIST;
+
+function buildPolylineMask(packed, maxDistM, cellM = 100) {
+  const minE = Math.floor(packed.minE / cellM) * cellM;
+  const minN = Math.floor(packed.minN / cellM) * cellM;
+  const w = Math.ceil((packed.maxE - minE) / cellM) + 1;
+  const h = Math.ceil((packed.maxN - minN) / cellM) + 1;
+  const invCell = 1 / cellM;
+  const halfDiag = cellM * 0.7072 + 1; // > cellM * sqrt(2)/2
+  const limSq = (maxDistM + halfDiag) * (maxDistM + halfDiag);
+  const bits = new Uint8Array(w * h);
+  for (let gy = 0; gy < h; gy++) {
+    const cy = minN + (gy + 0.5) * cellM;
+    const row = gy * w;
+    for (let gx = 0; gx < w; gx++) {
+      const cx = minE + (gx + 0.5) * cellM;
+      if (distToPackedPolylineSq(cx, cy, packed) <= limSq) bits[row + gx] = 1;
+    }
+  }
+  return { minE, minN, w, h, invCell, bits };
+}
+
+const IRPIN_MAX_DIST = RIVER_CUT_SIGMA_M * 4;
+const IRPIN_MAX_DIST_SQ = IRPIN_MAX_DIST * IRPIN_MAX_DIST;
+const IRPIN_INV_SIGMA_SQ = 1 / (RIVER_CUT_SIGMA_M * RIVER_CUT_SIGMA_M);
+const IRPIN_PACKED = packPolyline(IRPIN_CENTERLINE, IRPIN_MAX_DIST);
+const IRPIN_MASK = buildPolylineMask(IRPIN_PACKED, IRPIN_MAX_DIST, 100);
+
+const RAIL_MAX_DIST = RAIL_EMBANKMENT_SIGMA_M * 4;
+const RAIL_MAX_DIST_SQ = RAIL_MAX_DIST * RAIL_MAX_DIST;
+const RAIL_INV_SIGMA_SQ = 1 / (RAIL_EMBANKMENT_SIGMA_M * RAIL_EMBANKMENT_SIGMA_M);
+const RAIL_PACKED = packPolyline(RAILWAY_LINE, RAIL_MAX_DIST);
+const RAIL_MASK = buildPolylineMask(RAIL_PACKED, RAIL_MAX_DIST, 100);
+
+function runwayBlendPacked(e, n, base, packed) {
+  if (e < RWY_MIN_E || e > RWY_MAX_E || n < RWY_MIN_N || n > RWY_MAX_N) return base;
+  const d = pointSegDistXY(e, n, RWY15, RWY33);
   if (d >= RUNWAY_HALF_WIDTH_M + RUNWAY_BLEND_M) return base;
-  // проекция на ось ВПП
-  const dx = RWY33.e - RWY15.e; const dy = RWY33.n - RWY15.n;
-  const t = clamp(((e - RWY15.e) * dx + (n - RWY15.n) * dy) / (dx * dx + dy * dy), 0, 1);
-  const axis = shepard(control, RWY15.e + dx * t, RWY15.n + dy * t);
+  const px = e - RWY15.e;
+  const py = n - RWY15.n;
+  const t = clamp((px * RWY_DX + py * RWY_DY) / (RWY_DX * RWY_DX + RWY_DY * RWY_DY), 0, 1);
+  const axis = shepardPacked(packed, RWY15.e + RWY_DX * t, RWY15.n + RWY_DY * t);
   if (d <= RUNWAY_HALF_WIDTH_M) return axis;
   const s = (d - RUNWAY_HALF_WIDTH_M) / RUNWAY_BLEND_M;
   const w = s * s * (3 - 2 * s); // smoothstep
   return axis + (base - axis) * w;
 }
 
+function distToPackedPolyline(e, n, pl) {
+  const { segCount, ax, ay, dx, dy } = pl;
+  let best = Infinity;
+  for (let i = 0; i < segCount; i++) {
+    const l2 = dx[i] * dx[i] + dy[i] * dy[i];
+    let t = l2 > 0 ? ((e - ax[i]) * dx[i] + (n - ay[i]) * dy[i]) / l2 : 0;
+    t = clamp(t, 0, 1);
+    best = Math.min(best, Math.hypot(e - (ax[i] + t * dx[i]), n - (ay[i] + t * dy[i])));
+  }
+  return best;
+}
+
+const DEFAULT_ELEV_MODELS = new Map();
+
 function makeElevationModel(control, features) {
-  return (e, n) => {
-    let z = shepard(control, e, n);
-    z = runwayBlend(e, n, z, control);
-    if (features.riverCut) {
-      const d = distToPolyline({ e, n }, IRPIN_CENTERLINE);
-      if (d < RIVER_CUT_SIGMA_M * 4) {
-        // мостовой переход — насыпь/полотно на уровне поймы, без вреза русла
-        const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
-        const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
-        z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-((d / RIVER_CUT_SIGMA_M) ** 2));
+  const packed = packControlPoints(control);
+  const useRiver = !!features.riverCut;
+  const useRail = !!features.railEmbankment;
+  const irpinMinE = IRPIN_PACKED.minE, irpinMaxE = IRPIN_PACKED.maxE, irpinMinN = IRPIN_PACKED.minN, irpinMaxN = IRPIN_PACKED.maxN;
+  const railMinE = RAIL_PACKED.minE, railMaxE = RAIL_PACKED.maxE, railMinN = RAIL_PACKED.minN, railMaxN = RAIL_PACKED.maxN;
+  const imMinE = IRPIN_MASK.minE, imMinN = IRPIN_MASK.minN, imW = IRPIN_MASK.w, imInv = IRPIN_MASK.invCell, imBits = IRPIN_MASK.bits;
+  const rmMinE = RAIL_MASK.minE, rmMinN = RAIL_MASK.minN, rmW = RAIL_MASK.w, rmInv = RAIL_MASK.invCell, rmBits = RAIL_MASK.bits;
+  const { len, ce, cn, cz } = packed;
+
+  const applyFeatures = (e, n, z) => {
+    if (e >= RWY_MIN_E && e <= RWY_MAX_E && n >= RWY_MIN_N && n <= RWY_MAX_N) {
+      z = runwayBlendPacked(e, n, z, packed);
+    }
+    if (useRiver && e >= irpinMinE && e <= irpinMaxE && n >= irpinMinN && n <= irpinMaxN) {
+      if (imBits[(((n - imMinN) * imInv) | 0) * imW + (((e - imMinE) * imInv) | 0)]) {
+        const d = distToPackedPolyline(e, n, IRPIN_PACKED);
+        if (d < IRPIN_MAX_DIST) {
+          const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
+          const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
+          z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-((d / RIVER_CUT_SIGMA_M) ** 2));
+        }
       }
     }
-    if (features.railEmbankment) {
-      const d = distToPolyline({ e, n }, RAILWAY_LINE);
-      if (d < RAIL_EMBANKMENT_SIGMA_M * 4) {
-        // на переезде насыпь срезана до уровня дороги
-        const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
-        const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
-        const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
-        z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-((d / RAIL_EMBANKMENT_SIGMA_M) ** 2));
+    if (useRail && e >= railMinE && e <= railMaxE && n >= railMinN && n <= railMaxN) {
+      if (rmBits[(((n - rmMinN) * rmInv) | 0) * rmW + (((e - rmMinE) * rmInv) | 0)]) {
+        const d = distToPackedPolyline(e, n, RAIL_PACKED);
+        if (d < RAIL_MAX_DIST) {
+          const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
+          const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
+          const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
+          z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-((d / RAIL_EMBANKMENT_SIGMA_M) ** 2));
+        }
       }
     }
     return z;
+  };
+
+  return (e, n) => {
+    let sw = 0;
+    let sz = 0;
+    let z = NaN;
+    for (let i = 0; i < len; i++) {
+      const de = e - ce[i];
+      const dn = n - cn[i];
+      const d2 = de * de + dn * dn;
+      if (d2 < 1e-8) { z = cz[i]; break; }
+      const w = 1 / Math.pow(d2, SHEPARD_POWER / 2);
+      sw += w;
+      sz += w * cz[i];
+    }
+    if (z !== z) z = sz / sw;
+    return applyFeatures(e, n, z);
   };
 }
 
@@ -433,10 +587,70 @@ function better(a, b) {
   return a;
 }
 
+const NATURAL_COVER_CACHE_MAX = 8192;
+const naturalCoverCaches = new WeakMap();
+const envDemIds = new WeakMap();
+let nextDemId = 1;
+
+function getEnvDemId(env) {
+  let id = envDemIds.get(env);
+  if (!id) { id = nextDemId++; envDemIds.set(env, id); }
+  return id;
+}
+
+function bumpEnvDemId(env) {
+  const id = nextDemId++;
+  envDemIds.set(env, id);
+  if (env && typeof env.elevationAt === "function") env.elevationAt._demCacheId = id;
+  return id;
+}
+
+export function clearTerrainDemCaches() {
+  for (const m of DEFAULT_ELEV_MODELS.values()) {
+    if (m._clearCache) m._clearCache();
+  }
+  const def = DEFAULT_ENV;
+  if (def) {
+    if (def._zones) naturalCoverCaches.delete(def._zones);
+    if (def._model && def._model._clearCache) def._model._clearCache();
+    bumpEnvDemId(def);
+  }
+}
+
+export function getTerrainDemCacheStats() {
+  const def = DEFAULT_ENV;
+  const nc = def && def._zones ? naturalCoverCaches.get(def._zones) : null;
+  return {
+    naturalCoverSize: nc ? nc.map.size : 0,
+    naturalCoverMaxSize: NATURAL_COVER_CACHE_MAX,
+    defaultElevModels: DEFAULT_ELEV_MODELS.size,
+  };
+}
+
 function naturalCoverAt(p, zones) {
+  let entry = naturalCoverCaches.get(zones);
+  if (!entry || entry.len !== zones.length) {
+    entry = { len: zones.length, map: new Map() };
+    naturalCoverCaches.set(zones, entry);
+  }
+  const key = p.e + "," + p.n;
+  if (entry.map.has(key)) return entry.map.get(key);
+  const res = computeNaturalCoverAt(p, zones);
+  if (entry.map.size >= NATURAL_COVER_CACHE_MAX) {
+    entry.map.delete(entry.map.keys().next().value);
+  }
+  entry.map.set(key, res);
+  return res;
+}
+
+function computeNaturalCoverAt(p, zones) {
   let best = null;
-  for (const z of zones) {
+  const pe = p.e; const pn = p.n;
+  for (let i = 0; i < zones.length; i++) {
+    const z = zones[i];
     if (!z.polygon) continue;
+    const pad = z.kind === "railway" ? 12 : (z.kind === "berm" ? 3 : 0);
+    if (pe < z._minE - pad || pe > z._maxE + pad || pn < z._minN - pad || pn > z._maxN + pad) continue;
     const poly = z._poly;
     if (z.kind === "building" && pointInPoly(p, poly)) best = better(best, coverRecord("building", "terrain", z.labelRu, z.id));
     else if ((z.kind === "forest" || z.kind === "treeline") && pointInPoly(p, poly)) best = better(best, coverRecord("forest", "terrain", z.labelRu, z.id));
@@ -481,27 +695,64 @@ function engineeringCoverAt(engineeringState, pos, p) {
 
 // ------------------------------------------------------------------ окружение
 
+function computeBoundsEN(pts) {
+  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+  if (pts) {
+    for (let i = 0; i < pts.length; i++) {
+      const q = pts[i];
+      if (q.e < minE) minE = q.e;
+      if (q.e > maxE) maxE = q.e;
+      if (q.n < minN) minN = q.n;
+      if (q.n > maxN) maxN = q.n;
+    }
+  }
+  return { minE, maxE, minN, maxN };
+}
+
 function withInternal(zones) {
-  return zones.map((z) => ({
-    ...z,
-    _poly: z.polygon ? z.polygon.map((q) => ({ e: q.eastingM, n: q.northingM })) : null,
-    _line: z.points ? z.points.map((q) => ({ e: q.eastingM, n: q.northingM }))
-      : z.centerline ? z.centerline.map((q) => ({ e: q.eastingM, n: q.northingM })) : null,
-  }));
+  return zones.map((z) => {
+    const _poly = z.polygon ? z.polygon.map((q) => ({ e: q.eastingM, n: q.northingM })) : null;
+    const _line = z.points ? z.points.map((q) => ({ e: q.eastingM, n: q.northingM }))
+      : z.centerline ? z.centerline.map((q) => ({ e: q.eastingM, n: q.northingM })) : null;
+    const b = computeBoundsEN(_poly || _line);
+    return { ...z, _poly, _line, _minE: b.minE, _maxE: b.maxE, _minN: b.minN, _maxN: b.maxN };
+  });
 }
 
 /**
  * Непрерывное окружение AO Гостомеля.
  * options: { controlPoints?, riverCut = true, railEmbankment = true, zones?, extraZones?, engineeringState?, smokeClouds? }
  */
+let BASE_ZONES_INTERNAL = null;
+
 export function createHostomelTerrainEnv(options = {}) {
+  const useDefaultControl = !options.controlPoints || options.controlPoints === HOSTOMEL_DEM_CONTROL_POINTS;
+  const riverCut = options.riverCut !== false;
+  const railEmbankment = options.railEmbankment !== false;
   const control = (options.controlPoints ?? HOSTOMEL_DEM_CONTROL_POINTS).map((q) => ({ ...q }));
-  const model = makeElevationModel(control, { riverCut: options.riverCut !== false, railEmbankment: options.railEmbankment !== false });
+  let model;
+  if (useDefaultControl) {
+    const key = (riverCut ? 2 : 0) | (railEmbankment ? 1 : 0);
+    model = DEFAULT_ELEV_MODELS.get(key);
+    if (!model) {
+      model = makeElevationModel(HOSTOMEL_DEM_CONTROL_POINTS, { riverCut, railEmbankment });
+      DEFAULT_ELEV_MODELS.set(key, model);
+    }
+  } else {
+    model = makeElevationModel(control, { riverCut, railEmbankment });
+  }
   const baseZones = options.zones ?? HOSTOMEL_TERRAIN_ZONES;
   const osmParsed = normalizeOsmBuildings(options.osmBuildings, { elevationAt: (e, n) => model(e, n) });
-  const zones = withInternal([...baseZones, ...(options.extraZones ?? []), ...osmParsed.map(osmBuildingZone)]);
+  let zones;
+  if (baseZones === HOSTOMEL_TERRAIN_ZONES && !(options.extraZones && options.extraZones.length) && osmParsed.length === 0) {
+    if (!BASE_ZONES_INTERNAL) BASE_ZONES_INTERNAL = withInternal(HOSTOMEL_TERRAIN_ZONES);
+    zones = BASE_ZONES_INTERNAL.slice();
+  } else {
+    zones = withInternal([...baseZones, ...(options.extraZones ?? []), ...osmParsed.map(osmBuildingZone)]);
+  }
 
   const elevationAt = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") return model(a, b);
     const g = gridFromArgs(a, b);
     if (g === null) return NaN;
     return model(g.e, g.n);
@@ -521,14 +772,22 @@ export function createHostomelTerrainEnv(options = {}) {
     return {
       ...extraRest,
       ...(mergedObstacles.length ? { obstacles: mergedObstacles } : {}),
-      elevationAt: (x, p) => {
-        if (p && typeof p === "object") { const g = toAoGrid(p); return model(g.e, g.n); }
+      elevationAt: Object.assign((x, p) => {
+        if (p && typeof p === "object") {
+          if (typeof p.eastingM === "number" && typeof p.northingM === "number"
+              && (p.zone === undefined || p.zone === ZONE)
+              && (p.hemisphere === undefined || p.hemisphere === HEMI)) {
+            return model(p.eastingM, p.northingM);
+          }
+          const g = toAoGrid(p);
+          return model(g.e, g.n);
+        }
         if (typeof x === "number" && D > 0) {
           const f = clamp(x / D, 0, 1);
           return model(og.e + (tg.e - og.e) * f, og.n + (tg.n - og.n) * f);
         }
         return model(og.e, og.n);
-      },
+      }, { _reusePointSafe: true, _demCacheId: getEnvDemId(env) }),
     };
   };
 
@@ -563,7 +822,7 @@ export function createHostomelTerrainEnv(options = {}) {
     elevationAt,
     slopeAt,
     controlPoints: control.map((q) => ({ ...q })),
-    zones: zones.map(({ _poly, _line, ...z }) => z),
+    zones: zones.map(({ _poly, _line, _minE, _maxE, _minN, _maxN, ...z }) => z),
     referencePoints: HOSTOMEL_AO_REFERENCE_POINTS.map((p) => ({ ...p })),
   };
 
@@ -600,6 +859,9 @@ export function createHostomelTerrainEnv(options = {}) {
   env.coverAt = (pos, engineeringState = env.engineeringState) => coverAt(pos, env, engineeringState);
   env.resolveSoldierCover = (soldier, engineeringState = env.engineeringState) => resolveSoldierCover(soldier, env, engineeringState);
   env._zones = zones;
+  Object.defineProperty(env, "_model", { value: model, enumerable: false });
+  elevationAt._demCacheId = getEnvDemId(env);
+  elevationAt._reusePointSafe = true;
   return env;
 }
 
@@ -625,7 +887,18 @@ export function coverAt(pos, env = null, engineeringState = null) {
   let best = naturalCoverAt(p, E._zones);
   best = better(best, engineeringCoverAt(eng, pos, p));
   const out = best ?? coverRecord("open", "terrain", "открытое место");
-  return { ...out, eastingM: p.e, northingM: p.n, mgrs: aoPoint(p.e, p.n).mgrs, elevationM: E.elevationAt(p.e, p.n) };
+  const res = { ...out, eastingM: p.e, northingM: p.n, mgrs: undefined, elevationM: E.elevationAt(p.e, p.n) };
+  let _mgrs;
+  Object.defineProperty(res, "mgrs", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (_mgrs === undefined) _mgrs = aoPoint(p.e, p.n).mgrs;
+      return _mgrs;
+    },
+    set(v) { _mgrs = v; },
+  });
+  return res;
 }
 
 /**
@@ -740,12 +1013,43 @@ function segPolyIntervals(a, b, poly) {
   return out;
 }
 
+const obstacleGeomCache = new WeakMap();
+function getObstacleGeom(o) {
+  const src = o.polygon;
+  let g = obstacleGeomCache.get(o);
+  if (g && g.src === src && g.snapshot.length === src.length * 2) {
+    let same = true;
+    for (let i = 0; i < src.length; i++) {
+      const q = src[i];
+      if (!Object.is(g.snapshot[2 * i], q.eastingM ?? q.easting) || !Object.is(g.snapshot[2 * i + 1], q.northingM ?? q.northing)) {
+        same = false; break;
+      }
+    }
+    if (same) return g;
+  }
+  const poly = src.map((q) => ({ e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing }));
+  const snapshot = new Array(poly.length * 2);
+  for (let i = 0; i < poly.length; i++) { snapshot[2 * i] = poly[i].e; snapshot[2 * i + 1] = poly[i].n; }
+  const b = computeBoundsEN(poly);
+  g = { src, snapshot, poly, minE: b.minE, maxE: b.maxE, minN: b.minN, maxN: b.maxN };
+  obstacleGeomCache.set(o, g);
+  return g;
+}
+
 function losObstaclesAlong(env, a, b, targetId) {
+  const obs = env.obstacles;
+  if (!obs || !obs.length) return [];
+  const segMinE = a.e < b.e ? a.e : b.e;
+  const segMaxE = a.e > b.e ? a.e : b.e;
+  const segMinN = a.n < b.n ? a.n : b.n;
+  const segMaxN = a.n > b.n ? a.n : b.n;
   const out = [];
-  for (const o of env.obstacles ?? []) {
+  for (let i = 0; i < obs.length; i++) {
+    const o = obs[i];
     if (!o.polygon) continue;
-    const poly = o.polygon.map((q) => ({ e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing }));
-    for (const [s0, s1] of segPolyIntervals(a, b, poly)) {
+    const g = getObstacleGeom(o);
+    if (segMaxE < g.minE || segMinE > g.maxE || segMaxN < g.minN || segMinN > g.maxN) continue;
+    for (const [s0, s1] of segPolyIntervals(a, b, g.poly)) {
       // препятствие, внутри которого стоит сама цель или стрелок у края, не должно закрывать цель целиком:
       // здание защищает находящегося внутри, но стрельба изнутри/по краю учитывается как укрытие, а не как блок LOS
       out.push({ id: o.id, type: o.type, startM: s0, endM: s1, heightM: o.heightM, density: o.density });
@@ -785,11 +1089,14 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
   const coverBySoldierId = {};
   const coverDetailsBySoldierId = {};
   const positionsBySoldierId = {};
+  const gridBySoldierId = new Map();
+  const hasSmoke = Array.isArray(smokeClouds) && smokeClouds.length > 0;
   for (const s of [...A, ...D]) {
     const c = resolveSoldierCover(s, zonesEnv, eng);
     coverDetailsBySoldierId[s.id] = c;
     coverBySoldierId[s.id] = c.combatCover;
     const g = toAoGrid(s.combatPosition ?? s.position);
+    gridBySoldierId.set(s.id, g);
     positionsBySoldierId[s.id] = { ...aoPoint(g.e, g.n), elevationM: r2(env.elevationAt(g.e, g.n)) };
   }
 
@@ -799,26 +1106,28 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
   const distanceByPair = {};
 
   const evalPair = (sh, tg, shUnit, tgUnit, direction) => {
-    const a = toAoGrid(sh.combatPosition ?? sh.position);
-    const b = toAoGrid(tg.combatPosition ?? tg.position);
+    const a = gridBySoldierId.get(sh.id) ?? toAoGrid(sh.combatPosition ?? sh.position);
+    const b = gridBySoldierId.get(tg.id) ?? toAoGrid(tg.combatPosition ?? tg.position);
     const dist = Math.hypot(b.e - a.e, b.n - a.n);
+    const pa = P(a.e, a.n);
+    const pb = P(b.e, b.n);
     let los;
     if (dist <= 0.5) {
       los = { hasLOS: true, visibleFraction: 1, transmittance: 1, blockingPoint: null };
     } else {
       const obstacles = losObstaclesAlong(zonesEnv, a, b, tg.id);
       los = computeLineOfSight({
-        observer: P(a.e, a.n),
-        target: P(b.e, b.n),
+        observer: pa,
+        target: pb,
         observerStance: soldierStance(sh, shUnit),
         targetStance: soldierStance(tg, tgUnit),
-        terrain: typeof env.losTerrain === "function" ? env.losTerrain(P(a.e, a.n), P(b.e, b.n)) : { elevationAt: (x, p) => env.elevationAt(x, p) },
+        terrain: typeof env.losTerrain === "function" ? env.losTerrain(pa, pb) : { elevationAt: (x, p) => env.elevationAt(x, p) },
         obstacles,
         earthCurvature: options.earthCurvature ?? true,
         sampleStepM: options.sampleStepM ?? 2,
       });
     }
-    const smoke = smokeTransmittanceAlong(P(a.e, a.n), P(b.e, b.n), smokeClouds, options.optic ?? "naked_eye");
+    const smoke = hasSmoke ? smokeTransmittanceAlong(pa, pb, smokeClouds, options.optic ?? "naked_eye") : { transmittance: 1 };
     const smokeT = smoke.transmittance;
     const forestT = typeof los.transmittance === "number" ? los.transmittance : 1;
     const transmittance = forestT * smokeT;
@@ -1338,13 +1647,15 @@ export function addOsmBuildingsToEnv(env, buildings, opts = {}) {
   const parsed = normalizeOsmBuildings(buildings, { ...opts, elevationAt: (e, n) => E.elevationAt(e, n) });
   const zones = withInternal(parsed.map(osmBuildingZone));
   E._zones.push(...zones);
-  const pub = zones.map(({ _poly, _line, ...z }) => z);
+  const pub = zones.map(({ _poly, _line, _minE, _maxE, _minN, _maxN, ...z }) => z);
   E.zones.push(...pub);
   E.buildings.push(...pub);
   E.obstacles.push(...pub.map((z) => ({ id: z.id, type: "urban", polygon: z.polygon, heightM: z.heightM, osmBuilding: true })));
   E.osmBuildings = [...(E.osmBuildings ?? []), ...parsed.map(({ polygonEN, ...b }) => b)];
   if (Array.isArray(E._osmParsed)) E._osmParsed.push(...parsed);
   E.scene = { ...(E.scene ?? {}), buildings: E.buildings };
+  naturalCoverCaches.delete(E._zones);
+  bumpEnvDemId(E);
   return E;
 }
 

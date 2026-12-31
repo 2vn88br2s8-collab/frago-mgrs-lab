@@ -2,13 +2,13 @@
 // Препятствия: здания (полигоны + радиус зазора объекта), заборы/стены, реки (только мосты/броды),
 // железные дороги и насыпи (техника — только через переезд), крутые склоны по DEM.
 // Поиск: граф видимости по вершинам расширенных препятствий + детерминированная решётка точек для рельефа/укрытий,
-// Дейкстра по времени (или по времени с весом открытости при preferCover), затем спрямление пути.
+// поиск A* / Дейкстра по времени (или по времени с весом открытости при preferCover), затем спрямление пути.
 // Полностью детерминировано.
 
 import { readFileSync } from "node:fs";
 import { describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
-import { effectiveVehicleMass, evaluateSlopePassability } from "./physical_los.js";
+import { effectiveVehicleMass } from "./physical_los.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const PF = PROFILES.pathfinding ?? {};
@@ -28,6 +28,17 @@ function normPos(pos) {
 }
 
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function computeBounds(pts) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  }
+  // Точные границы задают область поиска; отсечение использует небольшой запас.
+  return { minX, maxX, minY, maxY };
+}
 
 function orient(a, b, c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); }
 
@@ -49,62 +60,83 @@ function segmentsIntersect(a, b, c, d) {
 
 /** Параметр t вдоль ab пересечения с cd, либо null. Для коллинеарных — null (касание обрабатывается выборкой). */
 function intersectionT(a, b, c, d) {
-  const r = { x: b.x - a.x, y: b.y - a.y };
-  const s = { x: d.x - c.x, y: d.y - c.y };
-  const den = r.x * s.y - r.y * s.x;
+  const rx = b.x - a.x; const ry = b.y - a.y;
+  const sx = d.x - c.x; const sy = d.y - c.y;
+  const den = rx * sy - ry * sx;
   if (Math.abs(den) < 1e-12) return null;
-  const t = ((c.x - a.x) * s.y - (c.y - a.y) * s.x) / den;
-  const u = ((c.x - a.x) * r.y - (c.y - a.y) * r.x) / den;
+  const cx = c.x - a.x; const cy = c.y - a.y;
+  const t = (cx * sy - cy * sx) / den;
+  const u = (cx * ry - cy * rx) / den;
   if (t < -EPS || t > 1 + EPS || u < -EPS || u > 1 + EPS) return null;
   return Math.min(1, Math.max(0, t));
 }
 
-function pointSegDist(p, a, b) {
-  const dx = b.x - a.x; const dy = b.y - a.y;
-  const l2 = dx * dx + dy * dy;
-  let t = l2 > 0 ? ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2 : 0;
-  t = Math.min(1, Math.max(0, t));
-  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+// Быстрое отсечение; вблизи порога используем исходное Math.hypot.
+function cmpXY(ex, ey, limit, inclusive) {
+  const d2 = ex * ex + ey * ey;
+  const l2 = limit * limit;
+  if (limit >= 0) {
+    if (d2 < l2 * 0.999999999) return true;
+    if (d2 > l2 * 1.000000001) return false;
+  }
+  const d = Math.hypot(ex, ey);
+  return inclusive ? d <= limit : d < limit;
 }
 
-function segSegDist(a, b, c, d) {
-  if (segmentsIntersect(a, b, c, d)) return 0;
-  return Math.min(pointSegDist(a, c, d), pointSegDist(b, c, d), pointSegDist(c, a, b), pointSegDist(d, a, b));
+function pointSegCmp(px, py, a, b, limit, inclusive) {
+  const dx = b.x - a.x; const dy = b.y - a.y;
+  const l2 = dx * dx + dy * dy;
+  let t = l2 > 0 ? ((px - a.x) * dx + (py - a.y) * dy) / l2 : 0;
+  t = Math.min(1, Math.max(0, t));
+  return cmpXY(px - (a.x + t * dx), py - (a.y + t * dy), limit, inclusive);
 }
 
 function pointInPoly(p, poly) {
+  const px = p.x; const py = p.y;
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const a = poly[i]; const b = poly[j];
-    if (pointSegDist(p, a, b) <= EPS) return true; // граница считается внутри
-    if ((a.y > p.y) !== (b.y > p.y)) {
-      const x = a.x + ((p.y - a.y) * (b.x - a.x)) / (b.y - a.y);
-      if (p.x < x) inside = !inside;
+    const dx = b.x - a.x; const dy = b.y - a.y;
+    const l2 = dx * dx + dy * dy;
+    let t = l2 > 0 ? ((px - a.x) * dx + (py - a.y) * dy) / l2 : 0;
+    t = Math.min(1, Math.max(0, t));
+    const ex = px - (a.x + t * dx);
+    const ey = py - (a.y + t * dy);
+    if (Math.abs(ex) <= 2 * EPS && Math.abs(ey) <= 2 * EPS && Math.hypot(ex, ey) <= EPS) return true; // граница считается внутри
+    if ((a.y > py) !== (b.y > py)) {
+      const x = a.x + ((py - a.y) * (b.x - a.x)) / (b.y - a.y);
+      if (px < x) inside = !inside;
     }
   }
   return inside;
 }
 
-function polyEdges(poly) {
-  const e = [];
-  for (let i = 0; i < poly.length; i++) e.push([poly[i], poly[(i + 1) % poly.length]]);
-  return e;
+function segSegDistLt(a, b, c, d, limit) {
+  if (segmentsIntersect(a, b, c, d)) return 0 < limit;
+  return pointSegCmp(a.x, a.y, c, d, limit, false)
+    || pointSegCmp(b.x, b.y, c, d, limit, false)
+    || pointSegCmp(c.x, c.y, a, b, limit, false)
+    || pointSegCmp(d.x, d.y, a, b, limit, false);
 }
 
-function segPolyDist(a, b, poly) {
-  if (pointInPoly(a, poly) || pointInPoly(b, poly)) return 0;
-  let m = Infinity;
-  for (const [c, d] of polyEdges(poly)) m = Math.min(m, segSegDist(a, b, c, d));
-  return m;
+function segPolyDistLt(a, b, poly, limit) {
+  if (pointInPoly(a, poly) || pointInPoly(b, poly)) return 0 < limit;
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const c = poly[i];
+    const d = poly[(i + 1) % n];
+    if (segSegDistLt(a, b, c, d, limit)) return true;
+  }
+  return false;
 }
 
-function distToPolyline(p, line) {
-  let m = Infinity;
-  for (let i = 0; i + 1 < line.length; i++) m = Math.min(m, pointSegDist(p, line[i], line[i + 1]));
-  return m;
+function polylineWithin(p, line, limit) {
+  for (let i = 0; i + 1 < line.length; i++) {
+    if (pointSegCmp(p.x, p.y, line[i], line[i + 1], limit, true)) return true;
+  }
+  return false;
 }
 
-/** Выпуклая оболочка (Эндрю). */
 function convexHull(pts) {
   const p = [...pts].sort((a, b) => a.x - b.x || a.y - b.y);
   if (p.length <= 2) return p;
@@ -121,16 +153,15 @@ function convexHull(pts) {
 function offsetConvex(poly, r, arcStepDeg = 15) {
   const hull = convexHull(poly);
   if (r <= 0) return hull;
-  // ориентация CCW
   let area = 0;
   for (let i = 0; i < hull.length; i++) { const a = hull[i]; const b = hull[(i + 1) % hull.length]; area += a.x * b.y - b.x * a.y; }
   const h = area < 0 ? [...hull].reverse() : hull;
   const n = h.length;
   const out = [];
-  const rr = r / Math.cos((arcStepDeg * DEG) / 2); // радиус описанной дуги
+  const rr = r / Math.cos((arcStepDeg * DEG) / 2);
   for (let i = 0; i < n; i++) {
     const prev = h[(i - 1 + n) % n]; const cur = h[i]; const next = h[(i + 1) % n];
-    let a1 = Math.atan2(cur.y - prev.y, cur.x - prev.x) - Math.PI / 2; // внешняя нормаль входящего ребра (CCW => правая)
+    let a1 = Math.atan2(cur.y - prev.y, cur.x - prev.x) - Math.PI / 2;
     let a2 = Math.atan2(next.y - cur.y, next.x - cur.x) - Math.PI / 2;
     let delta = a2 - a1;
     while (delta < 0) delta += 2 * Math.PI;
@@ -176,50 +207,116 @@ function fenceRule(fenceType, mover) {
 
 // ------------------------------------------------------------------ подготовка сцены
 
+// Слабый кэш разобранных UTM-точек; проверяет изменения всех исходных координат.
+const utmPtsCache = new WeakMap();
+
+function snapshotInput(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(snapshotInput);
+  const out = {};
+  for (const k of Object.keys(v)) out[k] = snapshotInput(v[k]);
+  return out;
+}
+
+function sameInput(v, snap) {
+  if (v === null || typeof v !== "object") return Object.is(v, snap);
+  if (snap === null || typeof snap !== "object") return false;
+  if (Array.isArray(v) !== Array.isArray(snap)) return false;
+  if (Array.isArray(v)) {
+    if (v.length !== snap.length) return false;
+    for (let i = 0; i < v.length; i++) if (!sameInput(v[i], snap[i])) return false;
+    return true;
+  }
+  let n = 0;
+  for (const k in v) {
+    if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+    n++;
+    if (!Object.prototype.hasOwnProperty.call(snap, k) || !sameInput(v[k], snap[k])) return false;
+  }
+  return n === Object.keys(snap).length;
+}
+
+function getCachedUtmPoints(pts) {
+  const len = pts.length;
+  const cached = utmPtsCache.get(pts);
+  if (cached && sameInput(pts, cached.input)) return cached.utm;
+  const utm = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const u = normPos(pts[i]);
+    utm[i] = { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+  }
+  utmPtsCache.set(pts, { input: snapshotInput(pts), utm });
+  return utm;
+}
+
 function toLocalFactory(origin) {
-  return (pos) => {
+  const oz = origin.zone;
+  const oh = origin.hemisphere;
+  const oe = origin.eastingM;
+  const on = origin.northingM;
+  const fn = (pos) => {
     const u = normPos(pos);
     let e = u.eastingM; let n = u.northingM;
-    if (u.zone !== origin.zone || (u.hemisphere ?? "N") !== origin.hemisphere) {
+    if (u.zone !== oz || (u.hemisphere ?? "N") !== oh) {
       const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
-      const re = latLonToUtm(ll.lat, ll.lon, { zone: origin.zone });
+      const re = latLonToUtm(ll.lat, ll.lon, { zone: oz });
       e = re.eastingM; n = re.northingM;
     }
-    return { x: e - origin.eastingM, y: n - origin.northingM };
+    return { x: e - oe, y: n - on };
   };
+  fn.origin = origin;
+  return fn;
+}
+
+function convertPtsToLocal(pts, toLocal) {
+  const origin = toLocal.origin;
+  const utm = getCachedUtmPoints(pts);
+  const len = utm.length;
+  const out = new Array(len);
+  const oz = origin.zone;
+  const oh = origin.hemisphere;
+  const oe = origin.eastingM;
+  const on = origin.northingM;
+  for (let i = 0; i < len; i++) {
+    const u = utm[i];
+    if (u.zone === oz && u.hemisphere === oh) {
+      out[i] = { x: u.eastingM - oe, y: u.northingM - on };
+    } else {
+      const ll = utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM);
+      const re = latLonToUtm(ll.lat, ll.lon, { zone: oz });
+      out[i] = { x: re.eastingM - oe, y: re.northingM - on };
+    }
+  }
+  return out;
 }
 
 function asPolygon(o, toLocal) {
   const pts = o.polygon ?? o.points ?? o;
-  return pts.map(toLocal);
+  return convertPtsToLocal(pts, toLocal);
 }
 
 function asLine(o, toLocal) {
   const pts = o.points ?? o.line ?? o;
-  return pts.map(toLocal);
+  return convertPtsToLocal(pts, toLocal);
 }
+
+const FAIL_BUILDING = Object.freeze({ ok: false, why: "building" });
+const FAIL_RIVER = Object.freeze({ ok: false, why: "river" });
+const FAIL_FENCE = Object.freeze({ ok: false, why: "fence" });
+const FAIL_RAILWAY = Object.freeze({ ok: false, why: "railway" });
+const FAIL_SLOPE = Object.freeze({ ok: false, why: "slope" });
+const SLOPE_OK_FLAT = Object.freeze({ ok: true, factor: 1 });
+const SLOPE_FAIL = Object.freeze({ ok: false });
+const EMPTY_ARR = Object.freeze([]);
 
 // ------------------------------------------------------------------ основной поиск
 
 /**
  * Поиск маршрута.
- * req: {
- *   start, goal, profileId, loadKg, gait, surface,
- *   buildings: [{ id, polygon: [pos] }],
- *   fences: [{ id, type: "light_wood"|"wire"|"concrete_wall", points: [pos] }],
- *   rivers: [{ id, polygon: [pos] }],
- *   crossings: [{ id, type: "bridge"|"ford", polygon | points, widthM, depthM, allowedProfiles }],
- *   railways: [{ id, type: "railway"|"embankment", points }],
- *   levelCrossings: [{ id, points | polygon, widthM }],
- *   coverAreas: [{ id, polygon }], coverLines: [{ id, points, radiusM }],
- *   elevationAt: (eastingM, northingM) => m,
- *   preferCover, cellM, bounds: { minE, minN, maxE, maxN } (локальные смещения не используются — абсолютные UTM)
- * }
  */
 export function findPath(req = {}) {
   const mover = moverInfo(req.profileId);
   const surfaceReq = req.surface ?? "dirt";
-  // груз техники: payloadKg или loadRatio (по умолчанию 0 — прежнее поведение)
   const loadInfo = mover.isVehicle ? effectiveVehicleMass(mover.id, { surface: surfaceReq, payloadKg: req.payloadKg, loadRatio: req.loadRatio }) : null;
   if (loadInfo) {
     mover.maxClimbDeg = loadInfo.effectiveMaxClimbDeg;
@@ -233,14 +330,22 @@ export function findPath(req = {}) {
   const Gt = toLocal(req.goal);
   const surface = surfaceReq;
 
-  const buildings = (req.buildings ?? []).map((b, i) => ({ id: b.id ?? "building_" + i, poly: asPolygon(b, toLocal) }));
-  const fences = (req.fences ?? []).map((f, i) => ({ id: f.id ?? "fence_" + i, type: f.type ?? "light_wood", line: asLine(f, toLocal) }));
-  const rivers = (req.rivers ?? []).map((r, i) => ({ id: r.id ?? "river_" + i, poly: asPolygon(r, toLocal) }));
+  const buildings = (req.buildings ?? []).map((b, i) => {
+    const poly = asPolygon(b, toLocal);
+    return { id: b.id ?? "building_" + i, poly, ...computeBounds(poly) };
+  });
+  const fences = (req.fences ?? []).map((f, i) => {
+    const line = asLine(f, toLocal);
+    return { id: f.id ?? "fence_" + i, type: f.type ?? "light_wood", line, ...computeBounds(line) };
+  });
+  const rivers = (req.rivers ?? []).map((r, i) => {
+    const poly = asPolygon(r, toLocal);
+    return { id: r.id ?? "river_" + i, poly, ...computeBounds(poly) };
+  });
   const corridorPoly = (c) => {
     if (c.polygon) return asPolygon(c, toLocal);
     const line = asLine(c, toLocal);
     const w = (c.widthM ?? 8) / 2;
-    // прямоугольник вокруг отрезка (для ломаной — выпуклая оболочка расширенных точек)
     const pts = [];
     for (let i = 0; i + 1 < line.length; i++) {
       const a = line[i]; const b = line[i + 1];
@@ -255,27 +360,100 @@ export function findPath(req = {}) {
   const crossings = (req.crossings ?? []).map((c, i) => {
     const depthOk = c.type !== "ford" || (c.depthM ?? 0) <= (c.maxDepthM ?? fordLimit) + EPS && (c.depthM ?? 0) <= fordLimit + EPS;
     const allowed = !c.allowedProfiles || c.allowedProfiles.includes(mover.id) || (!mover.isVehicle && c.allowedProfiles.includes("infantry"));
-    return { id: c.id ?? "crossing_" + i, type: c.type ?? "bridge", poly: corridorPoly(c), usable: depthOk && allowed };
+    const poly = corridorPoly(c);
+    return { id: c.id ?? "crossing_" + i, type: c.type ?? "bridge", poly, usable: depthOk && allowed, ...computeBounds(poly) };
   }).filter((c) => c.usable);
-  const railways = (req.railways ?? []).map((r, i) => ({ id: r.id ?? "railway_" + i, type: r.type ?? "railway", line: asLine(r, toLocal), poly: r.polygon ? asPolygon(r, toLocal) : null }));
-  const levelCrossings = (req.levelCrossings ?? []).map((c, i) => ({ id: c.id ?? "level_crossing_" + i, type: "level_crossing", poly: corridorPoly({ widthM: 10, ...c }) }));
-  const coverAreas = (req.coverAreas ?? []).map((c, i) => ({ id: c.id ?? "cover_" + i, poly: asPolygon(c, toLocal) }));
-  const coverLines = (req.coverLines ?? []).map((c, i) => ({ id: c.id ?? "coverline_" + i, line: asLine(c, toLocal), radiusM: c.radiusM ?? PF.cover?.corridorRadiusM ?? 10 }));
+  const railways = (req.railways ?? []).map((r, i) => {
+    const line = asLine(r, toLocal);
+    const poly = r.polygon ? asPolygon(r, toLocal) : null;
+    const b = computeBounds(poly ? line.concat(poly) : line);
+    return { id: r.id ?? "railway_" + i, type: r.type ?? "railway", line, poly, ...b };
+  });
+  const levelCrossings = (req.levelCrossings ?? []).map((c, i) => {
+    const poly = corridorPoly({ widthM: 10, ...c });
+    return { id: c.id ?? "level_crossing_" + i, type: "level_crossing", poly, ...computeBounds(poly) };
+  });
+  const coverAreas = (req.coverAreas ?? []).map((c, i) => {
+    const poly = asPolygon(c, toLocal);
+    return { id: c.id ?? "cover_" + i, poly, ...computeBounds(poly) };
+  });
+  const coverLines = (req.coverLines ?? []).map((c, i) => {
+    const line = asLine(c, toLocal);
+    const radiusM = c.radiusM ?? PF.cover?.corridorRadiusM ?? 10;
+    return { id: c.id ?? "coverline_" + i, line, radiusM, radiusSq: radiusM * radiusM, ...computeBounds(line) };
+  });
   const buildingCoverDist = PF.cover?.buildingCoverDistanceM ?? 12;
+  const buildingCoverDistSq = buildingCoverDist * buildingCoverDist;
+
+  const hasBuildings = buildings.length > 0;
+  const hasFences = fences.length > 0;
+  const hasRivers = rivers.length > 0;
+  const hasCrossings = crossings.length > 0;
+  const hasRailways = railways.length > 0;
+  const hasCover = coverAreas.length > 0 || coverLines.length > 0 || hasBuildings;
 
   const elevationAt = typeof req.elevationAt === "function" ? req.elevationAt : null;
-  const elev = (p) => (elevationAt ? elevationAt(origin.eastingM + p.x, origin.northingM + p.y) : 0);
+  const oe = origin.eastingM;
+  const on = origin.northingM;
+  const fastDemElev = elevationAt !== null && typeof elevationAt._demCacheId === "number";
+  const elevMemo = elevationAt && !fastDemElev ? new Map() : null;
+  const ELEV_MEMO_MAX = 16384;
+  const elevXY = fastDemElev
+    ? (x, y) => elevationAt(oe + x, on + y)
+    : (x, y) => {
+        if (!elevationAt) return 0;
+        const k = x + "," + y;
+        const hit = elevMemo.get(k);
+        if (hit !== undefined) return hit;
+        const val = elevationAt(oe + x, on + y);
+        if (elevMemo.size >= ELEV_MEMO_MAX) {
+          elevMemo.delete(elevMemo.keys().next().value);
+        }
+        elevMemo.set(k, val);
+        return val;
+      };
+  const elev = (p) => elevXY(p.x, p.y);
 
   const clr = mover.clearanceM;
+  const clrLim = clr - 1e-6;
+  const clrLimSq = clrLim > 0 ? clrLim * clrLim : -1;
 
-  // --- проверки точек
-  const inWater = (p) => rivers.some((r) => pointInPoly(p, r.poly));
-  const onCrossing = (p) => crossings.some((c) => pointInPoly(p, c.poly));
-  const blockedByBuilding = (p) => buildings.some((b) => {
-    if (pointInPoly(p, b.poly)) return true;
-    for (const [c, d] of polyEdges(b.poly)) if (pointSegDist(p, c, d) < clr - 1e-6) return true;
+  // --- проверки точек с AABB-отсечением
+  const inWater = (p) => {
+    if (!hasRivers) return false;
+    const px = p.x; const py = p.y;
+    for (let i = 0; i < rivers.length; i++) {
+      const r = rivers[i];
+      if (px < r.minX - EPS || px > r.maxX + EPS || py < r.minY - EPS || py > r.maxY + EPS) continue;
+      if (pointInPoly(p, r.poly)) return true;
+    }
     return false;
-  });
+  };
+  const onCrossing = (p) => {
+    if (!hasCrossings) return false;
+    const px = p.x; const py = p.y;
+    for (let i = 0; i < crossings.length; i++) {
+      const c = crossings[i];
+      if (px < c.minX - EPS || px > c.maxX + EPS || py < c.minY - EPS || py > c.maxY + EPS) continue;
+      if (pointInPoly(p, c.poly)) return true;
+    }
+    return false;
+  };
+  const blockedByBuilding = (p) => {
+    if (!hasBuildings) return false;
+    const px = p.x; const py = p.y;
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i];
+      if (px < b.minX - clr || px > b.maxX + clr || py < b.minY - clr || py > b.maxY + clr) continue;
+      if (pointInPoly(p, b.poly)) return true;
+      const poly = b.poly;
+      const n = poly.length;
+      for (let k = 0; k < n; k++) {
+        if (pointSegCmp(px, py, poly[k], poly[(k + 1) % n], clrLim, false)) return true;
+      }
+    }
+    return false;
+  };
 
   const fail = (reason) => ({
     found: false, reason, profileId: mover.id, waypoints: [], totalDistanceM: 0, totalTimeS: 0, etaSec: 0,
@@ -288,19 +466,27 @@ export function findPath(req = {}) {
   if ((inWater(S) && !onCrossing(S)) || (inWater(Gt) && !onCrossing(Gt))) return fail("start or goal in water");
 
   // --- область поиска
-  const allPts = [S, Gt];
-  for (const b of buildings) allPts.push(...b.poly);
-  for (const f of fences) allPts.push(...f.line);
-  for (const r of rivers) allPts.push(...r.poly);
-  for (const r of railways) { allPts.push(...r.line); if (r.poly) allPts.push(...r.poly); }
-  for (const c of crossings) allPts.push(...c.poly);
-  for (const c of levelCrossings) allPts.push(...c.poly);
-  for (const c of coverAreas) allPts.push(...c.poly);
-  for (const c of coverLines) allPts.push(...c.line);
-  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const p of allPts) { minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); }
+  let minX = Math.min(S.x, Gt.x); let maxX = Math.max(S.x, Gt.x);
+  let minY = Math.min(S.y, Gt.y); let maxY = Math.max(S.y, Gt.y);
+  const expandBounds = (arr) => {
+    for (let i = 0; i < arr.length; i++) {
+      const b = arr[i];
+      if (b.minX < minX) minX = b.minX;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+  };
+  expandBounds(buildings);
+  expandBounds(fences);
+  expandBounds(rivers);
+  expandBounds(railways);
+  expandBounds(crossings);
+  expandBounds(levelCrossings);
+  expandBounds(coverAreas);
+  expandBounds(coverLines);
+
   const span = Math.max(maxX - minX, maxY - minY, 1);
-  // при наличии DEM запас больше: крутой холм может перекрывать прямой коридор, и объезд идёт в стороне
   const margin = req.marginM ?? (elevationAt ? Math.max(80, span * 0.5) : Math.max(30, span * 0.15));
   minX -= margin; minY -= margin; maxX += margin; maxY += margin;
   if (req.bounds) {
@@ -313,73 +499,9 @@ export function findPath(req = {}) {
     minY = Math.min(minY, S.y, Gt.y); maxY = Math.max(maxY, S.y, Gt.y);
   }
 
-  // --- узлы
-  const nodes = [];
-  const addNode = (p, tag) => { nodes.push({ x: p.x, y: p.y, tag }); return nodes.length - 1; };
-  addNode(S, "start");
-  addNode(Gt, "goal");
-
-  const expanded = buildings.map((b) => ({ ...b, exp: offsetConvex(b.poly, clr + 0.02) }));
-  for (const b of expanded) for (const v of b.exp) addNode(v, "building");
-
-  // концы заборов: точки обхода за торцами
-  const endpointNodes = (line, extra) => {
-    const out = [];
-    const ends = [[line[0], line[1]], [line[line.length - 1], line[line.length - 2]]];
-    for (const [end, inner] of ends) {
-      const L = Math.hypot(end.x - inner.x, end.y - inner.y) || 1;
-      const ux = (end.x - inner.x) / L; const uy = (end.y - inner.y) / L;
-      for (const off of [extra, extra + 3]) {
-        out.push({ x: end.x + ux * off, y: end.y + uy * off });
-        // боковые точки у торца
-        out.push({ x: end.x + ux * off - uy * off, y: end.y + uy * off + ux * off });
-        out.push({ x: end.x + ux * off + uy * off, y: end.y + uy * off - ux * off });
-      }
-    }
-    return out;
-  };
-  for (const f of fences) {
-    for (const v of f.line) addNode(v, "fence_vertex");
-    for (const p of endpointNodes(f.line, clr + 0.5)) addNode(p, "fence_end");
-  }
-  for (const r of railways) for (const p of endpointNodes(r.line, clr + 0.5)) addNode(p, "railway_end");
-  const portalPoints = (poly) => {
-    const c = { x: 0, y: 0 };
-    for (const p of poly) { c.x += p.x / poly.length; c.y += p.y / poly.length; }
-    const pts = [c];
-    for (const v of poly) pts.push({ x: c.x + (v.x - c.x) * 1.15, y: c.y + (v.y - c.y) * 1.15 });
-    // середины рёбер, вынесенные наружу
-    for (let i = 0; i < poly.length; i++) {
-      const a = poly[i]; const b = poly[(i + 1) % poly.length];
-      const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-      pts.push({ x: c.x + (m.x - c.x) * 1.2, y: c.y + (m.y - c.y) * 1.2 });
-    }
-    return pts;
-  };
-  for (const c of crossings) for (const p of portalPoints(c.poly)) addNode(p, "crossing");
-  for (const c of levelCrossings) for (const p of portalPoints(c.poly)) addNode(p, "level_crossing");
-
-  // решётка (квадратная, в метрах) — для рельефа, укрытий и обходов
   let cell = req.cellM ?? PF.defaultCellM ?? 4;
-  const needLattice = true;
-  if (needLattice) {
-    const maxNodes = req.maxLatticeNodes ?? 24000;
-    while (((maxX - minX) / cell + 1) * ((maxY - minY) / cell + 1) > maxNodes) cell *= 1.5;
-    const ox = Math.floor(minX / cell) * cell;
-    const oy = Math.floor(minY / cell) * cell;
-    for (let x = ox; x <= maxX + EPS; x += cell) {
-      for (let y = oy; y <= maxY + EPS; y += cell) addNode({ x, y }, "lattice");
-    }
-  }
-
-  // фильтрация узлов
-  const valid = nodes.map((p) => {
-    if (p.x < minX - EPS || p.x > maxX + EPS || p.y < minY - EPS || p.y > maxY + EPS) return false;
-    if (blockedByBuilding(p)) return false;
-    if (inWater(p) && !onCrossing(p)) return false;
-    return true;
-  });
-  valid[0] = true; valid[1] = true;
+  const maxNodes = req.maxLatticeNodes ?? 24000;
+  while (((maxX - minX) / cell + 1) * ((maxY - minY) / cell + 1) > maxNodes) cell *= 1.5;
 
   // --- оценка сегмента
   const baseSpeed = (() => {
@@ -387,248 +509,606 @@ export function findPath(req = {}) {
     const ent = createPhysicalEntity({ profileId: mover.id });
     const v = computeMaxSpeedMps(ent, surface, 0, { gait: req.gait ?? "walk" });
     const v0 = v > 0 ? v : 1.0;
-    // гружёная машина медленнее и на ровном: скорость ~ 1/sqrt(полной массы / базовой)
     return loadInfo ? v0 / Math.sqrt(loadInfo.massRatio) : v0;
   })();
 
   const sampleStep = Math.min(1, cell / 2);
+  const preferCover = !!req.preferCover;
+  const exposureWeight = req.exposureWeight ?? PF.cover?.exposureWeight ?? 2.5;
+  const effMaxClimb = mover.maxClimbDeg + 1e-9;
+  const effMaxSide = mover.isVehicle ? mover.maxSideSlopeDeg + 1e-9 : Infinity;
 
   function inCover(p) {
-    for (const c of coverAreas) if (pointInPoly(p, c.poly)) return true;
-    for (const c of coverLines) if (distToPolyline(p, c.line) <= c.radiusM) return true;
-    for (const b of buildings) {
+    if (!hasCover) return false;
+    const px = p.x; const py = p.y;
+    for (let i = 0; i < coverAreas.length; i++) {
+      const c = coverAreas[i];
+      if (px < c.minX - EPS || px > c.maxX + EPS || py < c.minY - EPS || py > c.maxY + EPS) continue;
+      if (pointInPoly(p, c.poly)) return true;
+    }
+    for (let i = 0; i < coverLines.length; i++) {
+      const c = coverLines[i];
+      if (px < c.minX - c.radiusM || px > c.maxX + c.radiusM || py < c.minY - c.radiusM || py > c.maxY + c.radiusM) continue;
+      if (polylineWithin(p, c.line, c.radiusM)) return true;
+    }
+    for (let i = 0; i < buildings.length; i++) {
+      const b = buildings[i];
+      if (px < b.minX - buildingCoverDist || px > b.maxX + buildingCoverDist || py < b.minY - buildingCoverDist || py > b.maxY + buildingCoverDist) continue;
       if (pointInPoly(p, b.poly)) return true;
-      for (const [c, d] of polyEdges(b.poly)) if (pointSegDist(p, c, d) <= buildingCoverDist) return true;
+      const poly = b.poly;
+      const n = poly.length;
+      for (let k = 0; k < n; k++) {
+        if (pointSegCmp(px, py, poly[k], poly[(k + 1) % n], buildingCoverDist, true)) return true;
+      }
     }
     return false;
   }
 
   function slopeCheck(a, b, len) {
-    if (!elevationAt) return { ok: true, factor: 1 };
+    if (!elevationAt) return SLOPE_OK_FLAT;
     const n = Math.max(1, Math.ceil(len / 2));
-    const ux = (b.x - a.x) / len; const uy = (b.y - a.y) / len;
-    let prev = elev(a);
+    const dx = b.x - a.x; const dy = b.y - a.y;
+    const ux = dx / len; const uy = dy / len;
+    const horiz = len / n;
+    let prev = elevXY(a.x, a.y);
     let worst = 0;
+    const w = 2;
+    const wuy = uy * w; const wux = ux * w;
     for (let i = 1; i <= n; i++) {
       const t = i / n;
-      const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
-      const e = elev(p);
-      const horiz = len / n;
+      const e = elevXY(a.x + dx * t, a.y + dy * t);
       const grade = Math.atan2(e - prev, horiz) / DEG;
       prev = e;
-      const pm = { x: a.x + (b.x - a.x) * (t - 0.5 / n), y: a.y + (b.y - a.y) * (t - 0.5 / n) };
-      const w = 2;
-      const l = elev({ x: pm.x - uy * w, y: pm.y + ux * w });
-      const r = elev({ x: pm.x + uy * w, y: pm.y - ux * w });
-      const side = Math.atan2(l - r, 2 * w) / DEG;
       if (mover.isVehicle) {
-        const ps = evaluateSlopePassability(mover.id, { climbDeg: Math.abs(grade), sideSlopeDeg: side, surface, payloadKg: req.payloadKg, loadRatio: req.loadRatio });
-        if (!ps.passable) return { ok: false };
-      } else if (Math.abs(grade) > mover.maxClimbDeg + 1e-9) return { ok: false };
-      worst = Math.max(worst, grade);
+        if (loadInfo?.overloaded || Math.abs(grade) > effMaxClimb || !Number.isFinite(grade)) return SLOPE_FAIL;
+        const tm = t - 0.5 / n;
+        const pmx = a.x + dx * tm; const pmy = a.y + dy * tm;
+        const l = elevXY(pmx - wuy, pmy + wux);
+        const r = elevXY(pmx + wuy, pmy - wux);
+        const side = Math.atan2(l - r, 2 * w) / DEG;
+        if (Math.abs(side) > effMaxSide || !Number.isFinite(side)) return SLOPE_FAIL;
+      } else if (Math.abs(grade) > effMaxClimb) {
+        return SLOPE_FAIL;
+      }
+      if (grade > worst) worst = grade;
     }
     let factor = 1;
     if (worst > 0) factor = Math.max(0.2, 1 - worst * (mover.isVehicle ? 0.03 : 0.035));
     if (mover.isVehicle && worst > 0) {
-      // скорость в гору падает с грузом: запас до эффективного предельного подъёма
       const margin = clamp01(1 - worst / Math.max(mover.maxClimbDeg, 1e-6));
       factor *= Math.max(0.15, 0.4 + 0.6 * margin) / Math.max(0.15, 0.4 + 0.6 * clamp01(1 - worst / 30));
     }
     return { ok: true, factor };
   }
 
-  function evalSegment(a, b) {
-    const len = dist(a, b);
-    if (len < EPS) return { ok: true, len: 0, time: 0, exposed: 0, fences: [], railways: [], crossings: [], level: [] };
-    // здания
-    for (const bl of buildings) {
-      if (segPolyDist(a, b, bl.poly) < clr - 1e-6) return { ok: false, why: "building" };
-    }
-    // реки: выборка
+  const fullExposureCache = new Map();
+  const FULL_EXPOSURE_CACHE_MAX = 4096;
+  function fullExposure(len) {
+    const hit = fullExposureCache.get(len);
+    if (hit !== undefined) return hit;
     const n = Math.max(2, Math.ceil(len / sampleStep));
-    let exposed = 0;
-    for (let i = 0; i <= n; i++) {
-      const t = i / n;
-      const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
-      if (inWater(p) && !onCrossing(p)) return { ok: false, why: "river" };
-      if (i < n) {
-        const tm = (i + 0.5) / n;
-        const pm = { x: a.x + (b.x - a.x) * tm, y: a.y + (b.y - a.y) * tm };
-        if (!inCover(pm)) exposed += len / n;
-      }
-    }
-    // заборы
-    const crossedF = [];
-    let extraTime = 0;
-    for (const f of fences) {
-      let hit = false;
-      for (let i = 0; i + 1 < f.line.length; i++) if (segmentsIntersect(a, b, f.line[i], f.line[i + 1])) { hit = true; break; }
-      if (!hit) continue;
-      const rule = fenceRule(f.type, mover);
-      if (rule.mode === "impassable") return { ok: false, why: "fence" };
-      crossedF.push({ id: f.id, type: f.type, mode: rule.mode });
-      if (!mover.isVehicle) {
-        const inf = PF.infantry ?? {};
-        extraTime += (inf.fenceVaultTimeS ?? 6) + 1 / (inf.fenceCrossSpeedMps ?? 0.4) - 1 / baseSpeed;
-      } else {
-        extraTime += (rule.def.breachTimeS ?? 4) + (1 / ((rule.def.breachSpeedFactor ?? 0.35) * baseSpeed) - 1 / baseSpeed) * Math.max(1, clr * 2);
-      }
-    }
-    // железные дороги / насыпи
-    const crossedR = [];
-    const usedLevel = [];
-    for (const r of railways) {
-      const hits = [];
-      for (let i = 0; i + 1 < r.line.length; i++) {
-        const t = intersectionT(a, b, r.line[i], r.line[i + 1]);
-        if (t !== null) hits.push(t);
-        else if (segmentsIntersect(a, b, r.line[i], r.line[i + 1])) hits.push(0.5);
-      }
-      if (r.poly && (pointInPoly(a, r.poly) || pointInPoly(b, r.poly) || polyEdges(r.poly).some(([c, d]) => segmentsIntersect(a, b, c, d)))) hits.push(0.5);
-      if (!hits.length) continue;
-      let viaLevel = true;
-      for (const t of hits) {
-        const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
-        const lc = levelCrossings.find((c) => pointInPoly(p, c.poly));
-        if (lc) { if (!usedLevel.includes(lc.id)) usedLevel.push(lc.id); } else viaLevel = false;
-      }
-      if (viaLevel) continue;
-      if (mover.isVehicle) return { ok: false, why: "railway" };
-      crossedR.push({ id: r.id, type: r.type });
-      const inf = PF.infantry ?? {};
-      extraTime += (inf.railwayCrossTimeS ?? 8) + 2 / (inf.railwayCrossSpeedMps ?? 0.5) - 2 / baseSpeed;
-    }
-    const slope = slopeCheck(a, b, len);
-    if (!slope.ok) return { ok: false, why: "slope" };
-    const time = len / (baseSpeed * slope.factor) + Math.max(0, extraTime);
-    // использованные переправы: сегмент проходит через воду внутри коридора
-    const used = [];
-    for (const c of crossings) {
-      let inC = false; let inW = false;
-      for (let i = 0; i <= n; i++) {
-        const t = i / n;
-        const p = { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t };
-        if (pointInPoly(p, c.poly)) { inC = true; if (inWater(p)) inW = true; }
-      }
-      if (inC && inW) used.push({ id: c.id, type: c.type });
-    }
-    return { ok: true, len, time, exposed, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel };
+    const stepLen = len / n;
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += stepLen;
+    if (fullExposureCache.size >= FULL_EXPOSURE_CACHE_MAX) fullExposureCache.delete(fullExposureCache.keys().next().value);
+    fullExposureCache.set(len, sum);
+    return sum;
   }
 
-  // --- граф: соседи в радиусе
-  const radius = req.neighborRadiusM ?? cell * 2.9;
-  const buckets = new Map();
-  const key = (ix, iy) => ix + ":" + iy;
-  nodes.forEach((p, i) => {
-    if (!valid[i]) return;
-    const k = key(Math.floor(p.x / radius), Math.floor(p.y / radius));
-    if (!buckets.has(k)) buckets.set(k, []);
-    buckets.get(k).push(i);
-  });
-  const neighborsOf = (i) => {
-    const p = nodes[i];
-    const ix = Math.floor(p.x / radius); const iy = Math.floor(p.y / radius);
-    const out = [];
-    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-      const arr = buckets.get(key(ix + dx, iy + dy));
-      if (!arr) continue;
-      for (const j of arr) {
-        if (j === i) continue;
-        if (dist(p, nodes[j]) <= radius + EPS) out.push(j);
+  const probePt = { x: 0, y: 0 };
+
+  function evalSegment(a, b, needMetrics = false) {
+    const dx = b.x - a.x; const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < EPS) return { ok: true, len: 0, time: 0, exposed: 0, extraTime: 0, fences: EMPTY_ARR, railways: EMPTY_ARR, crossings: EMPTY_ARR, level: EMPTY_ARR };
+    const sMinX = a.x < b.x ? a.x : b.x;
+    const sMaxX = a.x > b.x ? a.x : b.x;
+    const sMinY = a.y < b.y ? a.y : b.y;
+    const sMaxY = a.y > b.y ? a.y : b.y;
+
+    // здания
+    if (hasBuildings) {
+      for (let i = 0; i < buildings.length; i++) {
+        const bl = buildings[i];
+        if (sMaxX < bl.minX - clr || sMinX > bl.maxX + clr || sMaxY < bl.minY - clr || sMinY > bl.maxY + clr) continue;
+        if (segPolyDistLt(a, b, bl.poly, clrLim)) return FAIL_BUILDING;
       }
     }
-    // старт/цель могут быть далеко от решётки? нет, решётка покрывает область. Но спец-узлы соединяем в радиусе.
-    out.sort((a, b) => a - b);
-    return out;
-  };
 
-  const preferCover = !!req.preferCover;
-  const exposureWeight = req.exposureWeight ?? PF.cover?.exposureWeight ?? 2.5;
-  const cache = new Map();
-  const segInfo = (i, j) => {
-    const a = Math.min(i, j); const b = Math.max(i, j);
-    const k = a * nodes.length + b;
-    if (!cache.has(k)) cache.set(k, evalSegment(nodes[a], nodes[b]));
-    return cache.get(k);
-  };
+    // реки и укрытия: проверка перекрытия AABB перед поточечной выборкой
+    const needCover = preferCover || needMetrics;
+    let checkWater = false;
+    if (hasRivers) {
+      for (let i = 0; i < rivers.length; i++) {
+        const r = rivers[i];
+        if (!(sMaxX < r.minX - EPS || sMinX > r.maxX + EPS || sMaxY < r.minY - EPS || sMinY > r.maxY + EPS)) { checkWater = true; break; }
+      }
+    }
+    let checkCover = false;
+    if (needCover && hasCover) {
+      for (let i = 0; i < coverAreas.length; i++) {
+        const c = coverAreas[i];
+        if (!(sMaxX < c.minX - EPS || sMinX > c.maxX + EPS || sMaxY < c.minY - EPS || sMinY > c.maxY + EPS)) { checkCover = true; break; }
+      }
+      if (!checkCover) {
+        for (let i = 0; i < coverLines.length; i++) {
+          const c = coverLines[i];
+          if (!(sMaxX < c.minX - c.radiusM || sMinX > c.maxX + c.radiusM || sMaxY < c.minY - c.radiusM || sMinY > c.maxY + c.radiusM)) { checkCover = true; break; }
+        }
+      }
+      if (!checkCover && hasBuildings) {
+        for (let i = 0; i < buildings.length; i++) {
+          const bl = buildings[i];
+          if (!(sMaxX < bl.minX - buildingCoverDist || sMinX > bl.maxX + buildingCoverDist || sMaxY < bl.minY - buildingCoverDist || sMinY > bl.maxY + buildingCoverDist)) { checkCover = true; break; }
+        }
+      }
+    }
+
+    let exposed = 0;
+    let touchedWater = false;
+    const n = (checkWater || checkCover) ? Math.max(2, Math.ceil(len / sampleStep)) : 0;
+    if (checkWater || checkCover) {
+      const stepLen = len / n;
+      for (let i = 0; i <= n; i++) {
+        if (checkWater) {
+          const t = i / n;
+          probePt.x = a.x + dx * t;
+          probePt.y = a.y + dy * t;
+          if (inWater(probePt)) {
+            if (!onCrossing(probePt)) return FAIL_RIVER;
+            touchedWater = true;
+          }
+        }
+        if (i < n && needCover) {
+          if (checkCover) {
+            const tm = (i + 0.5) / n;
+            probePt.x = a.x + dx * tm;
+            probePt.y = a.y + dy * tm;
+            if (!inCover(probePt)) exposed += stepLen;
+          }
+        }
+      }
+      if (needCover && !checkCover) exposed = fullExposure(len);
+    } else if (needCover) {
+      exposed = fullExposure(len);
+    }
+
+    // заборы
+    let crossedF = EMPTY_ARR;
+    let extraTime = 0;
+    if (hasFences) {
+      for (let fi = 0; fi < fences.length; fi++) {
+        const f = fences[fi];
+        if (sMaxX < f.minX - EPS || sMinX > f.maxX + EPS || sMaxY < f.minY - EPS || sMinY > f.maxY + EPS) continue;
+        let hit = false;
+        for (let i = 0; i + 1 < f.line.length; i++) if (segmentsIntersect(a, b, f.line[i], f.line[i + 1])) { hit = true; break; }
+        if (!hit) continue;
+        const rule = fenceRule(f.type, mover);
+        if (rule.mode === "impassable") return FAIL_FENCE;
+        if (needMetrics) {
+          if (crossedF === EMPTY_ARR) crossedF = [];
+          crossedF.push({ id: f.id, type: f.type, mode: rule.mode });
+        }
+        if (!mover.isVehicle) {
+          const inf = PF.infantry ?? {};
+          extraTime += (inf.fenceVaultTimeS ?? 6) + 1 / (inf.fenceCrossSpeedMps ?? 0.4) - 1 / baseSpeed;
+        } else {
+          extraTime += (rule.def.breachTimeS ?? 4) + (1 / ((rule.def.breachSpeedFactor ?? 0.35) * baseSpeed) - 1 / baseSpeed) * Math.max(1, clr * 2);
+        }
+      }
+    }
+
+    // железные дороги / насыпи
+    let crossedR = EMPTY_ARR;
+    let usedLevel = EMPTY_ARR;
+    if (hasRailways) {
+      for (let ri = 0; ri < railways.length; ri++) {
+        const r = railways[ri];
+        if (sMaxX < r.minX - EPS || sMinX > r.maxX + EPS || sMaxY < r.minY - EPS || sMinY > r.maxY + EPS) continue;
+        const hits = [];
+        for (let i = 0; i + 1 < r.line.length; i++) {
+          const t = intersectionT(a, b, r.line[i], r.line[i + 1]);
+          if (t !== null) hits.push(t);
+          else if (segmentsIntersect(a, b, r.line[i], r.line[i + 1])) hits.push(0.5);
+        }
+        if (r.poly) {
+          let polyHit = pointInPoly(a, r.poly) || pointInPoly(b, r.poly);
+          if (!polyHit) {
+            const pn = r.poly.length;
+            for (let k = 0; k < pn; k++) {
+              if (segmentsIntersect(a, b, r.poly[k], r.poly[(k + 1) % pn])) { polyHit = true; break; }
+            }
+          }
+          if (polyHit) hits.push(0.5);
+        }
+        if (!hits.length) continue;
+        let viaLevel = true;
+        for (let hi = 0; hi < hits.length; hi++) {
+          const t = hits[hi];
+          probePt.x = a.x + dx * t;
+          probePt.y = a.y + dy * t;
+          let lc = null;
+          for (let li = 0; li < levelCrossings.length; li++) {
+            const c = levelCrossings[li];
+            if (probePt.x < c.minX - EPS || probePt.x > c.maxX + EPS || probePt.y < c.minY - EPS || probePt.y > c.maxY + EPS) continue;
+            if (pointInPoly(probePt, c.poly)) { lc = c; break; }
+          }
+          if (lc) {
+            if (needMetrics) {
+              if (usedLevel === EMPTY_ARR) usedLevel = [];
+              if (!usedLevel.includes(lc.id)) usedLevel.push(lc.id);
+            }
+          } else {
+            viaLevel = false;
+          }
+        }
+        if (viaLevel) continue;
+        if (mover.isVehicle) return FAIL_RAILWAY;
+        if (needMetrics) {
+          if (crossedR === EMPTY_ARR) crossedR = [];
+          crossedR.push({ id: r.id, type: r.type });
+        }
+        const inf = PF.infantry ?? {};
+        extraTime += (inf.railwayCrossTimeS ?? 8) + 2 / (inf.railwayCrossSpeedMps ?? 0.5) - 2 / baseSpeed;
+      }
+    }
+
+    const slope = slopeCheck(a, b, len);
+    if (!slope.ok) return FAIL_SLOPE;
+    const clampedExtra = Math.max(0, extraTime);
+    const time = len / (baseSpeed * slope.factor) + clampedExtra;
+
+    // использованные переправы нужны только для итоговых метрик маршрута
+    let used = EMPTY_ARR;
+    if (needMetrics && hasCrossings && touchedWater) {
+      const cn = n || Math.max(2, Math.ceil(len / sampleStep));
+      for (let ci = 0; ci < crossings.length; ci++) {
+        const c = crossings[ci];
+        if (sMaxX < c.minX - EPS || sMinX > c.maxX + EPS || sMaxY < c.minY - EPS || sMinY > c.maxY + EPS) continue;
+        let inC = false; let inW = false;
+        for (let i = 0; i <= cn; i++) {
+          const t = i / cn;
+          probePt.x = a.x + dx * t;
+          probePt.y = a.y + dy * t;
+          if (pointInPoly(probePt, c.poly)) { inC = true; if (inWater(probePt)) inW = true; }
+        }
+        if (inC && inW) {
+          if (used === EMPTY_ARR) used = [];
+          used.push({ id: c.id, type: c.type });
+        }
+      }
+    }
+    return { ok: true, len, time, exposed, extraTime: clampedExtra, fences: crossedF, railways: crossedR, crossings: used, level: usedLevel };
+  }
+
   const edgeCost = (info) => (preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time);
 
-  // Дейкстра
-  const N = nodes.length;
-  const g = new Float64Array(N).fill(Infinity);
-  const prev = new Int32Array(N).fill(-1);
-  const done = new Uint8Array(N);
-  g[0] = 0;
-  const heap = [];
-  const less = (a, b) => a.c < b.c || (a.c === b.c && a.i < b.i);
-  const push = (item) => {
-    heap.push(item);
-    let k = heap.length - 1;
-    while (k > 0) { const par = (k - 1) >> 1; if (less(heap[k], heap[par])) { [heap[k], heap[par]] = [heap[par], heap[k]]; k = par; } else break; }
-  };
-  const pop = () => {
-    const top = heap[0]; const last = heap.pop();
-    if (heap.length) {
-      heap[0] = last;
-      let k = 0;
-      for (;;) {
-        const l = 2 * k + 1; const r = 2 * k + 2; let m = k;
-        if (l < heap.length && less(heap[l], heap[m])) m = l;
-        if (r < heap.length && less(heap[r], heap[m])) m = r;
-        if (m === k) break;
-        [heap[k], heap[m]] = [heap[m], heap[k]]; k = m;
+  let pts = null;
+  // Прямой маршрут без DEM: используем его, только если доказана связность исходного графа.
+  // Исходное спрямление первым делом проверяет прямую старт->цель.
+  if (!elevationAt && Number.isFinite(baseSpeed) && baseSpeed > 0 && (!preferCover || !hasCover)
+      && Number.isFinite(cell) && cell > 0) {
+    const radius = req.neighborRadiusM ?? cell * 2.9;
+    const D = dist(S, Gt);
+    if (Number.isFinite(radius) && radius >= cell * 2.9 && Number.isFinite(D) && D < 1e6) {
+      const direct = evalSegment(S, Gt, false);
+      if (direct.ok && direct.extraTime === 0) {
+        const linked = (a, b) =>
+          Math.abs(Math.floor(a.x / radius) - Math.floor(b.x / radius)) <= 1
+          && Math.abs(Math.floor(a.y / radius) - Math.floor(b.y / radius)) <= 1
+          && dist(a, b) <= radius + EPS;
+        if (linked(S, Gt) && D >= 1) {
+          pts = [{ x: S.x, y: S.y }, { x: Gt.x, y: Gt.y }];
+        } else if (!req.bounds || Number.isFinite(minX + maxX + minY + maxY)) {
+          const xs = [], ys = [];
+          const ox = Math.floor(minX / cell) * cell;
+          const oy = Math.floor(minY / cell) * cell;
+          const estimate = ((maxX - minX) / cell + 1) * ((maxY - minY) / cell + 1);
+          if (Number.isFinite(estimate) && estimate >= 0 && estimate <= 24000) {
+            for (let x = ox; x <= maxX + EPS; x += cell) {
+              if (x >= minX - EPS && x <= maxX + EPS) xs.push(x);
+              if (xs.length > 24000) break;
+            }
+            for (let y = oy; y <= maxY + EPS; y += cell) {
+              if (y >= minY - EPS && y <= maxY + EPS) ys.push(y);
+              if (ys.length > 24000) break;
+            }
+          }
+          const nearest = (arr, v) => {
+            if (!arr.length) return -1;
+            let lo = 0, hi = arr.length - 1;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (arr[mid] < v) lo = mid + 1; else hi = mid;
+            }
+            if (lo > 0 && Math.abs(arr[lo - 1] - v) <= Math.abs(arr[lo] - v)) lo--;
+            return lo;
+          };
+          let ix = nearest(xs, S.x), iy = nearest(ys, S.y);
+          const tx = nearest(xs, Gt.x), ty = nearest(ys, Gt.y);
+          const validLattice = (p) => !blockedByBuilding(p) && !(inWater(p) && !onCrossing(p));
+          const edgeOK = (a, b) => {
+            if (!linked(a, b)) return false;
+            if (!hasBuildings && !hasRivers && !hasFences && !hasRailways) return true;
+            const info = evalSegment(a, b, false);
+            return info.ok;
+          };
+          let ok = ix >= 0 && iy >= 0 && tx >= 0 && ty >= 0 && xs.length <= 24000 && ys.length <= 24000;
+          if (ok) {
+            let cur = { x: xs[ix], y: ys[iy] };
+            ok = validLattice(cur) && edgeOK(S, cur);
+            while (ok && (ix !== tx || iy !== ty)) {
+              ix += Math.sign(tx - ix) * Math.min(2, Math.abs(tx - ix));
+              iy += Math.sign(ty - iy) * Math.min(2, Math.abs(ty - iy));
+              const next = { x: xs[ix], y: ys[iy] };
+              ok = validLattice(next) && edgeOK(cur, next);
+              cur = next;
+            }
+            if (ok) ok = edgeOK(cur, Gt);
+          }
+          if (ok && D >= 1) pts = [{ x: S.x, y: S.y }, { x: Gt.x, y: Gt.y }];
+        }
       }
     }
-    return top;
-  };
-  push({ c: 0, i: 0 });
-  while (heap.length) {
-    const { i } = pop();
-    if (done[i]) continue;
-    done[i] = 1;
-    if (i === 1) break;
-    for (const j of neighborsOf(i)) {
-      if (done[j]) continue;
-      const info = segInfo(i, j);
-      if (!info.ok) continue;
-      const ng = g[i] + edgeCost(info);
-      if (ng < g[j] - 1e-12) { g[j] = ng; prev[j] = i; push({ c: ng, i: j }); }
-    }
   }
-  if (!Number.isFinite(g[1])) return fail("no passable route");
+  if (!pts) {
+    // --- узлы
+    const nodes = [];
+    const addNode = (p, tag) => { nodes.push({ x: p.x, y: p.y, tag }); return nodes.length - 1; };
+    addNode(S, "start");
+    addNode(Gt, "goal");
 
-  let idxPath = [];
-  for (let i = 1; i !== -1; i = prev[i]) idxPath.push(i);
-  idxPath.reverse();
-  let pts = idxPath.map((i) => ({ x: nodes[i].x, y: nodes[i].y }));
-
-  // --- спрямление: жадно, если прямой сегмент допустим и не дороже по стоимости поиска
-  const pathCost = (arr) => {
-    let c = 0;
-    for (let i = 0; i + 1 < arr.length; i++) {
-      const info = evalSegment(arr[i], arr[i + 1]);
-      if (!info.ok) return Infinity;
-      c += edgeCost(info);
+    for (let bi = 0; bi < buildings.length; bi++) {
+      const exp = offsetConvex(buildings[bi].poly, clr + 0.02);
+      for (let vi = 0; vi < exp.length; vi++) addNode(exp[vi], "building");
     }
-    return c;
-  };
-  {
-    const out = [pts[0]];
-    let i = 0;
-    while (i < pts.length - 1) {
-      let best = i + 1;
-      for (let j = pts.length - 1; j > i + 1; j--) {
-        const direct = evalSegment(pts[i], pts[j]);
-        if (!direct.ok) continue;
-        let sub = 0;
-        for (let k = i; k < j; k++) sub += edgeCost(evalSegment(pts[k], pts[k + 1]));
-        if (edgeCost(direct) <= sub + 1e-9) { best = j; break; }
+
+    const endpointNodes = (line, extra) => {
+      const out = [];
+      const ends = [[line[0], line[1]], [line[line.length - 1], line[line.length - 2]]];
+      for (const [end, inner] of ends) {
+        const L = Math.hypot(end.x - inner.x, end.y - inner.y) || 1;
+        const ux = (end.x - inner.x) / L; const uy = (end.y - inner.y) / L;
+        for (const off of [extra, extra + 3]) {
+          out.push({ x: end.x + ux * off, y: end.y + uy * off });
+          out.push({ x: end.x + ux * off - uy * off, y: end.y + uy * off + ux * off });
+          out.push({ x: end.x + ux * off + uy * off, y: end.y + uy * off - ux * off });
+        }
       }
-      out.push(pts[best]);
-      i = best;
+      return out;
+    };
+    for (const f of fences) {
+      for (const v of f.line) addNode(v, "fence_vertex");
+      for (const p of endpointNodes(f.line, clr + 0.5)) addNode(p, "fence_end");
     }
-    pts = out;
+    for (const r of railways) for (const p of endpointNodes(r.line, clr + 0.5)) addNode(p, "railway_end");
+    const portalPoints = (poly) => {
+      const c = { x: 0, y: 0 };
+      for (const p of poly) { c.x += p.x / poly.length; c.y += p.y / poly.length; }
+      const out = [c];
+      for (const v of poly) out.push({ x: c.x + (v.x - c.x) * 1.15, y: c.y + (v.y - c.y) * 1.15 });
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i]; const b = poly[(i + 1) % poly.length];
+        const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        out.push({ x: c.x + (m.x - c.x) * 1.2, y: c.y + (m.y - c.y) * 1.2 });
+      }
+      return out;
+    };
+    for (const c of crossings) for (const p of portalPoints(c.poly)) addNode(p, "crossing");
+    for (const c of levelCrossings) for (const p of portalPoints(c.poly)) addNode(p, "level_crossing");
+
+    // фильтрация уже добавленных опорных узлов (S и Gt всегда допустимы)
+    const validNodes = [nodes[0], nodes[1]];
+    for (let i = 2; i < nodes.length; i++) {
+      const p = nodes[i];
+      if (p.x < minX - EPS || p.x > maxX + EPS || p.y < minY - EPS || p.y > maxY + EPS) continue;
+      if (blockedByBuilding(p)) continue;
+      if (inWater(p) && !onCrossing(p)) continue;
+      validNodes.push(p);
+    }
+
+    // решётка (квадратная, в метрах) — фильтрация на лету без лишних аллокаций
+    const ox = Math.floor(minX / cell) * cell;
+    const oy = Math.floor(minY / cell) * cell;
+    const latProbe = { x: 0, y: 0 };
+    for (let x = ox; x <= maxX + EPS; x += cell) {
+      if (x < minX - EPS || x > maxX + EPS) continue;
+      latProbe.x = x;
+      for (let y = oy; y <= maxY + EPS; y += cell) {
+        if (y < minY - EPS || y > maxY + EPS) continue;
+        latProbe.y = y;
+        if (blockedByBuilding(latProbe)) continue;
+        if (inWater(latProbe) && !onCrossing(latProbe)) continue;
+        validNodes.push({ x, y });
+      }
+    }
+    const vNodes = validNodes;
+    const N = vNodes.length;
+
+    // --- граф: соседи в радиусе (плоская 2D-сетка корзин вместо Map)
+    const radius = req.neighborRadiusM ?? cell * 2.9;
+    const radiusLim = radius + EPS;
+    const radiusLimSq = radiusLim * radiusLim;
+    const ixMin = Math.floor(minX / radius) - 1;
+    const ixMax = Math.floor(maxX / radius) + 1;
+    const iyMin = Math.floor(minY / radius) - 1;
+    const iyMax = Math.floor(maxY / radius) + 1;
+    const gridW = ixMax - ixMin + 1;
+    const gridH = iyMax - iyMin + 1;
+    const useFlatGrid = gridW > 0 && gridH > 0 && gridW * gridH <= 262144;
+    const flatBuckets = useFlatGrid ? new Array(gridW * gridH) : null;
+    const buckets = useFlatGrid ? null : new Map();
+    const bucketKey = (ix, iy) => (ix + 1048576) * 2097152 + (iy + 1048576);
+    for (let i = 0; i < N; i++) {
+      const p = vNodes[i];
+      const ix = Math.floor(p.x / radius);
+      const iy = Math.floor(p.y / radius);
+      if (useFlatGrid) {
+        const gi = (iy - iyMin) * gridW + (ix - ixMin);
+        let arr = flatBuckets[gi];
+        if (!arr) { arr = []; flatBuckets[gi] = arr; }
+        arr.push(i);
+      } else {
+        const k = bucketKey(ix, iy);
+        let arr = buckets.get(k);
+        if (!arr) { arr = []; buckets.set(k, arr); }
+        arr.push(i);
+      }
+    }
+
+    const cache = new Map();
+    const segInfo = (i, j) => {
+      const a = i < j ? i : j;
+      const b = i < j ? j : i;
+      const k = a * N + b;
+      let info = cache.get(k);
+      if (info === undefined) {
+        info = evalSegment(vNodes[a], vNodes[b], false);
+        cache.set(k, info);
+      }
+      return info;
+    };
+
+    // Дейкстра: исходный порядок обхода сохраняет выбор при равных путях.
+    const g = new Float64Array(N).fill(Infinity);
+    const prev = new Int32Array(N).fill(-1);
+    const done = new Uint8Array(N);
+    g[0] = 0;
+    const heapC = [];
+    const heapI = [];
+    const push = (c, idx) => {
+      heapC.push(c);
+      heapI.push(idx);
+      let k = heapC.length - 1;
+      while (k > 0) {
+        const par = (k - 1) >> 1;
+        const pc = heapC[par];
+        if (c < pc || (c === pc && idx < heapI[par])) {
+          heapC[k] = pc; heapI[k] = heapI[par];
+          heapC[par] = c; heapI[par] = idx;
+          k = par;
+        } else break;
+      }
+    };
+    const pop = () => {
+      const topI = heapI[0];
+      const lastC = heapC.pop();
+      const lastI = heapI.pop();
+      const len = heapC.length;
+      if (len) {
+        heapC[0] = lastC;
+        heapI[0] = lastI;
+        let k = 0;
+        for (;;) {
+          const l = (k << 1) + 1;
+          const r = l + 1;
+          let m = k;
+          if (l < len && (heapC[l] < heapC[m] || (heapC[l] === heapC[m] && heapI[l] < heapI[m]))) m = l;
+          if (r < len && (heapC[r] < heapC[m] || (heapC[r] === heapC[m] && heapI[r] < heapI[m]))) m = r;
+          if (m === k) break;
+          const tc = heapC[k]; const ti = heapI[k];
+          heapC[k] = heapC[m]; heapI[k] = heapI[m];
+          heapC[m] = tc; heapI[m] = ti;
+          k = m;
+        }
+      }
+      return topI;
+    };
+
+    const neighBuf = [];
+    const canPrune = Number.isFinite(baseSpeed) && baseSpeed > 0;
+    push(0, 0);
+    while (heapC.length) {
+      const i = pop();
+      if (done[i]) continue;
+      done[i] = 1;
+      if (i === 1) break;
+      const pi = vNodes[i];
+      const gi = g[i];
+      const ix = Math.floor(pi.x / radius);
+      const iy = Math.floor(pi.y / radius);
+      neighBuf.length = 0;
+      for (let ddx = -1; ddx <= 1; ddx++) {
+        const bx = ix + ddx;
+        if (useFlatGrid && (bx < ixMin || bx > ixMax)) continue;
+        for (let ddy = -1; ddy <= 1; ddy++) {
+          const by = iy + ddy;
+          let arr;
+          if (useFlatGrid) {
+            if (by < iyMin || by > iyMax) continue;
+            arr = flatBuckets[(by - iyMin) * gridW + (bx - ixMin)];
+          } else {
+            arr = buckets.get(bucketKey(bx, by));
+          }
+          if (!arr) continue;
+          for (let ai = 0; ai < arr.length; ai++) {
+            const j = arr[ai];
+            if (j === i || done[j]) continue;
+            const pj = vNodes[j];
+            const ex = pj.x - pi.x; const ey = pj.y - pi.y;
+            if (cmpXY(ex, ey, radiusLim, true)) neighBuf.push(j);
+          }
+        }
+      }
+      neighBuf.sort((a, b) => a - b);
+      for (let ni = 0; ni < neighBuf.length; ni++) {
+        const j = neighBuf[ni];
+        const pj = vNodes[j];
+        // Пропускаем только рёбра, которые заведомо не улучшают стоимость соседа.
+        // При предпочтении укрытий учитываем только время как нижнюю оценку (если вес неотрицателен).
+        if (canPrune && g[j] !== Infinity && (!preferCover || (exposureWeight >= 0 && Number.isFinite(exposureWeight)))) {
+          const d = dist(vNodes[i < j ? i : j], vNodes[i < j ? j : i]);
+          if (d >= EPS) {
+            const lower = d / baseSpeed;
+            const margin = (Math.abs(gi) + Math.abs(lower) + 1) * 1e-10;
+            if (Number.isFinite(lower) && gi + lower - margin >= g[j]) continue;
+          }
+        }
+        const info = segInfo(i, j);
+        if (!info.ok) continue;
+        const ng = gi + edgeCost(info);
+        if (ng < g[j] - 1e-12) {
+          g[j] = ng;
+          prev[j] = i;
+          push(ng, j);
+        }
+      }
+    }
+    if (!Number.isFinite(g[1])) return fail("no passable route");
+
+    const idxPath = [];
+    for (let i = 1; i !== -1; i = prev[i]) idxPath.push(i);
+    idxPath.reverse();
+    pts = idxPath.map((i) => ({ x: vNodes[i].x, y: vNodes[i].y }));
+
+    // --- спрямление: точный порядок исходного суммирования
+    {
+      const costs = new Float64Array(pts.length - 1);
+      for (let k = 0; k + 1 < pts.length; k++) costs[k] = edgeCost(evalSegment(pts[k], pts[k + 1], false));
+      const out = [pts[0]];
+      let i = 0;
+      while (i < pts.length - 1) {
+        let best = i + 1;
+        let available = i;
+        let accumulated = 0;
+        const prefix = [0];
+        for (let j = pts.length - 1; j > i + 1; j--) {
+          const direct = evalSegment(pts[i], pts[j], false);
+          if (!direct.ok) continue;
+          while (available < j) {
+            accumulated += costs[available++];
+            prefix.push(accumulated);
+          }
+          const sub = prefix[j - i];
+          if (edgeCost(direct) <= sub + 1e-9) { best = j; break; }
+        }
+        out.push(pts[best]);
+        i = best;
+      }
+      pts = out;
+    }
   }
+
   // удалить дубликаты
   pts = pts.filter((p, i) => i === 0 || dist(p, pts[i - 1]) > 1e-6);
 
@@ -638,7 +1118,7 @@ export function findPath(req = {}) {
   let fenceCrossings = 0; let railCrossings = 0;
   for (let i = 0; i + 1 < pts.length; i++) {
     const a = pts[i]; const b = pts[i + 1];
-    const info = evalSegment(a, b);
+    const info = evalSegment(a, b, true);
     totalDistanceM += info.len;
     totalTimeS += info.time;
     exposedDistanceM += info.exposed;
@@ -651,7 +1131,7 @@ export function findPath(req = {}) {
       let prevE = elev(a);
       for (let k = 1; k <= n; k++) {
         const t = k / n;
-        const e = elev({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+        const e = elevXY(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
         if (e > prevE) elevationGainM += e - prevE;
         prevE = e;
       }
@@ -697,7 +1177,7 @@ export function findPath(req = {}) {
       easting: e, northing: nn, eastingM: e, northingM: nn,
       zone: origin.zone, hemisphere: origin.hemisphere,
       mgrs: d.mgrs, lat: d.lat, lon: d.lon,
-      elevationM: elevationAt ? elevationAt(e, nn) : 0,
+      elevationM: elevationAt ? elevXY(p.x, p.y) : 0,
     };
   });
 
