@@ -1232,7 +1232,7 @@ export function evaluateMinefieldTransit(state, unit, from, to, opts = {}) {
         const integLoss = damage === "destroyed" ? 100 : damage === "damaged" ? 35 : 20;
         veh.integrity = clamp((isNum(veh.integrity) ? veh.integrity : 100) - integLoss, 0, 100);
         if (damage === "immobilized" || damage === "destroyed") { unit.immobilized = true; veh.immobilized = true; }
-        if (damage === "destroyed") { veh.destroyed = true; unit.alive = false; }
+        if (damage === "destroyed") { veh.destroyed = true; unit.vehicleLost = true; }
         det.vehicle = { damage, integrity: veh.integrity, armorMm };
         det.triggered = true;
         if (mf.remainingCharges !== null) mf.remainingCharges = Math.max(0, mf.remainingCharges - 1);

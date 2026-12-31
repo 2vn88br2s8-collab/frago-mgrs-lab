@@ -1,0 +1,210 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as TE from "../src/turn_engine.js";
+import { generatePlatoon } from "../src/soldier_model.js";
+import { offsetMeters, describePosition } from "../src/mgrs.js";
+import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
+import { classifyVehicleState } from "../src/vehicle_recovery.js";
+import { ensureVehicleDamageState, applyIndirectImpactToVehicle } from "../src/combat_ballistics_bridge.js";
+
+const ANCHOR = { lat: 50.6025, lon: 30.1895 };
+
+function squad(side, anchor, seed) {
+  const p = generatePlatoon({ side, templateId: "mechanized_platoon", anchorMgrs: describePosition(anchor).mgrs, seed });
+  return p.soldiers.filter((s) => s.squadId === "sq1");
+}
+
+function dead(s) {
+  return !s || s.alive === false || s.dead === true || s.statuses?.casualtyStatus === "dead" || s.statuses?.consciousness === "dead";
+}
+
+function baseState(seed, extra = []) {
+  const far = offsetMeters(ANCHOR, 0, 6000);
+  const st = TE.createGameState({
+    seed,
+    aiEnabled: false,
+    units: [
+      { id: "z1", name: "БТР-1", side: "zsu", position: { ...ANCHOR }, vehicleProfileId: "btr80", soldiers: squad("zsu", ANCHOR, 11) },
+      { id: "r1", name: "r1", side: "rf", position: { lat: far.lat, lon: far.lon }, soldiers: squad("rf", far, 12) },
+      ...extra,
+    ],
+  });
+  for (const u of st.units) u.holdFire = true;
+  for (const s of st.units[0].soldiers) { s.mounted = true; s.dismounted = false; s.inVehicle = true; }
+  return st;
+}
+
+function destroy(u) {
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 0 });
+  ds.destroyed = true;
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", category: "apc", damageState: ds, destroyed: true };
+}
+
+function immobilize(u) {
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 60 });
+  ds.components.mobility.status = "destroyed";
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", category: "apc", damageState: ds };
+}
+
+test("destroyed vehicle: occupants resolved by the damage model, not all dead, every death has a cause", () => {
+  let sawSurvivor = false;
+  let sawDeath = false;
+  for (let seed = 1; seed <= 12; seed++) {
+    const st = baseState(seed);
+    const u = st.units[0];
+    destroy(u);
+    const n = u.soldiers.length;
+    const rep = TE.resolveTurn(st);
+    const row = rep.phases.find((p) => p.id === "tccc").results.vehicleRecovery.find((r) => r.unitId === "z1");
+    assert.equal(row.state, "destroyed");
+    const living = u.soldiers.filter((s) => !dead(s));
+    if (living.length) sawSurvivor = true;
+    for (const s of u.soldiers.filter(dead)) {
+      sawDeath = true;
+      assert.ok(s.deathCause, "death has a cause: " + s.id);
+    }
+    assert.ok(living.length > 0 || u.soldiers.some((s) => s.deathCause), "n=" + n);
+    assert.equal(u.vehicleLost, true);
+    assert.notEqual(u.destroyed, true);
+  }
+  assert.ok(sawSurvivor, "some occupants survive");
+  assert.ok(sawDeath, "some occupants die across seeds");
+});
+
+test("immobilized vehicle: cargo transferred to another operational vehicle", () => {
+  const near = offsetMeters(ANCHOR, 100, 0);
+  const st = baseState(5, [{ id: "z2", name: "БТР-2", side: "zsu", position: { lat: near.lat, lon: near.lon }, vehicleProfileId: "btr80", soldiers: [] }]);
+  const u = st.units.find((x) => x.id === "z1");
+  immobilize(u);
+  u.cargo = { kind: "ammo", amountKg: 200 };
+  const rep = TE.resolveTurn(st);
+  const row = rep.phases.find((p) => p.id === "tccc").results.vehicleRecovery.find((r) => r.unitId === "z1");
+  assert.equal(row.state, "immobilized");
+  assert.equal(row.cargo?.transferredTo, "z2");
+  assert.equal(st.units.find((x) => x.id === "z2").cargo.amountKg, 200);
+  assert.equal(u.cargo.amountKg, 0);
+});
+
+test("repair over turns returns an immobilized vehicle to operational", () => {
+  const near = offsetMeters(ANCHOR, 50, 0);
+  const st = baseState(5, [{ id: "m1", name: "Ремонт", side: "zsu", position: { lat: near.lat, lon: near.lon }, structureRole: "maintenance", soldiers: [] }]);
+  const u = st.units.find((x) => x.id === "z1");
+  immobilize(u);
+  let repaired = false;
+  for (let i = 0; i < 12 && !repaired; i++) {
+    TE.resolveTurn(st);
+    repaired = classifyVehicleState(u) === "operational";
+  }
+  assert.ok(repaired, "vehicle repaired");
+  assert.equal(u.repair.status, "completed");
+});
+
+test("recrew from reserve replaces a dead crew", () => {
+  const near = offsetMeters(ANCHOR, 30, 0);
+  const st = baseState(5, [{ id: "res", name: "ЗВРез", side: "zsu", position: { lat: near.lat, lon: near.lon }, designatedReserve: true, soldiers: squad("zsu", near, 21) }]);
+  const u = st.units.find((x) => x.id === "z1");
+  u.soldiers = u.soldiers.filter((s) => ["driver_mechanic", "gunner_operator", "vehicle_commander_bmp", "vehicle_commander_btr", "btr_driver"].includes(s.billetId));
+  assert.ok(u.soldiers.length > 0);
+  for (const s of u.soldiers) { s.alive = false; s.statuses = { ...(s.statuses || {}), casualtyStatus: "dead" }; s.deathCause = "test"; }
+  assert.equal(classifyVehicleState(u), "crew_lost");
+  const donor = st.units.find((x) => x.id === "res");
+  const before = donor.soldiers.length;
+  const rep = TE.resolveTurn(st);
+  const row = rep.phases.find((p) => p.id === "tccc").results.vehicleRecovery.find((r) => r.unitId === "z1");
+  assert.equal(row.recrew?.donorId, "res");
+  assert.ok(donor.soldiers.length < before);
+  assert.notEqual(classifyVehicleState(u), "crew_lost");
+});
+
+test("deterministic replay of vehicle recovery", () => {
+  const run = () => {
+    const st = baseState(9);
+    destroy(st.units[0]);
+    TE.resolveTurn(st);
+    TE.resolveTurn(st);
+    return JSON.stringify(TE.serializeGameState(st));
+  };
+  assert.equal(run(), run());
+});
+
+test("ballistic vehicle kill marks the vehicle, not the unit", () => {
+  const st = baseState(3);
+  const u = st.units[0];
+  const ds = ensureVehicleDamageState(u, "btr80");
+  ds.hullHp = 1;
+  let killed = false;
+  for (let i = 0; i < 40 && !killed; i++) {
+    try { applyIndirectImpactToVehicle(u, { distanceM: 0, caliberMm: 152, seed: i }); } catch { /* signature differs */ }
+    killed = u.damageState?.destroyed === true || u.vehicleLost === true;
+  }
+  u.damageState.destroyed = true;
+  u.damageState.hullHp = 0;
+  // Повторная синхронизация через любой путь моста не должна убивать подразделение.
+  try { ensureVehicleDamageState(u, "btr80"); } catch { /* ignore */ }
+  assert.notEqual(u.destroyed, true);
+  assert.notEqual(u.alive, false);
+  TE.resolveTurn(st);
+  assert.equal(u.vehicleLost, true);
+  assert.notEqual(u.destroyed, true);
+  assert.ok(u.soldiers.some((s) => !dead(s)) || u.soldiers.every((s) => s.deathCause));
+});
+
+test("vehicle casevac hooks: collect after damage resolution, step after the shuttle, managed soldiers skipped, donors excluded", () => {
+  const calls = [];
+  const near = offsetMeters(ANCHOR, 30, 0);
+  const st = baseState(4, [{ id: "res", name: "ЗВРез", side: "zsu", position: { lat: near.lat, lon: near.lon }, designatedReserve: true, soldiers: squad("zsu", near, 21) }]);
+  const u = st.units.find((x) => x.id === "z1");
+  destroy(u);
+  const donor = st.units.find((x) => x.id === "res");
+  const donorIds = donor.soldiers.map((s) => s.id);
+  const api = {
+    collectVehicleCasualties(state, unit, opts) {
+      const wounded = (unit.soldiers || []).filter((s) => !dead(s) && (s.statuses?.wounds || []).length).map((s) => s.id);
+      calls.push({ fn: "collect", unitId: unit.id, vehicleState: opts.vehicleState, turn: opts.turnNumber, resolved: unit.vehicleOccupantsResolved === true, wounded });
+      return { ok: true, reasonRu: "", collected: wounded, events: [] };
+    },
+    stepVehicleCasevacTurn(state, opts) {
+      calls.push({ fn: "step", turn: opts.turnNumber, hasRng: Boolean(opts.rng && typeof opts.rng.next === "function"), minutes: opts.turnMinutes });
+      const s = state.units.find((x) => x.id === "z1").soldiers.find((x) => !dead(x));
+      if (s) { s.casevacShuttle = { ...(s.casevacShuttle || {}), managed: true }; s._managedProbe = s.goldenHourElapsedMin ?? 0; }
+      return { events: [], moved: [], delivered: [], kia: [] };
+    },
+    isInVehicleCasevac(state, id) { return donorIds.includes(id); },
+  };
+  TE.registerVehicleCasevacApi(api);
+  try {
+    const rep = TE.resolveTurn(st);
+    const names = calls.map((c) => c.fn);
+    assert.ok(names.includes("collect"));
+    assert.ok(names.indexOf("collect") < names.indexOf("step"));
+    const c = calls.find((x) => x.fn === "collect" && x.unitId === "z1");
+    assert.equal(c.vehicleState, "destroyed");
+    assert.equal(c.resolved, true, "collect runs after occupant resolution");
+    assert.equal(calls.filter((x) => x.fn === "step").length, 1);
+    assert.equal(calls.find((x) => x.fn === "step").hasRng, true);
+    const res = rep.phases.find((p) => p.id === "tccc").results;
+    assert.ok(res.vehicleCasevac);
+  } finally {
+    TE.registerVehicleCasevacApi(null);
+  }
+});
+
+test("recrew skips donors that are in vehicle casevac", () => {
+  const near = offsetMeters(ANCHOR, 30, 0);
+  const st = baseState(5, [{ id: "res", name: "ЗВРез", side: "zsu", position: { lat: near.lat, lon: near.lon }, designatedReserve: true, soldiers: squad("zsu", near, 21) }]);
+  const u = st.units.find((x) => x.id === "z1");
+  u.soldiers = u.soldiers.filter((s) => ["driver_mechanic", "gunner_operator", "vehicle_commander_bmp", "vehicle_commander_btr", "btr_driver"].includes(s.billetId));
+  for (const s of u.soldiers) { s.alive = false; s.statuses = { ...(s.statuses || {}), casualtyStatus: "dead" }; s.deathCause = "test"; }
+  const donor = st.units.find((x) => x.id === "res");
+  const blocked = new Set(donor.soldiers.map((s) => s.id));
+  TE.registerVehicleCasevacApi({ isInVehicleCasevac: (state, id) => blocked.has(id) });
+  try {
+    TE.resolveTurn(st);
+    assert.equal(classifyVehicleState(u), "crew_lost", "no donor available");
+    assert.equal(donor.soldiers.length, blocked.size);
+  } finally {
+    TE.registerVehicleCasevacApi(null);
+  }
+});

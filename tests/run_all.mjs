@@ -107,6 +107,7 @@ const specialists = [
   { name: "terrain_los_turn_cache", file: "./terrain_los_turn_cache.test.mjs" },
   { name: "poligon_state_retention", file: "./poligon_state_retention.test.mjs" },
   { name: "vehicle_fire_casualties", file: "./vehicle_fire_casualties.test.mjs" },
+  { name: "vehicle_recovery_engine", file: "./vehicle_recovery_engine.test.mjs" },
   { name: "sandbox_save_compact", file: "./sandbox_save_compact.test.mjs" },
   { name: "sandbox_deployment", file: "./sandbox_deployment.test.mjs" },
   { name: "deployment_ui", file: "./deployment_ui.test.mjs" },
