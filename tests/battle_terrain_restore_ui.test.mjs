@@ -409,7 +409,7 @@ await test("4. Офлайн при восстановлении: локальн�
     assert(done.note.includes("Использованы локальные данные"), "пометка о локальных данных: " + done.note);
     await evalJs("Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => true })");
     await setMode(evalJs, "ok");
-    await evalJs("Object.defineProperty(window, '__BATTLE_TERRAIN_FETCH__', { configurable: true, get() { window.__btHardErrors = (window.__btHardErrors || 0) + 1; throw new Error('hard restore error'); } })");
+    await evalJs("Object.defineProperty(window, '__BATTLE_TERRAIN_FETCH__', { configurable: true, get() { window.__btHardErrors = (window.__btHardErrors || 0) + 1; throw new Error('hard restore error'); } }); true");
     try {
       await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + ")");
       await evalJs("window.__MGRS_APP__.battleTerrain.whenRestored()");
