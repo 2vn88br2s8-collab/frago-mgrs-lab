@@ -1066,25 +1066,18 @@ export function initMgrsHud() {
       const side = unit.side || state.playerSide || "zsu";
       let targetMf = null;
       let bestDistance = Infinity;
-      let unknownMf = null;
-      let unknownDistance = Infinity;
       for (const m of mfs) {
         if (!m || m.breached) continue;
         const det = m.detectedBy;
         const known = m.side === side || (Array.isArray(det) ? det.includes(side) : Boolean(det && det[side]));
+        // Необнаруженные поля не рассматриваются и не передаются движку.
+        if (!known) continue;
         const d = minefieldDistanceM(m, unit);
-        if (known) {
-          if (!targetMf || d < bestDistance) {
-            targetMf = m;
-            bestDistance = d;
-          }
-        } else if (!unknownMf || d < unknownDistance) {
-          unknownMf = m;
-          unknownDistance = d;
+        if (!targetMf || d < bestDistance) {
+          targetMf = m;
+          bestDistance = d;
         }
       }
-      // Нет известного поля: передаём ближайшее неизвестное движку, он отклонит приказ.
-      if (!targetMf) targetMf = unknownMf;
       if (!targetMf) {
         const reasonRu = "Нет обнаруженного минного поля рядом";
         addLog("инженерка", reasonRu);

@@ -200,10 +200,10 @@ function makeChainHarness() {
   return { state, unit, calls, deps, ...fns, getPanel: () => calls.panels[calls.panels.length - 1] };
 }
 
-test("3c. (b) Отказы в разминировании выдаёт движок; минные поля не создаются", () => {
+test("3c. (b) Отказы в разминировании; минные поля не создаются", () => {
   const cases = {
     "none": null,
-    "unknown nearby": "minefield_not_detected",
+    "unknown nearby": null,
     "known far circle": "too_far",
     "known far strip": "too_far",
     "known cleared": null,
@@ -247,7 +247,7 @@ test("3c. (b) Отказы в разминировании выдаёт движ
         refusal = res.reasonRu;
         assert(refusal !== "Нет обнаруженного минного поля рядом", mode + ": текст не подменён интерфейсом");
       } else {
-        assert(calls.breaches.length === 0, mode + ": без поля движок не вызывается");
+        assert(calls.breaches.length === 0, mode + ": без известного поля движок не вызывается");
       }
       assert(calls.logs.length === 1 && calls.logs[0].text === refusal, mode + ": точный текст в журнале: " + JSON.stringify(calls.logs));
       assert(calls.flashes.length === 1 && calls.flashes[0] === refusal, mode + ": точный текст во всплывающем сообщении");
@@ -256,6 +256,38 @@ test("3c. (b) Отказы в разминировании выдаёт движ
     }
   }
   assert(!/placeMinefield\s*\(/.test(read("ui/mgrs_app.js")), "интерфейс не создаёт минные поля напрямую");
+});
+
+test("3c1. Только необнаруженное поле противника: отказ интерфейса не раскрывает поле и не вызывает движок", () => {
+  const refusal = "Нет обнаруженного минного поля рядом";
+  for (const shape of ["circle", "strip"]) {
+    for (const kind of ["breach", "def_breach"]) {
+      const { state, calls, orderEngineering } = makeOrderHarness();
+      const unit = state.units.find((u) => u.id === "zsu_3sq");
+      const spec = shape === "circle"
+        ? { shape, center: unit.position, radiusM: 27 }
+        : { shape, start: unit.position, end: { lat: unit.position.lat + 0.0007, lon: unit.position.lon }, widthM: 13 };
+      const mf = placeMinefield(state.engineering, { id: "hidden_enemy_field_731", side: "rf", mineType: "at", ...spec });
+      assert(state.engineering.minefields.length === 1 && !mf.detectedBy.zsu, "есть одно необнаруженное поле противника");
+      const before = JSON.stringify(state.engineering);
+      const empty = makeOrderHarness();
+      const emptyRes = empty.orderEngineering("zsu_3sq", kind);
+
+      const res = orderEngineering("zsu_3sq", kind, { lat: unit.position.lat, lon: unit.position.lon });
+      assert(res && res.ok === false, "отказ");
+      assert(calls.breaches.length === 0, "startBreaching не вызывался");
+      assert(calls.logs.length === 1 && calls.logs[0].text === refusal, "точный текст в журнале");
+      assert(calls.flashes.length === 1 && calls.flashes[0] === refusal, "точный текст во всплывающем сообщении");
+      assert(JSON.stringify(res) === JSON.stringify(emptyRes), "ответ совпадает с ответом при отсутствии полей");
+      const shown = JSON.stringify({ res, logs: calls.logs, flashes: calls.flashes });
+      const point = mf.center || mf.start;
+      for (const detail of [mf.id, "rf", "противотанк", "не обнаружено разведкой", String(point.easting), String(point.northing), String(point.lat), String(point.lon)]) {
+        assert(!shown.includes(detail), "ответ не раскрывает сведения о поле: " + detail);
+      }
+      assert(state.engineering.minefields.length === 1, "число минных полей не изменилось");
+      assert(JSON.stringify(state.engineering) === before, "инженерное состояние не изменилось");
+    }
+  }
 });
 
 test("3d. Разминирование: ближайшее известное поле имеет приоритет над неизвестными и дальними", () => {
