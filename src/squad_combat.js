@@ -11,13 +11,13 @@
 
 import { createRng } from "./rng.js";
 import { distanceMeters, toUtm } from "./mgrs.js";
+import { resolveAssignedSquadFrontDeg } from "./engineering.js";
 import {
   inflictWound, refreshSoldierMedicalState,
   computeSoldierTraining, computeUnitOodaSeconds, canOperateWeaponWithoutPenalty, ownWeaponIds,
 } from "./soldier_model.js";
 import { computeLineOfSight } from "./physical_los.js";
 import {
-  OVT_COMBAT_PROFILES,
   ensureVehicleDamageState,
   resolveAntiVehicleEngagementShot,
   getVehicleComponentModifiers,
@@ -355,6 +355,128 @@ export function checkShooterLos(from, to, shooter, targetUnit, context = {}, opt
   } catch {
     return { hasLOS: true, visibleFraction: 1, distanceM: D };
   }
+}
+
+
+// ------------------------------------------------------------------ курс корпуса техники
+
+function isDeg(v) { return typeof v === "number" && Number.isFinite(v); }
+function normDeg(v) { return ((v % 360) + 360) % 360; }
+
+function utmEN(p) {
+  if (!p) return null;
+  try {
+    const u = toUtm(p);
+    const e = u?.eastingM ?? u?.easting;
+    const n = u?.northingM ?? u?.northing;
+    return isDeg(e) && isDeg(n) ? { e, n } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Азимут a -> b, градусы от севера по часовой; null, если точки совпадают или не разобраны. */
+function bearingBetween(a, b) {
+  const A = utmEN(a); const B = utmEN(b);
+  if (!A || !B) return null;
+  const de = B.e - A.e; const dn = B.n - A.n;
+  if (Math.hypot(de, dn) < 0.5) return null;
+  return normDeg(Math.atan2(de, dn) * 180 / Math.PI);
+}
+
+function routePointsOf(unit) {
+  const r = unit?.route;
+  if (!r || typeof r !== "object") return null;
+  if (Array.isArray(r.maneuverRoute?.points) && r.maneuverRoute.points.length) return r.maneuverRoute.points;
+  if (Array.isArray(r.points) && r.points.length) return r.points;
+  if (Array.isArray(r.waypoints) && r.waypoints.length) return r.waypoints;
+  return null;
+}
+
+/** Направление текущего маршрута: от позиции к ближайшей следующей точке маршрута впереди. */
+function currentRouteHeadingDeg(unit) {
+  const pts = routePointsOf(unit);
+  const here = unitAnchor(unit);
+  if (!pts || !here) return null;
+  const H = utmEN(here);
+  if (!H) return null;
+  let best = -1; let bestD = Infinity;
+  const en = pts.map(utmEN);
+  for (let i = 0; i < en.length; i++) {
+    if (!en[i]) continue;
+    const d = Math.hypot(en[i].e - H.e, en[i].n - H.n);
+    if (d < bestD) { bestD = d; best = i; }
+  }
+  if (best < 0) return null;
+  for (let j = best + 1; j < pts.length; j++) {
+    const b = bearingBetween(here, pts[j]);
+    if (b !== null) return b;
+  }
+  // Позиция на конце маршрута: направление последнего отрезка.
+  for (let j = best - 1; j >= 0; j--) {
+    const b = bearingBetween(pts[j], here);
+    if (b !== null) return b;
+  }
+  return null;
+}
+
+function vehicleIsStationary(unit) {
+  if (routePointsOf(unit)) return false;
+  if (unit?.movedThisTurn === true) return false;
+  return true;
+}
+
+/**
+ * Курс корпуса техники для расчёта ракурса попадания (0° = север, по часовой). Детерминированно, без RNG.
+ * Башня отдельно не моделируется: один курс описывает корпус, экипаж ориентирует лобовую броню
+ * по этому курсу (считается, что башня развёрнута по корпусу).
+ * Порядок:
+ *  1. Явный headingDeg, затем facingDeg.
+ *  2. Текущий маршрут (направление к следующей точке) или направление последнего движения
+ *     (lastMoveHeadingDeg, записывается phaseMovement; иначе bearingDeg, который maneuver_modes
+ *     выставляет при движении).
+ *  3. Назначенный сектор / фронт — resolveAssignedSquadFrontDeg (тот же список приоритетов,
+ *     что resolveSquadFrontDeg в src/engineering.js, без значений по умолчанию).
+ *  4. Неподвижная техника без перечисленного выше: лбом к ближайшей ИЗВЕСТНОЙ угрозе, обнаруженной
+ *     её стороной (context.knownThreatsBySide, заполняет turn_engine из Known стороны; Actual не используется).
+ *  5. Значение по умолчанию для стороны: 270° для rf, 90° для остальных.
+ * Возвращает { headingDeg, source }.
+ */
+export function resolveVehicleHullHeading(unit, context = {}) {
+  if (isDeg(unit?.headingDeg)) return { headingDeg: normDeg(unit.headingDeg), source: "explicit_heading" };
+  if (isDeg(unit?.facingDeg)) return { headingDeg: normDeg(unit.facingDeg), source: "explicit_facing" };
+
+  const routeH = currentRouteHeadingDeg(unit);
+  if (routeH !== null) return { headingDeg: routeH, source: "route" };
+  if (isDeg(unit?.lastMoveHeadingDeg)) return { headingDeg: normDeg(unit.lastMoveHeadingDeg), source: "last_move" };
+  if (isDeg(unit?.bearingDeg) && (unit?.movedThisTurn === true || (Number(unit?.lastMove?.movedM) > 0))) {
+    return { headingDeg: normDeg(unit.bearingDeg), source: "last_move" };
+  }
+
+  const front = resolveAssignedSquadFrontDeg(unit);
+  // bearingDeg без движения — назначенный фронт (последний пункт списка resolveSquadFrontDeg).
+  if (front !== null && front !== undefined) return { headingDeg: front, source: "sector" };
+
+  if (vehicleIsStationary(unit)) {
+    const rawSide = String(unit?.side ?? "zsu").trim().toLowerCase();
+    const side = ["rf", "rus", "russia", "red", "hostile"].includes(rawSide) ? "rf" : (["zsu", "ua", "ukr", "ukraine", "blue", "friendly"].includes(rawSide) ? "zsu" : rawSide);
+    const list = context?.knownThreatsBySide?.[side] ?? null;
+    const here = unitAnchor(unit);
+    if (Array.isArray(list) && here) {
+      let best = null;
+      for (const t of list) {
+        const p = t?.position ?? t;
+        const b = bearingBetween(here, p);
+        if (b === null) continue;
+        const A = utmEN(here); const B = utmEN(p);
+        const d = Math.hypot(B.e - A.e, B.n - A.n);
+        const id = String(t?.id ?? "");
+        if (!best || d < best.d - 1e-6 || (Math.abs(d - best.d) <= 1e-6 && id < best.id)) best = { d, b, id };
+      }
+      if (best) return { headingDeg: best.b, source: "known_threat" };
+    }
+  }
+  return { headingDeg: unit?.side === "rf" ? 270 : 90, source: "side_default" };
 }
 
 // ------------------------------------------------------------------ стрелки
@@ -1104,12 +1226,9 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       const shotRng = typeof rng.fork === "function"
         ? rng.fork(`av|${attackerUnit.id ?? "atk"}|${targetUnit.id ?? "tgt"}|${context.turn ?? 0}|${sh.soldier?.id ?? sh.weaponId}|${shots.length}`)
         : rng;
-      const targetHeadingDeg = typeof targetUnit.headingDeg === "number" ? targetUnit.headingDeg
-        : typeof targetUnit.facingDeg === "number" ? targetUnit.facingDeg
-          : typeof targetUnit.heading === "number" ? targetUnit.heading
-            : typeof targetUnit.bearingDeg === "number" ? targetUnit.bearingDeg
-              : (targetUnit.side === "rf" ? 270 : 90);
-      const weaponSpec = OVT_COMBAT_PROFILES.weapons?.[sh.weaponId] ? sh.weaponId : { weaponId: sh.weaponId, ...w };
+      const hullHeading = resolveVehicleHullHeading(targetUnit, context);
+      const targetHeadingDeg = hullHeading.headingDeg;
+      const weaponSpec = { weaponId: sh.weaponId, ...w };
       const avRes = resolveAntiVehicleEngagementShot({
         attackerUnit,
         shooter: sh.soldier ?? attackerUnit,
@@ -1148,6 +1267,8 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
       shot.missionKill = avRes.missionKill;
       shot.crewCasualties = avRes.crewCasualties;
       shot.strayHits = avRes.strayHits;
+      shot.targetHeadingDeg = targetHeadingDeg;
+      shot.targetHeadingSource = hullHeading.source;
 
       const ASPECT_RU = { front: "лоб", side: "борт", rear: "корма", top: "крыша" };
       const aspRu = ASPECT_RU[avRes.aspect] ?? avRes.aspect ?? "лоб";
