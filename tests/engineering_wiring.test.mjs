@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGameState } from "../src/turn_engine.js";
-import { startSquadObstacle, getEngineeringStock, resolveSquadFrontDeg, createEngineeringState, previewSquadObstacle } from "../src/engineering.js";
+import { startSquadObstacle, getEngineeringStock, resolveSquadFrontDeg, createEngineeringState, previewSquadObstacle, placeMinefield, startBreaching, toGrid, ENGINEERING_RULES } from "../src/engineering.js";
 import { renderEngineeringStock } from "../ui/engineering_ui.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -64,6 +64,10 @@ function makeOrderHarness() {
     checkControllable: (u) => u.side === "zsu",
     checkCommsForOrder: () => ({ ok: true }),
     createEngineeringState,
+    startBreaching,
+    toGrid,
+    ENGINEERING_RULES,
+    recordCausalEvent: () => {},
     startSquadObstacle: (st, u, request) => {
       calls.requests.push({ ...request });
       return startSquadObstacle(st, u, request);
@@ -75,7 +79,7 @@ function makeOrderHarness() {
     renderAll: () => calls.sequence.push("render"),
   };
   const app = read("ui/mgrs_app.js");
-  const src = extractAppFunction(app, "applySquadObstacle") + "\n" + extractAppFunction(app, "orderEngineering") + "\nreturn orderEngineering;";
+  const src = extractAppFunction(app, "applySquadObstacle") + "\n" + extractAppFunction(app, "minefieldDistanceM") + "\n" + extractAppFunction(app, "orderEngineering") + "\nreturn orderEngineering;";
   const orderEngineering = new Function(...Object.keys(deps), src)(...Object.values(deps));
   return { state, calls, orderEngineering };
 }
@@ -118,6 +122,71 @@ test("3a. Отказ orderEngineering(..., 'mines') записывает reasonR
   assert(calls.flashes.includes(expected.reasonRu), "причина отказа показана");
   assert(state.engineering.minefields.length === before, "минное поле не добавлено");
   assert(calls.sequence.length === 0, "при отказе нет сохранения");
+});
+
+
+test("3b. (a) Известное минное поле рядом разминируется прежним вызовом движка", () => {
+  for (const mode of ["own strip", "detected enemy", "detected own position"]) {
+    const { state, calls, orderEngineering } = makeOrderHarness();
+    const unit = state.units.find((u) => u.id === "zsu_3sq");
+    let mf;
+    if (mode === "own strip") {
+      const placed = startSquadObstacle(state, unit, { kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+      assert(placed.ok, "полоса установлена");
+      mf = state.engineering.minefields[state.engineering.minefields.length - 1];
+    } else {
+      const center = { lat: unit.position.lat + (mode === "detected enemy" ? 0.0005 : 0), lon: unit.position.lon };
+      mf = placeMinefield(state.engineering, { side: "rf", mineType: "ap", shape: "circle", center, radiusM: 20, detectedBy: { zsu: true } });
+    }
+    // Неизвестное поле не должно выбираться, даже если оно рядом.
+    const before = state.engineering.minefields.length;
+    const res = orderEngineering("zsu_3sq", "breach");
+    assert(res && res.ok === true, mode + ": разминирование начато: " + JSON.stringify(res));
+    assert(state.engineering.breaches.length === 1, mode + ": создан один проход");
+    const br = state.engineering.breaches[0];
+    assert(br.minefieldId === mf.id && br.unitId === "zsu_3sq" && br.side === "zsu", mode + ": проход в нужном поле");
+    const center = mf.center || unit.position;
+    const expectedEnd = { lat: (center.lat ?? unit.position.lat) + 0.0004, lon: (center.lon ?? unit.position.lon) + 0.0004 };
+    const eg = toGrid(state.engineering, expectedEnd);
+    assert(Math.abs(br.end.easting - eg.e) < 0.02 && Math.abs(br.end.northing - eg.n) < 0.02, mode + ": прежняя геометрия прохода");
+    assert(state.engineering.minefields.length === before, mode + ": число минных полей не изменилось");
+    assert(calls.logs.some((l) => l.text.includes("начато разминирование")), mode + ": запись в журнале");
+    assert(calls.sequence.includes("render"), mode + ": перерисовка");
+  }
+});
+
+test("3c. (b) Без известного минного поля рядом — отказ, минные поля не создаются", () => {
+  const refusal = "Нет обнаруженного минного поля рядом";
+  const cases = ["none", "unknown nearby", "known far circle", "known far strip", "known cleared"];
+  for (const mode of cases) {
+    const { state, calls, orderEngineering } = makeOrderHarness();
+    const unit = state.units.find((u) => u.id === "zsu_3sq");
+    const other = state.units.find((u) => u.id === "zsu_2sq");
+    if (mode === "unknown nearby") {
+      const mf = placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: unit.position, radiusM: 20 });
+      assert(!mf.detectedBy.zsu, "поле неизвестно ЗСУ");
+    } else if (mode === "known far circle") {
+      placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.003, lon: unit.position.lon }, radiusM: 20, detectedBy: { zsu: true } });
+    } else if (mode === "known far strip") {
+      const placed = startSquadObstacle(state, other, { kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+      assert(placed.ok, "дальняя полоса установлена");
+    } else if (mode === "known cleared") {
+      const mf = placeMinefield(state.engineering, { side: "zsu", mineType: "ap", center: unit.position, radiusM: 20 });
+      state.engineering.minefields.find((m) => m.id === mf.id).breached = true;
+    }
+    const before = state.engineering.minefields.length;
+    for (const kind of ["breach", "def_breach"]) {
+      calls.logs.length = 0;
+      calls.flashes.length = 0;
+      const res = orderEngineering("zsu_3sq", kind, { lat: unit.position.lat, lon: unit.position.lon });
+      assert(res && res.ok === false, mode + ": отказ");
+      assert(calls.logs.length === 1 && calls.logs[0].text === refusal, mode + ": точный текст в журнале: " + JSON.stringify(calls.logs));
+      assert(calls.flashes.length === 1 && calls.flashes[0] === refusal, mode + ": точный текст во всплывающем сообщении");
+      assert(state.engineering.minefields.length === before, mode + ": число минных полей не изменилось");
+      assert(state.engineering.breaches.length === 0, mode + ": проход не создан");
+    }
+  }
+  assert(!/placeMinefield\s*\(/.test(read("ui/mgrs_app.js")), "интерфейс не создаёт минные поля напрямую");
 });
 
 test("4. Остаток инженерного запаса в раскрытой карточке на странице «Состояние»", () => {

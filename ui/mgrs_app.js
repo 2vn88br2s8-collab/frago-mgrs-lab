@@ -107,11 +107,12 @@ import {
 import {
   createEngineeringState,
   startDigging,
-  placeMinefield,
   startBreaching,
   stepEngineeringTurn,
   getEngineeringView,
   startSquadObstacle,
+  toGrid,
+  ENGINEERING_RULES,
 } from "../src/engineering.js";
 import { openEngineeringPanel } from "./engineering_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
@@ -978,6 +979,37 @@ export function initMgrsHud() {
     return engineeringPanel;
   }
 
+  // Движок не задаёт дальность разминирования. Ограничение интерфейса: не дальше
+  // наибольшего удаления, на котором отделение само ставит заграждения (50 м), от края поля.
+  function minefieldDistanceM(mf, unit) {
+    if (!unit || !unit.position) return Infinity;
+    try {
+      const eng = state.engineering;
+      const p = toGrid(eng, unit.position);
+      const g = (v) => ({ e: v.easting, n: v.northing });
+      const seg = (a, b) => {
+        const dx = b.e - a.e, dy = b.n - a.n;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 > 0 ? Math.max(0, Math.min(1, ((p.e - a.e) * dx + (p.n - a.n) * dy) / len2)) : 0;
+        return Math.hypot(p.e - (a.e + t * dx), p.n - (a.n + t * dy));
+      };
+      if (mf.shape === "circle") return Math.max(0, Math.hypot(p.e - mf.center.easting, p.n - mf.center.northing) - mf.radiusM);
+      if (mf.shape === "strip") return Math.max(0, seg(g(mf.start), g(mf.end)) - (mf.widthM || 0) / 2);
+      if (mf.shape === "polygon" && Array.isArray(mf.polygon) && mf.polygon.length) {
+        const pts = mf.polygon.map(g);
+        let inside = false;
+        let best = Infinity;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+          best = Math.min(best, seg(pts[j], pts[i]));
+          if ((pts[i].n > p.n) !== (pts[j].n > p.n)
+            && p.e < (pts[j].e - pts[i].e) * (p.n - pts[i].n) / (pts[j].n - pts[i].n) + pts[i].e) inside = !inside;
+        }
+        return inside ? 0 : best;
+      }
+    } catch (_) { /* без геометрии поле недоступно для разминирования */ }
+    return Infinity;
+  }
+
   function orderEngineering(unitId, kind, targetPos = null) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit || !checkControllable(unit)) {
@@ -1013,16 +1045,26 @@ export function initMgrsHud() {
 
     if (kind === "breach" || kind === "def_breach") {
       const mfs = state.engineering.minefields || [];
-      let targetMf = mfs.find((m) => m && !m.breached);
+      const side = unit.side || state.playerSide || "zsu";
+      const reachM = ENGINEERING_RULES.geometry.maxDistanceM;
+      let targetMf = null;
+      let bestDistance = Infinity;
+      for (const m of mfs) {
+        if (!m || m.breached) continue;
+        const det = m.detectedBy;
+        const known = m.side === side || (Array.isArray(det) ? det.includes(side) : Boolean(det && det[side]));
+        if (!known) continue;
+        const d = minefieldDistanceM(m, unit);
+        if (d <= reachM && d < bestDistance) {
+          targetMf = m;
+          bestDistance = d;
+        }
+      }
       if (!targetMf) {
-        const placed = placeMinefield(state.engineering, {
-          side: "rf",
-          type: "anti_personnel",
-          position: targetPos || { lat: unit.position.lat + 0.0012, lon: unit.position.lon + 0.0015 },
-          radiusM: 50,
-          detectedBy: ["zsu"],
-        });
-        targetMf = placed.minefield || state.engineering.minefields[state.engineering.minefields.length - 1];
+        const reasonRu = "Нет обнаруженного минного поля рядом";
+        addLog("инженерка", reasonRu);
+        showFlash(reasonRu);
+        return { ok: false, reason: "no_known_minefield", reasonRu, error: reasonRu };
       }
       const mfCenter = targetMf.center || targetMf.position || unit.position;
       const res = startBreaching(state.engineering, {
