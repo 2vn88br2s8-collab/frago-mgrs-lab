@@ -35,6 +35,7 @@ import {
   normalizeAxisSides,
   assignStrongpointObjectives,
   copyDeploymentZoneLinesToTasks,
+  assertDeploymentAxisLength,
   getAttackerObjectives,
 } from "./sandbox_deployment.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
@@ -2459,6 +2460,7 @@ export function applySandboxScenarioToState(state, scenario) {
   if (!scenario || scenario.schema !== SANDBOX_SCENARIO_SCHEMA) {
     throw new TypeError("applySandboxScenarioToState: ожидается сценарий " + SANDBOX_SCENARIO_SCHEMA + ".");
   }
+  assertDeploymentAxisLength(scenario);
   state.mode = SANDBOX_MODE;
   state.sideProfiles = clone(scenario.sideProfiles);
   state.controllers = clone(scenario.controllers);

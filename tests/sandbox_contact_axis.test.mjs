@@ -51,7 +51,7 @@ function runTest(name, fn) {
 function hasSelfIntersection(poly) {
   const z = utmZoneFor(poly[0].lat, poly[0].lon);
   const pts = poly.map((p) => {
-    const u = latLonToUtm(p.lat, p.lon, { forceZone: z });
+    const u = latLonToUtm(p.lat, p.lon, { zone: z });
     return { x: u.eastingM, y: u.northingM };
   });
   const n = pts.length;
@@ -106,19 +106,23 @@ runTest("2. Custom straight axis (MGRS & lat/lon): parallel strips at 3 km, oppo
   const zRf = sc.deployment.sides.rf.zone;
 
   assert.equal(zZsu.frontDepthM, 3000);
-  assert.equal(zZsu.rearDepthM, 6000);
+  assert.equal(zZsu.rearDepthM, 18000);
   assert.equal(zRf.frontDepthM, 3000);
-  assert.equal(zRf.rearDepthM, 6000);
+  assert.equal(zRf.rearDepthM, 18000);
 
   // По правилу: при движении P0 -> P1 (на север, азимут 0°), left (zsu) — западнее (меньше lon), right (rf) — восточнее (больше lon)
   for (const c of zZsu.corners) assert.ok(c.lon < HOSTOMEL_CENTER.lon, "ZSU strip on left (west) of north-bound axis");
   for (const c of zRf.corners) assert.ok(c.lon > HOSTOMEL_CENTER.lon, "RF strip on right (east) of north-bound axis");
 
-  // Расстояние от передней кромки до оси ~ 3000 м, от задней ~ 6000 м
+  // Передний край — 3000 м от оси, тыльное основание — 18000 м от оси
   const frontDistZsu = distanceMeters(p0, zZsu.frontLine[0]);
-  const rearDistZsu = distanceMeters(p0, zZsu.rearLine[0]);
+  const rearMidZsu = {
+    lat: (zZsu.rearLine[0].lat + zZsu.rearLine[1].lat) / 2,
+    lon: (zZsu.rearLine[0].lon + zZsu.rearLine[1].lon) / 2,
+  };
+  const rearDistZsu = distanceMeters(HOSTOMEL_CENTER, rearMidZsu);
   assert.ok(Math.abs(frontDistZsu - 3000) < 5, "ZSU front at 3000 m, got " + frontDistZsu);
-  assert.ok(Math.abs(rearDistZsu - 6000) < 5, "ZSU rear at 6000 m, got " + rearDistZsu);
+  assert.ok(Math.abs(rearDistZsu - 18000) < 5, "ZSU rear at 18000 m, got " + rearDistZsu);
 
   // Все отряды обеих сторон внутри своих зон и на противоположных сторонах линии
   const phase = createDeploymentPhase(sc);
@@ -221,10 +225,10 @@ runTest("4. Live validation API fires each required warning and rejects invalid 
   assert.ok(resDegen.warnings.some((w) => w.code === "degenerate_segment" && w.reasonRu), "degenerate_segment warning fired");
 
   // 4c. Самопересечение (X-образная полилиния) -> self_intersection
-  const x0 = offsetMeters(HOSTOMEL_CENTER, -2500, -2500);
-  const x1 = offsetMeters(HOSTOMEL_CENTER, 2500, 2500);
-  const x2 = offsetMeters(HOSTOMEL_CENTER, -2500, 2500);
-  const x3 = offsetMeters(HOSTOMEL_CENTER, 2500, -2500);
+  const x0 = offsetMeters(HOSTOMEL_CENTER, -1250, -1250);
+  const x1 = offsetMeters(HOSTOMEL_CENTER, 1250, 1250);
+  const x2 = offsetMeters(HOSTOMEL_CENTER, -1250, 1250);
+  const x3 = offsetMeters(HOSTOMEL_CENTER, 1250, -1250);
   const resSelf = validateContactAxis([x0, x1, x2, x3]);
   assert.equal(resSelf.ok, true);
   assert.ok(resSelf.warnings.some((w) => w.code === "self_intersection" && w.reasonRu), "self_intersection warning fired");
