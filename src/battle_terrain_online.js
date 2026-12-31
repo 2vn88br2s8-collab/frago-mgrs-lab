@@ -1,9 +1,10 @@
 // Онлайн-загрузка рельефа и дорожной сети для района боя (bbox из getSandboxReliefRequest).
 // Чистый ES-модуль без DOM, детерминированный, без Math.random и без ключей API.
-// Рельеф: подключаемый crop-загрузчик (setDemCropFetcher) — только вырезка по bbox и заданному шагу,
-// без скачивания целых тайлов. Дороги: один сжатый POST-запрос Overpass по bbox с фильтрацией классов
+// Рельеф: по умолчанию тайлы, пересекающие bbox; загрузчик можно заменить через setDemCropFetcher.
+// Дороги: один сжатый POST-запрос Overpass по bbox с фильтрацией классов
 // и тегов и преобразованием через buildSandboxRoadSegments.
-// Кэш: IndexedDB / localStorage / инъектируемое хранилище; больший кэшированный район покрывает меньший.
+// Онлайн-данные нигде не сохраняются: каждый бой, восстановление и повтор загружают их заново.
+// Для повтора сохраняются только параметры запроса и контрольные суммы.
 // При отказе/офлайне/превышении лимита байт — откат по каждому слою отдельно (локальный terrain_dem / пустые дороги).
 
 import { elevationAt as localDemElevationAt } from "./terrain_dem.js";
@@ -16,6 +17,7 @@ import {
   terrariumProviderVersion,
   terrariumReliefLabelRu,
   fetchTerrariumDemCrop,
+  planTerrariumTiles,
 } from "./terrain_terrarium.js";
 
 export {
@@ -31,7 +33,9 @@ export {
 } from "./terrain_terrarium.js";
 
 export const BATTLE_TERRAIN_CONTRACT_VERSION = "1.0.0";
-export const BATTLE_TERRAIN_COMPACT_FORMAT = "battle_terrain_compact_v1";
+export const BATTLE_TERRAIN_REQUEST_FORMAT = "battle_terrain_request_v1";
+export const BATTLE_TERRAIN_CHANGED_WARNING_RU = "Рельеф/дороги изменились с момента сохранения — результат повтора может отличаться";
+export const BATTLE_TERRAIN_FALLBACK_LABEL_RU = "Использованы локальные данные";
 
 export const DEFAULT_DEM_BYTE_CAP = 2 * 1024 * 1024;
 export const DEFAULT_ROADS_BYTE_CAP = 4 * 1024 * 1024;
@@ -41,16 +45,12 @@ export const DEFAULT_ROAD_TAGS = Object.freeze(["highway", "surface", "bridge", 
 // Пользовательские подписи на русском без упоминания сторонних сервисов/продуктов.
 export const BATTLE_TERRAIN_LABELS_RU = Object.freeze({
   relief: Object.freeze({
-    online_cache: "онлайн-рельеф (кэш)",
     online_network: "онлайн-рельеф",
     local_terrain_dem: "локальная модель рельефа",
-    snapshot: "сохранённый рельеф боя",
   }),
   roads: Object.freeze({
-    online_cache: "дорожная сеть (кэш)",
     online_network: "дорожная сеть (онлайн)",
     empty_roads: "без дорожной сети",
-    snapshot: "сохранённая дорожная сеть боя",
   }),
 });
 
@@ -60,58 +60,53 @@ const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const round6 = (v) => Math.round(v * 1e6) / 1e6;
 const fmt6 = (v) => Number(v).toFixed(6);
 
-function fnv1a32Hex(str) {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < str.length; i++) {
-    h ^= str.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
+/** Детерминированная 64-битная контрольная сумма (два потока FNV-1a). */
+function contentHash(parts) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i++) {
+      const c = part.charCodeAt(i);
+      h1 = Math.imul(h1 ^ (c & 255), 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (c & 255), 0x01000193) >>> 0;
+      if (c > 255) {
+        h1 = Math.imul(h1 ^ (c >>> 8), 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c >>> 8), 0x01000193) >>> 0;
+      }
+    }
+    h1 = Math.imul(h1 ^ 255, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ 254, 0x01000193) >>> 0;
   }
-  return h.toString(16).padStart(8, "0");
+  return "fnv1a-" + h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
 }
 
-const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64_REV = (() => {
-  const lut = new Int16Array(128).fill(-1);
-  for (let i = 0; i < B64_CHARS.length; i++) lut[B64_CHARS.charCodeAt(i)] = i;
-  return lut;
-})();
-
-function bytesToBase64(bytes) {
-  let out = "";
-  const len = bytes.length;
-  for (let i = 0; i < len; i += 3) {
-    const a = bytes[i];
-    const b = i + 1 < len ? bytes[i + 1] : 0;
-    const c = i + 2 < len ? bytes[i + 2] : 0;
-    const tri = (a << 16) | (b << 8) | c;
-    out += B64_CHARS[(tri >>> 18) & 63];
-    out += B64_CHARS[(tri >>> 12) & 63];
-    out += i + 1 < len ? B64_CHARS[(tri >>> 6) & 63] : "=";
-    out += i + 2 < len ? B64_CHARS[tri & 63] : "=";
-  }
-  return out;
+function reliefContentHash(loaded) {
+  const g = loaded?.relief?.grid;
+  if (!g) return contentHash(["relief", loaded?.relief?.source || "local_terrain_dem"]);
+  const q = quantizeGridToInt16(g.elevations);
+  const b = normalizeBbox(g.bbox);
+  const values = new Array(q.int16.length);
+  for (let i = 0; i < q.int16.length; i++) values[i] = String(q.int16[i]);
+  return contentHash([
+    "relief",
+    JSON.stringify([b.latMin, b.latMax, b.lonMin, b.lonMax, g.cols, g.rows, g.resolutionM, q.offsetM, q.scaleM]),
+    values.join(","),
+  ]);
 }
 
-function base64ToBytes(b64) {
-  const clean = String(b64).replace(/\s+/g, "");
-  const len = clean.length;
-  let pad = 0;
-  if (len >= 1 && clean[len - 1] === "=") pad++;
-  if (len >= 2 && clean[len - 2] === "=") pad++;
-  const outLen = Math.floor((len * 3) / 4) - pad;
-  const out = new Uint8Array(Math.max(0, outLen));
-  let j = 0;
-  for (let i = 0; i < len; i += 4) {
-    const c0 = B64_REV[clean.charCodeAt(i)] ?? 0;
-    const c1 = B64_REV[clean.charCodeAt(i + 1)] ?? 0;
-    const c2 = i + 2 < len && clean[i + 2] !== "=" ? (B64_REV[clean.charCodeAt(i + 2)] ?? 0) : 0;
-    const c3 = i + 3 < len && clean[i + 3] !== "=" ? (B64_REV[clean.charCodeAt(i + 3)] ?? 0) : 0;
-    const tri = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
-    if (j < outLen) out[j++] = (tri >>> 16) & 255;
-    if (j < outLen) out[j++] = (tri >>> 8) & 255;
-    if (j < outLen) out[j++] = tri & 255;
+function roadsContentHash(loaded) {
+  const segments = normalizeRoadSegmentsPrecision(loaded?.roads?.roadSegments || []);
+  const parts = ["roads", loaded?.roads?.source || "empty_roads"];
+  for (const seg of segments) {
+    parts.push(JSON.stringify([
+      seg.highway,
+      seg.surface,
+      seg.widthM,
+      seg.bridge ? 1 : 0,
+      seg.points.map((pt) => [Math.round(pt.lat * 1e6), Math.round(pt.lon * 1e6)]),
+    ]));
   }
-  return out;
+  return contentHash(parts);
 }
 
 function normalizeBbox(bbox) {
@@ -124,40 +119,6 @@ function normalizeBbox(bbox) {
     throw new RangeError("Некорректные границы bbox");
   }
   return { latMin, latMax, lonMin, lonMax };
-}
-
-function bboxToKeyPart(bbox) {
-  return `${fmt6(bbox.latMin)},${fmt6(bbox.lonMin)},${fmt6(bbox.latMax)},${fmt6(bbox.lonMax)}`;
-}
-
-function parseBboxKeyPart(part) {
-  const nums = String(part).split(",").map(Number);
-  if (nums.length !== 4 || !nums.every(Number.isFinite)) return null;
-  return { latMin: nums[0], lonMin: nums[1], latMax: nums[2], lonMax: nums[3] };
-}
-
-function bboxContains(outer, inner, eps = 1e-7) {
-  return outer.latMin <= inner.latMin + eps
-    && outer.latMax >= inner.latMax - eps
-    && outer.lonMin <= inner.lonMin + eps
-    && outer.lonMax >= inner.lonMax - eps;
-}
-
-export function hashRoadFilter(highways = [], tags = DEFAULT_ROAD_TAGS) {
-  const hw = [...new Set((Array.isArray(highways) ? highways : []).map(String))].sort();
-  const tg = [...new Set((Array.isArray(tags) ? tags : DEFAULT_ROAD_TAGS).map(String))].sort();
-  return fnv1a32Hex(hw.join(",") + "|" + tg.join(","));
-}
-
-export function buildDemCacheKey(provider, version, bbox, resolutionM) {
-  const b = normalizeBbox(bbox);
-  const res = Math.max(1, Math.round(Number(resolutionM) || 180));
-  return `dem|v1|${String(provider || "unknown")}|${String(version || "1")}|${bboxToKeyPart(b)}|${res}`;
-}
-
-export function buildRoadsCacheKey(bbox, highways, tags = DEFAULT_ROAD_TAGS) {
-  const b = normalizeBbox(bbox);
-  return `roads|v1|osm|${bboxToKeyPart(b)}|${hashRoadFilter(highways, tags)}`;
 }
 
 // ------------------------------------------------------------------ ошибка и потоковый лимит байт
@@ -282,7 +243,7 @@ export async function fetchWithByteCap(url, init = {}, { fetchImpl = globalThis.
     signal.addEventListener("abort", onParentAbort, { once: true });
   }
   try {
-    const res = await fetchImpl(url, { ...init, signal: controller.signal });
+    const res = await fetchImpl(url, { ...init, cache: "no-store", signal: controller.signal });
     if (!res || (typeof res.ok === "boolean" && !res.ok)) {
       const status = res?.status ?? 0;
       throw new Error(`Сетевая ошибка (${layer}): HTTP ${status}`);
@@ -291,125 +252,6 @@ export async function fetchWithByteCap(url, init = {}, { fetchImpl = globalThis.
   } finally {
     if (signal) signal.removeEventListener("abort", onParentAbort);
   }
-}
-
-// ------------------------------------------------------------------ адаптер кэша (IndexedDB / localStorage / память)
-
-export function createMemoryTerrainStorage() {
-  const map = new Map();
-  return {
-    get: (k) => (map.has(k) ? map.get(k) : null),
-    set: (k, v) => { map.set(k, v); },
-    keys: () => [...map.keys()],
-    delete: (k) => map.delete(k),
-    clear: () => map.clear(),
-    get size() { return map.size; },
-  };
-}
-
-function createLocalStorageAdapter(ls) {
-  return {
-    async get(key) {
-      try {
-        const raw = ls.getItem(key);
-        return raw ? JSON.parse(raw) : null;
-      } catch {
-        return null;
-      }
-    },
-    async set(key, value) {
-      try {
-        ls.setItem(key, JSON.stringify(value));
-      } catch { /* квота localStorage */ }
-    },
-    async keys() {
-      const out = [];
-      for (let i = 0; i < ls.length; i++) {
-        const k = ls.key(i);
-        if (k && (k.startsWith("dem|v1|") || k.startsWith("roads|v1|"))) out.push(k);
-      }
-      return out;
-    },
-  };
-}
-
-function createIndexedDbAdapter(idb) {
-  const DB_NAME = "frago_battle_terrain_cache";
-  const STORE = "entries";
-  let dbPromise = null;
-  function openDb() {
-    if (!dbPromise) {
-      dbPromise = new Promise((resolve, reject) => {
-        const req = idb.open(DB_NAME, 1);
-        req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-    return dbPromise;
-  }
-  return {
-    async get(key) {
-      const db = await openDb();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE, "readonly");
-        const r = tx.objectStore(STORE).get(key);
-        r.onsuccess = () => resolve(r.result ?? null);
-        r.onerror = () => reject(r.error);
-      });
-    },
-    async set(key, value) {
-      const db = await openDb();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE, "readwrite");
-        const r = tx.objectStore(STORE).put(value, key);
-        r.onsuccess = () => resolve();
-        r.onerror = () => reject(r.error);
-      });
-    },
-    async keys() {
-      const db = await openDb();
-      return new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE, "readonly");
-        const r = tx.objectStore(STORE).getAllKeys();
-        r.onsuccess = () => resolve(Array.isArray(r.result) ? r.result.map(String) : []);
-        r.onerror = () => reject(r.error);
-      });
-    },
-  };
-}
-
-function resolveStorageAdapter(storageOpt) {
-  if (storageOpt === null || storageOpt === false) return null;
-  if (storageOpt) {
-    if (storageOpt instanceof Map) {
-      return {
-        async get(k) { return storageOpt.has(k) ? storageOpt.get(k) : null; },
-        async set(k, v) { storageOpt.set(k, v); },
-        async keys() { return [...storageOpt.keys()].map(String); },
-      };
-    }
-    if (typeof storageOpt.get === "function" && typeof storageOpt.set === "function") {
-      return {
-        async get(k) { return await storageOpt.get(k); },
-        async set(k, v) { return await storageOpt.set(k, v); },
-        async keys() { return typeof storageOpt.keys === "function" ? [...await storageOpt.keys()].map(String) : []; },
-      };
-    }
-    if (typeof storageOpt.getItem === "function" && typeof storageOpt.setItem === "function") {
-      return createLocalStorageAdapter(storageOpt);
-    }
-  }
-  if (typeof globalThis.indexedDB !== "undefined" && globalThis.indexedDB) {
-    return createIndexedDbAdapter(globalThis.indexedDB);
-  }
-  if (typeof globalThis.localStorage !== "undefined" && globalThis.localStorage) {
-    return createLocalStorageAdapter(globalThis.localStorage);
-  }
-  return null;
 }
 
 // ------------------------------------------------------------------ квантование, обрезка и интерполяция DEM-сетки
@@ -442,24 +284,6 @@ function quantizeGridToInt16(elevations) {
   return { int16, restored, offsetM, scaleM };
 }
 
-function int16ToBase64LE(int16) {
-  const bytes = new Uint8Array(int16.length * 2);
-  const view = new DataView(bytes.buffer);
-  for (let i = 0; i < int16.length; i++) view.setInt16(i * 2, int16[i], true);
-  return bytesToBase64(bytes);
-}
-
-function base64LEToFloat32(b64, count, offsetM, scaleM) {
-  const bytes = base64ToBytes(b64);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out = new Float32Array(count);
-  for (let i = 0; i < count; i++) {
-    const q = i * 2 + 1 < bytes.byteLength ? view.getInt16(i * 2, true) : 0;
-    out[i] = Math.round((offsetM + q * scaleM) * 1000) / 1000;
-  }
-  return out;
-}
-
 /**
  * Детерминированная билинейная интерполяция на регулярной сетке (row 0 = latMin, col 0 = lonMin).
  */
@@ -482,29 +306,6 @@ export function sampleGridBilinear(grid, lat, lon) {
   const z0 = z00 + (z10 - z00) * fu;
   const z1 = z01 + (z11 - z01) * fu;
   return z0 + (z1 - z0) * fv;
-}
-
-function cropDemGrid(sourceGrid, targetBbox, targetCols, targetRows, targetResolutionM) {
-  const raw = new Float32Array(targetCols * targetRows);
-  const dLat = targetBbox.latMax - targetBbox.latMin;
-  const dLon = targetBbox.lonMax - targetBbox.lonMin;
-  for (let r = 0; r < targetRows; r++) {
-    const lat = targetRows > 1 ? targetBbox.latMin + (dLat * r) / (targetRows - 1) : (targetBbox.latMin + targetBbox.latMax) / 2;
-    for (let c = 0; c < targetCols; c++) {
-      const lon = targetCols > 1 ? targetBbox.lonMin + (dLon * c) / (targetCols - 1) : (targetBbox.lonMin + targetBbox.lonMax) / 2;
-      raw[r * targetCols + c] = sampleGridBilinear(sourceGrid, lat, lon);
-    }
-  }
-  const q = quantizeGridToInt16(raw);
-  return {
-    bbox: normalizeBbox(targetBbox),
-    cols: targetCols,
-    rows: targetRows,
-    resolutionM: targetResolutionM,
-    offsetM: q.offsetM,
-    scaleM: q.scaleM,
-    elevations: q.restored,
-  };
 }
 
 function normalizeDemGridPayload(payload, request) {
@@ -548,61 +349,6 @@ function normalizeRoadSegmentsPrecision(segments) {
     };
     if (s.bridge) item.bridge = true;
     out.push(item);
-  }
-  return out;
-}
-
-function clipSegmentToBbox(a, b, box) {
-  let t0 = 0;
-  let t1 = 1;
-  const dx = b.lon - a.lon;
-  const dy = b.lat - a.lat;
-  for (const [p, q] of [
-    [-dx, a.lon - box.lonMin],
-    [dx, box.lonMax - a.lon],
-    [-dy, a.lat - box.latMin],
-    [dy, box.latMax - a.lat],
-  ]) {
-    if (p === 0) {
-      if (q < 0) return null;
-    } else {
-      const t = q / p;
-      if (p < 0) {
-        if (t > t1) return null;
-        if (t > t0) t0 = t;
-      } else {
-        if (t < t0) return null;
-        if (t < t1) t1 = t;
-      }
-    }
-  }
-  const at = (t) => (t === 0 ? { lat: round6(a.lat), lon: round6(a.lon) }
-    : t === 1 ? { lat: round6(b.lat), lon: round6(b.lon) }
-      : { lat: round6(a.lat + dy * t), lon: round6(a.lon + dx * t) });
-  return [at(t0), at(t1)];
-}
-
-function clipRoadSegmentsToBbox(segments, bbox) {
-  const out = [];
-  const same = (a, b) => a.lat === b.lat && a.lon === b.lon;
-  for (const s of segments) {
-    if (!s || !Array.isArray(s.points) || s.points.length < 2) continue;
-    let cur = null;
-    const flush = () => {
-      if (cur && cur.length >= 2) {
-        const item = { points: cur, surface: s.surface, widthM: s.widthM, highway: s.highway };
-        if (s.bridge) item.bridge = true;
-        out.push(item);
-      }
-      cur = null;
-    };
-    for (let i = 0; i + 1 < s.points.length; i++) {
-      const cl = clipSegmentToBbox(s.points[i], s.points[i + 1], bbox);
-      if (!cl || same(cl[0], cl[1])) { flush(); continue; }
-      if (cur && same(cur[cur.length - 1], cl[0])) cur.push(cl[1]);
-      else { flush(); cur = [cl[0], cl[1]]; }
-    }
-    flush();
   }
   return out;
 }
@@ -724,243 +470,104 @@ async function defaultOverpassRoadFetcher(request, ctx) {
   return { payload: json, bytesFetched: byteLength };
 }
 
-// ------------------------------------------------------------------ работа с кэшем (поиск точного и большего района)
+// ------------------------------------------------------------------ параметры для повторной загрузки
 
-async function findCachedDem(storage, request, preferredProvider, preferredVersion) {
-  if (!storage) return null;
-  const reqBbox = normalizeBbox(request.bbox);
-  const reqRes = Math.max(1, Math.round(Number(request.resolutionM) || 180));
-
-  // 1. Точное совпадение ключа (если известен провайдер)
-  if (preferredProvider && preferredProvider !== "unconfigured") {
-    const exactKey = buildDemCacheKey(preferredProvider, preferredVersion, reqBbox, reqRes);
-    const exact = await storage.get(exactKey);
-    if (exact && exact.elevationsInt16B64) {
-      const grid = deserializeDemGridCompact(exact);
-      return { key: exactKey, grid, providerId: exact.providerId, providerVersion: exact.providerVersion };
-    }
+/**
+ * Только параметры запроса и контрольные суммы данных.
+ * Не содержит высот рельефа и точек дорог.
+ */
+export function serializeBattleTerrainRequest(loaded) {
+  if (!loaded || typeof loaded !== "object" || !loaded.bbox) {
+    throw new TypeError("Нет загруженных данных местности для сохранения параметров");
   }
-
-  // 2. Поиск большего кэшированного района с шагом <= запрошенного
-  const keys = await storage.keys();
-  let best = null;
-  for (const k of keys) {
-    if (!k.startsWith("dem|v1|")) continue;
-    const parts = k.split("|");
-    if (parts.length !== 6) continue;
-    const [, , provider, ver, bboxPart, resStr] = parts;
-    const cachedBbox = parseBboxKeyPart(bboxPart);
-    const cachedRes = Number(resStr);
-    if (!cachedBbox || !Number.isFinite(cachedRes)) continue;
-    if (cachedRes > reqRes) continue;
-    if (!bboxContains(cachedBbox, reqBbox)) continue;
-    const area = (cachedBbox.latMax - cachedBbox.latMin) * (cachedBbox.lonMax - cachedBbox.lonMin);
-    const sameProv = preferredProvider && provider === preferredProvider ? 1 : 0;
-    if (!best || sameProv > best.sameProv || (sameProv === best.sameProv && (cachedRes < best.cachedRes || (cachedRes === best.cachedRes && area < best.area)))) {
-      best = { key: k, provider, ver, cachedBbox, cachedRes, area, sameProv };
-    }
-  }
-  if (!best) return null;
-  const entry = await storage.get(best.key);
-  if (!entry || !entry.elevationsInt16B64) return null;
-  const fullGrid = deserializeDemGridCompact(entry);
-  const exactMatch = Math.abs(best.cachedBbox.latMin - reqBbox.latMin) < 1e-7
-    && Math.abs(best.cachedBbox.latMax - reqBbox.latMax) < 1e-7
-    && Math.abs(best.cachedBbox.lonMin - reqBbox.lonMin) < 1e-7
-    && Math.abs(best.cachedBbox.lonMax - reqBbox.lonMax) < 1e-7
-    && fullGrid.cols === request.cols
-    && fullGrid.rows === request.rows;
-  const grid = exactMatch
-    ? fullGrid
-    : cropDemGrid(fullGrid, reqBbox, request.cols, request.rows, reqRes);
+  const req = loaded.request;
+  if (!req) throw new TypeError("В данных местности нет параметров исходного запроса");
   return {
-    key: best.key,
-    grid,
-    providerId: entry.providerId || best.provider,
-    providerVersion: entry.providerVersion || best.ver,
-    croppedFromLarger: !exactMatch,
-  };
-}
-
-async function findCachedRoads(storage, request) {
-  if (!storage) return null;
-  const reqBbox = normalizeBbox(request.bbox);
-  const highways = request.roads?.highways || [];
-  const tags = request.roads?.tags || DEFAULT_ROAD_TAGS;
-  const hash = hashRoadFilter(highways, tags);
-  const exactKey = buildRoadsCacheKey(reqBbox, highways, tags);
-
-  const exact = await storage.get(exactKey);
-  if (exact && Array.isArray(exact.compactRoads)) {
-    return {
-      key: exactKey,
-      roadSegments: deserializeRoadsCompact(exact.compactRoads),
-      croppedFromLarger: false,
-    };
-  }
-
-  const keys = await storage.keys();
-  let best = null;
-  for (const k of keys) {
-    if (!k.startsWith("roads|v1|osm|")) continue;
-    const parts = k.split("|");
-    if (parts.length !== 5) continue;
-    const [, , , bboxPart, keyHash] = parts;
-    if (keyHash !== hash) continue;
-    const cachedBbox = parseBboxKeyPart(bboxPart);
-    if (!cachedBbox || !bboxContains(cachedBbox, reqBbox)) continue;
-    const area = (cachedBbox.latMax - cachedBbox.latMin) * (cachedBbox.lonMax - cachedBbox.lonMin);
-    if (!best || area < best.area) best = { key: k, cachedBbox, area };
-  }
-  if (!best) return null;
-  const entry = await storage.get(best.key);
-  if (!entry || !Array.isArray(entry.compactRoads)) return null;
-  const allSegments = deserializeRoadsCompact(entry.compactRoads);
-  const clipped = clipRoadSegmentsToBbox(allSegments, reqBbox);
-  return { key: best.key, roadSegments: clipped, croppedFromLarger: true };
-}
-
-// ------------------------------------------------------------------ компактная сериализация для детерминированных повторов
-
-function serializeDemGridCompact(grid, providerId, providerVersion) {
-  const q = quantizeGridToInt16(grid.elevations);
-  return {
-    bbox: normalizeBbox(grid.bbox),
-    cols: grid.cols,
-    rows: grid.rows,
-    resolutionM: grid.resolutionM,
-    offsetM: q.offsetM,
-    scaleM: q.scaleM,
-    providerId: String(providerId || "unknown"),
-    providerVersion: String(providerVersion || "1"),
-    elevationsInt16B64: int16ToBase64LE(q.int16),
-  };
-}
-
-function deserializeDemGridCompact(compact) {
-  const count = compact.cols * compact.rows;
-  const elevations = base64LEToFloat32(compact.elevationsInt16B64, count, compact.offsetM, compact.scaleM);
-  return {
-    bbox: normalizeBbox(compact.bbox),
-    cols: compact.cols,
-    rows: compact.rows,
-    resolutionM: compact.resolutionM,
-    offsetM: compact.offsetM,
-    scaleM: compact.scaleM,
-    elevations,
-  };
-}
-
-function serializeRoadsCompact(roadSegments) {
-  const norm = normalizeRoadSegmentsPrecision(roadSegments);
-  return norm.map((s) => {
-    const flat = [];
-    let prevLat = 0;
-    let prevLon = 0;
-    for (let i = 0; i < s.points.length; i++) {
-      const latI = Math.round(s.points[i].lat * 1e6);
-      const lonI = Math.round(s.points[i].lon * 1e6);
-      if (i === 0) {
-        flat.push(latI, lonI);
-      } else {
-        flat.push(latI - prevLat, lonI - prevLon);
-      }
-      prevLat = latI;
-      prevLon = lonI;
-    }
-    return [s.highway, s.surface, Math.round(s.widthM * 10), s.bridge ? 1 : 0, flat];
-  });
-}
-
-function deserializeRoadsCompact(compactRoads) {
-  if (!Array.isArray(compactRoads)) return [];
-  return compactRoads.map(([highway, surface, widthDm, bridgeFlag, flat]) => {
-    const points = [];
-    let latI = 0;
-    let lonI = 0;
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      if (i === 0) {
-        latI = flat[0];
-        lonI = flat[1];
-      } else {
-        latI += flat[i];
-        lonI += flat[i + 1];
-      }
-      points.push({ lat: latI / 1e6, lon: lonI / 1e6 });
-    }
-    const seg = { points, surface, widthM: widthDm / 10, highway };
-    if (bridgeFlag) seg.bridge = true;
-    return seg;
-  });
-}
-
-export function serializeBattleTerrain(loaded) {
-  if (!loaded || typeof loaded !== "object") return null;
-  return {
-    format: BATTLE_TERRAIN_COMPACT_FORMAT,
     version: BATTLE_TERRAIN_CONTRACT_VERSION,
+    format: BATTLE_TERRAIN_REQUEST_FORMAT,
     bbox: normalizeBbox(loaded.bbox),
     resolutionM: loaded.resolutionM,
     cols: loaded.cols,
     rows: loaded.rows,
-    relief: {
-      source: loaded.relief?.source || "local_terrain_dem",
-      providerId: loaded.relief?.providerId || "local_terrain_dem",
-      providerVersion: loaded.relief?.providerVersion || "1.0",
-      grid: loaded.relief?.grid
-        ? serializeDemGridCompact(loaded.relief.grid, loaded.relief.providerId, loaded.relief.providerVersion)
-        : null,
-    },
+    provider: { id: String(req.provider.id), version: String(req.provider.version) },
+    zoom: req.zoom ?? null,
     roads: {
-      source: loaded.roads?.source || "empty_roads",
-      providerId: loaded.roads?.providerId || "none",
-      providerVersion: loaded.roads?.providerVersion || "0",
-      compactRoads: serializeRoadsCompact(loaded.roads?.roadSegments || []),
+      classes: [...req.roads.classes],
+      tags: [...req.roads.tags],
     },
+    reliefHash: reliefContentHash(loaded),
+    roadsHash: roadsContentHash(loaded),
+    sources: {
+      relief: loaded.relief?.source || "local_terrain_dem",
+      roads: loaded.roads?.source || "empty_roads",
+    },
+    transport: req.transport,
+    ...(req.overpassUrl && req.overpassUrl !== DEFAULT_OVERPASS_URL ? { overpassUrl: req.overpassUrl } : {}),
+    ...(req.demEndpoint ? { demEndpoint: req.demEndpoint } : {}),
   };
 }
 
-export function deserializeBattleTerrain(compact) {
-  if (!compact || compact.format !== BATTLE_TERRAIN_COMPACT_FORMAT) {
-    throw new Error("Неизвестный формат сохранённого рельефа боя");
+/**
+ * Повторно загружает рельеф и дороги с теми же параметрами и сравнивает контрольные суммы.
+ */
+export async function restoreBattleTerrain(requestObj, opts = {}) {
+  const saved = requestObj;
+  if (!saved || typeof saved !== "object" || saved.format !== BATTLE_TERRAIN_REQUEST_FORMAT
+      || saved.version !== BATTLE_TERRAIN_CONTRACT_VERSION || !saved.bbox || !saved.roads
+      || !Array.isArray(saved.roads.classes) || !Array.isArray(saved.roads.tags)) {
+    throw new Error("Неизвестный формат параметров местности боя");
   }
-  const bbox = normalizeBbox(compact.bbox);
-  const grid = compact.relief?.grid ? deserializeDemGridCompact(compact.relief.grid) : null;
-  const roadSegments = deserializeRoadsCompact(compact.roads?.compactRoads || []);
-  const reliefSource = grid ? "snapshot" : "local_terrain_dem";
-  const roadsSource = roadSegments.length > 0 ? "snapshot" : "empty_roads";
-  return {
-    version: BATTLE_TERRAIN_CONTRACT_VERSION,
+  const bbox = normalizeBbox(saved.bbox);
+  const request = {
     bbox,
-    resolutionM: compact.resolutionM,
-    cols: compact.cols,
-    rows: compact.rows,
-    relief: {
-      source: reliefSource,
-      originalSource: compact.relief?.source || reliefSource,
-      fromCache: false,
-      cacheKey: null,
-      providerId: compact.relief?.providerId || (grid ? "snapshot" : "local_terrain_dem"),
-      providerVersion: compact.relief?.providerVersion || "1.0",
-      labelRu: reliefSource === "snapshot" && compact.relief?.providerId === TERRARIUM_PROVIDER_ID
-        ? terrariumReliefLabelRu(bbox, compact.relief?.providerVersion, "snapshot")
-        : BATTLE_TERRAIN_LABELS_RU.relief[reliefSource],
-      fallbackReason: null,
-      bytesFetched: 0,
-      grid,
-    },
+    resolutionM: saved.resolutionM,
+    cols: saved.cols,
+    rows: saved.rows,
+    sampleCount: saved.cols * saved.rows,
     roads: {
-      source: roadsSource,
-      originalSource: compact.roads?.source || roadsSource,
-      fromCache: false,
-      cacheKey: null,
-      providerId: compact.roads?.providerId || (roadSegments.length ? "osm" : "none"),
-      providerVersion: compact.roads?.providerVersion || "1",
-      labelRu: BATTLE_TERRAIN_LABELS_RU.roads[roadsSource],
-      fallbackReason: null,
-      bytesFetched: 0,
-      roadSegments,
+      bbox: { ...bbox },
+      highways: [...saved.roads.classes],
+      tags: [...saved.roads.tags],
     },
+  };
+  if (saved.zoom !== null && saved.zoom !== undefined) {
+    if (!Number.isInteger(saved.zoom) || saved.zoom < 0 || saved.zoom > 30) {
+      throw new RangeError("Некорректный масштаб сохранённого запроса рельефа");
+    }
+    request.zoom = saved.zoom;
+  }
+  const options = { ...opts };
+  if (options.overpassUrl === undefined && saved.overpassUrl) options.overpassUrl = saved.overpassUrl;
+  if (saved.transport === "terrarium") {
+    if (options.demCropFetcher === undefined) {
+      // Тот же загрузчик по умолчанию, если пользователь не подменил его явно.
+      options.demCropFetcher = customDemCropFetcher || fetchTerrariumDemCrop;
+    }
+    if (options.demEndpoint === undefined) options.demEndpoint = null;
+  } else if (saved.transport === "endpoint") {
+    if (options.demEndpoint === undefined) options.demEndpoint = saved.demEndpoint || null;
+    if (options.demCropFetcher === undefined) options.demCropFetcher = null;
+    if (options.demProviderId === undefined) options.demProviderId = saved.provider?.id;
+    if (options.demProviderVersion === undefined) options.demProviderVersion = saved.provider?.version;
+  }
+  const loaded = await loadBattleTerrain(request, options);
+  const mismatch = {};
+  const fallback = {};
+  const reliefHash = reliefContentHash(loaded);
+  const roadsHash = roadsContentHash(loaded);
+  if (loaded.relief.source !== "online_network") fallback.relief = true;
+  if (loaded.roads.source !== "online_network") fallback.roads = true;
+  if (fallback.relief || reliefHash !== saved.reliefHash) mismatch.relief = true;
+  if (fallback.roads || roadsHash !== saved.roadsHash) mismatch.roads = true;
+  const warningRu = mismatch.relief || mismatch.roads
+    ? BATTLE_TERRAIN_CHANGED_WARNING_RU
+    : null;
+  return {
+    loaded,
+    mismatch,
+    fallback,
+    warningRu,
+    fallbackLabelRu: fallback.relief || fallback.roads ? BATTLE_TERRAIN_FALLBACK_LABEL_RU : null,
   };
 }
 
@@ -980,8 +587,8 @@ function resolveByteCaps(byteCap) {
 }
 
 /**
- * Загружает рельеф и дорожную сеть для района боя.
- * Порядок для каждого слоя: кэш → сеть (если !offline) → локальный откат.
+ * Загружает рельеф и дорожную сеть для района боя заново.
+ * Порядок для каждого слоя: сеть (если !offline) → локальный откат.
  */
 export async function loadBattleTerrain(request, options = {}) {
   if (!request || !request.bbox) throw new TypeError("loadBattleTerrain требует request из getSandboxReliefRequest()");
@@ -995,7 +602,6 @@ export async function loadBattleTerrain(request, options = {}) {
     fetchImpl = globalThis.fetch,
     offline = false,
     signal,
-    storage: storageOpt,
     byteCap,
     demCropFetcher = customDemCropFetcher,
     demProviderId: demProviderIdOpt,
@@ -1016,32 +622,12 @@ export async function loadBattleTerrain(request, options = {}) {
   const demProviderVersion = demProviderVersionOpt || defaultTilesVersion || (customDemProviderMeta ? customDemProviderMeta.providerVersion : undefined);
 
   const caps = resolveByteCaps(byteCap);
-  const storage = resolveStorageAdapter(storageOpt);
 
   // ---------- 1. Слой рельефа (DEM) ----------
   let reliefResult = null;
-  const cachedDem = await findCachedDem(storage, normReq, demProviderId, demProviderVersion);
-  if (cachedDem) {
-    reliefResult = {
-      source: "online_cache",
-      fromCache: true,
-      croppedFromLarger: Boolean(cachedDem.croppedFromLarger),
-      cacheKey: cachedDem.key,
-      providerId: cachedDem.providerId,
-      providerVersion: cachedDem.providerVersion,
-      labelRu: cachedDem.providerId === TERRARIUM_PROVIDER_ID
-        ? terrariumReliefLabelRu(bbox, cachedDem.providerVersion, "online_cache")
-        : BATTLE_TERRAIN_LABELS_RU.relief.online_cache,
-      fallbackReason: null,
-      aborted: false,
-      bytesFetched: 0,
-      grid: cachedDem.grid,
-    };
-  } else if (offline) {
+  if (offline) {
     reliefResult = {
       source: "local_terrain_dem",
-      fromCache: false,
-      cacheKey: null,
       providerId: "local_terrain_dem",
       providerVersion: "1.0",
       labelRu: BATTLE_TERRAIN_LABELS_RU.relief.local_terrain_dem,
@@ -1097,14 +683,8 @@ export async function loadBattleTerrain(request, options = {}) {
       }
 
       const grid = normalizeDemGridPayload(rawPayload, normReq);
-      const cacheKey = buildDemCacheKey(provId, provVer, grid.bbox, grid.resolutionM);
-      if (storage) {
-        await storage.set(cacheKey, serializeDemGridCompact(grid, provId, provVer));
-      }
       reliefResult = {
         source: "online_network",
-        fromCache: false,
-        cacheKey,
         providerId: provId,
         providerVersion: provVer,
         labelRu: provId === TERRARIUM_PROVIDER_ID
@@ -1119,8 +699,6 @@ export async function loadBattleTerrain(request, options = {}) {
       if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
       reliefResult = {
         source: "local_terrain_dem",
-        fromCache: false,
-        cacheKey: null,
         providerId: "local_terrain_dem",
         providerVersion: "1.0",
         labelRu: BATTLE_TERRAIN_LABELS_RU.relief.local_terrain_dem,
@@ -1137,26 +715,9 @@ export async function loadBattleTerrain(request, options = {}) {
   let roadsResult = null;
   const roadTags = normReq.roads?.tags || DEFAULT_ROAD_TAGS;
   const roadHighways = normReq.roads?.highways || [];
-  const cachedRoads = await findCachedRoads(storage, normReq);
-  if (cachedRoads) {
-    roadsResult = {
-      source: "online_cache",
-      fromCache: true,
-      croppedFromLarger: Boolean(cachedRoads.croppedFromLarger),
-      cacheKey: cachedRoads.key,
-      providerId: "osm",
-      providerVersion: "overpass",
-      labelRu: BATTLE_TERRAIN_LABELS_RU.roads.online_cache,
-      fallbackReason: null,
-      aborted: false,
-      bytesFetched: 0,
-      roadSegments: cachedRoads.roadSegments,
-    };
-  } else if (offline) {
+  if (offline) {
     roadsResult = {
       source: "empty_roads",
-      fromCache: false,
-      cacheKey: null,
       providerId: "none",
       providerVersion: "0",
       labelRu: BATTLE_TERRAIN_LABELS_RU.roads.empty_roads,
@@ -1180,17 +741,8 @@ export async function loadBattleTerrain(request, options = {}) {
       const stripped = stripOsmRoadPayloadTags(rawPayload, roadTags);
       const converted = buildSandboxRoadSegments(stripped, normReq);
       const roadSegments = normalizeRoadSegmentsPrecision(converted);
-      const cacheKey = buildRoadsCacheKey(bbox, roadHighways, roadTags);
-      if (storage) {
-        await storage.set(cacheKey, {
-          bbox,
-          compactRoads: serializeRoadsCompact(roadSegments),
-        });
-      }
       roadsResult = {
         source: "online_network",
-        fromCache: false,
-        cacheKey,
         providerId: "osm",
         providerVersion: "overpass",
         labelRu: BATTLE_TERRAIN_LABELS_RU.roads.online_network,
@@ -1203,8 +755,6 @@ export async function loadBattleTerrain(request, options = {}) {
       if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
       roadsResult = {
         source: "empty_roads",
-        fromCache: false,
-        cacheKey: null,
         providerId: "none",
         providerVersion: "0",
         labelRu: BATTLE_TERRAIN_LABELS_RU.roads.empty_roads,
@@ -1217,12 +767,45 @@ export async function loadBattleTerrain(request, options = {}) {
     }
   }
 
+  const transport = typeof demCropFetcher === "function"
+    ? (demCropFetcher === fetchTerrariumDemCrop ? "terrarium" : "custom")
+    : (typeof demEndpoint === "string" ? "endpoint" : "terrarium");
+  let zoom = null;
+  if (transport === "terrarium") {
+    try {
+      zoom = request.zoom ?? planTerrariumTiles(normReq).z;
+    } catch {
+      zoom = null;
+    }
+  } else if (Number.isInteger(reliefResult.zoom)) {
+    zoom = reliefResult.zoom;
+  }
+  let provider;
+  if (reliefResult.source === "online_network") {
+    provider = { id: reliefResult.providerId, version: reliefResult.providerVersion };
+  } else if (transport === "terrarium") {
+    provider = { id: TERRARIUM_PROVIDER_ID, version: zoom !== null ? terrariumProviderVersion(zoom) : "v1" };
+  } else {
+    provider = { id: demProviderId || "custom_dem", version: demProviderVersion || "1" };
+  }
+
   return {
     version: BATTLE_TERRAIN_CONTRACT_VERSION,
     bbox,
     resolutionM,
     cols,
     rows,
+    request: {
+      provider,
+      zoom,
+      transport,
+      roads: {
+        classes: (normReq.roads?.highways || []).map(String),
+        tags: [...roadTags].map(String),
+      },
+      overpassUrl,
+      demEndpoint: typeof demEndpoint === "string" ? demEndpoint : null,
+    },
     relief: reliefResult,
     roads: roadsResult,
   };

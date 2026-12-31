@@ -182,7 +182,15 @@ function latToY(lat, z) {
 /** План загрузки: масштаб и все тайлы, пересекающие bbox. */
 export function planTerrariumTiles(request) {
   const b = checkBbox(request.bbox);
-  const z = chooseTerrariumZoom(b, request.resolutionM);
+  let z;
+  if (request.zoom !== undefined && request.zoom !== null) {
+    if (!Number.isInteger(request.zoom) || request.zoom < 0 || request.zoom > TERRARIUM_MAX_ZOOM) {
+      throw new RangeError("Некорректный масштаб запроса рельефа");
+    }
+    z = request.zoom;
+  } else {
+    z = chooseTerrariumZoom(b, request.resolutionM);
+  }
   const n = 2 ** z;
   const eps = 1e-9;
   const low = (v) => clamp(Math.floor(v + eps), 0, n - 1);
@@ -207,12 +215,11 @@ export function terrariumTileUrl(z, x, y) {
   return TERRARIUM_TILE_URL.replace("{z}", String(z)).replace("{x}", String(x)).replace("{y}", String(y));
 }
 
-export function terrariumReliefLabelRu(bbox, providerVersion, source = "online_network") {
+export function terrariumReliefLabelRu(bbox, providerVersion) {
   const m = /^z(\d+)-v1$/.exec(String(providerVersion || ""));
   if (!m || !bbox) return "онлайн-рельеф";
   const px = Math.max(1, Math.round(terrariumPixelSizeM((bbox.latMin + bbox.latMax) / 2, Number(m[1]))));
-  const state = source === "online_cache" ? "загружен из кэша" : source === "snapshot" ? "сохранён" : "загружен";
-  return "Рельеф: " + state + " (≈" + px + " м)";
+  return "Рельеф: загружен (≈" + px + " м)";
 }
 
 /**
