@@ -1314,16 +1314,23 @@ function n140UnitGlyph(glyph, frame, def) {
     ];
   }
   if (glyph === "repair") {
-    // Наказ №140, 6.8.1-008: горизонтальная линия с дугами-скобками на концах, раскрытыми наружу.
-    const hw = Math.min(w, h) * (isDiamond ? 0.42 : 0.36);
-    const ch = hw * 0.5;
-    const bow = hw * 0.22;
+    // Наказ №140, 6.8.1-008: )—( — дуги выпуклой стороной к линии, раскрыты наружу.
+    const hw = Math.min(w, h) * (isDiamond ? 0.42 : 0.36) * 0.82;
+    const ch = hw * 0.55;
+    const bow = hw * 0.28;
+    const bracket = (dir) => {
+      // dir = -1 левая скобка, dir = 1 правая; середина дуги соединена с линией.
+      const mid = cx + dir * hw;
+      const tip = cx + dir * (hw + bow);
+      return { type: "path", d: "M" + fmt(tip) + " " + fmt(cy - ch)
+        + " C" + fmt(mid) + " " + fmt(cy - ch) + " " + fmt(mid) + " " + fmt(cy - ch * 0.55) + " " + fmt(mid) + " " + fmt(cy)
+        + " C" + fmt(mid) + " " + fmt(cy + ch * 0.55) + " " + fmt(mid) + " " + fmt(cy + ch) + " " + fmt(tip) + " " + fmt(cy + ch),
+        fill: "none" };
+    };
     return [
       { type: "line", x1: cx - hw, y1: cy, x2: cx + hw, y2: cy },
-      { type: "path", d: "M" + fmt(cx - hw) + " " + fmt(cy - ch) + " C" + fmt(cx - hw - bow) + " " + fmt(cy - ch * 0.55) + " "
-        + fmt(cx - hw - bow) + " " + fmt(cy + ch * 0.55) + " " + fmt(cx - hw) + " " + fmt(cy + ch), fill: "none" },
-      { type: "path", d: "M" + fmt(cx + hw) + " " + fmt(cy - ch) + " C" + fmt(cx + hw + bow) + " " + fmt(cy - ch * 0.55) + " "
-        + fmt(cx + hw + bow) + " " + fmt(cy + ch * 0.55) + " " + fmt(cx + hw) + " " + fmt(cy + ch), fill: "none" },
+      bracket(-1),
+      bracket(1),
     ];
   }
   return [];

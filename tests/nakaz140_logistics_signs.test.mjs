@@ -121,6 +121,29 @@ test("automobile platoon has wheel and platoon dots; repair unit has bracket gly
   const rep = R.renderUnitSvg("maintenance", { side: "zsu" });
   assert(rep.includes('data-order-code="6.8.1-008"'), "maintenance -> repair sign");
   assertEqual(count(rep, /<path /g) >= 2, true, "two bracket curves");
+  // Наказ №140, 6.8.1-008: )—( — выпуклости дуг обращены к линии, концы раскрыты наружу.
+  for (const side of ["zsu", "rf"]) {
+    const svg = R.renderUnitSvg("6.8.1-008", { side });
+    const g = svg.split('class="glyph glyph-unit glyph-n140">')[1].split("</g>")[0];
+    const line = /<line x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"/.exec(g);
+    assert(line, side + " horizontal line");
+    const [x1, y1, x2, y2] = line.slice(1).map(Number);
+    assertEqual(y1, y2, side + " line is horizontal");
+    const paths = [...g.matchAll(/<path d="([^"]+)"/g)].map((m) => m[1]);
+    assertEqual(paths.length, 2, side + " two brackets");
+    const bez = (p0, p1, p2, p3, t) => (1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t ** 2 * p2 + t ** 3 * p3;
+    paths.forEach((d, i) => {
+      const n = d.match(/-?\d+(?:\.\d+)?/g).map(Number);
+      assertEqual(n.length, 14, side + " bracket curve");
+      const midX = n[6], midY = n[7];
+      assertEqual(midY, y1, side + " bracket joined at middle");
+      assertEqual(midX, i === 0 ? x1 : x2, side + " line meets bracket middle");
+      assert(n[1] < y1 && n[13] > y1, side + " bracket spans above and below");
+      const xs = [n[0], bez(n[0], n[2], n[4], n[6], 0.5), bez(n[6], n[8], n[10], n[12], 0.5), n[12]];
+      if (i === 0) assert(xs.every((x) => x < midX), side + " left bracket is )");
+      else assert(xs.every((x) => x > midX), side + " right bracket is (");
+    });
+  }
 });
 
 test("dark_blue tone is supported", () => {
