@@ -859,7 +859,13 @@ export function createPoligonModal(opts = {}) {
     const task = btn.getAttribute("data-pg-task");
     if (task) { st.sides[task].task.type = btn.dataset.value; render(); return; }
     const ctrl = btn.getAttribute("data-pg-control");
-    if (ctrl) { st.sides[ctrl].control = btn.dataset.value; render(); return; }
+    if (ctrl) {
+      st.sides[ctrl].control = btn.dataset.value;
+      // Игрок выбирает свою сторону: другая сторона управляется ИИ.
+      if (btn.dataset.value === "human") st.sides[ctrl === "zsu" ? "rf" : "zsu"].control = "ai";
+      render();
+      return;
+    }
     const dep = btn.getAttribute("data-pg-deploy");
     if (dep) {
       st.sides[dep].deploySide = btn.dataset.value;

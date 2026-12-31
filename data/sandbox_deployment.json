@@ -1,0 +1,160 @@
+{
+  "schema": "frago-sandbox-deployment-v1",
+  "start": {
+    "distanceFromContactAxisM": 3000,
+    "minDistanceFromContactAxisM": 500,
+    "maxDistanceFromContactAxisM": 15000,
+    "tag": "допущение",
+    "rationaleRu": "Каждая сторона ставит первую линию в 3 км от оси линии соприкосновения: между первыми линиями около 6 км, на первом ходу нет огневого контакта и остаётся место для выдвижения и разведки."
+  },
+  "zone": {
+    "depthM": 3000,
+    "halfWidthM": 2500,
+    "toleranceM": 1,
+    "tag": "допущение",
+    "rationaleRu": "Зона развёртывания стороны — полоса от её первой линии на 3 км в тыл (предельная глубина батальона) и по 2,5 км влево и вправо от центра (ширина 5 км — предельный фронт батальона)."
+  },
+  "norms": {
+    "squad": {
+      "frontageMinM": 50,
+      "frontageMaxM": 100,
+      "intervalInPlatoonM": 50,
+      "source": "user requirement",
+      "rationaleRu": "Позиция отделения по фронту 50–100 м; интервал между соседними отделениями одного взвода 50 м."
+    },
+    "platoon": {
+      "frontageMinM": 150,
+      "frontageMaxM": 400,
+      "intervalBetweenPlatoonsMinM": 50,
+      "intervalBetweenPlatoonsMaxM": 300,
+      "depthMaxM": 300,
+      "secondLineSquads": 1,
+      "source": "user requirement",
+      "rationaleRu": "Фронт взвода 150–400 м; интервал между отделениями разных взводов 50–300 м; при двух эшелонах одно отделение во второй линии, глубина взвода не более 300 м."
+    },
+    "company": {
+      "frontageMaxM": 1500,
+      "depthMaxM": 1000,
+      "cpMaxDistanceM": 800,
+      "source": "user requirement",
+      "rationaleRu": "Фронт роты до 1500 м; глубина до 1000 м, когда один взвод во втором эшелоне; КСП роты не далее 800 м от передовых позиций отделений своей роты."
+    },
+    "battalion": {
+      "frontageMaxM": 5000,
+      "depthMaxM": 3000,
+      "source": "user requirement",
+      "rationaleRu": "Фронт батальона до 5 км; глубина до 3 км от передовых позиций его отделений."
+    },
+    "mutualSupport": {
+      "adjacentSquadsObserve": true,
+      "secondLineObservesAndCovers": true,
+      "source": "user requirement",
+      "rationaleRu": "Соседние позиции отделений по фронту должны видеть друг друга; вторая линия должна видеть первую и доставать её огнём основного вооружения."
+    }
+  },
+  "placement": {
+    "squadFrontageM": 50,
+    "intervalBetweenPlatoonsM": 150,
+    "intervalBetweenCompaniesM": 100,
+    "platoonSecondLineDepthM": 200,
+    "companySecondEchelonDepthM": 600,
+    "battalionSecondEchelonDepthM": 850,
+    "companyCpDepthM": 300,
+    "search": {
+      "frontStepM": 50,
+      "depthStepM": 50,
+      "maxCandidates": 400,
+      "losCachePrecisionM": 1,
+      "tag": "допущение",
+      "rationaleRu": "Шаги перебора кандидатов и точность ключа кэша LOS."
+    },
+    "tag": "допущение",
+    "rationaleRu": "Начальные значения внутри норм пользователя; при нарушении наблюдения или огневой связи перебираются соседние значения в пределах норм."
+  },
+  "templates": {
+    "battalion": [
+      {
+        "id": "two_echelons",
+        "echelons": 2,
+        "forward": 2,
+        "labelRu": "Два эшелона: 2 роты впереди, 1 во втором эшелоне"
+      },
+      {
+        "id": "line",
+        "echelons": 1,
+        "labelRu": "В линию: все роты в одном эшелоне"
+      }
+    ],
+    "company": [
+      {
+        "id": "two_echelons",
+        "echelons": 2,
+        "forward": 2,
+        "labelRu": "Два эшелона: 2 взвода впереди, 1 во втором эшелоне"
+      },
+      {
+        "id": "line",
+        "echelons": 1,
+        "labelRu": "В линию: все взводы в одном эшелоне"
+      }
+    ],
+    "platoon": [
+      {
+        "id": "two_echelons",
+        "echelons": 2,
+        "forward": 2,
+        "labelRu": "Два эшелона: 2 отделения впереди, 1 во втором эшелоне"
+      },
+      {
+        "id": "line",
+        "echelons": 1,
+        "labelRu": "В линию: все отделения в линию"
+      }
+    ]
+  },
+  "postureTemplates": {
+    "defense": {
+      "battalion": "two_echelons",
+      "company": "two_echelons",
+      "platoon": "two_echelons",
+      "rationaleRu": "Оборона: второй эшелон для контратаки и замены подразделений первой линии."
+    },
+    "offense": {
+      "battalion": "two_echelons",
+      "company": "two_echelons",
+      "platoon": "line",
+      "rationaleRu": "Наступление: роты и взводы в два эшелона для наращивания усилий, отделения в линию для одновременного ввода в бой."
+    },
+    "tag": "допущение"
+  },
+  "support": {
+    "depthBehindLastEchelonM": {
+      "hq": 300,
+      "staff": 400,
+      "mortar": 1000,
+      "antitank": 300,
+      "fire_support": 300,
+      "air_defense": 600,
+      "recon": 200,
+      "engineer": 800,
+      "signal": 600,
+      "uav": 900,
+      "uav_strike": 900,
+      "uav_recon": 900,
+      "ugv": 600,
+      "medical": 1200,
+      "maintenance": 1400,
+      "logistics": 1400
+    },
+    "defaultDepthBehindLastEchelonM": 800,
+    "lateralStepM": 250,
+    "tag": "допущение",
+    "rationaleRu": "Подразделения обеспечения и огневой поддержки ставятся за последним эшелоном боевых подразделений, в пределах глубины батальона 3 км: миномёты в глубине, тыл и медицина дальше всех."
+  },
+  "maneuverRoles": [
+    "mechanized",
+    "assault",
+    "ad_hoc_assault",
+    "armor"
+  ]
+}

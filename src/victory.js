@@ -1447,6 +1447,163 @@ function sbSideOfLine(pos, line) {
  */
 export function evaluateSandboxVictory(state) {
   const cfg = state && state.sandboxVictory;
+  if (cfg && cfg.rules === "doctrinal" && state.doctrineConfig) return evaluateSandboxDoctrinalVictory(state);
+  return evaluateSandboxConditionsVictory(state);
+}
+
+/**
+ * Доктринальная победа Полигона по задачам сторон (taskCombo: attack_defense | attack_attack | defense_defense).
+ * Профиль AO миссии не используется: doctrineConfig Полигона строится без aoProfile.
+ */
+function sbEffective(u) {
+  return isCapableUnit(u) && !isSuppressedForContest(u);
+}
+
+function sbInArea(u, area) {
+  const pos = unitPosition(u);
+  if (!pos || !area) return false;
+  try { return isPointInZone(pos, area); } catch { return false; }
+}
+
+function sbNearArea(u, area, nearM) {
+  if (sbInArea(u, area)) return true;
+  const pos = unitPosition(u);
+  if (!pos || !area) return false;
+  try { return distanceToZoneM(pos, area) <= nearM; } catch { return false; }
+}
+
+function sbPower(state, side, initUnits) {
+  return 1 - sbLossFraction(state, side, initUnits);
+}
+
+/**
+ * Доктринальная победа Полигона по задачам сторон и целям из развёртывания.
+ * attack_defense: цель наступающего — район обороны обороняющегося.
+ * attack_attack: общая цель — ключевая местность на оси (встречный бой).
+ * defense_defense: каждая сторона удерживает свой район обороны (взаимная оборона).
+ */
+function evaluateSandboxDoctrinalVictory(state) {
+  const cfg = state.sandboxVictory;
+  const dc = state.doctrineConfig;
+  const turn = state.turn || 1;
+  const maxTurns = Math.max(1, Number(cfg.maxTurns) || 20);
+  const initUnits = (state.initialUnitsSnapshot && state.initialUnitsSnapshot.length) ? state.initialUnitsSnapshot : (state.initialUnits || []);
+  const D = cfg.doctrinal || {};
+  const need = Math.max(1, Number(D.objectiveHoldTurns) || 2);
+  const defMin = Number.isFinite(D.defenderCombatPowerMinFraction) ? D.defenderCombatPowerMinFraction : 0.4;
+  const atkMin = Number.isFinite(D.attackerCombatPowerMinFraction) ? D.attackerCombatPowerMinFraction : 0.6;
+  const nearM = Number.isFinite(D.contactNearAreaM) ? D.contactNearAreaM : 500;
+  const combo = cfg.taskCombo || "attack_defense";
+  const units = state.units || [];
+  if (turn > 1) updateDoctrineState(state, dc);
+  const dv = evaluateDoctrinalVictory(state, dc, initUnits);
+
+  if (!state.sandboxVictoryState || typeof state.sandboxVictoryState !== "object") state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
+  const vs = state.sandboxVictoryState;
+  if (!vs.objective) vs.objective = { lastTurn: 0, areas: {} };
+  const os = vs.objective;
+  const newTurn = os.lastTurn !== turn;
+
+  const objs = cfg.objectivesBySide || null;
+  const progress = [];
+  const held = {};
+  const evalArea = (key, area, holder, opponent, requireContact) => {
+    const rec = os.areas[key] || { streak: 0, contact: false, defendedIds: null };
+    if (rec.defendedIds === null) {
+      rec.defendedIds = (initUnits || []).filter((u) => u && sbSide(u.side) === opponent && sbEffective(u) && sbInArea(u, area)).map((u) => u.id);
+    }
+    const oppNow = units.filter((u) => u && sbSide(u.side) === opponent && sbEffective(u) && sbInArea(u, area));
+    if (oppNow.length) rec.contact = true;
+    // Оборонявшие район отряды выбиты или оттеснены — район был защищён.
+    if (!rec.contact && rec.defendedIds.length) {
+      const lost = rec.defendedIds.some((id) => {
+        const u = units.find((x) => x.id === id);
+        return !u || !sbEffective(u) || !sbInArea(u, area);
+      });
+      if (lost) rec.contact = true;
+    }
+    if (!rec.contact) {
+      const eng = state.lastTurnReport && Array.isArray(state.lastTurnReport.engagements) ? state.lastTurnReport.engagements : [];
+      for (const e of eng) {
+        const a = units.find((x) => x.id === (e.attackerId ?? e.unitId));
+        const t = units.find((x) => x.id === (e.targetId ?? e.defenderId));
+        if (!a || !t || sbSide(a.side) === sbSide(t.side)) continue;
+        if (sbNearArea(a, area, nearM) || sbNearArea(t, area, nearM)) { rec.contact = true; break; }
+      }
+    }
+    const holdIn = units.filter((u) => u && sbSide(u.side) === holder && sbEffective(u) && sbInArea(u, area)).length;
+    const holds = holdIn > 0 && oppNow.length === 0 && (!requireContact || rec.contact);
+    if (newTurn) rec.streak = holds ? rec.streak + 1 : 0;
+    os.areas[key] = rec;
+    progress.push({ id: key, type: "objective_hold", side: holder, areaId: area.id, holderUnits: holdIn, opponentUnits: oppNow.length, contact: rec.contact, streak: rec.streak, holdTurns: need, met: rec.streak >= need, failed: false });
+    return rec;
+  };
+
+  let result = null;
+  const power = { zsu: sbPower(state, "zsu", initUnits), rf: sbPower(state, "rf", initUnits) };
+  const pct = (x) => Math.round(x * 1000) / 10;
+  if (objs && combo === "attack_defense") {
+    const atk = ["zsu", "rf"].find((s) => state.sideTasks?.[s]?.type === "attack") || dc.attackerSide || "rf";
+    const def = sbOther(atk);
+    const area = objs[atk];
+    const rec = evalArea("objective_" + atk, area, atk, def, true);
+    held[atk] = rec.streak;
+    if (rec.streak >= need) {
+      result = { winner: atk, code: "sandbox_objective_held", reasonRu: sbLabel(state, atk) + " удерживает район обороны противника боеспособными отрядами " + rec.streak + " хода подряд, боеспособных отрядов обороны в нём нет." };
+    } else if (power[def] < defMin - 1e-9) {
+      result = { winner: atk, code: "sandbox_defender_combat_power_lost", reasonRu: "Боевая мощь обороны (" + sbLabel(state, def) + ") — " + pct(power[def]) + "% живого личного состава, ниже порога " + pct(defMin) + "%." };
+    } else if (power[atk] < atkMin - 1e-9) {
+      result = { winner: def, code: "sandbox_attacker_combat_power_lost", reasonRu: "Боевая мощь наступающего (" + sbLabel(state, atk) + ") — " + pct(power[atk]) + "% живого личного состава, ниже порога " + pct(atkMin) + "%. Оборона (" + sbLabel(state, def) + ") удержала свой район." };
+    } else if (turn >= maxTurns) {
+      result = { winner: def, code: "sandbox_attack_culminated", reasonRu: "Срок боя (ход " + maxTurns + ") истёк, наступающий (" + sbLabel(state, atk) + ") не овладел районом обороны: наступление выдохлось, оборона (" + sbLabel(state, def) + ") выполнила задачу." };
+    }
+  } else if (objs && combo === "attack_attack") {
+    const recs = {};
+    for (const s of ["zsu", "rf"]) recs[s] = evalArea("objective_" + s, objs[s], s, sbOther(s), false);
+    const winners = ["zsu", "rf"].filter((s) => recs[s].streak >= need);
+    if (winners.length === 1) {
+      result = { winner: winners[0], code: "sandbox_meeting_objective_held", reasonRu: "Встречный бой: " + sbLabel(state, winners[0]) + " удерживает ключевую местность между силами " + recs[winners[0]].streak + " хода подряд." };
+    }
+  } else if (objs && combo === "defense_defense") {
+    for (const s of ["zsu", "rf"]) evalArea("own_area_" + s, objs[s], s, sbOther(s), false);
+  }
+  if (!result && objs && combo !== "attack_defense" && turn >= maxTurns) {
+    const label = combo === "attack_attack" ? "Встречный бой" : "Взаимная оборона";
+    const score = {};
+    for (const s of ["zsu", "rf"]) {
+      const o = objs[s];
+      const own = units.filter((u) => u && sbSide(u.side) === s && sbEffective(u) && sbInArea(u, o)).length;
+      const opp = units.filter((u) => u && sbSide(u.side) === sbOther(s) && sbEffective(u) && sbInArea(u, o)).length;
+      score[s] = (own > 0 && opp === 0 ? 50 : own > 0 && opp > 0 ? 15 : 0) + Math.round(power[s] * 50);
+    }
+    const diff = score.zsu - score.rf;
+    const detail = " (" + sbLabel(state, "zsu") + ": " + score.zsu + ", " + sbLabel(state, "rf") + ": " + score.rf + ").";
+    if (Math.abs(diff) <= 8) result = { winner: "draw", code: "sandbox_scored_draw", score, reasonRu: label + ": срок боя истёк, стороны равны по удержанию районов и боевой мощи" + detail };
+    else result = { winner: diff > 0 ? "zsu" : "rf", code: "sandbox_scored_win", score, reasonRu: label + ": срок боя истёк, итог по удержанию районов и боевой мощи" + detail };
+  }
+  if (!objs) {
+    // Сценарий без целей из развёртывания: прежняя доктринальная оценка.
+    if (dv.result && dv.result.winner) result = { winner: dv.result.winner, code: dv.result.code, reasonRu: dv.result.reason };
+  }
+  if (newTurn) os.lastTurn = turn;
+  if (result) {
+    result.combatPowerPct = { zsu: pct(power.zsu), rf: pct(power.rf) };
+    result.score = dv.score ? { ...dv.score } : undefined;
+  }
+  return {
+    status: result ? "finished" : "in_progress",
+    result,
+    progress,
+    turn,
+    maxTurns,
+    rules: "doctrinal",
+    taskCombo: combo,
+    doctrinal: { status: dv.status, score: dv.score, combatType: dv.combatType, attackerSide: dv.attackerSide, defenderSide: dv.defenderSide, keyTerrain: dv.keyTerrain ?? null },
+  };
+}
+
+function evaluateSandboxConditionsVictory(state) {
+  const cfg = state && state.sandboxVictory;
   const turn = (state && state.turn) || 1;
   if (!cfg || !Array.isArray(cfg.conditions)) {
     return { status: "in_progress", result: null, progress: [], turn, error: "Нет state.sandboxVictory." };
