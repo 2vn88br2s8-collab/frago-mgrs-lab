@@ -8,7 +8,9 @@
 // Для функций боевой местности (_demCacheId >= BATTLE_DEM_ID_BASE) узел сетки запрашивается
 // как elevationAt({ lat, lon }): перевод UTM -> широта/долгота делается локальной квадратичной
 // аппроксимацией, построенной по точным значениям utmToLatLon (ошибка порядка сантиметров
-// в пределах ~10 км). Это допущение ради скорости; маршруты остаются в пределах 1% по стоимости.
+// в пределах 9 км). Это допущение ради скорости; маршруты остаются в пределах 1% по стоимости.
+// Координаты маршрута переводятся в зоне самого маршрута, даже если она отличается от зоны местности.
+// За пределами 9 км от опорной точки используется точный utmToLatLon.
 
 import { utmToLatLon } from "./mgrs.js";
 
@@ -20,15 +22,43 @@ const MASK = BLOCK - 1;
 const NODES = BLOCK * BLOCK;
 const MAX_BLOCKS = 4096; // ограничение памяти: ≈ 32 МБ на функцию рельефа
 
-const caches = new WeakMap();
+const FIT_RADIUS_M = 9000;
+const MAX_FITS = 16;
+const MAX_FRAMES = 4;
 
-function cacheFor(elevationAt) {
+const caches = new WeakMap();
+const terrainFrames = new WeakMap();
+const fits = new Map();
+
+/** Запоминает зону UTM, в которой функция боевой местности принимает числовые координаты. */
+export function setBattleElevationFrame(elevationAt, zone, hemisphere) {
+  terrainFrames.set(elevationAt, { zone, hemisphere: hemisphere ?? "N" });
+}
+
+function cacheFor(elevationAt, zone, hemisphere, step) {
   const id = typeof elevationAt._demCacheId === "number" ? elevationAt._demCacheId : null;
-  let c = caches.get(elevationAt);
-  if (!c || c.id !== id) {
-    c = { id, table: new Map(), count: 0, fit: null };
-    caches.set(elevationAt, c);
+  let root = caches.get(elevationAt);
+  if (!root || root.id !== id) {
+    root = { id, frames: new Map(), count: 0 };
+    caches.set(elevationAt, root);
   }
+  const terrain = terrainFrames.get(elevationAt);
+  const key = id !== null && id >= BATTLE_DEM_ID_BASE
+    ? [zone, hemisphere, step, terrain?.zone ?? "", terrain?.hemisphere ?? ""].join("|")
+    : String(step);
+  let c = root.frames.get(key);
+  if (c) {
+    root.frames.delete(key);
+    root.frames.set(key, c);
+    return c;
+  }
+  if (root.frames.size >= MAX_FRAMES) {
+    const first = root.frames.keys().next().value;
+    root.count -= root.frames.get(first).table.size;
+    root.frames.delete(first);
+  }
+  c = { id, table: new Map(), root };
+  root.frames.set(key, c);
   return c;
 }
 
@@ -44,6 +74,13 @@ function buildFit(zone, hemisphere, e0, n0) {
       rows.push([e, n, ll.lat, ll.lon]);
     }
   }
+  // Разрыв долготы на антимеридиане: аппроксимация неприменима, используем точный перевод.
+  let minLon = Infinity, maxLon = -Infinity;
+  for (const row of rows) {
+    if (row[3] < minLon) minLon = row[3];
+    if (row[3] > maxLon) maxLon = row[3];
+  }
+  if (maxLon - minLon > 180) return null;
   const solve = (idx) => {
     const A = Array.from({ length: 6 }, () => new Array(7).fill(0));
     for (const p of rows) {
@@ -74,17 +111,30 @@ function buildFit(zone, hemisphere, e0, n0) {
  * участвующие в билинейной выборке внутри отрезка, расширенного на padM, имеют одну и ту же высоту.
  */
 export function reliefGridSampler(elevationAt, zone, hemisphere, originE, originN, stepM = RELIEF_GRID_STEP_M) {
-  const c = cacheFor(elevationAt);
+  const hemi = hemisphere ?? "N";
+  const c = cacheFor(elevationAt, zone, hemi, stepM);
   const table = c.table;
   const inv = 1 / stepM;
   const step = stepM;
   const id = c.id;
   const useLatLon = id !== null && id >= BATTLE_DEM_ID_BASE && Number.isInteger(zone) && zone >= 1 && zone <= 60;
-  if (useLatLon && (!c.fit || c.fit.zone !== zone || c.fit.hemisphere !== hemisphere
-      || Math.abs(c.fit.e0 - originE) > 3000 || Math.abs(c.fit.n0 - originN) > 3000)) {
-    c.fit = buildFit(zone, hemisphere ?? "N", originE, originN);
+
+  // Каждая зона и опорная точка имеют собственную аппроксимацию; кэш ограничен.
+  let fit = null;
+  const terrain = terrainFrames.get(elevationAt);
+  const sameFrame = !terrain || (terrain.zone === zone && terrain.hemisphere === hemi);
+  if (useLatLon && sameFrame && Number.isFinite(originE) && Number.isFinite(originN)) {
+    const key = zone + "|" + hemi + "|" + originE + "|" + originN;
+    if (fits.has(key)) {
+      fit = fits.get(key);
+      fits.delete(key);
+      fits.set(key, fit);
+    } else {
+      fit = buildFit(zone, hemi, originE, originN);
+      if (fits.size >= MAX_FITS) fits.delete(fits.keys().next().value);
+      fits.set(key, fit);
+    }
   }
-  const fit = useLatLon ? c.fit : null;
   const llPoint = { lat: 0, lon: 0 };
   const evalLL = (coef, e, n) => coef[0] + coef[1] * e + coef[2] * n + coef[3] * e * e + coef[4] * e * n + coef[5] * n * n;
 
@@ -92,10 +142,16 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
     const bi = ((ix >> SHIFT) + 32768) * 65536 + ((iy >> SHIFT) + 32768);
     let b = table.get(bi);
     if (b === undefined) {
-      if (c.count >= MAX_BLOCKS) { table.clear(); c.count = 0; }
+      if (c.root.count >= MAX_BLOCKS) {
+        for (const other of c.root.frames.values()) {
+          // Не очищаем чужие таблицы частично: сбрасываем все системы координат этой функции.
+          other.table.clear();
+        }
+        c.root.count = 0;
+      }
       b = { z: new Float64Array(NODES), filled: new Uint8Array(NODES), count: 0, min: Infinity, max: -Infinity };
       table.set(bi, b);
-      c.count++;
+      c.root.count++;
     }
     return b;
   };
@@ -104,11 +160,17 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
     const e = ix * step;
     const n = iy * step;
     let v;
-    if (fit) {
-      const de = e - fit.e0;
-      const dn = n - fit.n0;
-      llPoint.lat = evalLL(fit.lat, de, dn);
-      llPoint.lon = evalLL(fit.lon, de, dn);
+    if (useLatLon) {
+      const de = fit ? e - fit.e0 : 0;
+      const dn = fit ? n - fit.n0 : 0;
+      if (fit && de * de + dn * dn <= FIT_RADIUS_M * FIT_RADIUS_M) {
+        llPoint.lat = evalLL(fit.lat, de, dn);
+        llPoint.lon = evalLL(fit.lon, de, dn);
+      } else {
+        const ll = utmToLatLon(zone, hemi, e, n);
+        llPoint.lat = ll.lat;
+        llPoint.lon = ll.lon;
+      }
       v = elevationAt(llPoint);
     } else {
       v = elevationAt(e, n);

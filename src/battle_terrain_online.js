@@ -8,9 +8,10 @@
 // При отказе/офлайне/превышении лимита байт — откат по каждому слою отдельно (локальный terrain_dem / пустые дороги).
 
 import { elevationAt as localDemElevationAt } from "./terrain_dem.js";
-import { buildSandboxRoadSegments } from "./sandbox_deployment.js";
+import { buildSandboxRoadSegments } from "./sandbox_road_segments.js";
 import { latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
 import { clearLosCache } from "./physical_los.js";
+import { setBattleElevationFrame } from "./pathfinding_relief_grid.js";
 import {
   TERRARIUM_PROVIDER_ID,
   chooseTerrariumZoom,
@@ -874,6 +875,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
 
   elevationAt._demCacheId = demCacheId;
   elevationAt._reusePointSafe = true;
+  setBattleElevationFrame(elevationAt, defaultZone, defaultHemisphere);
 
   function terrainBetween(observer, target) {
     const oLl = resolveLatLonFromPoint(observer, defaultZone, defaultHemisphere);
