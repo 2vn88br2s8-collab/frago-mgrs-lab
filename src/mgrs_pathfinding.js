@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
+import { reliefGridSampler } from "./pathfinding_relief_grid.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const PF = PROFILES.pathfinding ?? {};
@@ -398,8 +399,10 @@ export function findPath(req = {}) {
   const fastDemElev = elevationAt !== null && typeof elevationAt._demCacheId === "number";
   const elevMemo = elevationAt && !fastDemElev ? new Map() : null;
   const ELEV_MEMO_MAX = 16384;
+  // Рельеф с _demCacheId (боевая местность, DEM): выборка из ленивой сетки вместо перевода координат на каждый отсчёт.
+  const gridElev = fastDemElev ? reliefGridSampler(elevationAt, origin.zone, origin.hemisphere, oe, on) : null;
   const elevXY = fastDemElev
-    ? (x, y) => elevationAt(oe + x, on + y)
+    ? (x, y) => gridElev(oe + x, on + y)
     : (x, y) => {
         if (!elevationAt) return 0;
         const k = x + "," + y;
@@ -546,6 +549,8 @@ export function findPath(req = {}) {
 
   function slopeCheck(a, b, len) {
     if (!elevationAt) return SLOPE_OK_FLAT;
+    // Плоский участок: все узлы сетки под отрезком (с запасом на боковой уклон) равны — уклон нулевой.
+    if (gridElev !== null && gridElev.flatBetween(oe + a.x, on + a.y, oe + b.x, on + b.y, 2.5)) return SLOPE_OK_FLAT;
     const n = Math.max(1, Math.ceil(len / 2));
     const dx = b.x - a.x; const dy = b.y - a.y;
     const ux = dx / len; const uy = dy / len;

@@ -854,7 +854,7 @@ function planRoute(view, unit, goal, maneuverMode) {
 
 /**
  * Боевая местность (createBattleTerrainEnv): state.maneuverEnv, вложенное окружение местности
- * или снимок state.terrainSnapshot. Нет местности — null, планы не меняются.
+ * или окружение времени выполнения state.battleTerrainEnv. Нет местности — null, планы не меняются.
  */
 function battleTerrainOf(state) {
   if (!state || typeof state !== "object") return null;
