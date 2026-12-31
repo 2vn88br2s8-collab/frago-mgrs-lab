@@ -37,6 +37,7 @@ import {
   importSaveJson,
   saveToStorage,
   loadFromStorage,
+  createAutosaveScheduler,
 } from "../src/save_history.js";
 import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
 import {
@@ -4108,11 +4109,30 @@ export function initMgrsHud() {
     historyStore.snapshots[idx] = { ...historyStore.snapshots[idx], state: live };
   }
 
-  function persistHistory() {
+  function persistHistoryNow() {
     const storage = getStorage();
     if (!storage || !historyStore) return;
     try { syncCurrentTurnSnapshot(); } catch {}
-    try { saveToStorage(historyStore, storage, DEFAULT_STORAGE_KEY); } catch {}
+    try {
+      const res = saveToStorage(historyStore, storage, DEFAULT_STORAGE_KEY);
+      if (res && !res.ok && res.error && typeof console !== "undefined" && console.warn) {
+        console.warn("[autosave]", res.error);
+      } else if (res && res.warning && typeof console !== "undefined" && console.warn) {
+        console.warn("[autosave]", res.warning);
+      }
+    } catch {}
+  }
+
+  const autosaveScheduler = createAutosaveScheduler({
+    save: persistHistoryNow,
+    delayMs: 400,
+    idleTimeoutMs: 2000,
+    onError: (err) => { if (typeof console !== "undefined" && console.warn) console.warn("[autosave]", err); },
+  });
+
+  function persistHistory() {
+    if (!getStorage() || !historyStore) return;
+    autosaveScheduler.schedule();
   }
 
   function applySnapshotState(snapshot) {
@@ -4811,7 +4831,7 @@ export function initMgrsHud() {
   });
 
   // Автосохранение текущего состояния при уходе со страницы (перезагрузка, закрытие вкладки, сворачивание).
-  const persistLiveOnLeave = () => { try { persistHistory(); } catch {} };
+  const persistLiveOnLeave = () => { try { autosaveScheduler.flush(); } catch {} };
   window.addEventListener("pagehide", persistLiveOnLeave);
   window.addEventListener("beforeunload", persistLiveOnLeave);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") persistLiveOnLeave(); });
