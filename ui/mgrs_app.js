@@ -87,7 +87,9 @@ import {
   setUnitDoctrine,
   clearUnitDoctrine,
   getEffectiveUnitDoctrine,
+  registerVehicleCasevacApi,
 } from "../src/turn_engine.js";
+import { vehicleCasevacApi } from "../src/vehicle_casevac.js";
 import {
   MANEUVER_MODE_LIST,
   getManeuverMode,
@@ -659,6 +661,7 @@ export function shouldOpenMapPointPopover({ selectedUnitId = null, hitCount = 0,
 
 
 export function initMgrsHud() {
+  registerVehicleCasevacApi(vehicleCasevacApi);
   const root = document.getElementById("ttHudRoot");
   const canvas = document.getElementById("map");
   const infoEl = document.getElementById("info");
