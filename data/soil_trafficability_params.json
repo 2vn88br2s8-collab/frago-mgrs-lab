@@ -1,0 +1,60 @@
+{
+  "tag": "допущение",
+  "rationaleRu": "Дополнительный множитель почвы к состоянию грунта от погоды: глина и суглинок в дождь и грязь теряют проходимость сильнее песка, который дренирует воду. Множитель 1 на сухом и мёрзлом грунте.",
+  "factors": {
+    "chernozem_clay_loam": {
+      "dry": 1,
+      "wet": 0.72,
+      "mud": 0.38,
+      "frozen": 1
+    },
+    "gray_forest_loam": {
+      "dry": 1,
+      "wet": 0.8,
+      "mud": 0.5,
+      "frozen": 1
+    },
+    "steppe_chestnut_loam": {
+      "dry": 1,
+      "wet": 0.85,
+      "mud": 0.58,
+      "frozen": 1
+    },
+    "river_floodplain_alluvial": {
+      "dry": 1,
+      "wet": 0.7,
+      "mud": 0.4,
+      "frozen": 1
+    },
+    "sivash_saline_marsh": {
+      "dry": 1,
+      "wet": 0.65,
+      "mud": 0.35,
+      "frozen": 1
+    },
+    "polissia_sandy_peat": {
+      "dry": 1,
+      "wet": 0.95,
+      "mud": 0.88,
+      "frozen": 1
+    },
+    "oleshky_sand": {
+      "dry": 1,
+      "wet": 0.98,
+      "mud": 0.95,
+      "frozen": 1
+    },
+    "crimean_mountain_rocky": {
+      "dry": 1,
+      "wet": 0.95,
+      "mud": 0.9,
+      "frozen": 1
+    },
+    "default": {
+      "dry": 1,
+      "wet": 0.9,
+      "mud": 0.7,
+      "frozen": 1
+    }
+  }
+}
