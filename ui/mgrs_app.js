@@ -2,7 +2,7 @@
 // Волна A4: подключение реального игрового цикла (turn_engine, maneuver_modes, tccc_turn_bridge, victory)
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
-import { createRadialMenu, RADIAL_SCHEMA } from "./radial_menu.js";
+import { createRadialMenu } from "./radial_menu.js";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -2912,6 +2912,23 @@ export function initMgrsHud() {
   }
 
   const radial = createRadialMenu({
+    getItems(u, group) {
+      if (group.id !== "unit" || !isDetachmentUnit(u)) return group.items;
+      const unit = state.units.find((x) => x.id === u.id) || u;
+      const check = mergeCheck(state, unit);
+      const items = [...(group.items || [])];
+      items.splice(Math.min(2, items.length), 0, {
+        id: "unit_merge",
+        label: "Слить",
+        icon: "unit",
+        disabled: !check.ok,
+        reasonRu: check.reasonRu,
+      });
+      return items;
+    },
+    onDisabled(reasonRu) {
+      showFlash(reasonRu);
+    },
     renderActionIcon(item, u) {
       const actionKey = RADIAL_TO_TACTICAL_ACTION[item?.id];
       if (!actionKey) return null;
@@ -3042,11 +3059,7 @@ export function initMgrsHud() {
   if (typeof MutationObserver !== "undefined") {
     const radHost = document.getElementById("radialMenuHost");
     if (radHost) {
-      new MutationObserver(() => {
-        annotateWaveCRadialItems();
-        const u = radial.getUnit && radial.getUnit();
-        if (u) annotateMergeRadialItem(u);
-      }).observe(radHost, { childList: true, subtree: true });
+      new MutationObserver(() => annotateWaveCRadialItems()).observe(radHost, { childList: true, subtree: true });
       radHost.addEventListener("click", () => annotateWaveCRadialItems());
     }
     const radHostState = document.getElementById("radialMenuHost");
@@ -3143,27 +3156,6 @@ export function initMgrsHud() {
     return unitSplitModal;
   }
 
-  function syncMergeRadialItem(unit) {
-    const group = RADIAL_SCHEMA.find((sec) => sec && sec.id === "unit");
-    if (!group || !Array.isArray(group.items)) return;
-    const idx = group.items.findIndex((it) => it && it.id === "unit_merge");
-    const want = isDetachmentUnit(unit);
-    if (want && idx < 0) group.items.splice(Math.min(2, group.items.length), 0, { id: "unit_merge", label: "Слить", icon: "unit" });
-    if (!want && idx >= 0) group.items.splice(idx, 1);
-  }
-
-  function annotateMergeRadialItem(unit) {
-    const host = document.getElementById("radialMenuHost");
-    if (!host) return;
-    const node = host.querySelector('[data-radial-id="unit_merge"]');
-    if (!node) return;
-    const check = mergeCheck(state, unit);
-    node.classList.toggle("radial-merge-disabled", !check.ok);
-    node.setAttribute("aria-disabled", String(!check.ok));
-    if (!check.ok) node.setAttribute("title", check.reasonRu);
-    else node.removeAttribute("title");
-  }
-
   function openRadialForUnit(unitId, screenPos) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
@@ -3179,10 +3171,8 @@ export function initMgrsHud() {
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
     lastRadialOpenedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     lastRadialOpenPos = { x: pt.x, y: pt.y };
-    syncMergeRadialItem(unit);
     radial.open(unit, pt.x, pt.y);
     annotateWaveCRadialItems();
-    annotateMergeRadialItem(unit);
     updateQueueHint();
     scheduleChainControlsUpdate();
     return true;
