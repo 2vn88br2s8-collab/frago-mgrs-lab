@@ -2,6 +2,7 @@
 // Карточка подразделения и бойцов, IFAK/CLS медпомощь, MGRS/грунт в шапке и журнал боя.
 
 import { renderTacticalSymbolSvg, renderSoldierSvg, renderActionSvg } from "../src/nato_symbol_renderer.js";
+import { isPoligonState, sideLabelRu, relabelSideText } from "./poligon_ui.js";
 import { computeUnitEntity, SCALE_IDS } from "../src/unit_entity.js";
 import { MORALE_STATE_RU } from "../src/morale.js";
 import { snapshotMedical } from "../src/soldier_model.js";
@@ -433,11 +434,12 @@ export function renderUnitCardSummary(unit, state) {
   else if (orderLabel) statusLabel = wia > 0 ? `${orderLabel} · РАН. ${wia}` : orderLabel;
   else if (wia > 0) statusLabel = `Без приказа · РАН. ${wia}`;
   else statusLabel = suppressed ? "Без приказа · подавлен" : "Без приказа";
-  const sideName = unit.side === "rf" ? "РФ" : "ЗСУ";
+  const sideName = isPoligonState(state) ? sideLabelRu(state, unit.side === "rf" ? "rf" : "zsu") : (unit.side === "rf" ? "РФ" : "ЗСУ");
   const sideLabel = sideName + (unit.mgrs ? " · " + unit.mgrs : "");
 
   let symbolHtml = "";
   const affiliation = unit.side === "rf" ? "hostile" : "friendly";
+  const cardTone = unit.symbolTone === "dark_blue" ? "dark_blue" : null;
   const symbolCandidates = [
     unit.symbolKey, unit.profileId, unit.vehicleClass,
     { kind: "unit", affiliation, label: unit.shortName || unit.name },
@@ -445,7 +447,7 @@ export function renderUnitCardSummary(unit, state) {
   ].filter(Boolean);
   for (const cand of symbolCandidates) {
     try {
-      const svg = renderTacticalSymbolSvg(cand, { size: 46, affiliation, side: unit.side });
+      const svg = renderTacticalSymbolSvg(cand, { size: 46, affiliation, side: unit.side, ...(cardTone ? { symbolTone: cardTone } : {}) });
       if (svg && svg.includes("<svg")) { symbolHtml = svg; break; }
     } catch (_) { /* следующий кандидат */ }
   }
@@ -943,7 +945,7 @@ export function renderUnitCardRoster(container, unit, state, callbacks = {}) {
             ? callbacks.isControllable(unit)
             : String(unit.side || "").toLowerCase() !== "rf";
           if (!controllable) {
-            return `<div class="mgrs-enemy-readonly" data-rf-readonly="true">Разведданные противника (РФ) · управление запрещено</div>`
+            return `<div class="mgrs-enemy-readonly" data-rf-readonly="true">${esc(isPoligonState(state) ? "Разведданные противника (" + sideLabelRu(state, unit.side === "rf" ? "rf" : "zsu") + ") · управление запрещено" : "Разведданные противника (РФ) · управление запрещено")}</div>`
               + (typeof callbacks.onAssignFireTarget === "function"
                 ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="tt-btn primary mgrs-primary-action-btn" data-assign-fire-target="${esc(unit.id)}" style="min-height:48px;padding:0 12px">Назначить целью огня</button></div>`
                 : "");
@@ -1153,7 +1155,7 @@ export function renderBattleLog(container, entries = [], state = null) {
     return `
     <div class="tt-log-item" data-log-cat="${cat}">
       <div class="tt-log-meta">${meta}</div>
-      <div class="tt-log-text" style="overflow-wrap:anywhere">${esc(e.text)}</div>${causeHtml}
+      <div class="tt-log-text" style="overflow-wrap:anywhere">${esc(relabelSideText(e.text, state))}</div>${causeHtml}
     </div>
   `;
   }).join("");

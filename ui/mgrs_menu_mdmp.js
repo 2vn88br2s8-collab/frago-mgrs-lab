@@ -16,6 +16,9 @@ import {
   BETWEEN_STAGE_MEDICAL_RULES_RU,
 } from "../src/mdmp_campaign.js";
 import { describePosition } from "../src/mgrs.js";
+import "../src/sandbox_personnel_factory.js";
+import { listSandboxStructures } from "../src/quick_battle.js";
+import { openOrbatEditor } from "./orbat_editor.js";
 
 export const MENU_MDMP_UI_VERSION = "1.0.0";
 export const MENU_MDMP_VIEWS = Object.freeze(["main", "mdmp", "campaign", "tutorial"]);
@@ -50,7 +53,7 @@ export const TUTORIAL_STEPS = Object.freeze([
   { id: "coa", titleRu: "Замысел (COA) и меры координации огня (FSCM)", textRu: "Нарисуйте замысел (COA): маршруты, рубежи, районы сосредоточения. Задайте меры координации огневой поддержки (FSCM) — ограничительные линии и зоны, чтобы исключить огонь по своим." },
   { id: "istar", titleRu: "Разведка (ISTAR) и туман войны", textRu: "Противник виден только там, где есть наблюдение: оптика, тепловизоры, БпЛА, акустика, радиолокация. Контакты имеют уровень опознания и со временем устаревают — планируйте разведку заранее." },
   { id: "tccc", titleRu: "Помощь раненым (TCCC) и эвакуация (CASEVAC)", textRu: "Раненым бойцам оказывают помощь на месте (TCCC), затем эвакуируют (CASEVAC) к пункту стабилизации и медмашине старшего начальника. Положение этих пунктов задаётся при планировании в доктринальном режиме (MDMP)." },
-  { id: "mdmp", titleRu: "Планирование (MDMP) и кампания", textRu: "В доктринальном режиме (MDMP) распределите бюджет времени подготовки, выберите профиль действий и запустите «Быстрый бой». В кампании состояние батальона переносится между этапами." },
+  { id: "mdmp", titleRu: "Планирование (MDMP) и кампания", textRu: "В доктринальном режиме (MDMP) распределите бюджет времени подготовки, выберите профиль действий и запустите «Полигон». В кампании состояние батальона переносится между этапами." },
 ]);
 
 const PREP_BUDGET_CHOICES_MIN = Object.freeze([60, 90, 120, 180, 240]);
@@ -144,6 +147,8 @@ export function mountMenuMdmpUI(opts = {}) {
   const rootEl = o.rootEl ?? (doc && doc.body) ?? null;
   if (!doc || !rootEl) throw new Error("mountMenuMdmpUI: не задан rootEl или документ.");
 
+  let orbatEditor = null;
+
   const state = {
     open: false,
     view: "main",
@@ -204,9 +209,10 @@ export function mountMenuMdmpUI(opts = {}) {
     const list = el(doc, "div", "mmd-menu-list");
     const items = [
       ["historical", "Исторический режим", "Сценарий «Гостомель»: историческая обстановка и состав сил."],
-      ["open-mdmp", "Доктринальный режим (MDMP)", "Планирование, бюджет подготовки, быстрый бой и CASEVAC."],
+      ["open-mdmp", "Доктринальный режим (MDMP)", "Планирование, бюджет подготовки, «Полигон» и CASEVAC."],
       ["open-campaign", "Кампания", "Последовательные этапы с переносом состояния батальона."],
       ["open-tutorial", "Обучение", "Пошаговый наставник по карте, приказам, COA, ISTAR и CASEVAC."],
+      ["orbat-editor", "Редактор ОШС", "Штаты сторон для «Полигона»: состав, техника и вооружение."],
       ["ovt", "ОВТ", "Каталог образцов вооружения и военной техники."],
       ["play-map", "К карте / Продолжить", "Вернуться к текущей обстановке на карте."],
     ];
@@ -348,11 +354,11 @@ export function mountMenuMdmpUI(opts = {}) {
     nav.appendChild(next);
     v.appendChild(nav);
 
-    // Быстрый бой — именно в доктринальном режиме MDMP.
+    // «Полигон» — именно в доктринальном режиме MDMP.
     const qb = el(doc, "div", "mmd-card mmd-card-accent");
-    qb.appendChild(el(doc, "h3", "mmd-card-title", "Быстрый бой"));
-    qb.appendChild(el(doc, "p", "mmd-text", "Сгенерировать бой у линии боевого соприкосновения: участок, состав сил, задача, погода и время суток."));
-    qb.appendChild(button(doc, "mmd-btn mmd-primary", "Быстрый бой", "quick-battle"));
+    qb.appendChild(el(doc, "h3", "mmd-card-title", "Полигон"));
+    qb.appendChild(el(doc, "p", "mmd-text", "Учебный бой батальона на батальон: место, состав сторон, задачи, управление, дистанция начала и условия победы."));
+    qb.appendChild(button(doc, "mmd-btn mmd-primary", "Полигон", "quick-battle"));
     v.appendChild(qb);
 
     v.appendChild(renderCasevacBlock());
@@ -558,6 +564,18 @@ export function mountMenuMdmpUI(opts = {}) {
       case "open-mdmp": state.view = "mdmp"; render(); break;
       case "open-campaign": state.view = "campaign"; render(); break;
       case "open-tutorial": state.view = "tutorial"; state.tutorialStep = 0; render(); break;
+      case "orbat-editor": {
+        close();
+        if (orbatEditor && typeof orbatEditor.close === "function") { try { orbatEditor.close(); } catch (_) { /* уже закрыт */ } }
+        orbatEditor = openOrbatEditor({
+          doc,
+          container: doc.body || rootEl,
+          structures: listSandboxStructures(),
+          onClose: () => { orbatEditor = null; open("main"); },
+          onSaved: () => {},
+        });
+        break;
+      }
       case "ovt": close(); safeCall(o.onOpenOvt); break;
       case "play-map": close(); safeCall(o.onPlayMap); break;
       case "mdmp-step": {

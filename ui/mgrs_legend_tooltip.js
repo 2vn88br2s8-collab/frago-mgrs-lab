@@ -381,9 +381,16 @@ function describeUnitSymbolUnsafe(input, opts) {
 
   const affSource = parent ?? null;
   const affiliation = affiliationOf(target, affSource, opts.affiliation ?? opts.side);
-  const affiliationLabel = AFFILIATION_RU[affiliation] || "Неизвестные";
+  // «Полигон»: вторая сторона ЗСУ (faction "zsu", оттенок dark_blue) подписывается как ЗСУ.
+  const toneSource = parent ?? target;
+  const zsuSecondSide = (toneSource && (toneSource.symbolTone === "dark_blue" || (toneSource.side === "rf" && toneSource.faction === "zsu")))
+    || (target && (target.symbolTone === "dark_blue" || (target.side === "rf" && target.faction === "zsu")));
+  const affiliationLabel = zsuSecondSide && (affiliation === "hostile" || affiliation === "suspect")
+    ? (affiliation === "suspect" ? "ЗСУ (тёмно-синие, предположительно)" : "ЗСУ (тёмно-синие)")
+    : (AFFILIATION_RU[affiliation] || "Неизвестные");
   const side = affiliation === "hostile" || affiliation === "suspect" ? "rf" : "zsu";
 
+  const legendTone = zsuSecondSide ? "dark_blue" : null;
   let svg = "";
   let typeLabel = "";
   let echelonLabel = null;
@@ -396,7 +403,7 @@ function describeUnitSymbolUnsafe(input, opts) {
     const weaponRef = weaponKeyOf(target) ? target : "ak74";
     const sym = safeCall(() => resolveWeaponSymbol(weaponRef, { affiliation }), null)
       ?? safeCall(() => resolveWeaponSymbol("ak74", { affiliation }), null);
-    svg = safeCall(() => renderSoldierSvg(weaponRef, { affiliation, size, halo: true }), "");
+    svg = safeCall(() => renderSoldierSvg(weaponRef, { affiliation, size, halo: true, symbolTone: legendTone }), "");
     typeLabel = sym ? sym.labelRu : "Боец";
     symbolId = sym ? sym.symbolId : null;
     sidc = sym ? sym.sidc : null;
@@ -411,9 +418,9 @@ function describeUnitSymbolUnsafe(input, opts) {
     }
   } else if (kind === "vehicle") {
     const sym = safeCall(() => resolveEquipmentSymbol(target, { affiliation }), null);
-    svg = safeCall(() => renderVehicleSvg(target, { affiliation, size, halo: true }), "");
+    svg = safeCall(() => renderVehicleSvg(target, { affiliation, size, halo: true, symbolTone: legendTone }), "");
     if (!sym) {
-      svg = safeCall(() => renderVehicleSvg("ifv", { affiliation, size, halo: true }), svg);
+      svg = safeCall(() => renderVehicleSvg("ifv", { affiliation, size, halo: true, symbolTone: legendTone }), svg);
     }
     typeLabel = sym ? sym.labelRu : "Техника / вооружение";
     symbolId = sym ? sym.symbolId : null;
@@ -426,8 +433,8 @@ function describeUnitSymbolUnsafe(input, opts) {
     const echelon = inferEchelon(target);
     const hq = Boolean(target.hq || target.isHq);
     const sym = safeCall(() => resolveUnitSymbol({ unitClass, echelon, hq }, { affiliation }), null);
-    svg = safeCall(() => renderUnitSvg({ unitClass, echelon, hq }, { affiliation, size, echelon, hq, halo: true }), "");
-    if (!svg) svg = safeCall(() => renderUnitSvg("infantry", { affiliation, size, echelon: "squad", halo: true }), "");
+    svg = safeCall(() => renderUnitSvg({ unitClass, echelon, hq }, { affiliation, size, echelon, hq, halo: true, symbolTone: legendTone }), "");
+    if (!svg) svg = safeCall(() => renderUnitSvg("infantry", { affiliation, size, echelon: "squad", halo: true, symbolTone: legendTone }), "");
     typeLabel = unitClassLabel(unitClass) || (sym ? sym.labelRu : "Подразделение");
     symbolId = sym ? sym.symbolId : null;
     sidc = sym ? sym.sidc : null;
