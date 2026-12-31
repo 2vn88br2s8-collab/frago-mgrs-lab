@@ -1539,23 +1539,115 @@ function evaluateSandboxDoctrinalVictory(state) {
     return rec;
   };
 
+  const evalStrongpoint = (sp, holder, opponent, requireContact) => {
+    const rec = evalArea("sp_" + sp.id, sp, holder, opponent, requireContact);
+    const holdIn = units.filter((u) => u && sbSide(u.side) === holder && sbEffective(u) && sbInArea(u, sp)).length;
+    const oppIn = units.filter((u) => u && sbSide(u.side) === opponent && sbEffective(u) && sbInArea(u, sp)).length;
+    const captured = rec.streak >= need && (!requireContact || rec.contact);
+    const contested = holdIn > 0 && oppIn > 0;
+    const heldBy = holdIn > 0 && oppIn === 0 ? holder : (oppIn > 0 && holdIn === 0 ? opponent : null);
+    return {
+      id: sp.id,
+      kind: sp.kind,
+      companyId: sp.companyId ?? null,
+      echelon: sp.echelon ?? 1,
+      ownerSide: sp.ownerSide ?? opponent,
+      captured,
+      contested,
+      heldBy,
+      streak: rec.streak,
+      need,
+      contact: rec.contact,
+      holderUnits: holdIn,
+      opponentUnits: oppIn,
+    };
+  };
+
   let result = null;
+  const strongpointStatus = [];
+  const spBySide = cfg.strongpointsBySide || null;
   const power = { zsu: sbPower(state, "zsu", initUnits), rf: sbPower(state, "rf", initUnits) };
   const pct = (x) => Math.round(x * 1000) / 10;
   if (objs && combo === "attack_defense") {
     const atk = ["zsu", "rf"].find((s) => state.sideTasks?.[s]?.type === "attack") || dc.attackerSide || "rf";
     const def = sbOther(atk);
-    const area = objs[atk];
-    const rec = evalArea("objective_" + atk, area, atk, def, true);
-    held[atk] = rec.streak;
-    if (rec.streak >= need) {
-      result = { winner: atk, code: "sandbox_objective_held", reasonRu: sbLabel(state, atk) + " удерживает район обороны противника боеспособными отрядами " + rec.streak + " хода подряд, боеспособных отрядов обороны в нём нет." };
-    } else if (power[def] < defMin - 1e-9) {
-      result = { winner: atk, code: "sandbox_defender_combat_power_lost", reasonRu: "Боевая мощь обороны (" + sbLabel(state, def) + ") — " + pct(power[def]) + "% живого личного состава, ниже порога " + pct(defMin) + "%." };
-    } else if (power[atk] < atkMin - 1e-9) {
-      result = { winner: def, code: "sandbox_attacker_combat_power_lost", reasonRu: "Боевая мощь наступающего (" + sbLabel(state, atk) + ") — " + pct(power[atk]) + "% живого личного состава, ниже порога " + pct(atkMin) + "%. Оборона (" + sbLabel(state, def) + ") удержала свой район." };
-    } else if (turn >= maxTurns) {
-      result = { winner: def, code: "sandbox_attack_culminated", reasonRu: "Срок боя (ход " + maxTurns + ") истёк, наступающий (" + sbLabel(state, atk) + ") не овладел районом обороны: наступление выдохлось, оборона (" + sbLabel(state, def) + ") выполнила задачу." };
+    const defSps = Array.isArray(spBySide?.[def]) ? spBySide[def] : [];
+    const platoonSps = defSps.filter((s) => s && s.kind === "platoon");
+    const companySps = defSps.filter((s) => s && s.kind === "company");
+
+    if (platoonSps.length) {
+      // Оцениваем каждый ВОП, КСП роты и РОП по фактическим позициям развёртывания
+      const statusById = new Map();
+      for (const sp of platoonSps) {
+        const st = evalStrongpoint(sp, atk, def, true);
+        strongpointStatus.push(st);
+        statusById.set(sp.id, st);
+      }
+      const cpStatusByCompany = new Map();
+      for (const rop of companySps) {
+        const st = evalStrongpoint(rop, atk, def, true);
+        strongpointStatus.push(st);
+        statusById.set(rop.id, st);
+        if (rop.cpArea) {
+          const cpSt = evalStrongpoint(rop.cpArea, atk, def, true);
+          strongpointStatus.push(cpSt);
+          cpStatusByCompany.set(rop.companyId, cpSt);
+        }
+      }
+
+      // Вариант (a): захват ВСЕХ ВОП первого эшелона (передовые взводы всех рот)
+      const firstEchVops = platoonSps.filter((s) => s.echelon === 1);
+      const variantAWon = firstEchVops.length > 0 && firstEchVops.every((s) => statusById.get(s.id)?.captured);
+
+      // Вариант (b): захват на глубину одного РОП (все ВОП любой одной роты 1-го и 2-го эшелонов + её КСП)
+      let variantBCompany = null;
+      for (const rop of companySps) {
+        const coVops = platoonSps.filter((s) => s.companyId === rop.companyId);
+        if (!coVops.length) continue;
+        const allCoVopsCaptured = coVops.every((s) => statusById.get(s.id)?.captured);
+        const cpSt = cpStatusByCompany.get(rop.companyId);
+        const cpCaptured = !cpSt || cpSt.captured;
+        if (allCoVopsCaptured && cpCaptured) {
+          variantBCompany = rop;
+          break;
+        }
+      }
+
+      if (variantAWon) {
+        result = {
+          winner: atk,
+          code: "sandbox_objective_held",
+          variant: "all_first_echelon_vops",
+          reasonRu: sbLabel(state, atk) + " овладел всеми взводными опорными пунктами первого эшелона противника и удерживает их " + need + " хода подряд без боеспособных отрядов обороны.",
+        };
+      } else if (variantBCompany) {
+        result = {
+          winner: atk,
+          code: "sandbox_objective_held",
+          variant: "company_rop_depth",
+          companyId: variantBCompany.companyId,
+          reasonRu: sbLabel(state, atk) + " прорвал оборону на глубину ротного опорного пункта (" + (variantBCompany.nameRu || variantBCompany.companyId) + ") и удерживает его ВОП и КСП " + need + " хода подряд.",
+        };
+      } else if (power[def] < defMin - 1e-9) {
+        result = { winner: atk, code: "sandbox_defender_combat_power_lost", reasonRu: "Боевая мощь обороны (" + sbLabel(state, def) + ") — " + pct(power[def]) + "% живого личного состава, ниже порога " + pct(defMin) + "%." };
+      } else if (power[atk] < atkMin - 1e-9) {
+        result = { winner: def, code: "sandbox_attacker_combat_power_lost", reasonRu: "Боевая мощь наступающего (" + sbLabel(state, atk) + ") — " + pct(power[atk]) + "% живого личного состава, ниже порога " + pct(atkMin) + "%. Оборона (" + sbLabel(state, def) + ") удержала свои опорные пункты." };
+      } else if (turn >= maxTurns) {
+        result = { winner: def, code: "sandbox_attack_culminated", reasonRu: "Срок боя (ход " + maxTurns + ") истёк, наступающий (" + sbLabel(state, atk) + ") не овладел опорными пунктами обороны: наступление выдохлось, оборона (" + sbLabel(state, def) + ") выполнила задачу." };
+      }
+    } else {
+      const area = objs[atk];
+      const rec = evalArea("objective_" + atk, area, atk, def, true);
+      held[atk] = rec.streak;
+      if (rec.streak >= need) {
+        result = { winner: atk, code: "sandbox_objective_held", reasonRu: sbLabel(state, atk) + " удерживает район обороны противника боеспособными отрядами " + rec.streak + " хода подряд, боеспособных отрядов обороны в нём нет." };
+      } else if (power[def] < defMin - 1e-9) {
+        result = { winner: atk, code: "sandbox_defender_combat_power_lost", reasonRu: "Боевая мощь обороны (" + sbLabel(state, def) + ") — " + pct(power[def]) + "% живого личного состава, ниже порога " + pct(defMin) + "%." };
+      } else if (power[atk] < atkMin - 1e-9) {
+        result = { winner: def, code: "sandbox_attacker_combat_power_lost", reasonRu: "Боевая мощь наступающего (" + sbLabel(state, atk) + ") — " + pct(power[atk]) + "% живого личного состава, ниже порога " + pct(atkMin) + "%. Оборона (" + sbLabel(state, def) + ") удержала свой район." };
+      } else if (turn >= maxTurns) {
+        result = { winner: def, code: "sandbox_attack_culminated", reasonRu: "Срок боя (ход " + maxTurns + ") истёк, наступающий (" + sbLabel(state, atk) + ") не овладел районом обороны: наступление выдохлось, оборона (" + sbLabel(state, def) + ") выполнила задачу." };
+      }
     }
   } else if (objs && combo === "attack_attack") {
     const recs = {};
@@ -1565,7 +1657,14 @@ function evaluateSandboxDoctrinalVictory(state) {
       result = { winner: winners[0], code: "sandbox_meeting_objective_held", reasonRu: "Встречный бой: " + sbLabel(state, winners[0]) + " удерживает ключевую местность между силами " + recs[winners[0]].streak + " хода подряд." };
     }
   } else if (objs && combo === "defense_defense") {
-    for (const s of ["zsu", "rf"]) evalArea("own_area_" + s, objs[s], s, sbOther(s), false);
+    for (const s of ["zsu", "rf"]) {
+      const ownSps = Array.isArray(spBySide?.[s]) ? spBySide[s] : [];
+      if (ownSps.length) {
+        for (const sp of ownSps) strongpointStatus.push(evalStrongpoint(sp, s, sbOther(s), false));
+      } else {
+        evalArea("own_area_" + s, objs[s], s, sbOther(s), false);
+      }
+    }
   }
   if (!result && objs && combo !== "attack_defense" && turn >= maxTurns) {
     const label = combo === "attack_attack" ? "Встречный бой" : "Взаимная оборона";
@@ -1594,6 +1693,7 @@ function evaluateSandboxDoctrinalVictory(state) {
     status: result ? "finished" : "in_progress",
     result,
     progress,
+    strongpoints: strongpointStatus,
     turn,
     maxTurns,
     rules: "doctrinal",
