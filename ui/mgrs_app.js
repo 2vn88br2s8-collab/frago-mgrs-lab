@@ -116,6 +116,15 @@ import {
   buildEngineeringOrderPayload,
 } from "../src/engineering.js";
 import { openEngineeringPanel } from "./engineering_ui.js";
+import {
+  createDeploymentPhase,
+  setDeploymentTemplate,
+  getDeploymentView,
+  validateDeploymentMove,
+  moveDeploymentUnit,
+  commitDeployment,
+} from "../src/sandbox_deployment.js";
+import { createDeploymentUI } from "./deployment_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
@@ -4257,6 +4266,7 @@ export function initMgrsHud() {
 
   /** Кнопка «Новая партия»: полный чистый сброс боя к ходу 1 и закрытие «Журнал и история». */
   function startCleanNewGame() {
+    if (typeof closePoligonDeployment === "function") closePoligonDeployment();
     const storage = getStorage();
     try { storage?.removeItem(DEFAULT_STORAGE_KEY); } catch {}
     const fresh = buildInitialState();
@@ -4274,6 +4284,7 @@ export function initMgrsHud() {
   }
 
   function resetCampaign() {
+    if (typeof closePoligonDeployment === "function") closePoligonDeployment();
     const storage = getStorage();
     try { storage?.removeItem(DEFAULT_STORAGE_KEY); } catch {}
     const fresh = buildInitialState();
@@ -4594,6 +4605,7 @@ export function initMgrsHud() {
   }
 
   function loadQuickBattleScenario(scenario) {
+    if (typeof closePoligonDeployment === "function") closePoligonDeployment();
     if (!scenario || !Array.isArray(scenario.units)) return null;
     const next = buildQuickBattleLiveState(scenario);
     for (const k of Object.keys(state)) {
@@ -4722,7 +4734,205 @@ export function initMgrsHud() {
     return gs;
   }
 
-  function loadPoligonScenario(scenario, setup) {
+  let deploymentPhase = null;
+  let deploymentSide = "zsu";
+  let deploymentUi = null;
+
+  function closePoligonDeployment() {
+    deploymentPhase = null;
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.remove("deployment-active");
+    }
+    if (typeof mapLayer.setDeploymentOverlay === "function") mapLayer.setDeploymentOverlay(null);
+    if (typeof mapLayer.setDeploymentDragHandler === "function") mapLayer.setDeploymentDragHandler(null);
+    if (deploymentUi && typeof deploymentUi.close === "function") deploymentUi.close();
+  }
+
+  function syncDeploymentUnitsToState(view) {
+    if (!deploymentPhase || !view) return;
+    const profiles = deploymentPhase.scenario.sideProfiles || null;
+    const ownRaw = (deploymentPhase.scenario.units || []).filter((u) => u && u.side === deploymentSide);
+    const byId = new Map(ownRaw.map((u) => [u.id, u]));
+    // В state.units во время развёртывания попадают только свои отряды стороны игрока — никаких сведений о противнике.
+    state.units = view.units.map((vu) => {
+      const src = byId.get(vu.id) || {};
+      return {
+        ...src,
+        id: vu.id,
+        name: vu.name,
+        shortName: vu.shortName,
+        side: deploymentSide,
+        position: { lat: vu.position.lat, lon: vu.position.lon },
+        mgrs: vu.mgrs,
+        color: unitSideColor(src, { mode: "poligon", sideProfiles: profiles }, FRIENDLY_COLOR, HOSTILE_COLOR),
+        route: null,
+        order: null,
+      };
+    });
+    if (!state.units.some((u) => u.id === state.selectedUnitId)) {
+      state.selectedUnitId = state.units[0]?.id || null;
+    }
+    state.lastFriendlyUnitId = state.selectedUnitId;
+  }
+
+  function refreshDeploymentOverlay(view, drag = null) {
+    if (typeof mapLayer.setDeploymentOverlay !== "function") return;
+    mapLayer.setDeploymentOverlay(view ? {
+      side: view.side,
+      zone: view.zone,
+      units: view.units,
+      drag,
+    } : null);
+  }
+
+  function fitDeploymentZoneOnMap(zone) {
+    if (!zone || !Array.isArray(zone.corners) || typeof mapLayer.fitBounds !== "function") return;
+    const wide = typeof window !== "undefined" && window.innerWidth >= 900;
+    const pad = wide
+      ? { top: 82, bottom: 32, left: 384, right: 32 }
+      : { top: 76, bottom: Math.round((typeof window !== "undefined" ? window.innerHeight : 844) * 0.48), left: 20, right: 20 };
+    mapLayer.fitBounds(zone.corners, pad);
+  }
+
+  function ensureDeploymentUi() {
+    if (deploymentUi) return deploymentUi;
+    deploymentUi = createDeploymentUI({
+      doc: document,
+      mount: document.body,
+      sideLabel: (side) => sideLabelRu(state, side),
+      onTemplateChange: (level, templateId) => {
+        if (!deploymentPhase) return;
+        deploymentPhase = setDeploymentTemplate(deploymentPhase, deploymentSide, level, templateId);
+        const view = getDeploymentView(deploymentPhase, deploymentSide);
+        syncDeploymentUnitsToState(view);
+        refreshDeploymentOverlay(view, null);
+        deploymentUi.update(view, null);
+        renderAll();
+      },
+      onStartBattle: () => {
+        commitPoligonDeployment();
+      },
+      onCollapseChange: () => {
+        if (!deploymentPhase) return;
+        const view = getDeploymentView(deploymentPhase, deploymentSide);
+        if (deploymentUi && deploymentUi.isCollapsed()) {
+          if (typeof mapLayer.fitBounds === "function" && view?.zone?.corners) {
+            mapLayer.fitBounds(view.zone.corners, { top: 76, bottom: 84, left: 24, right: 24 });
+          }
+        }
+      },
+    });
+    return deploymentUi;
+  }
+
+  function commitPoligonDeployment() {
+    if (!deploymentPhase) return null;
+    const { scenario: committed } = commitDeployment(deploymentPhase);
+    closePoligonDeployment();
+    return commitPoligonBattleState(committed);
+  }
+
+  function openPoligonDeployment(built) {
+    closePoligonDeployment();
+    deploymentPhase = createDeploymentPhase(built);
+    deploymentSide = built.setup?.playerSide || "zsu";
+    const view = getDeploymentView(deploymentPhase, deploymentSide);
+
+    for (const k of Object.keys(state)) {
+      if (k === "rng") continue;
+      delete state[k];
+    }
+    state.mode = "poligon";
+    state.deploymentActive = true;
+    state.turn = 0;
+    state.playerSide = deploymentSide;
+    state.activeSide = deploymentSide;
+    state.sideProfiles = built.sideProfiles || null;
+    state.phaseLabel = "Развёртывание: " + sideLabelRu(state, deploymentSide);
+    state.fowEnabled = true;
+    state.fusedContacts = [];
+    state.sensorEvents = [];
+    state.intelView = null;
+    state.intelVisibleEnemyIds = [];
+    state.pendingAction = null;
+    state.sheetExpanded = false;
+    state.log = [{ time: built.clock || "11:00", kind: "система", text: "Фаза развёртывания: выберите шаблоны и расставьте подразделения в своей зоне." }];
+    syncDeploymentUnitsToState(view);
+
+    setPrompt(null);
+    closePreTurnSummary();
+    if (radial.isOpen()) radial.close();
+    hideStackPicker();
+    hideMapInfo();
+    setDrawer(null);
+    try { closeAar(); } catch (_) { /* окно разбора необязательно */ }
+    mapLayer.setLosRay(null);
+    clearTurnSummary();
+    invalidateCombatStatusCache();
+
+    if (typeof document !== "undefined" && document.body) {
+      document.body.classList.add("deployment-active");
+    }
+
+    const ui = ensureDeploymentUi();
+    ui.open(view, null);
+    refreshDeploymentOverlay(view, null);
+
+    if (typeof mapLayer.setDeploymentDragHandler === "function") {
+      mapLayer.setDeploymentDragHandler({
+        canDragUnit: (u) => Boolean(deploymentPhase && u && u.side === deploymentSide),
+        onDragMove: (u, worldPos) => {
+          if (!deploymentPhase || !u || !worldPos) return;
+          const chk = validateDeploymentMove(deploymentPhase, deploymentSide, u.id, worldPos);
+          const curView = ui.getView() || getDeploymentView(deploymentPhase, deploymentSide);
+          refreshDeploymentOverlay(curView, {
+            unitId: u.id,
+            fromPos: u.position,
+            toPos: worldPos,
+            valid: chk.ok,
+            hasWarnings: Array.isArray(chk.warnings) && chk.warnings.length > 0,
+          });
+          ui.update(curView, {
+            dragWarnings: chk.warnings || [],
+            dragError: chk.ok ? null : (chk.reasonRu || "Позиция вне зоны развёртывания стороны."),
+          });
+        },
+        onDragEnd: (u, worldPos) => {
+          if (!deploymentPhase || !u || !worldPos) return;
+          const res = moveDeploymentUnit(deploymentPhase, deploymentSide, u.id, worldPos);
+          if (res.ok) {
+            deploymentPhase = res.phase;
+            const nextView = getDeploymentView(deploymentPhase, deploymentSide);
+            syncDeploymentUnitsToState(nextView);
+            refreshDeploymentOverlay(nextView, null);
+            const warns = Array.isArray(res.check?.warnings) ? res.check.warnings : [];
+            ui.update(nextView, { dragWarnings: warns, dragError: null });
+            if (warns.length) showFlash("Предупреждение: " + warns[0]);
+          } else {
+            const curView = ui.getView() || getDeploymentView(deploymentPhase, deploymentSide);
+            refreshDeploymentOverlay(curView, null);
+            const err = res.reasonRu || "Позиция вне зоны развёртывания стороны.";
+            ui.update(curView, { dragWarnings: [], dragError: err });
+            showFlash(err);
+          }
+          renderAll();
+        },
+        onDragCancel: () => {
+          if (!deploymentPhase) return;
+          const curView = ui.getView() || getDeploymentView(deploymentPhase, deploymentSide);
+          refreshDeploymentOverlay(curView, null);
+          renderAll();
+        },
+      });
+    }
+
+    fitDeploymentZoneOnMap(view.zone);
+    renderAll();
+    showFlash("Развёртывание: расставьте подразделения и нажмите «Начать бой»");
+    return state;
+  }
+
+  function loadPoligonScenario(scenario, setup, opts = {}) {
     let built = scenario;
     if (setup && typeof setup === "object") {
       built = buildSandboxScenarioWithPersonnel(setup);
@@ -4730,6 +4940,17 @@ export function initMgrsHud() {
       built = buildSandboxScenarioWithPersonnel(scenario.setup);
     }
     if (!built || !Array.isArray(built.units)) return null;
+    if (opts && opts.skipDeployment === true) {
+      closePoligonDeployment();
+      return commitPoligonBattleState(built);
+    }
+    if (built.setup) {
+      return openPoligonDeployment(built);
+    }
+    return commitPoligonBattleState(built);
+  }
+
+  function commitPoligonBattleState(built) {
     const next = buildPoligonLiveState(built);
     for (const k of Object.keys(state)) {
       if (k === "rng") continue;
@@ -4737,6 +4958,7 @@ export function initMgrsHud() {
     }
     Object.assign(state, next);
     if (!state.rng || typeof state.rng.getState !== "function") state.rng = createRng(state.seed ?? 20220224);
+    state.deploymentActive = false;
     state.pendingAction = null;
     setPrompt(null);
     closePreTurnSummary();
@@ -4815,6 +5037,7 @@ export function initMgrsHud() {
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
       if (poligonModal.isOpen()) poligonModal.close();
+      else if (deploymentUi && deploymentUi.isOpen() && !deploymentUi.isCollapsed()) deploymentUi.collapse();
       else if (quickBattleModal.isOpen()) quickBattleModal.close();
       else if (q("aarModal") && !q("aarModal").hidden) closeAar();
       else if (preTurnModal && !preTurnModal.hidden) closePreTurnSummary();
@@ -5100,6 +5323,42 @@ export function initMgrsHud() {
     quickBattle: quickBattleModal,
     poligon: poligonModal,
     loadPoligonScenario,
+    deployment: {
+      isActive: () => Boolean(deploymentPhase),
+      isCollapsed: () => Boolean(deploymentUi && deploymentUi.isCollapsed()),
+      getView: () => (deploymentPhase ? getDeploymentView(deploymentPhase, deploymentSide) : null),
+      setTemplate: (level, templateId) => {
+        if (!deploymentPhase) return null;
+        deploymentPhase = setDeploymentTemplate(deploymentPhase, deploymentSide, level, templateId);
+        const view = getDeploymentView(deploymentPhase, deploymentSide);
+        syncDeploymentUnitsToState(view);
+        refreshDeploymentOverlay(view, null);
+        deploymentUi?.update(view, null);
+        renderAll();
+        return view;
+      },
+      validateMove: (unitId, pos) => (deploymentPhase ? validateDeploymentMove(deploymentPhase, deploymentSide, unitId, pos) : null),
+      moveUnit: (unitId, pos) => {
+        if (!deploymentPhase) return null;
+        const res = moveDeploymentUnit(deploymentPhase, deploymentSide, unitId, pos);
+        if (res.ok) {
+          deploymentPhase = res.phase;
+          const view = getDeploymentView(deploymentPhase, deploymentSide);
+          syncDeploymentUnitsToState(view);
+          refreshDeploymentOverlay(view, null);
+          deploymentUi?.update(view, { dragWarnings: res.check?.warnings || [], dragError: null });
+          renderAll();
+        } else {
+          const view = deploymentUi?.getView() || getDeploymentView(deploymentPhase, deploymentSide);
+          deploymentUi?.update(view, { dragWarnings: [], dragError: res.reasonRu || "Позиция вне зоны развёртывания стороны." });
+          showFlash(res.reasonRu || "Позиция вне зоны развёртывания стороны.");
+        }
+        return res;
+      },
+      collapse: () => deploymentUi?.collapse(),
+      expand: () => deploymentUi?.expand(),
+      commit: () => commitPoligonDeployment(),
+    },
     tacticalPanels,
     loadQuickBattleScenario,
   };

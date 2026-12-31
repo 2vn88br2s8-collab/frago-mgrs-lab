@@ -669,6 +669,47 @@ export function createMgrsMapLayer(canvas, options = {}) {
     notifyViewport();
   }
 
+  function fitBounds(points, padding = {}) {
+    if (!Array.isArray(points) || !points.length) return;
+    if (width === 0 || height === 0) resize();
+    const padTop = Number.isFinite(padding.top) ? padding.top : 48;
+    const padBottom = Number.isFinite(padding.bottom) ? padding.bottom : 48;
+    const padLeft = Number.isFinite(padding.left) ? padding.left : 32;
+    const padRight = Number.isFinite(padding.right) ? padding.right : 32;
+    const availW = Math.max(80, width - padLeft - padRight);
+    const availH = Math.max(80, height - padTop - padBottom);
+    const zRef = 14;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of points) {
+      const ll = toLatLon(p);
+      if (!ll || !isFiniteNum(ll.lat) || !isFiniteNum(ll.lon)) continue;
+      const t = latLonToTileFraction(ll.lat, ll.lon, zRef);
+      if (t.x < minX) minX = t.x;
+      if (t.x > maxX) maxX = t.x;
+      if (t.y < minY) minY = t.y;
+      if (t.y > maxY) maxY = t.y;
+    }
+    if (!Number.isFinite(minX)) return;
+    const spanX = Math.max(1e-6, (maxX - minX) * TILE_SIZE);
+    const spanY = Math.max(1e-6, (maxY - minY) * TILE_SIZE);
+    const scale = Math.min(availW / spanX, availH / spanY);
+    const nextZ = clamp(zRef + Math.log2(scale), MIN_ZOOM, MAX_ZOOM);
+    zoom = nextZ;
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+    const shiftX = (padRight - padLeft) / 2;
+    const shiftY = (padBottom - padTop) / 2;
+    const midAtZ = latLonToTileFraction(
+      tileToLatLon(midX, midY, zRef).lat,
+      tileToLatLon(midX, midY, zRef).lon,
+      zoom,
+    );
+    const centerLl = tileToLatLon(midAtZ.x + shiftX / TILE_SIZE, midAtZ.y + shiftY / TILE_SIZE, zoom);
+    setCenterLatLon(centerLl.lat, centerLl.lon);
+    render(lastState);
+    notifyViewport();
+  }
+
   function resetView() {
     centerLat = DEFAULT_CENTER.lat;
     centerLon = DEFAULT_CENTER.lon;
@@ -2171,8 +2212,15 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return { x: NaN, y: NaN };
   }
 
+  let deploymentOverlay = null;
+  let deploymentDragHandler = null;
+
   function visibleUnitsOf(st) {
     const units = Array.isArray(st?.units) ? st.units : [];
+    if (deploymentOverlay && deploymentOverlay.side) {
+      const ownSide = normalizeRouteSide(deploymentOverlay.side);
+      return units.filter((u) => u && normalizeRouteSide(u.side) === ownSide);
+    }
     if (!st || !st.fowEnabled || !st.intelView) return units;
     const detectedIds = new Set();
     for (const c of st.intelView.enemyContacts || []) {
@@ -3023,6 +3071,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawFloatingBadgeStack();
     drawFusedContacts(lastState);
     drawTacticalUnderUnits();
+    drawDeploymentOverlay();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
       symbolsLayer.renderSymbols(ctx, visibleUnitsOf(lastState), getViewport(), {
@@ -3038,6 +3087,80 @@ export function createMgrsMapLayer(canvas, options = {}) {
     if (layerFlags.units) drawUnitLinkBadges(lastState);
     drawRound2Overlays(lastState);
     drawRulerLayer();
+    ctx.restore();
+  }
+
+  function drawDeploymentOverlay() {
+    if (!deploymentOverlay || !deploymentOverlay.zone) return;
+    const corners = Array.isArray(deploymentOverlay.zone.corners) ? deploymentOverlay.zone.corners : [];
+    if (corners.length < 3) return;
+    const pts = corners.map((c) => worldToScreen(c.lat, c.lon));
+    ctx.save();
+    // Контур и полупрозрачная заливка своей зоны развёртывания (без сведений о противнике).
+    ctx.beginPath();
+    pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+    ctx.closePath();
+    ctx.fillStyle = "rgba(56, 189, 248, 0.11)";
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+    ctx.setLineDash([8, 6]);
+    ctx.stroke();
+
+    // Передний край зоны развёртывания (сторона к оси соприкосновения).
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.lineTo(pts[1].x, pts[1].y);
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = "#38bdf8";
+    ctx.stroke();
+
+    const midX = (pts[0].x + pts[1].x) / 2;
+    const midY = (pts[0].y + pts[1].y) / 2;
+    const distM = deploymentOverlay.zone.frontDepthM;
+    const distLabel = Number.isFinite(distM)
+      ? (distM >= 1000 && distM % 1000 === 0 ? (distM / 1000) + " км от оси" : Math.round(distM) + " м от оси")
+      : "";
+    const tag = "Зона развёртывания" + (distLabel ? " · " + distLabel : "");
+    ctx.font = "700 11px system-ui, -apple-system, sans-serif";
+    const tw = ctx.measureText(tag).width;
+    const bx = clamp(midX - tw / 2 - 7, 8, Math.max(8, width - tw - 22));
+    const by = clamp(midY - 24, 8, Math.max(8, height - 26));
+    ctx.fillStyle = "rgba(11, 17, 26, 0.86)";
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.rect(bx, by, tw + 14, 20);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#e0f2fe";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tag, bx + 7, by + 10);
+
+    // Предпросмотр перетаскивания своего отряда.
+    const drag = deploymentOverlay.drag;
+    if (drag && drag.fromPos && drag.toPos) {
+      const a = worldToScreen(drag.fromPos.lat, drag.fromPos.lon);
+      const b = worldToScreen(drag.toPos.lat, drag.toPos.lon);
+      const color = !drag.valid ? "#f0524f" : (drag.hasWarnings ? "#f5b942" : "#38bdf8");
+      ctx.beginPath();
+      ctx.setLineDash([5, 4]);
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, 14, 0, Math.PI * 2);
+      ctx.fillStyle = !drag.valid ? "rgba(240, 82, 79, 0.2)" : (drag.hasWarnings ? "rgba(245, 185, 66, 0.2)" : "rgba(56, 189, 248, 0.2)");
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -3214,6 +3337,28 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     if (pointers.size === 1) {
       suppressTap = false;
+      if (deploymentDragHandler && typeof deploymentDragHandler.canDragUnit === "function") {
+        const hitUnits = hitTest(p.x, p.y, p.type);
+        const dragHit = hitUnits.find((h) => {
+          const u = h && h.unit ? h.unit : h;
+          return deploymentDragHandler.canDragUnit(u);
+        }) || null;
+        const dragUnit = dragHit ? (dragHit.unit || dragHit) : null;
+        if (dragUnit) {
+          clearLongPress();
+          gesture = {
+            kind: "deploy_drag",
+            pointerId: id,
+            type: p.type,
+            unit: dragUnit,
+            startX: p.x,
+            startY: p.y,
+            moved: false,
+          };
+          setDragClass(true);
+          return;
+        }
+      }
       startPan(p, id);
       setDragClass(true);
       clearLongPress();
@@ -3227,6 +3372,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
         onLongPress({ worldPos: screenToWorld(sx, sy), screenPos: { x: clientX, y: clientY }, hitUnits, pointerType: type });
       }, opts.longPressMs ?? LONG_PRESS_MS);
     } else if (pointers.size === 2) {
+      if (gesture && gesture.kind === "deploy_drag" && deploymentDragHandler?.onDragCancel) {
+        deploymentDragHandler.onDragCancel(gesture.unit);
+      }
       startPinch();
     }
   }
@@ -3252,6 +3400,18 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
 
     if (gesture.pointerId !== id) return;
+    if (gesture.kind === "deploy_drag") {
+      const dx = p.x - gesture.startX;
+      const dy = p.y - gesture.startY;
+      if (!gesture.moved && Math.hypot(dx, dy) > 4) {
+        gesture.moved = true;
+        deploymentDragHandler?.onDragStart?.(gesture.unit, screenToWorld(p.x, p.y));
+      }
+      if (gesture.moved) {
+        deploymentDragHandler?.onDragMove?.(gesture.unit, screenToWorld(p.x, p.y));
+      }
+      return;
+    }
     const dx = p.x - gesture.startX;
     const dy = p.y - gesture.startY;
     const slop = isTouchLike(gesture.type) ? TAP_SLOP_TOUCH_PX : TAP_SLOP_MOUSE_PX;
@@ -3304,6 +3464,19 @@ export function createMgrsMapLayer(canvas, options = {}) {
         gesture = null;
         setDragClass(false);
       }
+      return;
+    }
+
+    if (gesture && gesture.kind === "deploy_drag" && gesture.pointerId === id) {
+      const g = gesture;
+      gesture = null;
+      setDragClass(false);
+      if (cancelled || !g.moved) {
+        deploymentDragHandler?.onDragCancel?.(g.unit);
+        return;
+      }
+      const lp = localXY(ev);
+      deploymentDragHandler?.onDragEnd?.(g.unit, screenToWorld(lp.x, lp.y));
       return;
     }
 
@@ -3367,6 +3540,15 @@ export function createMgrsMapLayer(canvas, options = {}) {
     zoomAt,
     panBy,
     centerOn,
+    fitBounds,
+    setDeploymentOverlay(next) {
+      deploymentOverlay = next && typeof next === "object" ? next : null;
+      render(lastState);
+    },
+    getDeploymentOverlay() { return deploymentOverlay; },
+    setDeploymentDragHandler(handler) {
+      deploymentDragHandler = handler && typeof handler === "object" ? handler : null;
+    },
     resetView,
     resize: () => { resize(); render(lastState); },
     setSize,
