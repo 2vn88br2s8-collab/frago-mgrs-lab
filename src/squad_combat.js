@@ -525,6 +525,12 @@ function buildShooters(unit) {
     if (arm.coax && commander) out.push({ soldier: commander, weaponId: arm.coax, vehicle: true, unit, role: "coax", destroyed, weaponDisabled: false, noCrew: false });
     if (!arm.main && !arm.coax) {
       for (const s of soldiers) for (const w of weaponsForSoldier(s)) out.push({ soldier: s, weaponId: w, vehicle: false, unit });
+    } else if (destroyed) {
+      // Машина потеряна: спешенные живые бойцы ведут огонь из личного оружия.
+      for (const s of soldiers) {
+        if (!s || s.dismounted !== true) continue;
+        for (const w of weaponsForSoldier(s)) out.push({ soldier: s, weaponId: w, vehicle: false, unit });
+      }
     }
     return out;
   }

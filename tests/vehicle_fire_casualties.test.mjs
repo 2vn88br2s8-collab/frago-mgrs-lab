@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as TE from "../src/turn_engine.js";
 import { generatePlatoon } from "../src/soldier_model.js";
-import { offsetMeters, describePosition } from "../src/mgrs.js";
+import { enqueueOrder } from "../src/order_queue.js";
+import { isAliveUnit, unitPersonnel } from "../src/victory.js";
+import { offsetMeters, describePosition, distanceMeters } from "../src/mgrs.js";
 import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
 import params from "../data/vehicle_fire_casualty_params.json" with { type: "json" };
 
@@ -170,4 +172,237 @@ test("vehicle fire spares infantry dismounted by a defend order", () => {
     assert.equal(burned, false, s.billetId + " was dismounted and must not be burned");
     assert.notEqual(s.deathCause, "vehicle_fire", s.billetId + " was dismounted and must not die in the vehicle fire");
   }
+});
+
+test("a hold order dismounts infantry and leaves the crew mounted", () => {
+  for (const order of [{ type: "hold" }, "hold"]) {
+    const st = mountState();
+    const marched = TE.setUnitRoute(st, "z1", [offsetMeters(ANCHOR, 80, 0)]);
+    assert.equal(marched.ok, true, marched.error);
+    const res = TE.setUnitOrder(st, "z1", order);
+    assert.equal(res.ok, true, res.error);
+    for (const s of st.units[0].soldiers) {
+      if (CREW.has(s.billetId)) assert.equal(s.mounted, true, s.billetId + " stays mounted");
+      else assert.equal(s.dismounted, true, s.billetId + " dismounts on hold");
+    }
+  }
+
+  const st = mountState();
+  st.units[0].holdFire = true;
+  st.units[1].holdFire = true;
+  const q = enqueueOrder(st.orderQueue, { unitId: "z1", order: { type: "hold" }, executeTurn: st.turn, planned: true }, { state: st });
+  assert.equal(q.ok, true, JSON.stringify(q));
+  TE.resolveTurn(st);
+  for (const s of st.units[0].soldiers) {
+    if (CREW.has(s.billetId)) assert.equal(s.mounted, true, s.billetId + " stays mounted");
+    else assert.equal(s.dismounted, true, s.billetId + " dismounts on queued hold");
+  }
+});
+
+const UNUSABLE_VEHICLES = [
+  ["damageState destroyed", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80 }); u.damageState.destroyed = true; }],
+  ["damageState burning", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80, fire: { active: true, intensity: 40 } }); }],
+  ["vehicle damageState destroyed", (u) => { u.vehicle = { profileId: "btr80", damageState: { destroyed: true } }; }],
+  ["vehicle damageState burning", (u) => { u.vehicle = { profileId: "btr80", damageState: { fire: { active: true, intensity: 40 } } }; }],
+  ["unit destroyed", (u) => { u.destroyed = true; }],
+  ["vehicle destroyed", (u) => { u.vehicle = { profileId: "btr80", destroyed: true }; }],
+  ["unit integrity", (u) => { u.integrity = 0; }],
+  ["vehicle integrity", (u) => { u.vehicle = { profileId: "btr80", integrity: 0 }; }],
+  ["damageState integrity", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80 }); u.damageState.integrity = -1; }],
+  ["hull destroyed", (u) => { u.damageState = createVehicleDamageState({ hullHp: 0 }); }],
+];
+
+test("soldiers do not remount a destroyed or burning vehicle", () => {
+  for (const [label, disable] of UNUSABLE_VEHICLES) {
+    for (const kind of ["mount", "route"]) {
+      const st = mountState();
+      const u = st.units[0];
+      TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+      disable(u);
+      const res = kind === "mount"
+        ? TE.setUnitOrder(st, "z1", { type: "mount" })
+        : TE.setUnitRoute(st, "z1", [offsetMeters(ANCHOR, 1500, 0)]);
+      if (label === "unit destroyed") {
+        assert.equal(res.ok, false, "unit.destroyed without vehicle loss is a destroyed unit");
+        continue;
+      }
+      assert.equal(res.ok, true, label + ": " + res.error);
+      for (const s of u.soldiers) {
+        assert.notEqual(s.mounted, true, label + " / " + kind + ": " + s.billetId + " remounted");
+        assert.equal(s.dismounted, true, label + " / " + kind + ": " + s.billetId + " must stay dismounted");
+      }
+    }
+  }
+});
+
+test("dismounted infantry marches on foot when its vehicle is unusable", () => {
+  const dest = offsetMeters(ANCHOR, 3000, 0);
+  const run = (setup, afterRoute = false) => {
+    const st = mountState();
+    const u = st.units[0];
+    u.holdFire = true;
+    u.haltOnContact = false;
+    st.units[1].holdFire = true;
+    st.useTerrainDem = false;
+    TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+    u.tacticalAction = null;
+    if (!afterRoute) setup(u);
+    const res = TE.setUnitRoute(st, "z1", [dest]);
+    assert.equal(res.ok, true, res.error);
+    if (afterRoute) setup(u);
+    TE.resolveTurn(st);
+    return { moved: distanceMeters(ANCHOR, u.position), lastMove: u.lastMove, u };
+  };
+
+  const riding = run(() => {});
+  const foot = run((u) => {
+    delete u.vehicleProfileId;
+    for (const s of u.soldiers) { delete s.mounted; delete s.dismounted; delete s.inVehicle; }
+  });
+  assert.ok(foot.moved > 0, "infantry reference moves");
+  assert.ok(riding.moved > foot.moved, "vehicle is faster than infantry: " + riding.moved + " vs " + foot.moved);
+
+  const cases = [
+    ["vehicle destroyed", (u) => { u.vehicle = { profileId: "btr80", destroyed: true }; }],
+    ["unit destroyed", (u) => { u.destroyed = true; u.damageState = { ...createVehicleDamageState({ hullHp: 80 }), destroyed: true }; }],
+    ["burning", (u) => { u.damageState = createVehicleDamageState({ hullHp: 80, fire: { active: true, intensity: 40 } }); }],
+  ];
+  for (const [label, setup] of cases) {
+    for (const afterRoute of [false, true]) {
+      const r = run(setup, afterRoute);
+      const name = label + (afterRoute ? " (route planned before damage)" : " (route planned after damage)");
+      assert.ok(r.moved > 0, name + " must still move");
+      assert.ok(Math.abs(r.moved - foot.moved) <= 2, name + ": moved " + r.moved + " m, infantry " + foot.moved + " m, vehicle " + riding.moved + " m");
+      assert.equal(r.lastMove?.fuelL ?? 0, 0, name + " uses no fuel");
+      for (const s of r.u.soldiers) {
+        if (dead(s)) continue;
+        assert.equal(s.dismounted, true, name + ": " + s.billetId + " walks dismounted");
+      }
+    }
+  }
+});
+
+function living(u) {
+  return (u.soldiers || []).filter((s) => s && !dead(s));
+}
+
+test("a destroyed vehicle leaves the squad alive, dismounted, and orderable", () => {
+  const st = mountState();
+  const u = st.units[0];
+  u.holdFire = true;
+  st.units[1].holdFire = true;
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 0 });
+  ds.destroyed = true;
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", damageState: ds, destroyed: true };
+  u.destroyed = true;
+  u.integrity = 0;
+  TE.resolveTurn(st);
+  assert.notEqual(u.destroyed, true, "vehicle loss must not leave the squad destroyed");
+  assert.equal(u.vehicleLost, true);
+  assert.ok(living(u).length > 0);
+  for (const s of living(u)) {
+    assert.equal(s.dismounted, true, s.billetId + " is dismounted");
+    assert.notEqual(s.mounted, true);
+  }
+  const order = TE.setUnitOrder(st, "z1", { tacticalAction: "defend" });
+  assert.equal(order.ok, true, order.error);
+  const dest = offsetMeters(ANCHOR, 120, 0);
+  const route = TE.setUnitRoute(st, "z1", [dest]);
+  assert.equal(route.ok, true, route.error);
+});
+
+test("a burning vehicle clears mounted flags immediately", () => {
+  const st = mountState();
+  const u = st.units[0];
+  for (const s of u.soldiers) {
+    s.mounted = true;
+    s.dismounted = false;
+    s.inVehicle = true;
+  }
+  u.holdFire = true;
+  st.units[1].holdFire = true;
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 80, fire: { active: true, intensity: 40 } });
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", damageState: ds };
+  TE.resolveTurn(st);
+  for (const s of living(u)) {
+    assert.equal(s.dismounted, true, s.billetId + " must be dismounted while the vehicle burns");
+    assert.notEqual(s.mounted, true);
+    assert.notEqual(s.inVehicle, true);
+  }
+});
+
+test("near-zero hull with living soldiers stays a valid target and shooter", () => {
+  const st = mountState();
+  const target = st.units[0];
+  const shooter = st.units[1];
+  target.holdFire = true;
+  shooter.holdFire = false;
+  shooter.fireTargetId = target.id;
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 0.05 });
+  ds.destroyed = false;
+  target.damageState = ds;
+  target.vehicle = { name: "БТР", profileId: "btr80", damageState: ds };
+  target.integrity = 0;
+  target.destroyed = false;
+  const before = living(target).length;
+  assert.ok(before > 0);
+  shooter.position = { ...offsetMeters(ANCHOR, 80, 0) };
+  for (const s of shooter.soldiers) s.position = { ...shooter.position };
+  const rep = TE.resolveTurn(st);
+  const refusals = (rep.phases || []).flatMap((p) => p.results?.fireRefusals || []);
+  assert.equal(refusals.some((r) => r.reason === "target_ineffective" || r.reason === "shooter_ineffective"), false, JSON.stringify(refusals));
+  const engagements = (rep.phases || []).flatMap((p) => p.results?.engagements || []);
+  const fired = engagements.some((e) => e.attackerId === "r1" || e.targetId === "z1" || e.attackerId === "z1");
+  assert.ok(fired || living(target).length < before || (target.suppression ?? 0) > 0, "near-zero hull squad must still be engaged");
+});
+
+test("enemy BDA of a vehicle kill keeps the squad targetable while soldiers are alive", () => {
+  const st = mountState();
+  const u = st.units[0];
+  u.holdFire = true;
+  st.units[1].holdFire = true;
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 0 });
+  ds.destroyed = true;
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", destroyed: true, damageState: ds };
+  u.destroyed = true;
+  TE.resolveTurn(st);
+  st.sideIntel = st.sideIntel || {};
+  st.sideIntel.rf = [{ kind: "bda", targetId: "z1", targetDestroyed: false, vehicleDestroyed: true, turn: st.turn }];
+  st.intel = st.intel || { contacts: {} };
+  st.intel.contacts = st.intel.contacts || {};
+  st.intel.contacts.rf = {
+    z1: { contactId: "z1", targetId: "z1", level: "identified", estimatedPosition: { ...u.position }, reportedAliveCount: living(u).length },
+  };
+  assert.ok(living(u).length > 0);
+  assert.notEqual(u.destroyed, true);
+  const enemy = st.units[1];
+  enemy.position = { ...offsetMeters(u.position, 80, 0) };
+  for (const s of enemy.soldiers) s.position = { ...enemy.position };
+  enemy.holdFire = false;
+  enemy.fireTargetId = "z1";
+  const rep = TE.resolveTurn(st);
+  const refusals = (rep.phases || []).flatMap((p) => p.results?.fireRefusals || []);
+  assert.equal(refusals.some((r) => r.targetId === "z1" && (r.reason === "target_ineffective" || r.reason === "target_destroyed")), false, JSON.stringify(refusals));
+  const engagements = (rep.phases || []).flatMap((p) => p.results?.engagements || []);
+  assert.ok(engagements.some((e) => e.targetId === "z1" || e.attackerId === "r1"), "squad with living soldiers remains a valid target: " + JSON.stringify(engagements));
+});
+
+test("victory counts surviving infantry after the vehicle is destroyed", () => {
+  const st = mountState();
+  const u = st.units[0];
+  u.holdFire = true;
+  st.units[1].holdFire = true;
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 0 });
+  ds.destroyed = true;
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", destroyed: true, damageState: ds };
+  u.destroyed = true;
+  u.integrity = 0;
+  TE.resolveTurn(st);
+  assert.equal(isAliveUnit(u), true);
+  assert.ok(unitPersonnel(u) > 0);
+  assert.equal(unitPersonnel(u), living(u).length);
 });

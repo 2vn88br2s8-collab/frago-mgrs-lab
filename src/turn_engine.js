@@ -314,11 +314,29 @@ function aiSidesForState(state) {
   return [pSide === "zsu" ? "rf" : "zsu"];
 }
 
+/**
+ * Живость подразделения — по бойцам и явному флагу гибели подразделения,
+ * а не по прочности корпуса. Потеря машины (damageState.destroyed, vehicle.destroyed,
+ * unit.vehicleLost, integrity корпуса, в том числе 0 после округления hullHp)
+ * сама по себе не делает подразделение мёртвым.
+ *
+ * Чисто машинное подразделение (экипаж без спешиваемого десанта: все бойцы —
+ * должности экипажа) небоеспособно, когда машина потеряна, даже если экипаж жив
+ * и покинул машину: выжившие остаются бойцами, но это уже не танк.
+ * Подразделение с десантом остаётся живой спешенной пехотой, пока есть живые бойцы.
+ */
 function unitAlive(unit) {
-  if (!unit || unit.destroyed === true || unit.alive === false) return false;
-  if (unit.damageState?.destroyed === true || (typeof unit.integrity === "number" && unit.integrity <= 0)) return false;
+  if (!unit) return false;
   const soldiers = Array.isArray(unit.soldiers) ? unit.soldiers : null;
-  if (soldiers && soldiers.length) return soldiers.some((s) => !soldierDead(s));
+  const living = soldiers && soldiers.length ? soldiers.filter((s) => s && !soldierDead(s)) : null;
+  if (living && living.length === 0) return false;
+  const vehicleLost = vehicleLostState(unit);
+  if (unit.destroyed === true || unit.alive === false) {
+    // Флаг мог быть записан синхронизацией повреждений машины, а не гибелью подразделения.
+    if (!(vehicleLost && living && living.length && !pureVehicleUnit(unit))) return false;
+  }
+  if (vehicleLost && pureVehicleUnit(unit)) return false;
+  if (living) return living.length > 0;
   return true;
 }
 
@@ -1238,6 +1256,8 @@ export function setUnitOrder(state, unitId, order, options = {}) {
   const commsBlock = checkOrderComms(state, g.unit, order, options);
   if (commsBlock) return commsBlock;
   const o = normalizeOrder(order);
+  // Строковый приказ "hold" нормализуется в { halt: true }; сохраняем сам приказ для спешивания.
+  if (o && order === "hold") o.type = "hold";
   if (!o) return { ok: false, unitId, error: "Неизвестный приказ: " + JSON.stringify(order) };
   if (o.maneuverMode !== undefined && o.maneuverMode !== null && !MANEUVER_MODES[o.maneuverMode]) {
     return { ok: false, unitId, error: "Неизвестный режим манёвра: " + o.maneuverMode };
@@ -1330,7 +1350,11 @@ function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = nul
   const legs = [];
   let cur = startPos ? (posOf(startPos) ?? unit.position) : unit.position;
   for (const wp of waypointPositions) {
-    const plan = planManeuverRoute({ ...unit, position: cur }, wp, mode, env);
+    const foot = vehicleUnusableForMount(unit);
+    const plan = foot
+      ? planManeuverRoute({ ...unit, position: cur, mobilityClass: "infantry" }, wp, mode, { ...env, profileId: "soldier", mobilityClass: "infantry" })
+      : planManeuverRoute({ ...unit, position: cur }, wp, mode, env);
+    if (foot) plan.footBecauseVehicleUnusable = true;
     if (!plan.found || !plan.points?.length) return { found: false, reason: plan.reason ?? "маршрут не найден" };
     legs.push(plan);
     cur = wp;
@@ -2190,21 +2214,91 @@ function setSoldierMountedFlag(s, mounted) {
   s.inVehicle = mounted;
 }
 
+function vehicleLostState(u) {
+  if (!u) return false;
+  if (u.vehicleLost === true) return true;
+  const v = u.vehicle && u.vehicle !== u ? u.vehicle : null;
+  if (v && v.destroyed === true) return true;
+  for (const ds of [u.damageState, v?.damageState]) {
+    if (ds && typeof ds === "object" && (ds.destroyed === true || (typeof ds.hullHp === "number" && ds.hullHp <= 0))) return true;
+  }
+  return false;
+}
+
+function pureVehicleUnit(u) {
+  const soldiers = (u?.soldiers || []).filter(Boolean);
+  if (!soldiers.length) return Boolean(vehicleProfileOf(u) || (u?.vehicle && u.vehicle !== u));
+  return soldiers.every((s) => isVehicleCrewSoldier(s));
+}
+
+function dismountLivingSoldiers(u) {
+  for (const s of u.soldiers || []) {
+    if (!s || soldierDead(s)) continue;
+    if (s.dismounted === true && s.mounted === false && s.inVehicle === false) continue;
+    setSoldierMountedFlag(s, false);
+  }
+}
+
+/**
+ * Потеря или пожар машины: состояние машины отдельно, бойцы спешены.
+ * Для отделения с десантом снимаются флаги unit.destroyed / combat.destroyed / alive=false,
+ * если они выставлены из-за машины, а живые бойцы есть.
+ */
+function reconcileVehicleLoss(state) {
+  for (const u of state.units || []) {
+    if (!u) continue;
+    const lost = vehicleLostState(u);
+    const burning = [u.damageState, u.vehicle && u.vehicle !== u ? u.vehicle.damageState : null]
+      .some((ds) => ds && ds.fire?.active === true);
+    if (!lost && !burning) continue;
+    if (lost) u.vehicleLost = true;
+    // До шага пожара бойцы ещё внутри: спешивание после броска на выход, иначе пожар никого не заденет.
+    if (!burning) dismountLivingSoldiers(u);
+    if (!lost) continue;
+    const living = (u.soldiers || []).some((s) => s && !soldierDead(s));
+    if (!living || pureVehicleUnit(u)) continue;
+    if (u.destroyed === true) u.destroyed = false;
+    if (u.alive === false) u.alive = true;
+    if (u.combat && typeof u.combat === "object" && u.combat.destroyed === true) u.combat.destroyed = false;
+  }
+}
+
+function vehicleUnusableForMount(u) {
+  if (!u || !unitHasVehicleForMount(u)) return false;
+  const v = u.vehicle && u.vehicle !== u ? u.vehicle : null;
+  for (const o of [u, v]) {
+    if (!o) continue;
+    if (o.destroyed === true) return true;
+    if (typeof o.integrity === "number" && o.integrity <= 0) return true;
+    const ds = o.damageState;
+    if (ds && typeof ds === "object") {
+      if (ds.destroyed === true || ds.fire?.active === true) return true;
+      if (typeof ds.integrity === "number" && ds.integrity <= 0) return true;
+      if (typeof ds.hullHp === "number" && ds.hullHp <= 0) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * dismount: пехота спешивается, экипаж остаётся в машине.
  * mount: все живые бойцы подразделения на технике считаются в машине.
+ * В уничтоженную или горящую машину никто не садится.
  */
 function applyMountIntent(u, intent) {
   if (!u || !unitHasVehicleForMount(u)) return;
+  const unusable = vehicleUnusableForMount(u);
   for (const s of u.soldiers || []) {
     if (!s || soldierDead(s)) continue;
-    if (intent === "dismount") setSoldierMountedFlag(s, isVehicleCrewSoldier(s));
+    if (unusable) {
+      if (intent === "mount" || intent === "dismount") setSoldierMountedFlag(s, false);
+    } else if (intent === "dismount") setSoldierMountedFlag(s, isVehicleCrewSoldier(s));
     else if (intent === "mount") setSoldierMountedFlag(s, true);
   }
   u.mountIntent = intent;
 }
 
-const DISMOUNT_ACTIONS = new Set(["defend", "assault", "attack", "ambush", "block", "dig_in", "attack_by_fire", "support_by_fire", "suppress"]);
+const DISMOUNT_ACTIONS = new Set(["hold", "defend", "assault", "attack", "ambush", "block", "dig_in", "attack_by_fire", "support_by_fire", "suppress"]);
 
 function mountIntentOf(u, payload = null) {
   const p = payload && typeof payload === "object" ? payload : null;
@@ -2226,7 +2320,15 @@ function mountIntentOf(u, payload = null) {
 
 function syncMountIntent(u, payload = null) {
   const intent = mountIntentOf(u, payload);
-  if (!intent || u.mountIntent === intent) return;
+  if (!intent) return;
+  if (u.mountIntent === intent) {
+    // Предыдущий приказ мог посадить бойцов до пожара или уничтожения машины.
+    if (intent === "mount" && vehicleUnusableForMount(u)
+        && (u.soldiers || []).some((s) => s && !soldierDead(s) && soldierMountedInVehicle(s, u))) {
+      applyMountIntent(u, intent);
+    }
+    return;
+  }
   applyMountIntent(u, intent);
 }
 
@@ -2381,7 +2483,7 @@ function stepVehicleFires(state, sink) {
       }
     });
     if (destroyed) {
-      u.destroyed = true;
+      u.vehicleLost = true;
       if (u.vehicle && u.vehicle !== u) u.vehicle.destroyed = true;
       addLog(state, "combat", { unitId: u.id, side: u.side, category: "пожар техники", text: "«" + label + "»: машина уничтожена пожаром." }, sink);
     }
@@ -3353,12 +3455,23 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       u.route.waypointsReached = 0;
     }
     if (u.route.maneuverMode !== u.maneuverMode) replanRemaining(state, u);
+    const vehicleUnusable = vehicleUnusableForMount(u);
+    if (vehicleUnusable) {
+      syncMountIntent(u);
+      if ((u.soldiers || []).some((s) => s && !soldierDead(s) && soldierMountedInVehicle(s, u))) {
+        applyMountIntent(u, u.mountIntent ?? "mount");
+      }
+    }
+    const routeIsFoot = u.route.maneuverRoute?.footBecauseVehicleUnusable === true;
+    if (vehicleUnusable !== routeIsFoot && (vehicleUnusable || routeIsFoot)) {
+      replanRemaining(state, u);
+    }
     if (u.haltedBySop) {
       recomputeEta(state, u);
       out.push({ unitId: u.id, movedM: 0, halted: u.haltedBySop });
       continue;
     }
-    const vehMoveMod = (u.damageState || u.vehicle?.damageState) ? getVehicleComponentModifiers(u) : null;
+    const vehMoveMod = !vehicleUnusable && (u.damageState || u.vehicle?.damageState) ? getVehicleComponentModifiers(u) : null;
     if (vehMoveMod && !vehMoveMod.canMove) {
       recomputeEta(state, u);
       out.push({ unitId: u.id, movedM: 0, halted: "обездвижена (повреждение ходовой/двигателя)" });
@@ -4138,8 +4251,21 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
 
   for (const p of plans) {
     const key = pairKey(p.u.id, p.target.id);
-    if (engagedPairs.has(key)) continue;
-    if (!unitAlive(p.u) || !unitAlive(p.target)) continue;
+    if (engagedPairs.has(key)) {
+      const reasonRu = (p.u.name ?? p.u.id) + ": повторное огневое взаимодействие с " + (p.target.name ?? p.target.id) + " в этом ходу пропущено";
+      fireRefusals.push({ unitId: p.u.id, targetId: p.target.id, reason: "already_engaged", reasonRu });
+      addLog(state, "combat", { unitId: p.u.id, side: p.u.side, category: "огонь", text: reasonRu + ".", details: { targetId: p.target.id } }, sink);
+      continue;
+    }
+    if (!unitAlive(p.u) || !unitAlive(p.target)) {
+      const shooterDead = !unitAlive(p.u);
+      const reasonRu = shooterDead
+        ? (p.u.name ?? p.u.id) + ": огонь не открыт — подразделение небоеспособно"
+        : (p.u.name ?? p.u.id) + ": огонь по " + (p.target.name ?? p.target.id) + " не открыт — цель небоеспособна";
+      fireRefusals.push({ unitId: p.u.id, targetId: p.target.id, reason: shooterDead ? "shooter_ineffective" : "target_ineffective", reasonRu });
+      addLog(state, "combat", { unitId: p.u.id, side: p.u.side, category: "огонь", text: reasonRu + ".", details: { targetId: p.target.id } }, sink);
+      continue;
+    }
     engagedPairs.add(key);
     const fireIntensity = p.u.fireIntensity || p.u.order?.fireIntensity || "normal";
     const useOoda = oodaRequestedFor(state, options, p.u, p.target);
@@ -4183,6 +4309,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     } else {
       res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
     }
+    reconcileVehicleLoss(state);
     underFire.add(p.target.id);
     const ret = res.returnFire;
     if (ret && (ret.shots?.length ?? 0) > 0) underFire.add(p.u.id);
@@ -4218,6 +4345,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
           turn: state.turn,
           targetAliveCount: aliveAfter,
           targetDestroyed: !unitAlive(tgtU),
+          vehicleDestroyed: vehicleLostState(tgtU),
           hitObserved,
         });
       }
@@ -4302,6 +4430,13 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   }
   breakEmconAfterCombat(state, sink);
   const vehicleFires = stepVehicleFires(state, sink);
+  reconcileVehicleLoss(state);
+  for (const u of state.units || []) {
+    if (!u) continue;
+    const burning = [u.damageState, u.vehicle && u.vehicle !== u ? u.vehicle.damageState : null]
+      .some((ds) => ds && ds.fire?.active === true);
+    if (burning || vehicleLostState(u)) dismountLivingSoldiers(u);
+  }
   return { engagements, fireSupport, suppressionDecay: decay, roeHolds, fireRefusals, vehicleFires };
 }
 
@@ -4719,6 +4854,7 @@ export function resolveTurn(state, options = {}) {
   if (!Number.isFinite(state.simTimeMin)) state.simTimeMin = 0;
   ensureWaveBCState(state);
   relinkLoadedState(state);
+  reconcileVehicleLoss(state);
   trimLiveLog(state);
   for (const u of state.units) ensureFormation(u);
 
@@ -5018,6 +5154,11 @@ function inspectUnitShootersReadOnly(unit) {
     if (arm?.coax && commander) shooters.push({ soldier: commander, weaponId: arm.coax, vehicle: true, role: "coax", destroyed, weaponDisabled: false, noCrew: false });
     if (!arm?.main && !arm?.coax) {
       for (const s of soldiers) for (const w of soldierWeaponsReadOnly(s)) shooters.push({ soldier: s, weaponId: w, vehicle: false });
+    } else if (destroyed) {
+      for (const s of soldiers) {
+        if (!s || s.dismounted !== true) continue;
+        for (const w of soldierWeaponsReadOnly(s)) shooters.push({ soldier: s, weaponId: w, vehicle: false });
+      }
     }
   } else {
     for (const s of soldiers) for (const w of soldierWeaponsReadOnly(s)) shooters.push({ soldier: s, weaponId: w, vehicle: false });
