@@ -22,6 +22,7 @@ import {
 import { createDefaultSandboxSetup, applySandboxScenarioToState } from "../src/quick_battle.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
 import { createGameState, resolveTurn } from "../src/turn_engine.js";
+import { planAiTurn, viewFor as aiViewFor } from "../src/ai_commander.js";
 import TRACKER_PARAMS from "../data/sensor_fusion_params.json" with { type: "json" };
 
 const P1 = { lat: 50.60, lon: 30.18 };
@@ -118,9 +119,15 @@ test("4. Компактный intelView без дублирования масс
     vehicle: { profileId: "btr80", type: "БТР-80", heavyCache: "y".repeat(50000) },
     soldiers: [{ id: "s1", alive: true, weaponId: "ak74", loadout: { primaryWeaponId: "ak74", gear: "z".repeat(20000) } }],
   };
+  bigUnit.detectedEnemyIds = ["rf-hidden-999", "rf-detected-only"];
   const hiddenEnemy = { id: "rf-hidden-999", side: "rf", name: "Скрытая цель", position: { lat: 50.68, lon: 30.30 }, type: "t72b" };
-  updateFogOfWar({ intel, units: [bigUnit, hiddenEnemy] }, 1, {});
-  const view = buildIntelViewForSide({ intel, units: [bigUnit, hiddenEnemy], turn: 1 }, "zsu", { turn: 1 });
+  const detEnemy = { id: "rf-detected-only", side: "rf", name: "Неопознанная цель", position: { lat: 50.602, lon: 30.202 }, type: "btr82a" };
+  updateFogOfWar({ intel, units: [bigUnit, hiddenEnemy, detEnemy] }, 1, {});
+  // Принудительно понижаем контакт detEnemy до уровня detected, чтобы проверить Known vs Actual в ownUnits[].detectedEnemyIds
+  if (intel.contacts.zsu["rf-detected-only"]) {
+    intel.contacts.zsu["rf-detected-only"].level = "detected";
+  }
+  const view = buildIntelViewForSide({ intel, units: [bigUnit, hiddenEnemy, detEnemy], turn: 1 }, "zsu", { turn: 1 });
 
   // Алиасы доступны в рантайме
   assert.equal(view.friendlyUnits, view.ownUnits);
@@ -133,8 +140,13 @@ test("4. Компактный intelView без дублирования масс
   assert.ok(!js.includes('"friendlyUnits"'), "friendlyUnits не должен дублироваться в JSON");
   assert.ok(!js.includes('"enemies"'), "enemies не должен дублироваться в JSON");
   assert.ok(!js.includes('"contacts"'), "contacts не должен дублироваться в JSON");
-  assert.ok(!js.includes('"detectedEnemies"'), "detectedEnemies не должен дублироваться в JSON");
-  assert.ok(!js.includes("rf-hidden-999"), "скрытый противник не должен утекать");
+  assert.ok(js.includes('"detectedEnemies"'), "компактный detectedEnemies должен переживать JSON-сериализацию для ИИ");
+  assert.ok(!js.includes("rf-hidden-999"), "скрытый противник не должен утекать ни в enemyContacts, ни в ownUnits[].detectedEnemyIds");
+  assert.ok(!js.includes("rf-detected-only"), "Actual ID неопознанного (detected) контакта не должен утекать в ownUnits[].detectedEnemyIds");
+  const detContact = view.enemyContacts.find((c) => c.contactLevel === "detected");
+  if (detContact) {
+    assert.deepEqual(view.ownUnits[0].detectedEnemyIds, [detContact.contactId], "ownUnits[].detectedEnemyIds должен содержать обезличенный contactId");
+  }
   assert.ok(!js.includes("heavyCache") && !js.includes("damageState"), "тяжёлые внутренние поля не должны попадать в intelView");
   assert.ok(js.length < 4000, "размер проекции должен быть компактным: " + js.length);
 
@@ -198,5 +210,39 @@ test("6. Гигиена: без Math.random, DOM и запрещённой аб�
     if (rel.startsWith("src/")) {
       assert.equal(/\b(document|window)\./.test(txt), false, rel + " без DOM");
     }
+  }
+});
+
+test("7. Дегидратация intelView (JSON round-trip и { ...view }): planAiTurn видит столько же врагов, что и по живому view (Полигон T1 = 48)", () => {
+  const setup = createDefaultSandboxSetup();
+  setup.sides.zsu.control = "ai";
+  setup.sides.rf.control = "ai";
+  const sc = buildSandboxScenarioWithPersonnel(setup);
+  const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  applySandboxScenarioToState(gs, sc);
+  resolveTurn(gs, { returnFire: true });
+
+  const live = gs.intelViews.zsu;
+  const jsonCopy = JSON.parse(JSON.stringify(live));
+  const spreadCopy = { ...live };
+
+  const liveCount = aiViewFor(gs, "zsu", { view: live }).detectedEnemies.length;
+  const jsonCount = aiViewFor(gs, "zsu", { view: jsonCopy }).detectedEnemies.length;
+  const spreadCount = aiViewFor(gs, "zsu", { view: spreadCopy }).detectedEnemies.length;
+  assert.equal(liveCount, 48, "ожидается 48 обнаруженных врагов у ЗСУ на Полигоне T1");
+  assert.equal(jsonCount, liveCount, "JSON.parse(JSON.stringify(view)) должен сохранять все контакты для ИИ");
+  assert.equal(spreadCount, liveCount, "{ ...view } должен сохранять все контакты для ИИ");
+
+  const planLive = planAiTurn(gs, "zsu", { view: live });
+  const planJson = planAiTurn(gs, "zsu", { view: jsonCopy });
+  const planSpread = planAiTurn(gs, "zsu", { view: spreadCopy });
+  assert.equal(planJson.viewSummary.detectedEnemyCount, planLive.viewSummary.detectedEnemyCount);
+  assert.equal(planSpread.viewSummary.detectedEnemyCount, planLive.viewSummary.detectedEnemyCount);
+  assert.equal(planJson.orders.length, planLive.orders.length);
+  assert.equal(planSpread.orders.length, planLive.orders.length);
+
+  // Проверка отсутствия поля soldiers в компактном detectedEnemies
+  for (const e of jsonCopy.detectedEnemies) {
+    assert.equal("soldiers" in e, false, "detectedEnemies не должен дублировать массив soldiers");
   }
 });

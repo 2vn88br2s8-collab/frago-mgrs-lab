@@ -1129,7 +1129,7 @@ function compactSoldier(s) {
   return out;
 }
 
-function ownUnitProjection(u) {
+function ownUnitProjection(u, knownIdByTargetId = null) {
   const out = {
     id: u.id,
     side: u.side,
@@ -1194,7 +1194,20 @@ function ownUnitProjection(u) {
     if (typeof u.soldierCount === "number") out.soldierCount = u.soldierCount;
     if (typeof u.aliveCount === "number") out.aliveCount = u.aliveCount;
   }
-  if (Array.isArray(u.detectedEnemyIds)) out.detectedEnemyIds = u.detectedEnemyIds.slice();
+  if (Array.isArray(u.detectedEnemyIds)) {
+    const mapped = [];
+    const seen = new Set();
+    if (knownIdByTargetId && knownIdByTargetId.size > 0) {
+      for (let i = 0; i < u.detectedEnemyIds.length; i++) {
+        const kid = knownIdByTargetId.get(u.detectedEnemyIds[i]);
+        if (kid !== undefined && !seen.has(kid)) {
+          seen.add(kid);
+          mapped.push(kid);
+        }
+      }
+    }
+    out.detectedEnemyIds = mapped;
+  }
   if (Array.isArray(u.optics)) out.optics = u.optics.slice();
   if (u.optic !== undefined) out.optic = u.optic;
   if (u.route && Array.isArray(u.route.waypoints)) {
@@ -1252,6 +1265,14 @@ function contactProjection(c) {
  * Восстанавливает неперечисляемые геттеры-алиасы совместимости (friendlyUnits, enemies, contacts, detectedEnemies)
  * после загрузки intelView из JSON, не дублируя массивы при сериализации.
  */
+function compactDetectedEnemyProjection(cp) {
+  // Компактная проекция подтверждённого контакта для ИИ-командира и JSON-переносимости:
+  // сохраняет все поля контакта, кроме тяжёлого массива soldiers (он остаётся в enemyContacts).
+  const out = { ...cp };
+  if ("soldiers" in out) delete out.soldiers;
+  return out;
+}
+
 export function hydrateIntelView(view) {
   if (!view || typeof view !== "object") return view;
   const defineAlias = (prop, getter) => {
@@ -1267,41 +1288,62 @@ export function hydrateIntelView(view) {
   defineAlias("friendlyUnits", function () { return this.ownUnits; });
   defineAlias("enemies", function () { return this.enemyContacts; });
   defineAlias("contacts", function () { return this.enemyContacts; });
-  defineAlias("detectedEnemies", function () {
-    const list = Array.isArray(this.enemyContacts) ? this.enemyContacts : [];
-    return list.filter((c) => c && (c.contactLevel === "detected" || c.contactLevel === "identified"));
-  });
+  if (!Array.isArray(view.detectedEnemies)) {
+    defineAlias("detectedEnemies", function () {
+      const list = Array.isArray(this.enemyContacts) ? this.enemyContacts : [];
+      return list
+        .filter((c) => c && (c.contactLevel === "detected" || c.contactLevel === "identified"))
+        .map(compactDetectedEnemyProjection);
+    });
+  }
   return view;
 }
 
 /**
  * Честная проекция обстановки для стороны side: свои — компактная проекция, противник — только по уровню контакта.
- * Совместима с представлением для ИИ-командира (поля side, turn, ownUnits/friendlyUnits, enemyContacts/enemies/contacts)
- * и с рендером карты. Алиасы friendlyUnits/enemies/contacts/detectedEnemies неперечисляемы и не дублируются в JSON.
+ * Совместима с представлением для ИИ-командира (поля side, turn, ownUnits/friendlyUnits, enemyContacts/enemies/contacts/detectedEnemies)
+ * и с рендером карты. Перечисляемое поле detectedEnemies в компактном виде (без дублирования soldiers) переживает
+ * JSON.parse(JSON.stringify(view)) и { ...view }; алиасы friendlyUnits/enemies/contacts неперечисляемы и не дублируются в JSON.
  */
 export function buildIntelViewForSide(state, side, env = {}) {
   const intel = intelOf(state);
   const s = normalizeSide(side);
   const units = unitsOf(state, env);
-  const own = units.filter((u) => u && normalizeSideSafe(u.side) === s).map(ownUnitProjection);
-  const contacts = Object.values(intel?.contacts?.[s] ?? {})
+  const activeRaw = Object.values(intel?.contacts?.[s] ?? {})
     .filter((c) => c && c.level !== "none" && !c.expired)
-    .sort((a, b) => String(a.contactId).localeCompare(String(b.contactId)))
-    .map(contactProjection);
+    .sort((a, b) => String(a.contactId).localeCompare(String(b.contactId)));
+  const knownIdByTargetId = new Map();
+  for (let i = 0; i < activeRaw.length; i++) {
+    const c = activeRaw[i];
+    if (c.level === "identified" && c.targetId != null) knownIdByTargetId.set(c.targetId, c.targetId);
+    else if (c.level === "detected" && c.targetId != null) knownIdByTargetId.set(c.targetId, c.contactId);
+  }
+  const own = units
+    .filter((u) => u && normalizeSideSafe(u.side) === s)
+    .map((u) => ownUnitProjection(u, knownIdByTargetId));
+  const contacts = activeRaw.map(contactProjection);
+  const detectedEnemies = [];
   const zones = (intel?.zones ?? []).filter((z) => z.side === s).map(clone);
   const log = (intel?.logEntries ?? []).filter((l) => l.side === s).map(clone);
   let suspected = 0; let detected = 0; let identified = 0;
   for (let i = 0; i < contacts.length; i++) {
-    const lvl = contacts[i].contactLevel;
+    const cp = contacts[i];
+    const lvl = cp.contactLevel;
     if (lvl === "suspected") suspected++;
-    else if (lvl === "detected") detected++;
-    else if (lvl === "identified") identified++;
+    else if (lvl === "detected") {
+      detected++;
+      detectedEnemies.push(compactDetectedEnemyProjection(cp));
+    } else if (lvl === "identified") {
+      identified++;
+      detectedEnemies.push(compactDetectedEnemyProjection(cp));
+    }
   }
   const view = {
     side: s,
     turn: env.turn ?? state?.turn ?? intel?.turn ?? 0,
     ownUnits: own,
     enemyContacts: contacts,
+    detectedEnemies,
     istarZones: zones,
     logEntries: log,
     summary: {
