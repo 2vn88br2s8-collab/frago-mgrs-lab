@@ -361,8 +361,41 @@ export function computeLineOfSight(spec = {}) {
   let minClearTop = Infinity;
   let anySoft = false;
 
+  const isFlatOrLinearTerrain = (
+    terrain === undefined ||
+    terrain === null ||
+    typeof terrain === "number" ||
+    (typeof terrain === "object" && !Array.isArray(terrain) && typeof terrain.elevationM === "number" && !terrain.elevationAt && !terrain.samples)
+  );
+  const fastLinear = !hasSegs && !terrainSamples && !curv && isFlatOrLinearTerrain;
   const fastUniform = !hasSegs && !terrainSamples;
-  if (fastUniform) {
+  if (fastLinear) {
+    // Линейный рельеф без препятствий и без кривизны Земли: экстремумы clearance и critical на интерьере достигаются при i = 1 или i = n - 1.
+    count = n + 1;
+    const e0 = elevFn(0);
+    const e1 = elevFn(D);
+    if (n >= 2) {
+      const checkIdx = (i) => {
+        const x = (D * i) / n;
+        if (!(x > EPS && x < D - EPS)) return;
+        const f = x / D;
+        const terr = e0 + (e1 - e0) * f;
+        const losTop = eyeC + losDelta * f;
+        const clearTop = losTop - terr;
+        if (clearTop < minClearTop) minClearTop = clearTop;
+        const zg = eyeC + (terr - eyeC) * (D / x);
+        if (zg > critical) {
+          critical = zg;
+          blockingIdx = i;
+          bDistVal = x;
+          bTerrVal = terr;
+          bHardVal = terr;
+        }
+      };
+      checkIdx(1);
+      if (n - 1 !== 1) checkIdx(n - 1);
+    }
+  } else if (fastUniform) {
     // Быстрый путь без выделения массивов: равномерная сетка, нет препятствий-сегментов.
     count = n + 1;
     terrArr = new Float64Array(count);
@@ -570,9 +603,11 @@ export function computeLineOfSight(spec = {}) {
   const buildSamples = () => {
     const out = new Array(count);
     if (fastUniform) {
+      const linE0 = fastLinear ? elevFn(0) : 0;
+      const linE1 = fastLinear ? elevFn(D) : 0;
       for (let i = 0; i < count; i++) {
         const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
-        const terr = terrArr[i];
+        const terr = fastLinear ? (linE0 + (linE1 - linE0) * (x / D)) : terrArr[i];
         const dropX = curv ? (x * x) / twoR : 0;
         const losTop = eyeC + losDelta * (x / D);
         out[i] = {

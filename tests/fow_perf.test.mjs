@@ -148,8 +148,9 @@ test("5. fow_istar: здания OSM не меняют исходный рель
 });
 
 function cloneViaView(payload) {
-  const unit = { id: "u1", side: "zsu", position: P36_A, payload };
-  return buildIntelViewForSide({ intel: createIntelState(), units: [unit] }, "zsu").ownUnits[0].payload;
+  const intel = createIntelState();
+  intel.zones.push({ id: "z1", kind: "NAI", side: "zsu", payload });
+  return buildIntelViewForSide({ intel, units: [] }, "zsu").istarZones[0].payload;
 }
 
 test("6. fow_istar: clone сохраняет собственное свойство __proto__ как JSON.parse", () => {
