@@ -56,6 +56,64 @@ const REASON_RU = Object.freeze({
   no_cors_keyless_dem_crop_endpoint: "источник рельефа не подключён",
 });
 
+
+const MISMATCH_SINGLE_RU = Object.freeze({
+  relief: { note: "Рельеф изменился с момента сохранения", summary: "Внимание: рельеф изменился" },
+  roads: { note: "Дороги изменились с момента сохранения", summary: "Внимание: дороги изменились" },
+  areas: { note: "Зоны местности изменились с момента сохранения", summary: "Внимание: зоны местности изменились" },
+  soil: { note: "Почвы изменились с момента сохранения", summary: "Внимание: почвы изменились" },
+  surfaces: { note: "Покрытия дорог изменились с момента сохранения", summary: "Внимание: покрытия изменились" },
+  weather: { note: "Погода изменилась с момента сохранения", summary: "Внимание: погода изменилась" },
+});
+const MISMATCH_NOUN_RU = Object.freeze({
+  relief: "рельеф",
+  roads: "дороги",
+  areas: "зоны местности",
+  soil: "почвы",
+  surfaces: "покрытия дорог",
+  weather: "погода",
+});
+const TERRAIN_KEYS = ["relief", "roads", "areas", "soil", "surfaces"];
+
+export function formatRestoreMismatchRu(terrainRestore, weatherRestore) {
+  const tm = terrainRestore && typeof terrainRestore.mismatch === "object" && terrainRestore.mismatch ? terrainRestore.mismatch : {};
+  const changedMap = {
+    relief: Boolean(tm.relief),
+    roads: Boolean(tm.roads),
+    areas: Boolean(tm.areas),
+    soil: Boolean(tm.soil),
+    surfaces: Boolean(tm.surfaces),
+    weather: Boolean(
+      weatherRestore && (
+        weatherRestore.mismatch === true
+        || (typeof weatherRestore.mismatch === "object" && weatherRestore.mismatch && Object.values(weatherRestore.mismatch).some(Boolean))
+      )
+    ),
+  };
+  const changedKeys = Object.keys(changedMap).filter((k) => changedMap[k]);
+  if (!changedKeys.length) return { noteRu: "", summaryRu: "", changedKeys: [], changedMap };
+  if (changedKeys.length === 1) {
+    const entry = MISMATCH_SINGLE_RU[changedKeys[0]];
+    return { noteRu: entry.note, summaryRu: entry.summary, changedKeys, changedMap };
+  }
+  const allTerrain = TERRAIN_KEYS.every((k) => changedMap[k]);
+  if (allTerrain && !changedMap.weather) {
+    return {
+      noteRu: "Данные местности изменились с момента сохранения",
+      summaryRu: "Внимание: местность изменилась",
+      changedKeys,
+      changedMap,
+    };
+  }
+  const nouns = changedKeys.map((k) => MISMATCH_NOUN_RU[k]);
+  return {
+    noteRu: "Изменились с момента сохранения: " + nouns.join(", "),
+    summaryRu: "Внимание: изменились " + nouns.join(", "),
+    changedKeys,
+    changedMap,
+  };
+}
+
 export function createBattleTerrainStatusUI(doc = document) {
   const root = doc.createElement("section");
   root.className = "bt-status";
@@ -154,7 +212,8 @@ export function createBattleTerrainStatusUI(doc = document) {
       const changed = noteText.includes("с момента сохранения");
       const subject = model.weather ? "Местность и погода" : "Местность";
       let text;
-      if (changed) text = "Внимание: данные изменились";
+      if (model.summaryRu) text = model.summaryRu;
+      else if (changed) text = "Внимание: данные изменились";
       else if (fallback) text = subject + ": запасной вариант";
       else if (loadingRows || noteText) text = subject + ": подробности";
       else text = subject + ": загружено";
@@ -218,6 +277,25 @@ export function createBattleTerrainStatusUI(doc = document) {
         root.querySelector('[data-bt="weather-label"]').textContent = !wLoading && loadedWeather && typeof loadedWeather.labelRu === "string" ? loadedWeather.labelRu : (!wLoading && !loadedWeather ? "Погода: встроенная" : "");
       }
       root.querySelector('[data-bt="cancel"]').hidden = !(loading || (model.weather && model.weather.phase === "loading"));
+      const rm = model.restoreMismatch && typeof model.restoreMismatch === "object" ? model.restoreMismatch : null;
+      for (const rk of ["relief", "roads", "areas", "soil", "surfaces", "weather"]) {
+        const rowEl = root.querySelector('[data-bt-row="' + rk + '"]');
+        if (!rowEl) continue;
+        let chEl = rowEl.querySelector('[data-bt-changed]');
+        const isChanged = Boolean(rm && rm[rk]);
+        if (isChanged) {
+          if (!chEl) {
+            chEl = doc.createElement("span");
+            chEl.className = "bt-status-changed";
+            chEl.setAttribute("data-bt-changed", "true");
+            chEl.textContent = "изменилось с момента сохранения";
+            rowEl.appendChild(chEl);
+          }
+          chEl.hidden = false;
+        } else if (chEl) {
+          chEl.hidden = true;
+        }
+      }
       const note = root.querySelector('[data-bt="note"]');
       note.textContent = model.noteRu || "";
       note.hidden = !model.noteRu;

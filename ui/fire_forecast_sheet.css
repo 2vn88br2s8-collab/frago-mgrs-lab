@@ -1,0 +1,119 @@
+/* Нижний лист «Заявка ОВгП» с блоком «Прогноз» */
+.fm-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 74;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: transparent;
+  pointer-events: none;
+}
+.fm-sheet-backdrop[hidden] { display: none !important; }
+.fm-sheet {
+  pointer-events: auto;
+  width: min(390px, 100vw);
+  max-height: min(56vh, 460px);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  border-radius: 16px 16px 0 0;
+  border: 1px solid #2a3544;
+  border-bottom: 0;
+  background: rgba(14, 19, 27, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.48);
+  padding: 6px 12px calc(env(safe-area-inset-bottom, 0px) + 10px);
+  color: #e6edf3;
+}
+.fm-sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 999px;
+  background: #3a4656;
+  margin: 2px auto 6px;
+  flex: none;
+}
+.fm-sheet-body {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.fm-sheet .chu-panel { border: 0; background: transparent; padding: 2px 0 0; }
+.fm-sheet .chu-actions {
+  position: sticky;
+  bottom: 0;
+  background: rgba(14, 19, 27, 0.96);
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px solid #2a3340;
+}
+.fm-sheet .chu-btn.chu-primary {
+  background: #1e3a5f;
+  border-color: #4f8ff7;
+  color: #e6edf3;
+}
+.fm-forecast {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid #2a3544;
+  background: rgba(18, 24, 34, 0.85);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.fm-forecast-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #cbd5e1;
+  margin-bottom: 5px;
+}
+.fm-forecast-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 10px;
+}
+.fm-forecast-kv { color: #9aa7b5; }
+.fm-forecast-kv b { color: #e6edf3; font-weight: 600; }
+.fm-forecast-risk {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border-left: 3px solid #f5b942;
+  background: rgba(245, 185, 66, 0.12);
+  color: #fde68a;
+  font-size: 12px;
+}
+.fm-forecast-risk.is-high_risk {
+  border-left-color: #f0524f;
+  background: rgba(240, 82, 79, 0.15);
+  color: #fecaca;
+}
+.fm-forecast-routes {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fm-forecast-route {
+  padding: 4px 7px;
+  border-radius: 6px;
+  border-left: 3px solid #f5b942;
+  background: rgba(245, 185, 66, 0.1);
+  color: #fde68a;
+  font-size: 11.5px;
+}
+.fm-forecast-route.is-high_risk {
+  border-left-color: #f0524f;
+  background: rgba(240, 82, 79, 0.14);
+  color: #fecaca;
+}
+.fm-forecast-source {
+  margin-top: 6px;
+  font-size: 11px;
+  color: #9aa7b5;
+}
+.fm-forecast-source summary { cursor: pointer; color: #cbd5e1; }

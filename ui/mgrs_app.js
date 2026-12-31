@@ -129,7 +129,14 @@ import {
   addBattery,
   requestFireMission,
   advanceFireSupportTurn,
+  FIRE_SUPPORT_ASSETS,
 } from "../src/fire_support.js";
+import {
+  listFireSupportBatteries,
+  previewFireMission,
+  submitFireMission,
+} from "../src/fire_mission_api.js";
+import { mountFireMissionPanel } from "./fire_mission_ui.js";
 import {
   createEngineeringState,
   startDigging,
@@ -153,7 +160,7 @@ import {
   getSandboxReliefRequest,
 } from "../src/sandbox_deployment.js";
 import { loadBattleTerrain, restoreBattleTerrain, BATTLE_TERRAIN_FALLBACK_LABEL_RU } from "../src/battle_terrain_online.js";
-import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU } from "./battle_terrain_ui.js";
+import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU, formatRestoreMismatchRu } from "./battle_terrain_ui.js";
 import { loadBattleWeather, restoreBattleWeather, battleWeatherHour } from "../src/environment_weather.js";
 import { getAttackerObjectives } from "../src/quick_battle.js";
 import { getVictoryStatusForSide } from "../src/victory.js";
@@ -971,6 +978,102 @@ export function initMgrsHud() {
 
   function deploySmoke(unitId, targetPos) {
     return callArtilleryStrike(unitId, targetPos, { ammoType: "smoke", task: "smoke", smokeDurationTurns: 3 });
+  }
+
+  // ---- Нижний лист «Заявка ОВгП» с блоком «Прогноз» и кольцами на карте ----
+  const fmSheetBackdrop = document.createElement("div");
+  fmSheetBackdrop.className = "fm-sheet-backdrop";
+  fmSheetBackdrop.id = "ttFireMissionSheet";
+  fmSheetBackdrop.hidden = true;
+  fmSheetBackdrop.innerHTML = '<div class="fm-sheet" role="dialog" aria-modal="true" aria-label="Заявка ОВгП"><div class="fm-sheet-handle" aria-hidden="true"></div><div class="fm-sheet-body" data-fm-sheet-body></div></div>';
+  document.body.appendChild(fmSheetBackdrop);
+  let activeFmCtrl = null;
+
+  function clearFirePreviewOnMap() {
+    if (typeof mapLayer.setFirePreviewOverlay === "function") mapLayer.setFirePreviewOverlay(null);
+  }
+
+  function closeFireMissionSheet() {
+    if (activeFmCtrl) {
+      try { activeFmCtrl.destroy(); } catch {}
+      activeFmCtrl = null;
+    }
+    const body = fmSheetBackdrop.querySelector("[data-fm-sheet-body]");
+    if (body) body.innerHTML = "";
+    fmSheetBackdrop.hidden = true;
+    clearFirePreviewOnMap();
+    renderAll();
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !fmSheetBackdrop.hidden) closeFireMissionSheet();
+  });
+
+  function openFireMissionSheet(unitId, targetPos, opts = {}) {
+    const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
+    if (!unit || !checkControllable(unit)) return null;
+    if (!checkCommsForOrder(unit).ok) return null;
+    closeFireMissionSheet();
+    const isSmoke = opts.ammoType === "smoke";
+    const target = {
+      lat: Number(targetPos?.lat),
+      lon: Number(targetPos?.lon),
+      mgrs: targetPos?.mgrs || latLonToMgrs(targetPos?.lat ?? 0, targetPos?.lon ?? 0, 1),
+    };
+    const body = fmSheetBackdrop.querySelector("[data-fm-sheet-body]");
+    const side = unit.side || state.playerSide || "zsu";
+
+    activeFmCtrl = mountFireMissionPanel(body, {
+      getState: () => state,
+      listFireSupportBatteries,
+      previewFireMission,
+      submitFireMission,
+    }, {
+      side,
+      requesterUnitId: unit.id,
+      target,
+      targetText: target.mgrs,
+      draft: { ammoType: isSmoke ? "smoke" : "he", ...(opts.draft || {}) },
+      onPreviewChange(preview) {
+        if (typeof mapLayer.setFirePreviewOverlay === "function") {
+          const fp = Array.isArray(preview?.friendlyProximity) ? preview.friendlyProximity : [];
+          const warnM = fp.length
+            ? Math.max(...fp.map((u) => Number(u.warningDistanceM) || 0))
+            : (Number(preview?.safety?.safeDistOpenM) || 375);
+          const hasHighRisk = fp.some((u) => u.level === "high_risk")
+            || (Array.isArray(preview?.proximityWarnings) && preview.proximityWarnings.some((w) => w.level === "high_risk"));
+          mapLayer.setFirePreviewOverlay({
+            target,
+            dispersionRadiusM: Number(preview?.dispersionRadiusM) || 40,
+            warningDistanceM: warnM,
+            hasHighRisk,
+            friendlyProximity: fp,
+            routeWarnings: Array.isArray(preview?.routeWarnings) ? preview.routeWarnings : [],
+          });
+          renderAll();
+        }
+      },
+      onSubmitted(res, req) {
+        const bty = (state.fireSupport?.batteries || []).find((b) => b && (b.id === req?.batteryId || b.batteryId === req?.batteryId));
+        const btyPos = bty?.position || { lat: 50.565, lon: 30.16 };
+        const caliberMm = (bty?.assetId && FIRE_SUPPORT_ASSETS?.[bty.assetId]?.caliberMm) || 120;
+        trackArtilleryShot(state.sensorFusion, {
+          turn: state.turn,
+          shooterSide: side,
+          shooterUnitId: bty?.id || req?.batteryId || "zsu_bty_1",
+          shooterPos: btyPos,
+          caliberMm,
+          targetPos: target,
+        });
+        showFlash((req?.ammoType === "smoke" ? "Дымовая завеса по " : "ОВгП по ") + target.mgrs);
+        closeFireMissionSheet();
+      },
+      onCancel() {
+        closeFireMissionSheet();
+      },
+    });
+    fmSheetBackdrop.hidden = false;
+    return activeFmCtrl;
   }
 
   // «Мины» в радиальном меню: панель инженерных заграждений отделения, режим «сразу».
@@ -2913,8 +3016,19 @@ export function initMgrsHud() {
 
   const radial = createRadialMenu({
     getItems(u, group) {
+      const unit = (u && state.units.find((x) => x.id === u.id)) || u;
+      if (group.id === "fire") {
+        const side = unit?.side || state.playerSide || "zsu";
+        const hasBatteries = Array.isArray(state.fireSupport?.batteries)
+          && state.fireSupport.batteries.some((b) => b && b.side === side);
+        return (group.items || []).map((it) => {
+          if ((it.id === "fire_jfs" || it.id === "fire_smoke") && !hasBatteries) {
+            return { ...it, disabled: true, reasonRu: "Нет доступных батарей ОВгП" };
+          }
+          return it;
+        });
+      }
       if (group.id !== "unit" || !isDetachmentUnit(u)) return group.items;
-      const unit = state.units.find((x) => x.id === u.id) || u;
       const check = mergeCheck(state, unit);
       const items = [...(group.items || [])];
       items.splice(Math.min(2, items.length), 0, {
@@ -3037,10 +3151,29 @@ export function initMgrsHud() {
         return;
       }
       const tactical = RADIAL_TO_TACTICAL_ACTION[actionId];
+      if (actionId === "fire_prep") {
+        clearChainForNewOrder(unit.id);
+        setUnitTacticalAction(unit.id, "support_by_fire");
+        state.pendingAction = { type: "orient_prep", unitId: unit.id };
+        setPrompt((unit.shortName || unit.name) + ": Готовн. — укажите направление сектора готовности");
+        addLog("приказ", `${unit.name}: Готовн. — выберите направление сектора готовности на карте.`);
+        renderAll();
+        return;
+      }
       if (tactical === "ambush") {
         clearChainForNewOrder(unit.id);
         setUnitTacticalAction(unit.id, "ambush", { promptOrient: true });
-        addLog("приказ", `${unit.name}: ${item?.label || actionId} → Засада (выберите направление на карте).`);
+        setPrompt((unit.shortName || unit.name) + ": Скрытно — укажите направление засады");
+        addLog("приказ", `${unit.name}: Скрытно → Засада (выберите направление на карте).`);
+        return;
+      }
+      if (actionId === "def_combat") {
+        clearChainForNewOrder(unit.id);
+        setUnitTacticalAction(unit.id, "defend");
+        const msg = (unit.shortName || unit.name) + ": Бой — занять оборону";
+        showFlash(msg);
+        addLog("приказ", msg);
+        renderAll();
         return;
       }
       if (tactical) {
@@ -3280,6 +3413,23 @@ export function initMgrsHud() {
         return;
       }
 
+      if (state.pendingAction && state.pendingAction.type === "orient_prep") {
+        const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
+        if (unit && unit.position) {
+          const bearing = normalizeBearingDeg(azimuthDeg(unit.position, worldPos), defaultBearingForUnit(unit));
+          const distM = clampObservationRangeM(distanceMeters(unit.position, worldPos), DEFAULT_OBSERVATION_RANGE_M);
+          setUnitObservationSector(unit.id, { bearingDeg: bearing, rangeM: distM });
+          unit.fireSectorAzimuthDeg = bearing;
+          const msg = (unit.shortName || unit.name) + ": сектор готовности " + Math.round(bearing) + "°";
+          showFlash(msg);
+          addLog("приказ", msg);
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
+        return;
+      }
+
       if (state.pendingAction && state.pendingAction.type === "orient_observation") {
         const unit = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         if (unit && unit.position) {
@@ -3297,7 +3447,7 @@ export function initMgrsHud() {
         const uid = state.pendingAction.unitId || selectedUnit()?.id;
         state.pendingAction = null;
         setPrompt(null);
-        callArtilleryStrike(uid, worldPos);
+        openFireMissionSheet(uid, worldPos, { ammoType: "he" });
         return;
       }
 
@@ -3305,7 +3455,7 @@ export function initMgrsHud() {
         const uid = state.pendingAction.unitId || selectedUnit()?.id;
         state.pendingAction = null;
         setPrompt(null);
-        deploySmoke(uid, worldPos);
+        openFireMissionSheet(uid, worldPos, { ammoType: "smoke" });
         return;
       }
 
@@ -4971,11 +5121,19 @@ export function initMgrsHud() {
     const visible = (battleTerrainPreload.phase !== "idle" || battleWeatherPreload.phase !== "idle")
       && (Boolean(deploymentPhase) || battleTerrainPreload.restore || battleWeatherPreload.restore);
 
+    const mm = formatRestoreMismatchRu(battleTerrainPreload.restoreResult, battleWeatherPreload.restoreResult);
+    const rawNotes = [battleTerrainPreload.noteRu, battleWeatherPreload.noteRu]
+      .filter(Boolean)
+      .map((s) => (mm.noteRu ? s.replace(/Данные местности изменились с момента сохранения|Погода изменилась с момента сохранения/g, "").replace(/^\s*·\s*|\s*·\s*$/g, "").trim() : s))
+      .filter(Boolean);
+    const mergedNote = [...new Set([mm.noteRu, ...rawNotes].filter(Boolean))].join(" · ");
     ui.update({
       visible,
       phase: battleTerrainPreload.phase,
       loaded: battleTerrainPreload.loaded,
-      noteRu: [battleTerrainPreload.noteRu, battleWeatherPreload.noteRu].filter(Boolean).join(" · "),
+      noteRu: mergedNote,
+      summaryRu: mm.summaryRu,
+      restoreMismatch: mm.changedMap,
       weather: battleWeatherPreload.phase !== "idle" ? { phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded } : null,
     });
     syncBattleWeatherHud();
@@ -6961,6 +7119,8 @@ export function initMgrsHud() {
     document.addEventListener("touchcancel", () => { edgeSwipe = null; }, { passive: true });
   })();
 
+  api.openFireMissionSheet = openFireMissionSheet;
+  api.closeFireMissionSheet = closeFireMissionSheet;
   window.__MGRS_APP__ = api;
   return api;
 }
