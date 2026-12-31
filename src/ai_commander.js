@@ -890,29 +890,147 @@ function sectorFacing(from, to, labelRu) {
 
 // ------------------------------------------------------------------ задача стороны в режиме «Полигон»
 
+function hasAreaPolygon(area) {
+  return Array.isArray(area?.polygon) && area.polygon.length >= 3;
+}
+
+function localEN(origin, q) {
+  const d = dist(origin, q);
+  if (!Number.isFinite(d) || d < 1e-6) return { e: 0, n: 0 };
+  const az = azimuthDeg(origin, q) * Math.PI / 180;
+  return { e: Math.sin(az) * d, n: Math.cos(az) * d };
+}
+
+function polygonNearestBoundary(p, polygon) {
+  const pts = polygon.map((q) => localEN(p, q));
+  let best = { e: 0, n: 0, d: Infinity };
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const a = pts[j];
+    const b = pts[i];
+    const de = b.e - a.e;
+    const dn = b.n - a.n;
+    const len2 = de * de + dn * dn;
+    const t = len2 > 0 ? clamp(-(a.e * de + a.n * dn) / len2, 0, 1) : 0;
+    const e = a.e + de * t;
+    const n = a.n + dn * t;
+    const d = Math.hypot(e, n);
+    if (d < best.d) best = { e, n, d };
+  }
+  return best;
+}
+
+/** Точка в районе задачи: многоугольник, если задан; иначе круг центр + радиус. */
+function insideTaskArea(p, area) {
+  if (!p || !area) return false;
+  if (hasAreaPolygon(area)) {
+    return pointInRing(p, area.polygon) || polygonNearestBoundary(p, area.polygon).d <= 0.5;
+  }
+  return dist(p, area.center) <= (area.radiusM ?? 300);
+}
+
+function distanceToTaskArea(p, area) {
+  if (!p || !area) return Infinity;
+  if (!hasAreaPolygon(area)) return Math.max(0, dist(p, area.center) - (area.radiusM ?? 300));
+  return insideTaskArea(p, area) ? 0 : polygonNearestBoundary(p, area.polygon).d;
+}
+
+function clampToPolygon(p, polygon, center = null) {
+  if (!p) return p;
+  if (pointInRing(p, polygon)) return p;
+  const b = polygonNearestBoundary(p, polygon);
+  const edge = offsetPoint(p, b.e, b.n);
+  if (b.d <= 0.5) return edge;
+  // Сдвиг внутрь, чтобы цель не лежала на самой границе.
+  const inset = AI_TASK_RULES.slotNudgeM ?? 20;
+  const candidates = [];
+  if (center && pointInRing(center, polygon)) {
+    candidates.push(pointAlong(edge, azimuthDeg(edge, center), Math.min(inset, dist(edge, center))));
+    candidates.push(center);
+  }
+  const inward = Math.atan2(b.e, b.n) * 180 / Math.PI;
+  candidates.unshift(pointAlong(edge, inward, Math.min(inset, 5)));
+  for (const c of candidates) if (c && pointInRing(c, polygon)) return c;
+  return edge;
+}
+
+function normalizeTaskArea(a, fallbackId, defR, related = null) {
+  if (!a || typeof a !== "object") return null;
+  let src = a;
+  if (!hasAreaPolygon(a) && related && hasAreaPolygon(related)) src = { ...a, polygon: related.polygon };
+  let polygon = null;
+  if (hasAreaPolygon(src)) {
+    const pts = src.polygon.map(posOf);
+    if (pts.every(Boolean)) polygon = pts;
+  }
+  let center = posOf(a.center ?? (polygon ? null : a));
+  if (!center && polygon) center = zoneCenter({ polygon });
+  if (!center) return null;
+  if (polygon && !pointInRing(center, polygon)) {
+    const avg = zoneCenter({ polygon });
+    center = avg && pointInRing(avg, polygon) ? avg : clampToPolygon(center, polygon);
+  }
+  const out = {
+    id: a.id ?? fallbackId ?? "task_area",
+    name: a.name ?? a.nameRu ?? "район задачи",
+    center,
+    radiusM: typeof a.radiusM === "number" && a.radiusM > 0 ? a.radiusM : defR,
+  };
+  if (polygon) {
+    out.polygon = polygon;
+    if (src.ownerSide !== undefined || related?.ownerSide !== undefined) out.ownerSide = src.ownerSide ?? related.ownerSide;
+    if (src.kind !== undefined || related?.kind !== undefined) out.kind = src.kind ?? related.kind;
+  }
+  return out;
+}
+
 function taskAreaOf(state, side, task, view) {
   const defR = AI_TASK_RULES.defaultAreaRadiusM ?? 300;
-  const fromTask = task?.area && typeof task.area === "object" ? posOf(task.area.center ?? task.area) : null;
-  if (fromTask) {
-    return {
-      id: task.area.id ?? task.areaId ?? "task_area",
-      name: task.area.name ?? task.area.nameRu ?? "район задачи",
-      center: fromTask,
-      radiusM: typeof task.area.radiusM === "number" && task.area.radiusM > 0 ? task.area.radiusM : defR,
-    };
-  }
   const pools = [];
+  const add = (a) => { if (a && typeof a === "object") pools.push(a); };
   const st = state?.sideTasks?.[side];
-  if (st?.area) pools.push(st.area);
-  if (Array.isArray(state?.sandboxVictory?.areas)) pools.push(...state.sandboxVictory.areas);
-  if (task?.areaId) {
-    for (const a of pools) if (a && String(a.id) === String(task.areaId) && posOf(a.center ?? a)) {
-      return { id: a.id, name: a.name ?? a.nameRu ?? "район задачи", center: posOf(a.center ?? a), radiusM: a.radiusM ?? defR };
+  add(st?.area);
+  add(state?.objectivesBySide?.[side]);
+  add(state?.scenario?.objectivesBySide?.[side]);
+  add(state?.sandboxVictory?.objectivesBySide?.[side]);
+  for (const bag of [state?.defensiveAreas, state?.scenario?.defensiveAreas, state?.sandboxVictory?.defensiveAreas]) {
+    if (bag && typeof bag === "object") Object.values(bag).forEach(add);
+  }
+  const defaultPools = [];
+  if (st?.area) defaultPools.push(st.area);
+  if (Array.isArray(state?.sandboxVictory?.areas)) defaultPools.push(...state.sandboxVictory.areas);
+  const same = (id) => pools.find((a) => id !== undefined && id !== null && String(a.id) === String(id) && hasAreaPolygon(a)) ?? null;
+
+  if (task?.area && typeof task.area === "object") {
+    const id = task.area.id ?? task.areaId;
+    const related = hasAreaPolygon(task.area) ? null : same(id);
+    const norm = normalizeTaskArea(task.area, task.areaId ?? "task_area", defR, related);
+    if (norm) {
+      norm.id = task.area.id ?? task.areaId ?? "task_area";
+      return norm;
     }
   }
-  for (const a of pools) {
-    const c = a && posOf(a.center ?? a);
-    if (c) return { id: a.id ?? "task_area", name: a.name ?? a.nameRu ?? "район задачи", center: c, radiusM: a.radiusM ?? defR };
+  if (task?.areaId) {
+    for (const a of pools) {
+      if (a && String(a.id) === String(task.areaId)) {
+        const norm = normalizeTaskArea(a, "task_area", defR);
+        if (norm) return norm;
+      }
+    }
+    for (const a of defaultPools) {
+      if (a && String(a.id) === String(task.areaId)) {
+        const norm = normalizeTaskArea(a, "task_area", defR);
+        if (norm) return norm;
+      }
+    }
+  }
+  const sideObjective = state?.objectivesBySide?.[side] ?? state?.scenario?.objectivesBySide?.[side] ?? state?.sandboxVictory?.objectivesBySide?.[side];
+  if (!st?.area && sideObjective) {
+    const norm = normalizeTaskArea(sideObjective, "task_area", defR);
+    if (norm) return norm;
+  }
+  for (const a of defaultPools) {
+    const norm = normalizeTaskArea(a, "task_area", defR);
+    if (norm) return norm;
   }
   if (view.ao?.center) {
     const cap = AI_TASK_RULES.aoFallbackRadiusM ?? 400;
@@ -957,12 +1075,22 @@ function taskSlotPool(area, scene) {
   const radius = Math.max(spacing, (area.radiusM ?? 300) * (AI_TASK_RULES.slotRadiusFraction ?? 0.8));
   const cells = [];
   const n = Math.ceil(radius / spacing);
-  for (let i = -n; i <= n; i++) {
-    for (let j = -n; j <= n; j++) {
+  const poly = hasAreaPolygon(area);
+  let i0 = -n; let i1 = n; let j0 = -n; let j1 = n;
+  if (poly) {
+    const loc = area.polygon.map((q) => localEN(area.center, q));
+    i0 = Math.floor(Math.min(...loc.map((q) => q.e)) / spacing);
+    i1 = Math.ceil(Math.max(...loc.map((q) => q.e)) / spacing);
+    j0 = Math.floor(Math.min(...loc.map((q) => q.n)) / spacing);
+    j1 = Math.ceil(Math.max(...loc.map((q) => q.n)) / spacing);
+  }
+  for (let i = i0; i <= i1; i++) {
+    for (let j = j0; j <= j1; j++) {
       const e = i * spacing;
       const nn = j * spacing;
       const d = Math.hypot(e, nn);
-      if (d <= radius) cells.push({ e, n: nn, d, ang: (Math.atan2(e, nn) * 180 / Math.PI + 360) % 360 });
+      const inside = poly ? pointInRing(offsetPoint(area.center, e, nn), area.polygon) : d <= radius;
+      if (inside) cells.push({ e, n: nn, d, ang: (Math.atan2(e, nn) * 180 / Math.PI + 360) % 360 });
     }
   }
   // Разнос: сначала внешнее кольцо, затем внутренние, по углу.
@@ -975,7 +1103,7 @@ function taskSlotPool(area, scene) {
       let alt = null;
       for (const az of [0, 90, 180, 270]) {
         const q = pointAlong(p, az, nudge);
-        if (!slotBlocked(scene, q) && dist(q, area.center) <= (area.radiusM ?? 300)) { alt = q; break; }
+        if (!slotBlocked(scene, q) && insideTaskArea(q, area)) { alt = q; break; }
       }
       if (!alt) continue;
       p = alt;
@@ -1060,6 +1188,7 @@ function taskRearBearing(state, unit, area, ownCentroid) {
 }
 
 function clampInsideArea(p, area) {
+  if (hasAreaPolygon(area)) return clampToPolygon(p, area.polygon, area.center);
   const r = (area.radiusM ?? 300) * (AI_TASK_RULES.slotRadiusFraction ?? 0.8);
   return dist(p, area.center) > r ? pointAlong(area.center, azimuthDeg(area.center, p), r) : p;
 }
@@ -1091,7 +1220,7 @@ function adjustUnreachable(state, unit, goal, area) {
   const off = (AI_TASK_RULES.unreachableOffsetM ?? 30) * (tries + 1);
   const az = [0, 90, 180, 270][tries % 4];
   let p = pointAlong(goal, az, off);
-  if (area && dist(p, area.center) > (area.radiusM ?? 300)) p = pointAlong(goal, (az + 180) % 360, off);
+  if (area && !insideTaskArea(p, area)) p = pointAlong(goal, (az + 180) % 360, off);
   return { goal: p, tries: tries + 1 };
 }
 
@@ -1120,7 +1249,8 @@ function relevantContact(view, unit, area) {
   for (const e of knownContacts(view)) {
     const d = dist(unit.position, e.position);
     const da = area ? dist(e.position, area.center) : Infinity;
-    if (d <= nearUnit || (area && da <= (area.radiusM ?? 300) + nearArea)) {
+    const nearAreaContact = area && (hasAreaPolygon(area) ? distanceToTaskArea(e.position, area) <= nearArea : da <= (area.radiusM ?? 300) + nearArea);
+    if (d <= nearUnit || nearAreaContact) {
       if (!best || d < best.d) best = { e, d };
     }
   }
@@ -1306,6 +1436,12 @@ function buildSideTaskContext(state, g, view, area, units, task) {
     const rawWithSec = units.map((u) => rawUnitOf(state, u.id)).find((r) => r && Number.isFinite(r.sectorBearingDeg));
     if (rawWithSec) forwardDeg = rawWithSec.sectorBearingDeg;
     else forwardDeg = task?.deploySide === "right" ? 270 : 90;
+  }
+  // Своя полоса обороны задаётся углами: передний край (0, 1), тыльный край (2, 3).
+  if (task?.type === "defense" && hasAreaPolygon(area) && area.kind === "defensive_area" && area.polygon.length === 4 && sideGroup(area.ownerSide) === g) {
+    const front = centroid([{ position: area.polygon[0] }, { position: area.polygon[1] }]);
+    const back = centroid([{ position: area.polygon[2] }, { position: area.polygon[3] }]);
+    if (front && back && dist(front, back) > 1) forwardDeg = azimuthDeg(back, front);
   }
   const rearDeg = (forwardDeg + 180) % 360;
 
@@ -1536,11 +1672,22 @@ function planAiTaskTurn(state, g, options, task) {
       }
 
       // Удержание и инженерное оборудование занятой позиции (без броска к центру)
-      const anchor = posOf(raw?.aiDefenseAnchor) ?? unit.position;
+      let anchor = posOf(raw?.aiDefenseAnchor) ?? unit.position;
+      // Первый эшелон обороны удерживает позиции внутри многоугольника; резерв и обеспечение остаются в глубине.
+      if (hasAreaPolygon(area)) {
+        const depthElement = support || engineer || isReserve || isReconTaskUnit(state, unit) || ctx.deployEch?.[unit.id]?.echelon === 2;
+        if (!depthElement && !insideTaskArea(anchor, area)) {
+          const projected = clampInsideArea(anchor, area);
+          anchor = clearPoint(view.scene, projected, null);
+          anchor = clampInsideArea(anchor, area);
+        }
+      }
       const dAnchor = dist(unit.position, anchor);
       const holdTol = defRules.holdToleranceM ?? 45;
+      const mustEnterPolygon = hasAreaPolygon(area) && !insideTaskArea(unit.position, area) && insideTaskArea(anchor, area)
+        && !(support || engineer || isReserve || isReconTaskUnit(state, unit) || ctx.deployEch?.[unit.id]?.echelon === 2);
 
-      if (dAnchor > holdTol) {
+      if (dAnchor > holdTol || (mustEnterPolygon && dAnchor > 0.5)) {
         const repMode = defRules.repositionMode ?? "contact";
         const existing = unit.route;
         const prevGoal = posOf(existing?.taskGoal) ?? routeGoal(existing);
@@ -1833,7 +1980,7 @@ function planAiTaskTurn(state, g, options, task) {
     const targetAcross = laneAcrossFor(unit, laneKind);
     const areaProj = axisProject(area.center, ctx.ownOrigin, ctx.forwardDeg);
     const objGoalAlong = areaProj.alongM;
-    const finalGoal = clearPoint(
+    const rawFinalGoal = clearPoint(
       view.scene,
       axisPoint(
         ctx.ownOrigin,
@@ -1844,6 +1991,7 @@ function planAiTaskTurn(state, g, options, task) {
       area.center,
       area.radiusM ?? 300
     );
+    const finalGoal = hasAreaPolygon(area) ? clampInsideArea(rawFinalGoal, area) : rawFinalGoal;
     const slotKey = hashId(unit.id) % 10000;
     base.taskSlot = { areaId: area.id, index: slotKey };
 
@@ -1958,6 +2106,11 @@ function planAiTaskTurn(state, g, options, task) {
       const frac = Math.min(1, Math.max(0.3, (stepAlong - curProj.alongM) / denom));
       const stepAcross = curProj.acrossM + (targetAcross - curProj.acrossM) * frac;
       goal = clearPoint(view.scene, axisPoint(ctx.ownOrigin, ctx.forwardDeg, stepAlong, stepAcross), null);
+    }
+
+    if (hasAreaPolygon(area) && goal && !insideTaskArea(goal, area)) {
+      const nearEdge = Math.min(...area.polygon.map((q) => axisProject(q, ctx.ownOrigin, ctx.forwardDeg).alongM));
+      if (axisProject(goal, ctx.ownOrigin, ctx.forwardDeg).alongM >= nearEdge) goal = clampInsideArea(goal, area);
     }
 
     if (dist(unit.position, goal) <= arrive) {
