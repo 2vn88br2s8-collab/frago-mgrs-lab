@@ -216,10 +216,10 @@ function buildLosCacheKey(spec, obsU, tgtU, eyeH, sil, terrain, segments, obsGro
   if (terrain === undefined || terrain === null) terrTag = "none";
   else if (typeof terrain === "number") terrTag = "num:" + terrain;
   else if (typeof terrain === "function" && typeof terrain._demCacheId === "number") {
-    terrTag = "dem:" + terrain._demCacheId;
+    terrTag = (terrain._demCacheMode === "raw" ? "demraw:" : "dem:") + terrain._demCacheId;
   } else if (typeof terrain === "object" && !Array.isArray(terrain)) {
     if (typeof terrain.elevationAt === "function" && typeof terrain.elevationAt._demCacheId === "number") {
-      terrTag = "dem:" + terrain.elevationAt._demCacheId;
+      terrTag = (terrain.elevationAt._demCacheMode === "raw" ? "demraw:" : "dem:") + terrain.elevationAt._demCacheId;
     } else if (typeof terrain.elevationM === "number" && !terrain.elevationAt && !terrain.samples) {
       terrTag = "num:" + terrain.elevationM;
     }
