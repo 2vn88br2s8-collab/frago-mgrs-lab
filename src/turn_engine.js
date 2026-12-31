@@ -80,6 +80,9 @@ import sopParams from "../data/sop_params.json" with { type: "json" };
 import {
   createEngineeringState,
   startDigging,
+  startSquadObstacle,
+  hasEngineeringWork,
+  evaluateObstacleTransit,
   stepEngineeringTurn,
   getFortificationCoverAt,
 } from "./engineering.js";
@@ -1423,7 +1426,7 @@ function makeUnitRouteObject(state, unit, wps, mr, modeOverride = null, marchCon
 const CHAIN_FORBIDDEN_ORDER_RE = /deploy|teleport|reposition|placement|spawn|warp|расстанов|телепорт|перестанов/i;
 const CHAIN_TACTICAL_ORDER_TYPES = Object.freeze(new Set([
   "move", "fire", "dig_in", "defend", "ambush", "hold", "recon", "withdraw",
-  "attack", "observe", "smoke", "fire_support",
+  "attack", "observe", "smoke", "fire_support", "engineering",
   ...TACTICAL_ACTIONS,
 ]));
 
@@ -1588,6 +1591,7 @@ export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
   if (payload.holdFire !== undefined) cleanPayload.holdFire = Boolean(payload.holdFire);
   if (payload.fireIntensity !== undefined) cleanPayload.fireIntensity = payload.fireIntensity;
   if (payload.digIn !== undefined) cleanPayload.digIn = Boolean(payload.digIn);
+  if (payload.engineering !== undefined) cleanPayload.engineering = deepClone(payload.engineering);
   for (const k of ["target", "batteryId", "ammoType", "fireMode", "task", "taiId", "zoneId", "sector", "minefieldId", "clearance", "salvos", "roundsPerSalvo", "delayTurns"]) {
     if (payload[k] !== undefined) cleanPayload[k] = deepClone(payload[k]);
   }
@@ -2592,6 +2596,32 @@ function applyQueuedPayload(state, entry, sink) {
   if (payload.digIn === true || payload.action === "dig_in" || payload.type === "dig_in") {
     try { startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit); } catch { /* ignore */ }
   }
+  if (payload.type === "engineering") {
+    const req = payload.engineering ?? payload;
+    const engRes = startSquadObstacle(state, unit, req);
+    if (!engRes.ok) {
+      unit.activeEngineeringWork = null;
+      addLog(state, "orders", {
+        unitId: unit.id,
+        side: unit.side,
+        category: "инженерное обеспечение",
+        text: (unit.name ?? unit.id) + ": инженерная задача из цепочки отклонена — " + (engRes.reasonRu || engRes.reason || "не выполнена"),
+        details: { chainOrderId: entry.id, ok: false, reason: engRes.reason ?? null, reasonRu: engRes.reasonRu ?? null },
+      }, sink);
+      return { ok: false, dropped: true, reason: engRes.reasonRu || engRes.reason || "Инженерная задача отклонена." };
+    }
+    const objIds = (engRes.objects || []).map((o) => o?.id).filter(Boolean);
+    unit.activeEngineeringWork = objIds.length > 0
+      ? { orderId: entry.id, objectIds: objIds, kind: req?.kind ?? null, startedTurn: state.turn }
+      : null;
+    addLog(state, "orders", {
+      unitId: unit.id,
+      side: unit.side,
+      category: "инженерное обеспечение",
+      text: (unit.name ?? unit.id) + ": начата установка заграждения из цепочки (" + (entry.labelRu ?? req?.kind ?? "инженерная задача") + ").",
+      details: { chainOrderId: entry.id, ok: true, objectIds: objIds },
+    }, sink);
+  }
   if (payload.type === "fire_support" || payload.type === "smoke") {
     try {
       const req = {
@@ -2641,9 +2671,27 @@ function applyQueuedPayload(state, entry, sink) {
   return { ok: true, unitId: unit.id, orderId: entry.id };
 }
 
+function reconcileUnitEngineeringWork(state, u) {
+  if (!u || !u.activeEngineeringWork || !Array.isArray(u.activeEngineeringWork.objectIds)) return;
+  const eng = state?.engineering;
+  if (!eng || typeof eng !== "object") {
+    u.activeEngineeringWork = null;
+    return;
+  }
+  const mfById = new Map((eng.minefields || []).map((m) => [m.id, m]));
+  const obById = new Map((eng.obstacles || []).map((o) => [o.id, o]));
+  const stillActive = u.activeEngineeringWork.objectIds.filter((id) => {
+    const item = mfById.get(id) ?? obById.get(id) ?? null;
+    return Boolean(item && item.active !== false && item.ready !== true);
+  });
+  if (stillActive.length === 0) u.activeEngineeringWork = null;
+  else u.activeEngineeringWork.objectIds = stillActive;
+}
+
 function phaseOrders(state, sink, options = {}) {
   const out = [];
   const aiSides = aiSidesForState(state);
+  for (const u of state.units) reconcileUnitEngineeringWork(state, u);
 
   // 2a. Очередь приказов (src/order_queue.js)
   const executedQueued = [];
@@ -2690,19 +2738,7 @@ function phaseOrders(state, sink, options = {}) {
         }
         const plan = planAiTurn(state, aiSide, planOpts);
         const aiPrevFireTargets = new Map(state.units.map((x) => [x.id, x.fireTargetId ?? null]));
-        const needBypassPlayerGuard = state?.controllers?.[aiSide] === "ai" && sideGroup(state.playerSide ?? "zsu") === aiSide;
-        const hasOwnPlayerSide = Object.prototype.hasOwnProperty.call(state, "playerSide");
-        const savedPlayerSide = state.playerSide;
-        let sideApplied = null;
-        try {
-          if (needBypassPlayerGuard) state.playerSide = "__ai_none__";
-          sideApplied = applyAiOrders(state, plan);
-        } finally {
-          if (needBypassPlayerGuard) {
-            if (hasOwnPlayerSide) state.playerSide = savedPlayerSide;
-            else delete state.playerSide;
-          }
-        }
+        const sideApplied = applyAiOrders(state, plan);
         aiResult = sideApplied;
         aiResultsBySide[aiSide] = sideApplied;
         for (const x of state.units) {
@@ -3023,6 +3059,9 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       arrived: false,
       haltedByContact: null,
       prevDetected: new Set(u.detectedEnemyIds || []),
+      wireDelayMin: 0,
+      wireSpeedMult: 1,
+      crossedWireIds: new Set(),
     });
   }
 
@@ -3044,9 +3083,16 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
     for (const tr of active) {
       const u = tr.u;
       const mr = u.route.maneuverRoute;
+      let effDt = dt;
+      if (tr.wireDelayMin > 0) {
+        const spent = Math.min(effDt, tr.wireDelayMin);
+        tr.wireDelayMin = Math.max(0, tr.wireDelayMin - spent);
+        effDt = Math.max(0, effDt - spent);
+      }
+      if (effDt <= 1e-9) continue;
       const before = posOf(u.position);
       const morMoveMul = getMoraleCombatModifiers(u).movement;
-      const step = stepUnitAlongRoute(u, mr, dt * morMoveMul, maneuverEnv(state));
+      const step = stepUnitAlongRoute(u, mr, effDt * morMoveMul * tr.wireSpeedMult, maneuverEnv(state));
       const after = posOf(u.position);
       if (after) {
         u.mgrs = after.mgrs;
@@ -3059,6 +3105,26 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
         }
       }
       const segMoved = before && after ? distanceMeters(before, after) : (step.movedDistanceM ?? 0);
+      if (before && after && segMoved > 0.01 && (state.engineering?.obstacles?.length ?? 0) > 0) {
+        try {
+          const wire = evaluateObstacleTransit(state, u, before, after);
+          if (wire.crossed) {
+            const newIds = (wire.obstacleIds || []).filter((id) => !tr.crossedWireIds.has(id));
+            if (newIds.length > 0) {
+              for (const id of newIds) tr.crossedWireIds.add(id);
+              tr.wireSpeedMult = Math.min(tr.wireSpeedMult, wire.speedMult);
+              tr.wireDelayMin += wire.delayMin;
+              addLog(state, "movement", {
+                unitId: u.id,
+                side: u.side,
+                category: "инженерное обеспечение",
+                text: (u.name ?? u.id) + ": пересечение проволочного заграждения — скорость ×" + wire.speedMult + ", задержка " + wire.delayMin + " мин.",
+                details: { ...wire },
+              }, sink);
+            }
+          }
+        } catch { /* ignore */ }
+      }
       tr.totalMovedM += segMoved;
       tr.totalFatigueAdd += Number(step.fatigueAdded) || 0;
       tr.totalFuelL += Number(step.fuelUsedLiters) || 0;
@@ -3194,14 +3260,8 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
     }
   }
 
-  // Инженерное обеспечение: окапывание, минные поля, разминирование (src/engineering.js).
-  const hasEngWork = Boolean(
-    state.engineering && (
-      (state.engineering.fortifications?.length ?? 0) > 0 ||
-      (state.engineering.minefields?.length ?? 0) > 0 ||
-      (state.engineering.breaches?.length ?? 0) > 0
-    )
-  );
+  // Инженерное обеспечение: окапывание, минные поля, проволока, разминирование (src/engineering.js).
+  const hasEngWork = hasEngineeringWork(state);
   if (hasEngWork) {
     try {
       const underFireByUnit = {};
@@ -3213,6 +3273,7 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       }
       const engRes = stepEngineeringTurn(state.engineering, {
         turn: state.turn,
+        turnDurationMin: state.turnDurationMin,
         season: soilSeasonFor(state.season),
         units: state.units,
         movements,
@@ -3220,6 +3281,7 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
         suppressionByUnit,
         rng: state.rng,
       });
+      for (const u of state.units) reconcileUnitEngineeringWork(state, u);
       if (state._turnMeta) state._turnMeta.engineeringReport = engRes;
       for (const l of engRes.logEntries || []) {
         addLog(state, "movement", {
@@ -4266,8 +4328,14 @@ export function resolveTurn(state, options = {}) {
           details: { ...next },
         }, logEntries);
       }
-    } catch {
-      // Безопасный пропуск.
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[turn_engine] evaluateSandboxVictory failed:", err);
+      addLog(state, "turn", {
+        category: "ошибка",
+        text: "Ошибка расчёта условий победы Полигона: " + msg,
+        details: { error: msg },
+      }, logEntries);
     }
   }
 
