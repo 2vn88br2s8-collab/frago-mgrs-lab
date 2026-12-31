@@ -148,10 +148,19 @@ test("2. Все сочетания шаблонов: фронт, интерва�
           if (platoonOf(list[i].u, sc) === platoonOf(list[i + 1].u, sc)) continue;
           const gap = list[i].r - list[i + 1].r - SQ_MIN;
           const a = list[i], b = list[i + 1];
-          const rearSquad = (x) => sq.some((y) => platoonOf(y.u, sc) === platoonOf(x.u, sc) && y.d < x.d - 50);
-          // В глубине отдельные группы стоят за своими передовыми подразделениями.
-          const separatedRear = a.d > front + TOL && b.d > front + TOL
-            && (rearSquad(a) || rearSquad(b) || companyOf(a.u) !== companyOf(b.u));
+          // Только тыловые группы за разными передовыми подразделениями.
+          // На первой линии интервал 50–300 м обязателен и между соседними ротами.
+          const rearSupportGroup = (x) => {
+            if (x.d <= front + TOL) return null;
+            const pl = platoonOf(x.u, sc);
+            if (!pl) return null;
+            if (sq.some((y) => platoonOf(y.u, sc) === pl && y.d < x.d - 50)) return "platoon:" + pl;
+            const co = companyOf(x.u);
+            if (co && sq.some((y) => companyOf(y.u) === co && y.d < x.d - 50)) return "company:" + co;
+            return null;
+          };
+          const supportA = rearSupportGroup(a), supportB = rearSupportGroup(b);
+          const separatedRear = supportA !== null && supportB !== null && supportA !== supportB;
           if (separatedRear) {
             assert.ok(gap >= 50 - TOL, "интервал между взводами " + gap + " " + a.u.id + "/" + b.u.id + " " + tag);
             continue;
@@ -161,6 +170,43 @@ test("2. Все сочетания шаблонов: фронт, интерва�
       }
     }
   }
+});
+
+test("2а. Первая линия: между соседними ротами интервал 50–300 м и есть предупреждение о превышении", () => {
+  for (const t of COMBOS) {
+    const sc = build(setupFor(t));
+    for (const side of ["zsu", "rf"]) {
+      const g = geom(sc, side);
+      const all = squadsOf(sc, side);
+      const front = Math.min(...all.map((u) => g.depth(u.position)));
+      const line = all.filter((u) => g.depth(u.position) <= front + TOL)
+        .sort((a, b) => g.right(b.position) - g.right(a.position));
+      const boundaries = [];
+      for (let i = 0; i + 1 < line.length; i++) {
+        const a = line[i], b = line[i + 1];
+        if (companyOf(a) === companyOf(b)) continue;
+        const gap = g.right(a.position) - g.right(b.position) - SQ_MIN;
+        assert.ok(gap >= 50 - TOL && gap <= 300 + TOL, side + " " + a.id + "/" + b.id + ": " + gap);
+        boundaries.push([a, b]);
+      }
+      assert.ok(boundaries.length > 0);
+    }
+  }
+
+  const sc = build(setupFor({ battalion: "two_echelons", company: "line", platoon: "line" }));
+  const g = geom(sc, "zsu");
+  const units = structuredClone(sc.units.filter((u) => u.side === "zsu"));
+  const rad = g.rightBearing * Math.PI / 180;
+  for (const u of units) {
+    if (companyOf(u) !== "mr2") continue;
+    const first = g.right(units.find((v) => companyOf(v) === "mr1").position);
+    const dir = g.right(units.find((v) => v.structureNodeId === "mr2_pl1_sq1").position) < first ? -1 : 1;
+    const moved = offsetMeters(u.position, Math.sin(rad) * 700 * dir, Math.cos(rad) * 700 * dir);
+    u.position = { ...u.position, lat: moved.lat, lon: moved.lon };
+  }
+  const n = D.evaluateDeploymentNorms(sc, "zsu", units);
+  assert.ok(n.violations.some((v) => v.code === "platoon_interval_max" && v.unitIds.some((id) => id.includes("mr1_")) && v.unitIds.some((id) => id.includes("mr2_"))),
+    JSON.stringify(n.violations));
 });
 
 test("3. Справа налево: первое подразделение стоит правее следующих", () => {
