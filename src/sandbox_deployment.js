@@ -188,10 +188,21 @@ function pointToGrid(p, refZone) {
   return { e: u.eastingM, n: u.northingM };
 }
 
+function mgrsNumericOk(mgrs) {
+  const m = /^\d{1,2}[C-X][A-Z]{2}(\d*)$/.exec(String(mgrs || "").replace(/\s+/g, ""));
+  return Boolean(m) && m[1].length % 2 === 0 && m[1].length <= 10;
+}
+
 function gridToLatLon(g, refZone, refHemisphere) {
   const ll = utmToLatLon(refZone, refHemisphere, g.e, g.n);
   const d = describePosition(ll);
-  return { lat: r6(d.lat), lon: r6(d.lon), mgrs: d.mgrs };
+  let mgrs = d.mgrs;
+  if (!mgrsNumericOk(mgrs)) {
+    // Ровно на границе 100-км квадрата формат MGRS даёт лишнюю цифру; берём точку на 1 м внутрь квадрата.
+    const inward = describePosition(utmToLatLon(refZone, refHemisphere, g.e - 1, g.n - 1));
+    mgrs = inward.mgrs;
+  }
+  return { lat: r6(d.lat), lon: r6(d.lon), mgrs };
 }
 
 function vectorBearingDeg(dx, dy) {
@@ -887,6 +898,131 @@ export function buildSideStrongpoints(scenario, side) {
  * Обновить цели сценария, задачи сторон и опорные пункты по фактическим позициям отрядов.
  * Вызывается в commitDeployment (после ручных перемещений и смены шаблонов) и при сборке сценария.
  */
+function attackerObjectiveCfg() {
+  const c = DEPLOY_DATA.attackerObjectives || {};
+  return {
+    gridSnapM: Number.isFinite(c.gridSnapM) && c.gridSnapM > 0 ? c.gridSnapM : 500,
+    inflateM: Number.isFinite(c.inflateM) && c.inflateM >= 0 ? c.inflateM : 300,
+  };
+}
+
+function gridOfLatLon(p, refZone) {
+  const u = latLonToUtm(p.lat, p.lon, { forceZone: refZone });
+  return { e: u.eastingM, n: u.northingM };
+}
+
+/**
+ * Огрублённый район приказа: сначала расширение полигона на inflateM,
+ * затем ограничивающий прямоугольник в UTM, расширенный наружу до линий сетки gridSnapM.
+ * Прямоугольник содержит расширенный полигон, а значит и исходные опорные пункты.
+ */
+function coarseObjectiveFromPolygons(polygons, number, refZone, refHemisphere) {
+  const { gridSnapM, inflateM } = attackerObjectiveCfg();
+  const grid = [];
+  for (const poly of polygons) {
+    for (const p of poly || []) {
+      if (p && Number.isFinite(p.lat) && Number.isFinite(p.lon)) grid.push(gridOfLatLon(p, refZone));
+    }
+  }
+  if (!grid.length) return null;
+  const inflated = bufferedEnvelope2D(grid, inflateM);
+  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+  for (const g of inflated) {
+    if (g.e < minE) minE = g.e;
+    if (g.e > maxE) maxE = g.e;
+    if (g.n < minN) minN = g.n;
+    if (g.n > maxN) maxN = g.n;
+  }
+  minE = Math.floor(minE / gridSnapM) * gridSnapM;
+  maxE = Math.ceil(maxE / gridSnapM) * gridSnapM;
+  minN = Math.floor(minN / gridSnapM) * gridSnapM;
+  maxN = Math.ceil(maxN / gridSnapM) * gridSnapM;
+  if (maxE <= minE) maxE = minE + gridSnapM;
+  if (maxN <= minN) maxN = minN + gridSnapM;
+  const corners = [
+    { e: minE, n: minN },
+    { e: maxE, n: minN },
+    { e: maxE, n: maxN },
+    { e: minE, n: maxN },
+  ].map((g) => gridToLatLon(g, refZone, refHemisphere));
+  const c = gridToLatLon({ e: (minE + maxE) / 2, n: (minN + maxN) / 2 }, refZone, refHemisphere);
+  const radiusM = Math.round(Math.hypot((maxE - minE) / 2, (maxN - minN) / 2));
+  return {
+    id: "obj_" + number,
+    number,
+    labelRu: "Объект " + number,
+    labelUk: "Об'єкт " + number,
+    name: "Объект " + number,
+    shape: "polygon",
+    polygon: corners,
+    centre: c,
+    center: c.mgrs,
+    radiusM,
+  };
+}
+
+function publicCoarse(area) {
+  if (!area) return null;
+  return {
+    id: area.id,
+    number: area.number,
+    labelRu: area.labelRu,
+    labelUk: area.labelUk,
+    polygon: clone(area.polygon),
+    centre: clone(area.centre),
+    radiusM: area.radiusM,
+  };
+}
+
+function buildCoarseAttackerObjectives(strongpoints) {
+  const list = Array.isArray(strongpoints) ? strongpoints : [];
+  const sample = list.find((s) => Array.isArray(s.polygon) && s.polygon.length);
+  if (!sample) return [];
+  const refZone = utmZoneFor(sample.polygon[0].lat, sample.polygon[0].lon);
+  const refHemisphere = sample.polygon[0].lat >= 0 ? "N" : "S";
+  const out = [];
+  let n = 1;
+  const firstLine = list.filter((s) => s && s.kind === "platoon" && s.echelon === 1);
+  if (firstLine.length) {
+    const area = coarseObjectiveFromPolygons(firstLine.map((s) => s.polygon), n, refZone, refHemisphere);
+    if (area) { out.push(area); n += 1; }
+  }
+  const companies = list.filter((s) => s && s.kind === "company").slice().sort((a, b) => String(a.companyId).localeCompare(String(b.companyId)));
+  for (const rop of companies) {
+    const polys = [rop.polygon];
+    if (rop.cpArea && Array.isArray(rop.cpArea.polygon)) polys.push(rop.cpArea.polygon);
+    const area = coarseObjectiveFromPolygons(polys, n, refZone, refHemisphere);
+    if (area) { out.push(area); n += 1; }
+  }
+  return out;
+}
+
+function scenarioSidesTasks(scenario) {
+  return scenario?.sideTasks || null;
+}
+
+/**
+ * Огрублённые цели наступающего. Только районы приказа, без точных опорных пунктов.
+ * Если side не наступает против обороны, возвращает [].
+ */
+export function getAttackerObjectives(scenario, side) {
+  if (!scenario || !SIDES.includes(side)) return [];
+  const tasks = scenarioSidesTasks(scenario);
+  const combo = scenario.sandboxVictory?.taskCombo;
+  if (!tasks || !tasks[side] || tasks[side].type !== "attack") return [];
+  if (combo === "attack_attack") return [];
+  const stored = scenario.attackerObjectivesBySide?.[side]
+    || scenario.sandboxVictory?.attackerObjectivesBySide?.[side]
+    || tasks[side].objectives;
+  if (Array.isArray(stored)) return stored.map(publicCoarse);
+  return [];
+}
+
+/**
+ * Обновить цели сценария, задачи сторон и опорные пункты по фактическим позициям отрядов.
+ * Точные опорные пункты остаются у обороняющейся стороны и в engineStrongpointsBySide.
+ * Наступающий получает только огрублённые районы приказа.
+ */
 export function assignStrongpointObjectives(scenario) {
   if (!scenario || !scenario.sandboxVictory || !scenario.sideTasks) return scenario;
   const taskCombo = scenario.sandboxVictory.taskCombo || "attack_defense";
@@ -914,41 +1050,75 @@ export function assignStrongpointObjectives(scenario) {
       };
     }
   }
+  const attackers = SIDES.filter((s) => scenario.sideTasks[s]?.type === "attack");
+  const singleAttacker = taskCombo === "attack_defense" && attackers.length === 1 ? attackers[0] : null;
+  const defender = singleAttacker ? other(singleAttacker) : null;
+  const coarseByAttacker = {};
+  if (singleAttacker && defender) {
+    coarseByAttacker[singleAttacker] = buildCoarseAttackerObjectives(strongpointsBySide[defender]);
+  }
+
   const objectivesBySide = {};
   for (const side of SIDES) {
     const enemy = other(side);
     const task = scenario.sideTasks[side].type;
-    let obj;
-    let spList;
     if (taskCombo === "attack_attack" && axis) {
-      obj = { ...clone(axis), kind: "axis_key_terrain" };
-      spList = [];
-    } else if (task === "attack") {
-      obj = areas[enemy];
-      spList = strongpointsBySide[enemy];
-    } else {
-      obj = areas[side];
-      spList = strongpointsBySide[side];
+      const obj = { ...clone(axis), kind: "axis_key_terrain" };
+      objectivesBySide[side] = obj;
+      scenario.sideTasks[side].areaId = obj.id;
+      scenario.sideTasks[side].area = clone(obj);
+      scenario.sideTasks[side].objectiveId = obj.id;
+      delete scenario.sideTasks[side].strongpoints;
+      delete scenario.sideTasks[side].objectives;
+      continue;
     }
-    objectivesBySide[side] = clone(obj);
-    scenario.sideTasks[side].areaId = obj.id;
-    scenario.sideTasks[side].area = clone(obj);
-    scenario.sideTasks[side].objectiveId = obj.id;
-    scenario.sideTasks[side].strongpoints = clone(spList);
+    if (singleAttacker && side === singleAttacker) {
+      const coarse = coarseByAttacker[side] || [];
+      const primary = coarse[0] ? clone(coarse[0]) : clone(areas[enemy]);
+      objectivesBySide[side] = primary;
+      scenario.sideTasks[side].areaId = primary.id;
+      scenario.sideTasks[side].area = clone(primary);
+      scenario.sideTasks[side].objectiveId = primary.id;
+      scenario.sideTasks[side].objectives = coarse.map(publicCoarse);
+      scenario.sideTasks[side].strongpoints = coarse.map(publicCoarse);
+      continue;
+    }
+    const own = areas[side];
+    objectivesBySide[side] = clone(own);
+    scenario.sideTasks[side].areaId = own.id;
+    scenario.sideTasks[side].area = clone(own);
+    scenario.sideTasks[side].objectiveId = own.id;
+    scenario.sideTasks[side].strongpoints = clone(strongpointsBySide[side]);
+    delete scenario.sideTasks[side].objectives;
   }
+
   scenario.strongpointsBySide = clone(strongpointsBySide);
   scenario.objectivesBySide = objectivesBySide;
-  scenario.defensiveAreas = areas;
+  const sharedAreas = {};
+  for (const side of SIDES) {
+    if (singleAttacker && side === defender && coarseByAttacker[singleAttacker]?.[0]) {
+      sharedAreas[side] = clone(coarseByAttacker[singleAttacker][0]);
+    } else {
+      sharedAreas[side] = clone(areas[side]);
+    }
+  }
+  scenario.defensiveAreas = sharedAreas;
+  scenario.attackerObjectivesBySide = clone(coarseByAttacker);
   const union = [];
   for (const side of SIDES) {
-    const o = objectivesBySide[side];
-    if (!union.some((x) => x.id === o.id)) union.push(clone(o));
+    let o = objectivesBySide[side];
+    if (singleAttacker && side === defender && coarseByAttacker[singleAttacker]?.[0]) {
+      o = coarseByAttacker[singleAttacker][0];
+    }
+    if (o && !union.some((x) => x.id === o.id)) union.push(clone(o));
   }
   scenario.objectives = union;
+  scenario.sandboxVictory.engineStrongpointsBySide = clone(strongpointsBySide);
   if (scenario.sandboxVictory.rules === "doctrinal") {
-    scenario.sandboxVictory.strongpointsBySide = clone(strongpointsBySide);
+    scenario.sandboxVictory.attackerObjectivesBySide = clone(coarseByAttacker);
     scenario.sandboxVictory.objectivesBySide = clone(objectivesBySide);
-    scenario.sandboxVictory.defensiveAreas = clone(areas);
+    scenario.sandboxVictory.defensiveAreas = clone(sharedAreas);
+    scenario.sandboxVictory.strongpointsBySide = clone(strongpointsBySide);
     if (scenario.doctrineConfig) {
       scenario.doctrineConfig.objectiveZones = union.map((o) => ({
         ...clone(o),

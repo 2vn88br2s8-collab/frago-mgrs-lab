@@ -257,10 +257,11 @@ runTest("5. AI tasks & doctrinal victory objectives use custom bent axis (att/de
   const scAD = buildSandboxScenario(setupAD);
   const atkObj = scAD.sideTasks.zsu.area;
   const defObj = scAD.sideTasks.rf.area;
-  assert.equal(atkObj.id, "def_area_rf");
+  assert.equal(atkObj.id, "obj_1");
   assert.equal(defObj.id, "def_area_rf");
   assert.equal(atkObj.shape, "polygon");
-  assert.ok(Array.isArray(atkObj.polygon) && atkObj.polygon.length > 4, "bent objective polygon follows strip");
+  assert.equal(atkObj.polygon.length, 4, "coarse attacker objective is a grid rectangle");
+  assert.equal(atkObj.labelRu, "Объект 1");
   assert.equal(hasSelfIntersection(atkObj.polygon), false, "objective polygon does not self-intersect");
   assert.ok(typeof atkObj.center === "string" && atkObj.radiusM > 0, "objective has center and radiusM");
   // Точка на передней линии обороняющегося (РФ) внутри цели

@@ -1565,7 +1565,7 @@ function evaluateSandboxDoctrinalVictory(state) {
 
   let result = null;
   const strongpointStatus = [];
-  const spBySide = cfg.strongpointsBySide || null;
+  const spBySide = cfg.engineStrongpointsBySide || cfg.strongpointsBySide || null;
   const power = { zsu: sbPower(state, "zsu", initUnits), rf: sbPower(state, "rf", initUnits) };
   const pct = (x) => Math.round(x * 1000) / 10;
   if (objs && combo === "attack_defense") {
@@ -1817,3 +1817,143 @@ function evaluateSandboxConditionsVictory(state) {
     maxTurns,
   };
 }
+
+function cloneJson(x) {
+  return x === undefined ? undefined : JSON.parse(JSON.stringify(x));
+}
+
+function sandboxCombo(state) {
+  return state?.sandboxVictory?.taskCombo || null;
+}
+
+function attackerSideOf(state) {
+  const tasks = state?.sideTasks;
+  if (!tasks) return null;
+  const attackers = ["zsu", "rf"].filter((s) => tasks[s]?.type === "attack");
+  return attackers.length === 1 ? attackers[0] : null;
+}
+
+function coarseListFor(state, attacker) {
+  const list = state?.sandboxVictory?.attackerObjectivesBySide?.[attacker]
+    || state?.sideTasks?.[attacker]?.objectives
+    || [];
+  return Array.isArray(list) ? list : [];
+}
+
+function stripExactEnemyStrongpoints(view, side) {
+  const enemy = side === "zsu" ? "rf" : "zsu";
+  const attacker = attackerSideOf(view);
+  const combo = sandboxCombo(view);
+  if (!(attacker === side && combo === "attack_defense")) return view;
+  const coarse = cloneJson(view.sandboxVictory?.attackerObjectivesBySide?.[side] || view.sideTasks?.[side]?.objectives || []);
+  const primary = coarse[0] || null;
+  if (view.strongpointsBySide) delete view.strongpointsBySide[enemy];
+  if (view.sandboxVictory) {
+    if (view.sandboxVictory.strongpointsBySide) delete view.sandboxVictory.strongpointsBySide[enemy];
+    delete view.sandboxVictory.engineStrongpointsBySide;
+    if (view.sandboxVictory.defensiveAreas && primary) view.sandboxVictory.defensiveAreas[enemy] = cloneJson(primary);
+  }
+  if (view.sideTasks?.[enemy]) {
+    delete view.sideTasks[enemy].strongpoints;
+    if (primary) view.sideTasks[enemy].area = cloneJson(primary);
+  }
+  if (view.objectivesBySide && primary) view.objectivesBySide[enemy] = cloneJson(primary);
+  if (view.sandboxVictory?.objectivesBySide && primary) view.sandboxVictory.objectivesBySide[enemy] = cloneJson(primary);
+  if (view.sandboxVictory?.strongpointsBySide) delete view.sandboxVictory.strongpointsBySide[side];
+  if (Array.isArray(view.doctrineConfig?.objectiveZones) && primary) {
+    view.doctrineConfig.objectiveZones = view.doctrineConfig.objectiveZones.map((z) => (
+      z && z.id === "def_area_" + enemy ? cloneJson(primary) : z
+    ));
+  }
+  if (view.defensiveAreas && primary) view.defensiveAreas[enemy] = cloneJson(primary);
+  if (Array.isArray(view.units)) view.units = view.units.filter((u) => u && u.side === side);
+  if (Array.isArray(view.casevac?.units)) view.casevac.units = view.casevac.units.filter((u) => u && u.side === side);
+  if (Array.isArray(view.fireSupport?.batteries)) view.fireSupport.batteries = view.fireSupport.batteries.filter((b) => b && b.side === side);
+  if (Array.isArray(view.sandboxBatteries)) view.sandboxBatteries = view.sandboxBatteries.filter((b) => b && b.side === side);
+  if (Array.isArray(view.initialUnits)) view.initialUnits = view.initialUnits.filter((u) => u && u.side === side);
+  if (Array.isArray(view.initialUnitsSnapshot)) view.initialUnitsSnapshot = view.initialUnitsSnapshot.filter((u) => u && u.side === side);
+  if (view.deployment?.sides) delete view.deployment.sides[enemy];
+  if (view.sandboxVictoryResult?.strongpoints) delete view.sandboxVictoryResult.strongpoints;
+  return view;
+}
+
+/**
+ * Статус победы для одной стороны.
+ * Наступающий не получает точную геометрию, unitIds, КСП и эшелон обороны.
+ */
+export function getVictoryStatusForSide(state, side) {
+  const ev = evaluateSandboxVictory(state);
+  const attacker = attackerSideOf(state);
+  const combo = sandboxCombo(state);
+  const out = {
+    status: ev.status,
+    result: ev.result ? {
+      winner: ev.result.winner ?? null,
+      code: ev.result.code ?? null,
+      reasonRu: ev.result.reasonRu ?? null,
+    } : null,
+    turn: ev.turn,
+    maxTurns: ev.maxTurns,
+    rules: ev.rules,
+    taskCombo: ev.taskCombo,
+  };
+  if (attacker === side && combo === "attack_defense") {
+    const coarse = coarseListFor(state, side);
+    const exact = state?.sandboxVictory?.engineStrongpointsBySide?.[side === "zsu" ? "rf" : "zsu"]
+      || [];
+    const statusById = new Map((ev.strongpoints || []).map((s) => [s.id, s]));
+    out.objectives = coarse.map((area, idx) => {
+      let captured = false;
+      let contact = false;
+      if (idx === 0) {
+        const first = exact.filter((s) => s.kind === "platoon" && s.echelon === 1);
+        captured = first.length > 0 && first.every((s) => statusById.get(s.id)?.captured);
+        contact = first.some((s) => statusById.get(s.id)?.contact);
+      } else {
+        const companies = exact.filter((s) => s.kind === "company").slice().sort((a, b) => String(a.companyId).localeCompare(String(b.companyId)));
+        const rop = companies[idx - 1];
+        if (rop) {
+          const members = exact.filter((s) => s.kind === "platoon" && s.companyId === rop.companyId);
+          const cp = (ev.strongpoints || []).find((s) => s.kind === "company_cp" && s.companyId === rop.companyId);
+          captured = members.length > 0 && members.every((s) => statusById.get(s.id)?.captured) && (!cp || cp.captured);
+          contact = members.some((s) => statusById.get(s.id)?.contact) || Boolean(cp?.contact);
+        }
+      }
+      return {
+        id: area.id,
+        number: area.number,
+        labelRu: area.labelRu,
+        labelUk: area.labelUk,
+        captured,
+        contact,
+      };
+    });
+    return out;
+  }
+  if (combo === "defense_defense" || (attacker && attacker !== side)) {
+    out.strongpoints = (ev.strongpoints || [])
+      .filter((s) => s.ownerSide === side)
+      .map((s) => ({
+        id: s.id,
+        kind: s.kind,
+        captured: s.captured,
+        contested: s.contested,
+        heldBy: s.heldBy,
+        streak: s.streak,
+        contact: s.contact,
+      }));
+  }
+  return out;
+}
+
+/**
+ * Представление сохранения для одной стороны.
+ * Полное сохранение остаётся внутренним для движка. Это представление убирает
+ * точные опорные пункты противника, если смотрящий — наступающий.
+ */
+export function getSideSaveView(state, side) {
+  const view = cloneJson(state);
+  return stripExactEnemyStrongpoints(view, side);
+}
+
+export const exportSideView = getSideSaveView;

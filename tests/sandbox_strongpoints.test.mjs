@@ -137,7 +137,8 @@ runTest("4. Strongpoints follow actual post-commit positions, including manual m
 
   const sps = sc.strongpointsBySide.zsu;
   assert.ok(sps.length > 0);
-  assert.deepEqual(sc.sideTasks.rf.strongpoints, sps);
+  assert.deepEqual(sc.sideTasks.zsu.strongpoints, sps, "оборона видит свои точные опорные пункты");
+  assert.ok(Array.isArray(sc.sideTasks.rf.strongpoints) && sc.sideTasks.rf.strongpoints.every((o) => o.number && !o.unitIds && !o.kind), "наступающий получает только огрублённые объекты");
   assert.deepEqual(sc.sandboxVictory.strongpointsBySide.zsu, sps);
 
   const vop = sps.find((s) => s.kind === "platoon" && s.unitIds.includes(movedUnitId));
