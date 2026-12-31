@@ -185,7 +185,7 @@ export function normalizeAxisSides(axisSides) {
 }
 
 function pointToGrid(p, refZone) {
-  const u = latLonToUtm(p.lat, p.lon, { forceZone: refZone });
+  const u = latLonToUtm(p.lat, p.lon, { zone: refZone });
   return { e: u.eastingM, n: u.northingM };
 }
 
@@ -441,6 +441,149 @@ function buildStripFromModel(model, sideSign, frontDepthM, rearDepthM) {
   return { frontGrid, rearGrid, polygonGrid, frontLine, rearLine, corners };
 }
 
+// Простой многоугольник: несоседние рёбра не пересекаются и не касаются.
+function deploymentPolygonSimple(poly) {
+  const n = poly.length;
+  if (n < 3) return false;
+  const cross = (a, b, c) => (b.e - a.e) * (c.n - a.n) - (b.n - a.n) * (c.e - a.e);
+  const on = (a, b, c) => Math.abs(cross(a, b, c)) <= 1e-5 * Math.max(1, Math.hypot(b.e - a.e, b.n - a.n))
+    && c.e >= Math.min(a.e, b.e) - 1e-6 && c.e <= Math.max(a.e, b.e) + 1e-6
+    && c.n >= Math.min(a.n, b.n) - 1e-6 && c.n <= Math.max(a.n, b.n) + 1e-6;
+  let area = 0;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i], b = poly[(i + 1) % n], c = poly[(i + 2) % n];
+    if (Math.hypot(b.e - a.e, b.n - a.n) < 1e-6) return false;
+    // Соседние рёбра не должны возвращаться одно по другому.
+    if (on(a, b, c) || on(b, c, a)) return false;
+    area += a.e * b.n - b.e * a.n;
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const d = poly[j], e = poly[(j + 1) % n];
+      const o1 = cross(a, b, d), o2 = cross(a, b, e), o3 = cross(d, e, a), o4 = cross(d, e, b);
+      if ((((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0)))
+          || on(a, b, d) || on(a, b, e) || on(d, e, a) || on(d, e, b)) return false;
+    }
+  }
+  return Math.abs(area) > 1e-3;
+}
+
+/**
+ * Трапециевидная полоса: передний край следует оси, тыльный — прямой отрезок длиной rearBaseFactor × длина переднего края.
+ * Тыльный край перпендикулярен нормали в середине оси по дуге.
+ * При самопересечении validateContactAxis выдаёт zone_self_intersection;
+ * запасной простой полигон — детерминированная выпуклая оболочка обоих краёв.
+ */
+function trapezoidZoneGrid(frontGrid, center, tangent, normal, frontDepthM, rearDepthM, refZone, refHemisphere, preservedFront = null) {
+  const toGeo = (g) => gridToLatLon(g, refZone, refHemisphere);
+  const frontLine = preservedFront || frontGrid.map(toGeo);
+  const measured = frontLine.map((p) => pointToGrid(p, refZone));
+  let frontLength = 0;
+  for (let i = 1; i < frontLine.length; i++) {
+    frontLength += distanceMeters(frontLine[i - 1], frontLine[i]);
+  }
+  const rearWidth = DEPLOY_DATA.zone.rearBaseFactor * frontLength;
+  const rearCenter = { e: center.e + normal.e * rearDepthM, n: center.n + normal.n * rearDepthM };
+  const makeRear = (width) => [
+    { e: rearCenter.e - tangent.e * width / 2, n: rearCenter.n - tangent.n * width / 2 },
+    { e: rearCenter.e + tangent.e * width / 2, n: rearCenter.n + tangent.n * width / 2 },
+  ];
+  let rearGrid = makeRear(rearWidth);
+  // Длина основания на местности равна удвоенной длине переднего края.
+  const actual = distanceMeters(toGeo(rearGrid[0]), toGeo(rearGrid[1]));
+  if (actual > 0) rearGrid = makeRear(rearWidth * rearWidth / actual);
+  const rearLine = rearGrid.map(toGeo);
+  let polygonGrid = [...measured, ...rearGrid.slice().reverse()];
+  let corners = [...frontLine, ...rearLine.slice().reverse()];
+  const fallback = !deploymentPolygonSimple(polygonGrid);
+  if (fallback) {
+    const unique = [];
+    const byKey = new Map();
+    for (const pt of [...frontLine, ...rearLine]) {
+      const g = pointToGrid(pt, refZone);
+      byKey.set(g.e + "," + g.n, pt);
+      unique.push(g);
+    }
+    polygonGrid = convexHull2D(unique);
+    corners = polygonGrid.map((g) => byKey.get(g.e + "," + g.n));
+  }
+  const frontCenter = { e: center.e + normal.e * frontDepthM, n: center.n + normal.n * frontDepthM };
+  return { frontGrid, rearGrid, polygonGrid, frontLine, rearLine, corners, fallback, refZone, refHemisphere, frontCenter, rearCenter };
+}
+
+function buildTrapezoidFromModel(model, sideSign, frontDepthM, rearDepthM) {
+  const frontGrid = buildOffsetPolyline(model, sideSign, frontDepthM);
+  const seg = model.segments[model.midpoint.segmentIndex];
+  const mid = { e: model.midpoint.e, n: model.midpoint.n };
+  const normal = { e: sideSign * seg.ty, n: -sideSign * seg.tx };
+  // Глубина 15 км на местности от точки переднего края по нормали.
+  const front = gridToLatLon({ e: mid.e + normal.e * frontDepthM, n: mid.n + normal.n * frontDepthM }, model.refZone, model.refHemisphere);
+  const rearDepth = frontDepthM + (rearDepthM - frontDepthM);
+  const rear = gridToLatLon({ e: mid.e + normal.e * rearDepth, n: mid.n + normal.n * rearDepth }, model.refZone, model.refHemisphere);
+  const groundDepth = distanceMeters(front, rear);
+  const adjustedRear = groundDepth > 0
+    ? frontDepthM + (rearDepthM - frontDepthM) * (rearDepthM - frontDepthM) / groundDepth
+    : rearDepthM;
+  return trapezoidZoneGrid(
+    frontGrid, mid, { e: seg.tx, n: seg.ty }, normal,
+    frontDepthM, adjustedRear, model.refZone, model.refHemisphere,
+  );
+}
+
+function buildDefaultTrapezoid(frame, frontDepthM, rearDepthM) {
+  const w = DEPLOY_DATA.zone.halfWidthM;
+  const refZone = utmZoneFor(frame.center.lat, frame.center.lon);
+  const refHemisphere = frame.center.lat >= 0 ? "N" : "S";
+  const frontLine = [toLatLon(frame, -w, frontDepthM), toLatLon(frame, w, frontDepthM)];
+  const frontGrid = frontLine.map((p) => pointToGrid(p, refZone));
+  const frontMid = bearingOffsetMeters(frame.center, frame.rearBearingDeg, frontDepthM);
+  const rearMid = bearingOffsetMeters(frontMid, frame.rearBearingDeg, rearDepthM - frontDepthM);
+  const rearLeft = bearingOffsetMeters(rearMid, frame.axisBearingDeg + 180, 100);
+  const rearRight = bearingOffsetMeters(rearMid, frame.axisBearingDeg, 100);
+  const f = pointToGrid(frontMid, refZone);
+  const b = pointToGrid(rearMid, refZone);
+  const l = pointToGrid(rearLeft, refZone);
+  const rr = pointToGrid(rearRight, refZone);
+  const dl = Math.hypot(b.e - f.e, b.n - f.n) || 1;
+  const normal = { e: (b.e - f.e) / dl, n: (b.n - f.n) / dl };
+  const tl = Math.hypot(rr.e - l.e, rr.n - l.n) || 1;
+  const tangent = { e: (rr.e - l.e) / tl, n: (rr.n - l.n) / tl };
+  return trapezoidZoneGrid(frontGrid, f, tangent, normal, 0, dl, refZone, refHemisphere, frontLine);
+}
+
+function axisLengthError(lengthM) {
+  const limit = DEPLOY_DATA.zone.maxAxisLengthM;
+  // Допуск только на погрешность вычислений; 10 км включительно допустимы.
+  if (lengthM <= limit + 1e-6) return null;
+  return { code: "axis_too_long", valueM: r1(lengthM), limitM: limit, reasonRu: "Линия фронта длиннее 10 км" };
+}
+
+/** Запретить подтверждение развёртывания, если линия фронта длиннее допустимой. */
+export function assertDeploymentAxisLength(scenario, setup = scenario?.setup) {
+  const axes = [scenario?.location?.contactAxis, scenario?.setup?.contactAxis, setup?.contactAxis];
+  let custom = false;
+  for (const raw of axes) {
+    if (!Array.isArray(raw) || raw.length < 2) continue;
+    custom = true;
+    const pts = raw.map(parseContactAxisPoint);
+    if (pts.some((p) => !p)) continue;
+    const err = axisLengthError(buildPolylineModel(pts).totalLengthM);
+    if (err) {
+      const e = new RangeError(err.reasonRu);
+      e.code = err.code;
+      e.reasonRu = err.reasonRu;
+      throw e;
+    }
+  }
+  if (!custom) {
+    const err = axisLengthError(2 * DEPLOY_DATA.zone.halfWidthM);
+    if (err) {
+      const e = new RangeError(err.reasonRu);
+      e.code = err.code;
+      throw e;
+    }
+  }
+}
+
 function sampleOffsetPolylineAt(gridPts, sideSign, acrossM, centerRefLengthM, refZone, refHemisphere) {
   if (!gridPts.length) return null;
   if (gridPts.length === 1) {
@@ -471,7 +614,7 @@ function sampleOffsetPolylineAt(gridPts, sideSign, acrossM, centerRefLengthM, re
 function pointInCoverage(p, bounds) {
   if (!bounds) return true;
   if (Number.isFinite(bounds.utmZone) && Number.isFinite(bounds.minE) && Number.isFinite(bounds.maxE) && Number.isFinite(bounds.minN) && Number.isFinite(bounds.maxN)) {
-    const u = latLonToUtm(p.lat, p.lon, { forceZone: bounds.utmZone });
+    const u = latLonToUtm(p.lat, p.lon, { zone: bounds.utmZone });
     return u.eastingM >= bounds.minE && u.eastingM <= bounds.maxE && u.northingM >= bounds.minN && u.northingM <= bounds.maxN;
   }
   if (Number.isFinite(bounds.minLat) && Number.isFinite(bounds.maxLat) && Number.isFinite(bounds.minLon) && Number.isFinite(bounds.maxLon)) {
@@ -574,13 +717,16 @@ export function validateContactAxis(contactAxis, opts = {}) {
     });
   }
 
+  const tooLong = axisLengthError(model.totalLengthM);
+  if (tooLong) errors.push(tooLong);
+
   const zones = {};
   for (const side of SIDES) {
     const deploySide = axisSides.left === side ? "left" : "right";
     const sideSign = deploySide === "right" ? 1 : -1;
     const d0 = distFor(side);
     const d1 = d0 + depthM;
-    const strip = buildStripFromModel(model, sideSign, d0, d1);
+    const strip = buildTrapezoidFromModel(model, sideSign, d0, d1);
     const rearBearingDeg = r1(norm(model.midpoint.axisBearingDeg + sideSign * 90));
     zones[side] = {
       side,
@@ -594,6 +740,13 @@ export function validateContactAxis(contactAxis, opts = {}) {
       frontLine: strip.frontLine,
       rearLine: strip.rearLine,
     };
+    if (strip.fallback) {
+      warnings.push({
+        code: "zone_self_intersection",
+        side,
+        reasonRu: "Граница полосы развёртывания стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» пересекает сама себя; использована выпуклая оболочка переднего и тыльного краёв.",
+      });
+    }
     const outOfBounds = strip.corners.some((p) => !pointInCoverage(p, coverageBounds));
     if (outOfBounds) {
       warnings.push({
@@ -605,7 +758,7 @@ export function validateContactAxis(contactAxis, opts = {}) {
   }
 
   return {
-    ok: true,
+    ok: errors.length === 0,
     errors,
     warnings,
     points,
@@ -1410,7 +1563,7 @@ export function deploymentFrame(scenario, side) {
     const axis = custom.model.midpoint.axisBearingDeg;
     const rearDeg = norm(axis + sideSign * 90);
     const z = DEPLOY_DATA.zone;
-    const strip = buildStripFromModel(custom.model, sideSign, distM, distM + z.depthM);
+    const strip = buildTrapezoidFromModel(custom.model, sideSign, distM, distM + z.depthM);
     return {
       side,
       isPolyline: true,
@@ -1435,6 +1588,18 @@ export function deploymentFrame(scenario, side) {
     rearBearingDeg: rearDeg,
     distanceFromContactAxisM: distM,
   };
+}
+
+function frameDeploymentZone(frame) {
+  if (!frame.strip) {
+    // Внутренний кэш геометрии кадра не должен попадать в сохраняемые данные.
+    Object.defineProperty(frame, "strip", {
+      value: buildDefaultTrapezoid(frame, frame.distanceFromContactAxisM, frame.distanceFromContactAxisM + DEPLOY_DATA.zone.depthM),
+      configurable: true,
+      enumerable: false,
+    });
+  }
+  return frame.strip;
 }
 
 /** Знак оси «across» для направления вправо, если смотреть в сторону противника. */
@@ -1558,53 +1723,86 @@ export function deploymentZone(scenario, side) {
   const frame = deploymentFrame(scenario, side);
   const z = DEPLOY_DATA.zone;
   const d0 = frame.distanceFromContactAxisM;
-  if (frame.isPolyline) {
-    return {
-      side,
-      frontDepthM: d0,
-      rearDepthM: d0 + z.depthM,
-      halfWidthM: frame.halfWidthM,
-      rearBearingDeg: r1(frame.rearBearingDeg),
-      corners: frame.strip.corners,
-      polygon: frame.strip.corners,
-      frontLine: frame.strip.frontLine,
-      rearLine: frame.strip.rearLine,
-    };
-  }
-  const corners = [
-    toLatLon(frame, -z.halfWidthM, d0),
-    toLatLon(frame, z.halfWidthM, d0),
-    toLatLon(frame, z.halfWidthM, d0 + z.depthM),
-    toLatLon(frame, -z.halfWidthM, d0 + z.depthM),
-  ];
+  const strip = frameDeploymentZone(frame);
   return {
     side,
     frontDepthM: d0,
     rearDepthM: d0 + z.depthM,
-    halfWidthM: z.halfWidthM,
+    halfWidthM: frame.isPolyline ? frame.halfWidthM : z.halfWidthM,
     rearBearingDeg: r1(frame.rearBearingDeg),
-    corners,
+    corners: strip.corners,
+    polygon: strip.corners,
+    frontLine: strip.frontLine,
+    rearLine: strip.rearLine,
   };
+}
+
+function insideFrameZone(frame, pos) {
+  const strip = frameDeploymentZone(frame);
+  const refZone = strip.refZone;
+  const g = pointToGrid(pos, refZone);
+  return pointInPolygon2D(g.e, g.n, strip.polygonGrid, DEPLOY_DATA.zone.toleranceM);
 }
 
 function zoneContains(scenario, side, pos) {
   const frame = deploymentFrame(scenario, side);
-  const z = DEPLOY_DATA.zone;
   const l = toLocal(frame, pos);
-  const tol = z.toleranceM;
-  if (frame.isPolyline) {
-    const g = pointToGrid(pos, frame.polyline.refZone);
-    return {
-      inside: pointInPolygon2D(g.e, g.n, frame.strip.polygonGrid, tol),
-      local: l,
+  return { inside: insideFrameZone(frame, pos), local: l };
+}
+
+/** Детерминированно перенести автоматическую позицию внутрь трапеции.
+ * Первая линия остаётся на переднем крае; остальные отряды по возможности сохраняют глубину. */
+function fitAutoPosition(frame, pos, acrossRight, depthM) {
+  if (insideFrameZone(frame, pos)) return pos;
+  const across = rightSign(frame) * acrossRight;
+  const candidates = [];
+  for (let i = 1; i <= 20; i++) candidates.push(across * (1 - i / 20));
+  const extent = frame.isPolyline ? frame.polyline.totalLengthM / 2 : DEPLOY_DATA.zone.halfWidthM;
+  for (let i = -10; i <= 10; i++) candidates.push(extent * i / 10);
+  for (const a of candidates) {
+    const q = toLatLon(frame, a, depthM);
+    if (insideFrameZone(frame, q)) return q;
+  }
+
+  const strip = frameDeploymentZone(frame);
+  const geo = (g) => gridToLatLon(g, strip.refZone, strip.refHemisphere);
+  if (depthM <= frame.distanceFromContactAxisM + 1e-6) {
+    for (const q of strip.frontLine) if (insideFrameZone(frame, q)) return q;
+  }
+  // Запасная внутренняя точка ищется от середины тыльного основания к переднему краю.
+  let anchor = null;
+  for (const t of [0.5, 0.75, 0.9, 0.25, 0.99, 0.1]) {
+    const q = {
+      e: strip.frontCenter.e + (strip.rearCenter.e - strip.frontCenter.e) * t,
+      n: strip.frontCenter.n + (strip.rearCenter.n - strip.frontCenter.n) * t,
+    };
+    if (pointInPolygon2D(q.e, q.n, strip.polygonGrid, 0)) { anchor = q; break; }
+  }
+  if (!anchor) {
+    const poly = strip.polygonGrid;
+    anchor = {
+      e: poly.reduce((sum, p) => sum + p.e, 0) / poly.length,
+      n: poly.reduce((sum, p) => sum + p.n, 0) / poly.length,
     };
   }
-  return {
-    inside: l.depthM >= frame.distanceFromContactAxisM - tol
-      && l.depthM <= frame.distanceFromContactAxisM + z.depthM + tol
-      && Math.abs(l.acrossM) <= z.halfWidthM + tol,
-    local: l,
-  };
+  const start = pointToGrid(pos, strip.refZone);
+  // Ищем первую точку внутри полигона на пути к внутренней опорной точке.
+  let prev = 0;
+  for (let i = 1; i <= 40; i++) {
+    let hi = i / 40;
+    const at = (t) => ({ e: start.e + (anchor.e - start.e) * t, n: start.n + (anchor.n - start.n) * t });
+    if (pointInPolygon2D(at(hi).e, at(hi).n, strip.polygonGrid, 0)) {
+      let lo = prev;
+      for (let k = 0; k < 12; k++) {
+        const mid = (lo + hi) / 2;
+        if (pointInPolygon2D(at(mid).e, at(mid).n, strip.polygonGrid, 0)) hi = mid;
+        else lo = mid;
+      }
+      return geo(at(Math.min(1, hi + 1 / 400)));
+    }
+    prev = hi;
+  }
+  return geo(anchor);
 }
 
 // ---------------------------------------------------------------------------
@@ -1912,7 +2110,8 @@ export function applyDeploymentToScenario(scenario, getStructure) {
       for (const u of units) {
         const p = placed.get(u.structureNodeId);
         if (!p) continue;
-        moveUnit(u, toLatLonRight(frame, p.across, frame.distanceFromContactAxisM + p.depth));
+        const depthM = frame.distanceFromContactAxisM + p.depth;
+          moveUnit(u, fitAutoPosition(frame, toLatLonRight(frame, p.across, depthM), p.across, depthM));
         echelonByUnit[u.id] = {
           echelon: p.echelon,
           platoonEchelon: p.platoonEchelon ?? (p.echelon === 2 ? 2 : 1),
@@ -2160,6 +2359,7 @@ function unitIdOf(u) { return u.id; }
  * → { setup, scenario }
  */
 export function commitDeployment(phase) {
+  assertDeploymentAxisLength(phase.scenario, phase.setup);
   const setup = clone(phase.setup);
   if (!setup.deployment) setup.deployment = {};
   for (const side of SIDES) {
@@ -2296,7 +2496,12 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
   const observation = [];
   const cover = [];
   const add = (code, unitIds, reasonRu, valueM, limitM) => violations.push({ code, unitIds, reasonRu, ...(valueM !== undefined ? { valueM: r1(valueM) } : {}), ...(limitM !== undefined ? { limitM } : {}) });
-  if (!squads.length) return { ok: true, violations, checks: { observation, cover } };
+  for (const u of units) {
+    if (u.position && !insideFrameZone(frame, u.position)) {
+      add("outside_deployment_zone", [u.id], (u.shortName || u.id) + ": позиция вне зоны развёртывания стороны.");
+    }
+  }
+  if (!squads.length) return { ok: violations.length === 0, violations, checks: { observation, cover } };
 
   const frontDepth = Math.min(...squads.map((u) => loc.get(u.id).depthM));
   const rights = squads.map((u) => loc.get(u.id).rightM);

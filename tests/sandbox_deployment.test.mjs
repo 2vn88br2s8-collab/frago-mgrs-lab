@@ -244,7 +244,10 @@ test("9. Все отряды стоят в зоне своей стороны; �
     const z = D.deploymentZone(sc, side);
     for (const u of sc.units.filter((x) => x.side === side)) {
       const l = local(sc, side, u.position);
-      assert.ok(l.depthM >= z.frontDepthM - 1 && l.depthM <= z.rearDepthM + 1 && Math.abs(l.acrossM) <= z.halfWidthM + 1, u.id);
+      const depth = l.depthM;
+      const t = Math.max(0, Math.min(1, (depth - z.frontDepthM) / (z.rearDepthM - z.frontDepthM)));
+      const half = 2500 + (5000 - 2500) * t;
+      assert.ok(depth >= z.frontDepthM - 1 && depth <= z.rearDepthM + 1 && Math.abs(l.acrossM) <= half + 2, u.id);
     }
   }
   const data = JSON.parse(fs.readFileSync(path.join(ROOT, "data/sandbox_deployment.json"), "utf8"));

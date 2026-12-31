@@ -263,8 +263,8 @@ test("7. Ручное перемещение с нарушением нормы:
   // Вне зоны — прежний отказ.
   let far = null;
   for (let b = 0; b < 360 && !far; b += 1) {
-    const p = offsetMeters(u.position, b, 6000);
-    if (g.depth(p) > g.depth(u.position) + 5000) far = p;
+    const p = offsetMeters(u.position, b, 16000);
+    if (g.depth(p) > g.depth(u.position) + 15500) far = p;
   }
   const rej = D.validateDeploymentMove(ph, "zsu", u.id, far);
   assert.equal(rej.ok, false);
