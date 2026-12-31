@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import * as E from "../src/engineering.js";
 import { offsetMeters, distanceMeters } from "../src/mgrs.js";
 import rules from "../data/engineering_rules.json" with { type: "json" };
+const FORBIDDEN_ABBR = "\u0411\u0420\u041E";
+const FORBIDDEN_ABBR_RE = new RegExp("(?<![\\p{L}\\p{N}_])" + FORBIDDEN_ABBR + "(?![\\p{L}\\p{N}_])", "u");
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ANCHOR = { lat: 50.6025, lon: 30.1895 };
@@ -135,7 +137,7 @@ test("buildFortLine: явные spec.facingDeg и spec.line работают к�
 // 2. Правила и запас
 // ---------------------------------------------------------------------------
 
-test("data/engineering_rules.json: валидная схема, tag 'допущение', без 'БРО'", () => {
+test("data/engineering_rules.json: валидная схема, tag 'допущение', без запрещённого сокращения", () => {
   const raw = fs.readFileSync(path.join(ROOT, "data/engineering_rules.json"), "utf8");
   assert.equal(rules.schema, "frago-mgrs-engineering-rules-v1");
   assert.equal(rules.stock.defaultSquad.tag, "допущение");
@@ -145,7 +147,7 @@ test("data/engineering_rules.json: валидная схема, tag 'допущ�
   assert.equal(rules.consumption.wire.tag, "допущение");
   assert.equal(rules.installation.tag, "допущение");
   assert.equal(rules.wireTransit.tag, "допущение");
-  assert.equal(/\bБРО\b/.test(raw), false, "не использовать сокращение БРО");
+  assert.equal(FORBIDDEN_ABBR_RE.test(raw), false, "не использовать запрещённое сокращение");
 });
 
 test("getEngineeringStock читает без изменения unit; ensureEngineeringStock создаёт запас", () => {
@@ -424,7 +426,7 @@ test("детерминизм и отсутствие Math.random в src/engineer
   for (const rel of ["src/engineering.js", "ui/engineering_ui.js"]) {
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
     assert.equal(/Math\.random\s*\(/.test(src), false, rel + " не должен использовать Math.random");
-    assert.equal(/\bБРО\b/.test(src), false, rel + " не должен использовать сокращение БРО");
+    assert.equal(FORBIDDEN_ABBR_RE.test(src), false, rel + " не должен использовать запрещённое сокращение");
   }
   const runOnce = () => {
     const es = E.createEngineeringState({ seed: 99 });

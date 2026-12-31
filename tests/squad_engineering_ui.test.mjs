@@ -8,6 +8,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as E from "../src/engineering.js";
 import { openEngineeringPanel, renderEngineeringStock } from "../ui/engineering_ui.js";
+const FORBIDDEN_ABBR = "\u0411\u0420\u041E";
+const FORBIDDEN_ABBR_RE = new RegExp("(?<![\\p{L}\\p{N}_])" + FORBIDDEN_ABBR + "(?![\\p{L}\\p{N}_])", "u");
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ANCHOR = { lat: 50.6025, lon: 30.1895 };
@@ -234,13 +236,13 @@ test("полностью пустой запас выключает кнопку
   panel.close();
 });
 
-test("ui/engineering_ui.css: тёмный тактический стиль, крупные кнопки для 390×844, без горизонтальной прокрутки и без 'БРО'", () => {
+test("ui/engineering_ui.css: тёмный тактический стиль, крупные кнопки для 390×844, без горизонтальной прокрутки и без запрещённого сокращения", () => {
   const css = fs.readFileSync(path.join(ROOT, "ui/engineering_ui.css"), "utf8");
   assert.ok(css.includes("#12161c"), "тёмный фон");
   assert.ok(css.includes("overflow-x: hidden"), "без горизонтальной прокрутки");
   assert.ok(css.includes("min-height: 44px") || css.includes("min-height: 48px"), "крупные кнопки для касания");
   assert.ok(css.includes("@media (max-width: 420px)"), "адаптация под экран 390×844");
-  assert.equal(/\bБРО\b/.test(css), false, "не использовать сокращение БРО");
+  assert.equal(FORBIDDEN_ABBR_RE.test(css), false, "не использовать запрещённое сокращение");
 });
 
 console.log("\n[squad_engineering_ui] Итого: " + passed + "/" + (passed + failed) + " пройдено, " + failed + " провалено");
