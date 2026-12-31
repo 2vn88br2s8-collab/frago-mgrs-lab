@@ -106,6 +106,7 @@ const specialists = [
   { name: "sensor_fusion_perf", file: "./sensor_fusion_perf.test.mjs" },
   { name: "terrain_los_turn_cache", file: "./terrain_los_turn_cache.test.mjs" },
   { name: "poligon_state_retention", file: "./poligon_state_retention.test.mjs" },
+  { name: "vehicle_fire_casualties", file: "./vehicle_fire_casualties.test.mjs" },
   { name: "engineering_chain", file: "./engineering_chain.test.mjs" },
   { name: "poligon_ai", file: "./poligon_ai.test.mjs" },
 ];
