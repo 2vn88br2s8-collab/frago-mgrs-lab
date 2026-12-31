@@ -1599,6 +1599,9 @@ function planAiTaskTurn(state, g, options, task) {
   if (view.ao?.center && Array.isArray(view.objectives)) {
     view.objectives = view.objectives.filter((o) => o.center && dist(o.center, view.ao.center) <= (view.ao.radiusM ?? Infinity));
   }
+  if (view.detectedEnemies.some((e) => e.knownDestroyed === true)) {
+    view.detectedEnemies = view.detectedEnemies.filter((e) => e.knownDestroyed !== true);
+  }
   const type = task.type === "defense" ? "defense" : "attack";
   const area = taskAreaOf(state, g, task, view);
   const units = [...view.friendlyUnits].sort((a, b) => String(a.id).localeCompare(String(b.id)));
@@ -2302,7 +2305,7 @@ export function planAiTurn(state, side = "rf", options = {}) {
       orders.push({ ...base, role: "incapable", reason: name + ": нет боеспособных бойцов — подразделение не получает задач." });
       continue;
     }
-    const threats = view.detectedEnemies.filter((e) => e.position);
+    const threats = view.detectedEnemies.filter((e) => e.position && e.knownDestroyed !== true);
     const nearThreat = nearestOf(unit.position, threats);
 
     // 1. Отход
@@ -2328,8 +2331,7 @@ export function planAiTurn(state, side = "rf", options = {}) {
 
     // 2. Боевой контакт
     if (threats.length) {
-      const liveThreats = threats.filter((e) => e.knownDestroyed !== true);
-      const scored = liveThreats.map((e) => scoreTarget(view, unit, e)).sort((a, b) => (b.score - a.score) || String(a.enemy.id).localeCompare(String(b.enemy.id)));
+      const scored = threats.map((e) => scoreTarget(view, unit, e)).sort((a, b) => (b.score - a.score) || String(a.enemy.id).localeCompare(String(b.enemy.id)));
       const fireable = scored.filter((s) => s.los && s.inRange);
       if (fireable.length) {
         const best = fireable[0];

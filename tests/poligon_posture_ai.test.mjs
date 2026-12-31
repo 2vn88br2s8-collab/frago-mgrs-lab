@@ -8,7 +8,9 @@ import * as PF from "../src/sandbox_personnel_factory.js";
 import * as D from "../src/sandbox_deployment.js";
 import * as TE from "../src/turn_engine.js";
 import * as FOW from "../src/fow_istar.js";
-import { planAiTurn, viewFor } from "../src/ai_commander.js";
+import { planAiTurn, applyAiOrders, viewFor } from "../src/ai_commander.js";
+import { weaponProfile, squadWeaponRangeCheck } from "../src/squad_combat.js";
+import { isPointInZone } from "../src/victory.js";
 const AI_VIEW = { viewFor };
 import { distanceMeters, offsetMeters, describePosition } from "../src/mgrs.js";
 import { createSoldier } from "../src/soldier_model.js";
@@ -365,6 +367,109 @@ test("10. Подразделение с приказом на огонь по Kn
     console.log("INFO " + k + ": приказов ИИ на огонь проверено " + checked + ", без стрельбы " + missed.length + ", исключено " + JSON.stringify(excused) + (missed.length ? ": " + missed.slice(0, 6).join("; ") : ""));
     assert(missed.length === 0, k + ": не стреляли при приказе и Known-цели: " + missed.slice(0, 6).join("; "));
   }
+  // Прямые случаи на небольших состояниях, построенных вручную.
+  const DA = describePosition({ lat: 50.60385, lon: 30.19215 }).mgrs;
+  const at = (dx, dy = 0) => {
+    const q = offsetMeters(DA, dx, dy);
+    return { lat: q.lat, lon: q.lon, mgrs: q.mgrs };
+  };
+  const make = (side, distance) => {
+    const enemy = side === "zsu" ? "rf" : "zsu";
+    const mk = (id, sd, pos) => ({
+      id, name: id, side: sd, role: "infantry", structureRole: "mechanized", position: pos,
+      soldiers: Array.from({ length: 6 }, (_, i) => {
+        const so = createSoldier({ side: sd, id: id + "_s" + i, seed: i + 1, position: pos });
+        so.weaponId = "ak74";
+        so.secondaryWeaponId = null;
+        so.extraWeapons = [];
+        return so;
+      }),
+    });
+    const me = side + "_mr1_pl1_sq1";
+    const tg = enemy + "_mr1_pl1_sq1";
+    const st = TE.createGameState({
+      seed: 91, turn: 1, playerSide: side,
+      units: [mk(me, side, at(0)), mk(tg, enemy, at(distance))],
+      controllers: { [side]: "ai", [enemy]: "human" },
+    });
+    const own = st.units.find((u) => u.id === me);
+    const target = st.units.find((u) => u.id === tg);
+    for (const u of st.units) for (const so of u.soldiers) {
+      so.weaponId = "ak74";
+      so.secondaryWeaponId = null;
+      so.extraWeapons = [];
+      if (so.combat && typeof so.combat === "object") so.combat.ammo = { ...(so.combat.ammo || {}), ak74: weaponProfile("ak74").ammo };
+      if (so.ammo && typeof so.ammo === "object") so.ammo.ak74 = weaponProfile("ak74").ammo;
+    }
+    target.holdFire = true;
+    const task = { type: "defense", areaId: "band", area: { id: "band", name: "Район", center: at(0), radiusM: 500 } };
+    st.mode = "poligon";
+    st.sideTasks = { [side]: task };
+    st.intel.contacts[side][tg] = {
+      targetId: tg, contactId: "C-" + side + "-1", targetSide: enemy,
+      level: "identified", observedLevel: "identified", confidence: 1,
+      lastSeenTurn: st.turn, estimatedPosition: { ...target.position },
+      uncertaintyRadiusM: 3, ageTurns: 0, stale: false, expired: false,
+      reportedClass: "infantry", reportedType: "infantry",
+      reportedAliveCount: target.soldiers.length, reportedSoldierCount: target.soldiers.length,
+      reportedStatus: {}, reportedSoldiers: target.soldiers.map((x) => ({ id: x.id, alive: true })),
+      lastSeenBy: [me],
+    };
+    const plan = (type = "defense") => {
+      const t = { ...task, type };
+      return planAiTurn(st, side, { view: FOW.buildIntelViewForSide(st, side, { turn: st.turn }), task: t });
+    };
+    const ordered = (type) => plan(type).orders.find((o) => o.unitId === me)?.fireTargetId ?? null;
+    return { st, own, target, me, tg, enemy, plan, ordered };
+  };
+
+  for (const side of ["zsu", "rf"]) {
+    // Known-цель в дальности: приказ на огонь и выстрел в тот же ход.
+    {
+      const f = make(side, 200);
+      for (const type of ["defense", "attack"]) assert(f.ordered(type) === f.tg, side + " " + type + ": должен быть приказ на огонь, получено " + f.ordered(type));
+      const rep = TE.resolveTurn(f.st, { returnFire: true });
+      const applied = rep.aiAppliedBySide?.[side]?.applied?.find((a) => a.unitId === f.me);
+      assert(applied && applied.fireTargetId === f.tg, side + ": ИИ применил приказ на огонь: " + JSON.stringify(applied ?? null));
+      const fired = (rep.engagements || []).some((e) => (e.attackerId === f.me && e.targetId === f.tg && (e.shots ?? 1) > 0) || (e.targetId === f.me && e.returnFire && (e.returnShots ?? 0) > 0));
+      assert(fired, side + ": подразделение с приказом открыло огонь в тот же ход");
+    }
+    // Цель уничтожена по BDA своей стороны.
+    {
+      const f = make(side, 200);
+      f.st.sideIntel = { [side]: [{ kind: "bda", targetId: f.tg, targetDestroyed: true, turn: 1 }], [f.enemy]: [] };
+      for (const type of ["defense", "attack"]) assert(!f.ordered(type), side + " " + type + ": BDA — цель уничтожена, приказа на огонь быть не должно");
+      const pl = f.plan("defense");
+      pl.orders[0].fireTargetId = f.tg;
+      applyAiOrders(f.st, pl);
+      assert(!f.own.fireTargetId, side + ": применение приказа не назначает уничтоженную по BDA цель");
+      const generic = planAiTurn(f.st, side, { view: FOW.buildIntelViewForSide(f.st, side, { turn: f.st.turn }) });
+      assert(generic.orders.every((o) => !o.fireTargetId), side + ": общий планировщик не стреляет по уничтоженной цели");
+    }
+    // Цель уничтожена по наблюдаемому контакту.
+    {
+      const f = make(side, 200);
+      f.st.intel.contacts[side][f.tg].reportedAliveCount = 0;
+      for (const type of ["defense", "attack"]) assert(!f.ordered(type), side + " " + type + ": наблюдаемое уничтожение — приказа на огонь быть не должно");
+    }
+    // Фактически цель уничтожена, но своей стороне это неизвестно: решение только по Known.
+    {
+      const f = make(side, 200);
+      f.target.destroyed = true;
+      f.st.sideIntel = { [side]: [], [f.enemy]: [{ kind: "bda", targetId: f.tg, targetDestroyed: true, turn: 1 }] };
+      assert(f.ordered("defense") === f.tg, side + ": без известного BDA ИИ не использует фактическое состояние цели");
+    }
+    // Вне дальности движка. Дальнобойное оружие в общем списке подразделения движок не учитывает.
+    {
+      const distance = weaponProfile("ak74").maxRangeM + 200;
+      const f = make(side, distance);
+      f.own.weapons = ["stugna"];
+      assert(!squadWeaponRangeCheck(f.own, { id: f.tg, side: f.enemy, position: f.target.position }), side + ": движок считает цель вне дальности");
+      for (const type of ["defense", "attack"]) assert(!f.ordered(type), side + " " + type + ": вне дальности движка приказа на огонь быть не должно");
+      const generic = planAiTurn(f.st, side, { view: FOW.buildIntelViewForSide(f.st, side, { turn: f.st.turn }) });
+      assert(generic.orders.every((o) => !o.fireTargetId), side + ": общий планировщик не приказывает огонь вне дальности движка");
+    }
+  }
 });
 
 test("11. Встречный бой (атака/атака): обе стороны ведут разведку впереди; оборона/оборона: держат позиции, разведка ищет в пределах своей зоны, без атаки", () => {
@@ -403,6 +508,52 @@ test("12. Полигон: ИИ не использует запасные цел
   for (const side of ["zsu", "rf"]) {
     const v = viewFor(bare, side, {});
     assert(v.objectives.length === 0, side + ": Полигон без целей не должен получать запасные цели: " + v.objectives.map((o) => o.id).join(","));
+  }
+});
+
+test("13. Многоугольный район задачи: наступающий идёт в полосу, оборона удерживает позиции внутри", () => {
+  const A = describePosition({ lat: 50.60385, lon: 30.19215 }).mgrs;
+  const at = (dx, dy = 0) => {
+    const q = offsetMeters(A, dx, dy);
+    return { lat: q.lat, lon: q.lon, mgrs: q.mgrs };
+  };
+  const mk = (id, side, pos, parent = "mr1_pl1") => ({
+    id, side, parentNodeId: parent, role: "infantry", structureRole: "mechanized", position: pos,
+    soldiers: Array.from({ length: 6 }, (_, i) => createSoldier({ side, id: id + "_s" + i, seed: i + 1, position: pos })),
+  });
+  // Узкая длинная полоса: описывающий круг намного больше самой полосы.
+  const polygon = [at(0, -2000), at(0, 2000), at(400, 2000), at(400, -2000)];
+  const area = { id: "def_area_rf", name: "Район обороны", shape: "polygon", polygon, center: at(200, 0), radiusM: 2100 };
+  const goal = (o) => { const w = o?.route?.waypoints; return w && w.length ? w[w.length - 1] : null; };
+
+  {
+    const st = TE.createGameState({
+      seed: 12, turn: 1,
+      units: [mk("rf_mr1_pl1_sq1", "rf", at(-300, 300)), mk("rf_mr1_pl1_sq2", "rf", at(200, -300))],
+      controllers: { zsu: "ai", rf: "ai" },
+    });
+    st.mode = "poligon";
+    st.objectivesBySide = { rf: area };
+    const plan = planAiTurn(st, "rf", { view: { detectedEnemies: [], friendlyUnits: st.units }, task: { type: "defense", areaId: area.id } });
+    const out = plan.orders.find((o) => o.unitId === "rf_mr1_pl1_sq1");
+    const inn = plan.orders.find((o) => o.unitId === "rf_mr1_pl1_sq2");
+    assert(goal(out) && isPointInZone(goal(out), area), "оборона вне полосы входит в многоугольник: " + JSON.stringify(out));
+    assert(!goal(inn), "оборона внутри полосы удерживает позицию");
+  }
+  {
+    const st = TE.createGameState({
+      seed: 12, turn: 1,
+      units: [mk("zsu_mr1_pl1_sq1", "zsu", at(200, -1700)), mk("zsu_mr1_pl1_sq2", "zsu", at(-100, 0))],
+      controllers: { zsu: "ai", rf: "ai" },
+    });
+    st.mode = "poligon";
+    st.units[0].position = at(-150, 1900);
+    const plan = planAiTurn(st, "zsu", { view: { detectedEnemies: [], friendlyUnits: st.units }, task: { type: "attack", areaId: area.id, area } });
+    for (const o of plan.orders) {
+      const g = goal(o);
+      assert(g, "наступающий движется к полосе: " + o.unitId + " " + o.role);
+      assert(isPointInZone(g, area), "цель скачка наступающего в полосе: " + o.unitId + " " + JSON.stringify(g));
+    }
   }
 });
 
