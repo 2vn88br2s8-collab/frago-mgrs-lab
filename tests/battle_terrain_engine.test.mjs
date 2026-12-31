@@ -226,7 +226,12 @@ test("without a snapshot the result matches the baseline", () => {
   assert.equal(a.state, b.state);
   assert.equal(a.reps, b.reps);
   const sha = (s) => createHash("sha256").update(s).digest("hex");
-  assert.equal(sha(a.state), "25e84080204dd2095c897271972ede763ab9440ba4f9f82519d8b0e4ae72cda6");
+  // Canonical form independent of initialUnits storage compaction.
+  // Derived from the pre-change engine (14c1cec) by normalizing its initialUnits
+  // with compactInitialUnits; its original serialized-state hash was 25e84080….
+  const canonical = JSON.parse(a.state);
+  TE.compactInitialUnits(canonical);
+  assert.equal(sha(JSON.stringify(canonical)), "add6210ae765f204fe84a03c79d51b12d2266df4dad5917b99795bd740c4dded");
   assert.equal(sha(a.reps), "22311e28b347eafa800f1071ecdc2164d6010daaaf8c462c714c82527c9403ef");
   assert.equal(a.state.includes("terrainSnapshot"), false);
   assert.equal(a.state.includes("terrainRequest"), false);
