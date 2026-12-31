@@ -22,12 +22,18 @@ const MIME = {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let passed = 0;
 let failed = 0;
+let cleanupBrowser = null;
 async function test(name, fn) {
   try {
     await fn();
     passed++;
     console.log("PASS  " + name);
   } catch (e) {
+    if (cleanupBrowser) {
+      const cleanup = cleanupBrowser;
+      cleanupBrowser = null;
+      try { await cleanup(); } catch {}
+    }
     failed++;
     console.log("FAIL  " + name + " :: " + ((e && e.stack) || e));
   }
@@ -56,7 +62,13 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": MIME[path.extname(full)] || "application/octet-stream" });
   fs.createReadStream(full).pipe(res);
 });
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
+await new Promise((r, reject) => {
+  server.once("error", reject);
+  server.listen(0, "127.0.0.1", () => {
+    server.off("error", reject);
+    r(undefined);
+  });
+});
 const baseUrl = "http://127.0.0.1:" + server.address().port + "/index.html";
 
 const STUB = [
@@ -114,11 +126,11 @@ const SPY = String.raw`(() => {
 let chromeSeq = 0;
 async function openPage(width, height) {
   chromeSeq++;
-  const cdpPort = 9900 + (process.pid % 80) + chromeSeq;
+  let cdpPort = 0;
   const profile = "/tmp/chrome-terrain-restore-" + process.pid + "-" + chromeSeq;
   const chrome = spawn("google-chrome", [
     "--headless=new", "--no-sandbox", "--disable-gpu",
-    "--remote-debugging-port=" + cdpPort,
+    "--remote-debugging-port=0",
     "--window-size=" + width + "," + height,
     "--user-data-dir=" + profile,
     "about:blank",
@@ -126,12 +138,59 @@ async function openPage(width, height) {
   let ws = null;
   let seq = 1;
   const pending = new Map();
+  let launchError = null;
+  chrome.on("error", (e) => { launchError = e; });
+  const failPending = (error) => {
+    for (const [id, p] of pending) {
+      clearTimeout(p.timer);
+      pending.delete(id);
+      p.reject(error);
+    }
+  };
+  const dispose = async () => {
+    failPending(new Error("Соединение с браузером закрыто"));
+    try { if (ws) ws.close(); } catch {}
+    if (chrome.exitCode === null && chrome.signalCode === null && chrome.pid) {
+      const exited = new Promise((r) => chrome.once("exit", r));
+      chrome.kill("SIGKILL");
+      await Promise.race([exited, sleep(1000)]);
+    }
+    await sleep(200);
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  };
+  const onExit = () => {
+    try { chrome.kill("SIGKILL"); } catch {}
+    try { fs.rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch {}
+  };
+  process.once("exit", onExit);
+  chrome.on("exit", () => failPending(new Error("Браузер завершился во время теста")));
+  const release = async () => {
+    cleanupBrowser = null;
+    await dispose();
+    process.off("exit", onExit);
+  };
+  cleanupBrowser = release;
   const pageErrors = [];
   const external = [];
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     const id = seq++;
-    pending.set(id, { resolve, reject });
-    ws.send(JSON.stringify({ id, method, params }));
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("Нет ответа браузера: " + method + (params.expression ? " " + String(params.expression).slice(0, 160) : "")));
+    }, 60000);
+    pending.set(id, {
+      timer,
+      resolve: (value) => { clearTimeout(timer); resolve(value); },
+      reject: (error) => { clearTimeout(timer); reject(error); },
+    });
+    try {
+      if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("Соединение с браузером закрыто");
+      ws.send(JSON.stringify({ id, method, params }));
+    } catch (e) {
+      clearTimeout(timer);
+      pending.delete(id);
+      reject(e);
+    }
   });
   const evalJs = async (expr) => {
     const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
@@ -139,17 +198,35 @@ async function openPage(width, height) {
     return r.result?.value;
   };
   let page = null;
-  for (let i = 0; i < 60; i++) {
-    try {
-      const list = await (await fetch("http://127.0.0.1:" + cdpPort + "/json")).json();
-      page = list.find((t) => t.type === "page");
-      if (page) break;
-    } catch {}
-    await sleep(150);
+  try {
+    for (let i = 0; i < 60; i++) {
+      if (launchError) throw launchError;
+      if (chrome.exitCode !== null || chrome.signalCode !== null) throw new Error("Браузер завершился до запуска теста");
+      try {
+        if (!cdpPort) {
+          const active = fs.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n");
+          const value = Number(active[0]);
+          if (Number.isInteger(value) && value > 0) cdpPort = value;
+        }
+        if (cdpPort) {
+          const list = await (await fetch("http://127.0.0.1:" + cdpPort + "/json", { signal: AbortSignal.timeout(1000) })).json();
+          page = list.find((t) => t.type === "page");
+          if (page) break;
+        }
+      } catch {}
+      await sleep(150);
+    }
+    assert(page, "Chrome CDP не запустился");
+    ws = new WebSocket(page.webSocketDebuggerUrl);
+    await new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error("Истекло время подключения к браузеру")), 5000);
+      ws.onopen = () => { clearTimeout(timer); res(undefined); };
+      ws.onerror = (e) => { clearTimeout(timer); rej(e); };
+    });
+  } catch (e) {
+    await release();
+    throw e;
   }
-  assert(page, "Chrome CDP не запустился");
-  ws = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
   ws.onmessage = (ev) => {
     const m = JSON.parse(String(ev.data));
     if (m.id && pending.has(m.id)) {
@@ -170,6 +247,8 @@ async function openPage(width, height) {
       }
     }
   };
+  ws.onclose = () => failPending(new Error("Соединение с браузером закрыто"));
+
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
@@ -180,19 +259,27 @@ async function openPage(width, height) {
   await send("Page.addScriptToEvaluateOnNewDocument", { source: RECORD_JS });
   await send("Page.addScriptToEvaluateOnNewDocument", { source: "import('/src/battle_terrain_online.js').then((mod) => { mod.setDemCropFetcher(async (req) => { const cols = req.cols, rows = req.rows; const elevations = []; const shift = Number(sessionStorage.getItem('__bt_dem_shift') || 0); for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) elevations.push(shift + 110 + ((r * 7 + c * 3) % 40)); return { cols, rows, bbox: req.bbox, resolutionM: req.resolutionM, elevations, bytesFetched: cols * rows * 2 }; }, { providerId: 'test_dem', providerVersion: '1' }); });" });
   const navigate = async () => {
+    await evalJs("window.__BT_PREVIOUS_DOCUMENT__ = true; true");
     await send("Page.navigate", { url: baseUrl });
     for (let i = 0; i < 60; i++) {
       await sleep(150);
-      if (await evalJs("Boolean(window.__MGRS_APP__)")) break;
+      try {
+        if (await evalJs("Boolean(!window.__BT_PREVIOUS_DOCUMENT__ && window.__MGRS_APP__)")) break;
+      } catch (e) {
+        if (!/Execution context was destroyed|Cannot find context|execution context/i.test(String(e && e.message))) throw e;
+      }
     }
     await sleep(300);
   };
-  await navigate();
+
+  try {
+    await navigate();
+  } catch (e) {
+    await release();
+    throw e;
+  }
   const close = async () => {
-    try { ws.close(); } catch {}
-    chrome.kill("SIGKILL");
-    await sleep(200);
-    fs.rmSync(profile, { recursive: true, force: true });
+    await release();
   };
   const externalNonTiles = () => external.filter((u) => !/tile\.opentopomap\.org/.test(u));
   return { send, evalJs, pageErrors, close, navigate, external, externalNonTiles };
@@ -365,7 +452,7 @@ await test("3. Несовпадение данных: предупреждени
     await page.navigate();
     await sleep(1500);
     await installDemShift(evalJs, 25);
-    await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + ")");
+    await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + "); true");
     await sleep(600);
     const loading = await statusDom(evalJs);
     assert(loading.visible, "статус восстановления виден во время загрузки");
@@ -405,7 +492,7 @@ await test("4. Офлайн при восстановлении: локальн�
     await evalJs("Object.defineProperty(navigator, 'onLine', { configurable: true, get: () => false })");
     await setMode(evalJs, "reject");
     await evalJs(RECORD_JS);
-    await evalJs("window.__BT_REQS__.length = 0; window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + ")");
+    await evalJs("window.__BT_REQS__.length = 0; window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + "); true");
     await evalJs("window.__MGRS_APP__.battleTerrain.whenRestored()");
     await sleep(300);
     const done = await statusDom(evalJs);
@@ -417,7 +504,7 @@ await test("4. Офлайн при восстановлении: локальн�
     await setMode(evalJs, "ok");
     await evalJs("Object.defineProperty(window, '__BATTLE_TERRAIN_FETCH__', { configurable: true, get() { window.__btHardErrors = (window.__btHardErrors || 0) + 1; throw new Error('hard restore error'); } }); true");
     try {
-      await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + ")");
+      await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + "); true");
       await evalJs("window.__MGRS_APP__.battleTerrain.whenRestored()");
       await sleep(300);
     } finally {
@@ -437,7 +524,7 @@ await test("5. Хранилища не содержат сетку рельеф�
     await sleep(2600);
     const saved = await evalJs("(async () => { const panels = window.__MGRS_APP__.tacticalPanels; return { has: !!panels, keys: panels ? Object.keys(panels) : [] }; })()");
     await evalJs("(async () => { const m = await import('/ui/tactical_panels.js'); return true; })()");
-    await evalJs("window.__MGRS_APP__.tacticalPanels.manualSave()"); 
+    await evalJs("window.__MGRS_APP__.tacticalPanels.manualSave(); true");
     await sleep(800);
     const manual = await evalJs(`(async () => {
       const db = await new Promise((res) => { const r = indexedDB.open('frago_mgrs_autosave_v1'); r.onsuccess = () => res(r.result); r.onerror = () => res(null); });
@@ -449,7 +536,7 @@ await test("5. Хранилища не содержат сетку рельеф�
     assert(manual.hasReq, "запись боя хранит параметры запроса местности");
     assert(!manual.legacy, "запись боя не пишется в localStorage");
     await evalJs("sessionStorage.setItem('__bt_reqs', '[]')");
-    await evalJs("window.__MGRS_APP__.tacticalPanels.startReplay()"); 
+    await evalJs("(async () => { await window.__MGRS_APP__.tacticalPanels.startReplay(); return true; })()");
     await sleep(1500);
     const rep = await evalJs("({ reqs: (window.__BT_REQS__ || []).slice(), n: (window.__BT_REQS__ || []).length, pending: window.__MGRS_APP__.battleTerrain.pending(), replaying: window.__MGRS_APP__.tacticalPanels.isReplaying() })"); 
     assert(rep.reqs.length > 0, "повтор заново запрашивает местность: " + JSON.stringify(rep.reqs));

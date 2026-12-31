@@ -328,7 +328,7 @@ await test("2. 390×844: загрузка → загружено, «Начать
     assert(tile, "в папке «Слои» есть переключатель «Дороги»");
     assert.equal(tile.text, "Дороги");
     assert.equal(tile.pressed, "true", "слой дорог включён по умолчанию");
-    const countRoadStrokes = () => evalJs("(() => { const canvas = document.getElementById('map'); const proto = CanvasRenderingContext2D.prototype; const stroke = proto.stroke; let n = 0; try { proto.stroke = function(...args) { if (this.canvas === canvas && /251, 146, 60|253, 186, 116/.test(String(this.strokeStyle))) n++; return stroke.apply(this, args); }; window.__MGRS_APP__.mapLayer.render(window.__MGRS_APP__.state); } finally { proto.stroke = stroke; } return n; })()");
+    const countRoadStrokes = () => evalJs("(() => { const canvas = document.getElementById('map'); const proto = CanvasRenderingContext2D.prototype; const stroke = proto.stroke; let n = 0; try { proto.stroke = function(...args) { if (this.canvas === canvas && /222, 226, 230|198, 202, 206/.test(String(this.strokeStyle))) n++; return stroke.apply(this, args); }; window.__MGRS_APP__.mapLayer.render(window.__MGRS_APP__.state); } finally { proto.stroke = stroke; } return n; })()");
     assert((await countRoadStrokes()) > 0, "дороги рисуются при включённом слое");
     await evalJs("document.querySelector('#ttLayersDrawer [data-layer-key=\"battleRoads\"]').click()");
     await sleep(150);
