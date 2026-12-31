@@ -81,6 +81,30 @@ export function createBattleTerrainStatusUI(doc = document) {
       <span class="bt-status-size" data-bt="roads-size"></span>
       <span class="bt-status-label" data-bt="roads-label"></span>
     </div>
+    <div class="bt-status-row" data-bt-row="areas">
+      <span class="bt-status-name">Леса и застройка</span>
+      <span class="bt-status-state" data-bt="areas-state"></span>
+      <span class="bt-status-size" data-bt="areas-size"></span>
+      <span class="bt-status-label" data-bt="areas-label"></span>
+    </div>
+    <div class="bt-status-row" data-bt-row="soil">
+      <span class="bt-status-name">Грунт</span>
+      <span class="bt-status-state" data-bt="soil-state"></span>
+      <span class="bt-status-size" data-bt="soil-size"></span>
+      <span class="bt-status-label" data-bt="soil-label"></span>
+    </div>
+    <div class="bt-status-row" data-bt-row="surfaces">
+      <span class="bt-status-name">Покрытия</span>
+      <span class="bt-status-state" data-bt="surfaces-state"></span>
+      <span class="bt-status-size" data-bt="surfaces-size"></span>
+      <span class="bt-status-label" data-bt="surfaces-label"></span>
+    </div>
+    <div class="bt-status-row" data-bt-row="weather">
+      <span class="bt-status-name">Погода</span>
+      <span class="bt-status-state" data-bt="weather-state"></span>
+      <span class="bt-status-size" data-bt="weather-size"></span>
+      <span class="bt-status-label" data-bt="weather-label"></span>
+    </div>
     <div class="bt-status-note" data-bt="note" hidden></div>`;
   doc.body.appendChild(root);
   let onCancel = () => {};
@@ -110,7 +134,34 @@ export function createBattleTerrainStatusUI(doc = document) {
       root.setAttribute("data-bt-phase", loading ? "loading" : "done");
       setRow("relief", model.loaded && model.loaded.relief, loading);
       setRow("roads", model.loaded && model.loaded.roads, loading);
-      root.querySelector('[data-bt="cancel"]').hidden = !loading;
+      const ld = model.loaded || null;
+      const extra = (kind, layer, label, ok) => {
+        const row = root.querySelector('[data-bt-row="' + kind + '"]');
+        row.hidden = !ld && !loading;
+        const st = loading ? "loading" : (ok ? "loaded" : "fallback");
+        row.setAttribute("data-bt-state", st);
+        root.querySelector('[data-bt="' + kind + '-state"]').textContent = TERRAIN_STATE_RU[st];
+        root.querySelector('[data-bt="' + kind + '-size"]').textContent = "";
+        root.querySelector('[data-bt="' + kind + '-label"]').textContent = loading ? "" : (label || "");
+      };
+      const labels = (ld && ld.labelsRu) || {};
+      extra("areas", ld && ld.areas, labels.areas || (ld && ld.areas && ld.areas.labelRu), !!(ld && ld.areas && ld.areas.source === "online_network"));
+      extra("soil", ld && ld.soil, labels.soil || (ld && ld.soil && ld.soil.labelRu), !!(ld && ld.soil && ld.soil.source === "online_network"));
+      extra("surfaces", ld && ld.roads, labels.surfaces, !!(ld && ld.roads && ld.roads.source === "online_network"));
+      const w = model.weather || null;
+      const wRow = root.querySelector('[data-bt-row="weather"]');
+      wRow.hidden = !w;
+      if (w) {
+        const wLoading = w.phase === "loading";
+        const loadedWeather = w.loaded || null;
+        const st = wLoading ? "loading" : (loadedWeather && loadedWeather.source === "online" && !loadedWeather.fallback ? "loaded" : "fallback");
+        wRow.setAttribute("data-bt-state", st);
+        root.querySelector('[data-bt="weather-state"]').textContent = TERRAIN_STATE_RU[st];
+        const n = loadedWeather && Array.isArray(loadedWeather.hours) ? loadedWeather.hours.length : 0;
+        root.querySelector('[data-bt="weather-size"]').textContent = !wLoading && n ? n + " ч" : "";
+        root.querySelector('[data-bt="weather-label"]').textContent = !wLoading && loadedWeather && typeof loadedWeather.labelRu === "string" ? loadedWeather.labelRu : (!wLoading && !loadedWeather ? "Погода: встроенная" : "");
+      }
+      root.querySelector('[data-bt="cancel"]').hidden = !(loading || (model.weather && model.weather.phase === "loading"));
       const note = root.querySelector('[data-bt="note"]');
       note.textContent = model.noteRu || "";
       note.hidden = !model.noteRu;

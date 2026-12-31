@@ -84,7 +84,9 @@ const STUB = [
   "    const ok = () => new Response(JSON.stringify(roadsPayload(bbox)), { status: 200, headers: { 'Content-Type': 'application/json' } });",
   "    if (log.mode === 'hang') {",
   "      return new Promise((resolve, reject) => {",
-  "        log.release = () => resolve(ok());",
+  "        log.releases = log.releases || [];",
+  "        log.releases.push(() => resolve(ok()));",
+  "        log.release = () => { const list = log.releases.splice(0); for (const fn of list) fn(); };",
   "        const sig = init && init.signal;",
   "        if (sig) sig.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); }, { once: true });",
   "      });",
@@ -376,7 +378,11 @@ await test("3. Несовпадение данных: предупреждени
     const endRect = await evalJs("(() => { const r = document.querySelector('[data-tt=\"endBtn\"]').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }; })()");
     const overlap = !(loading.rect.right <= endRect.left || loading.rect.left >= endRect.right || loading.rect.bottom <= endRect.top || loading.rect.top >= endRect.bottom);
     assert(!overlap, "статус не перекрывает «Следующий ход»: " + JSON.stringify({ status: loading.rect, endRect }));
-    await evalJs("window.__BT_FETCH__.release && window.__BT_FETCH__.release()");
+    // Слои грунта и покрова запрашиваются позже, поэтому ожидающие запросы отпускаются до завершения.
+    for (let i = 0; i < 60 && (await evalJs("window.__MGRS_APP__.battleTerrain.getStatus().phase")) !== "done"; i++) {
+      await evalJs("window.__BT_FETCH__.release && window.__BT_FETCH__.release()");
+      await sleep(150);
+    }
     await evalJs("window.__MGRS_APP__.battleTerrain.whenRestored()");
     await sleep(300);
     const done = await statusDom(evalJs);
