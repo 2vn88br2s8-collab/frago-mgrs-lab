@@ -3094,6 +3094,76 @@ export function createMgrsMapLayer(canvas, options = {}) {
   }
 
 
+  function contactAxisStripLabelPoint(zone, corners) {
+    const origin = corners[0];
+    const scale = Math.cos(origin.lat * Math.PI / 180);
+    const xy = (p) => ({ x: (p.lon - origin.lon) * scale, y: p.lat - origin.lat });
+    const ll = (p) => ({ lon: origin.lon + p.x / scale, lat: origin.lat + p.y });
+    const poly = corners.map(xy);
+    const inside = (p) => {
+      let hit = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i], b = poly[j];
+        if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) hit = !hit;
+      }
+      return hit;
+    };
+    let area2 = 0, cx = 0, cy = 0;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const a = poly[j], b = poly[i];
+      const cross = a.x * b.y - b.x * a.y;
+      area2 += cross;
+      cx += (a.x + b.x) * cross;
+      cy += (a.y + b.y) * cross;
+    }
+    const candidates = [];
+    if (Math.abs(area2) > 1e-18) candidates.push({ x: cx / (3 * area2), y: cy / (3 * area2) });
+
+    const lineMid = (line, fraction = 0.5) => {
+      if (!Array.isArray(line) || !line.length) return null;
+      const pts = line.map(xy);
+      let total = 0;
+      for (let i = 1; i < pts.length; i++) total += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      let rest = total * fraction;
+      for (let i = 1; i < pts.length; i++) {
+        const len = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+        if (len > 0 && rest <= len) {
+          const t = rest / len;
+          return { x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * t, y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * t };
+        }
+        rest -= len;
+      }
+      return pts[pts.length - 1];
+    };
+    for (const fraction of [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9]) {
+      const f = lineMid(zone.frontLine, fraction), r = lineMid(zone.rearLine, fraction);
+      if (f && r) candidates.push({ x: (f.x + r.x) / 2, y: (f.y + r.y) / 2 });
+    }
+    const chosen = candidates.find(inside);
+    if (chosen) return ll(chosen);
+
+    // Для сложной вогнутой полосы берём середину самого широкого внутреннего отрезка.
+    let best = null, bestWidth = 0;
+    for (let k = 1; k < 20; k++) {
+      const ys = poly.map((p) => p.y);
+      const minY = Math.min(...ys), maxY = Math.max(...ys);
+      const y = minY + (maxY - minY) * k / 20;
+      const xs = [];
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const a = poly[i], b = poly[j];
+        if ((a.y > y) !== (b.y > y)) xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+      }
+      xs.sort((a, b) => a - b);
+      for (let i = 0; i + 1 < xs.length; i += 2) {
+        if (xs[i + 1] - xs[i] > bestWidth) {
+          bestWidth = xs[i + 1] - xs[i];
+          best = { x: (xs[i] + xs[i + 1]) / 2, y };
+        }
+      }
+    }
+    return best ? ll(best) : null;
+  }
+
   function drawContactAxisOverlay() {
     if (!contactAxisOverlay) return;
     const zones = contactAxisOverlay.zones || {};
@@ -3137,6 +3207,21 @@ export function createMgrsMapLayer(canvas, options = {}) {
         ctx.stroke();
       });
     }
+    // Подписи полос: середина каждой полосы, цвет соответствующей стороны.
+    ctx.save();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    for (const side of ["zsu", "rf"]) {
+      const zone = zones[side];
+      const corners = zone && Array.isArray(zone.polygon) ? zone.polygon : (zone && Array.isArray(zone.corners) ? zone.corners : []);
+      if (corners.length < 3) continue;
+      const point = contactAxisStripLabelPoint(zone, corners);
+      if (!point) continue;
+      const p = worldToScreen(point.lat, point.lon);
+      drawTacticalLabel(side === "zsu" ? "ВСУ" : "РФ", p.x, p.y, colors[side].stroke);
+    }
+    ctx.restore();
     ctx.restore();
   }
 

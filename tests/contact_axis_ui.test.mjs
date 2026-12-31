@@ -210,6 +210,75 @@ function distToPolylineM(p, line) {
   return best;
 }
 
+async function captureAxisLabels(evalJs) {
+  await sleep(150);
+  return await evalJs(`(() => {
+    const canvas = document.getElementById('map');
+    const proto = CanvasRenderingContext2D.prototype;
+    const fill = proto.fillText, stroke = proto.strokeText;
+    const labels = [], halos = [];
+    try {
+      proto.fillText = function(text, x, y, ...rest) {
+        if (this.canvas === canvas && (text === 'ВСУ' || text === 'РФ')) {
+          labels.push({ text, x, y, color: this.fillStyle, align: this.textAlign, baseline: this.textBaseline });
+        }
+        return fill.call(this, text, x, y, ...rest);
+      };
+      proto.strokeText = function(text, x, y, ...rest) {
+        if (this.canvas === canvas && (text === 'ВСУ' || text === 'РФ')) {
+          halos.push({ text, x, y, color: this.strokeStyle, width: this.lineWidth });
+        }
+        return stroke.call(this, text, x, y, ...rest);
+      };
+      window.__MGRS_APP__.mapLayer.render(window.__MGRS_APP__.state);
+    } finally {
+      proto.fillText = fill;
+      proto.strokeText = stroke;
+    }
+    return { labels, halos, zones: window.__MGRS_APP__.contactAxis.getOverlay()?.zones || null };
+  })()`);
+}
+
+function insideAxisPolygon(p, polygon) {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i], b = polygon[j];
+    if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+
+async function checkAxisLabels(evalJs, zsuOnLeft) {
+  const data = await captureAxisLabels(evalJs);
+  assert.deepEqual(data.labels.map((l) => l.text).sort(), ['ВСУ', 'РФ'].sort(), 'подписи обеих полос: ' + JSON.stringify(data.labels));
+  const projected = await evalJs(`(() => {
+    const app = window.__MGRS_APP__;
+    const o = app.contactAxis.getOverlay();
+    const project = (p) => { const s = app.mapLayer.worldToScreen(p.lat, p.lon); return { x: s.x, y: s.y }; };
+    return { zsu: o.zones.zsu.polygon.map(project), rf: o.zones.rf.polygon.map(project), axis: o.points.map(project) };
+  })()`);
+  const result = {};
+  for (const [side, text, color] of [
+    ['zsu', 'ВСУ', 'rgba(147, 197, 253, 0.9)'],
+    ['rf', 'РФ', 'rgba(96, 165, 250, 0.95)'],
+  ]) {
+    const label = data.labels.find((l) => l.text === text);
+    assert(label, 'есть подпись ' + text);
+    assert.equal(label.color, color, 'цвет подписи ' + text);
+    assert.equal(label.align, 'center');
+    assert.equal(label.baseline, 'middle');
+    assert(insideAxisPolygon(label, projected[side]), 'подпись ' + text + ' внутри своей полосы: ' + JSON.stringify(label));
+    const halo = data.halos.find((h) => h.text === text && h.x === label.x && h.y === label.y);
+    assert(halo && halo.width >= 3 && halo.color === 'rgba(2, 6, 23, 0.85)', 'обводка подписи ' + text);
+    const a = projected.axis[0], b = projected.axis[projected.axis.length - 1];
+    // Экранная ось Y направлена вниз: слева от направления движения cross < 0.
+    const cross = (b.x - a.x) * (label.y - a.y) - (b.y - a.y) * (label.x - a.x);
+    const expectLeft = side === 'zsu' ? zsuOnLeft : !zsuOnLeft;
+    assert(expectLeft ? cross < 0 : cross > 0, 'подпись ' + text + ' на нужной стороне оси: ' + cross);
+    result[side] = label;
+  }
+  return result;
+}
 await test("2. 390×844: касания рисуют ось, drag не ставит точку, undo/clear, полосы, короткая ось", async () => {
   const page = await openPage(390, 844);
   const { send, evalJs } = page;
@@ -302,6 +371,7 @@ await test("2. 390×844: касания рисуют ось, drag не став�
     assert(drawn.lengthM > 5000, "нарисованная ось длиннее 5 км: " + drawn.lengthM);
     assert.equal(drawn.confirmDisabled, false, "подтверждение доступно для корректной оси");
 
+    await checkAxisLabels(evalJs, true);
     const shot = await send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(SHOTS_DIR, "axis-390x844.png"), Buffer.from(shot.data, "base64"));
 
@@ -309,6 +379,7 @@ await test("2. 390×844: касания рисуют ось, drag не став�
     const cleared = await evalJs(`(() => ({ n: window.__MGRS_APP__.contactAxis.getPoints().length, z: window.__MGRS_APP__.contactAxis.getOverlay()?.zones?.zsu }))()`);
     assert.equal(cleared.n, 0, "очистка убирает точки");
     assert(!cleared.z, "очистка убирает полосы");
+    assert.equal((await captureAxisLabels(evalJs)).labels.length, 0, 'после очистки подписей нет');
 
     const shortPts = await evalJs(`(() => {
       const app = window.__MGRS_APP__;
@@ -374,10 +445,27 @@ await test("3. Подтверждение: зона развёртывания �
     assert.equal(before.points.length, 3, "ось из трёх точек");
     assert.equal(before.sides.zsu, "left", "по умолчанию ЗСУ слева");
 
+    const labelsBefore = await checkAxisLabels(evalJs, true);
+
     await evalJs("document.querySelector('[data-axis=\"swap\"]').click()");
     const swapped = await evalJs("window.__MGRS_APP__.contactAxis.getSides()");
     assert.equal(swapped.zsu, "right", "поменять стороны переносит ЗСУ вправо");
     assert.equal(swapped.rf, "left", "противник слева");
+
+    const labelsAfter = await checkAxisLabels(evalJs, false);
+    for (const [side, other] of [['zsu', 'rf'], ['rf', 'zsu']]) {
+      const moved = Math.hypot(labelsAfter[side].x - labelsBefore[side].x, labelsAfter[side].y - labelsBefore[side].y);
+      const toOther = Math.hypot(labelsAfter[side].x - labelsBefore[other].x, labelsAfter[side].y - labelsBefore[other].y);
+      assert(moved > 20 && toOther < moved, 'подпись меняет сторону вместе с полосой: ' + side);
+      assert.equal(labelsAfter[side].color, labelsBefore[side].color, 'цвет подписи не меняется при смене сторон');
+    }
+    await evalJs("document.querySelector('[data-axis=swap]').click()");
+    const labelsRestored = await checkAxisLabels(evalJs, true);
+    for (const side of ['zsu', 'rf']) {
+      assert(Math.hypot(labelsRestored[side].x - labelsBefore[side].x, labelsRestored[side].y - labelsBefore[side].y) < 1, 'подпись возвращается: ' + side);
+    }
+    await evalJs("document.querySelector('[data-axis=swap]').click()");
+    await checkAxisLabels(evalJs, false);
 
     await evalJs("document.querySelector('[data-axis=\"confirm\"]').click()");
     for (let i = 0; i < 40; i++) {
