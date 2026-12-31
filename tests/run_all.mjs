@@ -95,6 +95,9 @@ const specialists = [
   { name: "symbol_tone", file: "./symbol_tone.test.mjs" },
   { name: "orbat_editor", file: "./orbat_editor.test.mjs" },
   { name: "orbat_poligon_wiring", file: "./orbat_poligon_wiring.test.mjs" },
+  { name: "engineering_wiring", file: "./engineering_wiring.test.mjs" },
+  { name: "poligon_ui", file: "./poligon_ui.test.mjs" },
+  { name: "poligon_engine", file: "./poligon_engine.test.mjs" },
 ];
 
 function parseCounts(text) {
