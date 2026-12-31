@@ -1,0 +1,70 @@
+{
+  "schema": "frago-sandbox-vehicle-recovery-v1",
+  "descriptionRu": "Потери, перегрузка груза, ремонт и замена экипажа для любой машины. Состояния читаются из существующих флагов движка и челнока эвакуации, параллельные флаги не вводятся.",
+  "states": [
+    "operational",
+    "immobilized",
+    "destroyed",
+    "crew_lost"
+  ],
+  "destroyedFlagsRu": "unit.vehicleLost, vehicle.destroyed, damageState.destroyed, damageState.hullHp <= 0, stage destroyed (casevac_shuttle.js).",
+  "immobilizedFlagsRu": "stage immobilized (casevac_shuttle.js) либо damageState.components.mobility.status = destroyed при живой машине (так движок определяет «обездвижена»).",
+  "pickup": {
+    "radiusM": 300,
+    "tag": "допущение",
+    "noteRu": "Радиус, в котором другая машина может забрать груз обездвиженной машины."
+  },
+  "repair": {
+    "durationMinByCategory": {
+      "truck": 60,
+      "pickup": 45,
+      "apc": 90,
+      "ifv": 90,
+      "tank": 120,
+      "medical_vehicle": 90
+    },
+    "defaultDurationMin": 90,
+    "rangeM": 200,
+    "maintenanceRoles": [
+      "maintenance",
+      "repair_base"
+    ],
+    "restoredMobilityStatus": "ok",
+    "tag": "допущение",
+    "noteRu": "Длительность полевого ремонта обездвиженной машины ремонтными подразделениями и дальность работы ремонтников. В открытых текстах /workspace/frago-extract/texts норматива времени ремонта не найдено."
+  },
+  "crew": {
+    "sizeByType": {
+      "btr80": 3,
+      "bmp2": 3,
+      "t64bv": 3,
+      "truck_cargo": 2,
+      "medevac_apc": 2,
+      "pickup_4x4": 1,
+      "ugv_platform": 0
+    },
+    "sizeByCategory": {
+      "apc": 3,
+      "ifv": 3,
+      "tank": 3,
+      "truck": 2,
+      "medical_vehicle": 2,
+      "pickup": 1,
+      "ugv": 0
+    },
+    "sizeSourceRu": "Поле crew техники в data/sandbox_structures.json.",
+    "crewBillets": [
+      "driver_mechanic",
+      "gunner_operator",
+      "vehicle_commander_bmp",
+      "vehicle_commander_btr",
+      "btr_driver"
+    ],
+    "crewBilletsSourceRu": "VEHICLE_CREW_BILLETS в src/turn_engine.js.",
+    "reserveKinds": [
+      "zvrez_company",
+      "zvrez_battalion"
+    ],
+    "noteRu": "Экипаж считается погибшим, когда среди членов экипажа нет живых. Замена берётся из членов группы ЗВРез или из подразделения с флагом designatedReserve."
+  }
+}
