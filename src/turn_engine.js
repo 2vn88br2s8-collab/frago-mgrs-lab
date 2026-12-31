@@ -3686,6 +3686,12 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
   const smokeClouds = getActiveSmokeScreens(state);
 
   const demEnvPairCache = new Map();
+  const knownBySide = knownThreatsBySide(state);
+  const unitById = new Map(units.map((u) => [String(u.id), u]));
+  const knownEnemyUnitsBySide = {
+    zsu: (knownBySide.zsu || []).map((k) => unitById.get(String(k.id))).filter((u) => u && unitAlive(u)),
+    rf: (knownBySide.rf || []).map((k) => unitById.get(String(k.id))).filter((u) => u && unitAlive(u)),
+  };
   const buildBaseCtx = () => ({
     rng: state.rng,
     turn: state.turn,
@@ -3703,7 +3709,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     },
     // Known каждой стороны (обнаруженные/опознанные контакты, расчётная позиция) — для ориентации
     // неподвижной техники лбом к ближайшей известной угрозе. Actual-позиции противника не передаются.
-    knownThreatsBySide: knownThreatsBySide(state),
+    knownThreatsBySide: knownBySide,
   });
   const buildPairCtx = (u, target) => {
     const base = buildBaseCtx();
@@ -3806,7 +3812,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       }
       continue;
     }
-    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy };
+    const ctx = { ...buildPairCtx(u, target), moraleAccuracyMult: morMod.fireAccuracy, roeMode: roe?.roeMode ?? null, retargetUnits: knownEnemyUnitsBySide[sideGroup(u.side)] || [] };
     const chk = canSquadEngage(u, target, ctx);
     if (!chk.ok) {
       const mapped = classifyEngageFailure(chk.reason);
@@ -3847,6 +3853,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       const eng = resolveSquadEngagement(p.u, p.target, {
         ...p.ctx,
         defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy,
+        defenderRoeMode: defenderRoe?.roeMode ?? null,
         returnFire: true,
         firedSoldierIds,
         fireIntensity,
@@ -3864,7 +3871,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       };
       ooda = eng.ooda ?? null;
     } else {
-      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
+      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
     }
     underFire.add(p.target.id);
     const ret = res.returnFire;
