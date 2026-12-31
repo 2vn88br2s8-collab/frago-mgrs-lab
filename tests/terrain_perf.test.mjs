@@ -230,3 +230,44 @@ test("5. Гигиена: нет Math.random, запрещённой аббрев
   const demTxt = fs.readFileSync(path.join(root, "src/terrain_dem.js"), "utf8");
   assert.equal(/\b(THREE|WebGL|hexGrid|axialToPixel)\b/.test(demTxt), false, "src/terrain_dem.js без 3D/hex-токенов");
 });
+
+test("6. Точное совпадение с исходными формулами: Покровск, зона 37U", () => {
+  const P = (x, y) => ({ zone: 37, hemisphere: "N", eastingM: 380000 + x, northingM: 5345000 + y });
+  const req = { start: P(0, 0), goal: P(123.4, 56.7), cellM: 10, preferCover: true };
+  const fast = findPath(req);
+  assert.equal(fast.found, true);
+  assert.equal(fast.waypoints.length, 2);
+  const len = fast.totalDistanceM;
+  const n = Math.max(2, Math.ceil(len / 1));
+  let exposed = 0;
+  for (let i = 0; i < n; i++) exposed += len / n;
+  assert.equal(fast.exposedDistanceM, exposed);
+
+  const poly = [P(40, -20), P(80, -20), P(80, 20), P(40, 20), P(40, 10)];
+  const routeReq = { start: P(0, 0), goal: P(120, 0), cellM: 10, buildings: [{ polygon: poly }] };
+  const detour = findPath(routeReq);
+  assert.equal(detour.found, true);
+  assert.ok(detour.totalDistanceM > 120);
+  for (let i = 1; i + 1 < poly.length; i++) poly[i].northingM += 200;
+  // Изменяем координаты существующих объектов, не заменяя элементы массива.
+  poly[0].northingM += 200;
+  poly[4].northingM += 200;
+  const straight = findPath(routeReq);
+  assert.equal(straight.found, true);
+  assert.equal(straight.totalDistanceM, 120);
+
+  clearLosCache();
+  const spec = { observer: P(0, 0), target: P(300, 100), terrain: 150, sampleStepM: 50 };
+  const a = computeLineOfSight(spec);
+  const b = computeLineOfSight(spec);
+  for (const r of [a, b]) {
+    assert.equal(r.samples.length, Math.max(2, Math.ceil(r.distanceM / 50)) + 1);
+    const sample = r.samples[1];
+    assert.deepEqual(Object.keys(sample), [
+      "distanceM", "terrainM", "obstacleTopM", "obstacleType", "canopyTopM", "losToTopM", "clearanceToTopM",
+    ]);
+    assert.equal(sample.clearanceToTopM, sample.losToTopM - sample.obstacleTopM);
+  }
+  const keys = Object.keys(getSoilAtLatLon(48.282, 37.182));
+  assert.ok(keys.indexOf("trafficability") < keys.indexOf("mobilityNote"));
+});

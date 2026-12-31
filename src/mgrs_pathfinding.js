@@ -13,7 +13,6 @@ import { effectiveVehicleMass } from "./physical_los.js";
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const PF = PROFILES.pathfinding ?? {};
 const EPS = 1e-7;
-const EPS_SQ = EPS * EPS;
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const DEG = Math.PI / 180;
 
@@ -34,11 +33,10 @@ function computeBounds(pts) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (let i = 0; i < pts.length; i++) {
     const p = pts[i];
-    if (p.x < minX) minX = p.x;
-    if (p.x > maxX) maxX = p.x;
-    if (p.y < minY) minY = p.y;
-    if (p.y > maxY) maxY = p.y;
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
   }
+  // Точные границы задают область поиска; отсечение использует небольшой запас.
   return { minX, maxX, minY, maxY };
 }
 
@@ -73,23 +71,24 @@ function intersectionT(a, b, c, d) {
   return Math.min(1, Math.max(0, t));
 }
 
-function pointSegDistSq(px, py, a, b) {
+// Быстрое отсечение; вблизи порога используем исходное Math.hypot.
+function cmpXY(ex, ey, limit, inclusive) {
+  const d2 = ex * ex + ey * ey;
+  const l2 = limit * limit;
+  if (limit >= 0) {
+    if (d2 < l2 * 0.999999999) return true;
+    if (d2 > l2 * 1.000000001) return false;
+  }
+  const d = Math.hypot(ex, ey);
+  return inclusive ? d <= limit : d < limit;
+}
+
+function pointSegCmp(px, py, a, b, limit, inclusive) {
   const dx = b.x - a.x; const dy = b.y - a.y;
   const l2 = dx * dx + dy * dy;
   let t = l2 > 0 ? ((px - a.x) * dx + (py - a.y) * dy) / l2 : 0;
-  if (t < 0) t = 0; else if (t > 1) t = 1;
-  const ex = px - (a.x + t * dx);
-  const ey = py - (a.y + t * dy);
-  return ex * ex + ey * ey;
-}
-
-function segSegDistSq(a, b, c, d) {
-  if (segmentsIntersect(a, b, c, d)) return 0;
-  let m = pointSegDistSq(a.x, a.y, c, d);
-  const d2 = pointSegDistSq(b.x, b.y, c, d); if (d2 < m) m = d2;
-  const d3 = pointSegDistSq(c.x, c.y, a, b); if (d3 < m) m = d3;
-  const d4 = pointSegDistSq(d.x, d.y, a, b); if (d4 < m) m = d4;
-  return m;
+  t = Math.min(1, Math.max(0, t));
+  return cmpXY(px - (a.x + t * dx), py - (a.y + t * dy), limit, inclusive);
 }
 
 function pointInPoly(p, poly) {
@@ -97,7 +96,13 @@ function pointInPoly(p, poly) {
   let inside = false;
   for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
     const a = poly[i]; const b = poly[j];
-    if (pointSegDistSq(px, py, a, b) <= EPS_SQ) return true; // граница считается внутри
+    const dx = b.x - a.x; const dy = b.y - a.y;
+    const l2 = dx * dx + dy * dy;
+    let t = l2 > 0 ? ((px - a.x) * dx + (py - a.y) * dy) / l2 : 0;
+    t = Math.min(1, Math.max(0, t));
+    const ex = px - (a.x + t * dx);
+    const ey = py - (a.y + t * dy);
+    if (Math.abs(ex) <= 2 * EPS && Math.abs(ey) <= 2 * EPS && Math.hypot(ex, ey) <= EPS) return true; // граница считается внутри
     if ((a.y > py) !== (b.y > py)) {
       const x = a.x + ((py - a.y) * (b.x - a.x)) / (b.y - a.y);
       if (px < x) inside = !inside;
@@ -106,29 +111,32 @@ function pointInPoly(p, poly) {
   return inside;
 }
 
+function segSegDistLt(a, b, c, d, limit) {
+  if (segmentsIntersect(a, b, c, d)) return 0 < limit;
+  return pointSegCmp(a.x, a.y, c, d, limit, false)
+    || pointSegCmp(b.x, b.y, c, d, limit, false)
+    || pointSegCmp(c.x, c.y, a, b, limit, false)
+    || pointSegCmp(d.x, d.y, a, b, limit, false);
+}
+
 function segPolyDistLt(a, b, poly, limit) {
   if (pointInPoly(a, poly) || pointInPoly(b, poly)) return 0 < limit;
-  const limSq = limit > 0 ? limit * limit : -1;
   const n = poly.length;
   for (let i = 0; i < n; i++) {
     const c = poly[i];
     const d = poly[(i + 1) % n];
-    if (segSegDistSq(a, b, c, d) < limSq) return true;
+    if (segSegDistLt(a, b, c, d, limit)) return true;
   }
   return false;
 }
 
-function distToPolylineSq(p, line) {
-  let m = Infinity;
-  const px = p.x; const py = p.y;
+function polylineWithin(p, line, limit) {
   for (let i = 0; i + 1 < line.length; i++) {
-    const d2 = pointSegDistSq(px, py, line[i], line[i + 1]);
-    if (d2 < m) m = d2;
+    if (pointSegCmp(p.x, p.y, line[i], line[i + 1], limit, true)) return true;
   }
-  return m;
+  return false;
 }
 
-/** Выпуклая оболочка (Эндрю). */
 function convexHull(pts) {
   const p = [...pts].sort((a, b) => a.x - b.x || a.y - b.y);
   if (p.length <= 2) return p;
@@ -199,21 +207,45 @@ function fenceRule(fenceType, mover) {
 
 // ------------------------------------------------------------------ подготовка сцены
 
-// Слабый кэш разобранных UTM-точек для полигонов и линий (инвалидируется автоматически при смене длины/крайних ссылок).
+// Слабый кэш разобранных UTM-точек; проверяет изменения всех исходных координат.
 const utmPtsCache = new WeakMap();
+
+function snapshotInput(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(snapshotInput);
+  const out = {};
+  for (const k of Object.keys(v)) out[k] = snapshotInput(v[k]);
+  return out;
+}
+
+function sameInput(v, snap) {
+  if (v === null || typeof v !== "object") return Object.is(v, snap);
+  if (snap === null || typeof snap !== "object") return false;
+  if (Array.isArray(v) !== Array.isArray(snap)) return false;
+  if (Array.isArray(v)) {
+    if (v.length !== snap.length) return false;
+    for (let i = 0; i < v.length; i++) if (!sameInput(v[i], snap[i])) return false;
+    return true;
+  }
+  let n = 0;
+  for (const k in v) {
+    if (!Object.prototype.hasOwnProperty.call(v, k)) continue;
+    n++;
+    if (!Object.prototype.hasOwnProperty.call(snap, k) || !sameInput(v[k], snap[k])) return false;
+  }
+  return n === Object.keys(snap).length;
+}
 
 function getCachedUtmPoints(pts) {
   const len = pts.length;
   const cached = utmPtsCache.get(pts);
-  if (cached && cached.len === len && (len === 0 || (cached.first === pts[0] && cached.last === pts[len - 1]))) {
-    return cached.utm;
-  }
+  if (cached && sameInput(pts, cached.input)) return cached.utm;
   const utm = new Array(len);
   for (let i = 0; i < len; i++) {
     const u = normPos(pts[i]);
     utm[i] = { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
   }
-  utmPtsCache.set(pts, { len, first: len ? pts[0] : null, last: len ? pts[len - 1] : null, utm });
+  utmPtsCache.set(pts, { input: snapshotInput(pts), utm });
   return utm;
 }
 
@@ -417,7 +449,7 @@ export function findPath(req = {}) {
       const poly = b.poly;
       const n = poly.length;
       for (let k = 0; k < n; k++) {
-        if (pointSegDistSq(px, py, poly[k], poly[(k + 1) % n]) < clrLimSq) return true;
+        if (pointSegCmp(px, py, poly[k], poly[(k + 1) % n], clrLim, false)) return true;
       }
     }
     return false;
@@ -497,7 +529,7 @@ export function findPath(req = {}) {
     for (let i = 0; i < coverLines.length; i++) {
       const c = coverLines[i];
       if (px < c.minX - c.radiusM || px > c.maxX + c.radiusM || py < c.minY - c.radiusM || py > c.maxY + c.radiusM) continue;
-      if (distToPolylineSq(p, c.line) <= c.radiusSq) return true;
+      if (polylineWithin(p, c.line, c.radiusM)) return true;
     }
     for (let i = 0; i < buildings.length; i++) {
       const b = buildings[i];
@@ -506,7 +538,7 @@ export function findPath(req = {}) {
       const poly = b.poly;
       const n = poly.length;
       for (let k = 0; k < n; k++) {
-        if (pointSegDistSq(px, py, poly[k], poly[(k + 1) % n]) <= buildingCoverDistSq) return true;
+        if (pointSegCmp(px, py, poly[k], poly[(k + 1) % n], buildingCoverDist, true)) return true;
       }
     }
     return false;
@@ -528,13 +560,13 @@ export function findPath(req = {}) {
       const grade = Math.atan2(e - prev, horiz) / DEG;
       prev = e;
       if (mover.isVehicle) {
-        if (Math.abs(grade) > effMaxClimb) return SLOPE_FAIL;
+        if (loadInfo?.overloaded || Math.abs(grade) > effMaxClimb || !Number.isFinite(grade)) return SLOPE_FAIL;
         const tm = t - 0.5 / n;
         const pmx = a.x + dx * tm; const pmy = a.y + dy * tm;
         const l = elevXY(pmx - wuy, pmy + wux);
         const r = elevXY(pmx + wuy, pmy - wux);
         const side = Math.atan2(l - r, 2 * w) / DEG;
-        if (Math.abs(side) > effMaxSide) return SLOPE_FAIL;
+        if (Math.abs(side) > effMaxSide || !Number.isFinite(side)) return SLOPE_FAIL;
       } else if (Math.abs(grade) > effMaxClimb) {
         return SLOPE_FAIL;
       }
@@ -547,6 +579,20 @@ export function findPath(req = {}) {
       factor *= Math.max(0.15, 0.4 + 0.6 * margin) / Math.max(0.15, 0.4 + 0.6 * clamp01(1 - worst / 30));
     }
     return { ok: true, factor };
+  }
+
+  const fullExposureCache = new Map();
+  const FULL_EXPOSURE_CACHE_MAX = 4096;
+  function fullExposure(len) {
+    const hit = fullExposureCache.get(len);
+    if (hit !== undefined) return hit;
+    const n = Math.max(2, Math.ceil(len / sampleStep));
+    const stepLen = len / n;
+    let sum = 0;
+    for (let i = 0; i < n; i++) sum += stepLen;
+    if (fullExposureCache.size >= FULL_EXPOSURE_CACHE_MAX) fullExposureCache.delete(fullExposureCache.keys().next().value);
+    fullExposureCache.set(len, sum);
+    return sum;
   }
 
   const probePt = { x: 0, y: 0 };
@@ -613,16 +659,18 @@ export function findPath(req = {}) {
             touchedWater = true;
           }
         }
-        if (checkCover && i < n) {
-          const tm = (i + 0.5) / n;
-          probePt.x = a.x + dx * tm;
-          probePt.y = a.y + dy * tm;
-          if (!inCover(probePt)) exposed += stepLen;
+        if (i < n && needCover) {
+          if (checkCover) {
+            const tm = (i + 0.5) / n;
+            probePt.x = a.x + dx * tm;
+            probePt.y = a.y + dy * tm;
+            if (!inCover(probePt)) exposed += stepLen;
+          }
         }
       }
-      if (needCover && !checkCover) exposed = len;
+      if (needCover && !checkCover) exposed = fullExposure(len);
     } else if (needCover) {
-      exposed = len;
+      exposed = fullExposure(len);
     }
 
     // заборы
@@ -707,7 +755,7 @@ export function findPath(req = {}) {
 
     const slope = slopeCheck(a, b, len);
     if (!slope.ok) return FAIL_SLOPE;
-    const clampedExtra = extraTime > 0 ? extraTime : 0;
+    const clampedExtra = Math.max(0, extraTime);
     const time = len / (baseSpeed * slope.factor) + clampedExtra;
 
     // использованные переправы нужны только для итоговых метрик маршрута
@@ -735,15 +783,74 @@ export function findPath(req = {}) {
 
   const edgeCost = (info) => (preferCover ? info.time + exposureWeight * (info.exposed / baseSpeed) : info.time);
 
-  // Точный быстрый путь: без DEM и без предпочтения укрытий прямая линия без штрафов математически оптимальна.
   let pts = null;
-  if (!preferCover && !elevationAt) {
-    const direct = evalSegment(S, Gt, false);
-    if (direct.ok && direct.extraTime === 0) {
-      pts = [S, Gt];
+  // Прямой маршрут без DEM: используем его, только если доказана связность исходного графа.
+  // Исходное спрямление первым делом проверяет прямую старт->цель.
+  if (!elevationAt && Number.isFinite(baseSpeed) && baseSpeed > 0 && (!preferCover || !hasCover)
+      && Number.isFinite(cell) && cell > 0) {
+    const radius = req.neighborRadiusM ?? cell * 2.9;
+    const D = dist(S, Gt);
+    if (Number.isFinite(radius) && radius >= cell * 2.9 && Number.isFinite(D) && D < 1e6) {
+      const direct = evalSegment(S, Gt, false);
+      if (direct.ok && direct.extraTime === 0) {
+        const linked = (a, b) =>
+          Math.abs(Math.floor(a.x / radius) - Math.floor(b.x / radius)) <= 1
+          && Math.abs(Math.floor(a.y / radius) - Math.floor(b.y / radius)) <= 1
+          && dist(a, b) <= radius + EPS;
+        if (linked(S, Gt) && D >= 1) {
+          pts = [{ x: S.x, y: S.y }, { x: Gt.x, y: Gt.y }];
+        } else if (!req.bounds || Number.isFinite(minX + maxX + minY + maxY)) {
+          const xs = [], ys = [];
+          const ox = Math.floor(minX / cell) * cell;
+          const oy = Math.floor(minY / cell) * cell;
+          const estimate = ((maxX - minX) / cell + 1) * ((maxY - minY) / cell + 1);
+          if (Number.isFinite(estimate) && estimate >= 0 && estimate <= 24000) {
+            for (let x = ox; x <= maxX + EPS; x += cell) {
+              if (x >= minX - EPS && x <= maxX + EPS) xs.push(x);
+              if (xs.length > 24000) break;
+            }
+            for (let y = oy; y <= maxY + EPS; y += cell) {
+              if (y >= minY - EPS && y <= maxY + EPS) ys.push(y);
+              if (ys.length > 24000) break;
+            }
+          }
+          const nearest = (arr, v) => {
+            if (!arr.length) return -1;
+            let lo = 0, hi = arr.length - 1;
+            while (lo < hi) {
+              const mid = (lo + hi) >> 1;
+              if (arr[mid] < v) lo = mid + 1; else hi = mid;
+            }
+            if (lo > 0 && Math.abs(arr[lo - 1] - v) <= Math.abs(arr[lo] - v)) lo--;
+            return lo;
+          };
+          let ix = nearest(xs, S.x), iy = nearest(ys, S.y);
+          const tx = nearest(xs, Gt.x), ty = nearest(ys, Gt.y);
+          const validLattice = (p) => !blockedByBuilding(p) && !(inWater(p) && !onCrossing(p));
+          const edgeOK = (a, b) => {
+            if (!linked(a, b)) return false;
+            if (!hasBuildings && !hasRivers && !hasFences && !hasRailways) return true;
+            const info = evalSegment(a, b, false);
+            return info.ok;
+          };
+          let ok = ix >= 0 && iy >= 0 && tx >= 0 && ty >= 0 && xs.length <= 24000 && ys.length <= 24000;
+          if (ok) {
+            let cur = { x: xs[ix], y: ys[iy] };
+            ok = validLattice(cur) && edgeOK(S, cur);
+            while (ok && (ix !== tx || iy !== ty)) {
+              ix += Math.sign(tx - ix) * Math.min(2, Math.abs(tx - ix));
+              iy += Math.sign(ty - iy) * Math.min(2, Math.abs(ty - iy));
+              const next = { x: xs[ix], y: ys[iy] };
+              ok = validLattice(next) && edgeOK(cur, next);
+              cur = next;
+            }
+            if (ok) ok = edgeOK(cur, Gt);
+          }
+          if (ok && D >= 1) pts = [{ x: S.x, y: S.y }, { x: Gt.x, y: Gt.y }];
+        }
+      }
     }
   }
-
   if (!pts) {
     // --- узлы
     const nodes = [];
@@ -822,11 +929,10 @@ export function findPath(req = {}) {
     const radius = req.neighborRadiusM ?? cell * 2.9;
     const radiusLim = radius + EPS;
     const radiusLimSq = radiusLim * radiusLim;
-    const invRadius = 1 / radius;
-    const ixMin = Math.floor(minX * invRadius) - 1;
-    const ixMax = Math.floor(maxX * invRadius) + 1;
-    const iyMin = Math.floor(minY * invRadius) - 1;
-    const iyMax = Math.floor(maxY * invRadius) + 1;
+    const ixMin = Math.floor(minX / radius) - 1;
+    const ixMax = Math.floor(maxX / radius) + 1;
+    const iyMin = Math.floor(minY / radius) - 1;
+    const iyMax = Math.floor(maxY / radius) + 1;
     const gridW = ixMax - ixMin + 1;
     const gridH = iyMax - iyMin + 1;
     const useFlatGrid = gridW > 0 && gridH > 0 && gridW * gridH <= 262144;
@@ -835,8 +941,8 @@ export function findPath(req = {}) {
     const bucketKey = (ix, iy) => (ix + 1048576) * 2097152 + (iy + 1048576);
     for (let i = 0; i < N; i++) {
       const p = vNodes[i];
-      const ix = Math.floor(p.x * invRadius);
-      const iy = Math.floor(p.y * invRadius);
+      const ix = Math.floor(p.x / radius);
+      const iy = Math.floor(p.y / radius);
       if (useFlatGrid) {
         const gi = (iy - iyMin) * gridW + (ix - ixMin);
         let arr = flatBuckets[gi];
@@ -863,8 +969,7 @@ export function findPath(req = {}) {
       return info;
     };
 
-    // A* с допустимой и согласованной эвристикой h(u) = dist(u, Gt) / baseSpeed
-    const invBaseSpeed = 1 / baseSpeed;
+    // Дейкстра: исходный порядок обхода сохраняет выбор при равных путях.
     const g = new Float64Array(N).fill(Infinity);
     const prev = new Int32Array(N).fill(-1);
     const done = new Uint8Array(N);
@@ -911,7 +1016,8 @@ export function findPath(req = {}) {
     };
 
     const neighBuf = [];
-    push(Math.hypot(Gt.x, Gt.y) * invBaseSpeed, 0);
+    const canPrune = Number.isFinite(baseSpeed) && baseSpeed > 0;
+    push(0, 0);
     while (heapC.length) {
       const i = pop();
       if (done[i]) continue;
@@ -919,8 +1025,8 @@ export function findPath(req = {}) {
       if (i === 1) break;
       const pi = vNodes[i];
       const gi = g[i];
-      const ix = Math.floor(pi.x * invRadius);
-      const iy = Math.floor(pi.y * invRadius);
+      const ix = Math.floor(pi.x / radius);
+      const iy = Math.floor(pi.y / radius);
       neighBuf.length = 0;
       for (let ddx = -1; ddx <= 1; ddx++) {
         const bx = ix + ddx;
@@ -940,7 +1046,7 @@ export function findPath(req = {}) {
             if (j === i || done[j]) continue;
             const pj = vNodes[j];
             const ex = pj.x - pi.x; const ey = pj.y - pi.y;
-            if (ex * ex + ey * ey <= radiusLimSq) neighBuf.push(j);
+            if (cmpXY(ex, ey, radiusLim, true)) neighBuf.push(j);
           }
         }
       }
@@ -948,18 +1054,23 @@ export function findPath(req = {}) {
       for (let ni = 0; ni < neighBuf.length; ni++) {
         const j = neighBuf[ni];
         const pj = vNodes[j];
-        const edx = pj.x - pi.x; const edy = pj.y - pi.y;
-        const minEdge = Math.sqrt(edx * edx + edy * edy) * invBaseSpeed;
-        if (gi + minEdge >= g[j] - 1e-12) continue;
+        // Пропускаем только рёбра, которые заведомо не улучшают стоимость соседа.
+        // При предпочтении укрытий учитываем только время как нижнюю оценку (если вес неотрицателен).
+        if (canPrune && g[j] !== Infinity && (!preferCover || (exposureWeight >= 0 && Number.isFinite(exposureWeight)))) {
+          const d = dist(vNodes[i < j ? i : j], vNodes[i < j ? j : i]);
+          if (d >= EPS) {
+            const lower = d / baseSpeed;
+            const margin = (Math.abs(gi) + Math.abs(lower) + 1) * 1e-10;
+            if (Number.isFinite(lower) && gi + lower - margin >= g[j]) continue;
+          }
+        }
         const info = segInfo(i, j);
         if (!info.ok) continue;
         const ng = gi + edgeCost(info);
         if (ng < g[j] - 1e-12) {
           g[j] = ng;
           prev[j] = i;
-          const hdx = pj.x - Gt.x; const hdy = pj.y - Gt.y;
-          const h = Math.sqrt(hdx * hdx + hdy * hdy) * invBaseSpeed;
-          push(ng + h, j);
+          push(ng, j);
         }
       }
     }
@@ -970,20 +1081,25 @@ export function findPath(req = {}) {
     idxPath.reverse();
     pts = idxPath.map((i) => ({ x: vNodes[i].x, y: vNodes[i].y }));
 
-    // --- спрямление с префиксными суммами стоимости
+    // --- спрямление: точный порядок исходного суммирования
     {
-      const pref = new Float64Array(pts.length);
-      for (let k = 0; k + 1 < pts.length; k++) {
-        pref[k + 1] = pref[k] + edgeCost(evalSegment(pts[k], pts[k + 1], false));
-      }
+      const costs = new Float64Array(pts.length - 1);
+      for (let k = 0; k + 1 < pts.length; k++) costs[k] = edgeCost(evalSegment(pts[k], pts[k + 1], false));
       const out = [pts[0]];
       let i = 0;
       while (i < pts.length - 1) {
         let best = i + 1;
+        let available = i;
+        let accumulated = 0;
+        const prefix = [0];
         for (let j = pts.length - 1; j > i + 1; j--) {
           const direct = evalSegment(pts[i], pts[j], false);
           if (!direct.ok) continue;
-          const sub = pref[j] - pref[i];
+          while (available < j) {
+            accumulated += costs[available++];
+            prefix.push(accumulated);
+          }
+          const sub = prefix[j - i];
           if (edgeCost(direct) <= sub + 1e-9) { best = j; break; }
         }
         out.push(pts[best]);

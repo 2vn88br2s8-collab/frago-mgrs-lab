@@ -126,7 +126,7 @@ function shepardPacked(packed, e, n) {
     const dn = n - cn[i];
     const d2 = de * de + dn * dn;
     if (d2 < 1e-8) return cz[i];
-    const w = 1 / (d2 * Math.sqrt(d2));
+    const w = 1 / Math.pow(d2, SHEPARD_POWER / 2);
     sw += w;
     sz += w * cz[i];
   }
@@ -191,41 +191,31 @@ function pointInPoly(p, poly) {
   return inside;
 }
 
-function pointSegDistSq(pe, pn, a, b) {
+function pointSegDistXY(pe, pn, a, b) {
   const dx = b.e - a.e; const dy = b.n - a.n;
   const l2 = dx * dx + dy * dy;
   let t = l2 > 0 ? ((pe - a.e) * dx + (pn - a.n) * dy) / l2 : 0;
-  if (t < 0) t = 0; else if (t > 1) t = 1;
-  const rx = pe - (a.e + t * dx);
-  const ry = pn - (a.n + t * dy);
-  return rx * rx + ry * ry;
+  t = clamp(t, 0, 1);
+  return Math.hypot(pe - (a.e + t * dx), pn - (a.n + t * dy));
 }
 
 function pointSegDist(p, a, b) {
-  return Math.sqrt(pointSegDistSq(p.e, p.n, a, b));
+  return pointSegDistXY(p.e, p.n, a, b);
 }
 
 function distToPolyline(p, line) {
   let best = Infinity;
   const pe = p.e; const pn = p.n;
-  for (let i = 0; i + 1 < line.length; i++) {
-    const d2 = pointSegDistSq(pe, pn, line[i], line[i + 1]);
-    if (d2 < best) best = d2;
-  }
-  return Math.sqrt(best);
+  for (let i = 0; i + 1 < line.length; i++) best = Math.min(best, pointSegDistXY(pe, pn, line[i], line[i + 1]));
+  return best;
 }
 
 function distToPolygonEdge(p, poly) {
   let best = Infinity;
-  const pe = p.e; const pn = p.n;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const d2 = pointSegDistSq(pe, pn, poly[j], poly[i]);
-    if (d2 < best) best = d2;
-  }
-  return Math.sqrt(best);
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) best = Math.min(best, pointSegDistXY(p.e, p.n, poly[j], poly[i]));
+  return best;
 }
 
-/** Прямоугольник, ориентированный вдоль отрезка a->b, полуширина halfW, продление ext. */
 function orientedRect(a, b, halfW, ext = 0) {
   const L = Math.hypot(b.e - a.e, b.n - a.n) || 1;
   const ux = (b.e - a.e) / L; const uy = (b.n - a.n) / L;
@@ -438,20 +428,28 @@ const RAIL_MASK = buildPolylineMask(RAIL_PACKED, RAIL_MAX_DIST, 100);
 
 function runwayBlendPacked(e, n, base, packed) {
   if (e < RWY_MIN_E || e > RWY_MAX_E || n < RWY_MIN_N || n > RWY_MAX_N) return base;
+  const d = pointSegDistXY(e, n, RWY15, RWY33);
+  if (d >= RUNWAY_HALF_WIDTH_M + RUNWAY_BLEND_M) return base;
   const px = e - RWY15.e;
   const py = n - RWY15.n;
-  let t = (px * RWY_DX + py * RWY_DY) * RWY_INV_L2;
-  if (t < 0) t = 0; else if (t > 1) t = 1;
-  const rx = px - t * RWY_DX;
-  const ry = py - t * RWY_DY;
-  const d2 = rx * rx + ry * ry;
-  if (d2 >= RWY_MAX_DIST_SQ) return base;
+  const t = clamp((px * RWY_DX + py * RWY_DY) / (RWY_DX * RWY_DX + RWY_DY * RWY_DY), 0, 1);
   const axis = shepardPacked(packed, RWY15.e + RWY_DX * t, RWY15.n + RWY_DY * t);
-  if (d2 <= RWY_HALF_SQ) return axis;
-  const d = Math.sqrt(d2);
+  if (d <= RUNWAY_HALF_WIDTH_M) return axis;
   const s = (d - RUNWAY_HALF_WIDTH_M) / RUNWAY_BLEND_M;
   const w = s * s * (3 - 2 * s); // smoothstep
   return axis + (base - axis) * w;
+}
+
+function distToPackedPolyline(e, n, pl) {
+  const { segCount, ax, ay, dx, dy } = pl;
+  let best = Infinity;
+  for (let i = 0; i < segCount; i++) {
+    const l2 = dx[i] * dx[i] + dy[i] * dy[i];
+    let t = l2 > 0 ? ((e - ax[i]) * dx[i] + (n - ay[i]) * dy[i]) / l2 : 0;
+    t = clamp(t, 0, 1);
+    best = Math.min(best, Math.hypot(e - (ax[i] + t * dx[i]), n - (ay[i] + t * dy[i])));
+  }
+  return best;
 }
 
 const DEFAULT_ELEV_MODELS = new Map();
@@ -472,22 +470,22 @@ function makeElevationModel(control, features) {
     }
     if (useRiver && e >= irpinMinE && e <= irpinMaxE && n >= irpinMinN && n <= irpinMaxN) {
       if (imBits[(((n - imMinN) * imInv) | 0) * imW + (((e - imMinE) * imInv) | 0)]) {
-        const d2 = distToPackedPolylineSq(e, n, IRPIN_PACKED);
-        if (d2 < IRPIN_MAX_DIST_SQ) {
+        const d = distToPackedPolyline(e, n, IRPIN_PACKED);
+        if (d < IRPIN_MAX_DIST) {
           const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
           const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
-          z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-(d2 * IRPIN_INV_SIGMA_SQ));
+          z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-((d / RIVER_CUT_SIGMA_M) ** 2));
         }
       }
     }
     if (useRail && e >= railMinE && e <= railMaxE && n >= railMinN && n <= railMaxN) {
       if (rmBits[(((n - rmMinN) * rmInv) | 0) * rmW + (((e - rmMinE) * rmInv) | 0)]) {
-        const d2 = distToPackedPolylineSq(e, n, RAIL_PACKED);
-        if (d2 < RAIL_MAX_DIST_SQ) {
+        const d = distToPackedPolyline(e, n, RAIL_PACKED);
+        if (d < RAIL_MAX_DIST) {
           const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
           const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
           const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
-          z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-(d2 * RAIL_INV_SIGMA_SQ));
+          z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-((d / RAIL_EMBANKMENT_SIGMA_M) ** 2));
         }
       }
     }
@@ -503,7 +501,7 @@ function makeElevationModel(control, features) {
       const dn = n - cn[i];
       const d2 = de * de + dn * dn;
       if (d2 < 1e-8) { z = cz[i]; break; }
-      const w = 1 / (d2 * Math.sqrt(d2));
+      const w = 1 / Math.pow(d2, SHEPARD_POWER / 2);
       sw += w;
       sz += w * cz[i];
     }
@@ -861,7 +859,7 @@ export function createHostomelTerrainEnv(options = {}) {
   env.coverAt = (pos, engineeringState = env.engineeringState) => coverAt(pos, env, engineeringState);
   env.resolveSoldierCover = (soldier, engineeringState = env.engineeringState) => resolveSoldierCover(soldier, env, engineeringState);
   env._zones = zones;
-  env._model = model;
+  Object.defineProperty(env, "_model", { value: model, enumerable: false });
   elevationAt._demCacheId = getEnvDemId(env);
   elevationAt._reusePointSafe = true;
   return env;
@@ -1017,13 +1015,24 @@ function segPolyIntervals(a, b, poly) {
 
 const obstacleGeomCache = new WeakMap();
 function getObstacleGeom(o) {
+  const src = o.polygon;
   let g = obstacleGeomCache.get(o);
-  if (!g) {
-    const poly = o.polygon.map((q) => ({ e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing }));
-    const b = computeBoundsEN(poly);
-    g = { poly, minE: b.minE, maxE: b.maxE, minN: b.minN, maxN: b.maxN };
-    obstacleGeomCache.set(o, g);
+  if (g && g.src === src && g.snapshot.length === src.length * 2) {
+    let same = true;
+    for (let i = 0; i < src.length; i++) {
+      const q = src[i];
+      if (!Object.is(g.snapshot[2 * i], q.eastingM ?? q.easting) || !Object.is(g.snapshot[2 * i + 1], q.northingM ?? q.northing)) {
+        same = false; break;
+      }
+    }
+    if (same) return g;
   }
+  const poly = src.map((q) => ({ e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing }));
+  const snapshot = new Array(poly.length * 2);
+  for (let i = 0; i < poly.length; i++) { snapshot[2 * i] = poly[i].e; snapshot[2 * i + 1] = poly[i].n; }
+  const b = computeBoundsEN(poly);
+  g = { src, snapshot, poly, minE: b.minE, maxE: b.maxE, minN: b.minN, maxN: b.maxN };
+  obstacleGeomCache.set(o, g);
   return g;
 }
 

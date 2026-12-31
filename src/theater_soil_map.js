@@ -252,10 +252,10 @@ function buildSoilRecord(entry) {
     get textureMethod() { return ensureTex(entry).method; },
     get nearestSampleId() { return ensureTex(entry).nearestSampleId; },
     get nearestSampleKm() { return ensureTex(entry).nearestSampleKm; },
+    trafficability: cloneTrafficability(entry.soilClass),
     mobilityNote: entry.mobilityNote,
     color: entry.color,
     dataset: "offline_regional",
-    trafficability: cloneTrafficability(entry.soilClass),
   };
 }
 

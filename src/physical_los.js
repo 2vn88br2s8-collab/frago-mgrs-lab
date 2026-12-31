@@ -225,15 +225,9 @@ function buildLosCacheKey(spec, obsU, tgtU, eyeH, sil, terrain, segments, obsGro
     }
   }
   if (!terrTag) return null;
-  let segKey = "";
-  if (segments.length > 0) {
-    const parts = new Array(segments.length);
-    for (let i = 0; i < segments.length; i++) {
-      const s = segments[i];
-      parts[i] = s.startM + ":" + s.endM + ":" + s.type + ":" + (s.heightM ?? "") + ":" + (s.density ?? "") + ":" + (s.extinctionPerM ?? "");
-    }
-    segKey = parts.join(";");
-  }
+  const segKey = segments.length > 0 ? JSON.stringify(segments.map((s) => [
+    s.startM, s.endM, s.type, s.heightM ?? null, s.density ?? null, s.extinctionPerM ?? null, !!s.opaque,
+  ])) : "";
   return terrTag + "|" + obsU.zone + "|" + (obsU.hemisphere ?? "N") + "|" + obsU.eastingM + "," + obsU.northingM
     + "|" + tgtU.zone + "|" + (tgtU.hemisphere ?? "N") + "|" + tgtU.eastingM + "," + tgtU.northingM
     + "|" + eyeH + "|" + sil.bottomM + "," + sil.topM + "|" + obsGround + "," + tgtGround
@@ -325,8 +319,8 @@ export function computeLineOfSight(spec = {}) {
 
   const curv = !!spec.earthCurvature;
   const k = spec.refractionK ?? 0;
-  const inv2R = curv ? 1 / (2 * (EARTH_RADIUS_M / (1 - k))) : 0;
-  const dropD = curv ? D * D * inv2R : 0;
+  const twoR = curv ? 2 * (EARTH_RADIUS_M / (1 - k)) : 1;
+  const dropD = curv ? (D * D) / twoR : 0;
 
   const step = spec.sampleStepM ?? PROFILES.losOptics?.defaultSampleStepM ?? 1;
   const threshold = spec.forestBlockTransmittance ?? PROFILES.losOptics?.forestBlockTransmittance ?? 0.05;
@@ -346,10 +340,9 @@ export function computeLineOfSight(spec = {}) {
   const obsHemi = obsU.hemisphere ?? "N";
   const dE = tgtU.eastingM - obsE;
   const dN = tgtU.northingM - obsN;
-  const invD = 1 / D;
   const reusablePt = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;
   const eyeC = eyeAlt;
-  const losSlope = (topAlt - dropD - eyeC) * invD;
+  const losDelta = topAlt - dropD - eyeC;
 
   let dist = null;
   let count;
@@ -372,11 +365,12 @@ export function computeLineOfSight(spec = {}) {
   if (fastUniform) {
     // Быстрый путь без выделения массивов: равномерная сетка, нет препятствий-сегментов.
     count = n + 1;
+    terrArr = new Float64Array(count);
     for (let i = 0; i < count; i++) {
       const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
       let terr;
       if (elevNeedsPoint) {
-        const f = x * invD;
+        const f = x / D;
         if (reusablePt) {
           reusablePt.eastingM = obsE + dE * f;
           reusablePt.northingM = obsN + dN * f;
@@ -387,10 +381,11 @@ export function computeLineOfSight(spec = {}) {
       } else {
         terr = elevFn(x);
       }
+      terrArr[i] = terr;
       if (x > EPS && x < D - EPS) {
-        const dropX = curv ? x * x * inv2R : 0;
+        const dropX = curv ? (x * x) / twoR : 0;
         const hardTopC = terr - dropX;
-        const losTop = eyeC + losSlope * x;
+        const losTop = eyeC + losDelta * (x / D);
         const clearTop = losTop - hardTopC;
         if (clearTop < minClearTop) minClearTop = clearTop;
         const zg = eyeC + (hardTopC - eyeC) * (D / x) + dropD;
@@ -434,7 +429,7 @@ export function computeLineOfSight(spec = {}) {
       const x = dist[i];
       let terr;
       if (elevNeedsPoint) {
-        const f = x * invD;
+        const f = x / D;
         if (reusablePt) {
           reusablePt.eastingM = obsE + dE * f;
           reusablePt.northingM = obsN + dN * f;
@@ -476,10 +471,10 @@ export function computeLineOfSight(spec = {}) {
       terrArr[i] = terr;
       hardTopArr[i] = hardTop;
 
-      const dropX = curv ? x * x * inv2R : 0;
+      const dropX = curv ? (x * x) / twoR : 0;
       const hardTopC = hardTop - dropX;
       if (x > EPS && x < D - EPS) {
-        const losTop = eyeC + losSlope * x;
+        const losTop = eyeC + losDelta * (x / D);
         const clearTop = losTop - hardTopC;
         if (clearTop < minClearTop) minClearTop = clearTop;
         const zg = eyeC + (hardTopC - eyeC) * (D / x) + dropD;
@@ -513,10 +508,10 @@ export function computeLineOfSight(spec = {}) {
       if (dx <= 0) continue;
       const ct = canopyTopArr[i];
       if (ct === -Infinity) continue;
-      const dropA = curv ? xa * xa * inv2R : 0;
+      const dropA = curv ? (xa * xa) / twoR : 0;
       const canopyC = ct - dropA;
-      const xm = (xa + xb) * 0.5;
-      const ray = eyeC + losSlope * xm;
+      const xm = (xa + xb) / 2;
+      const ray = eyeC + losDelta * (xm / D);
       if (ray >= canopyC) continue;
       const terrC = terrArr[i] - dropA;
       if (ray < terrC - 1e-6) continue;
@@ -532,12 +527,12 @@ export function computeLineOfSight(spec = {}) {
   let bpMeta = null;
   if (blockingIdx >= 0 && (critical > baseAlt + EPS)) {
     const bx = bDistVal;
-    const bf = bx * invD;
+    const bf = bx / D;
     const bp = { eastingM: obsE + dE * bf, northingM: obsN + dN * bf, zone: obsZone };
     const bTerr = bTerrVal;
     const bHard = bHardVal;
-    const bDrop = curv ? bx * bx * inv2R : 0;
-    const bClear = (eyeC + losSlope * bx) - (bHard - bDrop);
+    const bDrop = curv ? (bx * bx) / twoR : 0;
+    const bClear = (eyeC + losDelta * (bx / D)) - (bHard - bDrop);
     bpMeta = { bp, bx, bTerr, bHard, obstacleType: bTypeVal, bClear, critical };
     blockingPoint = makeBlockingPoint(bp, bx, bTerr, bHard, bTypeVal, bClear, critical);
   }
@@ -575,35 +570,27 @@ export function computeLineOfSight(spec = {}) {
   const buildSamples = () => {
     const out = new Array(count);
     if (fastUniform) {
-      const rp = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;
       for (let i = 0; i < count; i++) {
         const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
-        let terr;
-        if (elevNeedsPoint) {
-          const f = x * invD;
-          if (rp) { rp.eastingM = obsE + dE * f; rp.northingM = obsN + dN * f; terr = elevFn(x, rp); }
-          else terr = elevFn(x, { eastingM: obsE + dE * f, northingM: obsN + dN * f, zone: obsZone });
-        } else {
-          terr = elevFn(x);
-        }
-        const dropX = curv ? x * x * inv2R : 0;
-        const losTop = eyeC + losSlope * x;
+        const terr = terrArr[i];
+        const dropX = curv ? (x * x) / twoR : 0;
+        const losTop = eyeC + losDelta * (x / D);
         out[i] = {
           distanceM: x,
           terrainM: terr,
           obstacleTopM: terr,
           obstacleType: "terrain",
           canopyTopM: null,
-          losTopM: losTop + dropX,
-          clearanceM: losTop - (terr - dropX),
+          losToTopM: losTop,
+          clearanceToTopM: losTop - (terr - dropX),
         };
       }
       return out;
     }
     for (let i = 0; i < count; i++) {
       const x = dist[i];
-      const dropX = curv ? x * x * inv2R : 0;
-      const losTop = eyeC + losSlope * x;
+      const dropX = curv ? (x * x) / twoR : 0;
+      const losTop = eyeC + losDelta * (x / D);
       const hardTop = hardTopArr[i];
       const ct = hasSegs ? canopyTopArr[i] : -Infinity;
       out[i] = {
@@ -612,8 +599,8 @@ export function computeLineOfSight(spec = {}) {
         obstacleTopM: hardTop,
         obstacleType: hasSegs ? hardTypeArr[i] : "terrain",
         canopyTopM: ct === -Infinity ? null : ct,
-        losTopM: losTop + dropX,
-        clearanceM: losTop - (hardTop - dropX),
+        losToTopM: losTop,
+        clearanceToTopM: losTop - (hardTop - dropX),
       };
     }
     return out;
@@ -633,8 +620,10 @@ export function computeLineOfSight(spec = {}) {
     if (losCache.size >= LOS_CACHE_MAX) {
       losCache.delete(losCache.keys().next().value);
     }
-    const base = { ...result, blockingPoint: null };
-    delete base.samples;
+    const base = {};
+    for (const key of Object.keys(result)) {
+      if (key !== "samples") base[key] = key === "blockingPoint" ? null : result[key];
+    }
     losCache.set(cacheKey, { base, bpMeta, buildSamples });
   }
   return result;
