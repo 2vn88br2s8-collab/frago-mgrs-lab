@@ -246,10 +246,12 @@ function syncUnitWithDamageState(unit, ds) {
   if (Array.isArray(ds.crew)) ds.crew = ds.crew.map((m) => (m && typeof m === "object" ? (m.id ?? null) : m));
   unit.damageState = ds;
   unit.integrity = hp;
-  unit.destroyed = Boolean(ds.destroyed);
+  // Потеря машины — состояние машины, а не гибель подразделения: unit.destroyed / combat.destroyed не пишутся.
+  if (ds.destroyed) unit.vehicleLost = true;
+  else unit.destroyed = false;
   if (unit.combat && typeof unit.combat === "object") {
     unit.combat.integrity = hp;
-    unit.combat.destroyed = Boolean(ds.destroyed);
+    if (!ds.destroyed) unit.combat.destroyed = false;
   }
   if (unit.vehicle && typeof unit.vehicle === "object") {
     unit.vehicle.damageState = ds;

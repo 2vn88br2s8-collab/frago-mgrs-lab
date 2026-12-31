@@ -74,6 +74,8 @@ import {
   ROE_MODES,
 } from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
+import { classifyVehicleState, transferCargoFromImmobilized, requestRepair, advanceRepair, recrewVehicle } from "./vehicle_recovery.js";
+import { syncLogisticsCarrierLosses, pickupImmobilizedCargo } from "./sandbox_logistics_network.js";
 import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./combat_ballistics_bridge.js";
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
 import { submitFireMission, previewFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
@@ -2780,7 +2782,13 @@ function reconcileVehicleLoss(state) {
     if (!lost && !burning) continue;
     if (lost) u.vehicleLost = true;
     // До шага пожара бойцы ещё внутри: спешивание после броска на выход, иначе пожар никого не заденет.
-    if (!burning) dismountLivingSoldiers(u);
+    if (!burning) {
+      // Кто был в машине до спешивания — для разрешения последствий потери машины в конвейере восстановления.
+      for (const s of u.soldiers || []) {
+        if (s && !soldierDead(s) && soldierMountedInVehicle(s, u)) s.pendingVehicleLossResolution = true;
+      }
+      dismountLivingSoldiers(u);
+    }
     if (!lost) continue;
     const living = (u.soldiers || []).some((s) => s && !soldierDead(s));
     if (!living || pureVehicleUnit(u)) continue;
@@ -5154,10 +5162,273 @@ function mirrorTcccFields(s, needs) {
   s.tccc.goldenHourElapsedMin = s.goldenHourElapsedMin ?? c.minute;
 }
 
+// ---------------------------------------------------------------------------
+// Восстановление машин: классификация → груз/люди → ремонт → замена экипажа.
+// Место в ходе: начало фазы 6 (TCCC), после боя и пожаров техники (фаза 5),
+// до продвижения таймлайнов TCCC и до челночной эвакуации (6a), чтобы раненые
+// из машин уже существовали и были собраны до медицинского тика.
+// Порядок для каждой машины фиксирован: classify → cargo/crew → repair → recrew.
+// Случайность: createRng(seed|turn|vehicleId|stage).
+// ---------------------------------------------------------------------------
+
+let vehicleCasevacApi = null;
+
+/** Подключение модуля эвакуации из машин (src/vehicle_casevac.js, MEDMODEL). Без регистрации движок работает без него. */
+export function registerVehicleCasevacApi(api) {
+  vehicleCasevacApi = api && typeof api === "object" ? api : null;
+  return vehicleCasevacApi;
+}
+
+function vehicleCasevacApiFor(options) {
+  const o = options && options.vehicleCasevacApi;
+  return o && typeof o === "object" ? o : vehicleCasevacApi;
+}
+
+function inVehicleCasevac(api, state, soldierId) {
+  if (!api || typeof api.isInVehicleCasevac !== "function" || soldierId == null) return false;
+  try { return api.isInVehicleCasevac(state, soldierId) === true; } catch { return false; }
+}
+
+function isVehicleUnitForRecovery(u) {
+  if (!u) return false;
+  if (u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u) return true;
+  if (u.damageState && typeof u.damageState === "object") return true;
+  if (u.vehicleProfileId || u.vehicleLost === true) return true;
+  return Boolean(vehicleProfileOf(u));
+}
+
+function recoveryRng(state, unitId, stage) {
+  return createRng(String(state.seed ?? 1) + "|" + state.turn + "|" + String(unitId ?? "") + "|" + stage);
+}
+
+function cargoHolder(u) {
+  if (u?.cargo && typeof u.cargo === "object") return u.cargo;
+  const v = u?.vehicle && u.vehicle !== u ? u.vehicle : null;
+  if (v?.cargo && typeof v.cargo === "object") return v.cargo;
+  return null;
+}
+
+function addVehicleLossWound(s, severity, turn, cause) {
+  if (!s.statuses || typeof s.statuses !== "object") s.statuses = {};
+  if (!Array.isArray(s.statuses.wounds)) s.statuses.wounds = [];
+  let wound;
+  try {
+    wound = inflictWound(s, { severity, location: "torso", woundType: "fragmentation" });
+  } catch {
+    wound = { id: (s.id ?? "s") + "_w" + (s.statuses.wounds.length + 1), severity, woundLevel: severity, location: "torso", woundType: "fragmentation" };
+    s.statuses.wounds.push(wound);
+  }
+  wound.cause = cause;
+  wound.turn = turn;
+  return wound;
+}
+
+/**
+ * Люди внутри уничтоженной машины: исходы по модели выхода из горящей машины
+ * (data/vehicle_fire_casualty_params.json, катастрофический пожар). Уже спешенные
+ * (в том числе вышедшие при пожаре) повторно не бросаются. Один раз на потерю машины.
+ */
+function resolveDestroyedVehicleOccupants(state, u, sink) {
+  if (u.vehicleOccupantsResolved === true) return null;
+  u.vehicleOccupantsResolved = true;
+  const params = vehicleFireCasualtyParams;
+  const dist = params.catastrophic;
+  const mounted = (u.soldiers || []).filter((s) => s && !soldierDead(s) && (soldierMountedInVehicle(s, u) || s.pendingVehicleLossResolution === true));
+  for (const s of u.soldiers || []) if (s) delete s.pendingVehicleLossResolution;
+  let escaped = 0;
+  let wounded = 0;
+  let killed = 0;
+  mounted.forEach((s, index) => {
+    const rng = recoveryRng(state, (u.id ?? "") + "|" + (s.id ?? index), "occupants");
+    const roll = rng.next();
+    const pUnhurt = Math.max(0, Number(dist.escapedUnhurt) || 0);
+    const pWounded = Math.max(0, Number(dist.escapedWounded) || 0);
+    if (roll < pUnhurt) {
+      placeDismountedBesideVehicle(s, u, index);
+      escaped += 1;
+    } else if (roll < pUnhurt + pWounded) {
+      addVehicleLossWound(s, pickWeighted(rng, params.woundSeverity.catastrophic), state.turn, "vehicle_destroyed");
+      placeDismountedBesideVehicle(s, u, index);
+      escaped += 1;
+      wounded += 1;
+    } else {
+      addVehicleLossWound(s, "severe", state.turn, "vehicle_destroyed");
+      s.alive = false;
+      s.statuses.casualtyStatus = "dead";
+      s.statuses.consciousness = "dead";
+      s.combatCapable = false;
+      s.deathCause = "vehicle_destroyed";
+      s.deathTurn = state.turn;
+      if (s.tccc && s.tccc.casualty) s.tccc.casualty.alive = false;
+      refreshSoldierMedicalState(s);
+      killed += 1;
+    }
+  });
+  if (mounted.length) {
+    addLog(state, "tccc", {
+      unitId: u.id, side: u.side, category: "восстановление машин",
+      text: "«" + (u.name ?? u.id) + "»: машина уничтожена — в машине было " + mounted.length + ", покинули машину " + escaped + " (из них ранены " + wounded + "), погибли " + killed + ".",
+      details: { mounted: mounted.length, escaped, wounded, killed },
+    }, sink);
+  }
+  return { mounted: mounted.length, escaped, wounded, killed };
+}
+
+function stepVehicleRecoveryTurn(state, sink, options = {}) {
+  const api = vehicleCasevacApiFor(options);
+  const results = [];
+  const units = (state.units || []).filter((u) => u && isVehicleUnitForRecovery(u));
+  const label = (u) => "«" + (u.name ?? u.id) + "»";
+  const log = (u, text) => addLog(state, "tccc", { unitId: u.id, side: u.side, category: "восстановление машин", text }, sink);
+  const rowOf = (u) => results.find((r) => r.unit === u);
+
+  // 1. Классификация и разрешение последствий для людей и груза.
+  const classes = new Map();
+  for (const u of units) {
+    const cls = classifyVehicleState(u);
+    classes.set(u, cls);
+    const row = { unit: u, unitId: u.id ?? null, state: cls, occupants: null, cargo: null, repair: null, recrew: null, casevac: null };
+    results.push(row);
+    if (cls === "destroyed") {
+      u.vehicleLost = true;
+      if (u.vehicle && u.vehicle !== u) u.vehicle.destroyed = true;
+      row.occupants = resolveDestroyedVehicleOccupants(state, u, sink);
+      const cargo = cargoHolder(u);
+      if (cargo && cargo.lost !== true) {
+        cargo.lost = true;
+        cargo.availableForPickup = false;
+        row.cargo = { lost: true };
+        log(u, label(u) + ": машина уничтожена, груз потерян.");
+      }
+    }
+    if (cls === "destroyed" || cls === "immobilized") {
+      // Эвакуация из машин: после разрешения последствий для людей, чтобы раненые уже были.
+      if (api && typeof api.collectVehicleCasualties === "function") {
+        try {
+          const c = api.collectVehicleCasualties(state, u, { turnNumber: state.turn, vehicleState: cls });
+          row.casevac = c ? { ok: c.ok !== false, collected: Array.isArray(c.collected) ? c.collected.slice() : [] } : null;
+        } catch (e) {
+          row.casevac = { ok: false, error: String(e?.message ?? e) };
+        }
+      }
+    }
+  }
+  const syncedSides = new Set();
+  for (const u of units) {
+    const cls = classes.get(u);
+    if ((cls === "destroyed" || cls === "immobilized") && u.side && state.logisticsBySide?.[u.side] && !syncedSides.has(u.side)) {
+      syncedSides.add(u.side);
+      try { syncLogisticsCarrierLosses(state, u.side); } catch { /* сеть логистики не обязательна */ }
+    }
+  }
+
+  // 2. Перегрузка груза с обездвиженной машины.
+  for (const u of units) {
+    if (classes.get(u) !== "immobilized") continue;
+    const row = rowOf(u);
+    const cargo = cargoHolder(u);
+    if (!cargo || cargo.lost === true || cargo.transferredTo != null) continue;
+    const receivers = units
+      .filter((o) => o !== u && o.side === u.side && classes.get(o) === "operational")
+      .map((o) => ({ o, d: o.position && u.position ? distanceMeters(u.position, o.position) : Infinity }))
+      .filter((x) => Number.isFinite(x.d))
+      .sort((a, b) => a.d - b.d || String(a.o.id).localeCompare(String(b.o.id)));
+    for (const { o } of receivers) {
+      const res = transferCargoFromImmobilized(u, o);
+      if (res.ok) {
+        row.cargo = { transferredTo: o.id ?? null };
+        log(u, label(u) + ": груз обездвиженной машины перегружен на " + label(o) + ".");
+        const net = state.logisticsBySide?.[u.side];
+        if (net && Array.isArray(net.carriers)) {
+          const from = net.carriers.find((c) => c.unitId === u.id || c.id === u.id);
+          const to = net.carriers.find((c) => c.unitId === o.id || c.id === o.id);
+          if (from && to) { try { pickupImmobilizedCargo(state, u.side, from.id, to.id); } catch { /* нет сети */ } }
+        }
+        break;
+      }
+    }
+  }
+
+  // 3. Ремонт обездвиженных машин.
+  for (const u of units) {
+    const cls = classes.get(u);
+    const row = rowOf(u);
+    if (cls === "immobilized" && !(u.repair && u.repair.status === "in_progress")) {
+      const maint = (state.units || [])
+        .filter((m) => m && m !== u && m.side === u.side && ["maintenance", "repair_base"].includes(m.structureRole || m.role))
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      for (const m of maint) {
+        const r = requestRepair(u, m);
+        if (r.ok) { log(u, label(u) + ": " + r.reasonRu); break; }
+      }
+    }
+    if (u.repair && u.repair.status === "in_progress") {
+      const r = advanceRepair(u, state.turnDurationMin);
+      row.repair = { ok: r.ok, completed: r.completed === true, status: u.repair.status };
+      log(u, label(u) + ": " + r.reasonRu);
+      if (r.completed) {
+        u.vehicleOccupantsResolved = false;
+        if (u.immobilized === true) u.immobilized = false;
+        if (u.vehicle && u.vehicle !== u) {
+          if (u.vehicle.immobilized === true) u.vehicle.immobilized = false;
+          if (u.vehicle.mobility === "immobilized") u.vehicle.mobility = "ok";
+        }
+      }
+    }
+  }
+
+  // 4. Замена экипажа из резерва. Солдаты под эвакуацией из машин не доноры.
+  for (const u of units) {
+    if (classifyVehicleState(u) !== "crew_lost") continue;
+    const row = rowOf(u);
+    const donors = (state.units || [])
+      .filter((d) => d && d !== u && d.side === u.side)
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const d of donors) {
+      const held = [];
+      if (Array.isArray(d.soldiers) && api) {
+        d.soldiers = d.soldiers.filter((s, i) => {
+          if (s && inVehicleCasevac(api, state, s.id)) { held.push({ i, s }); return false; }
+          return true;
+        });
+      }
+      let r;
+      try { r = recrewVehicle(u, d, state); } finally {
+        for (const h of held.reverse()) d.soldiers.splice(Math.min(h.i, d.soldiers.length), 0, h.s);
+      }
+      if (r.ok) {
+        row.recrew = { donorId: d.id ?? null, moved: r.moved ?? 0 };
+        log(u, label(u) + ": " + r.reasonRu);
+        break;
+      }
+    }
+  }
+  for (const r of results) delete r.unit;
+  return results;
+}
+
+function stepVehicleCasevacForTurn(state, sink, options = {}) {
+  const api = vehicleCasevacApiFor(options);
+  if (!api || typeof api.stepVehicleCasevacTurn !== "function") return null;
+  const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("vehicle_casevac") : state.rng;
+  try {
+    const res = api.stepVehicleCasevacTurn(state, { turnMinutes: state.turnDurationMin, turnNumber: state.turn, rng });
+    for (const ev of res?.events || []) {
+      const text = typeof ev === "string" ? ev : ev?.text ?? ev?.textRu ?? null;
+      if (text) addLog(state, "tccc", { category: "эвакуация из машин", text }, sink);
+    }
+    return res ?? null;
+  } catch (e) {
+    return { ok: false, error: String(e?.message ?? e) };
+  }
+}
+
 function phaseTccc(state, sink, options = {}) {
   const events = [];
   const dt = state.turnDurationMin;
   ensureCasevacState(state);
+  // Восстановление машин: после боя и пожаров, до таймлайнов TCCC и челночной эвакуации.
+  const vehicleRecovery = stepVehicleRecoveryTurn(state, sink, options);
   // Раненые под управлением челночного CASEVAC: их таймлайн тикает только в stepCasevacShuttleTurn.
   const managedByShuttle = listCasevacManagedSoldierIds(state);
   for (const u of state.units) {
@@ -5265,6 +5536,8 @@ function phaseTccc(state, sink, options = {}) {
 
   // 6a. Челночная эвакуация CASEVAC: физическое движение медмашины, погрузка, доставка на стабпункт.
   stepCasevacForTurn(state, sink);
+  // 6a′. Эвакуация раненых из машин (src/vehicle_casevac.js), если модуль подключён.
+  const vehicleCasevac = stepVehicleCasevacForTurn(state, sink, options);
 
   // 6b. Мораль (src/morale.js) + точка расширения options.moraleHook.
   try {
@@ -5367,6 +5640,9 @@ function phaseTccc(state, sink, options = {}) {
     }
   }
 
+  // Результаты восстановления машин — свойства массива событий, форма результата фазы не меняется.
+  events.vehicleRecovery = vehicleRecovery;
+  events.vehicleCasevac = vehicleCasevac;
   return events;
 }
 
