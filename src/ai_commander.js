@@ -1080,13 +1080,11 @@ function taskAreaOf(state, side, task, view) {
   add(st?.area);
   add(state?.objectivesBySide?.[side]);
   add(state?.scenario?.objectivesBySide?.[side]);
-  add(state?.sandboxVictory?.objectivesBySide?.[side]);
-  for (const bag of [state?.defensiveAreas, state?.scenario?.defensiveAreas, state?.sandboxVictory?.defensiveAreas]) {
-    if (bag && typeof bag === "object") Object.values(bag).forEach(add);
+  for (const bag of [state?.defensiveAreas, state?.scenario?.defensiveAreas]) {
+    if (bag && typeof bag === "object") add(bag[side]);
   }
   const defaultPools = [];
   if (st?.area) defaultPools.push(st.area);
-  if (Array.isArray(state?.sandboxVictory?.areas)) defaultPools.push(...state.sandboxVictory.areas);
   const same = (id) => pools.find((a) => id !== undefined && id !== null && String(a.id) === String(id) && hasAreaPolygon(a)) ?? null;
 
   if (task?.area && typeof task.area === "object") {
@@ -1112,7 +1110,7 @@ function taskAreaOf(state, side, task, view) {
       }
     }
   }
-  const sideObjective = state?.objectivesBySide?.[side] ?? state?.scenario?.objectivesBySide?.[side] ?? state?.sandboxVictory?.objectivesBySide?.[side];
+  const sideObjective = state?.objectivesBySide?.[side] ?? state?.scenario?.objectivesBySide?.[side];
   if (!st?.area && sideObjective) {
     const norm = normalizeTaskArea(sideObjective, "task_area", defR);
     if (norm) return norm;
@@ -1575,7 +1573,7 @@ function areaFromObjective(o, fallbackId) {
   if (!center) return null;
   const out = {
     id: o.id ?? fallbackId,
-    name: o.name ?? o.nameRu ?? "район задачи",
+    name: o.name ?? o.nameRu ?? o.labelRu ?? "район задачи",
     center,
     radiusM: typeof o.radiusM === "number" && o.radiusM > 0 ? o.radiusM : (AI_TASK_RULES.defaultAreaRadiusM ?? 300),
   };
@@ -1590,8 +1588,7 @@ function areaFromObjective(o, fallbackId) {
 
 /**
  * Район задачи стороны в Полигоне.
- * Наступающий против обороны — только грубые цели из getAttackerObjectives (если экспорт есть);
- * без него — прежний источник, но без чтения многоугольника: круг по центру и радиусу.
+ * Наступающий против обороны — огрублённый «Объект 1» из getAttackerObjectives(state.scenario, side).
  * Обороняющийся — свои опорные пункты sideTasks[side].strongpoints (точные).
  * Встречный бой — круг в середине оси.
  */
@@ -1609,33 +1606,40 @@ function poligonTaskArea(state, g, task, view) {
   if (type === "attack") {
     const fn = SandboxDeployment.getAttackerObjectives;
     if (typeof fn === "function") {
-      let res = null;
-      try { res = fn(state, g); } catch { res = null; }
-      const list = Array.isArray(res) ? res : (Array.isArray(res?.objectives) ? res.objectives : (res ? [res] : []));
-      const objs = list.map((o) => areaFromObjective(o, "attacker_objective")).filter(Boolean);
-      if (objs.length === 1) return objs[0];
-      if (objs.length > 1) {
-        const hull = convexHullOf(objs.flatMap((o) => o.polygon ?? [o.center]));
-        const center = hull.length >= 3 ? polygonCentroidOf(hull) : centroid(objs.map((o) => ({ position: o.center })));
-        let radiusM = 0;
-        for (const o of objs) radiusM = Math.max(radiusM, dist(center, o.center) + (o.radiusM ?? 0));
-        const out = { id: objs[0].id, name: objs[0].name, center, radiusM: Math.max(radiusM, 1) };
-        if (hull.length >= 3) out.polygon = hull;
-        return out;
+      const res = state?.scenario ? fn(state.scenario, g) : [];
+      const list = Array.isArray(res) ? res : [];
+      // Первая цель — «Объект 1»: все ВОП первого эшелона.
+      const first = list.find((o) => o && (o.id === "obj_1" || o.number === 1)) ?? list[0];
+      const area = areaFromObjective(first, "attacker_objective");
+      if (area) return area;
+    } else {
+      // Совместимость только при отсутствии экспорта: открытые огрублённые данные своей задачи.
+      const ownObjectives = state?.sideTasks?.[g]?.objectives;
+      if (Array.isArray(ownObjectives) && ownObjectives.length) {
+        const first = ownObjectives.find((o) => o && (o.id === "obj_1" || o.number === 1)) ?? ownObjectives[0];
+        const area = areaFromObjective(first, "attacker_objective");
+        if (area) return area;
       }
     }
+    // Старые состояния без сценария или пустой список целей: только центр и радиус своей задачи.
     const src = task?.area && typeof task.area === "object" ? task.area : state?.sideTasks?.[g]?.area;
     const center = posOf(src?.center ?? src?.centre);
     if (center) {
       return {
         id: src.id ?? task?.areaId ?? "task_area",
-        name: src.name ?? src.nameRu ?? "район задачи",
+        name: src.name ?? src.nameRu ?? src.labelRu ?? "район задачи",
         center,
         radiusM: typeof src.radiusM === "number" && src.radiusM > 0 ? src.radiusM : (AI_TASK_RULES.defaultAreaRadiusM ?? 300),
         ...(src.kind !== undefined ? { kind: src.kind } : {}),
       };
     }
-    return taskAreaOf(state, g, task, view);
+    if (view.ao?.center) {
+      const cap = AI_TASK_RULES.aoFallbackRadiusM ?? 400;
+      return { id: "ao", name: "центр района операции", center: view.ao.center, radiusM: Math.min(cap, view.ao.radiusM ?? cap) };
+    }
+    const own = view.friendlyUnits.filter((u) => u.position);
+    const c = centroid(own);
+    return c ? { id: "own_positions", name: "свои позиции", center: c, radiusM: AI_TASK_RULES.defaultAreaRadiusM ?? 300 } : null;
   }
   // Оборона: свои опорные пункты.
   const own = state?.sideTasks?.[g]?.strongpoints;
