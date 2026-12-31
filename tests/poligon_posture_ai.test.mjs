@@ -675,7 +675,7 @@ test("15. Наступающий не читает опорные пункты �
   }
 });
 
-test("15a. Наступающий использует огрублённый «Объект 1» из getAttackerObjectives", () => {
+test("15a. Наступающий использует единый AO из getAttackerObjectives", () => {
   assert(typeof D.getAttackerObjectives === "function", "есть getAttackerObjectives");
   for (const axis of [null, bentAxis]) {
     for (const [zt, rt] of [["attack", "defense"], ["defense", "attack"]]) {
@@ -683,7 +683,7 @@ test("15a. Наступающий использует огрублённый «
       const atk = zt === "attack" ? "zsu" : "rf";
       const coarse = D.getAttackerObjectives(gs.scenario, atk);
       assert(JSON.stringify(coarse) === JSON.stringify(D.getAttackerObjectives(sc, atk)), "цели в состоянии совпадают со сценарием");
-      assert(coarse[0]?.id === "obj_1" && coarse[0]?.labelRu === "Объект 1", "первый объект — Объект 1");
+      assert(coarse.length === 1 && coarse[0]?.id === "obj_1" && coarse[0]?.labelRu === "AO" && coarse[0]?.labelUk === "AO", "единственный район — AO");
       let reads = 0;
       const scenario = gs.scenario;
       Object.defineProperty(gs, "scenario", { value: new Proxy(scenario, {

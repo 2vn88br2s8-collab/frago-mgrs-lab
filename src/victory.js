@@ -1871,6 +1871,45 @@ function stripExactEnemyStrongpoints(view, side) {
     ));
   }
   if (view.defensiveAreas && primary) view.defensiveAreas[enemy] = cloneJson(primary);
+  if (view.scenario && typeof view.scenario === "object") {
+    const ms = view.scenario;
+    const ao = (ms.attackerObjectivesBySide?.[side] || coarse)[0];
+    view.scenario = {
+      sideTasks: Object.fromEntries(Object.entries(ms.sideTasks || {}).map(([s, t]) => [s, { type: t?.type }])),
+      attackerObjectivesBySide: ao ? { [side]: [{
+        id: ao.id,
+        number: ao.number,
+        labelRu: "AO",
+        labelUk: "AO",
+        polygon: cloneJson(ao.polygon.map((p) => ({ lat: p.lat, lon: p.lon, ...(p.mgrs !== undefined ? { mgrs: p.mgrs } : {}) }))),
+        centre: cloneJson({ lat: ao.centre.lat, lon: ao.centre.lon, ...(ao.centre.mgrs !== undefined ? { mgrs: ao.centre.mgrs } : {}) }),
+        radiusM: ao.radiusM,
+      }] } : {},
+    };
+  }
+  // Линии зон обороны не передаются наступающему в оставшихся общих областях.
+  const removeEnemyLines = (node, seen = new Set()) => {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    if (node === view.sideTasks?.[side] || node === view.objectivesBySide?.[side]
+        || node === view.sandboxVictory?.objectivesBySide?.[side]
+        || node === view.deployment?.sides?.[side]) return;
+    if (!Array.isArray(node)) {
+      for (const k of ["frontLine", "rearLine", "rearBearingDeg"]) delete node[k];
+    }
+    for (const v of Object.values(node)) removeEnemyLines(v, seen);
+  };
+  removeEnemyLines({
+    sideTasks: { [enemy]: view.sideTasks?.[enemy] },
+    objectives: view.objectives,
+    objectivesBySide: view.objectivesBySide ? { [enemy]: view.objectivesBySide[enemy] } : null,
+    defensiveAreas: view.defensiveAreas,
+    sandboxVictory: view.sandboxVictory ? {
+      objectivesBySide: { [enemy]: view.sandboxVictory.objectivesBySide?.[enemy] },
+      defensiveAreas: view.sandboxVictory.defensiveAreas,
+    } : null,
+    doctrineConfig: view.doctrineConfig?.objectiveZones,
+  });
   if (Array.isArray(view.units)) view.units = view.units.filter((u) => u && u.side === side);
   if (Array.isArray(view.casevac?.units)) view.casevac.units = view.casevac.units.filter((u) => u && u.side === side);
   if (Array.isArray(view.fireSupport?.batteries)) view.fireSupport.batteries = view.fireSupport.batteries.filter((b) => b && b.side === side);

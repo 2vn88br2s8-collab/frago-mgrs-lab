@@ -13,7 +13,7 @@ import { evaluateSandboxVictory, getVictoryStatusForSide, getSideSaveView, isPoi
 import { assignStrongpointObjectives, buildSideStrongpoints } from "../src/sandbox_deployment.js";
 import { createGameState, serializeGameState } from "../src/turn_engine.js";
 import { createHistoryStore, exportSaveJson, importSaveJson, rewindToTurn } from "../src/save_history.js";
-import { latLonToUtm, utmZoneFor } from "../src/mgrs.js";
+import { latLonToUtm, utmZoneFor, offsetMeters } from "../src/mgrs.js";
 import { DeterministicRng, hashSeed } from "../src/rng.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
 
@@ -132,6 +132,30 @@ function findTokens(view, tokens) {
   return hits;
 }
 
+function zoneLines(zone) {
+  return {
+    frontLine: zone.frontLine || [zone.corners[0], zone.corners[1]],
+    rearLine: zone.rearLine || [zone.corners[3], zone.corners[2]],
+    rearBearingDeg: zone.rearBearingDeg,
+  };
+}
+
+function assertNoDefenderZoneLines(view, sc, def, label) {
+  const zone = sc.deployment.sides[def].zone;
+  const lines = zoneLines(zone);
+  const points = [...(zone.corners || []), ...lines.frontLine, ...lines.rearLine];
+  const keys = new Set(points.map(coordKey).filter(Boolean));
+  const mgrs = new Set(points.map((p) => p.mgrs).filter(Boolean));
+  const hits = [];
+  walk(view, (node) => {
+    if (keys.has(coordKey(node))) hits.push("defender zone coordinate");
+    for (const [k, v] of Object.entries(node)) {
+      if (typeof v === "string" && mgrs.has(v)) hits.push("defender zone MGRS in " + k);
+    }
+  });
+  assert.deepEqual(hits, [], label + " reveals defender deployment zone");
+}
+
 console.log("=== sandbox_attacker_objectives.test.mjs ===");
 
 runTest("1. Attacker views contain one blurred AO and no strongpoint information", () => {
@@ -163,8 +187,18 @@ runTest("1. Attacker views contain one blurred AO and no strongpoint information
     deployment: getDeploymentView(phase, atk),
     victory,
     save: getSideSaveView(gs, atk),
+    stateScenario: gs.scenario,
   };
   for (const [name, view] of Object.entries(views)) assertNoLeak(view, exact, defenderIds, name);
+  for (const name of ["objectives", "sideTasks", "save", "stateScenario"]) {
+    assertNoDefenderZoneLines(views[name], sc, def, name);
+  }
+  assert.deepEqual(gs.scenario, {
+    sideTasks: { [def]: { type: "defense" }, [atk]: { type: "attack" } },
+    attackerObjectivesBySide: { [atk]: coarse },
+  });
+  assert.deepEqual(views.save.scenario, gs.scenario);
+  assert.deepEqual(findTokens(gs.scenario, exact.flatMap((sp) => [sp.id, sp.cpArea?.id]).filter(Boolean)), []);
   // Сторона сама знает состав своих сил; проверяем поля задач, целей и итогов.
   for (const name of ["objectives", "sideTasks", "victory"]) assertNoStrongpointInfo(views[name], exact, name);
   // Глубокая проверка всего сохранения стороны: идентификаторы и названия опорных пунктов обороны.
@@ -316,6 +350,67 @@ runTest("6. Stored contour survives save round-trip unchanged", () => {
   // Загрузка и чтение используют сохранённый полигон, даже если изменился seed.
   restored.seed = sc.seed + 1;
   assert.deepEqual(getAttackerObjectives(restored, atk), before);
+});
+
+runTest("7. Each side stores only its own deployment zone lines, including on a bent axis", () => {
+  for (const bent of [false, true]) {
+    for (const [atk, def] of [["rf", "zsu"], ["zsu", "rf"]]) {
+      const setup = createDefaultSandboxSetup({
+        sides: { [def]: { task: { type: "defense" }, control: "human" }, [atk]: { task: { type: "attack" }, control: "ai" } },
+      });
+      if (bent) {
+        const c = { lat: 50.585, lon: 30.235 };
+        setup.contactAxis = [offsetMeters(c, -3000, -600), c, offsetMeters(c, 3000, 600)];
+      }
+      const built = buildSandboxScenario(setup);
+      const sc = commitDeployment(createDeploymentPhase(built)).scenario;
+      const gs = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+      applySandboxScenarioToState(gs, sc);
+      for (const source of [built, sc, gs]) {
+        for (const side of [atk, def]) {
+          const area = source.sideTasks[side].area;
+          assert.deepEqual(
+            { frontLine: area.frontLine, rearLine: area.rearLine, rearBearingDeg: area.rearBearingDeg },
+            zoneLines(sc.deployment.sides[side].zone),
+            side + " task area carries its own deployment zone lines",
+          );
+        }
+      }
+      const defenseZone = sc.deployment.sides[def].zone;
+      if (bent) assert.ok(defenseZone.frontLine.length > 2, "bent front line is preserved");
+      assert.equal(gs.sideTasks[def].area.ownerSide, def);
+      assert.equal(gs.scenario.attackerObjectivesBySide[atk].length, 1);
+      assert.deepEqual(Object.keys(gs.scenario.attackerObjectivesBySide), [atk]);
+      assert.deepEqual(getAttackerObjectives(gs.scenario, atk), getAttackerObjectives(sc, atk));
+      assert.equal(gs.scenario.attackerObjectivesBySide[atk][0].labelRu, "AO");
+      assert.equal(gs.scenario.attackerObjectivesBySide[atk][0].labelUk, "AO");
+
+      const exact = sc.strongpointsBySide[def];
+      const defenderIds = new Set(sc.units.filter((u) => u.side === def).map((u) => u.id));
+      const save = getSideSaveView(gs, atk);
+      for (const [name, view] of Object.entries({
+        stateScenario: gs.scenario, save, attackerTask: gs.sideTasks[atk],
+      })) {
+        assertNoLeak(view, exact, defenderIds, name);
+        assertNoDefenderZoneLines(view, sc, def, name);
+        assert.deepEqual(findTokens(view, exact.flatMap((sp) => [sp.id, sp.cpArea?.id]).filter(Boolean)), []);
+      }
+      assertNoStrongpointInfo(gs.scenario, exact, "state.scenario");
+      const store = createHistoryStore(serializeGameState(gs), { seed: sc.seed, summary: "Старт" });
+      const restored = rewindToTurn(importSaveJson(exportSaveJson(store)), 1);
+      assert.deepEqual(restored.scenario, gs.scenario);
+      for (const side of [atk, def]) assert.deepEqual(restored.sideTasks[side].area, gs.sideTasks[side].area);
+
+      // Повторное перенесение копирует только разрешённые поля сохранённого AO.
+      const copy = { ...sc, attackerObjectivesBySide: structuredClone(sc.attackerObjectivesBySide) };
+      copy.attackerObjectivesBySide[atk][0].strongpointIds = exact.map((sp) => sp.id);
+      copy.attackerObjectivesBySide[atk][0].polygon[0].strongpointCount = exact.length;
+      copy.attackerObjectivesBySide[atk].push(structuredClone(copy.attackerObjectivesBySide[atk][0]));
+      applySandboxScenarioToState(gs, copy);
+      assert.deepEqual(gs.scenario.attackerObjectivesBySide, { [atk]: getAttackerObjectives(sc, atk) });
+      assertNoStrongpointInfo(gs.scenario, exact, "reapplied state.scenario");
+    }
+  }
 });
 
 console.log("\nИтого: " + passed + " PASS, " + failed + " FAIL");

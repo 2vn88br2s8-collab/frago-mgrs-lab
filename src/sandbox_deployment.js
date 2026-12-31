@@ -1222,6 +1222,32 @@ function publicCoarse(area) {
   };
 }
 
+// Каждая сторона получает только линии своей зоны развёртывания.
+export function copyDeploymentZoneLinesToTasks(scenario, sideTasks) {
+  if (!sideTasks) return;
+  for (const side of SIDES) {
+    const task = sideTasks[side];
+    if (!task || !task.area || typeof task.area !== "object") continue;
+    const area = task.area;
+    delete area.frontLine;
+    delete area.rearLine;
+    delete area.rearBearingDeg;
+    const stored = scenario.deployment?.sides?.[side]?.zone;
+    if (!stored && !(scenario.setup?.sides?.[side] && scenario.location)) continue;
+    const zone = stored || deploymentZone(scenario, side);
+    let frontLine = zone.frontLine;
+    let rearLine = zone.rearLine;
+    if ((!Array.isArray(frontLine) || !Array.isArray(rearLine)) && Array.isArray(zone.corners) && zone.corners.length === 4) {
+      // Прямая зона: углы идут по переднему краю и обратно по тыльному.
+      frontLine = [zone.corners[0], zone.corners[1]];
+      rearLine = [zone.corners[3], zone.corners[2]];
+    }
+    if (Array.isArray(frontLine)) area.frontLine = clone(frontLine);
+    if (Array.isArray(rearLine)) area.rearLine = clone(rearLine);
+    if (Number.isFinite(zone.rearBearingDeg)) area.rearBearingDeg = zone.rearBearingDeg;
+  }
+}
+
 function scenarioSidesTasks(scenario) {
   return scenario?.sideTasks || null;
 }
@@ -1328,6 +1354,7 @@ export function assignStrongpointObjectives(scenario) {
     }
   }
   scenario.defensiveAreas = sharedAreas;
+  copyDeploymentZoneLinesToTasks(scenario, scenario.sideTasks);
   scenario.attackerObjectivesBySide = clone(coarseByAttacker);
   const union = [];
   for (const side of SIDES) {
