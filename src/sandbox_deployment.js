@@ -19,6 +19,7 @@ import OVT from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { computeLineOfSight } from "./physical_los.js";
 import { elevationAt, HOSTOMEL_DEM_CONTROL_POINTS, HOSTOMEL_TERRAIN_ZONES } from "./terrain_dem.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
+import THEATER_DATA from "../data/theater_regions_soil.json" with { type: "json" };
 
 function lookupStructure(id, setup) {
   const b = STRUCTURES_DATA.structures.find((s) => s.id === id);
@@ -617,10 +618,30 @@ function pointInCoverage(p, bounds) {
     const u = latLonToUtm(p.lat, p.lon, { zone: bounds.utmZone });
     return u.eastingM >= bounds.minE && u.eastingM <= bounds.maxE && u.northingM >= bounds.minN && u.northingM <= bounds.maxN;
   }
+  if (Number.isFinite(bounds.latMin) && Number.isFinite(bounds.latMax) && Number.isFinite(bounds.lonMin) && Number.isFinite(bounds.lonMax)) {
+    return p.lat >= bounds.latMin && p.lat <= bounds.latMax && p.lon >= bounds.lonMin && p.lon <= bounds.lonMax;
+  }
   if (Number.isFinite(bounds.minLat) && Number.isFinite(bounds.maxLat) && Number.isFinite(bounds.minLon) && Number.isFinite(bounds.maxLon)) {
     return p.lat >= bounds.minLat && p.lat <= bounds.maxLat && p.lon >= bounds.minLon && p.lon <= bounds.maxLon;
   }
   return true;
+}
+
+const THEATER_COVERAGE_BOUNDS = Object.freeze({
+  latMin: THEATER_DATA.theaterBounds.latMin,
+  latMax: THEATER_DATA.theaterBounds.latMax,
+  lonMin: THEATER_DATA.theaterBounds.lonMin,
+  lonMax: THEATER_DATA.theaterBounds.lonMax,
+});
+
+function reliefInfoForZone(side, points) {
+  if (points.every((p) => pointInCoverage(p, DEFAULT_TERRAIN_COVERAGE_BOUNDS))) return null;
+  return {
+    code: "relief_online_required",
+    level: "info",
+    side,
+    reasonRu: "Рельеф для полосы стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» будет подгружен онлайн.",
+  };
 }
 
 /**
@@ -630,7 +651,8 @@ function pointInCoverage(p, bounds) {
 export function validateContactAxis(contactAxis, opts = {}) {
   const errors = [];
   const warnings = [];
-  const coverageBounds = opts.coverageBounds || DEFAULT_TERRAIN_COVERAGE_BOUNDS;
+  const infos = [];
+  const coverageBounds = opts.coverageBounds || THEATER_COVERAGE_BOUNDS;
   const depthM = Number.isFinite(opts.depthM) && opts.depthM > 0 ? opts.depthM : DEPLOY_DATA.zone.depthM;
   const minLengthM = Number.isFinite(opts.minLengthM) && opts.minLengthM >= 0 ? opts.minLengthM : DEPLOY_DATA.norms.battalion.frontageMaxM;
   const axisSides = normalizeAxisSides(opts.axisSides);
@@ -648,6 +670,7 @@ export function validateContactAxis(contactAxis, opts = {}) {
     ok: false,
     errors,
     warnings,
+    infos,
     points: [],
     lengthM: 0,
     midpoint: null,
@@ -752,15 +775,21 @@ export function validateContactAxis(contactAxis, opts = {}) {
       warnings.push({
         code: "strip_out_of_coverage",
         side,
-        reasonRu: "Полоса развёртывания стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» выходит за границы покрытия карты/рельефа.",
+        reasonRu: "Полоса развёртывания стороны «" + STRUCTURES_DATA.sideProfiles[side].labelRu + "» выходит за границы театра боевых действий.",
       });
     }
+  }
+
+  for (const side of SIDES) {
+    const info = reliefInfoForZone(side, zones[side].polygon);
+    if (info) infos.push(info);
   }
 
   return {
     ok: errors.length === 0,
     errors,
     warnings,
+    infos,
     points,
     lengthM: r1(model.totalLengthM),
     midpoint: {
@@ -1803,6 +1832,190 @@ function fitAutoPosition(frame, pos, acrossRight, depthM) {
     prev = hi;
   }
   return geo(anchor);
+}
+
+/**
+ * Минимальный запрос рельефа для боя: общий ограничивающий прямоугольник зон обеих сторон
+ * с небольшим запасом. Чистая функция, без сетевых запросов.
+ * Содержит границы зон обеих сторон; предназначена для движка, не для представления стороны.
+ */
+export function getSandboxReliefRequest(scenario) {
+  if (!scenario) return null;
+  const cfg = DEPLOY_DATA.reliefRequest;
+  let latMin = Infinity, latMax = -Infinity, lonMin = Infinity, lonMax = -Infinity;
+  const infos = [];
+  for (const side of SIDES) {
+    const zone = scenario.deployment?.sides?.[side]?.zone || deploymentZone(scenario, side);
+    const points = [...(zone.polygon || zone.corners || []), ...(zone.frontLine || []), ...(zone.rearLine || [])];
+    if (!points.length) return null;
+    for (const p of points) {
+      latMin = Math.min(latMin, p.lat);
+      latMax = Math.max(latMax, p.lat);
+      lonMin = Math.min(lonMin, p.lon);
+      lonMax = Math.max(lonMax, p.lon);
+    }
+    const info = reliefInfoForZone(side, zone.polygon || zone.corners || []);
+    if (info) infos.push(info);
+  }
+
+  // Консервативный перевод градусов сохраняет заданный запас на местности.
+  const dLat = cfg.marginM / 110500;
+  const a = latMin - dLat, b = latMax + dLat;
+  const maxAbsLat = Math.min(89, Math.max(Math.abs(a), Math.abs(b)));
+  const dLon = cfg.marginM / (110500 * Math.cos(maxAbsLat * Math.PI / 180));
+  const down = (v) => Math.floor(v * 1e6) / 1e6;
+  const up = (v) => Math.ceil(v * 1e6) / 1e6;
+  const bbox = {
+    latMin: down(a),
+    latMax: up(b),
+    lonMin: down(lonMin - dLon),
+    lonMax: up(lonMax + dLon),
+  };
+
+  const centerLat = (bbox.latMin + bbox.latMax) / 2;
+  const heightM = (bbox.latMax - bbox.latMin) * 111320;
+  const widthM = (bbox.lonMax - bbox.lonMin) * 111320 * Math.cos(centerLat * Math.PI / 180);
+  let resolutionM = cfg.resolutionM;
+  const dims = (step) => ({
+    cols: Math.ceil(widthM / step) + 1,
+    rows: Math.ceil(heightM / step) + 1,
+  });
+  let { cols, rows } = dims(resolutionM);
+  let k = 1;
+  while (cols * rows > cfg.maxSamples) {
+    k += 1;
+    resolutionM = cfg.resolutionM * k;
+    ({ cols, rows } = dims(resolutionM));
+  }
+
+  const corners = [
+    { lat: bbox.latMin, lon: bbox.lonMin }, { lat: bbox.latMin, lon: bbox.lonMax },
+    { lat: bbox.latMax, lon: bbox.lonMin }, { lat: bbox.latMax, lon: bbox.lonMax },
+  ];
+  const onlineRequired = infos.length > 0 || corners.some((p) => !pointInCoverage(p, DEFAULT_TERRAIN_COVERAGE_BOUNDS));
+  const rc = cfg.roads;
+  const areaKm2 = widthM * heightM / 1e6;
+  const roadPoints = Math.ceil(areaKm2 * rc.estimate.roadKmPerKm2 * 1000 / rc.estimate.segmentSpacingM);
+  const reliefBytes = onlineRequired ? cols * rows * cfg.estimate.demBytesPerSample : 0;
+  const roadWays = Math.ceil(roadPoints / rc.estimate.pointsPerWay);
+  const roadsBytes = onlineRequired ? roadPoints * rc.estimate.bytesPerPoint + roadWays * rc.estimate.bytesPerSegment : 0;
+  return {
+    bbox,
+    marginM: cfg.marginM,
+    widthM: Math.ceil(widthM),
+    heightM: Math.ceil(heightM),
+    resolutionM,
+    cols,
+    rows,
+    sampleCount: cols * rows,
+    onlineRequired,
+    infos,
+    roads: {
+      providerId: rc.providerId,
+      bbox: { ...bbox },
+      elementType: "way",
+      highways: Object.keys(rc.classes),
+      tags: [...rc.tags],
+      geometryOnly: true,
+      onlineRequired,
+      output: "roadSegments",
+      segmentShape: {
+        points: "Array<{ lat: number, lon: number }>",
+        surface: "asphalt | gravel | dirt_road",
+        widthM: "number",
+        highway: "string",
+        bridge: "boolean (optional)"
+      }
+    },
+    estimatedBytes: {
+      relief: reliefBytes,
+      roads: roadsBytes,
+      total: reliefBytes + roadsBytes,
+      tag: "допущение"
+    },
+  };
+}
+
+function clipRoadLine(a, b, box) {
+  let t0 = 0, t1 = 1;
+  const dx = b.lon - a.lon, dy = b.lat - a.lat;
+  for (const [p, q] of [
+    [-dx, a.lon - box.lonMin], [dx, box.lonMax - a.lon],
+    [-dy, a.lat - box.latMin], [dy, box.latMax - a.lat],
+  ]) {
+    if (p === 0) {
+      if (q < 0) return null;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return null;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return null;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  const at = (t) => t === 0 ? { lat: a.lat, lon: a.lon }
+    : t === 1 ? { lat: b.lat, lon: b.lon }
+    : { lat: a.lat + dy * t, lon: a.lon + dx * t };
+  return [at(t0), at(t1)];
+}
+
+/**
+ * Преобразует загруженные дороги в roadSegments для src/maneuver_modes.js.
+ * Чистая функция; обрезает геометрию по границам запроса.
+ */
+export function buildSandboxRoadSegments(payload, request) {
+  if (!request || !request.bbox || !request.roads) return [];
+  const rc = DEPLOY_DATA.reliefRequest.roads;
+  const list = Array.isArray(payload) ? payload : Array.isArray(payload?.elements) ? payload.elements : [];
+  const allowed = new Set(request.roads.highways || []);
+  const has = (o, k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(o, k);
+  const same = (a, b) => a && b && a.lat === b.lat && a.lon === b.lon;
+  const valid = (p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon);
+  const seen = new Set();
+  const out = [];
+  for (const el of list) {
+    if (!el || (el.type !== undefined && el.type !== "way" && el.type !== "road")) continue;
+    if (el.id !== undefined && el.id !== null) {
+      const id = String(el.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+    }
+    const tags = el.tags ?? el;
+    const highway = tags.highway;
+    if (!allowed.has(highway) || !has(rc.classes, highway) || !Array.isArray(el.geometry)) continue;
+    const cls = rc.classes[highway];
+    const rawSurface = typeof tags.surface === "string" ? tags.surface.split(";")[0].trim().toLowerCase() : null;
+    const surface = has(rc.surfaceMap, rawSurface) ? rc.surfaceMap[rawSurface] : cls.surface;
+    const lanes = typeof tags.lanes === "string" && /^[1-9][0-9]*$/.test(tags.lanes) ? Number(tags.lanes)
+      : Number.isInteger(tags.lanes) && tags.lanes > 0 ? tags.lanes : 0;
+    const widthM = lanes ? Math.min(lanes, rc.maxLanes) * rc.laneWidthM : cls.widthM;
+    const bridge = typeof tags.bridge === "string" && tags.bridge !== "" && tags.bridge !== "no";
+    let current = null;
+    const finish = () => {
+      if (current && current.length >= 2) {
+        out.push({ points: current, surface, widthM, highway, ...(bridge ? { bridge: true } : {}) });
+      }
+      current = null;
+    };
+    for (let i = 0; i + 1 < el.geometry.length; i++) {
+      const a = el.geometry[i], b = el.geometry[i + 1];
+      const clipped = valid(a) && valid(b) ? clipRoadLine(a, b, request.bbox) : null;
+      if (!clipped || same(clipped[0], clipped[1])) {
+        finish();
+        continue;
+      }
+      if (current && same(current[current.length - 1], clipped[0])) current.push(clipped[1]);
+      else {
+        finish();
+        current = [clipped[0], clipped[1]];
+      }
+    }
+    finish();
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

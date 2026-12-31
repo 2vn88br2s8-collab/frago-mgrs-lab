@@ -191,5 +191,126 @@
       "smoothingIterations": "допущение"
     },
     "rationaleRu": "Наступающий видит единый контур всего батальона обороны: выпуклая оболочка всех ВОП, РОП и КСП расширяется на 300 м, периметр делится на участки около 300 м, затем каждая вершина сдвигается наружу ещё на 0–800 м по отдельному детерминированному потоку ГПСЧ. Без сглаживания после разбивки."
+  },
+  "reliefRequest": {
+    "marginM": 300,
+    "resolutionM": 90,
+    "maxSamples": 65536,
+    "tag": "допущение",
+    "sources": {
+      "marginM": "допущение",
+      "resolutionM": "допущение",
+      "maxSamples": "допущение"
+    },
+    "rationaleRu": "Запас 300 м вокруг объединения полос обеих сторон. Начальный шаг 90 м увеличивается, если число точек превышает 65536, чтобы сократить объём загружаемых данных рельефа. Параметры слоя дорог и оценки объёма данных также являются допущениями.",
+    "estimate": {
+      "demBytesPerSample": 2
+    },
+    "roads": {
+      "providerId": "osm_overpass",
+      "tags": [
+        "highway",
+        "surface",
+        "bridge",
+        "lanes"
+      ],
+      "classes": {
+        "motorway": {
+          "surface": "asphalt",
+          "widthM": 16
+        },
+        "motorway_link": {
+          "surface": "asphalt",
+          "widthM": 6
+        },
+        "trunk": {
+          "surface": "asphalt",
+          "widthM": 12
+        },
+        "trunk_link": {
+          "surface": "asphalt",
+          "widthM": 6
+        },
+        "primary": {
+          "surface": "asphalt",
+          "widthM": 10
+        },
+        "primary_link": {
+          "surface": "asphalt",
+          "widthM": 6
+        },
+        "secondary": {
+          "surface": "asphalt",
+          "widthM": 8
+        },
+        "secondary_link": {
+          "surface": "asphalt",
+          "widthM": 6
+        },
+        "tertiary": {
+          "surface": "asphalt",
+          "widthM": 7
+        },
+        "tertiary_link": {
+          "surface": "asphalt",
+          "widthM": 6
+        },
+        "unclassified": {
+          "surface": "gravel",
+          "widthM": 6
+        },
+        "residential": {
+          "surface": "asphalt",
+          "widthM": 7
+        },
+        "living_street": {
+          "surface": "asphalt",
+          "widthM": 5
+        },
+        "service": {
+          "surface": "gravel",
+          "widthM": 4
+        },
+        "track": {
+          "surface": "dirt_road",
+          "widthM": 3
+        }
+      },
+      "surfaceMap": {
+        "asphalt": "asphalt",
+        "paved": "asphalt",
+        "concrete": "asphalt",
+        "concrete:plates": "asphalt",
+        "concrete:lanes": "asphalt",
+        "paving_stones": "asphalt",
+        "sett": "asphalt",
+        "cobblestone": "asphalt",
+        "chipseal": "asphalt",
+        "gravel": "gravel",
+        "fine_gravel": "gravel",
+        "compacted": "gravel",
+        "pebblestone": "gravel",
+        "dirt": "dirt_road",
+        "unpaved": "dirt_road",
+        "ground": "dirt_road",
+        "earth": "dirt_road",
+        "grass": "dirt_road",
+        "mud": "dirt_road",
+        "sand": "dirt_road",
+        "wood": "dirt_road",
+        "woodchips": "dirt_road"
+      },
+      "laneWidthM": 3.5,
+      "maxLanes": 8,
+      "estimate": {
+        "roadKmPerKm2": 1.5,
+        "segmentSpacingM": 100,
+        "bytesPerPoint": 40,
+        "pointsPerWay": 10,
+        "bytesPerSegment": 120
+      },
+      "tag": "допущение",
+      "rationaleRu": "Только автомобильные дороги и съезды, без пешеходных дорожек. Явное покрытие имеет приоритет над покрытием по классу дороги. Оценки объёма приблизительные."
+    }
   }
 }
