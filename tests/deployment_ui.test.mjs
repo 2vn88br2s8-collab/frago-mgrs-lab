@@ -51,7 +51,7 @@ await test("1. Статика: гигиена новых и изменённых
     assert(!txt.includes("ОО" + "ВТ"), f + ": лишняя О в аббревиатуре");
   }
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
-  assert(html.includes('href="ui/deployment_ui.css?v=20270101-r15"'), "deployment_ui.css подключён с r14");
+  assert(html.includes('href="ui/deployment_ui.css?v=20270101-r16"'), "deployment_ui.css подключён с r14");
   const css = fs.readFileSync(path.join(ROOT, "ui/deployment_ui.css"), "utf8");
   assert(css.includes("-webkit-overflow-scrolling: touch"), "iOS scroll в CSS");
   assert(css.includes("overscroll-behavior: contain"), "overscroll-behavior в CSS");
