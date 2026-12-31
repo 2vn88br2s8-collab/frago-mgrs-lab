@@ -91,6 +91,27 @@
     "holdTurns": 2,
     "areaRadiusM": 600,
     "lossFraction": 0.4,
-    "tag": "допущение"
+    "tag": "допущение",
+    "doctrinal": {
+      "tag": "допущение",
+      "holdTurns": 2,
+      "combos": {
+        "attack_defense": {
+          "combatType": "breakthrough",
+          "earlyObjectiveWin": false,
+          "rationaleRu": "Наступление против обороны: доктринальная оценка прорыва — разгром, критические потери, контратака или подавление обороны; иначе к сроку по очкам AO."
+        },
+        "attack_attack": {
+          "combatType": "meeting",
+          "earlyObjectiveWin": true,
+          "rationaleRu": "Встречный бой: побеждает сторона, которая захватила и удерживает общий район задачи holdTurns ходов подряд без боеспособных отрядов противника в нём; иначе к сроку по очкам AO встречного боя."
+        },
+        "defense_defense": {
+          "combatType": "meeting",
+          "earlyObjectiveWin": false,
+          "rationaleRu": "Обе стороны обороняются: бой идёт до срока, итог по очкам AO (удержание района и потери); досрочно — только при разгроме или критических потерях стороны."
+        }
+      }
+    }
   }
 }

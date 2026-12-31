@@ -1447,6 +1447,66 @@ function sbSideOfLine(pos, line) {
  */
 export function evaluateSandboxVictory(state) {
   const cfg = state && state.sandboxVictory;
+  if (cfg && cfg.rules === "doctrinal" && state.doctrineConfig) return evaluateSandboxDoctrinalVictory(state);
+  return evaluateSandboxConditionsVictory(state);
+}
+
+/**
+ * Доктринальная победа Полигона по задачам сторон (taskCombo: attack_defense | attack_attack | defense_defense).
+ * Профиль AO миссии не используется: doctrineConfig Полигона строится без aoProfile.
+ */
+function evaluateSandboxDoctrinalVictory(state) {
+  const cfg = state.sandboxVictory;
+  const dc = state.doctrineConfig;
+  const turn = state.turn || 1;
+  const maxTurns = Math.max(1, Number(cfg.maxTurns) || 20);
+  const initUnits = (state.initialUnitsSnapshot && state.initialUnitsSnapshot.length) ? state.initialUnitsSnapshot : (state.initialUnits || []);
+  if (turn > 1) updateDoctrineState(state, dc);
+  const dv = evaluateDoctrinalVictory(state, dc, initUnits);
+  const combo = cfg.taskCombo || "attack_defense";
+  const progress = (dv.zones || []).map((z) => ({
+    id: z.id, type: "doctrine_zone", side: z.controller === "zsu" || z.controller === "rf" ? z.controller : null,
+    controller: z.controller, streak: z.holdStreak, holdTurns: z.holdTurnsRequired, met: false, failed: false,
+  }));
+  let result = null;
+  const early = cfg.doctrinal && cfg.doctrinal.earlyObjectiveWin === true;
+  if (early && !(dv.result && dv.result.winner)) {
+    const need = Math.max(1, Number(cfg.doctrinal.holdTurns) || 2);
+    const holders = [];
+    for (const z of dv.zones || []) {
+      const zh = state.doctrineState && state.doctrineState.zoneHold ? state.doctrineState.zoneHold[z.id] : null;
+      if (!zh || (zh.capturedBy !== "zsu" && zh.capturedBy !== "rf")) continue;
+      if (z.controller !== zh.capturedBy) continue;
+      if ((zh.streak || 0) < need) continue;
+      holders.push(zh.capturedBy);
+    }
+    if (holders.length && holders.every((h) => h === holders[0])) {
+      const w = holders[0];
+      result = { winner: w, code: "sandbox_meeting_objective_held", conditionIds: (dv.zones || []).map((z) => z.id), reasonRu: sbLabel(state, w) + " захватила и удерживает общий район задачи " + need + " хода подряд (встречный бой)." };
+    }
+  }
+  if (!result && dv.result && dv.result.winner) {
+    const w = dv.result.winner;
+    result = { winner: w, code: dv.result.code, reasonRu: dv.result.reason };
+  }
+  if (result) {
+    result.lossesPct = dv.lossesPct ? { ...dv.lossesPct } : undefined;
+    result.score = dv.score ? { ...dv.score } : undefined;
+  }
+  return {
+    status: result ? "finished" : "in_progress",
+    result,
+    progress,
+    turn,
+    maxTurns,
+    rules: "doctrinal",
+    taskCombo: combo,
+    doctrinal: { status: dv.status, score: dv.score, combatType: dv.combatType, attackerSide: dv.attackerSide, defenderSide: dv.defenderSide, keyTerrain: dv.keyTerrain ?? null },
+  };
+}
+
+function evaluateSandboxConditionsVictory(state) {
+  const cfg = state && state.sandboxVictory;
   const turn = (state && state.turn) || 1;
   if (!cfg || !Array.isArray(cfg.conditions)) {
     return { status: "in_progress", result: null, progress: [], turn, error: "Нет state.sandboxVictory." };

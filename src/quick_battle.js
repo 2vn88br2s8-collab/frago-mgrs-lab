@@ -2145,6 +2145,36 @@ function buildSideBatteries(side, units, anchor) {
   return out;
 }
 
+function isDefaultVictoryConditions(conds) {
+  if (!Array.isArray(conds) || conds.length !== 2) return false;
+  const def = conds.find((c) => c && c.id === "v_def_hold");
+  const atk = conds.find((c) => c && c.id === "v_atk_hold");
+  if (!def || !atk) return false;
+  const sides = new Set([def.side, atk.side]);
+  return sides.size === 2 && sides.has("zsu") && sides.has("rf")
+    && def.type === "hold_area" && def.untilEnd === true
+    && atk.type === "hold_area" && !atk.untilEnd;
+}
+
+/** Условия по умолчанию следуют задачам сторон: наступающая удерживает район, обороняющаяся не отдаёт его к сроку. */
+function postureVictoryConditions(cfg) {
+  const conds = clone(cfg.victory.conditions);
+  if (!isDefaultVictoryConditions(conds)) return conds;
+  const attackers = SANDBOX_SIDE_IDS.filter((s) => cfg.sides[s].task.type === "attack");
+  if (attackers.length === 1) {
+    const a = attackers[0];
+    const d = SANDBOX_SIDE_IDS.find((s) => s !== a);
+    for (const c of conds) c.side = c.id === "v_atk_hold" ? a : d;
+  } else {
+    // Обе наступают или обе обороняются: условие удержания района на holdTurns у каждой стороны.
+    for (const c of conds) {
+      delete c.untilEnd;
+      c.holdTurns = TASKS_DATA.victoryDefaults.doctrinal.holdTurns;
+    }
+  }
+  return conds;
+}
+
 function areaGeometry(area, center) {
   const off = area.centerOffsetM || { east: 0, north: 0 };
   const c = describePosition(offsetMeters(center, Number(off.east) || 0, Number(off.north) || 0));
@@ -2240,7 +2270,10 @@ export function buildSandboxScenario(setup, options = {}) {
       deploySide: t.deploySide,
     };
   }
-  const attacker = SANDBOX_SIDE_IDS.find((s) => sideTasks[s].type === "attack") || null;
+  const attackers = SANDBOX_SIDE_IDS.filter((s) => sideTasks[s].type === "attack");
+  const attacker = attackers.length === 1 ? attackers[0] : null;
+  const taskCombo = attackers.length === 2 ? "attack_attack" : attackers.length === 0 ? "defense_defense" : "attack_defense";
+  const doctrinalRules = TASKS_DATA.victoryDefaults.doctrinal;
   const humanSide = SANDBOX_SIDE_IDS.find((s) => controllers[s] === "human") || null;
 
   const points = {};
@@ -2254,10 +2287,12 @@ export function buildSandboxScenario(setup, options = {}) {
     pointsPerSoldier: TASKS_DATA.budget.pointsPerSoldier,
   };
 
+  // Доктрина по задачам сторон: одна наступающая — прорыв; обе наступают или обе обороняются — встречный бой.
+  // Профиль AO миссии (aoProfile) в Полигон не передаётся.
   const doctrineConfig = buildDoctrineBattleConfig({
-    combatType: attacker ? "breakthrough" : "meeting",
+    combatType: doctrinalRules.combos[taskCombo].combatType,
     transitionMode: cfg.startDistance === "in_contact" ? "direct_contact" : "from_depth",
-    attackerSide: attacker || "rf",
+    attackerSide: attacker || "zsu",
     playerSide: humanSide || "zsu",
     aoCenter: loc.center.mgrs,
     aoRadiusM: ao.radiusM,
@@ -2294,7 +2329,13 @@ export function buildSandboxScenario(setup, options = {}) {
     sandboxVictory: {
       maxTurns: cfg.victory.maxTurns,
       combine: cfg.victory.combine || "any",
-      conditions: clone(cfg.victory.conditions),
+      conditions: postureVictoryConditions(cfg),
+      rules: isDefaultVictoryConditions(cfg.victory.conditions) ? "doctrinal" : "conditions",
+      taskCombo,
+      doctrinal: {
+        holdTurns: doctrinalRules.holdTurns,
+        earlyObjectiveWin: doctrinalRules.combos[taskCombo].earlyObjectiveWin === true,
+      },
       areas: clone(areas),
       lines: clone(lines),
     },
@@ -2305,7 +2346,7 @@ export function buildSandboxScenario(setup, options = {}) {
       center: { lat: r6(loc.center.lat), lon: r6(loc.center.lon), mgrs: loc.center.mgrs },
       axisBearingDeg: r1(axis),
       aoRadiusM: ao.radiusM,
-      aoProfile: loc.aoProfile,
+      aoProfile: null,
       soilType: soil.soilType,
       soilClassRu: soil.soilClassRu,
     },

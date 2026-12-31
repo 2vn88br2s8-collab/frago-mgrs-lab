@@ -280,9 +280,24 @@ test("3а. Независимый пересчёт условий победы �
     { id: "v_atk_hold", side: "rf", type: "hold_area", areaId: "obj_main", holdTurns: 2 },
   ];
 
-  // Наступающий (rf) удерживает район два хода подряд.
+  // Условия по умолчанию теперь означают доктринальную победу Полигона: одно лишь удержание района
+  // наступающим в наступлении против обороны бой досрочно не завершает. Проверка самих условий —
+  // на том же состоянии с условиями, заданными пользователем (другие id).
   {
     const m = mk({ conditions: holdBoth });
+    const c = areaCenter(m.sc);
+    moveAway(m.gs, "zsu");
+    moveSide(m.gs, "rf", c);
+    for (const t of [1, 2, 3]) {
+      m.gs.turn = t;
+      const v = evaluateSandboxVictory(m.gs);
+      assert.equal(v.rules, "doctrinal");
+      assert.equal(v.status, "in_progress", "доктрина: удержание района не завершает бой, ход " + t);
+    }
+  }
+  // Наступающий (rf) удерживает район два хода подряд.
+  {
+    const m = mk({ conditions: holdBoth.map((c, i) => ({ ...c, id: "custom_" + i })) });
     const c = areaCenter(m.sc);
     moveAway(m.gs, "zsu");
     moveSide(m.gs, "rf", c);
@@ -293,7 +308,7 @@ test("3а. Независимый пересчёт условий победы �
   }
   // Серия прерывается: один ход в районе, затем выход, затем снова — победы нет.
   {
-    const m = mk({ conditions: holdBoth });
+    const m = mk({ conditions: holdBoth.map((c, i) => ({ ...c, id: "custom_" + i })) });
     const c = areaCenter(m.sc);
     moveAway(m.gs, "zsu");
     moveSide(m.gs, "rf", c);
@@ -305,7 +320,7 @@ test("3а. Независимый пересчёт условий победы �
   }
   // Оборона (untilEnd): к сроку район у противника — оборона не выполнила условие, ничья по сроку.
   {
-    const m = mk({ conditions: holdBoth });
+    const m = mk({ conditions: holdBoth.map((c, i) => ({ ...c, id: "custom_" + i })) });
     moveAway(m.gs, "zsu");
     moveSide(m.gs, "rf", areaCenter(m.sc));
     for (let t = 1; t < 6; t++) step(m, t);
