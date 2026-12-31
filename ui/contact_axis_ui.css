@@ -172,3 +172,19 @@ body.contact-axis-active .tt-unit-cycler {
     max-width: 460px;
   }
 }
+
+.axis-online-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin-top: 6px;
+  color: #e6edf3;
+  font-size: 13px;
+  cursor: pointer;
+}
+.axis-online-toggle input {
+  width: 18px;
+  height: 18px;
+  accent-color: #38bdf8;
+}

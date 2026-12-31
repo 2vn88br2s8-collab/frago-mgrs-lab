@@ -4789,6 +4789,7 @@ export function initMgrsHud() {
     controller: null,
     loaded: null,
     offline: false,
+    onlineEnabled: true,
     cancelled: false,
     noteRu: "",
     token: 0,
@@ -4867,10 +4868,14 @@ export function initMgrsHud() {
   function startBattleTerrainPreload(scenario) {
     resetBattleTerrainPreload();
     const token = battleTerrainPreload.token;
-    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const browserOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    const onlineEnabled = battleTerrainPreload.onlineEnabled !== false;
+    const offline = browserOffline || !onlineEnabled;
     battleTerrainPreload.offline = offline;
     battleTerrainPreload.phase = "loading";
-    battleTerrainPreload.noteRu = offline ? TERRAIN_OFFLINE_NOTE_RU : "";
+    battleTerrainPreload.noteRu = !onlineEnabled
+      ? "Онлайн-загрузка выключена: используются кэш или встроенные данные"
+      : (browserOffline ? TERRAIN_OFFLINE_NOTE_RU : "");
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     battleTerrainPreload.controller = controller;
     syncBattleTerrainStatus();
@@ -4895,9 +4900,15 @@ export function initMgrsHud() {
       return;
     }
     Promise.resolve()
-      .then(() => loadBattleTerrain(request, { offline, signal: controller ? controller.signal : undefined }))
+      .then(() => loadBattleTerrain(request, {
+        offline,
+        signal: controller ? controller.signal : undefined,
+        ...(typeof window !== "undefined" && typeof window.__BATTLE_TERRAIN_FETCH__ === "function" ? { fetchImpl: window.__BATTLE_TERRAIN_FETCH__ } : {}),
+      }))
       .then((loaded) => {
-        let note = offline ? TERRAIN_OFFLINE_NOTE_RU : "";
+        let note = !onlineEnabled
+          ? "Онлайн-загрузка выключена: используются кэш или встроенные данные"
+          : (offline ? TERRAIN_OFFLINE_NOTE_RU : "");
         if (battleTerrainPreload.cancelled && token === battleTerrainPreload.token) {
           note = "Загрузка отменена: используется запасной вариант";
         }
@@ -5324,6 +5335,7 @@ export function initMgrsHud() {
     const built = buildSandboxScenarioWithPersonnel(setup);
     if (!built || !Array.isArray(built.units)) return null;
     const opened = openPoligonDeployment(built);
+    battleTerrainPreload.onlineEnabled = !(contactAxisUi && typeof contactAxisUi.isOnlineTerrainEnabled === "function") || contactAxisUi.isOnlineTerrainEnabled();
     startBattleTerrainPreload(built);
     return opened;
   }
@@ -5422,6 +5434,10 @@ export function initMgrsHud() {
     if (!state.rng || typeof state.rng.getState !== "function") state.rng = createRng(state.seed ?? 20220224);
     if (battleTerrain) {
       try { attachBattleTerrain(state, battleTerrain); } catch (_) { /* запасной вариант: встроенный рельеф */ }
+    }
+    state.battleTerrainOnline = battleTerrainPreload.onlineEnabled !== false;
+    if (state.sandboxSetup && typeof state.sandboxSetup === "object") {
+      state.sandboxSetup.battleTerrainOnline = state.battleTerrainOnline;
     }
     battleTerrainPreload.phase = "idle";
     state.deploymentActive = false;
@@ -5801,6 +5817,7 @@ export function initMgrsHud() {
       getStatus: () => ({
         phase: battleTerrainPreload.phase,
         offline: battleTerrainPreload.offline,
+        onlineEnabled: battleTerrainPreload.onlineEnabled !== false,
         cancelled: battleTerrainPreload.cancelled,
         noteRu: battleTerrainPreload.noteRu,
         loaded: battleTerrainPreload.loaded,

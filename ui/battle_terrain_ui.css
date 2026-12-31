@@ -2,7 +2,7 @@
 .bt-status {
   position: fixed;
   left: 8px;
-  top: calc(env(safe-area-inset-top, 0px) + 118px);
+  top: calc(env(safe-area-inset-top, 0px) + 176px);
   z-index: 58;
   width: min(268px, calc(100vw - 16px));
   box-sizing: border-box;

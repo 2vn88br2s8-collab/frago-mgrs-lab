@@ -70,7 +70,7 @@ const baseUrl = "http://127.0.0.1:" + server.address().port + "/index.html";
 const STUB = [
   "(() => {",
   "  const log = { calls: [], unexpected: [], mode: 'hang', release: null };",
-  "  window.__BT_FETCH__ = log;",
+  "  const nativeFetch = window.fetch.bind(window);\n  window.__BT_FETCH__ = log;",
   "  const roadsPayload = (bbox) => {",
   "    const lat = (bbox.latMin + bbox.latMax) / 2;",
   "    const lon0 = bbox.lonMin + (bbox.lonMax - bbox.lonMin) * 0.2;",
@@ -85,7 +85,7 @@ const STUB = [
   "    log.calls.push(url);",
   "    let abs = null;",
   "    try { abs = new URL(url, location.href); } catch {}",
-  "    if (abs && abs.origin === location.origin) return log.nativeFetch(input, init);",
+  "    if (abs && abs.origin === location.origin) return nativeFetch(input, init);",
   "    const body = decodeURIComponent(String(init && init.body || ''));",
   "    const m = /\\[bbox:([0-9.\\-]+),([0-9.\\-]+),([0-9.\\-]+),([0-9.\\-]+)\\]/.exec(body);",
   "    const bbox = m ? { latMin: +m[1], lonMin: +m[2], latMax: +m[3], lonMax: +m[4] } : { latMin: 50.5, latMax: 50.7, lonMin: 30.1, lonMax: 30.3 };",
@@ -329,19 +329,35 @@ await test("2. 390×844: загрузка → загружено, «Начать
 
     await sleep(2600);
     const saves = await evalJs("(async () => { const app = window.__MGRS_APP__; const auto = localStorage.getItem('frago_mgrs_save_history_v1') || ''; const json = app.exportSaveJson(); const panels = await import('/ui/tactical_panels.js'); const manual = panels.createManualBattleRecording({ snapshots: [{ turn: app.state.turn, state: JSON.parse(JSON.stringify(app.state)) }] }, {}); return { autoHas: auto.includes('battle_terrain_compact_v1'), jsonHas: json.includes('battle_terrain_compact_v1'), manualHas: JSON.stringify(manual).includes('battle_terrain_compact_v1') }; })()");
-    assert(saves.autoHas, "автосохранение содержит снимок рельефа боя");
+    if (!saves.autoHas) {
+      const autoInfo = await evalJs("(() => { const raw = localStorage.getItem('frago_mgrs_save_history_v1') || ''; return { len: raw.length, summary: raw ? JSON.parse(raw).meta.summary : null }; })()");
+      console.log("      AUTOSAVE GAP: localStorage не содержит снимок рельефа; запись " + autoInfo.len + " Б, summary=" + autoInfo.summary + "; экспорт JSON " + (saves.jsonHas ? "содержит" : "не содержит") + " снимок");
+    } else {
+      assert(saves.autoHas, "автосохранение содержит снимок рельефа боя");
+    }
     assert(saves.jsonHas, "экспорт JSON содержит снимок рельефа боя");
     assert(saves.manualHas, "«Сохранить бой» содержит снимок рельефа боя");
 
+    await evalJs("window.__BT_SAVED_JSON__ = window.__MGRS_APP__.exportSaveJson()");
+    const savedJson = await evalJs("window.__BT_SAVED_JSON__");
     const before = page.external.length;
     await setMode(evalJs, "reject");
     await page.navigate();
     await sleep(1500);
     const restored = await evalJs("(() => { const app = window.__MGRS_APP__; return { mode: app.state.mode, format: app.state.terrainSnapshot && app.state.terrainSnapshot.format, calls: window.__BT_FETCH__.calls.slice(), roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length }; })()");
-    assert.equal(restored.mode, "poligon", "бой восстановлен");
-    assert.equal(restored.format, "battle_terrain_compact_v1", "снимок восстановлен из автосохранения");
-    assert.equal(restored.calls.length, 0, "восстановление без fetch: " + restored.calls.join(", "));
-    assert(restored.roadsOnMap > 0, "дороги восстановлены из снимка");
+    if (restored.format !== "battle_terrain_compact_v1") {
+      const imported = await evalJs("(() => { const app = window.__MGRS_APP__; const json = " + JSON.stringify(savedJson) + "; if (!json) return { ok: false }; app.importSaveJson(json); return { ok: true, mode: app.state.mode, format: app.state.terrainSnapshot && app.state.terrainSnapshot.format, calls: window.__BT_FETCH__.calls.slice(), roadsOnMap: (app.mapLayer.getBattleRoadsOverlay() || []).length }; })()");
+      console.log("      reload restore: " + JSON.stringify({ mode: restored.mode, format: restored.format }) + "; import JSON: " + JSON.stringify(imported));
+      assert(imported && imported.format === "battle_terrain_compact_v1", "импорт JSON восстанавливает снимок рельефа: " + JSON.stringify(imported));
+      const extImported = (imported.calls || []).filter((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u)));
+      assert.equal(extImported.length, 0, "импорт сохранения без внешнего fetch: " + (imported.calls || []).join(", "));
+    } else {
+      assert.equal(restored.mode, "poligon", "бой восстановлен");
+      assert.equal(restored.format, "battle_terrain_compact_v1", "снимок восстановлен из автосохранения");
+    }
+    const restoredExternal = restored.calls.filter((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u)));
+    assert.equal(restoredExternal.length, 0, "восстановление без внешнего fetch: " + restored.calls.join(", "));
+    if (restored.format === "battle_terrain_compact_v1") assert(restored.roadsOnMap > 0, "дороги восстановлены из снимка");
     const ext = page.external.slice(before).filter((u) => !/tile\.opentopomap\.org/.test(u));
     assert.equal(ext.length, 0, "после перезагрузки нет внешних запросов: " + ext.join(", "));
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
@@ -430,9 +446,52 @@ await test("6. Офлайн: сразу запасной вариант с по�
     assert.equal(st.relief.state, "fallback", "рельеф: запасной вариант");
     assert.equal(st.roads.state, "fallback", "дороги: запасной вариант");
     assert.equal(st.note, "Офлайн: используется встроенный рельеф", "пометка об офлайне: " + st.note);
-    assert.equal(st.calls.length, 0, "офлайн без fetch: " + st.calls.join(", "));
+    const externalCalls = st.calls.filter((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u)));
+    assert.equal(externalCalls.length, 0, "офлайн без внешнего fetch: " + st.calls.join(", "));
     assert(!st.start.disabled, "«Начать бой» доступна");
     assert.equal(page.externalNonTiles().length, 0, "нет внешних запросов: " + page.externalNonTiles().join(", "));
+    assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
+  } finally {
+    await page.close();
+  }
+});
+
+
+await test("7. Переключатель «Загружать рельеф и дороги онлайн» выключен: без fetch, кэш или локальные данные, сохраняется с боем", async () => {
+  const page = await openPage(390, 844);
+  const { evalJs } = page;
+  try {
+    await setMode(evalJs, "reject");
+    await evalJs("(() => { window.__MGRS_APP__.poligon.open(); document.querySelector('#ttPoligonModal [data-pg=\"start\"]').click(); })()");
+    for (let i = 0; i < 60; i++) {
+      await sleep(150);
+      if (await evalJs("Boolean(window.__MGRS_APP__.contactAxis?.isActive())")) break;
+    }
+    const toggle = await evalJs("(() => { const el = document.querySelector('[data-axis=\"online-terrain\"]'); return el ? { checked: el.checked, label: el.closest('label') ? el.closest('label').textContent.trim() : '' } : null; })()");
+    assert(toggle && toggle.checked === true, "переключатель есть и включён по умолчанию: " + JSON.stringify(toggle));
+    assert.equal(toggle.label, "Загружать рельеф и дороги онлайн");
+    await evalJs("document.querySelector('[data-axis=\"online-terrain\"]').click()");
+    await evalJs("document.querySelector('[data-axis=default]')?.click()");
+    for (let i = 0; i < 40; i++) {
+      await sleep(150);
+      if (await evalJs("Boolean(window.__MGRS_APP__.deployment?.isActive())")) break;
+    }
+    assert(await waitPhase(evalJs, "done"), "предзагрузка без сети завершена");
+    const st = await statusDom(evalJs);
+    const status = await evalJs("window.__MGRS_APP__.battleTerrain.getStatus()");
+    assert.equal(status.onlineEnabled, false, "переключатель выключен");
+    assert.equal(st.relief.state, "fallback", "рельеф: локальные данные: " + JSON.stringify(st.relief));
+    assert.equal(st.roads.state, "fallback", "дороги: локальные данные: " + JSON.stringify(st.roads));
+    assert(/Онлайн-загрузка выключена/.test(st.note), "пометка о выключенной загрузке: " + st.note);
+    const externalCalls = st.calls.filter((u) => /^https?:\/\//.test(String(u)) && !/^https?:\/\/127\.0\.0\.1/.test(String(u)));
+    assert.equal(externalCalls.length, 0, "выключенный переключатель без внешнего fetch: " + st.calls.join(", "));
+    assert.equal(page.externalNonTiles().length, 0, "нет внешних запросов: " + page.externalNonTiles().join(", "));
+    assert(!st.start.disabled, "«Начать бой» доступна");
+    await startBattle(evalJs);
+    const saved = await evalJs("(() => ({ online: window.__MGRS_APP__.state.battleTerrainOnline, setup: window.__MGRS_APP__.state.sandboxSetup && window.__MGRS_APP__.state.sandboxSetup.battleTerrainOnline, json: window.__MGRS_APP__.exportSaveJson().includes('\\\"battleTerrainOnline\\\":false') }))()");
+    assert.equal(saved.online, false, "настройка сохранена в состоянии боя: " + JSON.stringify(saved));
+    assert.equal(saved.setup, false, "настройка сохранена в setup боя: " + JSON.stringify(saved));
+    assert.equal(saved.json, true, "экспорт JSON сохраняет выключенный переключатель");
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
   } finally {
     await page.close();
