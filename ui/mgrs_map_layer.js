@@ -3369,18 +3369,26 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.setLineDash([]);
-    for (const seg of battleRoadsOverlay) {
-      const pts = seg && Array.isArray(seg.points) ? seg.points : [];
-      if (pts.length < 2) continue;
-      ctx.beginPath();
-      pts.forEach((pt, i) => {
-        const p = worldToScreen(pt.lat, pt.lon);
-        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
-      });
-      const paved = seg.surface === "asphalt";
-      ctx.lineWidth = paved ? 1.6 : 1.1;
-      ctx.strokeStyle = paved ? "rgba(251, 146, 60, 0.85)" : "rgba(253, 186, 116, 0.7)";
-      ctx.stroke();
+    for (let pass = 0; pass < 2; pass++) {
+      for (const seg of battleRoadsOverlay) {
+        const pts = seg && Array.isArray(seg.points) ? seg.points : [];
+        if (pts.length < 2) continue;
+        ctx.beginPath();
+        pts.forEach((pt, i) => {
+          const p = worldToScreen(pt.lat, pt.lon);
+          if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+        });
+        const paved = seg.surface === "asphalt";
+        const width = paved ? 1.6 : 1.1;
+        if (pass === 0) {
+          ctx.lineWidth = width + 2;
+          ctx.strokeStyle = "rgba(28, 32, 36, 0.85)";
+        } else {
+          ctx.lineWidth = width;
+          ctx.strokeStyle = paved ? "rgba(222, 226, 230, 0.95)" : "rgba(198, 202, 206, 0.9)";
+        }
+        ctx.stroke();
+      }
     }
     ctx.restore();
   }
