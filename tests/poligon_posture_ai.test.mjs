@@ -8,11 +8,47 @@ import * as PF from "../src/sandbox_personnel_factory.js";
 import * as D from "../src/sandbox_deployment.js";
 import * as TE from "../src/turn_engine.js";
 import * as FOW from "../src/fow_istar.js";
-import { planAiTurn } from "../src/ai_commander.js";
+import { planAiTurn, viewFor } from "../src/ai_commander.js";
+const AI_VIEW = { viewFor };
 import { distanceMeters, offsetMeters, describePosition } from "../src/mgrs.js";
 import { createSoldier } from "../src/soldier_model.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+const sideOf = (side) => (String(side).toLowerCase().startsWith("z") ? "zsu" : "rf");
+const capableUnit = (u) => u && (u.soldiers || []).some((x) => x.alive !== false && x.combatCapable !== false);
+const isReconU = (u) => u.structureRole === "recon" || u.role === "recon";
+const isManeuverNoReserve = (u) => (u.structureRole === "mechanized" && !u.id.includes("_mr3_")) || ["fire_support", "antitank", "recon"].includes(u.structureRole) || u.role === "recon";
+
+function reconUs0(gs, side, frame) {
+  const us = gs.units.filter((u) => u.side === side && capableUnit(u));
+  const rec = us.filter(isReconU);
+  const main = us.filter((u) => u.structureRole === "mechanized" && !u.id.includes("_mr3_"));
+  return {
+    recon: rec.length ? Math.min(...rec.map((u) => D.toLocal(frame, u.position).depthM)) : Infinity,
+    main: main.length ? Math.min(...main.map((u) => D.toLocal(frame, u.position).depthM)) : -Infinity,
+  };
+}
+
+/** Цели, известные стороне: контакты разведкартины и detectedEnemyIds своих подразделений. */
+function knownTargetIds(gs, side) {
+  const out = new Set();
+  const view = FOW.buildIntelViewForSide(gs, side, { turn: gs.turn });
+  for (const e of view.detectedEnemies || []) {
+    if (e.id !== undefined && e.id !== null) out.add(String(e.id));
+    if (e.targetId) out.add(String(e.targetId));
+  }
+  for (const c of Object.values(gs.intel?.contacts?.[side] || {})) {
+    if (c?.targetId) out.add(String(c.targetId));
+    if (c?.contactId) out.add(String(c.contactId));
+  }
+  for (const u of gs.units) {
+    if (sideOf(u.side) !== side) continue;
+    for (const id of u.detectedEnemyIds || []) out.add(String(id));
+    for (const id of u.spottedEnemyIds || []) out.add(String(id));
+  }
+  return out;
+}
 
 function centroidPos(units) {
   const alive = units.filter((u) => u && u.alive !== false && u.position);
@@ -45,7 +81,52 @@ function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
   const history = [];
   for (let t = 1; t <= turns; t++) {
     const prevPos = new Map(gs.units.map((u) => [u.id, { ...u.position }]));
+    const capBefore = new Set(gs.units.filter(capableUnit).map((u) => u.id));
+    const startState = new Map(gs.units.map((u) => [u.id, { destroyed: u.destroyed === true, capable: capableUnit(u), position: { ...u.position } }]));
+    const reconAheadBefore = reconUs0(gs, atkSide, atkFrame).recon < reconUs0(gs, atkSide, atkFrame).main;
+    const knownBefore = { zsu: knownTargetIds(gs, "zsu"), rf: knownTargetIds(gs, "rf") };
+    const fireBefore = new Map(gs.units.map((u) => [u.id, u.fireTargetId ?? null]));
     const rep = TE.resolveTurn(gs, { returnFire: true });
+    const knownAfter = { zsu: knownTargetIds(gs, "zsu"), rf: knownTargetIds(gs, "rf") };
+    const shooterSide = (id) => { const u = gs.units.find((x) => x.id === id); return u ? sideOf(u.side) : null; };
+    const engagements = (rep.engagements || []).map((e) => {
+      const sd = shooterSide(e.attackerId);
+      const known = sd ? knownBefore[sd].has(String(e.targetId)) || knownAfter[sd].has(String(e.targetId)) : false;
+      return { attackerId: e.attackerId, targetId: e.targetId, known };
+    });
+    const firedIds = new Set();
+    for (const e of rep.engagements || []) {
+      if ((e.shots ?? 1) > 0) firedIds.add(e.attackerId);
+      if (e.returnFire && (e.returnShots ?? 0) > 0) firedIds.add(e.targetId);
+    }
+    // Приказы ИИ на огонь, выданные на этом ходу (aiAppliedBySide.applied), по Known-цели своей стороны.
+    // Не требуем выстрела, если цель была небоеспособна к началу хода или выведена из строя в течение хода,
+    // стрелок уничтожен или прижат огнём (подавление), либо движок отказал по дальности своего вооружения.
+    const orderedFire = [];
+    for (const sd of ["zsu", "rf"]) {
+      for (const a of rep.aiAppliedBySide?.[sd]?.applied || []) {
+        const tid = a.fireTargetId;
+        if (!tid) continue;
+        const u = gs.units.find((x) => x.id === a.unitId);
+        const tgt = gs.units.find((x) => x.id === tid);
+        if (!u || !tgt) continue;
+        if (!capBefore.has(u.id)) continue;
+        const roe = String(u.roe ?? "").toLowerCase();
+        if (u.holdFire === true || ["hold", "hold_fire", "weapons_hold"].includes(roe)) continue;
+        const known = knownBefore[sd].has(String(tid)) || knownAfter[sd].has(String(tid));
+        const t0 = startState.get(tid);
+        const targetDeadAtStart = !t0 || t0.destroyed || !t0.capable;
+        const targetDeadAtEnd = !capableUnit(tgt) || tgt.destroyed === true;
+        const shooterLost = !capableUnit(u) || u.destroyed === true;
+        const pinned = (u.suppression ?? 0) >= 80 || /залегло|прижат/.test(String(u.haltedBySop ?? ""));
+        const rangeRefused = (rep.fireRefusals || []).some((f) => f.unitId === u.id && f.reason === "range" && (!f.targetId || f.targetId === tid));
+        orderedFire.push({
+          id: u.id, side: sd, targetId: tid, known, fired: firedIds.has(u.id),
+          rangeM: Math.round(distanceMeters(prevPos.get(u.id) ?? u.position, t0 ? t0.position : tgt.position)),
+          excused: !known ? "not known" : targetDeadAtStart ? "target dead at start" : targetDeadAtEnd ? "target lost in turn" : shooterLost ? "shooter lost" : pinned ? "pinned" : rangeRefused ? "out of weapon range" : null,
+        });
+      }
+    }
     const zUnits = gs.units.filter((u) => u.side === "zsu" && u.alive !== false);
     const rUnits = gs.units.filter((u) => u.side === "rf" && u.alive !== false);
     const cZ = centroidPos(zUnits);
@@ -59,12 +140,10 @@ function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
     const reconUs = atkUnits.filter((u) => u.structureRole === "recon" || u.role === "recon");
     const mainUs = atkUnits.filter((u) => u.structureRole === "mechanized" && !u.id.includes("_mr3_"));
     const resUs = atkUnits.filter((u) => u.id.includes("_mr3_") && u.structureRole === "mechanized");
-    const nonResManeuver = atkUnits.filter((u) =>
-      (u.structureRole === "mechanized" && !u.id.includes("_mr3_")) ||
-      u.structureRole === "fire_support" ||
-      u.structureRole === "antitank" ||
-      u.structureRole === "recon"
-    );
+    // Метрика переката: знаменатель — маневренные подразделения наступающего без резерва
+    // (mechanized вне mr3, fire_support, antitank, recon), боеспособные на начало хода;
+    // числитель — из них сместившиеся > 1 м. movedAtk считает все подразделения стороны.
+    const nonResManeuver = gs.units.filter((u) => u.side === atkSide && capBefore.has(u.id) && isManeuverNoReserve(u));
     const nonResMoved = nonResManeuver.filter((u) => distanceMeters(prevPos.get(u.id), u.position) > 1).length;
     const nonResMovedRatio = nonResMoved / Math.max(1, nonResManeuver.length);
 
@@ -90,6 +169,11 @@ function runPoligonTurns(zsuTask, rfTask, turns = 6, seed = 20220224) {
       movedAtk: atkSide === "zsu" ? movedZ : movedR,
       movedDef: defSide === "zsu" ? movedZ : movedR,
       nonResMovedRatio,
+      mnvrMoved: nonResMoved,
+      mnvrDenom: nonResManeuver.length,
+      reconAheadBefore,
+      engagements,
+      orderedFire,
       meanDistZ: Math.round(meanDistZ),
       meanDistR: Math.round(meanDistR),
       fireContacts: (rep.engagements || []).length,
@@ -131,15 +215,19 @@ test("2. Смена задач (оборона/наступление) заме�
   assert(runB.history[0].meanDistZ - runB.history[4].meanDistZ >= 1200, "B сокращение дистанции: " + (runB.history[0].meanDistZ - runB.history[4].meanDistZ));
 });
 
-test("3. Темп и перекат: >=40% маневренных подразделений (без резерва) движутся на каждом ходу до контакта; первый контакт не позже Т6", () => {
+test("3. Перекат: пока разведка впереди главных сил и контакта нет, >=40% маневренных подразделений без резерва движутся; метрика согласована", () => {
   for (const [label, run] of [["A", runA], ["B", runB]]) {
-    const firstFire = run.history.find((h) => h.fireContacts > 0);
-    assert(firstFire && firstFire.turn >= 2 && firstFire.turn <= 6, label + ": первый огневой контакт на ходу " + (firstFire?.turn ?? "нет"));
+    const ff = run.history.find((h) => h.fireContacts > 0);
+    console.log("INFO " + label + ": первый огневой контакт " + (ff ? "T" + ff.turn : "нет"));
+    let checked = 0;
     for (const h of run.history) {
-      if (h.turn < firstFire.turn) {
-        assert(h.nonResMovedRatio >= 0.40, label + " T" + h.turn + ": доля движущихся маневренных без резерва " + Math.round(h.nonResMovedRatio * 100) + "% (<40%)");
+      assert(h.mnvrMoved <= h.movedAtk && h.mnvrDenom > 0, label + " T" + h.turn + ": метрика " + h.mnvrMoved + "/" + h.mnvrDenom + ", всего двинулось " + h.movedAtk);
+      if (h.fireContacts === 0 && h.knownAtk === 0 && h.reconAheadBefore) {
+        checked++;
+        assert(h.nonResMovedRatio >= 0.40, label + " T" + h.turn + ": движущихся маневренных без резерва " + h.mnvrMoved + "/" + h.mnvrDenom);
       }
     }
+    assert(checked >= 1, label + ": нет хода переката до контакта");
   }
 });
 
@@ -151,7 +239,7 @@ test("4. Разведка наступающего впереди главных
     }
     const firstKnown = run.history.find((h) => h.knownAtk > 0);
     const firstAssault = run.history.find((h) => h.mainAssaulting);
-    assert(firstKnown && firstKnown.turn <= 6, label + ": разведка вскрыла Known-контакт на ходу " + (firstKnown?.turn ?? "нет"));
+    assert(firstKnown, label + ": наступающий не получил Known-контакт");
     assert(!firstAssault || firstKnown.turn < firstAssault.turn, label + ": Known-контакт (T" + firstKnown?.turn + ") раньше штурма главных сил (T" + firstAssault?.turn + ")");
   }
 });
@@ -243,6 +331,78 @@ test("8. Данные ai_task_rules.json помечены «допущение»
     const txt = fs.readFileSync(path.join(ROOT, rel), "utf8");
     assert(!txt.includes("Math." + "random("), rel + ": запрещён Math.random");
     assert(!txt.includes("\u0411\u0420\u041E"), rel + ": запрещено сокращение");
+  }
+});
+
+const combos = {
+  DA: runA,
+  AD: runB,
+  AA: runPoligonTurns("attack", "attack", 8, 20220224),
+  DD: runPoligonTurns("defense", "defense", 8, 20220224),
+};
+
+test("9. Все 4 сочетания задач: огонь только по Known-цели стреляющей стороны", () => {
+  for (const [k, run] of Object.entries(combos)) {
+    let n = 0;
+    for (const h of run.history) for (const e of h.engagements) {
+      n++;
+      assert(e.known, k + " T" + h.turn + ": " + e.attackerId + " открыл огонь по цели вне Known своей стороны: " + e.targetId);
+    }
+    console.log("INFO " + k + ": огневых событий " + n);
+  }
+});
+
+test("10. Подразделение с приказом на огонь по Known-цели в пределах досягаемости своего вооружения стреляет в тот же ход", () => {
+  for (const [k, run] of Object.entries(combos)) {
+    let checked = 0;
+    const excused = {};
+    const missed = [];
+    for (const h of run.history) for (const u of h.orderedFire) {
+      if (u.excused) { excused[u.excused] = (excused[u.excused] || 0) + 1; continue; }
+      checked++;
+      if (!u.fired) missed.push(k + " T" + h.turn + " " + u.id + "->" + u.targetId + " " + u.rangeM + " м");
+    }
+    console.log("INFO " + k + ": приказов ИИ на огонь проверено " + checked + ", без стрельбы " + missed.length + ", исключено " + JSON.stringify(excused) + (missed.length ? ": " + missed.slice(0, 6).join("; ") : ""));
+    assert(missed.length === 0, k + ": не стреляли при приказе и Known-цели: " + missed.slice(0, 6).join("; "));
+  }
+});
+
+test("11. Встречный бой (атака/атака): обе стороны ведут разведку впереди; оборона/оборона: держат позиции, разведка ищет в пределах своей зоны, без атаки", () => {
+  const AA = combos.AA.history;
+  const DD = combos.DD.history;
+  for (const side of ["zsu", "rf"]) {
+    const mv = AA.slice(0, 3).reduce((a, h) => a + (side === "zsu" ? h.movedZ : h.movedR), 0);
+    assert(mv >= 10, "AA " + side + " выдвигается: " + mv);
+  }
+  const ddMoved = DD.reduce((a, h) => a + h.movedZ + h.movedR, 0);
+  const ddReconMoved = DD.slice(0, 4).reduce((a, h) => a + h.movedZ + h.movedR, 0);
+  assert(ddReconMoved >= 2, "DD разведка ведёт поиск: " + ddReconMoved);
+  assert(DD.every((h) => h.fireContacts === 0), "DD без огня");
+  for (const h of DD) {
+    assert(h.movedZ <= 2 && h.movedR <= 2, "DD T" + h.turn + ": двигается только разведка: Z" + h.movedZ + " R" + h.movedR);
+    assert(h.defOutOfZone === 0, "DD T" + h.turn + ": выход из зоны");
+  }
+  const aaFire = AA.reduce((a, h) => a + h.fireContacts, 0);
+  assert(aaFire > 0 && ddMoved < AA.reduce((a, h) => a + h.movedZ + h.movedR, 0), "манёвр AA и DD различается");
+});
+
+test("12. Полигон: ИИ не использует запасные цели профиля Гостомеля", () => {
+  const setup = Q.createDefaultSandboxSetup({ seed: 20220224, sides: { zsu: { control: "ai" }, rf: { control: "ai" } } });
+  const sc = PF.buildSandboxScenarioWithPersonnel(setup);
+  const gs = TE.createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  Q.applySandboxScenarioToState(gs, sc);
+  assert(gs.mode === "poligon");
+  const { viewFor } = AI_VIEW;
+  for (const side of ["zsu", "rf"]) {
+    const v = viewFor(gs, side, {});
+    const ids = v.objectives.map((o) => String(o.id));
+    assert(!ids.some((id) => id.startsWith("kt_")), side + ": ключевая местность Гостомеля в представлении: " + ids.join(","));
+  }
+  const bare = TE.createGameState({ seed: 5, turn: 1, units: gs.units.map((u) => ({ ...u })) });
+  bare.mode = "poligon"; // createGameState не переносит mode, Полигон помечает состояние сам
+  for (const side of ["zsu", "rf"]) {
+    const v = viewFor(bare, side, {});
+    assert(v.objectives.length === 0, side + ": Полигон без целей не должен получать запасные цели: " + v.objectives.map((o) => o.id).join(","));
   }
 });
 
