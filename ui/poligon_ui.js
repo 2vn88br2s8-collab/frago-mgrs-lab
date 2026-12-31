@@ -100,7 +100,7 @@ export function sandboxVictoryBannerText(state) {
   const winner = sandboxWinnerSide(vs);
   let head;
   if (winner === "zsu" || winner === "rf") head = "Победа: " + sideLabelRu(state, winner);
-  else if (winner === "draw") head = "Ничья";
+  else if (winner === "draw" || vs.result === "draw") head = "Ничья";
   else head = "Бой завершён";
   const nested = vs.result && typeof vs.result === "object" ? vs.result : null;
   const reason = vs.reasonRu || (nested && (nested.reasonRu || nested.labelRu)) || "";

@@ -2,8 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createGameState } from "../src/turn_engine.js";
-import { startSquadObstacle, getEngineeringStock, resolveSquadFrontDeg, createEngineeringState, previewSquadObstacle, placeMinefield, startBreaching, toGrid, ENGINEERING_RULES } from "../src/engineering.js";
+import { createGameState, enqueueChainedOrder } from "../src/turn_engine.js";
+import { chainSpecForRadialAction, buildChainListModel, invalidateQueuedRoutesCache } from "../ui/order_chain_ui.js";
+import { startSquadObstacle, getEngineeringStock, resolveSquadFrontDeg, createEngineeringState, previewSquadObstacle, placeMinefield, startBreaching, toGrid, buildEngineeringOrderPayload } from "../src/engineering.js";
 import { renderEngineeringStock } from "../ui/engineering_ui.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -21,14 +22,19 @@ test("1. «Мины» радиального меню открывает пан�
   assert(/if \(actionId === "def_mines"\) \{\s*openSquadEngineeringPanel\(unit\);/.test(app), "def_mines открывает панель");
   const start = app.indexOf("function openSquadEngineeringPanel(");
   const body = app.slice(start, app.indexOf("function orderEngineering(", start));
-  for (const s of ['mode: "now"', "engineeringState: state", "container: document.body", "applySquadObstacle(live, request)"]) {
+  for (const s of ['function openSquadEngineeringPanel(unit, mode = "now")', 'mode: mode === "chain" ? "chain" : "now"', "engineeringState: state", "container: document.body", "applySquadObstacle(live, request)"]) {
     assert(body.includes(s), "в обработчике есть " + s);
   }
   const helper = extractAppFunction(app, "applySquadObstacle");
   for (const item of ["startSquadObstacle(state, live, request)", "res && res.reasonRu", "addLog(", "persistHistory()", "renderAll()"]) {
     assert(helper.includes(item), "в общем запуске заграждения есть " + item);
   }
-  assert(!body.includes('mode: "chain"'), "режим цепочки пока не подключён");
+  const h = makeChainHarness();
+  h.openSquadEngineeringPanel(h.unit);
+  assert(h.getPanel().mode === "now", "обычный вызов открывает режим «сразу»");
+  h.getPanel().onConfirm({ kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+  assert(h.state.engineering.minefields.length === 1, "в режиме «сразу» установка начинается");
+  assert((h.state.orderQueue?.orders || []).filter((o) => o.chain).length === 0, "в режиме «сразу» цепочка не пополняется");
   assert(read("ui/radial_menu.js").includes('{ id: "def_mines", label: "Мины"'), "пункт «Мины» — def_mines");
 });
 
@@ -57,16 +63,19 @@ function extractAppFunction(app, name) {
 
 function makeOrderHarness() {
   const state = createGameState();
-  const calls = { logs: [], flashes: [], sequence: [], requests: [] };
+  const calls = { logs: [], flashes: [], sequence: [], requests: [], breaches: [] };
   const deps = {
     state,
     selectedUnit: () => state.units.find((u) => u.side === "zsu"),
     checkControllable: (u) => u.side === "zsu",
     checkCommsForOrder: () => ({ ok: true }),
     createEngineeringState,
-    startBreaching,
+    startBreaching: (eng, spec, unit) => {
+      const result = startBreaching(eng, spec, unit);
+      calls.breaches.push({ spec: { ...spec }, result });
+      return result;
+    },
     toGrid,
-    ENGINEERING_RULES,
     recordCausalEvent: () => {},
     startSquadObstacle: (st, u, request) => {
       calls.requests.push({ ...request });
@@ -155,21 +164,67 @@ test("3b. (a) Известное минное поле рядом размини
   }
 });
 
-test("3c. (b) Без известного минного поля рядом — отказ, минные поля не создаются", () => {
-  const refusal = "Нет обнаруженного минного поля рядом";
-  const cases = ["none", "unknown nearby", "known far circle", "known far strip", "known cleared"];
-  for (const mode of cases) {
+function makeChainHarness() {
+  const state = createGameState();
+  const unit = state.units.find((u) => u.id === "zsu_2sq");
+  if (!state.engineering) state.engineering = createEngineeringState({ turn: state.turn });
+  const calls = { logs: [], flashes: [], sequence: [], panels: [] };
+  const deps = {
+    state,
+    engineering: null,
+    document: { body: {} },
+    selectedUnit: () => unit,
+    checkControllable: (u) => u.side === "zsu",
+    checkCommsForOrder: () => ({ ok: true }),
+    createEngineeringState,
+    toggleSheetExpanded: () => {},
+    setPrompt: () => {},
+    startSquadObstacle,
+    openEngineeringPanel: (opts) => { calls.panels.push(opts); return { close() {} }; },
+    chainSpecForRadialAction,
+    buildEngineeringOrderPayload,
+    enqueueChainedOrder: (...args) => deps.refuse ? deps.refuse : enqueueChainedOrder(...args),
+    invalidateQueuedRoutesCache,
+    syncActiveRouteForUnit: () => {},
+    addLog: (kind, text) => calls.logs.push({ kind, text }),
+    showFlash: (text) => calls.flashes.push(text),
+    persistHistory: () => calls.sequence.push("persist"),
+    renderAll: () => calls.sequence.push("render"),
+  };
+  delete deps.engineering;
+  const app = read("ui/mgrs_app.js");
+  const src = "let engineeringPanel = null;\n"
+    + ["applySquadObstacle", "openSquadEngineeringPanel", "handleQueuedRadialChoice"].map((n) => extractAppFunction(app, n)).join("\n")
+    + "\nreturn { openSquadEngineeringPanel, handleQueuedRadialChoice };";
+  const fns = new Function(...Object.keys(deps), src)(...Object.values(deps));
+  return { state, unit, calls, deps, ...fns, getPanel: () => calls.panels[calls.panels.length - 1] };
+}
+
+test("3c. (b) Отказы в разминировании; минные поля не создаются", () => {
+  const cases = {
+    "none": null,
+    "unknown nearby": null,
+    "known far circle": "too_far",
+    "known far strip": "too_far",
+    "known cleared": null,
+  };
+  for (const [mode, expectedReason] of Object.entries(cases)) {
     const { state, calls, orderEngineering } = makeOrderHarness();
     const unit = state.units.find((u) => u.id === "zsu_3sq");
     const other = state.units.find((u) => u.id === "zsu_2sq");
+    let expectedMf = null;
     if (mode === "unknown nearby") {
-      const mf = placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: unit.position, radiusM: 20 });
-      assert(!mf.detectedBy.zsu, "поле неизвестно ЗСУ");
+      placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.004, lon: unit.position.lon }, radiusM: 20 });
+      expectedMf = placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: unit.position, radiusM: 20 });
+      assert(!expectedMf.detectedBy.zsu, "поле неизвестно ЗСУ");
     } else if (mode === "known far circle") {
-      placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.003, lon: unit.position.lon }, radiusM: 20, detectedBy: { zsu: true } });
+      placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: unit.position, radiusM: 20 });
+      placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.006, lon: unit.position.lon }, radiusM: 20, detectedBy: { zsu: true } });
+      expectedMf = placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.003, lon: unit.position.lon }, radiusM: 20, detectedBy: { zsu: true } });
     } else if (mode === "known far strip") {
       const placed = startSquadObstacle(state, other, { kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
       assert(placed.ok, "дальняя полоса установлена");
+      expectedMf = placed.objects[0];
     } else if (mode === "known cleared") {
       const mf = placeMinefield(state.engineering, { side: "zsu", mineType: "ap", center: unit.position, radiusM: 20 });
       state.engineering.minefields.find((m) => m.id === mf.id).breached = true;
@@ -178,8 +233,22 @@ test("3c. (b) Без известного минного поля рядом —
     for (const kind of ["breach", "def_breach"]) {
       calls.logs.length = 0;
       calls.flashes.length = 0;
+      calls.breaches.length = 0;
       const res = orderEngineering("zsu_3sq", kind, { lat: unit.position.lat, lon: unit.position.lon });
       assert(res && res.ok === false, mode + ": отказ");
+      let refusal = "Нет обнаруженного минного поля рядом";
+      if (expectedReason) {
+        assert(calls.breaches.length === 1, mode + ": вызван движок");
+        const call = calls.breaches[0];
+        assert(call.spec.minefieldId === expectedMf.id, mode + ": выбрано ближайшее подходящее поле");
+        assert(res === call.result, mode + ": возвращён ответ движка");
+        assert(res.reason === expectedReason, mode + ": причина движка " + res.reason);
+        assert(typeof res.reasonRu === "string" && res.reasonRu.length > 0, mode + ": текст движка");
+        refusal = res.reasonRu;
+        assert(refusal !== "Нет обнаруженного минного поля рядом", mode + ": текст не подменён интерфейсом");
+      } else {
+        assert(calls.breaches.length === 0, mode + ": без известного поля движок не вызывается");
+      }
       assert(calls.logs.length === 1 && calls.logs[0].text === refusal, mode + ": точный текст в журнале: " + JSON.stringify(calls.logs));
       assert(calls.flashes.length === 1 && calls.flashes[0] === refusal, mode + ": точный текст во всплывающем сообщении");
       assert(state.engineering.minefields.length === before, mode + ": число минных полей не изменилось");
@@ -187,6 +256,102 @@ test("3c. (b) Без известного минного поля рядом —
     }
   }
   assert(!/placeMinefield\s*\(/.test(read("ui/mgrs_app.js")), "интерфейс не создаёт минные поля напрямую");
+});
+
+test("3c1. Только необнаруженное поле противника: отказ интерфейса не раскрывает поле и не вызывает движок", () => {
+  const refusal = "Нет обнаруженного минного поля рядом";
+  for (const shape of ["circle", "strip"]) {
+    for (const kind of ["breach", "def_breach"]) {
+      const { state, calls, orderEngineering } = makeOrderHarness();
+      const unit = state.units.find((u) => u.id === "zsu_3sq");
+      const spec = shape === "circle"
+        ? { shape, center: unit.position, radiusM: 27 }
+        : { shape, start: unit.position, end: { lat: unit.position.lat + 0.0007, lon: unit.position.lon }, widthM: 13 };
+      const mf = placeMinefield(state.engineering, { id: "hidden_enemy_field_731", side: "rf", mineType: "at", ...spec });
+      assert(state.engineering.minefields.length === 1 && !mf.detectedBy.zsu, "есть одно необнаруженное поле противника");
+      const before = JSON.stringify(state.engineering);
+      const empty = makeOrderHarness();
+      const emptyRes = empty.orderEngineering("zsu_3sq", kind);
+
+      const res = orderEngineering("zsu_3sq", kind, { lat: unit.position.lat, lon: unit.position.lon });
+      assert(res && res.ok === false, "отказ");
+      assert(calls.breaches.length === 0, "startBreaching не вызывался");
+      assert(calls.logs.length === 1 && calls.logs[0].text === refusal, "точный текст в журнале");
+      assert(calls.flashes.length === 1 && calls.flashes[0] === refusal, "точный текст во всплывающем сообщении");
+      assert(JSON.stringify(res) === JSON.stringify(emptyRes), "ответ совпадает с ответом при отсутствии полей");
+      const shown = JSON.stringify({ res, logs: calls.logs, flashes: calls.flashes });
+      const point = mf.center || mf.start;
+      for (const detail of [mf.id, "rf", "противотанк", "не обнаружено разведкой", String(point.easting), String(point.northing), String(point.lat), String(point.lon)]) {
+        assert(!shown.includes(detail), "ответ не раскрывает сведения о поле: " + detail);
+      }
+      assert(state.engineering.minefields.length === 1, "число минных полей не изменилось");
+      assert(JSON.stringify(state.engineering) === before, "инженерное состояние не изменилось");
+    }
+  }
+});
+
+test("3d. Разминирование: ближайшее известное поле имеет приоритет над неизвестными и дальними", () => {
+  const { state, orderEngineering } = makeOrderHarness();
+  const unit = state.units.find((u) => u.id === "zsu_3sq");
+  placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.002, lon: unit.position.lon }, radiusM: 20, detectedBy: { zsu: true } });
+  const cleared = placeMinefield(state.engineering, { side: "zsu", mineType: "ap", center: unit.position, radiusM: 10 });
+  state.engineering.minefields.find((m) => m.id === cleared.id).breached = true;
+  placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.0001, lon: unit.position.lon }, radiusM: 5 });
+  const near = placeMinefield(state.engineering, { side: "rf", mineType: "ap", center: { lat: unit.position.lat + 0.0005, lon: unit.position.lon }, radiusM: 20, detectedBy: { zsu: true } });
+  const res = orderEngineering("zsu_3sq", "breach");
+  assert(res.ok === true, JSON.stringify(res));
+  assert(res.breach.minefieldId === near.id, "начат проход в ближайшем известном поле");
+});
+
+test("3e. Цепочка: «Мины» открывает панель chain и ставит выбранное заграждение в очередь", () => {
+  for (const request of [
+    { kind: "mines", layout: "flank_right", mineType: "at", distanceM: 40 },
+    { kind: "wire", layout: "front", distanceM: 20 },
+  ]) {
+    const h = makeChainHarness();
+    const stock = JSON.stringify(getEngineeringStock(h.unit));
+    h.handleQueuedRadialChoice(h.unit, "def_mines", { label: "Мины" });
+    assert(h.calls.panels.length === 1, "панель открыта");
+    const panel = h.getPanel();
+    assert(panel.mode === "chain", "режим цепочки");
+    assert(panel.unit === h.unit && panel.engineeringState === h.state, "переданы отделение и состояние");
+    assert(typeof panel.onClose === "function", "обработчик закрытия");
+    assert((h.state.orderQueue?.orders || []).filter((o) => o.chain).length === 0, "до подтверждения приказа нет");
+    const res = panel.onConfirm(request);
+    assert(res && res.ok === true, "приказ поставлен: " + JSON.stringify(res));
+    const payload = buildEngineeringOrderPayload(request);
+    const orders = h.state.orderQueue.orders.filter((o) => o.unitId === h.unit.id && o.status === "queued");
+    assert(orders.length === 1, "одно звено в цепочке");
+    assert(orders[0].order.type === "engineering", "тип engineering");
+    assert(JSON.stringify(orders[0].order.engineering) === JSON.stringify(payload.engineering), "сохранился выбранный запрос");
+    assert(h.state.engineering.minefields.length === 0 && (h.state.engineering.obstacles || []).length === 0, "установка ещё не началась");
+    assert(JSON.stringify(getEngineeringStock(h.unit)) === stock, "запас не списан заранее");
+    const item = buildChainListModel(h.state, h.unit.id).find((i) => !i.current && i.id === orders[0].id);
+    assert(item && item.labelRu === payload.labelRu, "подпись звена: " + JSON.stringify(item));
+    assert(h.calls.sequence.indexOf("persist") >= 0 && h.calls.sequence.indexOf("render") > h.calls.sequence.indexOf("persist"), "сохранение и перерисовка");
+  }
+});
+
+test("3f. Цепочка: отказ движка показывается, ничего не сохраняется и не ставится", () => {
+  const h = makeChainHarness();
+  h.handleQueuedRadialChoice(h.unit, "def_mines", { label: "Мины" });
+  const panel = h.getPanel();
+
+  // Настоящий отказ движка: подразделение удалено до подтверждения.
+  h.state.units = h.state.units.filter((u) => u.id !== h.unit.id);
+  const real = panel.onConfirm({ kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+  assert(real.ok === false && real.reason, "движок отказал");
+  assert(h.calls.flashes.includes(real.reason), "показана причина движка");
+  assert((h.state.orderQueue?.orders || []).filter((o) => o.chain).length === 0, "звено не добавлено");
+
+  h.deps.refuse = { ok: false, entry: null, reason: "refused", reasonRu: "Нельзя поставить это заграждение в цепочку." };
+  h.calls.logs.length = 0;
+  h.calls.flashes.length = 0;
+  const res = panel.onConfirm({ kind: "wire", layout: "front", distanceM: 30 });
+  assert(res.ok === false, "отказ возвращён");
+  assert(h.calls.flashes.length === 1 && h.calls.flashes[0] === h.deps.refuse.reasonRu, "показан reasonRu");
+  assert(h.calls.logs.length === 1 && h.calls.logs[0].text.includes(h.deps.refuse.reasonRu), "reasonRu записан в журнал");
+  assert(h.calls.sequence.length === 0, "нет сохранения при отказе");
 });
 
 test("4. Остаток инженерного запаса в раскрытой карточке на странице «Состояние»", () => {

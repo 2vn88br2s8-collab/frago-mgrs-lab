@@ -2,6 +2,7 @@
 // постановка в очередь, список будущих маршрутов для слоя карты, подсказка манёвра,
 // кнопки «+» / «−» у выбранного отряда и модель списка для вкладки «Приказы».
 
+import { buildEngineeringOrderPayload } from "../src/engineering.js";
 import {
   enqueueChainedOrder,
   planChainedRoute,
@@ -73,7 +74,6 @@ const INSTANT_SPECS = Object.freeze({
 const UNSUPPORTED_LABELS_RU = Object.freeze({
   fire_jfs: "Огневая поддержка по точке",
   fire_smoke: "Дымовая завеса",
-  def_mines: "Минное поле",
   def_breach: "Проход в заграждении",
   unit_front: "Направление фронта",
   unit_split: "Деление отряда",
@@ -155,6 +155,10 @@ export function chainSpecForRadialAction(actionId) {
       labelRu: "Огонь по цели",
     };
   }
+  if (id === "def_mines") {
+    const { labelRu, ...payload } = buildEngineeringOrderPayload({ kind: "mines", layout: "front", mineType: "ap", distanceM: 30 });
+    return { kind: "engineering", payload, labelRu };
+  }
   const inst = INSTANT_SPECS[id];
   if (inst) {
     const { labelRu, ...payload } = inst;
@@ -204,6 +208,15 @@ export function enqueueChainAction(state, unitId, actionId, extra = {}) {
   if (spec.kind === "unsupported") return fail(spec.reason);
   const ex = typeof extra === "string" ? { fireTargetId: extra } : (extra && typeof extra === "object" ? extra : {});
   const payload = { ...spec.payload };
+  if (spec.kind === "engineering") {
+    const engineeringPayload = buildEngineeringOrderPayload(
+      ex.engineering && typeof ex.engineering === "object" ? ex.engineering : spec.payload.engineering,
+    );
+    const res = enqueueChainedOrder(state, unitId, engineeringPayload, { labelRu: engineeringPayload.labelRu });
+    if (!res || !res.ok) return fail(res?.reasonRu || res?.reason || "Звено не поставлено в цепочку.");
+    invalidateQueuedRoutesCache();
+    return { ok: true, entry: res.entry, reason: null };
+  }
   if (spec.kind === "fire_target") {
     const tid = ex.fireTargetId ?? ex.targetId ?? null;
     if (typeof tid !== "string" || !tid) return fail("Не выбрана цель огня.");
@@ -564,7 +577,22 @@ function payloadOf(entry) {
   return entry?.order ?? entry?.payload ?? {};
 }
 
-function labelForCurrent(unit) {
+function engineeringLabelOf(entry, pl) {
+  if (pl?.type !== "engineering") return null;
+  if (pl.engineering && typeof pl.engineering === "object") return buildEngineeringOrderPayload(pl.engineering).labelRu;
+  if (typeof pl.labelRu === "string" && pl.labelRu) return pl.labelRu;
+  if (typeof entry?.labelRu === "string" && entry.labelRu) return entry.labelRu;
+  return null;
+}
+
+function labelForCurrent(unit, state) {
+  const activeId = unit?.activeEngineeringWork?.orderId;
+  if (activeId) {
+    const orders = Array.isArray(state?.orderQueue?.orders) ? state.orderQueue.orders : [];
+    const active = orders.find((o) => o && o.id === activeId);
+    const label = active ? engineeringLabelOf(active, payloadOf(active)) : null;
+    if (label) return label;
+  }
   if (unit.route) {
     const mode = unit.route.maneuverMode || unit.maneuverMode || "contact";
     return "Маршрут (" + (MODE_SHORT_RU[mode] || mode) + ")";
@@ -594,7 +622,7 @@ export function buildChainListModel(state, unitId) {
       current: true,
       kind: unit.route ? "move" : "action",
       id: null,
-      labelRu: labelForCurrent(unit),
+      labelRu: labelForCurrent(unit, state),
       type: unit.route ? "move" : (unit.tacticalAction || (unit.fireTargetId ? "fire" : "order")),
       maneuverMode: unit.route ? (unit.route.maneuverMode || unit.maneuverMode || null) : (unit.maneuverMode || null),
       tacticalAction: unit.tacticalAction ?? null,
@@ -624,7 +652,7 @@ export function buildChainListModel(state, unitId) {
       current: false,
       kind: isMove ? "move" : (pl.type === "fire" ? "fire_target" : "action"),
       id: e.id ?? null,
-      labelRu: typeof e.labelRu === "string" && e.labelRu ? e.labelRu : String(pl.type || "Приказ"),
+      labelRu: engineeringLabelOf(e, pl) || (typeof e.labelRu === "string" && e.labelRu ? e.labelRu : String(pl.type || "Приказ")),
       type: pl.type ?? null,
       maneuverMode: pl.maneuverMode ?? (link.route ? link.route.maneuverMode : null) ?? null,
       tacticalAction: pl.tacticalAction ?? null,
