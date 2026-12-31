@@ -235,13 +235,28 @@ const r3 = (v) => Math.round(v * 1000) / 1000;
 
 function deepClone(v) {
   if (v === null || typeof v !== "object") return v;
-  if (Array.isArray(v)) return v.map(deepClone);
+  if (Array.isArray(v)) {
+    if (Object.getPrototypeOf(v) === Array.prototype && !Object.hasOwn(v, "constructor")) {
+      const len = v.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        if (!(i in v)) continue;
+        const x = v[i];
+        out[i] = (x === null || typeof x !== "object") ? x : deepClone(x);
+      }
+      return out;
+    }
+    return v.map(deepClone);
+  }
   if (v instanceof Date) return new Date(v.getTime());
   if (typeof v.next === "function" && typeof v.getState === "function") return createRng(v.getState().seed, v.getState().state, v.getState().calls);
   const out = {};
-  for (const k of Object.keys(v)) {
-    if (typeof v[k] === "function" || v[k] === undefined) continue;
-    out[k] = deepClone(v[k]);
+  const keys = Object.keys(v);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const x = v[k];
+    if (x !== null && typeof x === "object") out[k] = deepClone(x);
+    else if (x !== undefined && typeof x !== "function") out[k] = x;
   }
   return out;
 }
@@ -3494,7 +3509,8 @@ function phaseDetection(state, sink, terrainEnv) {
     const fowUnits = uavObservers.length ? [...state.units, ...uavObservers] : state.units;
     updateFogOfWar(state, state.turn, {
       units: fowUnits,
-      elevationAt: terrainEnv ? (a, b) => terrainEnv.elevationAt(a, b) : undefined,
+      elevationAt: terrainEnv?.elevationAt,
+      sampleStepM: 20,
       smokeClouds: activeSmokeScreens,
       fireSupport: state.fireSupport,
       scene: state.scene,
