@@ -73,7 +73,7 @@ test("the same tank moving east takes a side hit from the RPG team to the south"
     rpg("rf_rpg", "rf", 300, 0),
   ], 12);
   const tk = state.units.find((u) => u.id === "zsu_tank");
-  const rr = setUnitRoute(state, "zsu_tank", [at(3000, 250)], { maneuverMode: "contact" });
+  const rr = setUnitRoute(state, "zsu_tank", [at(3000, 150)], { maneuverMode: "contact" });
   assert.equal(rr.ok, true, JSON.stringify(rr));
   state.units.find((u) => u.id === "rf_rpg").fireTargetId = "zsu_tank";
   let hits = 0;
@@ -97,29 +97,90 @@ test("heading priority 1: explicit headingDeg, then facingDeg, over route, secto
   assert.deepEqual(resolveVehicleHullHeading(u, ctx), { headingDeg: 10, source: "explicit_facing" });
 });
 
-test("heading priority 2: current route, then last movement direction, over sector and threats", () => {
+test("moving vehicle keeps its route bearing over sector and known threat", () => {
   const ctx = { knownThreatsBySide: { rf: [{ id: "c", position: at(0, -300) }] } };
-  const routed = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 300, route: { points: [at(0, 0), at(500, 0)] } };
+  const routed = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 0, lastMoveHeadingDeg: 270, route: { points: [at(0, 0), at(500, 0)] } };
   const r = resolveVehicleHullHeading(routed, ctx);
   assert.equal(r.source, "route");
   assert.ok(near(r.headingDeg, 90), "маршрут на восток: " + r.headingDeg);
-  const moved = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 300, lastMoveHeadingDeg: 90 };
-  assert.deepEqual(resolveVehicleHullHeading(moved, ctx), { headingDeg: 90, source: "last_move" });
-  const movedBearing = { ...tank("t", "rf", 0, 0), bearingDeg: 270, lastMove: { movedM: 120 } };
-  assert.deepEqual(resolveVehicleHullHeading(movedBearing, ctx), { headingDeg: 270, source: "last_move" });
+  delete routed.sectorBearingDeg;
+  assert.deepEqual(resolveVehicleHullHeading(routed, ctx), r);
+  routed.headingDeg = 0;
+  assert.deepEqual(resolveVehicleHullHeading(routed, ctx), { headingDeg: 0, source: "explicit_heading" });
 });
 
-test("heading priority 3: assigned sector/front with resolveSquadFrontDeg priority, over known threat", () => {
+test("stopped vehicle that previously moved east faces a detected threat to the south", () => {
+  const state = makeState([tank("zsu_tank", "zsu", 0, 150)], 12);
+  const tk = state.units[0];
+  const rr = setUnitRoute(state, tk.id, [at(200, 150)], { maneuverMode: "contact" });
+  assert.equal(rr.ok, true, JSON.stringify(rr));
+  resolveTurn(state);
+  assert.ok(!tk.route, "маршрут завершён");
+  assert.ok(near(tk.lastMoveHeadingDeg, 90), "ранее двигался на восток: " + tk.lastMoveHeadingDeg);
+  assert.deepEqual(resolveVehicleHullHeading(tk, {}), { headingDeg: tk.lastMoveHeadingDeg, source: "last_move" });
+
+  const south = offsetMeters(tk.position, 0, -150);
+  state.units.push({ ...rpg("rf_rpg", "rf", 0, 0), position: { lat: south.lat, lon: south.lon }, detectedEnemyIds: [] });
+  resolveTurn(state);
+  const known = Object.values(state.intel?.contacts?.zsu ?? {})
+    .filter((c) => c && !c.expired && (c.level === "detected" || c.level === "identified"));
+  assert.ok(known.some((c) => c.targetId === "rf_rpg"), "ЗСУ обнаружила расчёт РПГ");
+  const ctx = { knownThreatsBySide: { zsu: known.map((c) => ({ id: c.contactId, position: c.estimatedPosition })) } };
+  const h = resolveVehicleHullHeading(tk, ctx);
+  assert.equal(h.source, "known_threat");
+  assert.ok(near(h.headingDeg, 180), "после остановки лицом на юг: " + h.headingDeg);
+
+  const movedBearing = { ...tank("t", "rf", 0, 0), bearingDeg: 90, movedThisTurn: true, lastMove: { movedM: 120 } };
+  const within = { knownThreatsBySide: { rf: [{ id: "c", position: at(300, 0) }] } };
+  const northEast = { knownThreatsBySide: { rf: [{ id: "c", position: at(300 * Math.sin(Math.PI / 3), 300 * Math.cos(Math.PI / 3)) }] } };
+  assert.ok(near(resolveVehicleHullHeading(movedBearing, within).headingDeg, 90));
+  const hb = resolveVehicleHullHeading(movedBearing, northEast);
+  assert.equal(hb.source, "known_threat");
+  assert.ok(near(hb.headingDeg, 60), "направление прошлого движения не считается сектором: " + hb.headingDeg);
+});
+
+test("explicit heading still wins for a stopped vehicle over sector, threat and last movement", () => {
   const ctx = { knownThreatsBySide: { rf: [{ id: "c", position: at(0, -300) }] } };
-  const a = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 300, observationSector: { bearingDeg: 20 } };
+  const u = { ...tank("t", "rf", 0, 0), headingDeg: 45, sectorBearingDeg: 0, lastMoveHeadingDeg: 90, bearingDeg: 90 };
+  assert.deepEqual(resolveVehicleHullHeading(u, ctx), { headingDeg: 45, source: "explicit_heading" });
+  delete u.headingDeg;
+  u.facingDeg = 10;
+  assert.deepEqual(resolveVehicleHullHeading(u, ctx), { headingDeg: 10, source: "explicit_facing" });
+});
+
+test("sector north with a threat 30 degrees off: faces the sector", () => {
+  const u = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 0, observationSector: { bearingDeg: 20 }, lastMoveHeadingDeg: 90, bearingDeg: 90 };
+  const threatAt = (deg) => ({ knownThreatsBySide: { rf: [{ id: "c", position: at(300 * Math.sin(deg * Math.PI / 180), 300 * Math.cos(deg * Math.PI / 180)) }] } });
+  assert.deepEqual(resolveVehicleHullHeading(u, threatAt(30)), { headingDeg: 0, source: "sector_within_tolerance" });
+  assert.deepEqual(resolveVehicleHullHeading(u, threatAt(-30)), { headingDeg: 0, source: "sector_within_tolerance" });
+  const outside = resolveVehicleHullHeading(u, threatAt(75));
+  assert.equal(outside.source, "known_threat_outside_sector");
+  assert.ok(near(outside.headingDeg, 75));
+});
+
+test("sector north with the threat to the south: faces the threat", () => {
+  const ctx = { knownThreatsBySide: { rf: [{ id: "c", position: at(0, -300) }] } };
+  const u = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 0, lastMoveHeadingDeg: 90, bearingDeg: 90 };
+  const h = resolveVehicleHullHeading(u, ctx);
+  assert.equal(h.source, "known_threat_outside_sector");
+  assert.ok(near(h.headingDeg, 180), "лицом к угрозе на юге: " + h.headingDeg);
+});
+
+test("without known threats, stationary vehicle uses assigned sector, then last movement", () => {
+  const ctx = {};
+  const a = { ...tank("t", "rf", 0, 0), sectorBearingDeg: 300, observationSector: { bearingDeg: 20 }, lastMoveHeadingDeg: 90 };
   assert.deepEqual(resolveVehicleHullHeading(a, ctx), { headingDeg: 300, source: "sector" });
   const b = { ...tank("t", "rf", 0, 0), observationSector: { bearingDeg: 20 }, sector: { bearingDeg: 45 } };
   assert.deepEqual(resolveVehicleHullHeading(b, ctx), { headingDeg: 20, source: "sector" });
   const c = { ...tank("t", "rf", 0, 0), bearingDeg: 135 };
   assert.deepEqual(resolveVehicleHullHeading(c, ctx), { headingDeg: 135, source: "sector" });
+  const d = { ...tank("t", "rf", 0, 0), lastMoveHeadingDeg: 90, bearingDeg: 90 };
+  assert.deepEqual(resolveVehicleHullHeading(d, ctx), { headingDeg: 90, source: "last_move" });
+  const e = { ...tank("t", "rf", 0, 0), bearingDeg: 270, lastMove: { movedM: 120 } };
+  assert.deepEqual(resolveVehicleHullHeading(e, ctx), { headingDeg: 270, source: "last_move" });
 });
 
-test("heading priority 4: stationary vehicle faces nearest known threat; unknown actual enemies are ignored", () => {
+test("heading priority: stationary vehicle without sector faces nearest known threat; unknown actual enemies are ignored", () => {
   const u = tank("t", "rf", 0, 0);
   const ctx = { knownThreatsBySide: { rf: [{ id: "far", position: at(900, 0) }, { id: "near", position: at(0, -200) }] } };
   const h = resolveVehicleHullHeading(u, ctx);
@@ -130,7 +191,7 @@ test("heading priority 4: stationary vehicle faces nearest known threat; unknown
   assert.deepEqual(resolveVehicleHullHeading(u, withActual), h);
 });
 
-test("heading priority 5: side default only when nothing is known", () => {
+test("heading fallback 5: side default only when nothing is known", () => {
   assert.deepEqual(resolveVehicleHullHeading(tank("t", "rf", 0, 0), {}), { headingDeg: 270, source: "side_default" });
   assert.deepEqual(resolveVehicleHullHeading(tank("t", "zsu", 0, 0), { knownThreatsBySide: { zsu: [] } }), { headingDeg: 90, source: "side_default" });
 });

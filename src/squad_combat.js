@@ -12,6 +12,7 @@
 import { createRng } from "./rng.js";
 import { distanceMeters, toUtm } from "./mgrs.js";
 import { resolveAssignedSquadFrontDeg } from "./engineering.js";
+import VEHICLE_HEADING_PARAMS from "../data/vehicle_heading_params.json" with { type: "json" };
 import {
   inflictWound, refreshSoldierMedicalState,
   computeSoldierTraining, computeUnitOodaSeconds, canOperateWeaponWithoutPenalty, ownWeaponIds,
@@ -420,10 +421,23 @@ function currentRouteHeadingDeg(unit) {
   return null;
 }
 
-function vehicleIsStationary(unit) {
-  if (routePointsOf(unit)) return false;
-  if (unit?.movedThisTurn === true) return false;
-  return true;
+function nearestKnownThreat(unit, context) {
+  const rawSide = String(unit?.side ?? "zsu").trim().toLowerCase();
+  const side = ["rf", "rus", "russia", "red", "hostile"].includes(rawSide) ? "rf" : (["zsu", "ua", "ukr", "ukraine", "blue", "friendly"].includes(rawSide) ? "zsu" : rawSide);
+  const list = context?.knownThreatsBySide?.[side] ?? null;
+  const here = unitAnchor(unit);
+  if (!Array.isArray(list) || !here) return null;
+  let best = null;
+  for (const t of list) {
+    const p = t?.position ?? t;
+    const b = bearingBetween(here, p);
+    if (b === null) continue;
+    const A = utmEN(here); const B = utmEN(p);
+    const d = Math.hypot(B.e - A.e, B.n - A.n);
+    const id = String(t?.id ?? "");
+    if (!best || d < best.d - 1e-6 || (Math.abs(d - best.d) <= 1e-6 && id < best.id)) best = { d, b, id };
+  }
+  return best ? best.b : null;
 }
 
 /**
@@ -432,14 +446,16 @@ function vehicleIsStationary(unit) {
  * по этому курсу (считается, что башня развёрнута по корпусу).
  * Порядок:
  *  1. Явный headingDeg, затем facingDeg.
- *  2. Текущий маршрут (направление к следующей точке) или направление последнего движения
- *     (lastMoveHeadingDeg, записывается phaseMovement; иначе bearingDeg, который maneuver_modes
- *     выставляет при движении).
- *  3. Назначенный сектор / фронт — resolveAssignedSquadFrontDeg (тот же список приоритетов,
- *     что resolveSquadFrontDeg в src/engineering.js, без значений по умолчанию).
- *  4. Неподвижная техника без перечисленного выше: лбом к ближайшей ИЗВЕСТНОЙ угрозе, обнаруженной
- *     её стороной (context.knownThreatsBySide, заполняет turn_engine из Known стороны; Actual не используется).
- *  5. Значение по умолчанию для стороны: 270° для rf, 90° для остальных.
+ *  2. Движущаяся техника (есть активный маршрут): направление к следующей точке маршрута.
+ *  3. Неподвижная техника (нет активного маршрута):
+ *     a. Назначенный сектор / фронт (resolveAssignedSquadFrontDeg, тот же список приоритетов,
+ *        что resolveSquadFrontDeg в src/engineering.js) и ближайшая ИЗВЕСТНАЯ угроза в пределах
+ *        ±sectorThreatToleranceDeg от него — лицом по сектору; если угроза вне конуса — лицом к угрозе.
+ *     b. Иначе, при наличии известной угрозы, — лицом к ближайшей известной угрозе
+ *        (context.knownThreatsBySide, заполняет turn_engine из Known стороны; Actual не используется).
+ *     c. Иначе — назначенный сектор / фронт, затем направление последнего движения
+ *        (lastMoveHeadingDeg, записывается phaseMovement; иначе bearingDeg после движения).
+ *     d. Иначе — значение по умолчанию для стороны: 270° для rf, 90° для остальных.
  * Возвращает { headingDeg, source }.
  */
 export function resolveVehicleHullHeading(unit, context = {}) {
@@ -448,34 +464,30 @@ export function resolveVehicleHullHeading(unit, context = {}) {
 
   const routeH = currentRouteHeadingDeg(unit);
   if (routeH !== null) return { headingDeg: routeH, source: "route" };
-  if (isDeg(unit?.lastMoveHeadingDeg)) return { headingDeg: normDeg(unit.lastMoveHeadingDeg), source: "last_move" };
-  if (isDeg(unit?.bearingDeg) && (unit?.movedThisTurn === true || (Number(unit?.lastMove?.movedM) > 0))) {
-    return { headingDeg: normDeg(unit.bearingDeg), source: "last_move" };
-  }
 
-  const front = resolveAssignedSquadFrontDeg(unit);
-  // bearingDeg без движения — назначенный фронт (последний пункт списка resolveSquadFrontDeg).
-  if (front !== null && front !== undefined) return { headingDeg: front, source: "sector" };
+  const bearingFromMove = isDeg(unit?.bearingDeg)
+    && (isDeg(unit?.lastMoveHeadingDeg) || unit?.movedThisTurn === true || Number(unit?.lastMove?.movedM) > 0);
+  const lastMove = isDeg(unit?.lastMoveHeadingDeg) ? normDeg(unit.lastMoveHeadingDeg)
+    : bearingFromMove ? normDeg(unit.bearingDeg)
+      : null;
 
-  if (vehicleIsStationary(unit)) {
-    const rawSide = String(unit?.side ?? "zsu").trim().toLowerCase();
-    const side = ["rf", "rus", "russia", "red", "hostile"].includes(rawSide) ? "rf" : (["zsu", "ua", "ukr", "ukraine", "blue", "friendly"].includes(rawSide) ? "zsu" : rawSide);
-    const list = context?.knownThreatsBySide?.[side] ?? null;
-    const here = unitAnchor(unit);
-    if (Array.isArray(list) && here) {
-      let best = null;
-      for (const t of list) {
-        const p = t?.position ?? t;
-        const b = bearingBetween(here, p);
-        if (b === null) continue;
-        const A = utmEN(here); const B = utmEN(p);
-        const d = Math.hypot(B.e - A.e, B.n - A.n);
-        const id = String(t?.id ?? "");
-        if (!best || d < best.d - 1e-6 || (Math.abs(d - best.d) <= 1e-6 && id < best.id)) best = { d, b, id };
+  // bearingDeg, записанный движением, — это направление последнего движения, а не назначенный сектор.
+  const front = unit ? resolveAssignedSquadFrontDeg(bearingFromMove ? { ...unit, bearingDeg: undefined } : unit) : null;
+  const hasFront = front !== null && front !== undefined;
+  const threat = nearestKnownThreat(unit, context);
+
+  if (threat !== null) {
+    if (hasFront) {
+      const diff = Math.abs(((threat - front + 540) % 360) - 180);
+      if (diff <= VEHICLE_HEADING_PARAMS.sectorThreatToleranceDeg + 1e-9) {
+        return { headingDeg: front, source: "sector_within_tolerance" };
       }
-      if (best) return { headingDeg: best.b, source: "known_threat" };
+      return { headingDeg: threat, source: "known_threat_outside_sector" };
     }
+    return { headingDeg: threat, source: "known_threat" };
   }
+  if (hasFront) return { headingDeg: front, source: "sector" };
+  if (lastMove !== null) return { headingDeg: lastMove, source: "last_move" };
   return { headingDeg: unit?.side === "rf" ? 270 : 90, source: "side_default" };
 }
 
