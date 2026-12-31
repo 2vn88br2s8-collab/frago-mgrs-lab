@@ -543,11 +543,10 @@ test("13. Многоугольный район задачи: наступающ
   {
     const st = TE.createGameState({
       seed: 12, turn: 1,
-      units: [mk("zsu_mr1_pl1_sq1", "zsu", at(200, -1700)), mk("zsu_mr1_pl1_sq2", "zsu", at(-100, 0))],
+      units: [mk("zsu_mr1_pl1_sq1", "zsu", at(-150, 1900))],
       controllers: { zsu: "ai", rf: "ai" },
     });
     st.mode = "poligon";
-    st.units[0].position = at(-150, 1900);
     const plan = planAiTurn(st, "zsu", { view: { detectedEnemies: [], friendlyUnits: st.units }, task: { type: "attack", areaId: area.id, area } });
     for (const o of plan.orders) {
       const g = goal(o);
