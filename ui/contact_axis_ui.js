@@ -1,5 +1,9 @@
 // ui/contact_axis_ui.js — шаг «Выбор поля боя»: рисование оси соприкосновения до развёртывания.
 
+import { SANDBOX_DEPLOYMENT_DATA } from "../src/sandbox_deployment.js";
+export const CONTACT_AXIS_MAX_LENGTH_M = SANDBOX_DEPLOYMENT_DATA.zone.maxAxisLengthM;
+export const CONTACT_AXIS_TOO_LONG_RU = "Линия фронта длиннее 10 км";
+
 function el(doc, tag, className, text) {
   const node = doc.createElement(tag);
   if (className) node.className = className;
@@ -15,6 +19,7 @@ export function createContactAxisUI(opts = {}) {
   const onSwapSides = opts.onSwapSides || (() => {});
   const onConfirm = opts.onConfirm || (() => {});
   const onDefault = opts.onDefault || (() => {});
+  const onCollapseChange = opts.onCollapseChange || (() => {});
 
   let openState = false;
   let collapsed = false;
@@ -105,14 +110,20 @@ export function createContactAxisUI(opts = {}) {
   function render(model) {
     const m = model || {};
     const lengthM = Number(m.lengthM);
+    const limitKm = (CONTACT_AXIS_MAX_LENGTH_M / 1000).toFixed(0);
     lengthEl.textContent = Number.isFinite(lengthM) && lengthM > 0
-      ? "Длина оси: " + (lengthM / 1000).toFixed(2) + " км"
-      : "Длина оси: —";
+      ? "Длина оси: " + (lengthM / 1000).toFixed(1) + " / " + limitKm + " км"
+      : "Длина оси: — / " + limitKm + " км";
     sidesEl.textContent = m.sidesText || "";
     messages.innerHTML = "";
     for (const err of m.errors || []) {
       const row = el(doc, "div", "axis-msg error", err.reasonRu || err);
       row.setAttribute("data-axis-error", err.code || "");
+      messages.appendChild(row);
+    }
+    if (m.limitMessage) {
+      const row = el(doc, "div", "axis-msg warn", m.limitMessage);
+      row.setAttribute("data-axis-warning", "axis_over_limit");
       messages.appendChild(row);
     }
     for (const w of m.warnings || []) {
@@ -125,7 +136,7 @@ export function createContactAxisUI(opts = {}) {
     confirmMini.disabled = blocked;
   }
 
-  collapseBtn.addEventListener("click", () => { collapsed = true; sync(); });
+  collapseBtn.addEventListener("click", () => { collapsed = true; sync(); onCollapseChange(true); });
   expandBtn.addEventListener("click", () => { collapsed = false; sync(); });
   undoBtn.addEventListener("click", () => onUndo());
   clearBtn.addEventListener("click", () => onClear());
@@ -137,7 +148,7 @@ export function createContactAxisUI(opts = {}) {
   return {
     open(model) { openState = true; collapsed = false; render(model); sync(); },
     update(model) { if (openState) render(model); },
-    collapse() { if (openState) { collapsed = true; sync(); } },
+    collapse() { if (openState) { collapsed = true; sync(); onCollapseChange(true); } },
     expand() { if (openState) { collapsed = false; sync(); } },
     close() { openState = false; collapsed = false; sync(); },
     isOpen: () => openState,

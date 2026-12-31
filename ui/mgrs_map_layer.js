@@ -1,3 +1,4 @@
+import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 // ui/mgrs_map_layer.js — 2D-карта MGRS (Волна 2, @MGRSPHYS):
 // чистый 2D-рендер OpenTopoMap / OSM (Canvas 2D, без 3D), непрерывные координаты MGRS без гексов,
 // плавный pan/zoom (мышь, колесо, тач + pinch), переключаемые слои сетки MGRS и грунтов/проходимости,
@@ -3074,6 +3075,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     drawTacticalUnderUnits();
     drawDeploymentOverlay();
     drawContactAxisOverlay();
+    drawPoligonObjectiveOverlay();
 
     if (layerFlags.units && symbolsLayer && typeof symbolsLayer.renderSymbols === "function") {
       symbolsLayer.renderSymbols(ctx, visibleUnitsOf(lastState), getViewport(), {
@@ -3164,6 +3166,39 @@ export function createMgrsMapLayer(canvas, options = {}) {
     return best ? ll(best) : null;
   }
 
+
+  function poligonSideName(side) {
+    const profiles = (contactAxisOverlay && contactAxisOverlay.sideProfiles)
+      || (lastState && lastState.sideProfiles)
+      || STRUCTURES_DATA.sideProfiles
+      || {};
+    const label = profiles[side] && profiles[side].labelRu;
+    return typeof label === "string" ? label : "";
+  }
+
+  function poligonShortSideName(full) {
+    const m = /\(([^)]+)\)/.exec(full || "");
+    if (!m) return full;
+    const inner = m[1].trim();
+    return inner ? inner.charAt(0).toUpperCase() + inner.slice(1) : full;
+  }
+
+  function contactAxisLabelFits(text, zone, point) {
+    if (!text || !point) return false;
+    const front = Array.isArray(zone.frontLine) ? zone.frontLine : [];
+    const rear = Array.isArray(zone.rearLine) ? zone.rearLine : [];
+    if (front.length < 2 || rear.length < 2) return true;
+    const mid = (line) => line[Math.floor(line.length / 2)];
+    const a = worldToScreen(mid(front).lat, mid(front).lon);
+    const b = worldToScreen(mid(rear).lat, mid(rear).lon);
+    const depthPx = Math.hypot(a.x - b.x, a.y - b.y);
+    ctx.save();
+    ctx.font = "600 11px system-ui, sans-serif";
+    const w = typeof ctx.measureText === "function" ? ctx.measureText(text).width : text.length * 7;
+    ctx.restore();
+    return w + 10 <= depthPx;
+  }
+
   function drawContactAxisOverlay() {
     if (!contactAxisOverlay) return;
     const zones = contactAxisOverlay.zones || {};
@@ -3219,7 +3254,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
       const point = contactAxisStripLabelPoint(zone, corners);
       if (!point) continue;
       const p = worldToScreen(point.lat, point.lon);
-      drawTacticalLabel(side === "zsu" ? "ВСУ" : "РФ", p.x, p.y, colors[side].stroke);
+      const full = poligonSideName(side);
+      const text = contactAxisLabelFits(full, zone, point) ? full : poligonShortSideName(full);
+      if (text) drawTacticalLabel(text, p.x, p.y, colors[side].stroke);
     }
     ctx.restore();
     ctx.restore();
@@ -3295,6 +3332,58 @@ export function createMgrsMapLayer(canvas, options = {}) {
       ctx.lineWidth = 2;
       ctx.strokeStyle = color;
       ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+
+  let poligonObjectiveOverlay = null;
+
+  function drawPoligonObjectiveOverlay() {
+    if (!poligonObjectiveOverlay) return;
+    const ao = poligonObjectiveOverlay.ao;
+    const strongpoints = Array.isArray(poligonObjectiveOverlay.strongpoints) ? poligonObjectiveOverlay.strongpoints : [];
+    ctx.save();
+    if (ao && Array.isArray(ao.polygon) && ao.polygon.length >= 3) {
+      const pts = ao.polygon.map((c) => worldToScreen(c.lat, c.lon));
+      const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+      const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+      let radius = 8;
+      for (const p of pts) radius = Math.max(radius, Math.hypot(p.x - cx, p.y - cy));
+      ctx.save();
+      ctx.beginPath();
+      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+      ctx.closePath();
+      ctx.clip();
+      const grad = ctx.createRadialGradient(cx, cy, radius * 0.15, cx, cy, radius * 1.05);
+      grad.addColorStop(0, "rgba(251, 191, 36, 0.34)");
+      grad.addColorStop(0.62, "rgba(251, 191, 36, 0.16)");
+      grad.addColorStop(1, "rgba(251, 191, 36, 0)");
+      ctx.fillStyle = grad;
+      ctx.shadowColor = "rgba(251, 191, 36, 0.55)";
+      ctx.shadowBlur = 18;
+      ctx.fillRect(cx - radius * 1.4, cy - radius * 1.4, radius * 2.8, radius * 2.8);
+      ctx.restore();
+      const labelAt = ao.centre && Number.isFinite(ao.centre.lat) ? worldToScreen(ao.centre.lat, ao.centre.lon) : { x: cx, y: cy };
+      if (ao.labelRu) drawTacticalLabel(String(ao.labelRu), labelAt.x, labelAt.y, "#fde68a");
+    }
+    for (const sp of strongpoints) {
+      const poly = Array.isArray(sp.polygon) ? sp.polygon : [];
+      if (poly.length < 3) continue;
+      const pts = poly.map((c) => worldToScreen(c.lat, c.lon));
+      ctx.beginPath();
+      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
+      ctx.closePath();
+      ctx.fillStyle = "rgba(147, 197, 253, 0.12)";
+      ctx.fill();
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = "rgba(147, 197, 253, 0.85)";
+      ctx.stroke();
+      if (sp.nameRu) {
+        const c = sp.centre && Number.isFinite(sp.centre.lat) ? sp.centre : poly[0];
+        const scr = worldToScreen(c.lat, c.lon);
+        drawTacticalLabel(String(sp.nameRu), scr.x, scr.y, "#dbeafe");
+      }
     }
     ctx.restore();
   }
@@ -3683,6 +3772,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
       contactAxisOverlay = next && typeof next === "object" ? next : null;
     },
     getContactAxisOverlay() { return contactAxisOverlay; },
+    setPoligonObjectiveOverlay(next) {
+      poligonObjectiveOverlay = next && typeof next === "object" ? next : null;
+    },
+    getPoligonObjectiveOverlay() { return poligonObjectiveOverlay; },
     setDeploymentOverlay(next) {
       deploymentOverlay = next && typeof next === "object" ? next : null;
       render(lastState);

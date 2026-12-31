@@ -2,6 +2,7 @@
 // Подписи сторон, цвета, радиостанции КП и показ итога боя Полигона.
 
 import { resolveSymbolTone } from "../src/nato_symbol_renderer.js";
+import { getVictoryStatusForSide } from "../src/victory.js";
 
 export const POLIGON_MODE = "poligon";
 /** Светло-голубой своих сил (как FRIENDLY_COLOR). */
@@ -93,36 +94,29 @@ function sandboxWinnerSide(v) {
   return null;
 }
 
-/** Текст баннера итога Полигона или null. */
+/** Текст баннера итога Полигона или null. Только финальный результат стороны игрока. */
 export function sandboxVictoryBannerText(state) {
-  const vs = readSandboxVictoryResult(state);
-  if (!vs) return null;
-  const winner = sandboxWinnerSide(vs);
+  if (!state || typeof state !== "object") return null;
+  const side = state.playerSide === "rf" ? "rf" : "zsu";
+  let vs = null;
+  try { vs = getVictoryStatusForSide(state, side); } catch (_) { vs = null; }
+  if (!vs || vs.status !== "finished" || !vs.result) return null;
+  const result = vs.result;
+  const winner = result.winner ?? null;
   let head;
   if (winner === "zsu" || winner === "rf") head = "Победа: " + sideLabelRu(state, winner);
-  else if (winner === "draw" || vs.result === "draw") head = "Ничья";
+  else if (winner === "draw" || winner === null && result.code === "draw") head = "Ничья";
   else head = "Бой завершён";
-  const nested = vs.result && typeof vs.result === "object" ? vs.result : null;
-  const reason = vs.reasonRu || (nested && (nested.reasonRu || nested.labelRu)) || "";
-  let text = head + (reason ? " · " + reason : "");
-  const losses = vs.lossesPct || (nested && nested.lossesPct);
-  if (losses && typeof losses === "object") {
-    text += " (потери: " + sideLabelRu(state, "zsu") + " " + (losses.zsu ?? 0) + "% · " + sideLabelRu(state, "rf") + " " + (losses.rf ?? 0) + "%)";
-  }
-  return text;
+  const reason = result.reasonRu || "";
+  return head + (reason ? " · " + reason : "");
 }
 
 /** HTML-блок итога Полигона для разбора боя; пустая строка, если итога нет. */
 export function sandboxVictoryAarHtml(state, esc = (s) => String(s)) {
-  const vs = readSandboxVictoryResult(state);
-  if (!vs) return "";
-  const rows = (Array.isArray(vs.progress) ? vs.progress : []).map((p) => {
-    const mark = p.met ? "выполнено" : p.failed ? "не выполнено" : "в процессе";
-    return '<div class="tt-aar-kv" data-poligon-progress="' + esc(p.id ?? "") + '"><span>' + esc(sideLabelRu(state, p.side)) + "</span><b>" + esc(mark) + "</b></div>";
-  }).join("");
+  const text = sandboxVictoryBannerText(state);
+  if (!text) return "";
   return '<div class="tt-aar-section" data-aar-section="poligon-result"><h4>Итог «Полигона»</h4>'
-    + '<div class="tt-aar-kv"><span>Результат</span><b>' + esc(sandboxVictoryBannerText(state)) + "</b></div>"
-    + rows + "</div>";
+    + '<div class="tt-aar-kv"><span>Результат</span><b>' + esc(text) + "</b></div></div>";
 }
 
 /**

@@ -204,6 +204,12 @@ function distPointToSegmentM(p, a, b) {
   return Math.hypot(px - qx, py - qy);
 }
 
+
+function lineLengthM(line) {
+  let sum = 0;
+  for (let i = 1; i < line.length; i++) sum += haversineM(line[i - 1], line[i]);
+  return sum;
+}
 function distToPolylineM(p, line) {
   let best = Infinity;
   for (let i = 0; i < line.length - 1; i++) best = Math.min(best, distPointToSegmentM(p, line[i], line[i + 1]));
@@ -219,13 +225,13 @@ async function captureAxisLabels(evalJs) {
     const labels = [], halos = [];
     try {
       proto.fillText = function(text, x, y, ...rest) {
-        if (this.canvas === canvas && (text === 'ВСУ' || text === 'РФ')) {
+        if (this.canvas === canvas && ['ЗСУ (синие)', 'ЗСУ (тёмно-синие)', 'Синие', 'Тёмно-синие', 'ВСУ', 'РФ'].includes(text)) {
           labels.push({ text, x, y, color: this.fillStyle, align: this.textAlign, baseline: this.textBaseline });
         }
         return fill.call(this, text, x, y, ...rest);
       };
       proto.strokeText = function(text, x, y, ...rest) {
-        if (this.canvas === canvas && (text === 'ВСУ' || text === 'РФ')) {
+        if (this.canvas === canvas && ['ЗСУ (синие)', 'ЗСУ (тёмно-синие)', 'Синие', 'Тёмно-синие', 'ВСУ', 'РФ'].includes(text)) {
           halos.push({ text, x, y, color: this.strokeStyle, width: this.lineWidth });
         }
         return stroke.call(this, text, x, y, ...rest);
@@ -250,7 +256,8 @@ function insideAxisPolygon(p, polygon) {
 
 async function checkAxisLabels(evalJs, zsuOnLeft) {
   const data = await captureAxisLabels(evalJs);
-  assert.deepEqual(data.labels.map((l) => l.text).sort(), ['ВСУ', 'РФ'].sort(), 'подписи обеих полос: ' + JSON.stringify(data.labels));
+  assert.equal(data.labels.length, 2, 'подписи обеих полос: ' + JSON.stringify(data.labels));
+  for (const bad of ['ВСУ', 'РФ']) assert(!data.labels.some((l) => l.text === bad), 'нет подписи ' + bad);
   const projected = await evalJs(`(() => {
     const app = window.__MGRS_APP__;
     const o = app.contactAxis.getOverlay();
@@ -258,23 +265,23 @@ async function checkAxisLabels(evalJs, zsuOnLeft) {
     return { zsu: o.zones.zsu.polygon.map(project), rf: o.zones.rf.polygon.map(project), axis: o.points.map(project) };
   })()`);
   const result = {};
-  for (const [side, text, color] of [
-    ['zsu', 'ВСУ', 'rgba(147, 197, 253, 0.9)'],
-    ['rf', 'РФ', 'rgba(96, 165, 250, 0.95)'],
+  for (const [side, texts, color] of [
+    ['zsu', ['ЗСУ (синие)', 'Синие'], 'rgba(147, 197, 253, 0.9)'],
+    ['rf', ['ЗСУ (тёмно-синие)', 'Тёмно-синие'], 'rgba(96, 165, 250, 0.95)'],
   ]) {
-    const label = data.labels.find((l) => l.text === text);
-    assert(label, 'есть подпись ' + text);
-    assert.equal(label.color, color, 'цвет подписи ' + text);
+    const label = data.labels.find((l) => texts.includes(l.text));
+    assert(label, 'есть подпись ' + texts.join('/'));
+    assert.equal(label.color, color, 'цвет подписи ' + texts[0]);
     assert.equal(label.align, 'center');
     assert.equal(label.baseline, 'middle');
-    assert(insideAxisPolygon(label, projected[side]), 'подпись ' + text + ' внутри своей полосы: ' + JSON.stringify(label));
-    const halo = data.halos.find((h) => h.text === text && h.x === label.x && h.y === label.y);
-    assert(halo && halo.width >= 3 && halo.color === 'rgba(2, 6, 23, 0.85)', 'обводка подписи ' + text);
+    assert(insideAxisPolygon(label, projected[side]), 'подпись ' + texts[0] + ' внутри своей полосы: ' + JSON.stringify(label));
+    const halo = data.halos.find((h) => texts.includes(h.text) && h.x === label.x && h.y === label.y);
+    assert(halo && halo.width >= 3 && halo.color === 'rgba(2, 6, 23, 0.85)', 'обводка подписи ' + texts[0]);
     const a = projected.axis[0], b = projected.axis[projected.axis.length - 1];
     // Экранная ось Y направлена вниз: слева от направления движения cross < 0.
     const cross = (b.x - a.x) * (label.y - a.y) - (b.y - a.y) * (label.x - a.x);
     const expectLeft = side === 'zsu' ? zsuOnLeft : !zsuOnLeft;
-    assert(expectLeft ? cross < 0 : cross > 0, 'подпись ' + text + ' на нужной стороне оси: ' + cross);
+    assert(expectLeft ? cross < 0 : cross > 0, 'подпись ' + texts[0] + ' на нужной стороне оси: ' + cross);
     result[side] = label;
   }
   return result;
@@ -326,9 +333,9 @@ await test("2. 390×844: касания рисуют ось, drag не став�
       const panel = document.getElementById('ttContactAxisPanel').getBoundingClientRect();
       const mk = (x, y) => ({ x, y, hit: (document.elementFromPoint(x, y) || {}).id || '' });
       return {
-        a: mk(70, 150),
-        b: mk(190, 250),
-        c: mk(310, 360),
+        a: mk(100, 160),
+        b: mk(185, 225),
+        c: mk(250, 275),
         panelTop: panel.top,
         center: { lat: cLat, lon: cLon },
       };
@@ -372,6 +379,8 @@ await test("2. 390×844: касания рисуют ось, drag не став�
     assert.equal(drawn.confirmDisabled, false, "подтверждение доступно для корректной оси");
 
     await checkAxisLabels(evalJs, true);
+    await evalJs("document.querySelector('[data-axis=collapse]')?.click()");
+    await sleep(250);
     const shot = await send("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(SHOTS_DIR, "axis-390x844.png"), Buffer.from(shot.data, "base64"));
 
@@ -435,7 +444,7 @@ await test("3. Подтверждение: зона развёртывания �
     const targets = await evalJs(`(() => {
       const app = window.__MGRS_APP__;
       const vp = app.mapLayer.getViewport();
-      return [{ x: 80, y: 140 }, { x: 195, y: 240 }, { x: 300, y: 350 }];
+      return [{ x: 110, y: 170 }, { x: 175, y: 220 }, { x: 245, y: 275 }];
     })()`);
     for (const t of targets) await tap(send, t.x, t.y);
     const before = await evalJs(`(() => {
@@ -492,6 +501,14 @@ await test("3. Подтверждение: зона развёртывания �
     const mid = front[Math.floor(front.length / 2)];
     const dist = distToPolylineM(mid, axis);
     assert(Math.abs(dist - 3000) < 450, "фронт зоны примерно в 3 км от оси: " + Math.round(dist) + " м");
+    assert(Array.isArray(dep.zone.rearLine) && dep.zone.rearLine.length >= 2, "у зоны есть rearLine");
+    const rearMid = dep.zone.rearLine[Math.floor(dep.zone.rearLine.length / 2)];
+    const rearDist = distToPolylineM(rearMid, axis);
+    const depth = rearDist - dist;
+    assert(Math.abs(depth - 15000) < 1800, "глубина зоны примерно 15 км: " + Math.round(depth) + " м");
+    const frontLen = lineLengthM(dep.zone.frontLine);
+    const rearLen = lineLengthM(dep.zone.rearLine);
+    assert(Math.abs(rearLen / frontLen - 2) < 0.35, "тыльная база примерно вдвое длиннее переднего края: " + (rearLen / frontLen).toFixed(2));
 
     // Сторона: после обмена ЗСУ справа от направления P0→Pn, то есть bearing+90.
     const a = axis[0];
@@ -532,6 +549,10 @@ await test("4. Поток по умолчанию без рисования от
         panel: panel && !panel.hidden,
         corners: view?.zone?.corners?.length || 0,
         frontDepthM: view?.zone?.frontDepthM,
+        rearDepthM: view?.zone?.rearDepthM,
+        frontLine: view?.zone?.frontLine || [],
+        rearLine: view?.zone?.rearLine || [],
+        zoom: app.mapLayer.getViewport().zoom,
       };
     })()`);
     assert.equal(info.deployment, true, "развёртывание открыто по умолчанию");
@@ -539,6 +560,42 @@ await test("4. Поток по умолчанию без рисования от
     assert.equal(info.panel, true, "панель развёртывания видна");
     assert(info.corners >= 4, "зона развёртывания построена");
     assert.equal(info.frontDepthM, 3000, "фронт зоны по умолчанию в 3 км");
+    assert.equal(info.rearDepthM - info.frontDepthM, 15000, "глубина зоны по умолчанию 15 км: " + (info.rearDepthM - info.frontDepthM));
+    const defFront = lineLengthM(info.frontLine);
+    const defRear = lineLengthM(info.rearLine);
+    assert(Math.abs(defFront - 5000) < 400, "передний край оси по умолчанию около 5 км: " + Math.round(defFront));
+    assert(Math.abs(defRear - 10000) < 800, "тыльная база по умолчанию около 10 км: " + Math.round(defRear));
+    assert(info.zoom < 14, "масштаб развёртывания остаётся ниже порога агрегации: " + info.zoom);
+    assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
+  } finally {
+    await page.close();
+  }
+});
+
+
+await test("5. Касание, удлиняющее ось больше 10 км, не добавляет точку и показывает предупреждение", async () => {
+  const page = await openPage(390, 844);
+  const { send, evalJs } = page;
+  try {
+    await launchPoligon(evalJs);
+    await evalJs("window.__MGRS_APP__.mapLayer.setZoom(11)");
+    await sleep(250);
+    await tap(send, 40, 120);
+    const before = await evalJs("window.__MGRS_APP__.contactAxis.getPoints().length");
+    assert.equal(before, 1, "первая точка поставлена");
+    await tap(send, 340, 400);
+    const after = await evalJs(`(() => {
+      const warn = document.querySelector('[data-axis-warning="axis_over_limit"]');
+      return {
+        n: window.__MGRS_APP__.contactAxis.getPoints().length,
+        text: warn ? warn.textContent : '',
+        color: warn ? getComputedStyle(warn).color : '',
+        lengthText: document.querySelector('[data-axis="length"]')?.textContent || '',
+      };
+    })()`);
+    assert.equal(after.n, before, "точка за пределом 10 км не добавлена");
+    assert.equal(after.text, "Линия фронта длиннее 10 км", "показано предупреждение о пределе: " + after.text);
+    assert(after.lengthText.includes("/ 10 км"), "длина показана относительно предела: " + after.lengthText);
     assert.equal(page.pageErrors.length, 0, "ошибки страницы: " + page.pageErrors.join(" | "));
   } finally {
     await page.close();
