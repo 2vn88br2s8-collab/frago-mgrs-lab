@@ -216,7 +216,7 @@ await test("1. Запрос рельефа и дорог строго по bbox 
     demProviderVersion: "1.2",
   });
 
-  assert.equal(calls.length, 2, "ровно 1 запрос рельефа + 1 POST дорог");
+  assert.equal(calls.length, 5, "1 запрос рельефа + 1 POST дорог + растр покрова + полигоны областей (запасной источник) + растр почв");
   assert.equal(loaded.relief.source, "online_network");
   assert.equal(loaded.relief.providerId, "fabdem");
   assert.equal(loaded.relief.providerVersion, "1.2");
@@ -292,11 +292,12 @@ await test("3. Загрузка и восстановление ничего н�
   const second = await BT.loadBattleTerrain(req, { fetchImpl: mockFetch, demEndpoint: "https://dem.mock/crop" });
   const restored = await BT.restoreBattleTerrain(saved, { fetchImpl: mockFetch });
   BT.createBattleTerrainEnv(restored.loaded).elevationAt({ lat: 48.22, lon: 37.33 });
-  assert.equal(netCalls, 6, "каждая загрузка и каждое восстановление заново запрашивают оба слоя");
+  assert.equal(netCalls, 15, "каждая загрузка и каждое восстановление заново запрашивают все слои (рельеф, дороги, покров, области, почвы)");
   assert.equal(first.relief.source, "online_network");
   assert.equal(second.relief.source, "online_network");
   assert.equal(restored.loaded.roads.source, "online_network");
-  assert.deepEqual(restored.mismatch, {});
+  // Мок не отдаёт растр почв: слой почв откатывается на встроенную карту.
+  assert.deepEqual(restored.mismatch, restored.loaded.soil.source === "online_network" ? {} : { soil: true });
   assert.deepEqual(storageAccess.slice(before), [], "хранилище браузера не должно открываться или записываться");
 });
 
@@ -352,8 +353,9 @@ await test("5. Восстановление по параметрам запро
     const restored = await BT.restoreBattleTerrain(JSON.parse(json), {
       fetchImpl: async () => makeStreamResponse([JSON.stringify(makeOverpassPayload(BBOX_MAIN))]),
     });
-    assert.deepEqual(restored.mismatch, {});
-    assert.deepEqual(restored.fallback, {});
+    // Мок отдаёт JSON вместо растра почв: слой почв откатывается на встроенную карту при загрузке и при восстановлении.
+    assert.deepEqual(restored.mismatch, { soil: true });
+    assert.deepEqual(restored.fallback, { soil: true });
     const reloaded = restored.loaded;
 
     const envA = BT.createBattleTerrainEnv(loaded);
@@ -777,7 +779,7 @@ await test("12. Сериализуется только запрос: без с�
   assert.deepEqual(saved.provider, { id: "terrarium", version: "z10-v1" });
   assert.equal(saved.zoom, 10);
   assert.deepEqual(saved.roads, { classes: req.roads.highways, tags: req.roads.tags });
-  assert.deepEqual(saved.sources, { relief: "online_network", roads: "online_network" });
+  assert.deepEqual(saved.sources, { relief: "online_network", roads: "online_network", areas: "online_network", soil: "local_theater_soil" });
   assert.match(saved.reliefHash, /^fnv1a-[0-9a-f]{16}$/);
   assert.match(saved.roadsHash, /^fnv1a-[0-9a-f]{16}$/);
 
@@ -785,7 +787,7 @@ await test("12. Сериализуется только запрос: без с�
   const walk = (v, path) => {
     if (!v || typeof v !== "object") return;
     if (Array.isArray(v)) {
-      assert.ok(["$.roads.classes", "$.roads.tags"].includes(path), "лишний массив в сохранённом запросе: " + path);
+      assert.ok(["$.roads.classes", "$.roads.tags"].includes(path) || path.startsWith("$.areas.fallbackClasses."), "лишний массив в сохранённом запросе: " + path);
       assert.ok(v.every((x) => typeof x === "string"));
       return;
     }
@@ -802,20 +804,21 @@ await test("12. Сериализуется только запрос: без с�
   assert.equal(firstCalls.filter((c) => c.url.includes("/terrarium/10/")).length, BT.planTerrariumTiles(req).tiles.length);
   assert.deepEqual(restoreCalls, firstCalls, "восстановление должно повторить URL, метод, заголовки и тело");
   assert.ok(restoreCalls.every((c) => c.cache === "no-store"));
-  assert.deepEqual(restored.mismatch, {});
-  assert.deepEqual(restored.fallback, {});
-  assert.equal(restored.warningRu, null);
+  // Мок отдаёт PNG/JSON вместо растра почв: слой почв откатывается на встроенную карту.
+  assert.deepEqual(restored.mismatch, { soil: true });
+  assert.deepEqual(restored.fallback, { soil: true });
+  assert.equal(restored.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
   assert.deepEqual([...restored.loaded.relief.grid.elevations], [...loaded.relief.grid.elevations]);
   assert.deepEqual(restored.loaded.roads.roadSegments, loaded.roads.roadSegments);
 
   const reliefChanged = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { relief: true }) });
-  assert.deepEqual(reliefChanged.mismatch, { relief: true });
-  assert.deepEqual(reliefChanged.fallback, {});
+  assert.deepEqual(reliefChanged.mismatch, { relief: true, soil: true });
+  assert.deepEqual(reliefChanged.fallback, { soil: true });
   assert.equal(reliefChanged.warningRu, "Рельеф/дороги изменились с момента сохранения — результат повтора может отличаться");
 
   const roadsChanged = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { roads: true }) });
-  assert.deepEqual(roadsChanged.mismatch, { roads: true });
-  assert.deepEqual(roadsChanged.fallback, {});
+  assert.deepEqual(roadsChanged.mismatch, { roads: true, soil: true });
+  assert.deepEqual(roadsChanged.fallback, { soil: true });
   assert.equal(roadsChanged.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
 
   let offlineCalls = 0;
@@ -827,20 +830,20 @@ await test("12. Сериализуется только запрос: без с�
   assert.equal(offline.loaded.relief.source, "local_terrain_dem");
   assert.equal(offline.loaded.roads.source, "empty_roads");
   assert.deepEqual(offline.loaded.roads.roadSegments, []);
-  assert.deepEqual(offline.fallback, { relief: true, roads: true });
-  assert.deepEqual(offline.mismatch, { relief: true, roads: true });
+  assert.deepEqual(offline.fallback, { relief: true, roads: true, areas: true, soil: true });
+  assert.deepEqual(offline.mismatch, { relief: true, roads: true, areas: true, soil: true, surfaces: true });
   assert.equal(offline.warningRu, BT.BATTLE_TERRAIN_CHANGED_WARNING_RU);
   assert.equal(offline.fallbackLabelRu, TP.BATTLE_TERRAIN_FALLBACK_LABEL_RU);
   assert.equal(TP.restoreBattleTerrain, BT.restoreBattleTerrain);
   assert.equal(TP.serializeBattleTerrainRequest, BT.serializeBattleTerrainRequest);
 
   const tileFailed = await BT.restoreBattleTerrain(saved, { fetchImpl: record([], { failRelief: true }) });
-  assert.deepEqual(tileFailed.fallback, { relief: true });
-  assert.deepEqual(tileFailed.mismatch, { relief: true });
+  assert.deepEqual(tileFailed.fallback, { relief: true, soil: true });
+  assert.deepEqual(tileFailed.mismatch, { relief: true, soil: true });
   assert.equal(tileFailed.loaded.roads.source, "online_network");
 
   const offlineSaved = BT.serializeBattleTerrainRequest(offline.loaded);
-  assert.deepEqual(offlineSaved.sources, { relief: "local_terrain_dem", roads: "empty_roads" });
+  assert.deepEqual(offlineSaved.sources, { relief: "local_terrain_dem", roads: "empty_roads", areas: "empty_areas", soil: "local_theater_soil" });
   assert.deepEqual(offlineSaved.provider, { id: "terrarium", version: "z10-v1" });
   const onlineAgainCalls = [];
   await BT.restoreBattleTerrain(offlineSaved, { fetchImpl: record(onlineAgainCalls) });

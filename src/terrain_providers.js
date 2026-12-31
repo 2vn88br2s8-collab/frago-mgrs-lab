@@ -915,4 +915,17 @@ export {
   BATTLE_TERRAIN_FALLBACK_LABEL_RU,
   serializeBattleTerrainRequest,
   restoreBattleTerrain,
+  setAreaFetcher,
+  setLandCoverFetcher,
+  setSoilFetcher,
+  buildOverpassBattleQuery,
+  BATTLE_AREAS_LABELS_RU,
 } from "./battle_terrain_online.js";
+export {
+  mapRoadSurfaceClass,
+  buildAreaZonesFromOsm,
+  coverGridToZones,
+  decodeClassTiff,
+  buildLandCoverCropUrl,
+  buildSoilCropUrl,
+} from "./battle_terrain_areas.js";
