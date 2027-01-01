@@ -74,7 +74,17 @@ export function mountHudNext(app) {
   let destroyed = false;
   const pendingTimers = new Set();
   const mobileViewport = window.matchMedia("(max-width: 979px)");
-  const onViewportChange = () => render();
+  const onViewportChange = () => {
+    if (mobileViewport.matches) {
+      const workspace = root.querySelector("#hnWorkspace");
+      const focusWasInWorkspace = workspace?.contains(document.activeElement);
+      panelOpen = false;
+      render();
+      if (focusWasInWorkspace) root.querySelector('[data-hn="toggle-panel"]')?.focus();
+      return;
+    }
+    render();
+  };
   const schedule = (fn, delay) => {
     const id = window.setTimeout(() => {
       pendingTimers.delete(id);
