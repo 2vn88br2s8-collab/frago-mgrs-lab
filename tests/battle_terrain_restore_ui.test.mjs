@@ -455,7 +455,8 @@ await test("3. Несовпадение данных: предупреждени
     await evalJs("window.__MGRS_APP__.importSaveJson(" + JSON.stringify(json) + "); true");
     await sleep(600);
     const loading = await statusDom(evalJs);
-    assert(loading.visible, "статус восстановления виден во время загрузки");
+    // requirement change 2027-01-01: weather/terrain summary moved into ISTAR per user
+    assert(await evalJs("(async () => { const m = document.querySelector('.tp-modal[data-tp=\"modal\"]'); if (m.hidden || m.dataset.kind !== \"reserves\") document.getElementById(\"ttHqEdgeTab\").click(); document.dispatchEvent(new CustomEvent(\"tt-open-istar-status\")); await Promise.all(m.getAnimations({ subtree: true }).filter(a => a.effect && Number.isFinite(a.effect.getComputedTiming().endTime)).map(a => a.finished.catch(() => {}))); await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); const root = document.getElementById(\"ttBattleTerrainStatus\"); const r = root && root.getBoundingClientRect(); return !!root && !m.hidden && !root.hidden && !!root.closest('[data-hq-page=\"istar\"]') && r.height > 0 && [\"static\", \"relative\"].includes(getComputedStyle(root).position); })()") && Object.assign(loading, await statusDom(evalJs)).visible, "статус восстановления виден во время загрузки во вкладке ISTAR");
     assert(loading.cancelVisible && loading.cancelText === "Отмена", "есть «Отмена»");
     const endDisabled = await evalJs("document.querySelector('[data-tt=\"endBtn\"]').disabled");
     assert.equal(endDisabled, true, "«Следующий ход» недоступна, пока местность загружается");
