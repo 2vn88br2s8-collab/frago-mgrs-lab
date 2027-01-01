@@ -408,6 +408,23 @@ export function isWaterSwimmableForProfile(waterSeg, profileId) {
   return true;
 }
 
+// Дополняет точку {lat, lon} координатами UTM её собственной зоны и полушария.
+export function withUtmZone(p) {
+  if (!p || !Number.isFinite(p.lat) || !Number.isFinite(p.lon)) return p;
+  const u = latLonToUtm(p.lat, p.lon);
+  return {
+    ...p,
+    eastingM: r2(u.eastingM),
+    northingM: r2(u.northingM),
+    zone: u.zone,
+    hemisphere: u.hemisphere ?? (p.lat >= 0 ? "N" : "S"),
+  };
+}
+
+function withUtmZoneList(list) {
+  return Array.isArray(list) ? list.map((p) => withUtmZone(p)) : list;
+}
+
 function buildWaterSegmentRecord({ id, kind, geometryType, points, polygon, tags = {}, frame, elevationAt, soilAt, widthFromRasterM = null }) {
   const defs = WATER_LIMITS.waterwayDefaults?.[kind] ?? WATER_LIMITS.waterwayDefaults.river;
   const geomPts = geometryType === "polygon" ? polygon : points;
@@ -495,7 +512,7 @@ function buildWaterSegmentRecord({ id, kind, geometryType, points, polygon, tags
     id,
     kind,
     geometryType,
-    ...(geometryType === "polygon" ? { polygon } : { points }),
+    ...(geometryType === "polygon" ? { polygon: withUtmZoneList(polygon) } : { points: withUtmZoneList(points) }),
     bbox: bboxOfPoints(geomPts),
     widthM,
     depthClass,
@@ -584,7 +601,7 @@ export function parseOsmWaterFeatures(payload, request, opts = {}) {
           fords.push({
             id: "osm_ford_node_" + String(el.id ?? fords.length),
             type: "ford",
-            position: { lat: r6(el.lat), lon: r6(el.lon) },
+            position: withUtmZone({ lat: r6(el.lat), lon: r6(el.lon) }),
             widthM: r1(widthM),
             depthM: r2(depthM),
             depthSource,
@@ -601,7 +618,7 @@ export function parseOsmWaterFeatures(payload, request, opts = {}) {
           fords.push({
             id: "osm_ford_way_" + String(el.id ?? fords.length) + (clipped.length > 1 ? "_" + pi : ""),
             type: "ford",
-            polyline: clipped[pi],
+            polyline: withUtmZoneList(clipped[pi]),
             widthM: r1(widthM),
             depthM: r2(depthM),
             depthSource,
@@ -721,7 +738,7 @@ export function extractRoadBridgeCrossings(payload, roadSegments) {
       crossings.push({
         id: "bridge_" + (info?.id !== null && info?.id !== undefined ? String(info.id) + "_" : "") + si,
         type: "bridge",
-        polyline: pts,
+        polyline: withUtmZoneList(pts),
         widthM: Number(seg.widthM) > 0 ? Number(seg.widthM) : 7,
         highway: seg.highway ?? null,
         surface: seg.surface ?? "asphalt",
@@ -739,7 +756,7 @@ export function extractRoadBridgeCrossings(payload, roadSegments) {
       crossings.push({
         id: "road_ford_" + (info?.id !== null && info?.id !== undefined ? String(info.id) + "_" : "") + si,
         type: "ford",
-        polyline: pts,
+        polyline: withUtmZoneList(pts),
         widthM: Number(seg.widthM) > 0 ? Number(seg.widthM) : 6,
         highway: seg.highway ?? null,
         surface: seg.surface ?? "dirt_road",
@@ -871,9 +888,9 @@ export function normalizeCrossingSpec(spec) {
   return Object.freeze({
     id,
     type,
-    ...(hasPos ? { position: spec.position } : {}),
-    ...(hasLine ? { polyline: spec.polyline } : {}),
-    ...(hasPoly ? { polygon: spec.polygon } : {}),
+    ...(hasPos ? { position: withUtmZone(spec.position) } : {}),
+    ...(hasLine ? { polyline: withUtmZoneList(spec.polyline) } : {}),
+    ...(hasPoly ? { polygon: withUtmZoneList(spec.polygon) } : {}),
     allowedClasses: Object.freeze(allowedClasses),
     throughput,
     waitTimeS,

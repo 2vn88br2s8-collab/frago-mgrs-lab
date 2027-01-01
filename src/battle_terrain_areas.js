@@ -61,7 +61,6 @@ export const BATTLE_AREAS_LABELS_RU = Object.freeze({
   }),
 });
 
-const ZONE36 = 36;
 const r2 = (v) => Math.round(v * 100) / 100;
 const r6 = (v) => Math.round(v * 1e6) / 1e6;
 const fmt6 = (v) => Number(v).toFixed(6);
@@ -429,12 +428,15 @@ function stitchRings(members) {
   return rings;
 }
 
+// Зона и полушарие берутся из самой точки (без принудительной зоны), поэтому координаты
+// корректны в любой зоне UTM и в обоих полушариях.
 function zonePoint(lat, lon) {
-  const u = latLonToUtm(lat, lon, { zone: ZONE36 });
-  const d = describePosition({ zone: ZONE36, hemisphere: "N", eastingM: u.eastingM, northingM: u.northingM });
+  const u = latLonToUtm(lat, lon);
+  const hemisphere = u.hemisphere ?? (lat >= 0 ? "N" : "S");
+  const d = describePosition({ zone: u.zone, hemisphere, eastingM: u.eastingM, northingM: u.northingM });
   return {
     eastingM: r2(u.eastingM), northingM: r2(u.northingM), easting: r2(u.eastingM), northing: r2(u.northingM),
-    zone: ZONE36, hemisphere: "N", mgrs: d.mgrs, lat: r6(lat), lon: r6(lon),
+    zone: u.zone, hemisphere, mgrs: d.mgrs, lat: r6(lat), lon: r6(lon),
   };
 }
 

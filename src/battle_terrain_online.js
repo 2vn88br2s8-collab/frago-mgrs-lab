@@ -14,6 +14,8 @@ import { clearLosCache } from "./physical_los.js";
 import { setBattleElevationFrame } from "./pathfinding_relief_grid.js";
 import * as AREAS from "./battle_terrain_areas.js";
 import * as WATER from "./battle_terrain_water.js";
+// Сетка, в которой terrain_dem (toAoGrid) сравнивает точки с полигонами зон.
+const TERRAIN_DEM_GRID_ZONE = 36;
 import {
   TERRARIUM_PROVIDER_ID,
   chooseTerrariumZoom,
@@ -1774,6 +1776,14 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     return g ? g.surface : null;
   }
 
+  // Полигоны для terrain_dem (coverAt, LOS по env.obstacles) в его сетке UTM зоны 36.
+  const toDemGridPolygon = (poly) => (Array.isArray(poly) ? poly.map((q) => {
+    if (typeof q.lat === "number" && typeof q.lon === "number" && q.zone !== TERRAIN_DEM_GRID_ZONE) {
+      const g = latLonToUtm(q.lat, q.lon, { zone: TERRAIN_DEM_GRID_ZONE });
+      return { ...q, eastingM: g.eastingM, northingM: g.northingM, easting: g.eastingM, northing: g.northingM, zone: TERRAIN_DEM_GRID_ZONE };
+    }
+    return q;
+  }) : poly);
   const env = {
     elevationAt,
     terrain: { elevationAt },
@@ -1805,8 +1815,8 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     wetlands,
     coverAreas: [...forests].map((z) => ({ id: z.id, polygon: z.polygon, cover: "forest" })),
     obstacles: [
-      ...buildings.map((z) => ({ id: z.id, type: "urban", polygon: z.polygon, heightM: z.heightM ?? 8 })),
-      ...forests.map((z) => ({ id: z.id, type: "forest", polygon: z.polygon, heightM: z.heightM ?? 15, density: z.density ?? 1 })),
+      ...buildings.map((z) => ({ id: z.id, type: "urban", polygon: toDemGridPolygon(z.polygon), heightM: z.heightM ?? 8 })),
+      ...forests.map((z) => ({ id: z.id, type: "forest", polygon: toDemGridPolygon(z.polygon), heightM: z.heightM ?? 15, density: z.density ?? 1 })),
     ],
     invalidateLosCache,
     getDemCacheId: () => demCacheId,
@@ -1822,7 +1832,15 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   }
   if (areaZones.length) {
     const internal = areaZones.map((z) => {
-      const poly = z.polygon ? z.polygon.map((q) => ({ e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing })) : null;
+      // terrain_dem.coverAt/toAoGrid работают в сетке UTM зоны 36, поэтому внутренние полигоны
+      // переводятся в эту сетку по lat/lon (для зон вне 36 собственные eastingM/northingM отличаются).
+      const poly = z.polygon ? z.polygon.map((q) => {
+        if (typeof q.lat === "number" && typeof q.lon === "number") {
+          const g = latLonToUtm(q.lat, q.lon, { zone: TERRAIN_DEM_GRID_ZONE });
+          return { e: g.eastingM, n: g.northingM };
+        }
+        return { e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing };
+      }) : null;
       let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
       for (const q of poly ?? []) {
         if (q.e < minE) minE = q.e; if (q.e > maxE) maxE = q.e;
