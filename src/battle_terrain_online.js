@@ -1376,6 +1376,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   const areaZones = [...(useLocal ? AREAS.hostomelLocalAreaZones(HOSTOMEL_TERRAIN_ZONES) : []), ...onlineZones].map((z) => ({ ...z }));
   const forests = areaZones.filter((z) => z.kind === "forest" || z.kind === "treeline");
   const buildings = areaZones.filter((z) => z.kind === "building");
+  const wetlands = areaZones.filter((z) => z.kind === "wetland" || z.kind === "swamp");
 
   // ---------- единая поячеечная выборка: покров + почва ----------
   const coverGrid = areasLoaded?.coverGrid ?? null;
@@ -1453,9 +1454,13 @@ export function createBattleTerrainEnv(loaded, options = {}) {
 
   // Пространственный индекс полигонов при отсутствии растра coverGrid (Overpass-откат).
   const zoneGridN = 64;
-  const zoneBuckets = !coverGrid && (buildings.length || forests.length) ? new Array(zoneGridN * zoneGridN) : null;
+  const zoneBuckets = !coverGrid && (buildings.length || forests.length || wetlands.length) ? new Array(zoneGridN * zoneGridN) : null;
   if (zoneBuckets) {
-    const ordered = [...buildings.map((z) => ({ kind: "building", z })), ...forests.map((z) => ({ kind: "forest", z }))];
+    const ordered = [
+      ...wetlands.map((z) => ({ kind: "wetland", z })),
+      ...buildings.map((z) => ({ kind: "building", z })),
+      ...forests.map((z) => ({ kind: "forest", z })),
+    ];
     for (let zi = 0; zi < ordered.length; zi++) {
       const poly = ordered[zi].z.polygon;
       if (!poly || poly.length < 3) continue;
@@ -1480,10 +1485,11 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     }
   }
 
-  /** Класс земного покрова в точке: forest | building | open. */
+  /** Класс земного покрова в точке: wetland | forest | building | open. */
   function landCoverAt(lat, lon) {
     if (coverGrid && inBbox(coverGrid.bbox, lat, lon)) {
       const v = coverGrid.values[cellIndex(coverGrid, lat, lon)];
+      if (AREAS.isWetlandClass(v)) return "wetland";
       if (AREAS.isForestClass(v)) return "forest";
       if (AREAS.isBuiltupClass(v)) return "building";
       return "open";
@@ -1498,6 +1504,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
       }
       return "open";
     }
+    for (const z of wetlands) if (pointInZone(lat, lon, z)) return "wetland";
     for (const z of buildings) if (pointInZone(lat, lon, z)) return "building";
     for (const z of forests) if (pointInZone(lat, lon, z)) return "forest";
     return "open";
@@ -1530,6 +1537,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   const LANDCOVER_SPEED = Object.freeze({
     forest: { infantry: 0.65, wheeled: 0.24, tracked: 0.41 },
     building: { infantry: 0.74, wheeled: 0.8, tracked: 0.65 },
+    wetland: { infantry: 0.35, wheeled: 0.1, tracked: 0.24 }, // допущение: болото резко снижает скорость колёсной техники
   });
 
   /**
@@ -1565,7 +1573,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
         trafficability[season][k] = Math.round(base * (mult ? mult[k] : 1) * 1000) / 1000;
       }
     }
-    const surface = roadSurface ?? (landCover === "forest" ? "forest" : landCover === "building" ? "urban_light" : "open_field");
+    const surface = roadSurface ?? (landCover === "wetland" ? "wetland" : landCover === "forest" ? "forest" : landCover === "building" ? "urban_light" : "open_field");
     return { lat, lon, landCover, surface, roadSurface, soilClass: soil.soilClass, soilSource, trafficability };
   }
 
@@ -1609,6 +1617,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     zones: areaZones,
     forests,
     buildings,
+    wetlands,
     coverAreas: [...forests].map((z) => ({ id: z.id, polygon: z.polygon, cover: "forest" })),
     obstacles: [
       ...buildings.map((z) => ({ id: z.id, type: "urban", polygon: z.polygon, heightM: z.heightM ?? 8 })),
@@ -1618,7 +1627,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     getDemCacheId: () => demCacheId,
   };
   env.coverZones = env.coverAreas;
-  env.scene = { buildings, forests };
+  env.scene = { buildings, forests, wetlands };
   env.groundLookup = groundLookup;
   // Почвы/покров подключаются к стоимости движения только если есть данные слоя;
   // без них env не задаёт soilAt/surfaceAt и поведение прежнее.

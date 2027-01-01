@@ -1176,7 +1176,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
       if (routeResult.preferCover) extra.push("укрытие " + Math.round((routeResult.coverFraction || 0) * 100) + "%");
       const used = (routeResult.usedCrossings || []).map((c) => c.id);
       if (used.length) extra.push("переправы: " + used.join(", "));
+      if (routeResult.routeModeLabel) extra.unshift(routeResult.routeModeLabel);
       if (extra.length) lines.push(extra.join(" · "));
+      if (routeResult.breakdownRu) lines.push(routeResult.breakdownRu);
     }
     return lines;
   }
@@ -1683,6 +1685,45 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
   }
 
+  function styledSegmentsOfRoute() {
+    const cands = [
+      routeResult && routeResult.styledSegments,
+      routeResult && routeResult.segments,
+      routeTurnContext && routeTurnContext.route && routeTurnContext.route.styledSegments,
+      routeTurnContext && routeTurnContext.route && routeTurnContext.route.segments,
+    ];
+    for (const c of cands) {
+      if (Array.isArray(c) && c.length > 0 && c[0] && c[0].style && Array.isArray(c[0].points)) return c;
+    }
+    return null;
+  }
+
+  function drawStyledRouteSegments(segments, fallbackColor) {
+    for (const seg of segments) {
+      if (!seg || !Array.isArray(seg.points) || seg.points.length < 2) continue;
+      const pts = seg.points.map((p) => worldToScreen(p.lat, p.lon));
+      const st = seg.style || {};
+      const dash = Array.isArray(st.lineDash) ? st.lineDash : (st.dashed ? [8, 5] : []);
+      const lw = Number(st.lineWidth) > 0 ? Number(st.lineWidth) : 2.8;
+      ctx.lineJoin = "round";
+      ctx.lineCap = dash.length > 0 ? "butt" : "round";
+      if ("lineDashOffset" in ctx) ctx.lineDashOffset = 0;
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
+      ctx.lineWidth = lw + 2.6;
+      ctx.beginPath();
+      pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+      ctx.stroke();
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = st.color || fallbackColor;
+      ctx.lineWidth = lw;
+      ctx.beginPath();
+      pts.forEach((s, i) => { if (i === 0) ctx.moveTo(s.x, s.y); else ctx.lineTo(s.x, s.y); });
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+  }
+
   function drawRoute() {
     if (!layerFlags.routes) return;
     if (routeRequest) drawSceneObstacles(routeRequest);
@@ -1724,9 +1765,33 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const turnSplit = pts.length >= 2 ? computeRouteTurnSplit() : null;
     const queuedSplit = hasQueue ? computeQueuedRouteSplit() : null;
     const splitDrawn = !!(turnSplit && (turnSplit.totalTurns > 1 || (queuedSplit && queuedSplit.turns.length > 0)));
+    const styledSegs = styledSegmentsOfRoute();
     ctx.save();
-    if (splitDrawn) {
-      drawRouteTurnSplits(turnSplit, sideColor, !!(queuedSplit && queuedSplit.turns.length > 0));
+    if (styledSegs && !splitDrawn) {
+      drawStyledRouteSegments(styledSegs, sideColor);
+      if (pts.length >= 2) drawTurnArrows(activeRoute, sideColor, false, !(queuedSplit && queuedSplit.turns.length > 0));
+    } else if (splitDrawn) {
+      if (styledSegs) {
+        drawStyledRouteSegments(styledSegs, sideColor);
+        const hasCont = !!(queuedSplit && queuedSplit.turns.length > 0);
+        for (const t of turnSplit.turns) {
+          drawTurnArrows(t.points, sideColor, t.dashed, !hasCont && t.turn === turnSplit.totalTurns);
+        }
+        for (const b of turnSplit.boundaries) {
+          if (b.atRouteEnd) continue;
+          const s = worldToScreen(b.lat, b.lon);
+          ctx.fillStyle = "#0b111a";
+          ctx.strokeStyle = sideColor;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          drawTurnPill(b.label, s.x, s.y, sideColor, b.turn > 1);
+        }
+      } else {
+        drawRouteTurnSplits(turnSplit, sideColor, !!(queuedSplit && queuedSplit.turns.length > 0));
+      }
     } else if (pts.length >= 2) {
       ctx.strokeStyle = "rgba(11, 17, 26, 0.7)";
       ctx.lineWidth = 5.5;

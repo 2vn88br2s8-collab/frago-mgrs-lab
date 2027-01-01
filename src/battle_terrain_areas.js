@@ -25,16 +25,18 @@ export const SOIL_WCS_ENDPOINT = "https://maps.isric.org/mapserv";
 
 export const ROAD_EXTRA_TAGS = Object.freeze(["smoothness", "tracktype"]);
 
-// Классы земного покрова: 1 — застройка; 13..26 — древесный покров; 255 — нет данных.
+// Классы земного покрова: 1 — застройка; 13..26 — древесный покров; 27..30 и 90 — болота/заболоченность; 255 — нет данных.
 export const LANDCOVER_BUILTUP_CLASS = 1;
 export function isForestClass(c) { return c >= 13 && c <= 26; }
 export function isBuiltupClass(c) { return c === LANDCOVER_BUILTUP_CLASS; }
+export function isWetlandClass(c) { return c === 90 || (c >= 27 && c <= 30); }
 
 export const AREA_FOREST_TAGS = Object.freeze({ landuse: ["forest"], natural: ["wood"] });
 export const AREA_BUILTUP_TAGS = Object.freeze({
   landuse: ["residential", "industrial", "commercial", "retail"],
   place: ["village", "hamlet"],
 });
+export const AREA_WETLAND_TAGS = Object.freeze({ natural: ["wetland"] });
 
 // Протяжённость нарисованных вручную зон Гостомеля (по их координатам).
 export const HOSTOMEL_ZONES_EXTENT = Object.freeze({ latMin: 50.5299, latMax: 50.6228, lonMin: 30.1725, lonMax: 30.3394 });
@@ -386,12 +388,16 @@ export function buildOverpassAreasClause(bbox) {
     const pat = "^(" + vals.join("|") + ")$";
     parts.push('way["' + k + '"~"' + pat + '"](' + s + ");relation[" + '"' + k + '"~"' + pat + '"](' + s + ");");
   }
+  for (const [k, vals] of Object.entries(AREA_WETLAND_TAGS)) {
+    for (const v of vals) parts.push('way["' + k + '"="' + v + '"](' + s + ");relation[" + '"' + k + '"="' + v + '"](' + s + ");");
+  }
   return parts.join("");
 }
 
 function areaKindOfTags(tags) {
   if (!tags) return null;
   if (tags.landuse === "forest" || tags.natural === "wood") return "forest";
+  if (tags.natural === "wetland") return "wetland";
   if (AREA_BUILTUP_TAGS.landuse.includes(tags.landuse) || AREA_BUILTUP_TAGS.place.includes(tags.place)) return "building";
   return null;
 }
@@ -433,13 +439,14 @@ function zonePoint(lat, lon) {
 
 function makeZone(id, kind, ringLL, extra = {}) {
   const forest = kind === "forest";
+  const wetland = kind === "wetland" || kind === "swamp";
   return {
     id,
     kind,
-    labelRu: forest ? "Лес" : "Застройка (urban_light, допущение)",
-    heightM: forest ? 15 : 8,
-    density: forest ? 1 : 0.5,
-    ...(forest ? {} : { surface: "urban_light", assumption: "допущение" }),
+    labelRu: forest ? "Лес" : wetland ? "Болото" : "Застройка (urban_light, допущение)",
+    heightM: forest ? 15 : wetland ? 0 : 8,
+    density: forest ? 1 : wetland ? 0 : 0.5,
+    ...(wetland ? { surface: "wetland" } : forest ? {} : { surface: "urban_light", assumption: "допущение" }),
     polygon: ringLL.map((p) => zonePoint(p.lat, p.lon)),
     ...extra,
   };
@@ -493,7 +500,7 @@ export function coverGridToZones(values, cols, rows, bbox) {
   const { lonEdge, latEdge } = cellEdges(bbox, cols, rows);
   const cls = (r, c) => {
     const v = values[r * cols + c];
-    return isForestClass(v) ? 1 : isBuiltupClass(v) ? 2 : 0;
+    return isForestClass(v) ? 1 : isBuiltupClass(v) ? 2 : isWetlandClass(v) ? 3 : 0;
   };
   const used = new Uint8Array(cols * rows);
   const zones = [];
@@ -514,7 +521,9 @@ export function coverGridToZones(values, cols, rows, bbox) {
       const s = latEdge(r);
       const nn = latEdge(r1 + 1);
       const ring = [{ lat: s, lon: w }, { lat: s, lon: e }, { lat: nn, lon: e }, { lat: nn, lon: w }];
-      zones.push(makeZone("cover_" + (k === 1 ? "forest" : "builtup") + "_" + r + "_" + c, k === 1 ? "forest" : "building", ring, { source: "landcover_raster" }));
+      const kindName = k === 1 ? "forest" : k === 2 ? "building" : "wetland";
+      const idTag = k === 1 ? "forest" : k === 2 ? "builtup" : "wetland";
+      zones.push(makeZone("cover_" + idTag + "_" + r + "_" + c, kindName, ring, { source: "landcover_raster" }));
     }
   }
   return zones;
