@@ -296,7 +296,10 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   }
 
   function refreshBatteries() {
-    const list = listBattleFireAssetChoices(stateOf(), side(), st.target ?? undefined);
+    const st0 = stateOf();
+    const list = st0 && (st0.fireSupport || Array.isArray(st0.units))
+      ? listBattleFireAssetChoices(st0, side(), st.target ?? undefined)
+      : callSafe(deps.listFireSupportBatteries, st0, side(), st.target ?? undefined);
     st.batteries = Array.isArray(list) ? list : [];
     if (!st.draft.batteryId && st.batteries.length) {
       const first = st.batteries.find((b) => (b.reachable ?? b.inRange) !== false) || st.batteries[0];
@@ -533,8 +536,9 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
   const side = () => options.side ?? deps.side ?? stateOf()?.playerSide ?? "zsu";
 
   function refreshBatteries() {
-    if (stateOf()) {
-      const list = listBattleFireAssetChoices(stateOf(), side());
+    const st0 = stateOf();
+    if (st0 && (st0.fireSupport || Array.isArray(st0.units))) {
+      const list = listBattleFireAssetChoices(st0, side());
       st.batteries = Array.isArray(list) ? list : [];
     } else st.batteries = Array.isArray(options.batteries) ? options.batteries : [];
   }
