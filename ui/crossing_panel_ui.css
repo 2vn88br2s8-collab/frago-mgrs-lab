@@ -1,0 +1,14 @@
+
+.cp-sheet { position: fixed; left: 0; right: 0; bottom: 0; z-index: 76; height: 48dvh; display: flex; flex-direction: column; border-radius: 14px 14px 0 0; background: rgba(14, 19, 27, 0.97); color: #e6edf3; border: 1px solid #2a3544; }
+.cp-sheet[hidden], .cp-tap[hidden] { display: none !important; }
+.cp-sheet[data-sheet-snap="full"] { height: 82dvh; }
+.cp-handle { width: 42px; height: 4px; border-radius: 4px; background: #64748b; margin: 8px auto 4px; }
+.cp-body { overflow: auto; padding: 6px 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.cp-body label { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.cp-body select, .cp-body input, .cp-actions button { min-height: 36px; border-radius: 8px; border: 1px solid #334155; background: #1e293b; color: #e6edf3; }
+.cp-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.cp-reason { color: #fca5a5; }
+.cp-tap { position: fixed; left: 12px; bottom: 150px; z-index: 77; background: rgba(14, 19, 27, 0.96); color: #e6edf3; border: 1px solid #334155; border-radius: 8px; padding: 8px 10px; max-width: 240px; }
+@media (min-width: 701px) {
+  .cp-sheet { left: auto; right: 16px; bottom: 16px; width: 390px; height: auto; max-height: 78vh; border-radius: 12px; }
+}

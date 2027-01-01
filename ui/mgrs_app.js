@@ -64,6 +64,7 @@ import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type
 import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
 import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
 import { createRoutePicker } from "./route_picker_ui.js";
+import { createCrossingPanel, crossingRadialItem, describeCrossingTap, hitKnownCrossing, isEngineerUnit } from "./crossing_panel_ui.js";
 import {
   createGameState,
   resolveTurn as engineResolveTurn,
@@ -3171,6 +3172,14 @@ export function initMgrsHud() {
       orderEngineering(unit.id, "breach");
       return true;
     }
+    if (actionId === "def_crossing") {
+      if (!checkControllable(unit) || !isEngineerUnit(unit)) {
+        showFlash("приказ «Переправа» доступен только инженерному подразделению.");
+        return true;
+      }
+      crossingPanel.open(unit);
+      return true;
+    }
     return false;
   }
 
@@ -3192,6 +3201,12 @@ export function initMgrsHud() {
   const radial = createRadialMenu({
     getItems(u, group) {
       const unit = (u && state.units.find((x) => x.id === u.id)) || u;
+      if (group.id === "defense") {
+        const items = [...(group.items || [])];
+        if (!items.some((it) => it && it.id === "def_crossing")) items.push(crossingRadialItem(unit));
+        else return items.map((it) => it && it.id === "def_crossing" ? crossingRadialItem(unit, it) : it);
+        return items;
+      }
       if (group.id === "fire") {
         const side = unit?.side || state.playerSide || "zsu";
         const hasBatteries = Array.isArray(state.fireSupport?.batteries)
@@ -3304,7 +3319,7 @@ export function initMgrsHud() {
         beginObservationOrientation(unit.id);
         return;
       }
-      if (actionId === "fire_jfs" || actionId === "fire_smoke" || actionId === "def_dig" || actionId === "def_mines" || actionId === "def_breach") {
+      if (actionId === "fire_jfs" || actionId === "fire_smoke" || actionId === "def_dig" || actionId === "def_mines" || actionId === "def_breach" || actionId === "def_crossing") {
         clearChainForNewOrder(unit.id);
         handleWaveCAction(unit.id, actionId);
         return;
@@ -3551,6 +3566,27 @@ export function initMgrsHud() {
           hideMapInfo();
           if (label) showFlash(label);
           return;
+        }
+      }
+
+      if (crossingPanel && crossingPanel.isPicking() && worldPos) {
+        crossingPanel.setPosition(worldPos);
+        return;
+      }
+      if (screenPos && mapLayer) {
+        const rectC = canvas.getBoundingClientRect();
+        const vp = mapLayer.getViewport();
+        const hitC = hitKnownCrossing(state, { x: screenPos.x - rectC.left, y: screenPos.y - rectC.top }, (pt) => {
+          const ll = pt && Number.isFinite(pt.lat) ? pt : null;
+          if (!ll) return { x: -9999, y: -9999 };
+          return mapLayer.worldToScreen(ll.lat, ll.lon);
+        }, state.playerSide || "zsu", vp && vp.metersPerPixel ? 1 / vp.metersPerPixel : 1);
+        if (hitC) {
+          const info = describeCrossingTap(state, hitC, state.playerSide || "zsu");
+          crossingPanel.showTap(info, { x: screenPos.x, y: screenPos.y });
+          if (info) return;
+        } else {
+          crossingPanel.showTap(null);
         }
       }
 
@@ -7858,6 +7894,12 @@ export function initMgrsHud() {
   api.closeFireMissionSheet = closeFireMissionSheet;
   api.dangerCloseModal = dangerCloseModal;
   api.routePicker = routePicker;
+  const crossingPanel = createCrossingPanel({
+    getState: () => state,
+    isPlayerUnit: (unit) => checkControllable(unit),
+    issue: (unitId, payload) => enqueueChainedOrder(state, unitId, payload, { labelRu: "Переправа" }),
+  });
+  api.crossingPanel = crossingPanel;
   window.__MGRS_APP__ = api;
   return api;
 }
