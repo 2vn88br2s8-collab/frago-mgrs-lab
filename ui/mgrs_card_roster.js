@@ -654,6 +654,17 @@ export function describeCapturedRadio(unit) {
   const cr = unit?.capturedRadio;
   if (cr == null || cr === false) return null;
   if (cr === true) return { active: true, text: "Трофейная рация: активна" };
+  if (Array.isArray(cr)) {
+    const radios = cr.filter((radio) => radio && typeof radio === "object");
+    if (!radios.length) return null;
+    const activeCount = radios.filter((radio) => {
+      const st = String(radio.status ?? "").toLowerCase();
+      return !(radio.active === false || radio.killed === true || radio.killSwitched === true || radio.killSwitch === true
+        || radio.compromiseStage === "killed" || ["disabled", "killed", "kill_switched", "killswitched", "off", "failed"].includes(st));
+    }).length;
+    if (radios.length === 1) return { active: activeCount > 0, text: activeCount ? "Трофейная рация: активна" : "Трофейная рация: отключена (kill-switch)" };
+    return { active: activeCount > 0, text: activeCount ? `Трофейные рации: активны ${activeCount}/${radios.length}` : `Трофейные рации: отключены (${radios.length})` };
+  }
   if (typeof cr !== "object") return null;
   const st = String(cr.status ?? "").toLowerCase();
   const disabled = cr.active === false || cr.killed === true || cr.killSwitched === true || cr.killSwitch === true

@@ -5,13 +5,15 @@ const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
 const hud = read("../ui/hud_next.js");
 const app = read("../ui/mgrs_app.js");
 const routePicker = read("../ui/route_picker_ui.js");
+const roster = read("../ui/mgrs_card_roster.js");
+const turnEngine = read("../src/turn_engine.js");
 
 const checks = [
   ["eight workspaces", ["overview", "force", "intel", "command", "comms", "logistics", "analytics", "settings"].every((id) => hud.includes(`["${id}",`))],
   ["side-scoped intelligence", hud.includes("app.getIntelView?.(playerSide())") && !hud.includes("state().actualUnits")],
   ["ANALYTICS reads only the player-side casualty projection", hud.includes("report?.casualties?.bySide?.[side]") && app.includes("getAarReport,") && !hud.includes("bySide?.rf")],
   ["LOGISTICS uses the existing read-only dashboard projection", hud.includes("app.getLogisticsDashboard?.(playerSide())") && app.includes("readLogisticsDashboard(state, side)") && app.includes("getLogisticsDashboard:")],
-  ["application cache token follows the updated integration API", read("../index.html").includes("ui/mgrs_app.js?v=20270101-r33")],
+  ["application cache token stays aligned with the unchanged HUD application module", read("../index.html").includes("ui/mgrs_app.js?v=20270101-r33")],
   ["unknown and empty numeric readings stay unknown", hud.includes('const finite = (v) => v == null || v === "" ? null') && hud.includes("Object.prototype.hasOwnProperty.call(counts, status)")],
   ["logistics request metrics exclude completed work", hud.includes('["pending", "assigned", "en_route", "executing"].includes(r.status)') && hud.includes('r.status !== "completed" && r.status !== "cancelled"')],
   ["COMMS reads live network and unit communication state", hud.includes("const network = s.commsNetwork || {}") && hud.includes("u.comms?.status") && hud.includes("u.comms?.jammed")],
@@ -40,7 +42,7 @@ const checks = [
   ["mobile workspace leaves keyboard navigation while closed", hud.includes("workspace.inert = mobilePanel && !panelOpen") && hud.includes('workspace.setAttribute("aria-hidden"')],
   ["Escape closes mobile workspace and restores focus", hud.includes('ev.key !== "Escape"') && hud.includes(".focus();")],
   ["HUD Next stylesheet cache token is refreshed", read("../index.html").includes("ui/hud_next.css?v=20270101-r12")],
-  ["HUD Next module cache token is refreshed", app.includes("./hud_next.js?v=20270101-r16")],
+  ["HUD Next module cache token matches the mounted module", app.includes("./hud_next.js?v=20270101-r16")],
   ["HUD Next refresh keeps unchanged tab content mounted and preserves scroll", hud.includes("const nextContent = (renderers[active] || renderers.overview)()") && hud.includes("if (contentEl.innerHTML !== nextContent)") && hud.includes("contentEl.scrollTop = scrollTop")],
   ["selecting a FORCE unit does not force-open the mobile panel", !hud.includes('app.renderAll?.();\n      panelOpen = true;\n      render();')],
   ["mobile panel has explicit close controls with accessible state", hud.includes('data-hn="close-panel"') && hud.includes('case "close-panel": panelOpen = false') && hud.includes('panelToggle.setAttribute("aria-expanded", String(panelOpen))')],
@@ -48,6 +50,9 @@ const checks = [
   ["mobile landscape separates the workspace, dock and unit sheet", read("../ui/hud_next.css").includes("@media (max-width: 979px) and (orientation: landscape)") && read("../ui/hud_next.css").includes("grid-template-columns: repeat(3, minmax(0, 1fr))") && read("../ui/hud_next.css").includes("body.hud-next-active .tt-unit-sheet")],
   ["unit sheet has a direct collapse button", app.includes('q("sheetClose")?.addEventListener("click"') && app.includes("sheetClose.hidden = !state.sheetExpanded") && read("../index.html").includes('data-tt="sheetClose"')],
   ["radial defense sector is relabeled Actions without changing its command id", read("../ui/radial_menu.js").includes('id: "defense"') && read("../ui/radial_menu.js").includes('label: "Действия"')],
+  ["trophy radio is captured automatically at an occupied enemy position with a deterministic chance", turnEngine.includes("captureRadiosAtOccupiedPositions(state, logEntries)") && turnEngine.includes("RADIO_CAPTURE_CHANCE = 0.5") && turnEngine.includes("RADIO_POSITION_OCCUPATION_M = 25") && turnEngine.includes("captureEnemyRadio(captor, enemy, { turn: state.turn, seed })") && !app.includes("capture_radio")],
+  ["captured radio intel stays in its network and exposes commander echelon", read("../src/captured_radio.js").includes("if (net !== null && net !== cs.networkId) continue") && read("../src/captured_radio.js").includes("orbatEchelon: echelon")],
+  ["captured radio is persisted on the captor and shown for multiple stations", turnEngine.includes("captor.capturedRadio = [...prior, radio]") && roster.includes("if (Array.isArray(cr))") && roster.includes("Трофейные рации: активны")],
   ["selected FORCE card has a visible selected state", read("../ui/hud_next.css").includes('.hn-unit-row[aria-pressed="true"]')],
   ["periodic panel refresh does not re-announce all content", hud.includes('data-hn="content" aria-live="off"')],
   ["visible keyboard focus indicator", read("../ui/hud_next.css").includes("button:focus-visible")],
