@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 103166)
-Total output lines: 8494
+Warning: truncated output (original token count: 104610)
+Total output lines: 8576
 
 // src/turn_engine.js — Волны A+B+C: детерминированное ядро разрешения хода для MGRS-игры.
 //
@@ -270,6 +270,7 @@ const OBSERVER_RANGE_MUL = Object.freeze({ recon: 1.35, ambush: 1.2, defend: 1.1
 const COMMS_RANGE_M = Object.freeze({ radio: 5000, degraded: 7000 });
 const CASEVAC_BLOOD_LOSS = 0.3;
 const RADIO_CAPTURE_CHANCE = 0.5;
+const COMMANDER_MAP_CAPTURE_CHANCE = 0.5;
 const RADIO_POSITION_OCCUPATION_M = 25;
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -2424,7 +2425,7 @@ function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = nul
     if (routeOpts.routeMode === "manual" && waypointPositions.length > 1) {
       // Ручной маршрут: промежуточные точки передаются планировщику одним списком.
       planEnv.waypoints = waypointPositions.slice(0, -1).map((p) => ({ ...p }));
-      planPoints = [waypointPositions[waypointPositions.length - …43166 tokens truncated…e.coverBySoldierId } : undefined,
+      planPoints = [way…44610 tokens truncated…e.coverBySoldierId } : undefined,
     losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
     weather: weatherForState(state) ?? null,
     onSpawnSmoke: (smokeOpts) => {
