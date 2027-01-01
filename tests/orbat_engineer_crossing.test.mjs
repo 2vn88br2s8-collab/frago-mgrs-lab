@@ -4,6 +4,9 @@ import * as M from "../src/orbat_model.js";
 import * as Q from "../src/quick_battle.js";
 import * as C from "../src/engineering_crossings.js";
 import catalog from "../data/orbat_catalog.json" with { type: "json" };
+// requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+import archive from "../data/higher_hq_catalog_archive.json" with { type: "json" };
+import { getHigherHqEngineeringTemplate } from "../src/higher_hq_reserves.js";
 import data from "../data/sandbox_structures.json" with { type: "json" };
 import crossings from "../data/engineering_crossings.json" with { type: "json" };
 import profiles from "../data/ovt_combat_profiles.json" with { type: "json" };
@@ -34,6 +37,10 @@ function stockKeys(item) {
   }
   return out;
 }
+// requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+const brigadeTemplates = archive.entries.filter((e) => e.category === "engineering");
+const brigadeIdsAll = ["brigade_pontoon_bridge_company", "brigade_mechanized_bridge_company", "brigade_western_bridge_layer_platoon"];
+
 function isEngineerPlatoon(n) {
   return (n.role === "engineer" || n.role === "sapper") && n.echelon === "platoon";
 }
@@ -92,12 +99,21 @@ test("Переправочное имущество справочника им�
   }
 });
 
-test("Бригадные мостовые средства есть в справочнике и отсутствуют во встроенных батальонах", () => {
-  const support = catalog.brigadeEngineerSupport;
-  assert.ok(support);
-  assert.equal(support.availability, "higherHqSupport");
-  assert.equal(support.grant.field, "scenario.higherHqSupport");
-  assert.equal(support.grant.category, "engineering");
+// requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+test("Бригадные мостовые средства хранятся в неактивном архиве и отсутствуют в действующих справочниках и песочнице", () => {
+  const archived = brigadeTemplates.map((e) => e.preservedTemplate);
+  assert.equal(catalog.brigadeEngineerSupport, undefined);
+  assert.deepEqual(catalog.higherHqSupport.categories.engineering.units, []);
+  assert.deepEqual(brigadeTemplates.map((e) => e.id).sort(), [...brigadeIdsAll].sort());
+  for (const e of brigadeTemplates) {
+    assert.equal(e.active, false, e.id);
+    assert.equal(e.preservedTemplate.id, e.id);
+  }
+  const available = [catalog, data, Q.listSandboxStructures(), Q.createDefaultSandboxSetup()];
+  for (const id of brigadeIdsAll) {
+    for (const value of available) assert.equal(JSON.stringify(value ?? null).includes(id), false, id);
+    assert.equal(Q.getSandboxStructure(id), null, id);
+  }
   assert.ok(catalog.echelons.some((e) => e.id === "brigade" && e.labelRu === "Бригада"));
 
   const expected = {
@@ -105,8 +121,9 @@ test("Бригадные мостовые средства есть в спра�
     brigade_mechanized_bridge_company: ["tmm", "mtu"],
     brigade_western_bridge_layer_platoon: ["western_avlb"],
   };
-  assert.deepEqual(support.units.map((u) => u.id).sort(), Object.keys(expected).sort());
-  for (const u of support.units) {
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  assert.deepEqual(archived.map((u) => u.id).sort(), Object.keys(expected).sort());
+  for (const u of archived) {
     assert.equal(u.allocationEchelon, "brigade", u.id);
     assert.equal(u.availability, "higherHqSupport", u.id);
     assert.equal(u.grantKey, "engineering", u.id);
@@ -128,11 +145,13 @@ test("Бригадные мостовые средства есть в спра�
     }
     assert.equal(data.structures.some((s) => s.id === u.id), false, u.id);
   }
-  const western = support.units.find((u) => u.id === "brigade_western_bridge_layer_platoon");
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  const western = archived.find((u) => u.id === "brigade_western_bridge_layer_platoon");
   assert.equal(western.faction, "zsu");
   assert.deepEqual(western.allowedSides, ["zsu"]);
 
-  const brigadeNodeIds = new Set(support.units.flatMap((u) => [u.id, ...nodes(u.root).map((n) => n.id)]));
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  const brigadeNodeIds = new Set(archived.flatMap((u) => [u.id, ...nodes(u.root).map((n) => n.id)]));
   for (const s of data.structures) {
     for (const n of nodes(s.root)) {
       const label = s.id + "/" + n.id;
@@ -153,7 +172,8 @@ test("Без выделения старшего начальника в бою 
       sides: { zsu: { structureId: s.id }, rf: { structureId: s.id } },
     }));
     assert.equal(scenario.higherHqSupport, undefined, s.id);
-    const brigadeIds = new Set(catalog.brigadeEngineerSupport.units.flatMap((u) => nodes(u.root).map((n) => n.id)));
+    // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+    const brigadeIds = new Set(brigadeTemplates.map((e) => e.preservedTemplate).flatMap((u) => nodes(u.root).map((n) => n.id)));
     for (const side of ["zsu", "rf"]) {
       const units = scenario.units.filter((u) => u.side === side);
       const combined = {};
@@ -172,6 +192,47 @@ test("Без выделения старшего начальника в бою 
   }
 });
 
+// requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+test("Запрошенные бригадные мостовые средства не появляются в песочнице, а батальон сохраняет свои комплекты", () => {
+  const setup = Q.createDefaultSandboxSetup();
+  setup.higherHqSupport = { zsu: { engineering: [...brigadeIdsAll] }, rf: { engineering: [...brigadeIdsAll] } };
+  const roundTrips = [setup, Q.deserializeSandboxSetup(setup), Q.deserializeSandboxSetup(Q.serializeSandboxSetup(setup))];
+  for (const saved of roundTrips.slice(1)) {
+    for (const id of brigadeIdsAll) assert.equal(JSON.stringify(saved).includes(id), false, id);
+  }
+  for (const candidate of roundTrips) {
+    const scenario = Q.buildSandboxScenario(candidate);
+    const { higherHqSupportWarnings, ...playable } = scenario;
+    for (const id of brigadeIdsAll) assert.equal(JSON.stringify(playable).includes(id), false, id);
+    if (candidate === setup) {
+      assert.equal(higherHqSupportWarnings.length, 6);
+      for (const w of higherHqSupportWarnings) {
+        assert.equal(w.warningRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
+      }
+    } else {
+      // Загрузка уже удалила недоступные выделения.
+      assert.equal(higherHqSupportWarnings, undefined);
+      assert.deepEqual(scenario.higherHqSupport, {
+        zsu: { fire: [], recon: [], engineering: [] },
+        rf: { fire: [], recon: [], engineering: [] },
+      });
+    }
+    for (const side of ["zsu", "rf"]) {
+      const engineers = scenario.units.filter((u) => u.side === side && u.structureRole === "engineer");
+      assert.ok(engineers.length > 0, side);
+      for (const u of engineers) {
+        for (const id of ["assault_boat_set", "ford_kit"]) assert.ok(u.equipment.some((e) => e.id === id), side + ": " + id);
+        assert.equal(C.resolveEngineerUnitType(u), "engineer");
+      }
+      for (const id of brigadeIdsAll) {
+        const got = getHigherHqEngineeringTemplate({ scenario, sandboxSetup: scenario.setup }, id, side);
+        assert.equal(got.ok, false);
+        assert.equal(got.reasonRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
+      }
+    }
+  }
+});
+
 test("Штатное имущество шаблонов даёт запас мостов и позволяет оборудовать переправу", () => {
   const position = { lat: -33.86, lon: 151.2 };
   const types = {
@@ -184,12 +245,16 @@ test("Штатное имущество шаблонов даёт запас м�
     brigade_mechanized_bridge_company: { mechBridgeSpans: 8 },
     brigade_western_bridge_layer_platoon: { westernBridgeSpans: 2 },
   };
-  for (const t of catalog.brigadeEngineerSupport.units) {
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  for (const t of brigadeTemplates.map((e) => e.preservedTemplate)) {
     const u = { ...structuredClone(t.root), side: "zsu", alive: true, position };
     assert.deepEqual(C.getBridgeParkStock(u), expected[t.id], t.id);
-    const state = { turn: 1, units: [u] };
-    const v = C.validateCrossingBuild(state, u.id, { type: types[t.id], position, widthM: 20, currentMps: 0.8, bankSlopeDeg: 10, depthM: 2 });
-    assert.equal(v.ok, true, t.id + ": " + v.reason + " " + (v.reasonRu || ""));
+    // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+    for (const side of ["zsu", "rf"]) {
+      const v = getHigherHqEngineeringTemplate({ higherHqSupport: { [side]: { engineering: [t.id] } } }, t.id, side);
+      assert.equal(v.ok, false, t.id);
+      assert.equal(v.reasonRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
+    }
   }
 
   const platoon = nodes(data.structures[0].root).find(isEngineerPlatoon);
@@ -209,13 +274,20 @@ test("Штатное имущество шаблонов даёт запас м�
 test("В новых данных нет источников, ссылок и личностей", () => {
   const added = {
     equipment: catalog.equipment.filter((e) => crossingIds.includes(e.id)),
-    support: catalog.brigadeEngineerSupport,
+    // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+    support: catalog.higherHqSupport,
     mappings: Object.fromEntries(crossingIds.map((id) => [id, data.profileMappings.equipment[id]])),
     builtin: data.structures.flatMap((s) => nodes(s.root).flatMap((n) => (n.equipment || []).filter((e) => crossingIds.includes(e.id)))),
   };
   const text = JSON.stringify(added);
   assert.equal(/"(sources?|soldiers|personnelList|events)"\s*:/.test(text), false);
   assert.equal(/https?:\/\//.test(text), false);
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  // Архив обязан описывать источник; допустимы только общие сведения и допущения.
+  const archived = JSON.stringify(archive);
+  assert.equal(/"(soldiers|personnelList|events)"\s*:/.test(archived), false);
+  assert.equal(/https?:\/\//.test(archived), false);
+  for (const e of brigadeTemplates) assert.match(e.source, /допущение/);
 });
 
 console.log("orbat_engineer_crossing: " + passed + "/" + (passed + failed) + " пройдено, " + failed + " провалено");
