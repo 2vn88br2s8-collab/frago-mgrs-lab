@@ -14,7 +14,8 @@ import { createRng } from "./rng.js";
 import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_terrain_online.js";
 import { serializeBattleWeatherRequest, battleWeatherHour, battleWeatherEnvironment } from "./environment_weather.js";
 import soilTrafficabilityParams from "../data/soil_trafficability_params.json" with { type: "json" };
-import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
+import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
+import { describePosition, distanceMeters, offsetMeters, toUtm, azimuthDeg } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
   planManeuverRoute,
@@ -101,7 +102,6 @@ import {
   createHostomelTerrainEnv,
   buildCombatEnvironmentForSquads,
   coverAt,
-  toAoGrid,
 } from "./terrain_dem.js";
 import {
   createIntelState,
@@ -627,8 +627,8 @@ function normalizeSoldierForUnit(s, unit) {
 }
 
 function makeDefaultUnits(seed) {
-  const zsuAnchor = { lat: 50.6025, lon: 30.1895 };
-  const rfAnchor = { lat: 50.6052, lon: 30.1948 };
+  const zsuAnchor = { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu };
+  const rfAnchor = { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.rf };
   const zsu = generatePlatoon({ side: "zsu", templateId: "mechanized_platoon", anchorMgrs: describePosition(zsuAnchor).mgrs, seed: (seed ^ 0x5a5a) >>> 0 });
   const rf = generatePlatoon({ side: "rf", templateId: "mechanized_platoon", anchorMgrs: describePosition(rfAnchor).mgrs, seed: (seed ^ 0xa5a5) >>> 0 });
   const mk = (id, name, shortName, side, anchor, soldiers) => ({
@@ -833,6 +833,7 @@ function getTerrainEnv(state, options = {}) {
   const battle = battleTerrainEnvFor(state);
   if (battle) return battle;
   if (state?.useTerrainDem === false) return null;
+  if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return null;
   if (!_cachedHostomelDem) _cachedHostomelDem = createHostomelTerrainEnv();
   return _cachedHostomelDem;
 }
@@ -1078,7 +1079,7 @@ function defaultStabAnchor(state) {
     const p = posOf(u.position ?? u.mgrs);
     if (!rear || p.northingM < rear.northingM) rear = p;
   }
-  const base = rear ?? posOf({ lat: 50.6025, lon: 30.1895 });
+  const base = rear ?? posOf(ENGINE_AREA_DEFAULTS.casevacFallbackAnchor);
   return offsetMeters({ eastingM: base.eastingM, northingM: base.northingM, zone: base.zone, hemisphere: base.hemisphere }, 0, -CASEVAC_STAB_REAR_OFFSET_M);
 }
 
@@ -6823,9 +6824,22 @@ export function previewFireOrder(state, unitId, targetId) {
   return { ok: true, reason: null, reasonRu: null, targetId, distanceM, chance, factors };
 }
 
-const STATUS_AO_DEG = Math.PI / 180;
-const STATUS_AO_ZONE = 36;
-const STATUS_AO_HEMI = "N";
+// Позиция бойца в её собственной зоне UTM и полушарии, без фиксированной зоны.
+function statusWorldFromPosition(pos, fallback) {
+  const src = pos ?? fallback;
+  if (src == null) return null;
+  let u;
+  try { u = toUtm(src); } catch {
+    const local = src && typeof src === "object" ? src : null;
+    const e = local ? (local.eastingM ?? local.easting ?? local.x ?? local.e) : undefined;
+    const n = local ? (local.northingM ?? local.northing ?? local.y ?? local.n) : undefined;
+    if (typeof e !== "number" || typeof n !== "number" || !fallback) return null;
+    let frame;
+    try { frame = toUtm(fallback); } catch { return null; }
+    u = { zone: frame.zone, hemisphere: frame.hemisphere ?? "N", eastingM: e, northingM: n };
+  }
+  return worldPoint(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+}
 
 function statusLivingSoldiers(unit) {
   return (unit?.soldiers ?? []).filter((s) => s && isSoldierAlive(s) && s.evacuated !== true);
@@ -6846,8 +6860,8 @@ function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
   if (living.every(statusHasWorldPos)) {
     for (const s of living) {
       const p = s.combatPosition ?? s.position;
-      const g = toAoGrid(p);
-      const wp = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+      const wp = statusWorldFromPosition(p, unit.position ?? unit);
+      if (!wp) continue;
       if (s.position && typeof s.position === "object") s.position = { ...s.position, ...wp };
       else s.position = { ...wp };
       if (s.combatPosition && typeof s.combatPosition === "object" && !(typeof s.combatPosition.lat === "number")) {
@@ -6859,12 +6873,11 @@ function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
   updateSoldiersWorldPositions(unit, bearingDeg, formation);
   for (const s of living) {
     if (!statusHasWorldPos(s)) {
-      const g = toAoGrid(unit.position ?? unit);
-      s.position = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+      const unitWp = statusWorldFromPosition(unit.position ?? unit, unit.position ?? unit);
+      if (unitWp) s.position = unitWp;
     } else {
-      const g = toAoGrid(s.combatPosition ?? s.position);
-      const wp = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
-      s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
+      const wp = statusWorldFromPosition(s.combatPosition ?? s.position, unit.position ?? unit);
+      if (wp) s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
     }
   }
 }
@@ -6872,9 +6885,7 @@ function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
 function ensureStatusSoldierPositions(attacker, defender) {
   const brgAD = (() => {
     try {
-      const a = toAoGrid(attacker.position ?? attacker);
-      const b = toAoGrid(defender.position ?? defender);
-      return (Math.atan2(b.e - a.e, b.n - a.n) / STATUS_AO_DEG + 360) % 360;
+      return azimuthDeg(attacker.position ?? attacker, defender.position ?? defender);
     } catch { return 0; }
   })();
   ensureUnitWorldPositionsForStatus(attacker, brgAD, attacker?.formation ?? "offense");

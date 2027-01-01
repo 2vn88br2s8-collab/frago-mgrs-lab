@@ -16,6 +16,8 @@ import {
   describePosition,
   distanceMeters,
 } from "./mgrs.js";
+import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
+
 
 function clone(o) { return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -49,8 +51,8 @@ export function isSymmetricVictoryMode(mode) {
 /** Радиус круга AO по умолчанию, м. */
 export const AO_RADIUS_M = 5000;
 /** Центр AO по умолчанию (район аэродрома «Антонов», Гостомель). */
-export const DEFAULT_AO_CENTER_MGRS = "36UUB0129709498";
-export const HOSTOMEL_AO_PROFILE = "hostomel_5km";
+export const DEFAULT_AO_CENTER_MGRS = ENGINE_AREA_DEFAULTS.defaultAoCenterMgrs;
+export const HOSTOMEL_AO_PROFILE = ENGINE_AREA_DEFAULTS.defaultAoProfileId;
 
 const FRAME_HINT = "Метрическая позиция { easting, northing } / { x, y } без привязки требует опорной точки MGRS (frame / ao.center) либо таких же метрических координат у второй точки.";
 
@@ -658,8 +660,8 @@ export function buildDoctrineBattleConfig(opts = {}) {
     },
     hiddenBonuses: false,
   };
-  if (opts.aoProfile === HOSTOMEL_AO_PROFILE || opts.hostomelMeeting === true) {
-    return applyHostomelAoProfile(cfg);
+  if ((opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile]) || opts.hostomelMeeting === true) {
+    return applyAoProfile(cfg, opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile] ? opts.aoProfile : ENGINE_AREA_DEFAULTS.defaultAoProfileId);
   }
   return cfg;
 }
@@ -668,46 +670,58 @@ export function buildDoctrineBattleConfig(opts = {}) {
  * Профиль Гостомеля: общий Район операции — круг радиусом 5 км вокруг ВПП, встречный бой;
  * ключевая местность — 3 зоны у ВПП.
  */
-export function applyHostomelAoProfile(cfg) {
+export function applyAoProfile(cfg, profileId) {
+  const profiles = ENGINE_AREA_DEFAULTS.aoProfiles || {};
+  const profile = profiles[profileId];
+  if (!profile) return clone(cfg) || buildDoctrineBattleConfig({});
   const out = clone(cfg) || buildDoctrineBattleConfig({});
-  const ao = createAoCircle(out.aoCenter ?? DEFAULT_AO_CENTER_MGRS, AO_RADIUS_M);
+  const ao = createAoCircle(out.aoCenter ?? DEFAULT_AO_CENTER_MGRS, profile.aoRadiusM ?? AO_RADIUS_M);
   const C = ao.centerPoint;
-  const meeting = COMBAT_TYPES.meeting;
-  out.combatType = "meeting";
+  const meeting = COMBAT_TYPES[profile.combatType] || COMBAT_TYPES.meeting;
+  out.combatType = profile.combatType || "meeting";
   out.combatTypeRu = meeting.nameRu;
-  out.battleType = "meeting_engagement";
-  out.presetId = "meeting__" + (out.transitionMode || "direct_contact");
-  out.aoProfile = HOSTOMEL_AO_PROFILE;
-  out.titleRu = "Гостомель · Встречный бой за ВПП";
+  out.battleType = profile.battleType || "meeting_engagement";
+  out.presetId = out.combatType + "__" + (out.transitionMode || "direct_contact");
+  out.aoProfile = profile.id || profileId;
+  out.titleRu = profile.titleRu;
   out.ao = ao;
   out.aoCenter = ao.center;
-  out.aoRadiusM = AO_RADIUS_M;
-  out.aoLabel = "Район операции 5 км вокруг ВПП";
+  out.aoRadiusM = ao.radiusM;
+  out.aoLabel = profile.aoLabel;
   out.aoPerimeter = {
     shape: "circle",
     center: ao.center,
-    radiusM: AO_RADIUS_M,
-    labelRu: "Район операции 5 км вокруг ВПП",
-    rationaleRu: "Радиус 5 км вокруг ВПП — зона досягаемости ПЗРК (около 5 км) и 120-мм миномётов (5–7 км). Пока противник держит силы внутри этого периметра, транспортные Ил-76 не могут безопасно сесть и выгрузить основные силы.",
+    radiusM: ao.radiusM,
+    labelRu: profile.perimeterLabelRu,
+    rationaleRu: profile.perimeterRationaleRu,
   };
-  const keyTerrain = [
-    circleZone("kt_runway_tower", "Ключевая местность 1: ВПП и КДП", C, 0, 200, 450, {}),
-    circleZone("kt_hangars_apron", "Ключевая местность 2: ангары / перрон «Антонова»", C, 550, -350, 350, {}),
-    rectZone("kt_south_threshold", "Ключевая местность 3: южный подход / торец глиссады", C, 150, -1300, 1100, -800, {}),
-  ].map((z, i) => ({
-    ...z,
-    pointsPerTurn: 12, captureBonus: 30, stage: "immediate", stageLabelRu: "Ключевая местность", holdTurnsRequired: 2,
-    isKeyTerrain: true, keyTerrainIndex: i + 1,
-  }));
+  const defs = profile.keyTerrainDefaults || {};
+  const keyTerrain = (profile.keyTerrain || []).map((z, i) => {
+    const base = z.shape === "rect"
+      ? rectZone(z.id, z.name, C, z.east0M, z.north0M, z.east1M, z.north1M, {})
+      : circleZone(z.id, z.name, C, z.eastM, z.northM, z.radiusM, {});
+    return {
+      ...base,
+      pointsPerTurn: defs.pointsPerTurn,
+      captureBonus: defs.captureBonus,
+      stage: defs.stage,
+      stageLabelRu: defs.stageLabelRu,
+      holdTurnsRequired: defs.holdTurnsRequired,
+      isKeyTerrain: defs.isKeyTerrain === true,
+      keyTerrainIndex: i + 1,
+    };
+  });
   out.keyTerrainZones = keyTerrain;
-  out.keyTerrainRuleRu = "РФ достигает полной победы (ВПП очищена для посадки Ил-76) только при полном контроле ВСЕХ зон ключевой местности и отсутствии боеспособных отрядов ЗСУ в любой из них. Пока ЗСУ удерживает или оспаривает боеспособными силами хотя бы часть ключевой местности, полная победа РФ блокируется, а посадка Ил-76 не допускается.";
+  out.keyTerrainRuleRu = profile.keyTerrainRuleRu;
+  out.keyTerrainOutcomes = profile.keyTerrainOutcomes ? clone(profile.keyTerrainOutcomes) : null;
   out.objectiveZones = [...keyTerrain];
   out.exitZone = null;
-  out.tasks = {
-    rf: { role: "meeting", taskType: "seize_runway_secure_perimeter", summaryRu: "Высадиться с вертолётов на площадках у ВПП, захватить ВПП и зачистить/удержать периметр 5 км, чтобы транспортные Ил-76 смогли посадить основные силы." },
-    zsu: { role: "meeting", taskType: "retake_runway_deny_airlift", summaryRu: "Развернуть контратакующие силы на точках за пределами периметра 5 км, отбить ВПП и не дать Ил-76 доставить основные силы РФ." },
-  };
+  out.tasks = clone(profile.tasks || {});
   return out;
+}
+
+export function applyHostomelAoProfile(cfg) {
+  return applyAoProfile(cfg, ENGINE_AREA_DEFAULTS.defaultAoProfileId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,13 +1227,12 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       reason: "Оборона (" + sideLabel(def) + ") подавлена на объекте " + names + ": ни один её отряд в зоне AO не способен её оспаривать, наступающий (" + sideLabel(atk) + ") удерживает объект боеспособными отрядами.",
     };
   } else if (turn >= maxTurns && keyTerrain) {
-    if (keyTerrain.il76LandingCleared) {
-      result = { winner: "rf", code: "hostomel_rf_key_terrain_full_control", reason: "РФ полностью контролирует все зоны ключевой местности у ВПП, боеспособных отрядов ЗСУ в них нет: ВПП очищена для посадки Ил-76." };
-    } else if (keyTerrain.zsuDeniesLanding) {
-      result = { winner: "zsu", code: "hostomel_zsu_denies_il76", reason: "ЗСУ удерживает или оспаривает боеспособными силами часть ключевой местности у ВПП: полная победа РФ блокирована, посадка Ил-76 не допущена." };
-    } else {
-      result = { winner: "zsu", code: "hostomel_rf_key_terrain_incomplete", reason: "К сроку РФ не установила полный контроль над всеми зонами ключевой местности у ВПП: условия для посадки Ил-76 не выполнены." };
-    }
+    const outcomes = cfg.keyTerrainOutcomes
+      || ENGINE_AREA_DEFAULTS.aoProfiles?.[cfg.aoProfile]?.keyTerrainOutcomes
+      || ENGINE_AREA_DEFAULTS.aoProfiles?.[ENGINE_AREA_DEFAULTS.defaultAoProfileId]?.keyTerrainOutcomes
+      || {};
+    const picked = keyTerrain.il76LandingCleared ? outcomes.fullControl : (keyTerrain.zsuDeniesLanding ? outcomes.denied : outcomes.incomplete);
+    if (picked) result = { winner: picked.winner, code: picked.code, reason: picked.reason };
   } else if (turn >= maxTurns) {
     const diff = score[atk] - score[def];
     if (Math.abs(diff) <= 8) {
