@@ -32,7 +32,8 @@ FragO is a professional operational command environment, not a conventional stra
 
 - Selecting an element in FORCE delegates to `app.selectUnit` and `app.renderAll`, keeping map and legacy selection state synchronized.
 - Contextual maneuver/route actions route through the existing radial menu; fire targeting and CASEVAC enter native map-pick flows. On mobile, the workspace dismisses before map-bound actions so it does not obstruct the interaction.
-- HQ, layers, AAR, journal and CASEVAC actions reuse existing controls and APIs.
+- HQ, layers, AAR, journal, unit-sheet, logistics and CASEVAC actions reuse existing controls and APIs.
+- On mobile, native map controls, unit-sheet transitions and overlay workflows dismiss the workspace before handing control to the existing interface; desktop keeps its persistent workspace.
 - The mobile panel is a dismissible bottom workspace; the command dock remains compact and map controls are not permanently obscured.
 - Desktop uses a persistent left workspace with a separate command dock.
 - The workspace is progressively disclosed; panel visibility is independent from simulation state.
