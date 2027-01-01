@@ -68,7 +68,7 @@ export function mountHudNext(app) {
   };
   const knownIntel = () => {
     try {
-      const view = app.getIntelView?.();
+      const view = app.getIntelView?.(playerSide());
       if (Array.isArray(view)) return view;
       return asArray(view?.enemyContacts || view?.contacts || view?.tracks || view?.knownContacts);
     } catch { return []; }
