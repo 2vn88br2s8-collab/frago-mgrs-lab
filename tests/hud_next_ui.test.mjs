@@ -22,7 +22,8 @@ const checks = [
   ["visible keyboard focus indicator", read("../ui/hud_next.css").includes("button:focus-visible")],
   ["collapsed mobile workspace is visually hidden", read("../ui/hud_next.css").includes("visibility: hidden;") && read("../ui/hud_next.css").includes(".hn-panel-open .hn-workspace { visibility: visible; }")],
   ["responsive breakpoints and reduced motion are defined", read("../ui/hud_next.css").includes("@media (max-width: 979px)") && read("../ui/hud_next.css").includes("@media (prefers-reduced-motion: reduce)")],
-  ["Escape handling is restricted to mobile workspace", hud.includes('!window.matchMedia("(max-width: 979px)").matches')],
+  ["viewport breakpoint changes update workspace accessibility immediately", hud.includes('const mobileViewport = window.matchMedia("(max-width: 979px)")') && hud.includes("mobileViewport.addEventListener?.(\"change\", onViewportChange)") && hud.includes("mobileViewport.removeEventListener?.(\"change\", onViewportChange)")],
+  ["Escape handling is restricted to mobile workspace", hud.includes("!mobileViewport.matches")],
 ];
 
 let failed = 0;
