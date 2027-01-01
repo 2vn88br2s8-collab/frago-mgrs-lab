@@ -54,7 +54,7 @@ export function isSymmetricVictoryMode(mode) {
 export const AO_RADIUS_M = 5000;
 /** Центр AO по умолчанию, заданный данными района операции. */
 export const DEFAULT_AO_CENTER_MGRS = ENGINE_AREA_DEFAULTS.defaultAoCenterMgrs;
-export const HOSTOMEL_AO_PROFILE = ENGINE_AREA_DEFAULTS.defaultAoProfileId;
+export const DEFAULT_AO_PROFILE = ENGINE_AREA_DEFAULTS.defaultAoProfileId;
 
 const FRAME_HINT = "Метрическая позиция { easting, northing } / { x, y } без привязки требует опорной точки MGRS (frame / ao.center) либо таких же метрических координат у второй точки.";
 
@@ -761,8 +761,8 @@ export function buildDoctrineBattleConfig(opts = {}) {
     },
     hiddenBonuses: false,
   };
-  if ((opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile]) || opts.hostomelMeeting === true) {
-    return applyAoProfile(cfg, opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile] ? opts.aoProfile : ENGINE_AREA_DEFAULTS.defaultAoProfileId);
+  if ((opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile]) || opts.meetingEngagement === true) {
+    return applyAoProfile(cfg, opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile] ? opts.aoProfile : DEFAULT_AO_PROFILE);
   }
   return cfg;
 }
@@ -771,7 +771,7 @@ export function buildDoctrineBattleConfig(opts = {}) {
  * Профиль района операции из данных: общий район — круг заданного радиуса, встречный бой;
  * ключевая местность — 3 зоны у ВПП.
  */
-export function applyAoProfile(cfg, profileId) {
+export function applyAoProfile(cfg, profileId = DEFAULT_AO_PROFILE) {
   const profiles = ENGINE_AREA_DEFAULTS.aoProfiles || {};
   const profile = profiles[profileId];
   if (!profile) return clone(cfg) || buildDoctrineBattleConfig({});
@@ -819,10 +819,6 @@ export function applyAoProfile(cfg, profileId) {
   out.exitZone = null;
   out.tasks = clone(profile.tasks || {});
   return out;
-}
-
-export function applyHostomelAoProfile(cfg) {
-  return applyAoProfile(cfg, ENGINE_AREA_DEFAULTS.defaultAoProfileId);
 }
 
 // ---------------------------------------------------------------------------

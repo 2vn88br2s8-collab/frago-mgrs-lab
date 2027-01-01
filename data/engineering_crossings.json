@@ -480,5 +480,18 @@
     "collapseSoldierLossChance": 0.45,
     "collapseVehicleDamageChance": 0.6,
     "collapseSuppressionAdd": 35
+  },
+  "aiPreference": {
+    "tag": "допущение",
+    "value": [
+      "mechanized_bridge",
+      "pontoon_bridge",
+      "ford_prep",
+      "ferry"
+    ]
+  },
+  "aiReuseRadiusM": {
+    "tag": "допущение",
+    "value": 80
   }
 }

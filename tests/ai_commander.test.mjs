@@ -5,7 +5,7 @@ import * as AI from "../src/ai_commander.js";
 import * as TE from "../src/turn_engine.js";
 import { offsetMeters, distanceMeters, describePosition } from "../src/mgrs.js";
 import { generatePlatoon, inflictWound } from "../src/soldier_model.js";
-import { buildDoctrineBattleConfig, applyHostomelAoProfile, isPointInZone } from "../src/victory.js";
+import { buildDoctrineBattleConfig, applyAoProfile, isPointInZone } from "../src/victory.js";
 import { checkShooterLos } from "../src/squad_combat.js";
 
 let passed = 0;
@@ -37,7 +37,7 @@ function mkState(units, extra = {}) {
   return TE.createGameState({ seed: 4242, units, ...extra });
 }
 
-const doctrine = applyHostomelAoProfile(buildDoctrineBattleConfig({ aoProfile: "hostomel_5km" }));
+const doctrine = applyAoProfile(buildDoctrineBattleConfig({ aoProfile: "hostomel_5km" }));
 
 function orderOf(plan, id) { return plan.orders.find((o) => o.unitId === id); }
 const cyr = /[А-Яа-яЁё]/;

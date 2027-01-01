@@ -66,12 +66,22 @@ function runUntil(st, pred, max = 80) {
 test("player side: immobilized vehicle does not dispatch a repair unit automatically", () => {
   const st = game();
   immobilize(U(st, "z1"));
+  const vehicleStart = st.units
+    .filter((u) => u.vehicleProfileId || u.vehicle)
+    .map((u) => ({ id: u.id, lat: u.position.lat, lon: u.position.lon }));
   const start = { ...U(st, "m1").position };
   for (let i = 0; i < 3; i++) TE.resolveTurn(st);
   assert.equal(st.repairDispatch, undefined);
   assert.equal(U(st, "m1").route ?? null, null);
   assert.deepEqual(U(st, "m1").position, start);
-  assert.equal(st.logisticsTasksBySide, undefined);
+  // requirement change 2027-01-01: player logistics requests exist as pending, never auto-assigned per user
+  const playerTasks = st.logisticsTasksBySide?.zsu?.tasks ?? [];
+  assert.deepEqual(playerTasks.filter((t) => t.status === "assigned" || t.status === "en_route"), []);
+  const vehicleNow = vehicleStart.map(({ id }) => {
+    const u = U(st, id);
+    return { id, lat: u?.position?.lat, lon: u?.position?.lon };
+  });
+  assert.deepEqual(vehicleNow, vehicleStart);
 });
 
 test("repair task: assigned -> en_route -> executing -> done", () => {
@@ -370,9 +380,19 @@ test("player side: a vehicle without crew is not recrewed automatically", () => 
   const st = recrewGame({ distance: 50 });
   const donor = U(st, "res");
   const before = donor.soldiers.length;
+  const vehicleStart = st.units
+    .filter((u) => u.vehicleProfileId || u.vehicle)
+    .map((u) => ({ id: u.id, lat: u.position.lat, lon: u.position.lon }));
   for (let i = 0; i < 2; i++) TE.resolveTurn(st);
   assert.equal(classifyVehicleState(U(st, "z1")), "crew_lost");
   assert.equal(donor.soldiers.length, before);
   assert.equal(donor.route ?? null, null);
-  assert.equal(st.logisticsTasksBySide, undefined);
+  // requirement change 2027-01-01: player logistics requests exist as pending, never auto-assigned per user
+  const playerTasks = st.logisticsTasksBySide?.zsu?.tasks ?? [];
+  assert.deepEqual(playerTasks.filter((t) => t.status === "assigned" || t.status === "en_route"), []);
+  const vehicleNow = vehicleStart.map(({ id }) => {
+    const u = U(st, id);
+    return { id, lat: u?.position?.lat, lon: u?.position?.lon };
+  });
+  assert.deepEqual(vehicleNow, vehicleStart);
 });

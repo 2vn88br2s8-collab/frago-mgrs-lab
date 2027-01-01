@@ -147,6 +147,9 @@ import {
   applyIndirectFireToCrossings,
   resolveEngineerUnitType,
   resolveCrossingPoint,
+  CROSSING_RULES,
+  listCrossingTypes,
+  getCrossingTypeSpec,
 } from "./engineering_crossings.js";
 import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, consumePendingEvacLog, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
@@ -4416,6 +4419,19 @@ function sidePosture(state, side) {
   return state.sideTasks?.[side]?.type ?? state.sideTasks?.[side]?.posture ?? null;
 }
 
+function aiCrossingSettings(rules = CROSSING_RULES) {
+  const prefField = rules?.aiPreference;
+  const pref = Array.isArray(prefField) ? prefField : prefField?.value;
+  const configured = Array.isArray(pref)
+    ? pref.filter((t) => typeof t === "string" && getCrossingTypeSpec(t))
+    : [];
+  const types = configured.length ? configured : listCrossingTypes();
+  const radiusField = rules?.aiReuseRadiusM;
+  const radius = typeof radiusField === "number" ? radiusField : radiusField?.value;
+  const reuseRadiusM = typeof radius === "number" && Number.isFinite(radius) && radius >= 0 ? radius : null;
+  return { types, reuseRadiusM };
+}
+
 function planAiCrossings(state, sink) {
   const aiSides = aiSidesForState(state);
   if (!aiSides.length) return;
@@ -4440,11 +4456,19 @@ function planAiCrossings(state, sink) {
     for (const mover of friends) {
       const hit = routeWaterHit(mover, waters);
       if (!hit) continue;
-      const covered = crossingList(state).some((c) => c.side === side && (c.status === "ready" || c.status === "building") && pointNearCrossing(hit.position, crossingAnchorLatLon(c, state), 80));
+      const aiSettings = aiCrossingSettings();
+      const covered = crossingList(state).some((c) => {
+        if (c.side !== side || (c.status !== "ready" && c.status !== "building")) return false;
+        if (aiSettings.reuseRadiusM !== null) {
+          return pointNearCrossing(hit.position, crossingAnchorLatLon(c, state), aiSettings.reuseRadiusM);
+        }
+        // Without a configured radius, reuse an own crossing that serves the same water segment.
+        return (hit.segment?.id != null && c.waterSegmentId === hit.segment.id) || routeUsesCrossing(mover, c, state);
+      });
       if (covered) continue;
       const eng = engineers.find((u) => !u.activeEngineeringWork) ?? engineers[0];
       if (!eng) continue;
-      const types = ["mechanized_bridge", "pontoon_bridge", "ford_prep", "ferry"];
+      const types = aiSettings.types;
       for (const type of types) {
         const spec = { type, position: hit.position, widthM: hit.segment.widthM, waterSegmentId: hit.segment.id, waterSegment: hit.segment };
         const check = validateCrossingBuild(state, eng.id, spec);
