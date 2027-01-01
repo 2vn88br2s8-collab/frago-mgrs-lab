@@ -1,3 +1,4 @@
+import { attachBottomSheet, makeThinHandle } from "./bottom_sheet.js";
 // ui/contact_axis_ui.js — шаг «Выбор поля боя»: рисование оси соприкосновения до развёртывания.
 
 import { SANDBOX_DEPLOYMENT_DATA } from "../src/sandbox_deployment.js";
@@ -35,9 +36,11 @@ export function createContactAxisUI(opts = {}) {
   const titles = el(doc, "div", "");
   titles.appendChild(el(doc, "h3", "axis-title", "Выбор поля боя"));
   titles.appendChild(el(doc, "p", "axis-subtitle", "Ось соприкосновения"));
-  const collapseBtn = el(doc, "button", "axis-collapse-btn", "Свернуть");
-  collapseBtn.type = "button";
-  collapseBtn.setAttribute("data-axis", "collapse");
+  const collapseBtn = makeThinHandle(doc, "axis-collapse-btn axis-sheet-handle", {
+    "data-axis": "collapse",
+    "aria-label": "Свернуть панель выбора поля боя",
+    title: "Потяните, чтобы изменить высоту",
+  });
   header.appendChild(titles);
   header.appendChild(collapseBtn);
   panel.appendChild(header);
@@ -98,9 +101,11 @@ export function createContactAxisUI(opts = {}) {
   bar.hidden = true;
   bar.appendChild(el(doc, "span", "axis-bar-title", "Выбор поля боя"));
   const barActions = el(doc, "div", "axis-bar-actions");
-  const expandBtn = el(doc, "button", "axis-bar-btn", "Развернуть");
-  expandBtn.type = "button";
-  expandBtn.setAttribute("data-axis", "expand");
+  const expandBtn = makeThinHandle(doc, "axis-bar-btn axis-sheet-handle", {
+    "data-axis": "expand",
+    "aria-label": "Развернуть панель выбора поля боя",
+    title: "Потяните вверх, чтобы развернуть",
+  });
   const confirmMini = el(doc, "button", "axis-bar-btn primary", "Подтвердить");
   confirmMini.type = "button";
   confirmMini.setAttribute("data-axis", "confirm-mini");
@@ -111,10 +116,32 @@ export function createContactAxisUI(opts = {}) {
   mount.appendChild(panel);
   mount.appendChild(bar);
 
+  let snap = "half";
   function sync() {
     panel.hidden = !openState || collapsed;
     bar.hidden = !openState || !collapsed;
+    panel.setAttribute("data-sheet-snap", collapsed ? "collapsed" : snap);
   }
+  const sheetCtl = attachBottomSheet({
+    sheet: panel,
+    handles: [collapseBtn, expandBtn, bar],
+    isEnabled: () => !(typeof window !== "undefined" && window.innerWidth >= 900),
+    getSnap: () => (collapsed ? "collapsed" : snap),
+    applySnap(next) {
+      if (!openState) return;
+      if (next === "collapsed") {
+        collapsed = true;
+        sync();
+        onCollapseChange(true);
+        return;
+      }
+      const wasCollapsed = collapsed;
+      collapsed = false;
+      snap = next;
+      sync();
+      if (wasCollapsed) onCollapseChange(false);
+    },
+  });
 
   function render(model) {
     const m = model || {};

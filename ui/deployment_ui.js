@@ -4,6 +4,7 @@
 // Использует только представление стороны игрока (getDeploymentView); сведения о противнике не выводятся.
 
 import { DEPLOYMENT_LEVELS, listDeploymentTemplates } from "../src/sandbox_deployment.js";
+import { attachBottomSheet, makeThinHandle } from "./bottom_sheet.js";
 
 const LEVEL_LABEL_RU = Object.freeze({
   battalion: "Батальон",
@@ -69,12 +70,14 @@ export function createDeploymentUI(opts = {}) {
   titleWrap.appendChild(titleEl);
   titleWrap.appendChild(subtitleEl);
 
-  const collapseBtn = el(doc, "button", "dep-collapse-btn", "Свернуть");
-  collapseBtn.type = "button";
-  collapseBtn.setAttribute("data-dep", "collapse");
-  collapseBtn.setAttribute("aria-label", "Свернуть панель развёртывания");
+  // Тонкая ручка вместо кнопки «Свернуть»: касание сворачивает, перетаскивание выбирает высоту.
+  const collapseBtn = makeThinHandle(doc, "dep-collapse-btn dep-sheet-handle", {
+    "data-dep": "collapse",
+    "aria-label": "Свернуть панель развёртывания",
+    title: "Потяните, чтобы изменить высоту",
+  });
+  panel.appendChild(collapseBtn);
   header.appendChild(titleWrap);
-  header.appendChild(collapseBtn);
   panel.appendChild(header);
 
   // Прокручиваемое тело
@@ -155,9 +158,11 @@ export function createDeploymentUI(opts = {}) {
   barInfo.appendChild(barBadge);
 
   const barActions = el(doc, "div", "dep-bar-actions");
-  const expandBtn = el(doc, "button", "dep-bar-btn", "Развернуть");
-  expandBtn.type = "button";
-  expandBtn.setAttribute("data-dep", "expand");
+  const expandBtn = makeThinHandle(doc, "dep-bar-btn dep-sheet-handle", {
+    "data-dep": "expand",
+    "aria-label": "Развернуть панель развёртывания",
+    title: "Потяните вверх, чтобы развернуть",
+  });
   const startMiniBtn = el(doc, "button", "dep-bar-btn primary", "Начать бой");
   startMiniBtn.type = "button";
   startMiniBtn.setAttribute("data-dep", "start-mini");
@@ -172,10 +177,33 @@ export function createDeploymentUI(opts = {}) {
     mount.appendChild(bar);
   }
 
+  let snap = "half";
   function syncVisibility() {
     panel.hidden = !openState || collapsed;
     bar.hidden = !openState || !collapsed;
+    panel.setAttribute("data-sheet-snap", collapsed ? "collapsed" : snap);
   }
+  const isMobile = () => !(typeof window !== "undefined" && window.innerWidth >= 900);
+  const sheetCtl = attachBottomSheet({
+    sheet: panel,
+    handles: [collapseBtn, expandBtn, bar],
+    isEnabled: isMobile,
+    getSnap: () => (collapsed ? "collapsed" : snap),
+    applySnap(next) {
+      if (!openState) return;
+      if (next === "collapsed") {
+        collapsed = true;
+        syncVisibility();
+        onCollapseChange(true);
+        return;
+      }
+      const wasCollapsed = collapsed;
+      collapsed = false;
+      snap = next;
+      syncVisibility();
+      if (wasCollapsed) onCollapseChange(false);
+    },
+  });
 
   function renderLevels(view) {
     levelsHost.innerHTML = "";
@@ -329,6 +357,8 @@ export function createDeploymentUI(opts = {}) {
     getFeedback: () => currentFeedback,
     getElement: () => panel,
     getCollapsedBar: () => bar,
+    getSnap: () => sheetCtl.getSnap(),
+    setSnap: (s) => sheetCtl.snapTo(s),
     destroy() {
       panel.remove();
       bar.remove();

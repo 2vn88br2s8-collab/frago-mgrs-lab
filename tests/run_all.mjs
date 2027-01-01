@@ -149,6 +149,7 @@ const specialists = [
   { name: "fire_ui_a", file: "./fire_ui_a.test.mjs" },
   { name: "fire_ui_b", file: "./fire_ui_b.test.mjs" },
   { name: "real_fire_recon_assets", file: "./real_fire_recon_assets.test.mjs" },
+  { name: "poligon_feedback_ui", file: "./poligon_feedback_ui.test.mjs" },
   { name: "nakaz140_logistics_signs", file: "./nakaz140_logistics_signs.test.mjs" },
   { name: "vehicle_casevac", file: "./vehicle_casevac.test.mjs" },
   { name: "vehicle_casevac_fallback", file: "./vehicle_casevac_fallback.test.mjs" },

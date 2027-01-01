@@ -169,7 +169,9 @@ import {
   validateContactAxis,
   DEFAULT_TERRAIN_COVERAGE_BOUNDS,
   getSandboxReliefRequest,
+  assignStrongpointObjectives,
 } from "../src/sandbox_deployment.js";
+import { getLogisticsView, createReserveGroup, releaseReserveGroup } from "../src/quick_battle.js";
 import { loadBattleTerrain, restoreBattleTerrain, BATTLE_TERRAIN_FALLBACK_LABEL_RU } from "../src/battle_terrain_online.js";
 import { createBattleTerrainStatusUI, TERRAIN_OFFLINE_NOTE_RU, formatRestoreMismatchRu } from "./battle_terrain_ui.js";
 import { loadBattleWeather, restoreBattleWeather, battleWeatherHour } from "../src/environment_weather.js";
@@ -177,6 +179,7 @@ import { getAttackerObjectives } from "../src/quick_battle.js";
 import { getVictoryStatusForSide } from "../src/victory.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import { createDeploymentUI } from "./deployment_ui.js";
+import { attachBottomSheet } from "./bottom_sheet.js";
 import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_RU } from "./contact_axis_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
@@ -1000,9 +1003,17 @@ export function initMgrsHud() {
   fmSheetBackdrop.className = "fm-sheet-backdrop";
   fmSheetBackdrop.id = "ttFireMissionSheet";
   fmSheetBackdrop.hidden = true;
-  fmSheetBackdrop.innerHTML = '<div class="fm-sheet" role="dialog" aria-modal="true" aria-label="Заявка ОВгП"><div class="fm-sheet-handle" aria-hidden="true"></div><div class="fm-sheet-body" data-fm-sheet-body></div></div>';
+  fmSheetBackdrop.innerHTML = '<div class="fm-sheet" role="dialog" aria-modal="true" aria-label="Заявка ОВгП" data-sheet-snap="half"><button type="button" class="fm-sheet-handle bs-handle" data-fm-sheet-handle aria-label="Потяните, чтобы изменить высоту листа"><span aria-hidden="true"></span></button><div class="fm-sheet-body" data-fm-sheet-body></div></div>';
   document.body.appendChild(fmSheetBackdrop);
   let activeFmCtrl = null;
+  attachBottomSheet({
+    sheet: fmSheetBackdrop.querySelector(".fm-sheet"),
+    handles: [fmSheetBackdrop.querySelector("[data-fm-sheet-handle]")],
+    getSnap: () => fmSheetBackdrop.querySelector(".fm-sheet")?.getAttribute("data-sheet-snap") || "half",
+    applySnap(next) {
+      if (next === "collapsed") closeFireMissionSheet();
+    },
+  });
   let unitDoctrineExpanded = false;
 
   function clearFirePreviewOnMap() {
@@ -5292,6 +5303,7 @@ export function initMgrsHud() {
       })
       .filter(Boolean);
     const mergedNote = [...new Set([mm.noteRu, ...rawNotes].filter(Boolean))].join(" · ");
+    placeBattleWeatherInIstar();
     ui.update({
       visible,
       phase: battleTerrainPreload.phase,
@@ -5302,6 +5314,7 @@ export function initMgrsHud() {
       restoreWarnings,
       weather: battleWeatherPreload.phase !== "idle" ? { phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded } : null,
     });
+    syncBattleTerrainLoadingIndicator();
     syncBattleWeatherHud();
     syncDeploymentStartGate();
   }
@@ -5803,6 +5816,283 @@ export function initMgrsHud() {
     return (WEATHER_BUILTIN_RU[key] || "Погода сценария") + " · встроенная погода" + (pending ? " (загрузка…)" : "");
   }
 
+  // Погода и статус местности живут во вкладке ISTAR окна «Штаб», а не поверх карты.
+  function istarWeatherHost() {
+    if (typeof document === "undefined") return null;
+    const pane = document.querySelector('[data-hq-page="istar"]') || document.querySelector('[data-mci-pane="istar"]');
+    if (!pane) return null;
+    let host = pane.querySelector('[data-ux="istarWeather"]');
+    if (!host) {
+      host = document.createElement("div");
+      host.className = "istar-weather";
+      host.setAttribute("data-ux", "istarWeather");
+      pane.insertBefore(host, pane.firstChild);
+    }
+    return host;
+  }
+
+  function placeBattleWeatherInIstar() {
+    const host = istarWeatherHost();
+    if (!host) return;
+    if (battleWeatherHudEl && battleWeatherHudEl.parentElement !== host) host.appendChild(battleWeatherHudEl);
+    const status = battleTerrainStatusUi && battleTerrainStatusUi.root;
+    if (status && status.parentElement !== host) {
+      host.appendChild(status);
+      status.classList.add("bt-status-in-istar");
+    }
+  }
+
+  let battleTerrainLoadingBtn = null;
+  function syncBattleTerrainLoadingIndicator() {
+    if (typeof document === "undefined") return;
+    const root = battleTerrainStatusUi && battleTerrainStatusUi.root;
+    const loading = Boolean(root && !root.hidden && !root.querySelector('[data-bt="cancel"]').hidden);
+    if (!battleTerrainLoadingBtn) {
+      if (!loading) return;
+      const meta = document.querySelector(".tt-topbar .tt-meta");
+      if (!meta) return;
+      battleTerrainLoadingBtn = document.createElement("button");
+      battleTerrainLoadingBtn.type = "button";
+      battleTerrainLoadingBtn.id = "ttBattleTerrainLoading";
+      battleTerrainLoadingBtn.className = "bt-loading-indicator";
+      battleTerrainLoadingBtn.title = "Загрузка местности и погоды: открыть ISTAR";
+      battleTerrainLoadingBtn.setAttribute("aria-label", battleTerrainLoadingBtn.title);
+      battleTerrainLoadingBtn.setAttribute("aria-controls", "ttBattleTerrainStatus");
+      const ring = document.createElement("span");
+      ring.className = "bt-loading-ring";
+      ring.setAttribute("aria-hidden", "true");
+      battleTerrainLoadingBtn.appendChild(ring);
+      battleTerrainLoadingBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.dispatchEvent(new CustomEvent("tt-open-istar-status"));
+      });
+      meta.insertBefore(battleTerrainLoadingBtn, meta.firstChild);
+    }
+    if (battleTerrainLoadingBtn.hidden !== !loading) battleTerrainLoadingBtn.hidden = !loading;
+  }
+
+
+  // ---- ЗВРез и бронегруппы во вкладке «Резерв» окна «Штаб» ----
+  const RESERVE_KIND_RU = { zvrez_company: "ЗВРез роты", zvrez_battalion: "ЗВРез батальона", armour_company: "Бронегруппа роты", armour_battalion: "Бронегруппа батальона" };
+  let reserveCreateOpen = false;
+  let reserveCreateKind = "zvrez_battalion";
+  const reserveCreatePick = new Set();
+  let reserveCreateWarnings = [];
+  let reserveSelectedGroupId = null;
+
+  function reserveSide() {
+    return state.playerSide || "zsu";
+  }
+
+  function reserveGroupsOf() {
+    try {
+      const view = getLogisticsView(state, reserveSide(), { viewerSide: reserveSide() });
+      const net = view && view.network;
+      if (!net || net.hidden) return [];
+      return Array.isArray(net.reserves) ? net.reserves : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function unitLabelRu(u) {
+    return (u && (u.shortName || u.name)) || (u && u.id) || "отряд";
+  }
+
+  function reserveMemberStatusRu(u) {
+    if (!u) return "нет в составе";
+    if (u.route) return "в движении";
+    if (u.tacticalAction) return "выполняет приказ";
+    return "в резерве";
+  }
+
+  function renderReserveGroups(host) {
+    const side = reserveSide();
+    const groups = reserveGroupsOf();
+    const units = (state.units || []).filter((u) => u && u.side === side);
+    const byId = new Map(units.map((u) => [u.id, u]));
+    host.innerHTML = "";
+    const title = document.createElement("div");
+    title.className = "tp-section-title";
+    title.textContent = "ЗВРез и бронегруппы";
+    host.appendChild(title);
+
+    const list = document.createElement("div");
+    list.className = "rg-list";
+    list.setAttribute("data-rg", "list");
+    if (!groups.length) {
+      const empty = document.createElement("div");
+      empty.className = "tp-empty";
+      empty.textContent = "Групп резерва нет";
+      list.appendChild(empty);
+    }
+    for (const g of groups) {
+      const card = document.createElement("div");
+      card.className = "rg-card" + (reserveSelectedGroupId === g.id ? " is-selected" : "");
+      card.setAttribute("data-rg-group", g.id);
+      const head = document.createElement("button");
+      head.type = "button";
+      head.className = "rg-card-head";
+      head.setAttribute("data-rg-select", g.id);
+      const members = (g.memberIds || []).map((id) => byId.get(id)).filter(Boolean);
+      const moving = members.some((u) => u.route);
+      head.textContent = (RESERVE_KIND_RU[g.kind] || g.kind) + " · " + members.length + " подр. · " + (moving ? "в движении" : "в резерве");
+      head.addEventListener("click", () => {
+        reserveSelectedGroupId = g.id;
+        const first = members[0];
+        if (first) selectUnit(first.id);
+        renderReserveGroups(host);
+      });
+      card.appendChild(head);
+      const comp = document.createElement("ul");
+      comp.className = "rg-members";
+      comp.setAttribute("data-rg-composition", g.id);
+      for (const id of g.memberIds || []) {
+        const u = byId.get(id);
+        const origin = (g.memberOrigins || []).find((o) => o.unitId === id);
+        const li = document.createElement("li");
+        const parent = origin && (origin.platoonId || origin.companyId || origin.parentNodeId);
+        li.textContent = unitLabelRu(u) + (u && u.isDetachment ? " (отделение)" : "") + " · " + reserveMemberStatusRu(u) + (parent ? " · из " + parent : "");
+        if (u) {
+          li.setAttribute("data-rg-member", u.id);
+          li.addEventListener("click", () => selectUnit(u.id));
+        }
+        comp.appendChild(li);
+      }
+      card.appendChild(comp);
+      for (const w of g.warnings || []) {
+        const wd = document.createElement("div");
+        wd.className = "rg-warning";
+        wd.textContent = w;
+        card.appendChild(wd);
+      }
+      const disband = document.createElement("button");
+      disband.type = "button";
+      disband.className = "tt-btn rg-disband";
+      disband.setAttribute("data-rg-disband", g.id);
+      disband.textContent = "Расформировать";
+      disband.addEventListener("click", () => {
+        const res = releaseReserveGroup(state, side, g.id, { viewerSide: side });
+        showFlash(res && res.ok ? "Группа расформирована, подразделения возвращены в свои подразделения" : ((res && res.reasonRu) || "Не удалось расформировать"));
+        if (reserveSelectedGroupId === g.id) reserveSelectedGroupId = null;
+        renderAll();
+        renderReserveGroups(host);
+      });
+      card.appendChild(disband);
+      list.appendChild(card);
+    }
+    host.appendChild(list);
+
+    if (!reserveCreateOpen) {
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "tt-btn rg-create-open";
+      open.setAttribute("data-rg", "create-open");
+      open.textContent = "Создать ЗВРез";
+      open.addEventListener("click", () => {
+        reserveCreateOpen = true;
+        reserveCreateWarnings = [];
+        renderReserveGroups(host);
+      });
+      host.appendChild(open);
+      return;
+    }
+
+    const form = document.createElement("div");
+    form.className = "rg-create";
+    form.setAttribute("data-rg", "create-form");
+    const kindRow = document.createElement("div");
+    kindRow.className = "rg-kinds";
+    for (const k of Object.keys(RESERVE_KIND_RU)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "tt-btn" + (reserveCreateKind === k ? " is-active" : "");
+      b.setAttribute("data-rg-kind", k);
+      b.setAttribute("aria-pressed", String(reserveCreateKind === k));
+      b.textContent = RESERVE_KIND_RU[k];
+      b.addEventListener("click", () => { reserveCreateKind = k; renderReserveGroups(host); });
+      kindRow.appendChild(b);
+    }
+    form.appendChild(kindRow);
+
+    const meta = state.deployment?.sides?.[side]?.echelonByUnit || {};
+    const candidates = units.filter((u) => !u.reserveAssignment && (u.echelon === "squad" || u.isDetachment));
+    const groupsByParent = new Map();
+    for (const u of candidates) {
+      const m = meta[u.id] || {};
+      const key = (m.companyId || "—") + " / " + (m.platoonId || u.parentNodeId || "—");
+      if (!groupsByParent.has(key)) groupsByParent.set(key, []);
+      groupsByParent.get(key).push(u);
+    }
+    const pick = document.createElement("div");
+    pick.className = "rg-pick";
+    if (!candidates.length) pick.textContent = "Нет свободных отделений";
+    for (const [key, arr] of groupsByParent) {
+      const h = document.createElement("div");
+      h.className = "rg-pick-group";
+      h.textContent = key;
+      pick.appendChild(h);
+      for (const u of arr) {
+        const lab = document.createElement("label");
+        lab.className = "rg-pick-item";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = reserveCreatePick.has(u.id);
+        cb.setAttribute("data-rg-pick", u.id);
+        cb.addEventListener("change", () => {
+          if (cb.checked) reserveCreatePick.add(u.id);
+          else reserveCreatePick.delete(u.id);
+        });
+        lab.appendChild(cb);
+        lab.appendChild(document.createTextNode(" " + unitLabelRu(u) + (u.isDetachment ? " (отделение)" : "") + (Number.isFinite(u.personnelCount) ? " · " + u.personnelCount + " чел." : "")));
+        pick.appendChild(lab);
+      }
+    }
+    form.appendChild(pick);
+    for (const w of reserveCreateWarnings) {
+      const wd = document.createElement("div");
+      wd.className = "rg-warning";
+      wd.setAttribute("data-rg", "warning");
+      wd.textContent = w;
+      form.appendChild(wd);
+    }
+    const actions = document.createElement("div");
+    actions.className = "rg-actions";
+    const submit = document.createElement("button");
+    submit.type = "button";
+    submit.className = "tt-btn";
+    submit.setAttribute("data-rg", "create-submit");
+    submit.textContent = "Создать ЗВРез";
+    submit.addEventListener("click", () => {
+      const res = createReserveGroup(state, side, { kind: reserveCreateKind, memberIds: [...reserveCreatePick] }, { viewerSide: side });
+      if (!res || !res.ok) {
+        reserveCreateWarnings = [(res && res.reasonRu) || "Группа не создана"];
+        renderReserveGroups(host);
+        return;
+      }
+      reserveCreateWarnings = Array.isArray(res.warnings) ? res.warnings : [];
+      reserveCreatePick.clear();
+      if (!reserveCreateWarnings.length) reserveCreateOpen = false;
+      showFlash(reserveCreateWarnings[0] || "Группа создана");
+      renderAll();
+      renderReserveGroups(host);
+    });
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "tt-btn";
+    cancel.setAttribute("data-rg", "create-cancel");
+    cancel.textContent = "Отмена";
+    cancel.addEventListener("click", () => {
+      reserveCreateOpen = false;
+      reserveCreateWarnings = [];
+      reserveCreatePick.clear();
+      renderReserveGroups(host);
+    });
+    actions.append(submit, cancel);
+    form.appendChild(actions);
+    host.appendChild(form);
+  }
+
   function syncBattleWeatherHud() {
     if (typeof document === "undefined") return;
     const statusShown = Boolean(battleTerrainStatusUi && battleTerrainStatusUi.root && !battleTerrainStatusUi.root.hidden);
@@ -5810,15 +6100,43 @@ export function initMgrsHud() {
     if (!battleWeatherHudEl) {
       if (!show) return;
       battleWeatherHudEl = document.createElement("div");
-      battleWeatherHudEl.className = "bw-hud";
+      battleWeatherHudEl.className = "bw-hud bw-istar-row";
       battleWeatherHudEl.id = "ttBattleWeatherHud";
       battleWeatherHudEl.setAttribute("data-tt", "battleWeather");
+      battleWeatherHudEl.setAttribute("role", "button");
+      battleWeatherHudEl.setAttribute("tabindex", "0");
+      battleWeatherHudEl.setAttribute("aria-expanded", "false");
+      battleWeatherHudEl.title = "Погода: подробности";
+      const toggleWeatherDetails = () => {
+        const open = battleWeatherHudEl.getAttribute("aria-expanded") !== "true";
+        battleWeatherHudEl.setAttribute("aria-expanded", String(open));
+        battleWeatherHudEl.classList.toggle("is-open", open);
+      };
+      battleWeatherHudEl.addEventListener("click", toggleWeatherDetails);
+      battleWeatherHudEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleWeatherDetails(); }
+      });
       document.body.appendChild(battleWeatherHudEl);
     }
+    placeBattleWeatherInIstar();
     battleWeatherHudEl.hidden = !show;
     if (show) {
       const text = battleWeatherLineRu();
-      if (battleWeatherHudEl.textContent !== text) battleWeatherHudEl.textContent = text;
+      const line = battleWeatherHudEl.querySelector(".bw-istar-text");
+      if (!line) {
+        battleWeatherHudEl.textContent = "";
+        const icon = document.createElement("span");
+        icon.className = "bw-istar-icon";
+        icon.setAttribute("aria-hidden", "true");
+        icon.textContent = "☁";
+        const t = document.createElement("span");
+        t.className = "bw-istar-text";
+        battleWeatherHudEl.append(icon, t);
+      }
+      const t = battleWeatherHudEl.querySelector(".bw-istar-text");
+      if (t.textContent !== text) t.textContent = text;
+      const short = text.split(" · ").slice(0, 2).join(" · ");
+      if (t.getAttribute("data-short") !== short) t.setAttribute("data-short", short);
     }
   }
 
@@ -5827,6 +6145,7 @@ export function initMgrsHud() {
     if (battleTerrainPreload.phase === "loading") resetBattleTerrainPreload();
     if (!battleWeatherPreload.battleActive && battleWeatherPreload.phase === "loading") resetBattleWeatherPreload();
     if (battleTerrainStatusUi) battleTerrainStatusUi.hide();
+    syncBattleTerrainLoadingIndicator();
     if (typeof document !== "undefined" && document.body) {
       document.body.classList.remove("deployment-active");
     }
@@ -5932,6 +6251,7 @@ export function initMgrsHud() {
         const view = getDeploymentView(deploymentPhase, deploymentSide);
         syncDeploymentUnitsToState(view);
         refreshDeploymentOverlay(view, null);
+        refreshDeploymentStrongpoints();
         deploymentUi.update(view, null);
         renderAll();
       },
@@ -6034,6 +6354,7 @@ export function initMgrsHud() {
             const nextView = getDeploymentView(deploymentPhase, deploymentSide);
             syncDeploymentUnitsToState(nextView);
             refreshDeploymentOverlay(nextView, null);
+            refreshDeploymentStrongpoints();
             const warns = Array.isArray(res.check?.warnings) ? res.check.warnings : [];
             ui.update(nextView, { dragWarnings: warns, dragError: null });
             if (warns.length) showFlash("Предупреждение: " + warns[0]);
@@ -6132,6 +6453,16 @@ export function initMgrsHud() {
       return { ao: null, strongpoints };
     }
     return null;
+  }
+
+  // Опорные пункты (ВОП/РОП) пересчитываются по текущим позициям после любой смены шаблона
+  // или ручного перемещения: движок пересчитывает их только при завершении развёртывания.
+  function refreshDeploymentStrongpoints() {
+    if (!deploymentPhase || !deploymentPhase.scenario) return;
+    try {
+      assignStrongpointObjectives(deploymentPhase.scenario);
+    } catch (_) { /* сценарий без задач сторон — контуры не пересчитываются */ }
+    syncPoligonObjectiveOverlay();
   }
 
   function syncPoligonObjectiveOverlay() {
@@ -6813,6 +7144,7 @@ export function initMgrsHud() {
         const view = getDeploymentView(deploymentPhase, deploymentSide);
         syncDeploymentUnitsToState(view);
         refreshDeploymentOverlay(view, null);
+        refreshDeploymentStrongpoints();
         deploymentUi?.update(view, null);
         renderAll();
         return view;
@@ -6826,6 +7158,7 @@ export function initMgrsHud() {
           const view = getDeploymentView(deploymentPhase, deploymentSide);
           syncDeploymentUnitsToState(view);
           refreshDeploymentOverlay(view, null);
+          refreshDeploymentStrongpoints();
           deploymentUi?.update(view, { dragWarnings: res.check?.warnings || [], dragError: null });
           renderAll();
         } else {
@@ -7224,6 +7557,18 @@ export function initMgrsHud() {
         fire.appendChild(coaPane);
       }
       if (istar && istarPane && istarPane.parentElement !== istar) istar.appendChild(istarPane);
+      placeBattleWeatherInIstar();
+      const reservePage = body.querySelector('[data-hq-page="reserve"]');
+      if (reservePage) {
+        let rgHost = reservePage.querySelector('[data-ux="reserveGroups"]');
+        if (!rgHost) {
+          rgHost = document.createElement("div");
+          rgHost.setAttribute("data-ux", "reserveGroups");
+          rgHost.className = "rg-panel";
+          reservePage.appendChild(rgHost);
+        }
+        renderReserveGroups(rgHost);
+      }
       if (doctrinePage) {
         let docHost = doctrinePage.querySelector('[data-ux="hqSideDoctrine"]');
         if (!docHost) {
@@ -7269,12 +7614,22 @@ export function initMgrsHud() {
         syncHqTabs(pages);
       }
     }
+    document.addEventListener("tt-open-istar-status", () => {
+      openHq("istar");
+      placeBattleWeatherInIstar();
+      const status = battleTerrainStatusUi && battleTerrainStatusUi.root;
+      if (status) status.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
     const obs = new MutationObserver(() => {
       if (syncing) return;
       syncing = true;
       try {
         const hqOpen = modal.dataset.kind === "reserves" && !modal.hidden;
         if (hqOpen) buildHq();
+        else if ((battleTerrainStatusUi && !battleTerrainStatusUi.root.isConnected) || (battleWeatherHudEl && !battleWeatherHudEl.isConnected)) {
+          // Другое окно заменило содержимое «Штаба»: сохраняем статус в скрытой панели ISTAR.
+          placeBattleWeatherInIstar();
+        }
         else if (coaIstarUi.isOpen() && !coaIstarUi.isPicking() && modal.hidden) {
           // COA закрыт вместе с окном «Штаб»
         }
