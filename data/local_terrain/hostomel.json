@@ -2103,5 +2103,9 @@
  "mapDefaultCenter": {
   "lat": 50.6035,
   "lon": 30.1919
+ },
+ "legacyGridAnchor": {
+  "lat": 50.626,
+  "lon": 30.102
  }
 }

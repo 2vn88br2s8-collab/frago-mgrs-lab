@@ -16,6 +16,7 @@ import {
   computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
   getAmphibiousProfile, isWaterSwimmableForProfile,
 } from "./fastest_route.js";
+import { resolvePlannerCrossingView, applyKnownCrossingView } from "./battle_terrain_water.js";
 export {
   ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
   DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
@@ -871,7 +872,11 @@ export function findPath(req = {}) {
     return convexHull(pts);
   };
   const fordLimit = PF.fordMaxDepthM?.[mover.id] ?? (mover.isVehicle ? 1.0 : 1.0);
-  const crossings = (req.crossings ?? []).map((c, i) => {
+  const crossingView = resolvePlannerCrossingView(req);
+  const crossingSource = crossingView
+    ? applyKnownCrossingView(Array.isArray(req.crossings) ? req.crossings : [], crossingView)
+    : (req.crossings ?? []);
+  const crossings = crossingSource.map((c, i) => {
     const depthOk = c.type !== "ford" || (c.depthM ?? 0) <= (c.maxDepthM ?? fordLimit) + EPS && (c.depthM ?? 0) <= fordLimit + EPS;
     const allowed = !c.allowedProfiles || c.allowedProfiles.includes(mover.id) || (!mover.isVehicle && c.allowedProfiles.includes("infantry"));
     const poly = corridorPoly(c);

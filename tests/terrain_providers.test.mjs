@@ -288,9 +288,9 @@ suite("terrain_dem: интеграция объёмных зданий OSM");
 test("корпус здания OSM жёстко перекрывает LOS земля-земля; линия горизонта = рельеф + крыша", () => {
   const o = mk(302000, 5606500); const t = mk(302400, 5606500);
   const bld = { id: "b1", polygon: sq(302180, 5606485), tags: { height: "18 m" } };
-  const base = T.createHostomelTerrainEnv();
+  const base = T.createLocalDatasetTerrainEnv("hostomel");
   assertEqual(computeLineOfSight({ observer: o, target: t, terrain: base.losTerrain(o, t) }).hasLOS, true, "без здания LOS открыта");
-  const env = T.createHostomelTerrainEnv({ osmBuildings: [bld] });
+  const env = T.createLocalDatasetTerrainEnv("hostomel", { osmBuildings: [bld] });
   const r = computeLineOfSight({ observer: o, target: t, terrain: env.losTerrain(o, t) });
   assertEqual(r.hasLOS, false, "здание OSM перекрывает LOS");
   assertEqual(r.blockingPoint.obstacleType, "urban");
@@ -304,7 +304,7 @@ test("корпус здания OSM жёстко перекрывает LOS зе
   const high = computeLineOfSight({ observer: o, target: t, terrain: env.losTerrain(o, t), observerEyeHeightM: 60, targetSilhouetteHeightM: 60 });
   assertEqual(high.hasLOS, true, "луч выше крыши не перекрыт");
   // добавление после создания окружения
-  const env2 = T.createHostomelTerrainEnv();
+  const env2 = T.createLocalDatasetTerrainEnv("hostomel");
   T.addOsmBuildingsToEnv(env2, [bld]);
   assertEqual(computeLineOfSight({ observer: o, target: t, terrain: env2.losTerrain(o, t) }).hasLOS, false);
   assertEqual(env2.coverAt(inside).coverType, "building");
@@ -316,7 +316,7 @@ test("корпус здания OSM жёстко перекрывает LOS зе
 test("НП на верхнем этаже / крыше видит поверх более низкого препятствия", () => {
   const obsB = TP.parseOsmBuilding({ id: "op", polygon: sq(301960, 5606485, 40, 30), tags: { "building:levels": "5" } });
   const low = { id: "low", polygon: sq(302180, 5606485), tags: { height: "6" } };
-  const env = T.createHostomelTerrainEnv({ osmBuildings: [low] });
+  const env = T.createLocalDatasetTerrainEnv("hostomel", { osmBuildings: [low] });
   const o = mk(302000, 5606500); const t = mk(302400, 5606500);
   const losFrom = (op) => computeLineOfSight({
     observer: o, target: t, terrain: env.losTerrain(o, t), observerEyeHeightM: op.heightAboveGroundM,

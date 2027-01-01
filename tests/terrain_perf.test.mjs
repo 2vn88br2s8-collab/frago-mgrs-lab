@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
-  createHostomelTerrainEnv,
+  createLocalDatasetTerrainEnv,
   addOsmBuildingsToEnv,
   coverAt,
   elevationAt,
@@ -35,7 +35,7 @@ test("1. physical_los: кэш LOS работает, изолирован от м
   clearLosCache();
   assert.equal(getLosCacheStats().size, 0);
 
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const r1 = computeLineOfSight({
     observer: P_A,
     target: P_B,
@@ -99,7 +99,7 @@ test("1. physical_los: кэш LOS работает, изолирован от м
 
 test("2. terrain_dem: кэш укрытий, очистка, инвалидация при addOsmBuildingsToEnv и точные высоты", () => {
   clearTerrainDemCaches();
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
 
   // Соглашения вызова elevationAt эквивалентны
   const z1 = env.elevationAt(P_A.eastingM, P_A.northingM);
@@ -173,7 +173,7 @@ test("3. theater_soil_map: кэш грунта, ленивые поля MGRS/т�
 });
 
 test("4. mgrs_pathfinding: детерминизм и инвалидация WeakMap-кэша полигонов при изменении препятствий", () => {
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const start = { zone: 36, hemisphere: "N", eastingM: 301000, northingM: 5608500 };
   const goal = { zone: 36, hemisphere: "N", eastingM: 301250, northingM: 5608500 };
 

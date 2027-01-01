@@ -7,7 +7,8 @@
 // тайм-ауте — бесшовный откат на локальную детерминированную модель
 // (src/terrain_dem.js + src/theater_soil_map.js). Чистый ES-модуль без DOM, детерминированный.
 
-import { toAoGrid, elevationAt as demElevationAt, createHostomelTerrainEnv, getActiveAoGridFrame } from "./terrain_dem.js";
+import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
+import { toAoGrid, elevationAt as demElevationAt, createLocalDatasetTerrainEnv, getActiveAoGridFrame } from "./terrain_dem.js";
 import { getSoilAtLatLon, usdaTextureClass, SOIL_DATA } from "./theater_soil_map.js";
 import { LAND_COVER_MATRIX, getLandCoverProfile } from "./environment_weather.js";
 import { resolveHemisphere, utmToLatLon, describePosition, toUtm } from "./mgrs.js";
@@ -543,7 +544,7 @@ export function parseOsmFeatures(payload) {
 
 let LOCAL_ENV = null;
 function localEnv() {
-  if (!LOCAL_ENV) LOCAL_ENV = createHostomelTerrainEnv();
+  if (!LOCAL_ENV) LOCAL_ENV = createLocalDatasetTerrainEnv(defaultLocalTerrainDataset()?.id);
   return LOCAL_ENV;
 }
 

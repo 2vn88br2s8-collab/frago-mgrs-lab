@@ -19,11 +19,15 @@ import {
   registerCrossing,
   removeCrossing,
   listCrossings,
+  resolvePlannerCrossingView,
+  applyKnownCrossingView,
+  knownViewBlocksRoadCrossing,
   pointToUtmSafe,
   getAmphibiousProfile,
   isWaterSwimmableForProfile,
 } from "./battle_terrain_water.js";
 export { registerCrossing, removeCrossing, listCrossings, getAmphibiousProfile, isWaterSwimmableForProfile };
+export { findFirstImpassableCrossing, resolvePlannerCrossingView } from "./battle_terrain_water.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const SOIL_WETNESS = SOIL_WETNESS_DATA;
@@ -956,7 +960,9 @@ function collectActiveCrossings(req) {
       // ignore
     }
   }
-  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const collected = [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const view = resolvePlannerCrossingView(req);
+  return view ? applyKnownCrossingView(collected, view) : collected;
 }
 
 function isCrossingUsableForMover(c, mover, fordLimits, moverMassT) {
@@ -1441,6 +1447,7 @@ function planSingleLeg(req, modeId) {
     : Array.isArray(req.env?.waterSegments) ? req.env.waterSegments
     : [];
   const waterIndex = waterSegments.length > 0 ? getWaterIndex(waterSegments, zone, hemisphere) : null;
+  const crossingView = resolvePlannerCrossingView(req);
   const fordLimits = waterIndex ? getWaterCrossingLimits(mover) : null;
   const moverMassT = waterIndex
     ? ((mover.loadInfo?.totalMassKg ?? mover.p.massKg ?? (fordLimits.massT * 1000)) / 1000)
@@ -1684,6 +1691,11 @@ function planSingleLeg(req, modeId) {
   const evalRoadEdge = (ax, ay, bx, by, len, surface, bridge, ed = null) => {
     if (!bridge && blockedSegByBuilding(ax, ay, bx, by)) return null;
     let roadCrossing = null;
+    if (crossingView && (bridge || ed?.ford)) {
+      const aAbs = { e: oe + ax, n: on + ay };
+      const bAbs = { e: oe + bx, n: on + by };
+      if (knownViewBlocksRoadCrossing(crossingView, aAbs, bAbs, zone, hemisphere)) return null;
+    }
     if (waterIndex) {
       const capT = Number.isFinite(ed?.capacityT) ? ed.capacityT : null;
       if (bridge && capT !== null && moverMassT > capT + 1e-6) return null;

@@ -59,7 +59,7 @@ await test("2. Локальные данные загружаются по пе�
   assert.equal(LOCAL.localTerrainDatasetsForBbox(far).length, 0);
   assert.ok(LOCAL.localAreaZonesForBbox(inside).length > 0);
   assert.equal(LOCAL.localAreaZonesForBbox(far).length, 0);
-  assert.equal(DEM.HOSTOMEL_TERRAIN_ZONES.length, ds[0].zones.length);
+  assert.equal(DEM.LOCAL_DATASET_TERRAIN_ZONES.length, ds[0].zones.length);
 });
 
 await test("3. Сетка AO выбирается по центру bbox: зона 37 и южное полушарие", () => {
@@ -124,7 +124,7 @@ await test("5. Активная сетка AO: setActiveAoGridFrame перекл
 
 await test("6. Встроенный локальный набор: окружение совпадает с данными файла", () => {
   const ds = LOCAL.defaultLocalTerrainDataset();
-  const env = DEM.createHostomelTerrainEnv();
+  const env = DEM.createLocalDatasetTerrainEnv("hostomel");
   assert.equal(env.kind, ds.envKind);
   assert.equal(env.ao, ds.aoLabelRu);
   assert.equal(env.zone, ds.grid.zone);
@@ -132,7 +132,8 @@ await test("6. Встроенный локальный набор: окруже�
   assert.deepEqual(JSON.parse(JSON.stringify(env.zones)), JSON.parse(JSON.stringify(ds.zones)));
   assert.equal(env.referencePoints.length, ds.referencePoints.length);
   const bbox = { ...ds.extent };
-  const benv = BT.createBattleTerrainEnv({ bbox, roads: { roadSegments: [] }, areas: { fallback: true, localHostomel: true, zones: [] } });
+  // Переименование (requirement change 2027-01-01: universal sandbox per user): localHostomel → localDataset.
+  const benv = BT.createBattleTerrainEnv({ bbox, roads: { roadSegments: [] }, areas: { fallback: true, localDataset: true, zones: [] } });
   assert.ok(benv.zones.length > 0, "при откате слоя областей локальные зоны набора подключаются по пересечению bbox");
   assert.equal(benv.aoGridFrame.zone, ds.grid.zone);
   const ref = ds.referencePoints[0];

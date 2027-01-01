@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import * as TE from "../src/turn_engine.js";
 import { canSquadEngage } from "../src/squad_combat.js";
-import { createHostomelTerrainEnv, buildCombatEnvironmentForSquads } from "../src/terrain_dem.js";
+import { createLocalDatasetTerrainEnv, buildCombatEnvironmentForSquads } from "../src/terrain_dem.js";
 import { generatePlatoon } from "../src/soldier_model.js";
 import { createFireSupportState } from "../src/fire_support.js";
 import { offsetMeters, describePosition } from "../src/mgrs.js";
@@ -36,7 +36,7 @@ function referenceFullEnvEngage(state, unitId, targetId) {
   const t = state.units.find((x) => x.id === targetId);
   const uClone = structuredClone(u);
   const tClone = structuredClone(t);
-  const terrainEnv = createHostomelTerrainEnv();
+  const terrainEnv = createLocalDatasetTerrainEnv("hostomel");
   const smokeClouds = (state.fireSupport?.smokeScreens || []).map((s) => ({
     center: s.center, radiusM: s.radiusM, density: s.density,
   }));

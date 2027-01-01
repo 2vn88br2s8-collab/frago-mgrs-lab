@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { suite, test, assert, assertEqual, summarize } from "./harness.mjs";
 import * as SF from "../src/sensor_fusion.js";
 import { offsetMeters, toUtm } from "../src/mgrs.js";
-import { createHostomelTerrainEnv } from "../src/terrain_dem.js";
+import { createLocalDatasetTerrainEnv } from "../src/terrain_dem.js";
 
 const ANCHOR = "36UUB0129709498";
 const at = (dx, dy) => offsetMeters(ANCHOR, dx, dy).mgrs;
@@ -139,7 +139,7 @@ test("складка рельефа закрывает станцию даже �
   assertEqual(blocked.bearings[0].detected, false);
   assertEqual(blocked.bearings[0].code, "terrain_ridge");
   assert(/рельеф/.test(blocked.bearings[0].reason));
-  const dem = createHostomelTerrainEnv();
+  const dem = createLocalDatasetTerrainEnv("hostomel");
   const real = SF.locateSigintEmitter(st, emitter, { env: dem, seed: 4 });
   assert(typeof real.bearings[0].detected === "boolean", "работает с DEM Гостомеля");
 });

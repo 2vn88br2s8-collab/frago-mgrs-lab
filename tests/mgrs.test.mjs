@@ -183,7 +183,7 @@ export function run() {
 
   test("Мост к устаревшей сетке: квадраты 100 м и гексы odd-q, обратимость", () => {
     // Изменение требования: универсальный код без места, зоны и полушария по умолчанию: якорь устаревшей сетки задаётся явно (раньше — неявный якорь Гостомеля).
-    const legacyAnchor = { anchor: M.HOSTOMEL_LEGACY_ANCHOR };
+    const legacyAnchor = { anchor: M.LOCAL_DATASET_LEGACY_ANCHOR };
     for (const [col, row] of [[0, 0], [10, 20], [92, 60], [184, 119]]) {
       const c = M.gridCellToMgrs(col, row, { ...legacyAnchor, cellSizeM: 100 });
       const back = M.mgrsToGridCell(c.mgrs, { ...legacyAnchor, cellSizeM: 100 });
