@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDefaultSandboxSetup, buildSandboxScenario, summarizeStructure } from "../src/quick_battle.js";
+import { createDefaultSandboxSetup, buildSandboxScenario, summarizeStructure, applySandboxScenarioToState } from "../src/quick_battle.js";
 import {
   getLogisticsNetwork,
   getLogisticsView,
@@ -557,6 +557,91 @@ test("перевозчик с погибшим экипажем не счита�
   const carrier = synced.network.carriers.find((c) => c.id === truck.id);
   assert.equal(carrier.vehicleState, "crew_lost");
   assert.equal(carrier.operational, false);
+});
+
+test("начало боя создаёт сеть снабжения обеих сторон с санитарными машинами на эвакуации", () => {
+  const start = () => {
+    const sc = build();
+    const st = { units: JSON.parse(JSON.stringify(sc.units)), turn: 1 };
+    applySandboxScenarioToState(st, sc);
+    return { sc, st };
+  };
+  const { sc, st } = start();
+  for (const side of ["zsu", "rf"]) {
+    const net = st.logisticsBySide?.[side];
+    assert.ok(net, side);
+    assert.equal(net.phase, "battle");
+    assert.deepEqual(st.sandboxSetup.logisticsBySide[side], net);
+    assert.deepEqual(net.nodes, getLogisticsNetwork(sc, side).nodes);
+    const medical = net.carriers.filter((c) => c.kind === "battalion_medical");
+    assert.ok(medical.length > 0);
+    for (const c of medical) {
+      assert.equal(c.detached, true);
+      assert.equal(c.detachRole, "evac");
+      assert.equal(net.detached.includes(c.id), true);
+    }
+    const posts = net.nodes.filter((n) => n.kind === "company_medical_post");
+    for (const post of posts) {
+      assert.ok(net.routes.some((r) => r.from === post.id && r.to === side + "_bn_medical" && r.cargo === "wounded"));
+    }
+    const company = net.carriers.filter((c) => c.kind === "company_vehicle");
+    assert.ok(company.length > 0);
+    assert.ok(company.every((c) => c.detached === false && c.detachRole === null));
+    assert.ok(st.units.filter((u) => u.side === side && company.some((c) => c.unitId === u.id)).every((u) => !u.vehicleFireAssetLost));
+    assert.equal(net.warningRu, undefined);
+    assert.equal(Object.prototype.hasOwnProperty.call(net, "location"), false);
+  }
+  assert.deepEqual(start().st.logisticsBySide, st.logisticsBySide);
+
+  for (const [side, other] of [["zsu", "rf"], ["rf", "zsu"]]) {
+    const hidden = getLogisticsNetwork(st, side, { viewerSide: other });
+    assert.equal(hidden.hidden, true);
+    assert.deepEqual([hidden.nodes, hidden.routes, hidden.carriers, hidden.detached, hidden.reserves], [[], [], [], [], []]);
+    const view = getLogisticsView(st, other);
+    assert.equal(view.side, other);
+    assert.equal(JSON.stringify(view).includes('"side":"' + side + '"'), false);
+  }
+
+  const medId = st.logisticsBySide.zsu.carriers.find((c) => c.kind === "battalion_medical").id;
+  const returned = returnVehicle(st, "zsu", medId);
+  assert.equal(returned.ok, true, returned.reasonRu);
+  assert.equal(getLogisticsNetwork(st, "zsu").carriers.find((c) => c.id === medId).detached, false);
+});
+
+test("при отсутствии санитарного транспорта батальона добавляется предупреждение без выделения машин рот", () => {
+  const sc = build("zsu_mb_bmp_2020");
+  const st = { units: JSON.parse(JSON.stringify(sc.units)), turn: 1 };
+  applySandboxScenarioToState(st, sc);
+  for (const side of ["zsu", "rf"]) {
+    const net = st.logisticsBySide[side];
+    assert.equal(net.carriers.some((c) => c.kind === "battalion_medical"), false);
+    assert.equal(typeof net.warningRu, "string");
+    assert.ok(net.warningRu.length > 0);
+    assert.ok(net.carriers.every((c) => c.detached === false));
+    assert.equal(net.routes.length, 0);
+    const other = side === "zsu" ? "rf" : "zsu";
+    assert.equal(JSON.stringify(getLogisticsNetwork(st, side, { viewerSide: other })).includes(net.warningRu), false);
+  }
+});
+
+test("начало боя сохраняет сеть, настроенную при развёртывании, а настройка автовыделения машин роты по умолчанию равна нулю", () => {
+  const data = JSON.parse(fs.readFileSync(path.join(ROOT, "data/sandbox_logistics.json"), "utf8"));
+  assert.equal(data.autoDetachCompanyVehiclesPerCompany, 0);
+  assert.equal(data.autoDetachCompanyVehiclesTag, "допущение");
+  const sc = build();
+  const net = getLogisticsNetwork(sc, "zsu", { phase: "deployment" });
+  const own = net.carriers.find((c) => c.kind === "company_vehicle" && c.companyId === "mr1");
+  assert.equal(detachVehicle(sc, "zsu", own.id, "supply").ok, true);
+  const from = net.nodes.find((n) => n.kind === "company_supply_point" && n.companyId === "mr1");
+  const to = net.nodes.find((n) => n.kind === "platoon_position" && n.companyId === "mr1");
+  const added = addLogisticsRoute(sc, "zsu", { from: from.id, to: to.id, cargo: "ammo", carrierIds: [own.id] });
+  assert.equal(added.ok, true, added.reasonRu);
+  const st = { units: JSON.parse(JSON.stringify(sc.units)), turn: 1 };
+  applySandboxScenarioToState(st, sc);
+  assert.ok(st.logisticsBySide.zsu.routes.some((r) => r.from === from.id && r.to === to.id && r.carrierIds.includes(own.id)));
+  assert.equal(st.logisticsBySide.zsu.carriers.filter((c) => c.kind === "company_vehicle" && c.detached).length, 1);
+  assert.equal(st.units.find((u) => u.id === own.unitId).vehicleFireAssetLost, true);
+  assert.equal(st.logisticsBySide.rf.carriers.some((c) => c.kind === "company_vehicle" && c.detached), false);
 });
 
 console.log("sandbox_logistics_network: " + passed + " passed, " + failed + " failed");

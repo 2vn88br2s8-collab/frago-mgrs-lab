@@ -3,6 +3,7 @@
 // Чистый детерминированный ES-модуль без DOM, без скрытых бонусов, JSON-сериализуемый.
 
 import { createRng, hashSeed } from "./rng.js";
+import { initializeBattleLogistics } from "./sandbox_logistics_network.js";
 import {
   latLonToMgrs,
   mgrsToLatLon,
@@ -2681,6 +2682,7 @@ export function applySandboxScenarioToState(state, scenario, opts = {}) {
     if (b.sourceWeaponId !== undefined) added.sourceWeaponId = b.sourceWeaponId;
   }
   state.sandboxBatteries = clone(scenario.batteries || []);
+  initializeBattleLogistics(state, scenario);
   return state;
 }
 

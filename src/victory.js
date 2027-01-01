@@ -1847,6 +1847,13 @@ function attackerFinalResult(state, result) {
 
 function stripExactEnemyStrongpoints(view, side) {
   const enemy = side === "zsu" ? "rf" : "zsu";
+  for (const holder of [view, view.setup, view.sandboxSetup, view.scenario?.setup]) {
+    if (holder && holder.logisticsBySide && typeof holder.logisticsBySide === "object") {
+      for (const owner of Object.keys(holder.logisticsBySide)) {
+        if (owner !== side) delete holder.logisticsBySide[owner];
+      }
+    }
+  }
   const attacker = attackerSideOf(view);
   const combo = sandboxCombo(view);
   if (!(attacker === side && combo === "attack_defense")) return view;
