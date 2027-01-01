@@ -3812,3 +3812,25 @@ body.tactical-tablet-ui #radialPromptCancel {
 }
 
 #ttUnitCycler[hidden] { display: none !important; }
+
+#ttLayersDrawer .tt-folder-head .tt-folder-dark {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+#ttLayersDrawer .tt-folder-head .tt-folder-dark[aria-pressed="true"] {
+  border-color: rgba(96, 165, 250, 0.65);
+  color: #dbeafe;
+}
