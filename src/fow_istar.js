@@ -13,7 +13,7 @@
 // Чистый ES-модуль без DOM. Состояние JSON-сериализуемо. Случайность — только детерминированный
 // src/rng.js (и только для погрешности положения контакта «suspected»). Без сеточной привязки.
 
-import {
+import { withHemisphere, resolveHemisphere,
   toUtm, describePosition, distanceMeters, azimuthDeg, utmToLatLon, latitudeBand, utmToMgrs,
 } from "./mgrs.js";
 import {
@@ -106,17 +106,17 @@ function unitPos(u) {
 
 /** Позиция в любом формате -> { lat, lon, utm:{zone, hemisphere, eastingM, northingM}, mgrs } (MGRS 1 м). */
 export function worldPosition(pos) {
-  let p = pos;
+  let p = withHemisphere(pos);
   if (p && typeof p === "object" && !p.utm && !p.pose && typeof p.easting === "number"
       && typeof p.northing === "number" && p.zone !== undefined && typeof p.eastingM !== "number") {
-    p = { zone: p.zone, hemisphere: p.hemisphere ?? "N", eastingM: p.easting, northingM: p.northing };
+    p = { zone: p.zone, hemisphere: resolveHemisphere(p), eastingM: p.easting, northingM: p.northing };
   }
   if (p && typeof p === "object" && !p.utm && !p.pose && typeof p.mgrs !== "string" && typeof p.lat !== "number"
       && typeof p.eastingM !== "number" && p.position) {
     return worldPosition(p.position);
   }
   const u = toUtm(p);
-  const hemi = u.hemisphere ?? "N";
+  const hemi = resolveHemisphere(u);
   const ll = utmToLatLon(u.zone, hemi, u.eastingM, u.northingM);
   const band = latitudeBand(ll.lat);
   return {
@@ -128,8 +128,8 @@ export function worldPosition(pos) {
 }
 
 function enOf(pos) {
-  const u = toUtm(pos && typeof pos === "object" && pos.position && !pos.utm && !pos.mgrs && typeof pos.lat !== "number" ? pos.position : pos);
-  return { e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: u.hemisphere ?? "N" };
+  const u = toUtm(withHemisphere(pos && typeof pos === "object" && pos.position && !pos.utm && !pos.mgrs && typeof pos.lat !== "number" ? pos.position : pos));
+  return { e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: resolveHemisphere(u) };
 }
 
 function isAliveUnit(u) {

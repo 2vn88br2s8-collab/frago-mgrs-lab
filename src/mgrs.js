@@ -367,6 +367,100 @@ function hemisphereOf(h, pos) {
   throw new RangeError("Не задано полушарие UTM (hemisphere): у позиции нет широты, укажите hemisphere N или S");
 }
 
+// Полушарие активной сетки боя; регистрируется terrain_dem (mgrs.js не импортирует terrain_dem).
+let ACTIVE_FRAME_HEMISPHERE = null;
+export function setActiveFrameHemisphere(hemisphere) {
+  ACTIVE_FRAME_HEMISPHERE = hemisphere === "N" || hemisphere === "S" ? hemisphere : null;
+}
+
+function inferredHemisphere(o) {
+  if (o === null || o === undefined) return null;
+  if (o === "N" || o === "S") return o;
+  if (typeof o !== "object") throw new RangeError("Invalid hemisphere: " + String(o));
+  const h = o.hemisphere;
+  if (h === "N" || h === "S") return h;
+  if (h !== undefined && h !== null) return hemisphereOf(h, o);
+  if (typeof o.lat === "number" && Number.isFinite(o.lat)) return o.lat < 0 ? "S" : "N";
+  if (typeof o.latitude === "number" && Number.isFinite(o.latitude)) return o.latitude < 0 ? "S" : "N";
+  if (typeof o.band === "string" && o.band.length === 1) {
+    const b = o.band.toUpperCase();
+    if (BAND_LETTERS.includes(b)) return b >= "N" ? "N" : "S";
+  }
+  if (typeof o.mgrs === "string") {
+    const mm = o.mgrs.replace(/\s+/g, "").toUpperCase().match(/^\d{1,2}([C-HJ-NP-X])/);
+    if (mm) return mm[1] >= "N" ? "N" : "S";
+  }
+  if (typeof o.centerLat === "number" && Number.isFinite(o.centerLat)) return o.centerLat < 0 ? "S" : "N";
+  if (o.utmHemisphere === "N" || o.utmHemisphere === "S") return o.utmHemisphere;
+  if (o.aoGridFrame && typeof o.aoGridFrame === "object") {
+    const f = o.aoGridFrame.hemisphere;
+    if (f === "N" || f === "S") return f;
+  }
+  return null;
+}
+
+/**
+ * Полушарие UTM без значения по умолчанию: явное значение, широта или широтная зона MGRS точки,
+ * затем контекст (другая точка, среда, сетка), затем активная сетка боя. Иначе — ошибка.
+ */
+export function resolveHemisphere(first, context = null) {
+  if (first !== null && typeof first === "object" && (first.hemisphere === "N" || first.hemisphere === "S")) return first.hemisphere;
+  const a = inferredHemisphere(first);
+  if (a !== null) return a;
+  const b = inferredHemisphere(context);
+  if (b !== null) return b;
+  if (ACTIVE_FRAME_HEMISPHERE !== null) return ACTIVE_FRAME_HEMISPHERE;
+  throw new RangeError("Не задано полушарие UTM (hemisphere): укажите N или S, широту, широтную зону MGRS или задайте сетку района боя");
+}
+
+function contextHemisphere(c, depth = 0) {
+  if (c === null || c === undefined || depth > 3) return null;
+  if (typeof c === "string") {
+    if (c === "N" || c === "S") return c;
+    const mm = c.replace(/\s+/g, "").toUpperCase().match(/^\d{1,2}([C-HJ-NP-X])[A-Z0-9]*$/);
+    if (mm) return mm[1] >= "N" ? "N" : "S";
+    return null;
+  }
+  if (typeof c === "function") {
+    const f = c._evalENHemisphere;
+    return f === "N" || f === "S" ? f : null;
+  }
+  if (typeof c !== "object" || Array.isArray(c)) return null;
+  const h = inferredHemisphere(c);
+  if (h !== null) return h;
+  if (c.utm && typeof c.utm === "object") return contextHemisphere(c.utm, depth + 1);
+  if (c.pose && typeof c.pose === "object") return contextHemisphere(c.pose, depth + 1);
+  if (c.env && typeof c.env === "object") return contextHemisphere(c.env, depth + 1);
+  return null;
+}
+
+/** UTM-позиция без полушария дополняется полушарием из переданного контекста или активной сетки боя. */
+export function withHemisphere(pos, c1 = null, c2 = null) {
+  if (pos === null || typeof pos !== "object") return pos;
+  if (pos.hemisphere === "N" || pos.hemisphere === "S") return pos;
+  if (pos.utm && typeof pos.utm === "object") {
+    const inner = pos.utm;
+    if (inner.hemisphere === "N" || inner.hemisphere === "S") return pos;
+    if (typeof inner.lat !== "number" && typeof pos.lat === "number" && Number.isFinite(pos.lat)) return pos;
+    const u = withHemisphere(inner, c1, c2);
+    return u === inner ? pos : { ...pos, utm: u };
+  }
+  if (pos.pose && typeof pos.pose === "object") {
+    const u = withHemisphere(pos.pose, c1, c2);
+    return u === pos.pose ? pos : { ...pos, pose: u };
+  }
+  const isUtm = pos.zone !== undefined && (
+    (typeof pos.eastingM === "number" && typeof pos.northingM === "number") ||
+    (typeof pos.easting === "number" && typeof pos.northing === "number"));
+  if (!isUtm) return pos;
+  if (typeof pos.lat === "number" && Number.isFinite(pos.lat)) return pos;
+  let h = inferredHemisphere(pos);
+  if (h === null && c1 !== null && c1 !== undefined) h = contextHemisphere(c1);
+  if (h === null && c2 !== null && c2 !== undefined) h = contextHemisphere(c2);
+  if (h === null) h = ACTIVE_FRAME_HEMISPHERE;
+  return h === null ? pos : { ...pos, hemisphere: h };
+}
+
 /** Приводит позицию (строка MGRS, {lat, lon}, UTM или physics.pose) к UTM. */
 export function toUtm(pos) {
   if (typeof pos === "string") return mgrsToUtm(pos);

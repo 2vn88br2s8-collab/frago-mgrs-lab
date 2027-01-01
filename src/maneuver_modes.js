@@ -3,7 +3,7 @@
 // Поверх src/mgrs.js (координаты), src/mgrs_pathfinding.js (обход препятствий) и src/theater_soil_map.js (грунты).
 
 import { readFileSync } from "node:fs";
-import {
+import { withHemisphere, resolveHemisphere,
   toUtm, utmToLatLon, latLonToUtm, describePosition, latitudeBand,
 } from "./mgrs.js";
 import { findPath } from "./mgrs_pathfinding.js";
@@ -81,15 +81,16 @@ export function getManeuverMode(mode = "contact") {
 // ------------------------------------------------------------------ позиции
 
 /** Позиция в любом формате (строка MGRS, {mgrs}, {lat, lon}, UTM {eastingM|easting, northingM|northing, zone}) -> UTM. */
-export function normalizePositionUtm(pos) {
+export function normalizePositionUtm(pos, context = null) {
+  pos = withHemisphere(pos, context);
   if (pos && typeof pos === "object") {
     if (!pos.utm && !pos.pose && typeof pos.easting === "number" && typeof pos.northing === "number"
         && pos.zone !== undefined && typeof pos.eastingM !== "number") {
-      pos = { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
+      pos = { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.easting, northingM: pos.northing };
     }
     if (!pos.utm && !pos.pose && typeof pos.mgrs !== "string" && typeof pos.lat !== "number"
         && typeof pos.eastingM !== "number" && pos.position) {
-      return normalizePositionUtm(pos.position);
+      return normalizePositionUtm(pos.position, context);
     }
   }
   return toUtm(pos);
@@ -97,7 +98,7 @@ export function normalizePositionUtm(pos) {
 
 /** UTM -> { lat, lon, utm: { easting, northing, eastingM, northingM, zone, hemisphere, band }, mgrs } (MGRS 1 м). */
 export function worldPoint(zone, hemisphere, eastingM, northingM) {
-  const hemi = hemisphere ?? "N";
+  const hemi = hemisphere === "N" || hemisphere === "S" ? hemisphere : resolveHemisphere(hemisphere ?? null);
   const ll = utmToLatLon(zone, hemi, eastingM, northingM);
   const band = latitudeBand(ll.lat);
   const d = describePosition({ zone, hemisphere: hemi, eastingM, northingM });
@@ -111,12 +112,12 @@ export function worldPoint(zone, hemisphere, eastingM, northingM) {
 
 function pointFromAny(pos) {
   const u = normalizePositionUtm(pos);
-  return worldPoint(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+  return worldPoint(u.zone, resolveHemisphere(u), u.eastingM, u.northingM);
 }
 
 /** Приводит позицию к сетке UTM заданной зоны (на стыке зон). */
 function toZoneGrid(u, zone, hemisphere) {
-  const h = u.hemisphere ?? "N";
+  const h = resolveHemisphere(u, hemisphere);
   if (u.zone === zone && h === hemisphere) return { e: u.eastingM, n: u.northingM };
   const ll = utmToLatLon(u.zone, h, u.eastingM, u.northingM);
   const re = latLonToUtm(ll.lat, ll.lon, { zone });
@@ -399,10 +400,10 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
   const profileId = resolveProfileId(unit, env);
   const cls = resolveMobilityClass(unit, env, profileId);
   const startPos = unitAnchorPos(unit);
-  const startU = normalizePositionUtm(startPos);
-  const goalU = normalizePositionUtm(targetPos);
+  const startU = normalizePositionUtm(startPos, env?.aoGridFrame ?? env ?? null);
+  const goalU = normalizePositionUtm(targetPos, env?.aoGridFrame ?? (env && env.hemisphere ? env : startU));
   const zone = startU.zone;
-  const hemi = startU.hemisphere ?? "N";
+  const hemi = resolveHemisphere(startU);
   const goalG = toZoneGrid(goalU, zone, hemi);
 
   // грунт: старт, середина, цель (предварительно), затем уточнение по точкам маршрута
@@ -624,10 +625,10 @@ function routePointsOf(route) {
 
 function gridOfRoute(route) {
   const pts = routePointsOf(route);
-  if (!pts.length) return { zone: null, hemi: "N", grid: [] };
+  if (!pts.length) return { zone: null, hemi: null, grid: [] };
   const first = normalizePositionUtm(pts[0]);
   const zone = first.zone;
-  const hemi = first.hemisphere ?? "N";
+  const hemi = resolveHemisphere(first);
   const grid = pts.map((p) => toZoneGrid(normalizePositionUtm(p), zone, hemi));
   return { zone, hemi, grid };
 }
@@ -989,7 +990,7 @@ function loadRatioOf(unit = {}, env = {}) {
 
 function pointLatLon(pos) {
   const u = normalizePositionUtm(pos);
-  const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+  const ll = utmToLatLon(u.zone, resolveHemisphere(u), u.eastingM, u.northingM);
   return { lat: ll.lat, lon: ll.lon, u };
 }
 
@@ -1002,13 +1003,13 @@ function asLonLat(p) {
     if (typeof p.lon === "number" && typeof p.lat === "number") return { lon: p.lon, lat: p.lat };
     if (typeof p.mgrs === "string") {
       const u = normalizePositionUtm(p);
-      const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+      const ll = utmToLatLon(u.zone, resolveHemisphere(u), u.eastingM, u.northingM);
       return { lon: ll.lon, lat: ll.lat };
     }
   }
   if (typeof p === "string") {
     const u = normalizePositionUtm(p);
-    const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+    const ll = utmToLatLon(u.zone, resolveHemisphere(u), u.eastingM, u.northingM);
     return { lon: ll.lon, lat: ll.lat };
   }
   return null;
@@ -1637,7 +1638,7 @@ export function updateSoldiersWorldPositions(unit, bearingDeg = 0, formationMode
   const brg = Number.isFinite(bearingDeg) ? bearingDeg : 0;
   const anchor = normalizePositionUtm(unitAnchorPos(unit));
   const zone = anchor.zone;
-  const hemi = anchor.hemisphere ?? "N";
+  const hemi = resolveHemisphere(anchor);
   const soldiers = unit.soldiers.filter(Boolean);
   const living = soldiers.filter(isSoldierAlive);
   const slots = formationSlots(formation, living.length);

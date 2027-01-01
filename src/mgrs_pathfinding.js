@@ -6,7 +6,7 @@
 // Полностью детерминировано.
 
 import { readFileSync } from "node:fs";
-import { describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
+import { withHemisphere, resolveHemisphere, describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
@@ -31,11 +31,12 @@ const DEG = Math.PI / 180;
 
 // ------------------------------------------------------------------ геометрия
 
-function normPos(pos) {
+function normPos(pos, context = null) {
+  pos = withHemisphere(pos, context);
   if (pos && typeof pos === "object" && !pos.utm && !pos.pose
       && typeof pos.easting === "number" && typeof pos.northing === "number" && pos.zone !== undefined
       && typeof pos.eastingM !== "number") {
-    pos = { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
+    pos = { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.easting, northingM: pos.northing };
   }
   return toUtm(pos);
 }
@@ -256,7 +257,7 @@ function getCachedUtmPoints(pts) {
   const utm = new Array(len);
   for (let i = 0; i < len; i++) {
     const u = normPos(pts[i]);
-    utm[i] = { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+    utm[i] = { zone: u.zone, hemisphere: resolveHemisphere(u), eastingM: u.eastingM, northingM: u.northingM };
   }
   utmPtsCache.set(pts, { input: snapshotInput(pts), utm });
   return utm;
@@ -268,10 +269,10 @@ function toLocalFactory(origin) {
   const oe = origin.eastingM;
   const on = origin.northingM;
   const fn = (pos) => {
-    const u = normPos(pos);
+    const u = normPos(pos, oh);
     let e = u.eastingM; let n = u.northingM;
-    if (u.zone !== oz || (u.hemisphere ?? "N") !== oh) {
-      const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+    if (u.zone !== oz || resolveHemisphere(u, oh) !== oh) {
+      const ll = utmToLatLon(u.zone, resolveHemisphere(u, oh), u.eastingM, u.northingM);
       const re = latLonToUtm(ll.lat, ll.lon, { zone: oz });
       e = re.eastingM; n = re.northingM;
     }
@@ -835,8 +836,9 @@ export function findPath(req = {}) {
     mover.maxSideSlopeDeg = loadInfo.effectiveMaxSideSlopeDeg;
     mover.massRatio = loadInfo.massRatio;
   }
-  const startU = normPos(req.start);
-  const origin = { zone: startU.zone, hemisphere: startU.hemisphere ?? "N", eastingM: startU.eastingM, northingM: startU.northingM };
+  const requestFrame = req.aoGridFrame ?? req.env ?? null;
+  const startU = normPos(requestFrame ? withHemisphere(req.start, requestFrame) : req.start);
+  const origin = { zone: startU.zone, hemisphere: resolveHemisphere(startU), eastingM: startU.eastingM, northingM: startU.northingM };
   const toLocal = toLocalFactory(origin);
   const S = { x: 0, y: 0 };
   const Gt = toLocal(req.goal);

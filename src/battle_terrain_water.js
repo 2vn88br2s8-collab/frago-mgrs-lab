@@ -3,7 +3,7 @@
 // Онлайн-данные не кэшируются и не сохраняются: в сохранениях хранятся только параметры запроса и контрольная сумма.
 
 import WATER_LIMITS_DATA from "../data/water_crossing_limits.json" with { type: "json" };
-import { latLonToUtm, utmToLatLon, toUtm } from "./mgrs.js";
+import { withHemisphere, resolveHemisphere, latLonToUtm, utmToLatLon, toUtm } from "./mgrs.js";
 import { clipRingToBbox, simplifyRing } from "./battle_terrain_areas.js";
 
 export const WATER_LIMITS = Object.freeze(
@@ -950,17 +950,20 @@ export function getCrossingsVersion(envOrState) {
   return bucket ? bucket.version : 0;
 }
 
-export function pointToUtmSafe(p, zone, hemisphere = "N") {
+export function pointToUtmSafe(p, zone, hemisphere = null) {
   if (!p) return null;
   if (typeof p.lat === "number" && typeof p.lon === "number") {
     const u = latLonToUtm(p.lat, p.lon, zone);
     return { e: u.eastingM, n: u.northingM };
   }
-  const u = toUtm(p);
-  if (u.zone === zone && (u.hemisphere ?? "N") === hemisphere) {
+  const u = toUtm(withHemisphere(p, typeof hemisphere === "string" ? hemisphere : null));
+  const h = resolveHemisphere(u);
+  // Без явного полушария целевая сетка остаётся в полушарии самой точки.
+  const targetH = hemisphere ?? h;
+  if (u.zone === zone && h === targetH) {
     return { e: u.eastingM, n: u.northingM };
   }
-  const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+  const ll = utmToLatLon(u.zone, h, u.eastingM, u.northingM);
   const proj = latLonToUtm(ll.lat, ll.lon, zone);
   return { e: proj.eastingM, n: proj.northingM };
 }

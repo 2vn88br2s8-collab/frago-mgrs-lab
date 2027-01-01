@@ -10,7 +10,7 @@
 import { toAoGrid, elevationAt as demElevationAt, createHostomelTerrainEnv, getActiveAoGridFrame } from "./terrain_dem.js";
 import { getSoilAtLatLon, usdaTextureClass, SOIL_DATA } from "./theater_soil_map.js";
 import { LAND_COVER_MATRIX, getLandCoverProfile } from "./environment_weather.js";
-import { utmToLatLon, describePosition, toUtm } from "./mgrs.js";
+import { resolveHemisphere, utmToLatLon, describePosition, toUtm } from "./mgrs.js";
 
 export const TERRAIN_PROVIDERS_CONTRACT_VERSION = "1.0.0";
 
@@ -213,7 +213,7 @@ function frameForPoint(p) {
   if (fr) return fr;
   try {
     const u = toUtm(typeof p === "string" ? p : p);
-    if (u && Number.isInteger(u.zone)) return { zone: u.zone, hemisphere: u.hemisphere ?? (typeof u.lat === "number" && u.lat < 0 ? "S" : "N") };
+    if (u && Number.isInteger(u.zone)) return { zone: u.zone, hemisphere: resolveHemisphere(u) };
   } catch { /* нет собственной зоны */ }
   return null;
 }

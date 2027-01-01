@@ -3,7 +3,7 @@
 // Все вычисления детерминированы.
 
 import { readFileSync } from "node:fs";
-import {
+import { withHemisphere, resolveHemisphere,
   toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters,
   latLonToMgrs, mgrsToLatLon, utmToMgrs, NATO_MILS_PER_CIRCLE,
 } from "./mgrs.js";
@@ -26,11 +26,12 @@ function finite(v, name) {
 // ---------------------------------------------------------------- позиции
 
 /** Позиция: строка MGRS, {mgrs}, {lat, lon}, UTM {eastingM|easting, northingM|northing, zone}, pose. */
-export function normalizePosition(pos) {
+export function normalizePosition(pos, context = null, context2 = null) {
+  pos = withHemisphere(pos, context, context2);
   if (pos && typeof pos === "object" && !pos.utm && !pos.pose
       && typeof pos.easting === "number" && typeof pos.northing === "number" && pos.zone !== undefined
       && typeof pos.eastingM !== "number") {
-    pos = { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
+    pos = { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.easting, northingM: pos.northing };
   }
   return toUtm(pos);
 }
@@ -233,8 +234,8 @@ function buildLosCacheKey(spec, obsU, tgtU, eyeH, sil, terrain, segments, obsGro
       segKey += ";" + s.startM + "," + s.endM + "," + s.type + "," + (s.heightM ?? "") + "," + (s.density ?? "") + "," + (s.extinctionPerM ?? "") + "," + (s.opaque ? 1 : 0);
     }
   }
-  return terrTag + "|" + obsU.zone + "|" + (obsU.hemisphere ?? "N") + "|" + obsU.eastingM + "," + obsU.northingM
-    + "|" + tgtU.zone + "|" + (tgtU.hemisphere ?? "N") + "|" + tgtU.eastingM + "," + tgtU.northingM
+  return terrTag + "|" + obsU.zone + "|" + resolveHemisphere(obsU) + "|" + obsU.eastingM + "," + obsU.northingM
+    + "|" + tgtU.zone + "|" + resolveHemisphere(tgtU) + "|" + tgtU.eastingM + "," + tgtU.northingM
     + "|" + eyeH + "|" + sil.bottomM + "," + sil.topM + "|" + obsGround + "," + tgtGround
     + "|" + (curv ? 1 : 0) + "|" + k + "|" + step + "|" + threshold + "|" + segKey;
 }
@@ -288,8 +289,21 @@ function cloneLosResultFromEntry(entry) {
 }
 
 export function computeLineOfSight(spec = {}) {
-  const obsU = normalizePosition(spec.observer);
-  const tgtU = normalizePosition(spec.target);
+  let obsU, tgtU;
+  const obs = spec.observer, tgt = spec.target;
+  if ((!obs || typeof obs !== "object" || obs.hemisphere === "N" || obs.hemisphere === "S" || typeof obs.lat === "number"
+        || (obs.utm && (obs.utm.hemisphere === "N" || obs.utm.hemisphere === "S")))
+      && (!tgt || typeof tgt !== "object" || tgt.hemisphere === "N" || tgt.hemisphere === "S" || typeof tgt.lat === "number"
+        || (tgt.utm && (tgt.utm.hemisphere === "N" || tgt.utm.hemisphere === "S")))) {
+    obsU = normalizePosition(obs);
+    tgtU = normalizePosition(tgt);
+  } else {
+    // Недостающее полушарие берётся из среды/рельефа запроса, активной сетки или другого конца отрезка.
+    const frameH = spec.aoGridFrame ?? spec.env ?? null;
+    const terrainH = typeof spec.terrain === "function" ? (spec.terrain._evalENHemisphere ?? null) : null;
+    obsU = normalizePosition(withHemisphere(obs, frameH, terrainH), null, tgt);
+    tgtU = normalizePosition(withHemisphere(tgt, frameH, terrainH), null, obsU);
+  }
   const D = distanceMeters(obsU, tgtU);
   if (!(D > 0)) throw new RangeError("Observer and target must be distinct positions");
   const az = azimuthDeg(obsU, tgtU);
@@ -353,7 +367,7 @@ export function computeLineOfSight(spec = {}) {
   const obsE = obsU.eastingM;
   const obsN = obsU.northingM;
   const obsZone = obsU.zone;
-  const obsHemi = obsU.hemisphere ?? "N";
+  const obsHemi = resolveHemisphere(obsU);
   const dE = tgtU.eastingM - obsE;
   const dN = tgtU.northingM - obsN;
   const reusablePt = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;

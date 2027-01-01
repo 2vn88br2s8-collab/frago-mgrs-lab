@@ -6,7 +6,7 @@ import SOIL_WETNESS_DATA from "../data/soil_trafficability_params.json" with { t
 // Детерминированно, без Math.random, без DOM, без хранения онлайн-данных.
 
 import { readFileSync } from "node:fs";
-import { toUtm, latLonToUtm, utmToLatLon, describePosition } from "./mgrs.js";
+import { withHemisphere, resolveHemisphere, toUtm, latLonToUtm, utmToLatLon, describePosition } from "./mgrs.js";
 import { createPhysicalEntity, computeMaxSpeedMps } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
@@ -306,14 +306,15 @@ export function computeOffroadSpeedMps(mover, offroadSurface, soilFactor, ground
 
 // ------------------------------------------------------------------ геометрия
 
-function normPosUtm(pos) {
+function normPosUtm(pos, context = null) {
   if (!pos) throw new Error("Missing position");
+  pos = withHemisphere(pos, context);
   if (typeof pos === "string") return toUtm(pos);
   if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && typeof pos.zone === "number") {
-    return { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.eastingM, northingM: pos.northingM };
+    return { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.eastingM, northingM: pos.northingM };
   }
   if (typeof pos.easting === "number" && typeof pos.northing === "number" && typeof pos.zone === "number") {
-    return { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
+    return { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.easting, northingM: pos.northing };
   }
   if (typeof pos.lat === "number" && typeof pos.lon === "number") return latLonToUtm(pos.lat, pos.lon);
   if (typeof pos.mgrs === "string") return toUtm(pos.mgrs);
@@ -321,19 +322,19 @@ function normPosUtm(pos) {
 }
 
 function pointToUtmInZone(p, zone, hemisphere) {
-  if (typeof p.eastingM === "number" && typeof p.northingM === "number" && p.zone === zone && (p.hemisphere ?? "N") === hemisphere) {
+  if (typeof p.eastingM === "number" && typeof p.northingM === "number" && p.zone === zone && resolveHemisphere(p, hemisphere) === hemisphere) {
     return { e: p.eastingM, n: p.northingM };
   }
-  if (typeof p.easting === "number" && typeof p.northing === "number" && p.zone === zone && (p.hemisphere ?? "N") === hemisphere) {
+  if (typeof p.easting === "number" && typeof p.northing === "number" && p.zone === zone && resolveHemisphere(p, hemisphere) === hemisphere) {
     return { e: p.easting, n: p.northing };
   }
   if (typeof p.lat === "number" && typeof p.lon === "number") {
     const u = latLonToUtm(p.lat, p.lon, { zone });
     return { e: u.eastingM, n: u.northingM };
   }
-  const u = normPosUtm(p);
-  if (u.zone === zone && (u.hemisphere ?? "N") === hemisphere) return { e: u.eastingM, n: u.northingM };
-  const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+  const u = normPosUtm(p, hemisphere);
+  if (u.zone === zone && resolveHemisphere(u) === hemisphere) return { e: u.eastingM, n: u.northingM };
+  const ll = utmToLatLon(u.zone, resolveHemisphere(u), u.eastingM, u.northingM);
   const rz = latLonToUtm(ll.lat, ll.lon, { zone });
   return { e: rz.eastingM, n: rz.northingM };
 }
@@ -580,8 +581,21 @@ function buildRoadGraph(roadSegments, zone, hemisphere) {
   };
 }
 
-export function getRoadGraph(roadSegments, zone, hemisphere = "N") {
+export function getRoadGraph(roadSegments, zone, hemisphere = null) {
   if (!Array.isArray(roadSegments) || roadSegments.length === 0) return null;
+  if (hemisphere === null || hemisphere === undefined) {
+    let firstPoint = null;
+    for (const seg of roadSegments) {
+      const pts = seg && (seg.points ?? seg.line);
+      if (!Array.isArray(pts)) continue;
+      for (const q of pts) {
+        if (q && typeof q === "object" && !Array.isArray(q) &&
+            (q.hemisphere === "N" || q.hemisphere === "S" || typeof q.lat === "number")) { firstPoint = q; break; }
+      }
+      if (firstPoint) break;
+    }
+    hemisphere = resolveHemisphere(firstPoint);
+  }
   let byZone = roadGraphCache.get(roadSegments);
   if (!byZone) { byZone = new Map(); roadGraphCache.set(roadSegments, byZone); }
   const key = zone + ":" + hemisphere;
@@ -1184,9 +1198,9 @@ function planSingleLeg(req, modeId) {
   const season = seasonForGround(req, groundState);
   const turnDurationMin = Number(req.turnDurationMin) > 0 ? Number(req.turnDurationMin) : DEFAULT_TURN_DURATION_MIN;
 
-  const startU = normPosUtm(req.start);
+  const startU = normPosUtm(req.start, req.aoGridFrame ?? req.env ?? null);
   const zone = startU.zone;
-  const hemisphere = startU.hemisphere ?? "N";
+  const hemisphere = resolveHemisphere(startU);
   const goalU = pointToUtmInZone(req.goal, zone, hemisphere);
   const oe = startU.eastingM;
   const on = startU.northingM;

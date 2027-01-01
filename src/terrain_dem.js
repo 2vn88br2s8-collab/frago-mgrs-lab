@@ -7,7 +7,7 @@
 // Чистый ES-модуль без DOM, полностью детерминированный, без сеточной привязки результата.
 
 import {
-  toUtm, describePosition, utmToLatLon, latLonToUtm, distanceMeters, setActiveGridAnchor,
+  toUtm, describePosition, utmToLatLon, latLonToUtm, distanceMeters, setActiveGridAnchor, setActiveFrameHemisphere, resolveHemisphere,
 } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
 import { defaultLocalTerrainDataset, LOCAL_TERRAIN_DATASETS, localTerrainDatasetsForBbox, normalizeLatLonBbox, localDatasetHemisphere } from "./local_terrain_data.js";
@@ -56,13 +56,15 @@ export function createAoGridFrame(bboxOrCenter) {
       hemisphere = u.hemisphere ?? (lat < 0 ? "S" : "N");
     } else if (Number.isInteger(src.zone)) {
       zone = src.zone;
-      hemisphere = src.hemisphere ?? "N";
+      hemisphere = resolveHemisphere(src);
     }
   }
   if (!Number.isInteger(zone) || zone < 1 || zone > 60) {
     throw new TypeError("createAoGridFrame: нужен bbox {latMin, latMax, lonMin, lonMax}, центр {lat, lon} или {zone, hemisphere}");
   }
-  if (hemisphere !== "S") hemisphere = "N";
+  if (hemisphere !== "S" && hemisphere !== "N") {
+    throw new RangeError("createAoGridFrame: не задано полушарие UTM (hemisphere)");
+  }
   const frame = {
     zone,
     hemisphere,
@@ -92,6 +94,7 @@ let ACTIVE_FRAME = null;
 // Якорь моста устаревшей сетки (mgrs.js): только центр активной сетки боя; без неё — null (без места по умолчанию).
 function publishGridAnchor() {
   const f = ACTIVE_FRAME;
+  setActiveFrameHemisphere(f ? f.hemisphere : null);
   if (f && Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) setActiveGridAnchor({ lat: f.centerLat, lon: f.centerLon });
   else setActiveGridAnchor(null);
 }
