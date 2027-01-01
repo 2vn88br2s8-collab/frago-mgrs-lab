@@ -1468,8 +1468,8 @@ function planSingleLeg(req, modeId) {
     }
     if (cover === "open_field") {
       if (wetlandIdx && pointInPolyIndex(wetlandIdx, e, n)) cover = "wetland";
-      else if (urbanIdx && pointInPolyIndex(urbanIdx, e, n)) cover = "urban_light";
-      else if (forestIdx && pointInPolyIndex(forestIdx, e, n)) cover = "forest";
+      else if (!landCoverRaster && urbanIdx && pointInPolyIndex(urbanIdx, e, n)) cover = "urban_light";
+      else if (!landCoverRaster && forestIdx && pointInPolyIndex(forestIdx, e, n)) cover = "forest";
     }
 
     let soilFactor = 1;

@@ -714,8 +714,11 @@ test("Волна B+C Фаза 5: fireIntensity в приказе и общий f
 });
 
 test("Волна B+C WEGO: одновременные подшаги и честная остановка в точке встречного контакта в тумане войны", () => {
-  const startZ = { ...ANCHOR };
-  const startR = offsetMeters(ANCHOR, 1400, 0);
+  // Изменение требования 2027-01-01: вся игровая математика использует 10 м растр.
+  // Прежняя линия ANCHOR → 1400 м на восток пересекает застройку растра, LOS перекрыта, встречный контакт не возникает.
+  // Сценарий сдвинут на 500 м к северу, где линия открыта, чтобы по-прежнему проверять остановку в точке контакта.
+  const startZ = offsetMeters(ANCHOR, 0, 500);
+  const startR = offsetMeters(startZ, 1400, 0);
   const units = [
     { id: "z1", name: "ЗСУ-1", side: "zsu", position: { ...startZ }, soldiers: squad("zsu", startZ, 81, ["sq2"]), maneuverMode: "contact" },
     { id: "r1", name: "РФ-1", side: "rf", position: { lat: startR.lat, lon: startR.lon }, soldiers: squad("rf", startR, 82, ["sq2"]), maneuverMode: "contact" },
@@ -748,8 +751,11 @@ test("Волна B+C WEGO: одновременные подшаги и чест
 });
 
 test("Волна B+C WEGO: разная реакция SOP в точке контакта (огонь vs prone + постепенная отрывка без мгновенного dug_in)", () => {
-  const startZ = { ...ANCHOR };
-  const startR = offsetMeters(ANCHOR, 1400, 0);
+  // Изменение требования 2027-01-01: вся игровая математика использует 10 м растр.
+  // Прежняя линия ANCHOR → 1400 м на восток пересекает застройку растра, LOS перекрыта, реакция SOP на контакт не запускается.
+  // Сценарий сдвинут на 500 м к северу, где линия открыта, чтобы по-прежнему проверять реакцию SOP в точке контакта.
+  const startZ = offsetMeters(ANCHOR, 0, 500);
+  const startR = offsetMeters(startZ, 1400, 0);
   const units = [
     { id: "z1", name: "ЗСУ-Огонь", side: "zsu", position: { ...startZ }, soldiers: squad("zsu", startZ, 83, ["sq2"]), maneuverMode: "contact", roe: "weapons_free" },
     { id: "r1", name: "РФ-Укрытие", side: "rf", position: { lat: startR.lat, lon: startR.lon }, soldiers: squad("rf", startR, 84, ["sq2"]), maneuverMode: "contact", onContact: "dig_in", roe: "hold_fire" },

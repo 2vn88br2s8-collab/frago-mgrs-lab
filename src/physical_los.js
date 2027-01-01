@@ -330,6 +330,13 @@ export function computeLineOfSight(spec = {}) {
   }
   const { elevFn, elevNeedsPoint, elevReusePoint, segments } = buildTerrain(terrain, spec.observerGroundM ?? positionElevation(spec.observer), spec.targetGroundM ?? positionElevation(spec.target), D);
   const landCoverRaster = spec.landCoverRaster ?? (terrain && typeof terrain === "object" ? terrain.landCoverRaster : null);
+  if (landCoverRaster && typeof landCoverRaster.sampleSegment === "function" && segments.length) {
+    // Полигоны леса, лесополосы и застройки — только источник растеризации: при 10 м растре их интервалы не участвуют в LOS.
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const t = segments[i].type;
+      if (t === "forest" || t === "urban") segments.splice(i, 1);
+    }
+  }
   if (landCoverRaster && typeof landCoverRaster.sampleSegment === "function") {
     const obsLL = utmToLatLon(obsU.zone, resolveHemisphere(obsU), obsU.eastingM, obsU.northingM);
     const tgtLL = utmToLatLon(tgtU.zone, resolveHemisphere(tgtU), tgtU.eastingM, tgtU.northingM);

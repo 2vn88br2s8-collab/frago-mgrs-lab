@@ -15,6 +15,7 @@ import { updateSoldiersWorldPositions, isSoldierAlive, worldPoint } from "./mane
 import { getFortificationCoverAt } from "./engineering.js";
 import { smokeTransmittanceAlong } from "./fow_istar.js";
 import { parseOsmBuilding } from "./terrain_providers.js";
+import { rasterizeZonesToLandCover } from "./battle_terrain_areas.js";
 import { registerActiveBattleFrameProvider } from "./battle_grid_frame.js";
 
 export const TERRAIN_DEM_CONTRACT_VERSION = "1.0.0";
@@ -709,23 +710,24 @@ export function getTerrainDemCacheStats() {
   };
 }
 
-function naturalCoverAt(p, zones) {
+function naturalCoverAt(p, zones, skipLandcoverPolygons = false) {
   let entry = naturalCoverCaches.get(zones);
   if (!entry || entry.len !== zones.length) {
-    entry = { len: zones.length, map: new Map() };
+    entry = { len: zones.length, map: new Map(), skipMap: new Map() };
     naturalCoverCaches.set(zones, entry);
   }
+  const store = skipLandcoverPolygons ? (entry.skipMap ?? (entry.skipMap = new Map())) : entry.map;
   const key = p.e + "," + p.n;
-  if (entry.map.has(key)) return entry.map.get(key);
-  const res = computeNaturalCoverAt(p, zones);
+  if (store.has(key)) return store.get(key);
+  const res = computeNaturalCoverAt(p, zones, skipLandcoverPolygons);
   if (entry.map.size >= NATURAL_COVER_CACHE_MAX) {
     entry.map.delete(entry.map.keys().next().value);
   }
-  entry.map.set(key, res);
+  store.set(key, res);
   return res;
 }
 
-function computeNaturalCoverAt(p, zones) {
+function computeNaturalCoverAt(p, zones, skipLandcoverPolygons = false) {
   let best = null;
   const pe = p.e; const pn = p.n;
   for (let i = 0; i < zones.length; i++) {
@@ -734,8 +736,8 @@ function computeNaturalCoverAt(p, zones) {
     const pad = z.kind === "railway" ? 12 : (z.kind === "berm" ? 3 : 0);
     if (pe < z._minE - pad || pe > z._maxE + pad || pn < z._minN - pad || pn > z._maxN + pad) continue;
     const poly = z._poly;
-    if (z.kind === "building" && pointInPoly(p, poly)) best = better(best, coverRecord("building", "terrain", z.labelRu, z.id));
-    else if ((z.kind === "forest" || z.kind === "treeline") && pointInPoly(p, poly)) best = better(best, coverRecord("forest", "terrain", z.labelRu, z.id));
+    if (!skipLandcoverPolygons && z.kind === "building" && pointInPoly(p, poly)) best = better(best, coverRecord("building", "terrain", z.labelRu, z.id));
+    else if (!skipLandcoverPolygons && (z.kind === "forest" || z.kind === "treeline") && pointInPoly(p, poly)) best = better(best, coverRecord("forest", "terrain", z.labelRu, z.id));
     else if (z.kind === "brush" && pointInPoly(p, poly)) best = better(best, coverRecord("brush", "terrain", z.labelRu, z.id));
     else if (z.kind === "berm" && (pointInPoly(p, poly) || distToPolygonEdge(p, poly) <= 3)) best = better(best, coverRecord("berm", "terrain", z.labelRu, z.id));
     else if (z.kind === "crater" && pointInPoly(p, poly)) {
@@ -871,6 +873,79 @@ export function findLocalDatasetForBbox(bbox) {
   if (!b) return null;
   const ds = localTerrainDatasetsForBbox(b)[0];
   return ds ? { id: ds.id, bbox: { ...ds.extent } } : null;
+}
+
+
+// 10 м растр земного покрова локального набора: полигоны леса, лесополосы и застройки — только источник растеризации.
+const LOCAL_LANDCOVER_BY_DATASET = new Map();
+const LOCAL_LANDCOVER_BY_ZONES = new WeakMap();
+const localLandCoverStats = { builds: 0, lastMs: 0, lastBytes: 0, lastCols: 0, lastRows: 0 };
+
+export function getLocalLandCoverRasterStats() {
+  return { ...localLandCoverStats };
+}
+
+function landcoverPolygonPoint(p) {
+  if (p && Number.isFinite(p.lat) && Number.isFinite(p.lon)) return p;
+  return null;
+}
+
+function localLandcoverBbox(DS, zones) {
+  const ext = DS && DS.extent;
+  let latMin = ext && ext.latMin, latMax = ext && ext.latMax, lonMin = ext && ext.lonMin, lonMax = ext && ext.lonMax;
+  let ok = [latMin, latMax, lonMin, lonMax].every((v) => Number.isFinite(v)) && latMax > latMin && lonMax > lonMin;
+  if (!ok) {
+    latMin = Infinity; latMax = -Infinity; lonMin = Infinity; lonMax = -Infinity;
+  }
+  for (const z of zones || []) {
+    if (!z || (z.kind !== "forest" && z.kind !== "treeline" && z.kind !== "building")) continue;
+    for (const p of z.polygon || []) {
+      const q = landcoverPolygonPoint(p);
+      if (!q) continue;
+      if (q.lat < latMin) latMin = q.lat;
+      if (q.lat > latMax) latMax = q.lat;
+      if (q.lon < lonMin) lonMin = q.lon;
+      if (q.lon > lonMax) lonMax = q.lon;
+      ok = true;
+    }
+  }
+  if (!ok || !(latMax > latMin) || !(lonMax > lonMin)) return null;
+  return { latMin, latMax, lonMin, lonMax };
+}
+
+function buildLocalLandCoverRaster(DS, zones) {
+  const bbox = localLandcoverBbox(DS, zones);
+  if (!bbox) return null;
+  const t0 = performance.now();
+  const raster = rasterizeZonesToLandCover(zones, bbox, { source: "local_dataset_raster_10m" });
+  localLandCoverStats.builds += 1;
+  localLandCoverStats.lastMs = performance.now() - t0;
+  localLandCoverStats.lastBytes = raster.values ? raster.values.byteLength : (raster.cols * raster.rows);
+  localLandCoverStats.lastCols = raster.cols;
+  localLandCoverStats.lastRows = raster.rows;
+  return raster;
+}
+
+function localLandCoverRasterFor(DS, zones, cacheableDefault) {
+  if (cacheableDefault && DS && DS.id != null) {
+    const key = String(DS.id);
+    if (LOCAL_LANDCOVER_BY_DATASET.has(key)) return LOCAL_LANDCOVER_BY_DATASET.get(key);
+    const raster = buildLocalLandCoverRaster(DS, zones);
+    LOCAL_LANDCOVER_BY_DATASET.set(key, raster);
+    return raster;
+  }
+  if (Array.isArray(zones) && LOCAL_LANDCOVER_BY_ZONES.has(zones)) return LOCAL_LANDCOVER_BY_ZONES.get(zones);
+  const raster = buildLocalLandCoverRaster(DS, zones);
+  if (Array.isArray(zones)) LOCAL_LANDCOVER_BY_ZONES.set(zones, raster);
+  return raster;
+}
+
+function attachLocalLandCoverRaster(env, raster) {
+  Object.defineProperty(env, "landCoverRaster", { value: raster, enumerable: false, writable: true, configurable: true });
+  env.classAt = raster ? raster.classAt : () => 0;
+  env.isForestAt = raster ? raster.isForestAt : () => false;
+  env.isWetlandAt = raster ? raster.isWetlandAt : () => false;
+  env.isBuiltupAt = raster ? raster.isBuiltupAt : () => false;
 }
 
 function buildLocalTerrainEnv(DS, options = {}) {
@@ -1041,6 +1116,10 @@ function buildLocalTerrainEnv(DS, options = {}) {
   env.resolveSoldierCover = (soldier, engineeringState = env.engineeringState) => resolveSoldierCover(soldier, env, engineeringState);
   env._zones = zones;
   Object.defineProperty(env, "_model", { value: model, enumerable: false });
+  const cacheableDefault = options.zones === undefined && baseZones === DS_ZONES
+    && !(options.extraZones && options.extraZones.length) && osmParsed.length === 0;
+  attachLocalLandCoverRaster(env, localLandCoverRasterFor(DS, zones, cacheableDefault));
+  Object.defineProperty(env, "_landCoverDataset", { value: DS, enumerable: false, writable: true });
   elevationAt._demCacheId = getEnvDemId(env);
   fastDemElevFn._demCacheId = elevationAt._demCacheId;
   elevationAt._reusePointSafe = true;
@@ -1068,7 +1147,8 @@ export function coverAt(pos, env = null, engineeringState = null) {
   const FRAME = aoGridFrameOf(E);
   const p = toAoGrid(pos, FRAME);
   const eng = engineeringState ?? (env && !hasEnvCover ? env : null) ?? E.engineeringState ?? null;
-  let best = Array.isArray(E._zones) && E._zones.length ? naturalCoverAt(p, E._zones) : null;
+  const rasterCover = Boolean(E.landCoverRaster && typeof E.landCoverRaster.landCoverAt === "function");
+  let best = Array.isArray(E._zones) && E._zones.length ? naturalCoverAt(p, E._zones, rasterCover) : null;
   if (E.landCoverRaster && typeof E.landCoverRaster.landCoverAt === "function") {
     const ll = (pos && typeof pos === "object" && typeof pos.lat === "number" && typeof pos.lon === "number")
       ? pos : aoPoint(p.e, p.n, FRAME);
@@ -1869,6 +1949,10 @@ export function addOsmBuildingsToEnv(env, buildings, opts = {}) {
   if (Array.isArray(E._osmParsed)) E._osmParsed.push(...parsed);
   E.scene = { ...(E.scene ?? {}), buildings: E.buildings };
   naturalCoverCaches.delete(E._zones);
+  if (E._landCoverDataset !== undefined || E.kind === "local_terrain_env" || E.kind === "flat_terrain_env" || E._zones) {
+    LOCAL_LANDCOVER_BY_ZONES.delete(E._zones);
+    attachLocalLandCoverRaster(E, buildLocalLandCoverRaster(E._landCoverDataset ?? null, E._zones));
+  }
   bumpEnvDemId(E);
   return E;
 }

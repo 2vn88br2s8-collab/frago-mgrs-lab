@@ -897,7 +897,8 @@ function findPathUnchecked(req) {
   const Gt = toLocal(req.goal);
   const surface = surfaceReq;
 
-  const buildings = (req.buildings ?? []).map((b, i) => {
+  const landCoverRasterEarly = req.landCoverRaster ?? req.env?.landCoverRaster ?? null;
+  const buildings = (landCoverRasterEarly ? [] : (req.buildings ?? [])).map((b, i) => {
     const poly = asPolygon(b, toLocal);
     return { id: b.id ?? "building_" + i, poly, ...computeBounds(poly) };
   });
@@ -979,10 +980,13 @@ function findPathUnchecked(req) {
     const poly = corridorPoly({ widthM: 10, ...c });
     return { id: c.id ?? "level_crossing_" + i, type: "level_crossing", poly, ...computeBounds(poly) };
   });
-  const coverIdx = Array.isArray(req.coverAreas) && req.coverAreas.length > 0
-    ? getCoverAreaIndex(req.coverAreas, origin.zone, origin.hemisphere)
-    : null;
   const landCoverRaster = req.landCoverRaster ?? req.env?.landCoverRaster ?? null;
+  const coverAreasSrc = Array.isArray(req.coverAreas) && landCoverRaster
+    ? req.coverAreas.filter((a) => a && (a.cover === "brush" || a.kind === "brush"))
+    : req.coverAreas;
+  const coverIdx = Array.isArray(coverAreasSrc) && coverAreasSrc.length > 0
+    ? getCoverAreaIndex(coverAreasSrc, origin.zone, origin.hemisphere)
+    : null;
   const coverAreas = coverIdx ? coverIdx.polys : EMPTY_ARR;
   const coverLines = (req.coverLines ?? []).map((c, i) => {
     const line = asLine(c, toLocal);
@@ -1283,7 +1287,7 @@ function findPathUnchecked(req) {
       const hitAreas = coverIdx !== null && coverIdx.gridW > 0
         && !(oe + sMaxX < coverIdx.allMinX - EPS || oe + sMinX > coverIdx.allMaxX + EPS || on + sMaxY < coverIdx.allMinY - EPS || on + sMinY > coverIdx.allMaxY + EPS);
       checkCover = hitLinesOrBld || hitAreas;
-      coverOnlyRaster = hitAreas && !hitLinesOrBld && !checkWater;
+      coverOnlyRaster = hitAreas && !hitLinesOrBld && !checkWater && !landCoverRaster;
     }
 
     let exposed = 0;
