@@ -970,7 +970,7 @@ export function createGameState(options = {}) {
   state.initialUnits = deepClone(state.units);
   compactInitialUnits(state);
   state.events = [];
-  state.casevac = createDefaultCasevac(state);
+  state.casevac = createEmptyCasevac(state);
   linkCasevacUnits(state);
   addLog(state, "init", {
     category: "система",
@@ -982,12 +982,11 @@ export function createGameState(options = {}) {
 
 // ------------------------------------------------------------------ челночный CASEVAC (src/casevac_shuttle.js)
 //
-// Кнопка CASEVAC — заявка на подъезд реальной медмашины старшего начальника от
-// тылового стабпункта. Заявка не эвакуирует и не лечит: золотой час тикает, пока
+// Кнопка CASEVAC — заявка на подъезд штатной эвакуационной машины к штатному
+// медицинскому пункту. Заявка не эвакуирует и не лечит: золотой час тикает, пока
 // раненый не выгружен на стабпункте. Таймлайн раненых под управлением челнока
 // продвигает stepCasevacShuttleTurn; мост tccc_turn_bridge их пропускает (1× за ход).
 
-const CASEVAC_STAB_REAR_OFFSET_M = 1500;
 const CASEVAC_ENEMY_FIRE_RADIUS_M = 250;
 
 function casevacUnitsArray(state) {
@@ -1043,7 +1042,10 @@ export function compactInitialUnits(state) {
 function relinkLoadedState(state) {
   ensureLogisticsBySide(state);
   if (!state || typeof state !== "object") return;
-  if (state.casevac && typeof state.casevac === "object") linkCasevacUnits(state);
+  if (state.casevac && typeof state.casevac === "object") {
+    dropLegacyDefaultCasevac(state);
+    linkCasevacUnits(state);
+  }
   compactInitialUnits(state);
   for (const u of state.units || []) {
     if (!u || typeof u !== "object") continue;
@@ -1068,56 +1070,163 @@ function crewRecordsForDamage(unit, ds) {
   return crew.map((id) => byId.get(id)).filter(Boolean);
 }
 
-function defaultStabAnchor(state) {
-  const player = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
-  const units = casevacUnitsArray(state);
-  const friendly = units.filter((u) => u && sideGroup(u.side) === player && posOf(u.position ?? u.mgrs));
-  const pool = friendly.length ? friendly : units.filter((u) => u && posOf(u.position ?? u.mgrs));
-  let rear = null;
-  for (const u of pool) {
-    const p = posOf(u.position ?? u.mgrs);
-    if (!rear || p.northingM < rear.northingM) rear = p;
-  }
-  const base = rear ?? posOf({ lat: 50.6025, lon: 30.1895 });
-  return offsetMeters({ eastingM: base.eastingM, northingM: base.northingM, zone: base.zone, hemisphere: base.hemisphere }, 0, -CASEVAC_STAB_REAR_OFFSET_M);
+const TOE_MEDICAL_KINDS = new Set(["medical", "medical_unit", "medical_point", "company_medical_post", "battalion_medical", "battalion_medical_point"]);
+const TOE_EVAC_ROLES = new Set(["evac", "both"]);
+
+function isLegacyDefaultCasevacItem(item) {
+  if (!item || typeof item !== "object") return false;
+  return /^(stab_rear_|medevac_hq_)/.test(String(item.id ?? "")) || item.isDefault === true || item.placeholder === true;
 }
 
-function createDefaultCasevac(state) {
-  const side = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
-  const anchor = defaultStabAnchor(state);
-  const pos = { lat: anchor.lat, lon: anchor.lon };
-  const sp = createStabilizationPoint({
-    id: "stab_rear_" + side,
-    side,
-    name: "Тыловой стабилизационный пункт (" + sideRu(side, state) + ")",
-    pos,
-    mgrs: anchor.mgrs,
-  });
-  const v = createMedevacVehicle({
-    id: "medevac_hq_" + side,
-    side,
-    name: "Медэвакуационная машина старшего начальника",
-    model: "санитарный автомобиль",
-    pos,
-    mgrs: anchor.mgrs,
-    homeStabPointId: sp.id,
-    litterCapacity: 2,
-    ambulatoryCapacity: 4,
-    mobilityClass: "wheeled",
-    maxSpeedKmh: 50,
-    armorLevel: 1,
-  });
-  const cv = createCasevacShuttleState({ stabPoints: [sp], vehicles: [v], units: casevacUnitsArray(state), turnNumber: 0 });
-  cv.staging = { defaultPlacement: true, placedTurn: null };
-  return cv;
+function createEmptyCasevac(state) {
+  return createCasevacShuttleState({ stabPoints: [], vehicles: [], units: casevacUnitsArray(state), turnNumber: 0 });
+}
+
+function casevacPairAvailable(cv, side) {
+  const match = (x) => x && (!x.side || !side || sideGroup(x.side) === sideGroup(side));
+  const points = (cv.stabPoints || []).filter((p) => match(p) && !isLegacyDefaultCasevacItem(p));
+  const vehicles = (cv.vehicles || []).filter((v) => match(v) && !isLegacyDefaultCasevacItem(v)
+    && v.stage !== "destroyed" && v.stage !== "immobilized");
+  return points.some((p) => vehicles.some((v) => (!v.side || !p.side || sideGroup(v.side) === sideGroup(p.side))));
+}
+
+/** Старые сохранения: удалить нештатный тыл и вернуть недоставленных раненых обычному TCCC. */
+function dropLegacyDefaultCasevac(state) {
+  const cv = state?.casevac;
+  if (!cv || typeof cv !== "object") return;
+  const points = Array.isArray(cv.stabPoints) ? cv.stabPoints : [];
+  const vehicles = Array.isArray(cv.vehicles) ? cv.vehicles : [];
+  const wholeDefault = cv.staging?.defaultPlacement === true;
+  const removedPoints = new Set(points.filter((p) => p && (wholeDefault || isLegacyDefaultCasevacItem(p))).map((p) => p.id));
+  const removedVehicles = vehicles.filter((v) => v && (wholeDefault || isLegacyDefaultCasevacItem(v)));
+  if (!wholeDefault && !removedPoints.size && !removedVehicles.length) return;
+
+  cv.stabPoints = points.filter((p) => p && !wholeDefault && !isLegacyDefaultCasevacItem(p));
+  for (const v of vehicles) {
+    if (!v || removedVehicles.includes(v)) continue;
+    if (removedPoints.has(v.homeStabPointId) || removedPoints.has(v.targetStabPointId)) {
+      removedVehicles.push(v);
+    }
+  }
+  const removedVehicleIds = new Set(removedVehicles.map((v) => v.id));
+  cv.vehicles = vehicles.filter((v) => v && !removedVehicles.includes(v));
+  if (wholeDefault) delete cv.staging;
+
+  const released = new Map();
+  const keyOf = (c, unitId = null) => String(c.unitId ?? unitId) + "/" + String(c.soldierId);
+  const release = (c, unitId = null) => {
+    if (c && c.soldierId !== undefined && c.soldierId !== null) released.set(keyOf(c, unitId), { unitId: c.unitId ?? unitId, soldierId: c.soldierId });
+  };
+
+  for (const field of ["queue", "inProgress"]) {
+    if (!Array.isArray(cv[field])) { cv[field] = []; continue; }
+    const kept = [];
+    for (const q of cv[field]) {
+      if (!q) continue;
+      const unit = casevacUnitsArray(state).find((u) => u && (u.id === q.unitId || u.unitId === q.unitId));
+      const side = q.side ?? unit?.side ?? state.playerSide ?? "zsu";
+      const assignedRemoved = removedVehicleIds.has(q.assignedVehicleId)
+        || removedVehicles.some((v) => (v.assignment?.requestIds || []).includes(q.requestId));
+      if (assignedRemoved || removedPoints.has(q.stabPointId) || removedPoints.has(q.targetStabPointId) || !casevacPairAvailable(cv, side)) {
+        for (const c of q.casualties || []) release(c, q.unitId);
+      } else kept.push(q);
+    }
+    cv[field] = kept;
+  }
+  for (const v of removedVehicles) {
+    for (const c of [...(v.onboard || []), ...(v.loadingPlan || [])]) {
+      release(c, v.assignment?.unitId ?? null);
+      for (const field of ["queue", "inProgress"]) {
+        cv[field] = cv[field].filter((q) => {
+          q.casualties = (q.casualties || []).filter((x) => keyOf(x, q.unitId) !== keyOf(c, v.assignment?.unitId ?? null));
+          return q.casualties.length > 0;
+        });
+      }
+    }
+  }
+  const delivered = new Set((cv.delivered || []).filter(Boolean).map((d) => keyOf(d)));
+  for (const [key, ref] of released) {
+    if (delivered.has(key)) continue;
+    const u = casevacUnitsArray(state).find((x) => x && String(x.id ?? x.unitId) === String(ref.unitId));
+    const sol = (u?.soldiers || u?.roster || []).find((x) => x && String(x.id) === String(ref.soldierId));
+    if (!sol || sol.evacuated) continue;
+    if (sol.casevacShuttle?.source === "vehicle_casevac") continue;
+    delete sol.casevacShuttle;
+    sol.casevacRequested = false;
+    if (sol.tccc?.casevac?.shuttle) sol.tccc.casevac = null;
+  }
+  for (const field of ["routes", "pickupPoints"]) {
+    if (Array.isArray(cv[field])) {
+      cv[field] = cv[field].filter((x) => x && !removedVehicleIds.has(x.vehicleId) && !removedPoints.has(x.stabPointId));
+    }
+  }
+  if ("casevacStaging" in state) {
+    state.casevacStaging = cv.stabPoints.length || cv.vehicles.length ? state.casevacStaging : null;
+  }
+}
+
+function toeCasevacAssets(state) {
+  const points = [];
+  const vehicles = [];
+  const units = casevacUnitsArray(state).filter(Boolean);
+  const uid = (u) => u?.id ?? u?.unitId;
+  const find = (id) => units.find((u) => uid(u) === id) ?? null;
+  const medicalUnit = (u) => [u.structureRole, u.role, u.kind, u.unitType, u.type, u.unitClass].some((x) => TOE_MEDICAL_KINDS.has(x));
+  const position = (u) => u?.position ?? u?.pos ?? u?.mgrs ?? null;
+  const legacy = (id) => /^(stab_rear_|medevac_hq_)/.test(String(id ?? ""));
+  const usable = (u) => u && (u.destroyed !== true) && u.alive !== false;
+  const vehicleUsable = (u) => usable(u) && u.vehicleLost !== true && classifyVehicleState(u) === "operational";
+  const hasVehicle = (u) => Boolean(u.vehicle && (typeof u.vehicle === "object"))
+    || (Array.isArray(u.vehicles) && u.vehicles.some(Boolean))
+    || (Array.isArray(u.equipment) && u.equipment.some((e) => e && Number(e.current) > 0 && ["truck", "ambulance", "apc", "apc_tracked", "apc_wheeled", "ifv", "car", "jeep", "btr", "vehicle"].includes(e.category)));
+
+  const stores = [state.logisticsBySide, state.setup?.logisticsBySide, state.sandboxSetup?.logisticsBySide];
+  const store = stores.find((x) => x && typeof x === "object") ?? {};
+  for (const [side, net] of Object.entries(store)) {
+    if (!net || typeof net !== "object") continue;
+    for (const n of Array.isArray(net.nodes) ? net.nodes : []) {
+      if (!n || n.id == null || legacy(n.id) || !TOE_MEDICAL_KINDS.has(n.kind) || n.destroyed === true) continue;
+      if (n.hostUnitId != null) {
+        const host = find(n.hostUnitId);
+        if (!usable(host)) continue;
+      }
+      points.push({ id: n.id, side: sideGroup(n.side ?? side), name: n.labelRu ?? n.name ?? null, pos: position(n), capacity: n.capacity });
+    }
+    for (const c of Array.isArray(net.carriers) ? net.carriers : []) {
+      if (!c || c.id == null || legacy(c.id) || c.lost === true || c.destroyed === true) continue;
+      const u = find(c.unitId);
+      if (!vehicleUsable(u)) continue;
+      const detachedEvac = c.detached === true && TOE_EVAC_ROLES.has(c.detachRole);
+      if (!detachedEvac && c.kind !== "battalion_medical") continue;
+      vehicles.push({ id: c.id, unitId: uid(u), side: sideGroup(c.side ?? u.side ?? side), name: c.name ?? u.name ?? null,
+        pos: c.position ?? c.pos ?? position(u), src: c, unit: u });
+    }
+  }
+  for (const u of units) {
+    const id = uid(u);
+    if (id == null || legacy(id) || !usable(u)) continue;
+    const medical = medicalUnit(u);
+    if (medical && !points.some((p) => p.id === id) && !Array.from(Object.values(store)).some((net) =>
+      Array.isArray(net?.nodes) && net.nodes.some((n) => n && n.hostUnitId === id && TOE_MEDICAL_KINDS.has(n.kind)))) {
+      points.push({ id, side: sideGroup(u.side), name: u.name ?? null, pos: position(u), capacity: u.capacity });
+    }
+    if (!vehicleUsable(u)) continue;
+    const detachedEvac = TOE_EVAC_ROLES.has(u.detachRole) && u.detached !== false;
+    if (!(detachedEvac || (medical && hasVehicle(u)))) continue;
+    if (vehicles.some((v) => v.id === id || v.unitId === id)) continue;
+    if (!detachedEvac && !hasVehicle(u)) continue;
+    vehicles.push({ id, unitId: id, side: sideGroup(u.side), name: u.name ?? null, pos: position(u), src: u, unit: u });
+  }
+  return { points, vehicles };
 }
 
 /** Создаёт world.casevac при отсутствии (новая партия или старое сохранение). */
 export function ensureCasevacState(state) {
   if (!state || typeof state !== "object") return null;
   if (!state.casevac || typeof state.casevac !== "object" || !Array.isArray(state.casevac.vehicles) || !Array.isArray(state.casevac.stabPoints)) {
-    state.casevac = createDefaultCasevac(state);
+    state.casevac = createEmptyCasevac(state);
   }
+  dropLegacyDefaultCasevac(state);
   if (!Array.isArray(state.casevac.queue)) state.casevac.queue = [];
   if (!Array.isArray(state.casevac.inProgress)) state.casevac.inProgress = [];
   if (!Array.isArray(state.casevac.delivered)) state.casevac.delivered = [];
@@ -1225,7 +1334,13 @@ function placeLabel(o) {
 export function setCasevacStaging(state, { stabilizationPoint = null, medevacVehicle = null } = {}) {
   if (!state || typeof state !== "object") return { ok: false, reason: "invalid_state" };
   const cv = ensureCasevacState(state);
-  const fail = (reason) => ({ ok: false, reason, stabilizationPoint: deepClone(cv.stabPoints[0] ?? null), medevacVehicle: deepClone(cv.vehicles[0] ?? null), casevac: cv });
+  const messages = {
+    stabilization_point_not_toe: "Нет штатного медицинского пункта для размещения.",
+    medevac_vehicle_not_toe: "Нет штатной эвакуационной машины для размещения.",
+    casevac_side_mismatch: "Медицинский пункт и эвакуационная машина должны принадлежать одной стороне.",
+  };
+  const fail = (reason) => ({ ok: false, reason, ...(messages[reason] ? { reasonRu: messages[reason] } : {}),
+    stabilizationPoint: deepClone(cv.stabPoints[0] ?? null), medevacVehicle: deepClone(cv.vehicles[0] ?? null), casevac: cv });
   if (!isPlanningPhase(state)) return fail("not_planning_phase");
   if (!stabilizationPoint && !medevacVehicle) return fail("nothing_to_place");
   if (stabilizationPoint !== null && typeof stabilizationPoint !== "object") return fail("invalid_stabilization_point");
@@ -1238,20 +1353,84 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
   if (spParse.norm && !withinAoBounds(state, spParse.norm)) return fail("stabilization_point_outside_ao");
   if (vParse.norm && !withinAoBounds(state, vParse.norm)) return fail("medevac_vehicle_outside_ao");
 
-  const spId = stabilizationPoint?.id ?? cv.stabPoints[0]?.id ?? null;
-  let sp = cv.stabPoints.find((p) => p.id === spId) ?? null;
-  const vId = medevacVehicle?.id ?? cv.vehicles[0]?.id ?? null;
-  let v = cv.vehicles.find((x) => x.id === vId) ?? null;
+  const assets = toeCasevacAssets(state);
+  const explicitId = (spec) => spec?.id ?? spec?.unitId ?? spec?.carrierId ?? null;
+  const player = sideGroup(state.playerSide ?? "zsu");
+  const matches = (x, id) => x && (x.id === id || (x.unitId !== undefined && x.unitId === id));
+  const own = (x) => !x.side || sideGroup(x.side) === (player ?? "zsu");
+
+  let sp = null;
+  let spAsset = null;
+  if (stabilizationPoint) {
+    const id = explicitId(stabilizationPoint);
+    if (id !== null) {
+      sp = cv.stabPoints.find((p) => p.id === id) ?? null;
+      spAsset = assets.points.find((p) => p.id === id) ?? null;
+    } else {
+      sp = cv.stabPoints[0] ?? null;
+      if (!sp) spAsset = assets.points.find(own) ?? null;
+    }
+    if (!sp && !spAsset) return fail("stabilization_point_not_toe");
+    const source = sp ?? spAsset;
+    if (stabilizationPoint.side !== undefined && sideGroup(stabilizationPoint.side) !== sideGroup(source.side)) return fail("casevac_side_mismatch");
+    if (!sp && !spParse.norm && !spAsset.pos) return fail("stabilization_point_coordinates_required");
+  } else if (cv.stabPoints.length) {
+    sp = null;
+  }
+
+  let v = null;
+  let vAsset = null;
+  if (medevacVehicle) {
+    const id = explicitId(medevacVehicle);
+    if (id !== null) {
+      v = cv.vehicles.find((x) => x.id === id) ?? cv.vehicles.find((x) => x.sourceUnitId === id) ?? null;
+      vAsset = assets.vehicles.find((x) => x.id === id) ?? assets.vehicles.find((x) => matches(x, id)) ?? null;
+    } else {
+      v = cv.vehicles[0] ?? null;
+      if (!v) vAsset = assets.vehicles.find(own) ?? null;
+    }
+    if (!v && !vAsset) return fail("medevac_vehicle_not_toe");
+    const source = v ?? vAsset;
+    if (medevacVehicle.side !== undefined && sideGroup(medevacVehicle.side) !== sideGroup(source.side)) return fail("casevac_side_mismatch");
+  } else if (sp && spParse.norm) {
+    v = cv.vehicles.find((x) => x.homeStabPointId === sp.id) ?? null;
+  }
+
   if (v && v.stage !== "idle_at_stab" && (vParse.norm || spParse.norm)) return fail("medevac_vehicle_busy");
+
+  const targetPoint = sp ?? spAsset ?? cv.stabPoints.find((p) => {
+    const vehicle = v ?? vAsset;
+    return p && (!vehicle?.side || !p.side || sideGroup(p.side) === sideGroup(vehicle.side));
+  }) ?? null;
+  if (medevacVehicle && typeof medevacVehicle.homeStabPointId === "string") {
+    const home = cv.stabPoints.find((p) => p.id === medevacVehicle.homeStabPointId)
+      ?? (spAsset && spAsset.id === medevacVehicle.homeStabPointId ? spAsset : null);
+    const vehicle = v ?? vAsset;
+    if (home && home.side && vehicle?.side && sideGroup(home.side) !== sideGroup(vehicle.side)) return fail("casevac_side_mismatch");
+  }
+  if (vAsset && !v) {
+    const vehicleSide = vAsset.side;
+    if (stabilizationPoint && targetPoint?.side && vehicleSide && sideGroup(targetPoint.side) !== sideGroup(vehicleSide)) return fail("casevac_side_mismatch");
+    if (!vParse.norm && !vAsset.pos && !targetPoint) return fail("medevac_vehicle_coordinates_required");
+  }
+
+  let newSp = null;
+  try {
+    if (spAsset && !sp) {
+      newSp = createStabilizationPoint({ id: spAsset.id, side: spAsset.side, name: typeof stabilizationPoint.name === "string" ? stabilizationPoint.name : spAsset.name,
+        pos: spParse.norm ? posFromNorm(spParse.norm) : spAsset.pos, ...(finiteNum(spAsset.capacity) ? { capacity: spAsset.capacity } : {}) });
+      newSp.sourceUnitId = spAsset.id;
+    }
+  } catch {
+    return fail("invalid_stabilization_point_coordinates");
+  }
 
   const changes = [];
   if (stabilizationPoint) {
     if (!sp) {
-      if (!spParse.norm) return fail("stabilization_point_coordinates_required");
-      sp = createStabilizationPoint({ id: spId ?? ("stab_" + (cv.stabPoints.length + 1)), side: stabilizationPoint.side ?? state.playerSide ?? "zsu",
-        name: stabilizationPoint.name ?? null, pos: posFromNorm(spParse.norm), capacity: stabilizationPoint.capacity });
+      sp = newSp;
       cv.stabPoints.push(sp);
-      changes.push("создан " + sp.name);
+      changes.push("размещён " + sp.name);
     } else {
       if (spParse.norm) {
         const fresh = createStabilizationPoint({ id: sp.id, pos: posFromNorm(spParse.norm) });
@@ -1261,21 +1440,36 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
       }
       if (typeof stabilizationPoint.name === "string") sp.name = stabilizationPoint.name;
       if (finiteNum(stabilizationPoint.capacity)) sp.capacity = Math.max(0, Math.floor(stabilizationPoint.capacity));
-      if (stabilizationPoint.side !== undefined) sp.side = stabilizationPoint.side;
       changes.push("стабпункт «" + sp.name + "» — " + placeLabel(sp));
     }
   }
   if (medevacVehicle && !v) {
-    const home = medevacVehicle.homeStabPointId ?? sp?.id ?? cv.stabPoints[0]?.id ?? null;
-    const homeSp = cv.stabPoints.find((p) => p.id === home) ?? null;
-    const at = vParse.norm ? posFromNorm(vParse.norm) : homeSp ? homeSp.pos : null;
-    if (!at) return fail("medevac_vehicle_coordinates_required");
-    v = createMedevacVehicle({ ...medevacVehicle, id: vId ?? ("medevac_" + (cv.vehicles.length + 1)), pos: at, mgrs: null, homeStabPointId: home });
+    const requestedHome = medevacVehicle.homeStabPointId;
+    const homeSp = (requestedHome != null ? cv.stabPoints.find((p) => p.id === requestedHome && (!p.side || !vAsset.side || sideGroup(p.side) === sideGroup(vAsset.side))) : null)
+      ?? (sp && (!sp.side || !vAsset.side || sideGroup(sp.side) === sideGroup(vAsset.side)) ? sp : null)
+      ?? cv.stabPoints.find((p) => !p.side || !vAsset.side || sideGroup(p.side) === sideGroup(vAsset.side)) ?? null;
+    const at = vParse.norm ? posFromNorm(vParse.norm) : (vAsset.pos ?? homeSp?.pos ?? null);
+    const src = vAsset.src ?? {};
+    const u = vAsset.unit ?? {};
+    const props = {};
+    for (const k of ["litterCapacity", "ambulatoryCapacity", "mobilityClass", "maxSpeedKmh", "armorLevel", "model"]) {
+      const value = src[k] ?? u[k] ?? u.vehicle?.[k];
+      if (value !== undefined && value !== null) props[k] = value;
+    }
+    // Числовые ограничения переносятся только из существующего штатного средства;
+    // явная настройка параметров уже зарегистрированной машины остаётся ниже.
+    for (const k of ["litterCapacity", "ambulatoryCapacity", "maxSpeedKmh", "armorLevel"]) {
+      if (finiteNum(medevacVehicle[k])) props[k] = medevacVehicle[k];
+      else if (k in props && !finiteNum(props[k])) delete props[k];
+    }
+    v = createMedevacVehicle({ ...props, id: vAsset.id, side: vAsset.side, name: vAsset.name,
+      pos: at, mgrs: null, homeStabPointId: homeSp?.id ?? null });
+    v.sourceUnitId = vAsset.unitId;
     cv.vehicles.push(v);
     changes.push("добавлена " + v.name);
   } else if (v) {
     const spec = medevacVehicle ?? {};
-    if (typeof spec.homeStabPointId === "string" && cv.stabPoints.some((p) => p.id === spec.homeStabPointId)) v.homeStabPointId = spec.homeStabPointId;
+    if (typeof spec.homeStabPointId === "string" && cv.stabPoints.some((p) => p.id === spec.homeStabPointId && (!p.side || !v.side || sideGroup(p.side) === sideGroup(v.side)))) v.homeStabPointId = spec.homeStabPointId;
     if (vParse.norm) {
       const fresh = createMedevacVehicle({ id: v.id, pos: posFromNorm(vParse.norm) });
       v.pos = fresh.pos;
@@ -1291,10 +1485,15 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
     if (finiteNum(spec.litterCapacity)) v.litterCapacity = Math.max(0, Math.floor(spec.litterCapacity));
     if (finiteNum(spec.ambulatoryCapacity)) v.ambulatoryCapacity = Math.max(0, Math.floor(spec.ambulatoryCapacity));
     if (typeof spec.mobilityClass === "string") v.mobilityClass = spec.mobilityClass.toLowerCase() === "tracked" ? "tracked" : "wheeled";
-    if (finiteNum(spec.maxSpeedKmh) && spec.maxSpeedKmh > 0) v.maxSpeedKmh = spec.maxSpeedKmh;
+    if (finiteNum(spec.maxSpeedKmh)) v.maxSpeedKmh = spec.maxSpeedKmh;
     if (finiteNum(spec.armorLevel)) v.armorLevel = Math.max(0, spec.armorLevel);
-    if (spec.side !== undefined) v.side = spec.side;
     if (medevacVehicle || spParse.norm) changes.push("медмашина «" + v.name + "» — " + placeLabel(v));
+  }
+  // Если машина была размещена раньше медицинского пункта, связываем её с размещённым пунктом той же стороны.
+  if (stabilizationPoint && sp) {
+    for (const existing of cv.vehicles) {
+      if (existing && !existing.homeStabPointId && (!existing.side || !sp.side || sideGroup(existing.side) === sideGroup(sp.side))) existing.homeStabPointId = sp.id;
+    }
   }
   cv.staging = { defaultPlacement: false, placedTurn: state.turn ?? null };
   linkCasevacUnits(state);
@@ -1350,6 +1549,11 @@ export function submitCasevacRequest(state, { unitId, soldierIds = null, priorit
   if (!ids.length) {
     return { ok: false, request: null, queueLength: qLen(), reason: missing.length ? "soldier_not_found" : unwounded.length ? "soldier_not_wounded" : "no_soldiers",
       rejected: [...missing.map((id) => ({ soldierId: id, reason: "soldier_not_found" })), ...unwounded.map((id) => ({ soldierId: id, reason: "soldier_not_wounded" }))] };
+  }
+  if (!casevacPairAvailable(cv, sideGroup(unit.side))) {
+    const reasonRu = "Нет штатного медицинского пункта или штатной эвакуационной машины. Раненые остаются на месте под обычным учётом TCCC.";
+    return { ok: false, request: null, queueLength: qLen(), reason: "no_toe_casevac_assets", reasonRu,
+      rejected: ids.map((id) => ({ soldierId: id, reason: "no_toe_casevac_assets", reasonRu })) };
   }
   const pr = typeof priority === "string"
     ? ({ urgent: 3, priority: 2, routine: 1 }[priority.toLowerCase()] ?? 0)

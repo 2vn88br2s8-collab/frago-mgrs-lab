@@ -40,25 +40,12 @@ function woundedOf(unit, n) {
 const gh = (s) => (typeof s.goldenHourElapsedMin === "number" ? s.goldenHourElapsedMin : s.tccc?.casualty?.minute ?? 0);
 
 suite("Стабпункт и медмашина по умолчанию");
-test("createGameState создаёт тыловой стабпункт и медмашину старшего начальника в координатах AO (MGRS/UTM)", () => {
+// requirement change 2027-01-01: no non-TOE units per user
+test("createGameState не создаёт нештатный тыловой стабпункт и медмашину старшего начальника", () => {
   const st = world();
   assert(st.casevac && typeof st.casevac === "object", "world.casevac создан");
-  assertEqual(st.casevac.stabPoints.length, 1);
-  assertEqual(st.casevac.vehicles.length, 1);
-  const sp = st.casevac.stabPoints[0];
-  const v = st.casevac.vehicles[0];
-  assertEqual(typeof sp.mgrs, "string");
-  assert(/^[0-9]{1,2}[A-Z]/.test(sp.mgrs), "MGRS стабпункта: " + sp.mgrs);
-  assert(sp.pos && typeof sp.pos.lat === "number" && sp.pos.utm && typeof sp.pos.utm.eastingM === "number", "UTM/lat стабпункта");
-  assertEqual(sp.side, "zsu");
-  const d = distanceMeters(sp.pos, ANCHOR);
-  assert(d > 1000 && d < 2500, "стабпункт в тылу дружественных сил, дистанция " + d);
-  assert(sp.pos.lat < ANCHOR.lat, "стабпункт южнее (в тылу) подразделения ЗСУ");
-  assertEqual(v.homeStabPointId, sp.id);
-  assertEqual(v.stage, "idle_at_stab");
-  assert(distanceMeters(v.pos, sp.pos) < 1, "машина стоит на стабпункте");
-  assert(v.litterCapacity >= 1 && v.ambulatoryCapacity >= 1, "вместимость лежачих/сидячих");
-  assert(!("hex" in sp) && !("hex" in v), "без гексов");
+  assertEqual(st.casevac.stabPoints.length, 0);
+  assertEqual(st.casevac.vehicles.length, 0);
   JSON.parse(JSON.stringify(TE.serializeGameState(st)));
 });
 

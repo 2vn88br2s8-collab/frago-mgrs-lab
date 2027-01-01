@@ -541,7 +541,7 @@ function drawRoute(ctx, pts, etaMin, opts) {
 // Правила включаются, только если вызывающий передал контекст мира (opts.world):
 // 1) до боя (выбор поля боя, развёртывание, подготовка) медицинские пункты не рисуются;
 // 2) в бою рисуются только реальные пункты своей стороны; автосозданный движком
-//    тыл по умолчанию (casevac.staging.defaultPlacement === true) виден только при активной эвакуации или доставленных;
+//    тыл по умолчанию (casevac.staging.defaultPlacement === true) — заглушка и не рисуется никогда;
 // 3) плашки статуса и «Доставлено» — только при раненых/эвакуациях, иначе только
 //    знак медицинского пункта по Наказу №140;
 // 4) пункты противника видны только при выключенном тумане войны или обнаружении.
@@ -708,14 +708,14 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
     let pickups = pickupPointsOf(casevacState);
     let showPills = true;
     if (rules) {
-      showPills = casevacHasActivity(casevacState);
-      if (isDefaultCasevacPlacement(casevacState) && !showPills) {
+      if (isDefaultCasevacPlacement(casevacState)) {
         result.hidden = "default_placement";
         safeCall(ctx, "restore");
         return result;
       }
-      stabs = stabs.filter((sp) => sp.placeholder !== true && sp.isDefault !== true);
-      vehicles = vehicles.filter((v) => v.placeholder !== true && v.isDefault !== true);
+      const legacyDefault = (item) => /^(stab_rear_|medevac_hq_)/.test(String(item.id ?? ""));
+      stabs = stabs.filter((sp) => sp.placeholder !== true && sp.isDefault !== true && !legacyDefault(sp));
+      vehicles = vehicles.filter((v) => v.placeholder !== true && v.isDefault !== true && !legacyDefault(v));
       const viewer = normSide(world?.viewerSide ?? world?.playerSide ?? opts.viewerSide ?? "zsu") ?? "zsu";
       const fog = world ? (world.fowEnabled !== false && world.fogEnabled !== false) : true;
       const detectedIds = detectedIdsOf(world);
@@ -728,6 +728,7 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
       stabs = stabs.filter(visibleToViewer);
       vehicles = vehicles.filter(visibleToViewer);
       if (!stabs.length && !vehicles.length) pickups = [];
+      showPills = casevacHasActivity(casevacState);
     }
 
     // 1. Маршруты — под знаками.

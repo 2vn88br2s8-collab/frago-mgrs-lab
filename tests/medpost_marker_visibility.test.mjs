@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { drawCasevacOverlay, isPreBattleWorld, isDefaultCasevacPlacement, casevacHasActivity } from "../ui/mgrs_casevac_overlay.js";
 import { createGameState, setCasevacStaging, submitCasevacRequest } from "../src/turn_engine.js";
+import { createStabilizationPoint, createMedevacVehicle } from "../src/casevac_shuttle.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 let passed = 0;
@@ -41,14 +42,33 @@ const view = {
   },
 };
 
-function freshWorld() {
+// requirement change 2027-01-01: no non-TOE units per user
+function medicalUnits() {
+  return [
+    { id: "toe-med-point", name: "Медицинский пункт батальона", side: "zsu", structureRole: "medical", position: { lat: 50.59, lon: 30.18 }, soldiers: [] },
+    { id: "toe-med-vehicle", name: "Санитарная машина", side: "zsu", structureRole: "medical", position: { lat: 50.5905, lon: 30.1805 }, vehicle: { category: "ambulance", count: 1 }, soldiers: [] },
+  ];
+}
+
+function realWorld() {
   return createGameState({
     seed: 7,
     units: [
       { id: "z1", name: "1-е отделение", side: "zsu", position: { lat: 50.6, lon: 30.19 }, soldiers: [] },
       { id: "r1", name: "1-е отделение РФ", side: "rf", position: { lat: 50.62, lon: 30.2 }, soldiers: [] },
+      ...medicalUnits(),
     ],
   });
+}
+
+// Старый сохранённый нештатный тыл передаётся непосредственно оверлею.
+function freshWorld() {
+  const w = realWorld();
+  const pos = { lat: 50.585, lon: 30.189 };
+  w.casevac.stabPoints = [createStabilizationPoint({ id: "stab_rear_zsu", side: "zsu", pos })];
+  w.casevac.vehicles = [createMedevacVehicle({ id: "medevac_hq_zsu", side: "zsu", pos, homeStabPointId: "stab_rear_zsu" })];
+  w.casevac.staging = { defaultPlacement: true, placedTurn: null };
+  return w;
 }
 function draw(cv, world, extra = {}) {
   const { ctx, calls } = createMockCtx();
@@ -56,7 +76,8 @@ function draw(cv, world, extra = {}) {
   return { res, calls, t: texts(calls) };
 }
 
-test("движок создаёт тыл по умолчанию с признаком staging.defaultPlacement = true", () => {
+// requirement change 2027-01-01: no non-TOE units per user
+test("сохранённый нештатный тыл распознаётся по признаку staging.defaultPlacement = true", () => {
   const w = freshWorld();
   assert.ok(w.casevac, "world.casevac создан");
   assert.equal(w.casevac.staging?.defaultPlacement, true);
@@ -92,7 +113,7 @@ test("в бою автосозданный тыл по умолчанию не �
 });
 
 test("в бою размещённый игроком стабпункт без раненых — только знак Наказа №140, без плашек", () => {
-  const w = freshWorld();
+  const w = realWorld();
   const r = setCasevacStaging(w, { stabilizationPoint: { pos: { lat: 50.59, lon: 30.18 } }, medevacVehicle: { pos: { lat: 50.5905, lon: 30.1805 } } });
   assert.equal(r.ok, true, r.reason);
   assert.equal(isDefaultCasevacPlacement(w.casevac), false);
@@ -107,8 +128,8 @@ test("в бою размещённый игроком стабпункт без 
 });
 
 test("плашки появляются, когда есть заявка на эвакуацию", () => {
-  const w = freshWorld();
-  setCasevacStaging(w, { stabilizationPoint: { pos: { lat: 50.59, lon: 30.18 } } });
+  const w = realWorld();
+  setCasevacStaging(w, { stabilizationPoint: { id: "toe-med-point", pos: { lat: 50.59, lon: 30.18 } }, medevacVehicle: { id: "toe-med-vehicle" } });
   w.casevac.queue.push({ requestId: "q1", unitId: "z1", casualties: [{ soldierId: "s1" }], status: "queued", pickupPos: { lat: 50.6, lon: 30.19 } });
   assert.equal(casevacHasActivity(w.casevac), true);
   const { res, t } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
@@ -118,8 +139,8 @@ test("плашки появляются, когда есть заявка на �
 });
 
 test("плашка «Доставлено» при delivered > 0", () => {
-  const w = freshWorld();
-  setCasevacStaging(w, { stabilizationPoint: { pos: { lat: 50.59, lon: 30.18 } } });
+  const w = realWorld();
+  setCasevacStaging(w, { stabilizationPoint: { id: "toe-med-point", pos: { lat: 50.59, lon: 30.18 } }, medevacVehicle: { id: "toe-med-vehicle" } });
   const sp = w.casevac.stabPoints[0];
   const rec = { soldierId: "s9", stabPointId: sp.id, status: "stabilized_at_stab" };
   w.casevac.delivered.push(rec);
@@ -130,8 +151,8 @@ test("плашка «Доставлено» при delivered > 0", () => {
 });
 
 test("пункт противника скрыт, пока не обнаружен; свой виден всегда", () => {
-  const w = freshWorld();
-  setCasevacStaging(w, { stabilizationPoint: { pos: { lat: 50.59, lon: 30.18 } } });
+  const w = realWorld();
+  setCasevacStaging(w, { stabilizationPoint: { id: "toe-med-point", pos: { lat: 50.59, lon: 30.18 } }, medevacVehicle: { id: "toe-med-vehicle" } });
   const enemySp = { ...w.casevac.stabPoints[0], id: "stab_rf_1", side: "rf", pos: { lat: 50.615, lon: 30.205 } };
   const enemyV = { ...w.casevac.vehicles[0], id: "med_rf_1", side: "rf", pos: { lat: 50.615, lon: 30.205 } };
   const cv = { ...w.casevac, stabPoints: [...w.casevac.stabPoints, enemySp], vehicles: [...w.casevac.vehicles, enemyV] };
@@ -149,8 +170,11 @@ test("пункт противника скрыт, пока не обнаруже
   assert.equal(rfViewer.res.stabPoints, 1, "для игрока РФ свой — пункт РФ");
 });
 
+// Прямой вызов низкоуровневой отрисовки без мира сохранён для совместимости;
+// эталон теперь — явно размещённый штатный пункт.
 test("без контекста мира сохраняется прежняя отрисовка (совместимость)", () => {
-  const w = freshWorld();
+  const w = realWorld();
+  assert.equal(setCasevacStaging(w, { stabilizationPoint: { id: "toe-med-point" } }).ok, true);
   const { res, t } = draw(w.casevac, undefined);
   assert.equal(res.stabPoints, 1);
   assert.ok(t.includes("Доставлено: 0"));
@@ -202,16 +226,17 @@ test("тыл по умолчанию в бою без эвакуаций скр�
   }
 });
 
-test("тыл по умолчанию с заявкой в очереди показывается вместе с плашками", () => {
+// requirement change 2027-01-01: no non-TOE units per user
+test("тыл по умолчанию с заявкой в очереди скрыт", () => {
   for (const w of defaultWorlds()) {
     addQueuedRequest(w);
     const { res, t } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
-    assert.equal(res.stabPoints, 1);
-    assert.equal(res.vehicles, 1);
-    assert.equal(res.hidden, null);
-    assert.equal(res.pills, 2);
-    assert.ok(t.includes("Доставлено: 0"), t.join("|"));
-    assert.ok(t.includes("Ожидание"), t.join("|"));
+    assert.equal(res.stabPoints, 0);
+    assert.equal(res.vehicles, 0);
+    assert.equal(res.hidden, "default_placement");
+    assert.equal(res.pills, 0);
+    assert.equal(res.routes + res.pickupPoints, 0);
+    assert.equal(t.length, 0);
     assert.equal(isDefaultCasevacPlacement(w.casevac), true, "отрисовка не меняет признак размещения");
   }
   const states = [
@@ -224,19 +249,20 @@ test("тыл по умолчанию с заявкой в очереди пок�
     const w = freshWorld();
     activate(w);
     const { res } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
-    assert.equal(res.stabPoints, 1);
-    assert.equal(res.vehicles, 1);
-    assert.equal(res.pills, 2);
+    assert.equal(res.stabPoints, 0);
+    assert.equal(res.vehicles, 0);
+    assert.equal(res.pills, 0);
   }
 });
 
-test("тыл по умолчанию показывается после доставки раненых", () => {
+// requirement change 2027-01-01: no non-TOE units per user
+test("тыл по умолчанию скрыт после доставки раненых", () => {
   for (const w of defaultWorlds()) {
     addDelivery(w);
     const { res, t } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
-    assert.equal(res.stabPoints, 1);
-    assert.equal(res.vehicles, 1);
-    assert.ok(t.includes("Доставлено: 1"), t.join("|"));
+    assert.equal(res.stabPoints, 0);
+    assert.equal(res.vehicles, 0);
+    assert.equal(t.length, 0);
   }
 });
 
@@ -259,16 +285,34 @@ test("активный тыл по умолчанию скрыт до боя", (
   }
 });
 
-test("активный тыл по умолчанию противника скрыт до обнаружения", () => {
+test("активный нештатный тыл по умолчанию противника скрыт всегда", () => {
   const w = freshWorld();
   addQueuedRequest(w);
   const rf = { ...w, phaseLabel: "Планирование: ЗСУ", playerSide: "rf", fowEnabled: true, intelView: { enemyContacts: [] }, intelVisibleEnemyIds: [] };
   const hidden = draw(w.casevac, rf);
   assert.equal(hidden.res.stabPoints, 0);
   assert.equal(hidden.res.vehicles, 0);
+  // requirement change 2027-01-01: no non-TOE units per user
   const seen = draw(w.casevac, { ...rf, intelVisibleEnemyIds: [w.casevac.stabPoints[0].id, w.casevac.vehicles[0].id] });
-  assert.equal(seen.res.stabPoints, 1);
-  assert.equal(seen.res.vehicles, 1);
+  assert.equal(seen.res.stabPoints, 0);
+  assert.equal(seen.res.vehicles, 0);
+});
+
+test("старые нештатные пункты и машины не рисуются и рядом со штатными", () => {
+  const w = realWorld();
+  assert.equal(setCasevacStaging(w, { stabilizationPoint: { id: "toe-med-point" }, medevacVehicle: { id: "toe-med-vehicle" } }).ok, true);
+  const legacy = freshWorld();
+  addQueuedRequest(w);
+  const cv = { ...w.casevac,
+    stabPoints: [...w.casevac.stabPoints, ...legacy.casevac.stabPoints],
+    vehicles: [...w.casevac.vehicles, ...legacy.casevac.vehicles] };
+  const res = draw(cv, { ...w, phaseLabel: "Планирование: ЗСУ" }).res;
+  assert.equal(res.stabPoints, 1);
+  assert.equal(res.vehicles, 1);
+  legacy.casevac.staging = { defaultPlacement: false, placedTurn: 1 };
+  addQueuedRequest(legacy);
+  const moved = draw(legacy.casevac, { ...legacy, phaseLabel: "Планирование: ЗСУ" }).res;
+  assert.equal(moved.stabPoints + moved.vehicles + moved.routes + moved.pickupPoints, 0);
 });
 
 console.log("medpost_marker_visibility: " + passed + "/" + (passed + failures.length) + " PASS");
