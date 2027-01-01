@@ -230,6 +230,10 @@ export function mountHudNext(app) {
         if (next) { next.focus(); next.setSelectionRange(start, end); }
       }, { once: true });
     }
+    const mobilePanel = window.matchMedia("(max-width: 979px)").matches;
+    const workspace = root.querySelector("#hnWorkspace");
+    workspace.inert = mobilePanel && !panelOpen;
+    workspace.setAttribute("aria-hidden", String(mobilePanel && !panelOpen));
     root.querySelector('[data-hn="toggle-panel"]').setAttribute("aria-expanded", String(panelOpen));
     root.classList.toggle("hn-panel-open", panelOpen);
   }
@@ -299,6 +303,13 @@ export function mountHudNext(app) {
       case "fow": app.setFowEnabled?.(state().fowEnabled === false); app.renderAll?.(); render(); break;
       default: break;
     }
+  });
+
+  root.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape" || !panelOpen || !window.matchMedia("(max-width: 979px)").matches) return;
+    panelOpen = false;
+    render();
+    root.querySelector('[data-hn="toggle-panel"]').focus();
   });
 
   document.body.classList.add("hud-next-active");
