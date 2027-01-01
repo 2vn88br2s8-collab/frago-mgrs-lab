@@ -115,7 +115,8 @@ test("computeSalvoCepM совпадает с КВО залпа обычной з
 // ------------------------------------------------------------------ старший начальник
 suite("higher HQ");
 function hqScenario() {
-  const h = hq.createHigherHqState({ side: "zsu", seed: 5 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const h = hq.createHigherHqState({ side: "zsu", seed: 5, frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 } });
   hq.requestHigherHqSupport(h, { type: "higher_fire_salvo", target: { x: 1200, y: 1500 }, leadTimeTurns: 0, turn: 1 });
   const mk = (id, side, x, y) => ({ id, side, position: { x, y }, soldiers: Array.from({ length: 8 }, (_, i) => createSoldier({ side, id: id + "_" + i, seed: i + 1 })), suppression: 0, morale: 100 });
   const units = [mk("rf_1", "rf", 1210, 1490), mk("rf_hidden", "rf", 1250, 1520), mk("zsu_1", "zsu", 1230, 1500), mk("rf_far", "rf", 5000, 5000)];

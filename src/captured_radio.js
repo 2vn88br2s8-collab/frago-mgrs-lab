@@ -9,7 +9,6 @@
 
 import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
 import { describePosition } from "./mgrs.js";
-import { getActiveAoGridFrame } from "./terrain_dem.js";
 import { createRng, hashSeed } from "./rng.js";
 import { resolveUnitRadio, evaluateDirectLink, toMetricPosition, metricDistanceM } from "./comms_ew.js";
 import { trackContacts, ECHELON_RU } from "./sensor_fusion.js";
@@ -167,7 +166,7 @@ function failed(reason, code, turn, extra = {}) {
  * options: { turn, seed, radioModelId, networkId, maxCaptureDistanceM, radioCondition, forceSalvage, catalog, id }
  */
 export function captureEnemyRadio(captor, enemyUnit, options = {}) {
-  return withBattleFrame({ contexts: [options, captor], active: getActiveAoGridFrame(), sources: [captor, enemyUnit] }, () => captureEnemyRadioWithBattleFrame(captor, enemyUnit, options));
+  return withBattleFrame({ opts: [options], contexts: [captor], sources: [captor, enemyUnit] }, () => captureEnemyRadioWithBattleFrame(captor, enemyUnit, options));
 }
 
 function captureEnemyRadioWithBattleFrame(captor, enemyUnit, options = {}) {
@@ -279,7 +278,7 @@ function unitOrbat(u) {
  * Переданный contactTracker не изменяется: возвращается обновлённая копия.
  */
 export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTracker = null, options = {}) {
-  return withBattleFrame({ contexts: [options, options?.comms, capturedState, contactTracker], active: getActiveAoGridFrame(), sources: [options?.listenerPosition, capturedState, enemyUnits, contactTracker] }, () => getCapturedRadioIntelWithBattleFrame(capturedState, enemyUnits, contactTracker, options));
+  return withBattleFrame({ opts: [options, options?.comms], states: [capturedState, contactTracker], sources: [options?.listenerPosition, capturedState, enemyUnits, contactTracker] }, () => getCapturedRadioIntelWithBattleFrame(capturedState, enemyUnits, contactTracker, options));
 }
 
 function getCapturedRadioIntelWithBattleFrame(capturedState, enemyUnits = [], contactTracker = null, options = {}) {

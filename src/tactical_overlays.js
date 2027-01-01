@@ -17,8 +17,8 @@ import {
   computeHorizonDistanceM,
 } from "./environment_weather.js";
 import { describePosition, mgrsToLatLon } from "./mgrs.js";
-import { getActiveAoGridFrame, createAoGridFrame } from "./terrain_dem.js";
-import { asBattleFrame, contextBattleFrame, unitsBattleFrame, frameOfPoint, missingBattleFrame } from "./battle_grid_frame.js";
+import { createAoGridFrame } from "./terrain_dem.js";
+import { asBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame, withBattleFrame, scopedBattleFrame } from "./battle_grid_frame.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
 import { localTerrainDatasetsForBbox, normalizeLatLonBbox } from "./local_terrain_data.js";
 import { utmToLatLon } from "./mgrs.js";
@@ -26,38 +26,18 @@ import { canEngageByRoe, evaluateWra, ROE_MODES } from "./doctrine_roe_wra.js";
 
 export const TACTICAL_OVERLAYS_CONTRACT_VERSION = "1.0.0";
 
-let overlayScope = null;
-
 function overlayFrame() {
-  const f = overlayScope ? overlayScope.frame : getActiveAoGridFrame();
+  const f = currentBattleFrame();
   if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
   return null;
 }
 
-function resolveOverlayFrame(opts, state, ...points) {
-  const explicit = contextBattleFrame(opts, state);
-  if (explicit) return explicit;
-  const active = getActiveAoGridFrame();
-  if (active) return active;
-  for (const p of points) {
-    const f = frameOfPoint(p);
-    if (f) return f;
-  }
-  for (const list of [opts?.friendlyUnits, opts?.contacts]) {
-    if (!Array.isArray(list)) continue;
-    for (const item of list) {
-      const f = frameOfPoint(item);
-      if (f) return f;
-    }
-  }
-  return unitsBattleFrame(opts, state);
-}
-
 function withOverlayFrame(opts, state, points, fn) {
-  const previous = overlayScope;
-  overlayScope = { frame: resolveOverlayFrame(opts, state, ...points) };
-  try { return fn(); }
-  finally { overlayScope = previous; }
+  return withBattleFrame({
+    opts: [opts],
+    states: [state],
+    sources: [...points, ...(Array.isArray(opts?.friendlyUnits) ? opts.friendlyUnits : []), ...(Array.isArray(opts?.contacts) ? opts.contacts : [])],
+  }, fn);
 }
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -82,9 +62,17 @@ function deepFreeze(o) {
  * Любая позиция -> точка сетки AO { x, y } (UTM района боя, метры): { x, y }, { e, n },
  * { eastingM, northingM }, { lat, lon }, строка MGRS, { mgrs }, юнит с .position/.pos.
  */
+function overlayContext(context, p = null) {
+  if (!context) {
+    const current = scopedBattleFrame();
+    return current ? { opts: { frame: current } } : { sources: [p] };
+  }
+  const direct = asBattleFrame(context);
+  return direct ? { opts: { frame: direct } } : { opts: context, sources: [p] };
+}
+
 export function toOverlayPoint(p, context = null) {
-  const active = context ? (asBattleFrame(context) ?? resolveOverlayFrame(context, context.state ?? null, p)) : null;
-  const f = active ?? (overlayScope ? overlayScope.frame : getActiveAoGridFrame()) ?? frameOfPoint(p);
+  const f = resolveBattleFrame({ ...overlayContext(context, p), required: false });
   const frame = f ? (typeof f.toGrid === "function" ? f : createAoGridFrame({ zone: f.zone, hemisphere: f.hemisphere })) : null;
   const convert = (q) => {
     if (!frame) {
@@ -121,7 +109,7 @@ function tryPoint(p) {
 /** Точка сетки AO -> { x, y, mgrs, lat, lon } (MGRS с точностью 1 м). */
 export function describeOverlayPoint(x, y, elevationM = 0, context = null) {
   try {
-    const explicit = context ? (asBattleFrame(context) ?? resolveOverlayFrame(context, context.state ?? null)) : null;
+    const explicit = context ? resolveBattleFrame({ ...overlayContext(context), required: false }) : null;
     const f = explicit ? { zone: explicit.zone, hemisphere: explicit.hemisphere } : overlayFrame();
     if (!f) return { x: r2(x), y: r2(y), mgrs: null, lat: null, lon: null };
     const d = describePosition({ zone: f.zone, hemisphere: f.hemisphere, eastingM: x, northingM: y }, elevationM);

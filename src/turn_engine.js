@@ -143,7 +143,7 @@ import {
   createCausalityLog,
   recordCausalEvent,
 } from "./aar_causality.js";
-import { battleFrameOption } from "./battle_grid_frame.js";
+import { battleFrameOption, registerBattleTerrainEnv } from "./battle_grid_frame.js";
 
 export const TURN_ENGINE_VERSION = "1.0.0";
 
@@ -755,6 +755,7 @@ export function attachBattleTerrain(state, loaded) {
   delete state.battleTerrainEnv;
   if (!same) state.terrainRequest = req;
   battleTerrainEnvCache.set(state, { request: state.terrainRequest, env });
+  registerBattleTerrainEnv(state, env);
   return { ok: true, attached: true, roadSegments: env.roadSegments?.length ?? 0 };
 }
 

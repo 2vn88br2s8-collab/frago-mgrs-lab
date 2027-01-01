@@ -149,7 +149,8 @@ test("1. FIRE_ZONE_TYPES (ЗСО/НЗО/ПЗО), геометрия UTM/lat-lon/
 // 2. Назначение подразделений разных родов (артиллерия, миномёты, ПТ, пехота) и контроль дальности
 // ---------------------------------------------------------------------------
 test("2. assignUnitsToFireZone: артиллерия, миномёты, ПТ/пехота, дальность и снятие", () => {
-  const state = createFireZonesState({ seed: 202 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const state = createFireZonesState({ seed: 202, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(state, {
     id: "z_mix",
     type: "zso",
@@ -187,7 +188,8 @@ test("2. assignUnitsToFireZone: артиллерия, миномёты, ПТ/п�
 // 3. Режим manual: ожидание команды командира и открытие огня после триггера
 // ---------------------------------------------------------------------------
 test("3. triggerMode: manual — ждёт команду, затем открывает огонь", () => {
-  const state = createFireZonesState({ seed: 303 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const state = createFireZonesState({ seed: 303, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(state, {
     id: "z_man",
     type: "zso",
@@ -237,7 +239,8 @@ test("4. triggerMode: tot — 3 батареи на разных дальнос�
   ];
 
   const totSec = 600;
-  const sched = computeTotSchedule(batteries, targetCentroid, totSec);
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const sched = computeTotSchedule(batteries, targetCentroid, totSec, { frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   assert.equal(sched.totSec, 600);
   assert.equal(sched.schedule.length, 3);
 
@@ -259,7 +262,8 @@ test("4. triggerMode: tot — 3 батареи на разных дальнос�
   }
 
   // Интеграция с stepFireZonesTurn: ждёт totTurn = 2, затем бьёт синхронным налётом
-  const state = createFireZonesState({ seed: 404 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const state = createFireZonesState({ seed: 404, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(state, {
     id: "z_tot",
     type: "zso",
@@ -304,7 +308,8 @@ test("5. triggerMode: enemy_entry — полигон, ROE (weapons_hold/tight/fr
   ];
 
   // 5a. Вне полигона — не стреляет; weapons_hold — блокирует; weapons_tight — ждёт подтверждённого
-  const state = createFireZonesState({ seed: 505 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const state = createFireZonesState({ seed: 505, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(state, { id: "nzo_auto", type: "nzo", triggerMode: "enemy_entry", vertices: poly });
   assignUnitsToFireZone(state, "nzo_auto", [
     { id: "m1", role: "mortar", assetId: "mortar_120", position: { x: 2200, y: 0 }, ammoRemaining: 40 },
@@ -357,7 +362,8 @@ test("5. triggerMode: enemy_entry — полигон, ROE (weapons_hold/tight/fr
   assert.equal(rFire.targetEffects[0].targetId, "e_tank", "Более приоритетная цель (танк) идёт первой");
 
   // 5b. weapons_free с engageAmbiguous: true — стреляет по неопознанному контакту
-  const stateFree = createFireZonesState({ seed: 506 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const stateFree = createFireZonesState({ seed: 506, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(stateFree, { id: "z_free", type: "zso", triggerMode: "enemy_entry", vertices: poly });
   assignUnitsToFireZone(stateFree, "z_free", [
     { id: "m2", role: "mortar", assetId: "mortar_120", position: { x: 2200, y: 0 }, ammoRemaining: 20 },
@@ -388,7 +394,8 @@ test("6. Матрица 3 режима x 3 интенсивности: расх�
     const burns = {};
     const supps = {};
     for (const intensity of ARTILLERY_INTENSITY_MODE_LIST) {
-      const s = createFireZonesState({ seed: 600 });
+      // requirement change 2027-01-01: universal sandbox — explicit battle frame
+      const s = createFireZonesState({ seed: 600, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
       createFireZone(s, { id: "z", type: "zso", triggerMode: "manual", vertices: poly });
       assignUnitsToFireZone(s, "z", [
         { id: "h1", role: "artillery", assetId: "howitzer_152", position: { x: 3150, y: -3000 }, ammoRemaining: 100 },
@@ -424,7 +431,8 @@ test("7. Жёсткий лимит ammoNormRounds (с обрезкой посл�
   ];
 
   // 7a. Лимит нормы БК = 10 при залпе 6 -> ход 1: 6 сн., ход 2: обрезано до 4 сн., завершение ammo_norm_exhausted
-  const sNorm = createFireZonesState({ seed: 701 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const sNorm = createFireZonesState({ seed: 701, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(sNorm, { id: "z_norm", type: "zso", triggerMode: "manual", vertices: poly });
   assignUnitsToFireZone(sNorm, "z_norm", [
     { id: "h1", role: "artillery", assetId: "howitzer_122", position: { x: 1100, y: -2000 }, ammoRemaining: 50 },
@@ -454,7 +462,8 @@ test("7. Жёсткий лимит ammoNormRounds (с обрезкой посл�
   assert.equal(n3.totalRoundsFired, 0, "После исчерпания нормы БК стрельба не возобновляется");
 
   // 7b. Периодичность intervalTurns = 2 и длительность durationTurns = 4 (методический огонь)
-  const sMeth = createFireZonesState({ seed: 702 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const sMeth = createFireZonesState({ seed: 702, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   createFireZone(sMeth, { id: "z_meth", type: "zso", triggerMode: "manual", vertices: poly });
   assignUnitsToFireZone(sMeth, "z_meth", [
     { id: "h2", role: "artillery", assetId: "howitzer_122", position: { x: 1100, y: -2000 }, ammoRemaining: 50 },
@@ -488,7 +497,8 @@ test("7. Жёсткий лимит ammoNormRounds (с обрезкой посл�
 // ---------------------------------------------------------------------------
 test("8. 100% детерминизм по seed и lossless JSON round-trip", () => {
   function runScenario(seed, useRoundTrip) {
-    let s = createFireZonesState({ seed });
+    // requirement change 2027-01-01: universal sandbox — explicit battle frame
+    let s = createFireZonesState({ seed, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
     createFireZone(s, {
       id: "z_det",
       type: "pzo",

@@ -8,10 +8,9 @@
 // и в браузере без синхронного XHR и без предзагрузки через browser_node_fs).
 
 import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
-import { getActiveAoGridFrame } from "./terrain_dem.js";
 import { toUtm, distanceMeters, describePosition, offsetMeters, latLonToUtm } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
-import { withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame } from "./battle_grid_frame.js";
+import { withBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const COMMS_EW_VERSION = "1.0.0";
 
@@ -135,7 +134,7 @@ export function resolveUnitRadio(unit, options = {}) {
 
 /** Приводит позицию (строка MGRS, {mgrs}, {lat,lon}, {easting,northing}, {x,y}, unit) к UTM. */
 function activeGridBase() {
-  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
+  const f = currentBattleFrame();
   if (!f || !Number.isInteger(f.zone)) return missingBattleFrame("comms_ew");
   const zone = f.zone;
   const hemisphere = f.hemisphere === "S" ? "S" : "N";
@@ -179,7 +178,7 @@ export function toMetricPosition(pos, ref = null) {
   }
   try {
     if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && !pos.hemisphere && !pos.utm && !pos.pose && typeof pos.mgrs !== "string" && !Number.isFinite(pos.lat)) {
-      const f = ref ? referenceGrid(ref) : (scopedBattleFrame() ?? getActiveAoGridFrame());
+      const f = ref ? referenceGrid(ref) : (currentBattleFrame());
       if (f) return toUtm({ ...pos, zone: pos.zone ?? f.zone, hemisphere: f.hemisphere });
       missingBattleFrame("comms_ew");
     }
@@ -193,7 +192,7 @@ export function toMetricPosition(pos, ref = null) {
 }
 
 export function metricDistanceM(a, b, context = null) {
-  return withBattleFrame({ contexts: [context ? (asBattleFrame(context) ? { frame: asBattleFrame(context) } : context) : null], active: getActiveAoGridFrame(), sources: [a, b] },
+  return withBattleFrame({ opts: [context ? (asBattleFrame(context) ? { frame: asBattleFrame(context) } : context) : null], sources: [a, b] },
     () => distanceMeters(toMetricPosition(a), toMetricPosition(b)));
 }
 
@@ -245,7 +244,7 @@ function obstacleList(env) {
  * Возвращает { checked, clear, blocked, minClearanceM, blockedAtM, fresnelClear }.
  */
 export function checkRadioLos(a, b, env = {}, options = {}) {
-  return withBattleFrame({ contexts: [options, env], active: getActiveAoGridFrame(), sources: [a, b, env, options, options?.jammers, options?.hq, options?.relays, env?.jammers] }, () => checkRadioLosWithBattleFrame(a, b, env, options));
+  return withBattleFrame({ opts: [options], envs: [env], sources: [a, b, env, options, options?.jammers, options?.hq, options?.relays, env?.jammers] }, () => checkRadioLosWithBattleFrame(a, b, env, options));
 }
 
 function checkRadioLosWithBattleFrame(a, b, env = {}, options = {}) {
@@ -376,7 +375,7 @@ function distPointToSegment(p, a, b) {
  * Уровень подавления РЭБ линии связи (0..1) с учётом помехозащищённости радиостанций.
  */
 export function jammingOnLink(nodeA, nodeB, radioA, radioB, jammers, options = {}) {
-  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [nodeA, nodeB, radioA, radioB, jammers, options, options?.jammers, options?.hq, options?.relays] }, () => jammingOnLinkWithBattleFrame(nodeA, nodeB, radioA, radioB, jammers, options));
+  return withBattleFrame({ opts: [options], sources: [nodeA, nodeB, radioA, radioB, jammers, options, options?.jammers, options?.hq, options?.relays] }, () => jammingOnLinkWithBattleFrame(nodeA, nodeB, radioA, radioB, jammers, options));
 }
 
 function jammingOnLinkWithBattleFrame(nodeA, nodeB, radioA, radioB, jammers, options = {}) {
@@ -601,7 +600,7 @@ function weatherFromContext(env, options) {
  * Возвращает { status: "good"|"degraded"|"lost", quality 0..1, distanceM, los, jamming, reasons }.
  */
 export function evaluateDirectLink(a, b, env = {}, options = {}) {
-  return withBattleFrame({ contexts: [options, env], active: getActiveAoGridFrame(), sources: [a, b, env, options, options?.jammers, options?.hq, options?.relays, env?.jammers] }, () => evaluateDirectLinkWithBattleFrame(a, b, env, options));
+  return withBattleFrame({ opts: [options], envs: [env], sources: [a, b, env, options, options?.jammers, options?.hq, options?.relays, env?.jammers] }, () => evaluateDirectLinkWithBattleFrame(a, b, env, options));
 }
 
 function evaluateDirectLinkWithBattleFrame(a, b, env = {}, options = {}) {
@@ -713,7 +712,7 @@ function isCommandNode(n) {
  * Возвращает сериализуемое состояние связи { turn, sides, units: {id: {...}}, logEntries }.
  */
 export function evaluateCommsNetwork(units, env = {}, options = {}) {
-  return withBattleFrame({ contexts: [options, env], active: getActiveAoGridFrame(), sources: [units, env, options, options?.jammers, options?.hq, options?.relays, env?.jammers] }, () => evaluateCommsNetworkWithBattleFrame(units, env, options));
+  return withBattleFrame({ opts: [options], envs: [env], sources: [units, env, options, options?.jammers, options?.hq, options?.relays, env?.jammers] }, () => evaluateCommsNetworkWithBattleFrame(units, env, options));
 }
 
 function evaluateCommsNetworkWithBattleFrame(units, env = {}, options = {}) {
@@ -885,7 +884,7 @@ function evaluateCommsNetworkWithBattleFrame(units, env = {}, options = {}) {
 
 /** Оценка связи по состоянию партии turn_engine (state.units + state.hq). */
 export function evaluateStateComms(state, env = {}, options = {}) {
-  return withBattleFrame({ contexts: [options, env, state], active: getActiveAoGridFrame(), sources: [state, env?.jammers] }, () => evaluateStateCommsWithBattleFrame(state, env, options));
+  return withBattleFrame({ opts: [options], envs: [env], states: [state], sources: [state, env?.jammers] }, () => evaluateStateCommsWithBattleFrame(state, env, options));
 }
 
 function evaluateStateCommsWithBattleFrame(state, env = {}, options = {}) {
@@ -1147,7 +1146,7 @@ function positionOfAny(p) {
  * emitters — глушилки GNSS как излучающие источники для РТР (activeEmission: true у работающих).
  */
 export function evaluateGnssJamming(posOrUnit, jammers = [], options = {}) {
-  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [posOrUnit, jammers, options, options?.jammers, options?.hq, options?.relays] }, () => evaluateGnssJammingWithBattleFrame(posOrUnit, jammers, options));
+  return withBattleFrame({ opts: [options], sources: [posOrUnit, jammers, options, options?.jammers, options?.hq, options?.relays] }, () => evaluateGnssJammingWithBattleFrame(posOrUnit, jammers, options));
 }
 
 function evaluateGnssJammingWithBattleFrame(posOrUnit, jammers = [], options = {}) {
@@ -1208,7 +1207,7 @@ function isOecmJammer(raw) {
 
 /** Активные излучающие средства РЭБ (глушилки GNSS и постановщики помех РЛС) как цели для РТР. */
 export function listEwEmitters(jammers = [], options = {}) {
-  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [jammers, options, options?.jammers, options?.hq, options?.relays] }, () => listEwEmittersWithBattleFrame(jammers, options));
+  return withBattleFrame({ opts: [options], sources: [jammers, options, options?.jammers, options?.hq, options?.relays] }, () => listEwEmittersWithBattleFrame(jammers, options));
 }
 
 function listEwEmittersWithBattleFrame(jammers = [], options = {}) {
@@ -1278,7 +1277,7 @@ function angleDiffDeg(a, b) {
  * Постановщики помех возвращаются с activeEmission: true (пеленгуются РТР).
  */
 export function evaluateRadarOecm(radar, jammers = [], options = {}) {
-  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [radar, jammers, options, options?.jammers, options?.hq, options?.relays] }, () => evaluateRadarOecmWithBattleFrame(radar, jammers, options));
+  return withBattleFrame({ opts: [options], sources: [radar, jammers, options, options?.jammers, options?.hq, options?.relays] }, () => evaluateRadarOecmWithBattleFrame(radar, jammers, options));
 }
 
 function evaluateRadarOecmWithBattleFrame(radar, jammers = [], options = {}) {

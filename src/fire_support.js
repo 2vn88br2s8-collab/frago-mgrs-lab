@@ -24,7 +24,7 @@ import { getFortificationCoverAt } from "./engineering.js";
 import { evaluateGnssJamming } from "./comms_ew.js";
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import { vehicleProfileOf } from "./squad_combat.js";
-import { asBattleFrame, contextBattleFrame, frameOfPoint, plainBattleFrame, missingBattleFrame } from "./battle_grid_frame.js";
+import { asBattleFrame, contextBattleFrame, frameOfPoint, plainBattleFrame, missingBattleFrame, resolveBattleFrame } from "./battle_grid_frame.js";
 
 export const FIRE_SUPPORT_CONTRACT_VERSION = "1.0.0";
 export const DEFAULT_TURN_MINUTES = 5;
@@ -66,8 +66,14 @@ export function toMetricPoint(pos) {
 }
 
 function frameOf(state) {
-  if (state && state.frame && state.frame.kind === "utm") return state.frame;
-  if (state && state.frame && typeof state.frame.toGrid === "function") return plainBattleFrame(asBattleFrame(state.frame));
+  if (!state) return null;
+  // Явно локальная метрическая сетка: не подменять её сеткой другого источника.
+  if (state.frame === null || state.frame?.kind === "metric") return null;
+  if (state.frame && state.frame.kind === "utm") return state.frame;
+  if (state.frame && typeof state.frame.toGrid === "function") return plainBattleFrame(resolveBattleFrame({ state }));
+  if (state.aoGridFrame || state.fireSupport?.frame || state.doctrineConfig || state.ao || state.fixture) {
+    return plainBattleFrame(resolveBattleFrame({ state, required: false }));
+  }
   return null;
 }
 
@@ -314,10 +320,11 @@ export function createFireSupportState(opts = {}) {
     nextId: 1,
     logEntries: [],
   };
-  const initialFrame = opts.frame && opts.frame.kind !== "metric"
-    ? (asBattleFrame(opts.frame) && !frameOfPoint(opts.frame) ? asBattleFrame(opts.frame) : null)
-    : (!opts.frame ? contextBattleFrame(opts) : null);
-  if (opts.frame && !initialFrame) adoptFrame(state, opts.frame);
+  const positionalFrame = opts.frame && frameOfPoint(opts.frame);
+  let initialFrame = null;
+  if (opts.frame?.kind === "metric") initialFrame = null;
+  else if (positionalFrame) adoptFrame(state, opts.frame);
+  else initialFrame = contextBattleFrame(opts);
   if (initialFrame) state.frame = plainBattleFrame(initialFrame);
   for (const b of opts.batteries || []) addBattery(state, b);
   return state;
@@ -787,7 +794,9 @@ function fortAt(engineering, state, unit, g) {
  */
 export function applyIndirectFireImpacts(units, impacts, spec = {}, rng, opts = {}) {
   const contextFrame = !opts.gridState && !opts.frame ? contextBattleFrame(opts) : null;
-  const state = opts.gridState ?? { frame: opts.frame ?? plainBattleFrame(contextFrame) ?? null };
+  const explicitImpactFrame = opts.frame && opts.frame.kind !== "metric" && asBattleFrame(opts.frame) && opts.frame.kind !== "utm"
+    ? plainBattleFrame(resolveBattleFrame({ opts })) : opts.frame;
+  const state = opts.gridState ?? { frame: explicitImpactFrame ?? plainBattleFrame(contextFrame) ?? null };
   const def = {
     lethality: isNum(spec.lethality) ? spec.lethality : 1,
     suppressionPower: isNum(spec.suppressionPower) ? spec.suppressionPower : 1,
@@ -1430,7 +1439,11 @@ export function evaluateMunitionGnssAccuracy(munition, target, options = {}) {
     try {
       const p = toMetricPoint(target);
       const pos = p.kind === "utm" ? { zone: p.zone, hemisphere: p.hemisphere, eastingM: p.e, northingM: p.n } : { x: p.e, y: p.n };
-      g = evaluateGnssJamming(pos, jammers, options.gnssOptions ?? {});
+      const gnssFrame = resolveBattleFrame({ opts: options.gnssOptions ?? {}, state: options, sources: [target], required: false });
+      const gnssOptions = options.gnssOptions ?? {};
+      g = evaluateGnssJamming(pos, jammers, gnssFrame && !gnssOptions.frame && options.gnssOptions !== undefined
+        ? { ...gnssOptions, frame: plainBattleFrame(gnssFrame) }
+        : (gnssFrame && options.gnssOptions === undefined ? { frame: plainBattleFrame(gnssFrame) } : gnssOptions));
     } catch { g = null; }
   }
   const nognss = options.nognss === true || Boolean(g && g.nognss);

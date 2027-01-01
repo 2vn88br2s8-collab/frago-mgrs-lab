@@ -4,8 +4,7 @@
 // Без сторонних зависимостей, 100% офлайн и детерминированно.
 
 import { latLonToUtm, mgrsToUtm, utmToLatLon, utmToMgrs, latitudeBand } from "./mgrs.js";
-import { getActiveAoGridFrame } from "./terrain_dem.js";
-import { asBattleFrame, scopedBattleFrame, contextBattleFrame, frameOfPoint, unitsBattleFrame, missingBattleFrame } from "./battle_grid_frame.js";
+import { asBattleFrame, contextBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -32,7 +31,7 @@ let scopedMissingIsError = false;
 function frameZoneOf(frame) {
   const explicit = asBattleFrame(frame);
   if (explicit) return { zone: explicit.zone, hemisphere: explicit.hemisphere };
-  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
+  const f = currentBattleFrame();
   if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
   return { zone: null, hemisphere: null };
 }
@@ -211,8 +210,11 @@ export function getActiveSmokeScreens(stateOrFireSupport) {
 
   const out = [];
   const seenIds = new Set();
-  const listFrame = Array.isArray(stateOrFireSupport) ? listSmokeFrame(rawList)
-    : (contextBattleFrame(stateOrFireSupport) ?? getActiveAoGridFrame() ?? listSmokeFrame(rawList) ?? unitsBattleFrame(stateOrFireSupport));
+  const listFrame = resolveBattleFrame({
+    state: Array.isArray(stateOrFireSupport) ? null : stateOrFireSupport,
+    sources: [listSmokeFrame(rawList)],
+    required: false,
+  });
   for (let i = 0; i < rawList.length; i += 1) {
     const norm = normalizeSmokeScreen(rawList[i], i, listFrame);
     if (!norm) continue;
@@ -238,8 +240,13 @@ export function spawnLocalSmokeScreen(fireSupportState, opts = {}) {
   if (!Array.isArray(fs.smokeScreens)) fs.smokeScreens = [];
   if (!isNum(fs.nextId)) fs.nextId = fs.smokeScreens.length + 1;
 
-  const smokeFrame = contextBattleFrame(opts, fs, fireSupportState) ?? getActiveAoGridFrame()
-    ?? frameOfPoint(opts.center ?? opts.position) ?? frameOfPoint(opts.targetUnit) ?? listSmokeFrame(fs.smokeScreens) ?? unitsBattleFrame(fs, fireSupportState);
+  const smokeFrame = resolveBattleFrame({
+    opts,
+    state: fs,
+    contexts: fireSupportState !== fs ? [fireSupportState] : [],
+    sources: [opts.center ?? opts.position, opts.targetUnit, listSmokeFrame(fs.smokeScreens)],
+    required: false,
+  });
   let center;
   const previousStrict = scopedMissingIsError;
   scopedMissingIsError = true;

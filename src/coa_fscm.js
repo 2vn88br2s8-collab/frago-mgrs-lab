@@ -7,6 +7,7 @@
 
 import { toMetricPoint, metricDistance, isPointInZone, distanceToZoneM, describeMetricPoint } from "./victory.js";
 import { utmToLatLon, latLonToUtm } from "./mgrs.js";
+import { resolveBattleFrame, plainBattleFrame, contextBattleFrame, scopedBattleFrame } from "./battle_grid_frame.js";
 
 export const COA_FSCM_SCHEMA = "frago-mgrs-coa-fscm-v1";
 export const COA_FSCM_VERSION = "1.0.0";
@@ -78,6 +79,8 @@ function gridOf(pos, ref) {
 }
 
 function refOf(points) {
+  const scoped = scopedBattleFrame();
+  if (scoped) return scoped;
   for (const p of points) {
     try { const m = toMetricPoint(p); if (m.kind === "utm") return m; } catch { /* пропуск */ }
   }
@@ -270,12 +273,22 @@ export function locateTargetAgainstZone(targetPos, zone, opts = {}) {
   if (zone.shape === "polyline" || FSCM_LINE_KINDS.includes(zone.kind)) {
     const pts = linePointsOf(zone) || [];
     const tol = (isNum(zone.toleranceM) ? zone.toleranceM : DEFAULT_LINE_TOLERANCE_M) + blast;
-    const s = sideOfLine(targetPos, pts);
+    const frame = resolveBattleFrame({ opts, state: zone, required: false });
+    const conv = (p) => {
+      if (!frame) return p;
+      const m = toMetricPoint(p);
+      if (m.kind !== "utm" || (m.zone === frame.zone && m.hemisphere === frame.hemisphere)) return p;
+      const g = reprojectToRef(m, frame);
+      return { zone: frame.zone, hemisphere: frame.hemisphere, eastingM: g.e, northingM: g.n };
+    };
+    const s = frame ? sideOfLine(conv(targetPos), pts.map(conv)) : sideOfLine(targetPos, pts);
     return { hit: s.distanceM <= tol + 1e-6, distanceM: s.distanceM, sideOfLine: s.side, signedDistanceM: s.signedDistanceM, geometry: "polyline" };
   }
   const geom = zone.shape === "polygon" || polygonOf(zone) ? { polygon: polygonOf(zone) } : { center: zone.center, radiusM: zone.radiusM };
-  const inside = isPointInZone(targetPos, geom);
-  const d = distanceToZoneM(targetPos, geom);
+  const declared = resolveBattleFrame({ opts, state: zone, required: false });
+  const f = declared ? plainBattleFrame(declared) : null;
+  const inside = f ? isPointInZone(targetPos, geom, f) : isPointInZone(targetPos, geom);
+  const d = f ? distanceToZoneM(targetPos, geom, f) : distanceToZoneM(targetPos, geom);
   const byBlast = !inside && blast > 0 && d <= blast + 1e-6;
   return { hit: inside || byBlast, inside, distanceM: d, byBlastRadius: byBlast, geometry: geom.polygon ? "polygon" : "circle" };
 }
@@ -438,7 +451,9 @@ let coaCounter = 0;
 
 export function createCoaPlan(opts = {}) {
   coaCounter += 1;
+  const initialFrame = contextBattleFrame(opts);
   return {
+    ...(initialFrame ? { frame: plainBattleFrame(initialFrame) } : {}),
     schema: COA_FSCM_SCHEMA,
     version: COA_FSCM_VERSION,
     id: opts.id ?? "coa_" + coaCounter,

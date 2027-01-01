@@ -7,7 +7,6 @@
 
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import { createRng } from "./rng.js";
-import { getActiveAoGridFrame } from "./terrain_dem.js";
 import { toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import {
   FIRE_SUPPORT_ASSETS,
@@ -39,7 +38,7 @@ import {
   FIRE_ZONE_TYPES,
   TRIGGER_MODES,
 } from "./concentrated_fire.js";
-import { contextBattleFrame, plainBattleFrame, unitsBattleFrame } from "./battle_grid_frame.js";
+import { plainBattleFrame, resolveBattleFrame } from "./battle_grid_frame.js";
 
 function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
 function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
@@ -920,7 +919,7 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
 function ensureFireZones(state) {
   const fs = fsOf(state);
   const resolved = fs?.frame && fs.frame.kind === "utm" ? fs.frame
-    : plainBattleFrame(contextBattleFrame(state) ?? getActiveAoGridFrame() ?? unitsBattleFrame(state));
+    : plainBattleFrame(resolveBattleFrame({ state, required: false }));
   const frame = resolved || null;
   if (!state.fireZones || typeof state.fireZones !== "object" || !state.fireZones.zones) {
     state.fireZones = createFireZonesState({ seed: state.seed ?? 9701, turn: Math.max(0, (state.turn ?? 1) - 1), frame: frame ? clone(frame) : null });

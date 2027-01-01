@@ -9,7 +9,6 @@
 // Чистый ES-модуль, 100% детерминизм через ./rng.js, без DOM, состояние сериализуемо в JSON.
 
 import { createRng, hashSeed } from "./rng.js";
-import { getActiveAoGridFrame } from "./terrain_dem.js";
 import {
   latLonToUtm,
   mgrsToUtm,
@@ -17,7 +16,7 @@ import {
   utmToMgrs,
   distanceMeters,
 } from "./mgrs.js";
-import { withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, frameOfPoint, unitsBattleFrame } from "./battle_grid_frame.js";
+import { withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, frameOfPoint, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const HIGHER_HQ_SCHEMA = "frago-mgrs-higher-hq-v1";
 export const HIGHER_HQ_VERSION = "1.0.0";
@@ -139,6 +138,17 @@ function sideLabelRu(side) {
   return normalizeSide(side) === "rf" ? "РФ" : "ЗСУ";
 }
 
+function resolveHqFrame(_explicit, opts, units, originalFrame, fallback = null, asFrameOnly = false) {
+  // Полная сетка резерва с началом локальных координат сохраняется как есть.
+  if (originalFrame && Number.isFinite(originalFrame.zone) && Number.isFinite(originalFrame.originEastingM)
+      && Number.isFinite(originalFrame.originNorthingM)) return defaultFrame(originalFrame);
+  const current = asFrameOnly ? scopedBattleFrame() : null;
+  const f = current ?? resolveBattleFrame({
+    opts, sources: [fallback, ...(Array.isArray(units) ? units : [])], required: false,
+  });
+  return asFrameOnly ? f : defaultFrame(f);
+}
+
 function defaultFrame(frame = null) {
   if (
     frame &&
@@ -155,7 +165,7 @@ function defaultFrame(frame = null) {
       originNorthingM: Number(frame.originNorthingM),
     };
   }
-  const af = asBattleFrame(frame) ?? scopedBattleFrame() ?? getActiveAoGridFrame();
+  const af = asBattleFrame(frame) ?? currentBattleFrame();
   if (!af || !Number.isInteger(af.zone)) return null;
   const zone = af.zone;
   const hemisphere = af.hemisphere === "S" ? "S" : "N";
@@ -253,7 +263,7 @@ function appendLog(logRu, turn, kind, refId, messageRu) {
  */
 export function createBattalionReservePool(units = [], opts = {}) {
   const side = normalizeSide(opts.side);
-  const frame = defaultFrame(opts.frame ?? contextBattleFrame(opts) ?? getActiveAoGridFrame() ?? unitsBattleFrame({ units }));
+  const frame = resolveHqFrame(asBattleFrame(opts.frame), opts, units, opts.frame);
   const seen = new Set();
   const list = [];
 
@@ -347,7 +357,7 @@ function materializeCommittedUnit(reserveEntry, turn) {
  * и наличие связи КП батальона.
  */
 export function commitBattalionReserve(stateOrPool, unitId, order = {}) {
-  return withBattleFrame({ contexts: [stateOrPool, stateOrPool?.battalionReserves, order], active: getActiveAoGridFrame(), sources: [stateOrPool, unitId, order] }, () => commitBattalionReserveWithBattleFrame(stateOrPool, unitId, order));
+  return withBattleFrame({ opts: [order], states: [stateOrPool, stateOrPool?.battalionReserves], sources: [stateOrPool, unitId, order] }, () => commitBattalionReserveWithBattleFrame(stateOrPool, unitId, order));
 }
 
 function commitBattalionReserveWithBattleFrame(stateOrPool, unitId, order = {}) {
@@ -390,7 +400,7 @@ function commitBattalionReserveWithBattleFrame(stateOrPool, unitId, order = {}) 
   }
 
   if (!ctx.frame) {
-    const adopted = defaultFrame(contextBattleFrame(order) ?? scopedBattleFrame() ?? getActiveAoGridFrame() ?? frameOfPoint(rawPoint));
+    const adopted = defaultFrame(resolveHqFrame(null, order, null, null, rawPoint, true));
     if (adopted) {
       stateOrPool.frame = adopted;
       if (stateOrPool.battalionReserves && !stateOrPool.battalionReserves.frame) stateOrPool.battalionReserves.frame = { ...adopted };
@@ -457,7 +467,7 @@ export function createHigherHqState(opts = {}) {
   const side = normalizeSide(opts.side);
   const seed = hashSeed(opts.seed ?? 10601);
   const rng = createRng(seed);
-  const frame = defaultFrame(opts.frame ?? contextBattleFrame(opts) ?? getActiveAoGridFrame() ?? unitsBattleFrame({ units: opts.reserves }));
+  const frame = resolveHqFrame(asBattleFrame(opts.frame), opts, opts.reserves, opts.frame);
   const maxSalvos = Math.max(0, Math.floor(opts.maxSalvos ?? 3));
   const maxReconRequests = Math.max(0, Math.floor(opts.maxReconRequests ?? 4));
   const maxConcurrentRequests = Math.max(1, Math.floor(opts.maxConcurrentRequests ?? 2));
@@ -507,7 +517,7 @@ export function createHigherHqState(opts = {}) {
  *   - "higher_recon": доразведка сектора бригадным БпЛА/РТР/КБР.
  */
 export function requestHigherHqSupport(state, req = {}) {
-  return withBattleFrame({ contexts: [state, req], active: getActiveAoGridFrame(), sources: [state, req] }, () => requestHigherHqSupportWithBattleFrame(state, req));
+  return withBattleFrame({ opts: [req], states: [state], sources: [state, req] }, () => requestHigherHqSupportWithBattleFrame(state, req));
 }
 
 function requestHigherHqSupportWithBattleFrame(state, req = {}) {
@@ -618,7 +628,7 @@ function requestHigherHqSupportWithBattleFrame(state, req = {}) {
   }
 
   if (!state.frame) {
-    adoptHigherHqFrame(state, contextBattleFrame(req) ?? scopedBattleFrame() ?? getActiveAoGridFrame() ?? frameOfPoint(rawTarget));
+    adoptHigherHqFrame(state, resolveHqFrame(null, req, null, null, rawTarget, true));
   }
   const target = normalizePoint(rawTarget, state.frame);
 
@@ -863,7 +873,7 @@ function executeReconStep(state, req, turn, enemyUnits, rng, env = {}) {
  * - согласование/подлёт и исполнение запросов старшего начальника (higher_fire_salvo, higher_recon).
  */
 export function stepHigherHqTurn(state, context = {}) {
-  return withBattleFrame({ contexts: [state, context], active: getActiveAoGridFrame(), sources: [state, context] }, () => stepHigherHqTurnWithBattleFrame(state, context));
+  return withBattleFrame({ opts: [context], states: [state], sources: [state, context] }, () => stepHigherHqTurnWithBattleFrame(state, context));
 }
 
 function stepHigherHqTurnWithBattleFrame(state, context = {}) {
@@ -873,8 +883,7 @@ function stepHigherHqTurnWithBattleFrame(state, context = {}) {
 
   if (!state.frame) {
     const saved = (state.higherHq.requests || []).map((q) => q?.target).find((q) => frameOfPoint(q));
-    adoptHigherHqFrame(state, contextBattleFrame(context) ?? scopedBattleFrame() ?? getActiveAoGridFrame()
-      ?? frameOfPoint(saved) ?? unitsBattleFrame(context, context?.state));
+    adoptHigherHqFrame(state, resolveHqFrame(null, context, null, null, saved, true));
   }
   const turn = Number.isFinite(context.turn) ? Math.floor(context.turn) : state.turn + 1;
   state.turn = turn;
