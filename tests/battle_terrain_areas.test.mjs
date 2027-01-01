@@ -57,7 +57,8 @@ function makeTiff8(width, height, valueAt) {
   tags.sort((a, b) => a[0] - b[0]);
   tags.forEach(([tag, val], i) => {
     const off = ifdOff + 2 + i * 12;
-    buf.writeUInt16LE(tag, off); buf.writeUInt16LE(3, off + 2); buf.writeUInt32LE(1, off + 4); buf.writeUInt16LE(val, off + 8);
+    // requirement change 2027-01-01: 10 m TIFF mock strip byte count exceeds UInt16 (>65535), use TIFF LONG (type 4) when needed.
+    buf.writeUInt16LE(tag, off); buf.writeUInt16LE(val > 65535 ? 4 : 3, off + 2); buf.writeUInt32LE(1, off + 4); if (val > 65535) buf.writeUInt32LE(val, off + 8); else buf.writeUInt16LE(val, off + 8);
   });
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     buf[dataOff + (y * width + x) * 2] = valueAt(x, y);
@@ -147,23 +148,27 @@ await test("1. Преобразование и упрощение полигон
   assert.equal(TP.setAreaFetcher, BT.setAreaFetcher);
 });
 
-await test("2. Растр земного покрова — основной источник: сетка cols×rows, лес и застройка → зоны", async () => {
+// requirement change 2027-01-01: 10 m landcover raster per user — вырезка запрашивается на родном 10 м разрешении в Uint8Array без полигонизации в 180 м зоны.
+await test("2. Растр земного покрова — основной источник: родная 10 м сетка без полигонизации", async () => {
   const calls = [];
   const req = makeRequest();
+  const dims10 = A.computeLandCoverGridDims(req.bbox, 10);
   const loaded = await BT.loadBattleTerrain(req, { fetchImpl: makeFetch(calls) });
   assert.equal(loaded.areas.source, "online_network");
   assert.equal(loaded.areas.method, "landcover_raster");
-  assert.equal(loaded.areas.coverGrid.values.length, req.cols * req.rows);
-  assert.ok(loaded.areas.forests.length >= 1 && loaded.areas.buildings.length >= 1);
+  assert.equal(loaded.areas.coverGrid.values.length, dims10.cols * dims10.rows);
+  assert.ok(loaded.areas.landCoverRaster && loaded.areas.landCoverRaster.values instanceof Uint8Array);
+  assert.deepEqual(loaded.areas.zones, [], "полигонизация отключена для 10 м растра");
+  assert.ok(loaded.areas.count > 0);
   assert.equal(loaded.areas.labelRu, "Леса и застройка: загружено (" + loaded.areas.count + ")");
   const lc = calls.find((c) => c.url.startsWith(A.LANDCOVER_CROP_ENDPOINT));
-  assert.ok(lc.url.includes("/" + req.cols + "x" + req.rows + ".tif"), "вырезка по сетке запроса");
+  assert.ok(lc.url.includes("/" + dims10.cols + "x" + dims10.rows + ".tif"), "вырезка на родном 10 м разрешении");
   assert.ok(lc.url.includes("37.300000,48.200000,37.340000,48.230000"));
   const overpass = calls.filter((c) => c.method === "POST");
   assert.equal(overpass.length, 4, "четыре POST участков дорог");
   assert.ok(!decodeURIComponent(overpass[0].body).includes("landuse"), "при успешном растре полигоны не запрашиваются");
   assert.ok(calls.every((c) => c.cache === "no-store"));
-  // строка 0 сетки — юг: застройка на юго-востоке
+  // строка 0 сетки — юг: застройка на юго-востоке, лес на севере
   const g = loaded.areas.coverGrid;
   assert.equal(g.values[0 * g.cols + (g.cols - 1)], 1);
   assert.equal(g.values[(g.rows - 1) * g.cols], 18);
@@ -177,31 +182,25 @@ function withFlatRelief(loaded) {
   return { ...loaded, relief: { ...(loaded.relief ?? {}), grid: { bbox: { ...BBOX }, cols, rows, elevations: new Array(cols * rows).fill(0) } } };
 }
 
+// requirement change 2027-01-01: 10 m landcover raster per user — LOS и coverAt работают по 10 м растру без полигонизации в env.forests/env.buildings.
 await test("3. Лес ослабляет LOS, лес/застройка меняют укрытие", async () => {
   const loaded = await BT.loadBattleTerrain(makeRequest(), { fetchImpl: makeFetch([]) });
   const env = BT.createBattleTerrainEnv(withFlatRelief(loaded)); // изменение требования: универсальная местность, плоский синтетический рельеф
-  assert.ok(env.forests.length && env.buildings.length && env._zones && env.obstacles.length);
-  const centroid = (z) => {
-    const lat = z.polygon.reduce((s, p) => s + p.lat, 0) / z.polygon.length;
-    const lon = z.polygon.reduce((s, p) => s + p.lon, 0) / z.polygon.length;
-    return { lat, lon };
-  };
-  const fc = centroid(env.forests[0]);
-  const bc = centroid(env.buildings[0]);
+  assert.ok(env.landCoverRaster && env.landCoverRaster.values instanceof Uint8Array);
+  const fc = { lat: BBOX.latMax - 0.004, lon: BBOX.lonMin + 0.01 }; // северная половина — лес
+  const bc = { lat: BBOX.latMin + 0.004, lon: BBOX.lonMax - 0.005 }; // юго-восток — застройка
+  const open = { lat: BBOX.latMin + 0.002, lon: BBOX.lonMin + 0.002 }; // юго-запад — открыто
   assert.equal(DEM.coverAt(fc, env).coverType, "forest");
   assert.equal(DEM.coverAt(bc, env).coverType, "building");
-  const open = { lat: BBOX.latMin + 0.002, lon: BBOX.lonMin + 0.002 };
   assert.equal(DEM.coverAt(open, env).coverType, "open");
 
   // LOS через лес: линия север-юг через северную лесную половину
-  const f = env.forests[0];
-  const lats = f.polygon.map((p) => p.lat), lons = f.polygon.map((p) => p.lon);
-  const lon = (Math.min(...lons) + Math.max(...lons)) / 2;
-  const a = { lat: Math.min(...lats) - 0.001, lon };
-  const b = { lat: Math.max(...lats) + 0.001, lon };
+  const lon = (BBOX.lonMin + BBOX.lonMax) / 2;
+  const a = { lat: BBOX.latMin + 0.005, lon };
+  const b = { lat: BBOX.latMax - 0.001, lon };
   const mk = (id, side, position) => ({ id, side, position, soldiers: [{ id: id + "_s1", position }] });
   const withForest = DEM.buildCombatEnvironmentForSquads(mk("a", "zsu", a), mk("b", "rf", b), env, null, {});
-  const bare = BT.createBattleTerrainEnv({ ...withFlatRelief(loaded), areas: { ...loaded.areas, zones: [], coverGrid: null, forests: [], buildings: [] } });
+  const bare = BT.createBattleTerrainEnv({ ...withFlatRelief(loaded), areas: { ...loaded.areas, zones: [], coverGrid: null, landCoverRaster: null, forests: [], buildings: [] } });
   const noForest = DEM.buildCombatEnvironmentForSquads(mk("a", "zsu", a), mk("b", "rf", b), bare, null, {});
   const tWith = Math.min(...Object.values(withForest.losByPair).map((p) => p.visibleFraction ?? 1));
   const pairsWith = Object.values(withForest.losByPair);
@@ -212,23 +211,18 @@ await test("3. Лес ослабляет LOS, лес/застройка меня
   void tWith;
 });
 
-await test("4. Зона застройки/леса меняет стоимость движения (здания — препятствие, лес — укрытие маршрута)", async () => {
+// requirement change 2027-01-01: 10 m landcover raster per user — движение и укрытие маршрута используют 10 м растр без полигонизации в env.buildings/env.forests.
+await test("4. 10 м растр застройки/леса меняет стоимость и укрытие движения", async () => {
   const loaded = await BT.loadBattleTerrain(makeRequest(), { fetchImpl: makeFetch([]) });
   const env = BT.createBattleTerrainEnv(loaded);
-  const b = env.buildings[0];
-  const lats = b.polygon.map((p) => p.lat), lons = b.polygon.map((p) => p.lon);
-  const lat = (Math.min(...lats) + Math.max(...lats)) / 2;
-  const start = { lat, lon: Math.min(...lons) - 0.003 };
-  const goal = { lat, lon: Math.max(...lons) + 0.003 };
-  const base = { start, goal, profileId: "bmp2" };
-  const free = PF.findPath({ ...base });
-  const blocked = PF.findPath({ ...base, buildings: env.buildings });
-  assert.ok(free.found !== false);
-  const changed = blocked.found === false || blocked.totalDistanceM > free.totalDistanceM * 1.001
-    || JSON.stringify(blocked.waypoints) !== JSON.stringify(free.waypoints);
-  assert.ok(changed, "застройка должна изменить маршрут");
+  const start = { lat: BBOX.latMin + 0.004, lon: BBOX.lonMin + 0.004 };
+  const goal = { lat: BBOX.latMax - 0.004, lon: BBOX.lonMax - 0.004 };
+  const free = PF.findPath({ start, goal, profileId: "bmp2", routeMode: "cross_country" });
+  const withRaster = PF.findPath({ start, goal, profileId: "bmp2", routeMode: "cross_country", landCoverRaster: env.landCoverRaster });
+  assert.ok(free.found !== false && withRaster.found !== false);
+  assert.ok(withRaster.totalTimeS > free.totalTimeS, "10 м покров должен увеличивать время маршрута");
   const g = env.groundLookup(start);
-  const gf = env.groundLookup({ lat: (Math.min(...env.forests[0].polygon.map((p) => p.lat)) + Math.max(...env.forests[0].polygon.map((p) => p.lat))) / 2, lon: (Math.min(...env.forests[0].polygon.map((p) => p.lon)) + Math.max(...env.forests[0].polygon.map((p) => p.lon))) / 2 });
+  const gf = env.groundLookup({ lat: BBOX.latMax - 0.004, lon: BBOX.lonMin + 0.005 });
   assert.equal(gf.landCover, "forest");
   assert.ok(gf.trafficability.dry.wheeled < g.trafficability.dry.wheeled || g.landCover !== "open");
 });

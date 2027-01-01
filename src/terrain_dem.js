@@ -1063,11 +1063,19 @@ export function slopeAt(a, b, opts) { return defaultEnv().slopeAt(a, b, opts); }
  * Укрытие в точке: естественные укрытия местности + инженерные фортификации; выбирается лучшая защита.
  */
 export function coverAt(pos, env = null, engineeringState = null) {
-  const E = env && env._zones ? env : defaultEnv();
+  const hasEnvCover = Boolean(env && (env._zones || env.landCoverRaster));
+  const E = hasEnvCover ? env : defaultEnv();
   const FRAME = aoGridFrameOf(E);
   const p = toAoGrid(pos, FRAME);
-  const eng = engineeringState ?? (env && !env._zones ? env : null) ?? E.engineeringState ?? null;
-  let best = naturalCoverAt(p, E._zones);
+  const eng = engineeringState ?? (env && !hasEnvCover ? env : null) ?? E.engineeringState ?? null;
+  let best = Array.isArray(E._zones) && E._zones.length ? naturalCoverAt(p, E._zones) : null;
+  if (E.landCoverRaster && typeof E.landCoverRaster.landCoverAt === "function") {
+    const ll = (pos && typeof pos === "object" && typeof pos.lat === "number" && typeof pos.lon === "number")
+      ? pos : aoPoint(p.e, p.n, FRAME);
+    const kind = E.landCoverRaster.landCoverAt(ll.lat, ll.lon);
+    if (kind === "building") best = better(best, coverRecord("building", "terrain", "застройка", "raster_10m_builtup"));
+    else if (kind === "forest") best = better(best, coverRecord("forest", "terrain", "лес", "raster_10m_forest"));
+  }
   best = better(best, engineeringCoverAt(eng, pos, p, FRAME));
   const out = best ?? coverRecord("open", "terrain", "открытое место");
   const res = { ...out, eastingM: p.e, northingM: p.n, mgrs: undefined, elevationM: E.elevationAt(p.e, p.n) };
@@ -1256,7 +1264,7 @@ function soldierStance(s, unit) {
  */
 export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv = null, engineeringState = null, options = {}) {
   const env = terrainEnv && typeof terrainEnv.elevationAt === "function" ? terrainEnv : defaultEnv();
-  const zonesEnv = env._zones ? env : defaultEnv();
+  const zonesEnv = (env._zones || env.landCoverRaster) ? env : defaultEnv();
   const FRAME = aoGridFrameOf(zonesEnv);
   const toGrid = (pos) => toAoGrid(pos, FRAME);
   const eng = engineeringState ?? env.engineeringState ?? null;
@@ -1324,6 +1332,7 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
         targetGroundM: useFastTerrain ? (elevBySoldierId.get(tg.id) ?? env.elevationAt(b.e, b.n)) : undefined,
         terrain: useFastTerrain ? env._fastLosTerrain : (typeof env.losTerrain === "function" ? env.losTerrain(pa, pb) : { elevationAt: (x, p) => env.elevationAt(x, p) }),
         obstacles: obstacles.length ? obstacles : undefined,
+        landCoverRaster: zonesEnv.landCoverRaster ?? env.landCoverRaster ?? null,
         earthCurvature: options.earthCurvature ?? true,
         sampleStepM: options.sampleStepM ?? 2,
       });

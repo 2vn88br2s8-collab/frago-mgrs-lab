@@ -4,7 +4,7 @@
 
 import { readFileSync } from "node:fs";
 import { withHemisphere, resolveHemisphere,
-  toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters,
+  toUtm, utmToLatLon, describePosition, distanceMeters, azimuthDeg, offsetMeters,
   latLonToMgrs, mgrsToLatLon, utmToMgrs, NATO_MILS_PER_CIRCLE,
 } from "./mgrs.js";
 import { postureSilhouette } from "./physics_model.js";
@@ -329,6 +329,30 @@ export function computeLineOfSight(spec = {}) {
     terrain.obstacles = [...(terrain.obstacles ?? []), ...spec.obstacles];
   }
   const { elevFn, elevNeedsPoint, elevReusePoint, segments } = buildTerrain(terrain, spec.observerGroundM ?? positionElevation(spec.observer), spec.targetGroundM ?? positionElevation(spec.target), D);
+  const landCoverRaster = spec.landCoverRaster ?? (terrain && typeof terrain === "object" ? terrain.landCoverRaster : null);
+  if (landCoverRaster && typeof landCoverRaster.sampleSegment === "function") {
+    const obsLL = utmToLatLon(obsU.zone, resolveHemisphere(obsU), obsU.eastingM, obsU.northingM);
+    const tgtLL = utmToLatLon(tgtU.zone, resolveHemisphere(tgtU), tgtU.eastingM, tgtU.northingM);
+    const traced = landCoverRaster.sampleSegment(obsLL, tgtLL, { intervals: true });
+    if (traced && Array.isArray(traced.segments) && traced.segments.length) {
+      const scale = traced.lengthM > 1e-6 ? D / traced.lengthM : 1;
+      for (let ri = 0; ri < traced.segments.length; ri++) {
+        const rs = traced.segments[ri];
+        const s0 = clamp(rs.startM * scale, 0, D);
+        const s1 = clamp(rs.endM * scale, 0, D);
+        if (s1 - s0 > 1e-4) {
+          segments.push({
+            startM: s0,
+            endM: s1,
+            type: rs.type,
+            heightM: rs.type === "urban" ? 8 : 15,
+            opaque: rs.type === "urban",
+            density: rs.type === "forest" ? 1 : undefined,
+          });
+        }
+      }
+    }
+  }
 
   const obsGround = spec.observerGroundM ?? positionElevation(spec.observer) ?? elevFn(0);
   const tgtGround = spec.targetGroundM ?? positionElevation(spec.target) ?? elevFn(D);

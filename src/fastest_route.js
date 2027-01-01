@@ -1450,6 +1450,7 @@ function planSingleLeg(req, modeId) {
   const urbanIdx = getPolyIndex(urbanArr, zone, hemisphere);
   const coverIdx = Array.isArray(req.coverAreas) && req.coverAreas.length ? getPolyIndex(req.coverAreas, zone, hemisphere) : forestIdx;
 
+  const landCoverRaster = req.landCoverRaster ?? req.terrainEnv?.landCoverRaster ?? req.env?.landCoverRaster ?? null;
   const soilAt = typeof req.soilAt === "function" ? req.soilAt : null;
   const surfaceAt = typeof req.surfaceAt === "function" ? req.surfaceAt : null;
   const soilMemo = getSoilMemo(soilAt, zone, hemisphere);
@@ -1458,9 +1459,18 @@ function planSingleLeg(req, modeId) {
   // Оценка внедорожного грунта и покрова в точке UTM (e, n) с ленивым кэшем по ячейке 50 м.
   const sampleOffroadAtUtm = (e, n) => {
     let cover = "open_field";
-    if (wetlandIdx && pointInPolyIndex(wetlandIdx, e, n)) cover = "wetland";
-    else if (urbanIdx && pointInPolyIndex(urbanIdx, e, n)) cover = "urban_light";
-    else if (forestIdx && pointInPolyIndex(forestIdx, e, n)) cover = "forest";
+    if (landCoverRaster) {
+      const p = utmToLatLon(zone, hemisphere, e, n);
+      const kind = landCoverRaster.landCoverAt(p.lat, p.lon);
+      if (kind === "wetland") cover = "wetland";
+      else if (kind === "building") cover = "urban_light";
+      else if (kind === "forest") cover = "forest";
+    }
+    if (cover === "open_field") {
+      if (wetlandIdx && pointInPolyIndex(wetlandIdx, e, n)) cover = "wetland";
+      else if (urbanIdx && pointInPolyIndex(urbanIdx, e, n)) cover = "urban_light";
+      else if (forestIdx && pointInPolyIndex(forestIdx, e, n)) cover = "forest";
+    }
 
     let soilFactor = 1;
     let soilHasCover = false;
@@ -1691,7 +1701,10 @@ function planSingleLeg(req, modeId) {
       const timeS = Math.max(0, len / speed + straightSwimExtraS);
       totalDistM += len;
       totalTimeS += timeS;
-      if (coverIdx && pointInPolyIndex(coverIdx, mx, my)) coveredDistM += len;
+      if (landCoverRaster) {
+        const seg = landCoverRaster.sampleSegment(a, b);
+        coveredDistM += len * Math.min(1, seg.forestFraction + seg.builtupFraction);
+      } else if (coverIdx && pointInPolyIndex(coverIdx, mx, my)) coveredDistM += len;
       steps.push({ from: a, to: b, kind, surface, lengthM: len, timeS, ...(straightSwim ? { crossing: straightSwim } : {}) });
     }
     const segments = mergeStyledSegments(steps);
@@ -1803,35 +1816,71 @@ function planSingleLeg(req, modeId) {
     }
     const sl = evalSlope(ax, ay, bx, by, len);
     if (!sl.ok) return null;
-    const nSamples = len > 120 ? Math.min(5, Math.ceil(len / 80)) : (len > 40 ? 2 : 1);
-    let timeS = 0;
-    let coveredCnt = 0;
-    let openRoadCnt = 0;
-    let dominantSurface = "open_field";
-    let worstSpeed = Infinity;
     const dx = bx - ax; const dy = by - ay;
-    const subLen = len / nSamples;
-    for (let i = 0; i < nSamples; i++) {
-      const t = (i + 0.5) / nSamples;
-      const lx = ax + dx * t; const ly = ay + dy * t;
-      const ue = oe + lx; const un = on + ly;
-      const off = sampleOffroadAtUtm(ue, un);
-      const spd = computeOffroadSpeedMps(mover, off.surface, off.soilFactor, groundState, sl.factor, off.soilHasCover);
-      timeS += subLen / spd;
-      if (spd < worstSpeed) { worstSpeed = spd; dominantSurface = off.surface; }
-      const inCov = coverIdx ? pointInPolyIndex(coverIdx, ue, un) : false;
-      if (inCov) coveredCnt++;
-      if ((avoidRoads || modeId === "cross_country") && roadGraph && !inCov) {
-        const nr = projectPointToRoads(roadGraph, ue, un, 6, 1);
-        if (nr.length > 0) openRoadCnt++;
+    let timeS = 0;
+    let coverFrac = 0;
+    let openRoadFrac = 0;
+    let dominantSurface = "open_field";
+    if (landCoverRaster && typeof landCoverRaster.sampleSegment === "function") {
+      const llA = utmToLatLon(zone, hemisphere, oe + ax, on + ay);
+      const llB = utmToLatLon(zone, hemisphere, oe + bx, on + by);
+      const seg = landCoverRaster.sampleSegment(llA, llB);
+      const midOff = sampleOffroadAtUtm(oe + (ax + bx) * 0.5, on + (ay + by) * 0.5);
+      // Базовый коэффициент почвы (без повторного умножения на покров)
+      let baseSoil = midOff.soilFactor;
+      if (midOff.soilHasCover) {
+        const mult = (OFFROAD_COVER_SPEED[midOff.surface]?.[mover.moverClass]) ?? 1;
+        if (mult > 1e-6) baseSoil = midOff.soilFactor / mult;
       }
+      const fOpen = Math.max(0, 1 - seg.forestFraction - seg.builtupFraction - seg.wetlandFraction);
+      const spdOpen = computeOffroadSpeedMps(mover, "open_field", baseSoil, groundState, sl.factor, false);
+      const spdForest = seg.forestFraction > 0 ? computeOffroadSpeedMps(mover, "forest", baseSoil, groundState, sl.factor, false) : spdOpen;
+      const spdUrban = seg.builtupFraction > 0 ? computeOffroadSpeedMps(mover, "urban_light", baseSoil, groundState, sl.factor, false) : spdOpen;
+      const spdWet = seg.wetlandFraction > 0 ? computeOffroadSpeedMps(mover, "wetland", baseSoil, groundState, sl.factor, false) : spdOpen;
+      timeS = len * (
+        (fOpen > 0 ? fOpen / spdOpen : 0)
+        + (seg.forestFraction > 0 ? seg.forestFraction / spdForest : 0)
+        + (seg.builtupFraction > 0 ? seg.builtupFraction / spdUrban : 0)
+        + (seg.wetlandFraction > 0 ? seg.wetlandFraction / spdWet : 0)
+      );
+      let bestF = fOpen;
+      if (seg.forestFraction > bestF) { bestF = seg.forestFraction; dominantSurface = "forest"; }
+      if (seg.builtupFraction > bestF) { bestF = seg.builtupFraction; dominantSurface = "urban_light"; }
+      if (seg.wetlandFraction > bestF) { bestF = seg.wetlandFraction; dominantSurface = "wetland"; }
+      coverFrac = Math.min(1, seg.forestFraction + seg.builtupFraction);
+      if ((avoidRoads || modeId === "cross_country") && roadGraph && coverFrac < 0.5) {
+        const nr = projectPointToRoads(roadGraph, oe + (ax + bx) * 0.5, on + (ay + by) * 0.5, 6, 1);
+        if (nr.length > 0) openRoadFrac = 1 - coverFrac;
+      }
+    } else {
+      const nSamples = len > 120 ? Math.min(5, Math.ceil(len / 80)) : (len > 40 ? 2 : 1);
+      let coveredCnt = 0;
+      let openRoadCnt = 0;
+      let worstSpeed = Infinity;
+      const subLen = len / nSamples;
+      for (let i = 0; i < nSamples; i++) {
+        const t = (i + 0.5) / nSamples;
+        const lx = ax + dx * t; const ly = ay + dy * t;
+        const ue = oe + lx; const un = on + ly;
+        const off = sampleOffroadAtUtm(ue, un);
+        const spd = computeOffroadSpeedMps(mover, off.surface, off.soilFactor, groundState, sl.factor, off.soilHasCover);
+        timeS += subLen / spd;
+        if (spd < worstSpeed) { worstSpeed = spd; dominantSurface = off.surface; }
+        const inCov = coverIdx ? pointInPolyIndex(coverIdx, ue, un) : false;
+        if (inCov) coveredCnt++;
+        if ((avoidRoads || modeId === "cross_country") && roadGraph && !inCov) {
+          const nr = projectPointToRoads(roadGraph, ue, un, 6, 1);
+          if (nr.length > 0) openRoadCnt++;
+        }
+      }
+      coverFrac = coveredCnt / nSamples;
+      openRoadFrac = openRoadCnt / nSamples;
     }
-    const coverFrac = coveredCnt / nSamples;
     const exposedLen = len * (1 - coverFrac);
     let cost = timeS;
     if (preferCover) cost += exposureWeight * (exposedLen / mover.vOffroad);
-    if (avoidRoads && openRoadCnt > 0) cost += 0.5 * timeS * (openRoadCnt / nSamples);
-    if (modeId === "cross_country" && openRoadCnt > 0) cost += 0.6 * timeS * (openRoadCnt / nSamples);
+    if (avoidRoads && openRoadFrac > 0) cost += 0.5 * timeS * openRoadFrac;
+    if (modeId === "cross_country" && openRoadFrac > 0) cost += 0.6 * timeS * openRoadFrac;
     if (fordExtraTimeS > 0) { timeS += fordExtraTimeS; cost += fordExtraTimeS; }
     return waterCrossing
       ? { timeS, cost, surface: dominantSurface, gainM: sl.gainM, coverFrac, crossing: waterCrossing }
