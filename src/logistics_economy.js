@@ -10,7 +10,7 @@
 import PROFILES from "../data/physical_profiles.json" with { type: "json" };
 import PLACES_DATA from "../data/sandbox_places.json" with { type: "json" };
 import { createRng } from "./rng.js";
-import { describePosition, distanceMeters, latLonToUtm } from "./mgrs.js";
+import { describePosition, distanceMeters, latLonToUtm, resolveHemisphere } from "./mgrs.js";
 import { planManeuverRoute } from "./maneuver_modes.js";
 import { createIfak, createClsBag, resupplyClsBag, recomputeSoldierMass } from "./soldier_model.js";
 import { soldierAmmoFor, WEAPON_PROFILES } from "./squad_combat.js";
@@ -35,7 +35,7 @@ export function worldPos(pos) {
   if (p && typeof p === "object" && !p.utm && !p.pose && typeof p.mgrs !== "string" && typeof p.lat !== "number"
       && typeof p.eastingM !== "number" && typeof p.easting !== "number" && p.position) p = p.position;
   if (p && typeof p === "object" && typeof p.easting === "number" && p.eastingM === undefined) {
-    p = { zone: p.zone, hemisphere: p.hemisphere ?? "N", eastingM: p.easting, northingM: p.northing };
+    p = { zone: p.zone, hemisphere: resolveHemisphere(p), eastingM: p.easting, northingM: p.northing };
   }
   const d = describePosition(p);
   return { lat: d.lat, lon: d.lon, utm: { ...d.utm }, mgrs: d.mgrs };

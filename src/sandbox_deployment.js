@@ -12,6 +12,7 @@ import {
   latLonToUtm,
   utmToLatLon,
   utmZoneFor,
+  resolveHemisphere,
 } from "./mgrs.js";
 import { DeterministicRng, hashSeed } from "./rng.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
@@ -108,7 +109,7 @@ function coverageOfDataset(ds) {
   if ((!Number.isFinite(zone) || !hemisphere) && extent) {
     const lat = (extent.latMin + extent.latMax) / 2;
     zone = Number.isFinite(zone) ? zone : utmZoneFor(lat, (extent.lonMin + extent.lonMax) / 2);
-    hemisphere = hemisphere || (lat >= 0 ? "N" : "S");
+    hemisphere = hemisphere === "N" || hemisphere === "S" ? hemisphere : resolveHemisphere(hemisphere ? { hemisphere, lat } : { lat });
   }
   let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
   const add = (e, n) => {
@@ -166,7 +167,7 @@ function inDatasetCoverage(p, ds) {
   const bounds = coverageOfDataset(ds);
   if (!bounds || !p) return false;
   if (Number.isFinite(bounds.utmZone) && bounds.hemisphere
-      && (p.lat >= 0 ? "N" : "S") !== bounds.hemisphere) return false;
+      && resolveHemisphere({ lat: p.lat }) !== bounds.hemisphere) return false;
   return pointInCoverage(p, bounds);
 }
 
@@ -373,7 +374,7 @@ function pointInPolygon2D(px, py, poly, tol = 1) {
 
 function buildPolylineModel(points) {
   const refZone = utmZoneFor(points[0].lat, points[0].lon);
-  const refHemisphere = points[0].lat >= 0 ? "N" : "S";
+  const refHemisphere = resolveHemisphere({ lat: points[0].lat });
   const rawGrid = points.map((p) => pointToGrid(p, refZone));
   const rawSegmentLengths = [];
   for (let i = 0; i < rawGrid.length - 1; i++) {
@@ -637,7 +638,7 @@ function buildTrapezoidFromModel(model, sideSign, frontDepthM, rearDepthM) {
 function buildDefaultTrapezoid(frame, frontDepthM, rearDepthM) {
   const w = DEPLOY_DATA.zone.halfWidthM;
   const refZone = utmZoneFor(frame.center.lat, frame.center.lon);
-  const refHemisphere = frame.center.lat >= 0 ? "N" : "S";
+  const refHemisphere = resolveHemisphere({ lat: frame.center.lat });
   const frontLine = [toLatLon(frame, -w, frontDepthM), toLatLon(frame, w, frontDepthM)];
   const frontGrid = frontLine.map((p) => pointToGrid(p, refZone));
   const frontMid = bearingOffsetMeters(frame.center, frame.rearBearingDeg, frontDepthM);
@@ -1018,7 +1019,7 @@ export function buildSideStrongpoints(scenario, side) {
   if (!units.length) return { strongpoints: [], envelope: null };
 
   const refZone = utmZoneFor(units[0].position.lat, units[0].position.lon);
-  const refHemisphere = units[0].position.lat >= 0 ? "N" : "S";
+  const refHemisphere = resolveHemisphere({ lat: units[0].position.lat });
   const structure = lookupStructure(scenario.setup.sides[side].structureId, scenario.setup);
   const eb = scenario.deployment?.sides?.[side]?.echelonByUnit || {};
 
@@ -1335,7 +1336,7 @@ function buildCoarseAttackerObjectives(strongpoints, seed) {
   const sample = list.find((s) => s && Array.isArray(s.polygon) && s.polygon.length);
   if (!sample) return [];
   const refZone = utmZoneFor(sample.polygon[0].lat, sample.polygon[0].lon);
-  const refHemisphere = sample.polygon[0].lat >= 0 ? "N" : "S";
+  const refHemisphere = resolveHemisphere({ lat: sample.polygon[0].lat });
   const cfg = attackerObjectiveCfg();
   const grid = [];
   const addPoly = (poly) => {

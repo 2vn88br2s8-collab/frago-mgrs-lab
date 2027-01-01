@@ -15,6 +15,7 @@ import {
   latitudeBand,
   describePosition,
   distanceMeters,
+  resolveHemisphere,
 } from "./mgrs.js";
 import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
 import { getActiveAoGridFrame } from "./terrain_dem.js";
@@ -128,7 +129,7 @@ function utmPoint(u, frame = null) {
       frame));
     return { kind: "utm", zone: converted.zone, hemisphere: converted.hemisphere, e: converted.eastingM, n: converted.northingM };
   }
-  return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", e: u.eastingM, n: u.northingM };
+  return { kind: "utm", zone: u.zone, hemisphere: resolveHemisphere(u, frame ?? null), e: u.eastingM, n: u.northingM };
 }
 
 /**
