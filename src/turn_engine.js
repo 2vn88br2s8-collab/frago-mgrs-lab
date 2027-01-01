@@ -136,7 +136,7 @@ import {
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
-import { generateLogisticsRequests, isPlayerControlledSide, stepLogisticsRequestsTurn } from "./logistics_task_queue.js";
+import { generateLogisticsRequests, isPlayerControlledSide, stepLogisticsRequestsTurn, cancelLogisticsTask } from "./logistics_task_queue.js";
 import {
   validateCrossingBuild,
   startCrossingBuild,
@@ -2226,6 +2226,9 @@ export function setUnitOrder(state, unitId, order, options = {}) {
     if (!ft.ok) return ft;
   }
   const u = g.unit;
+  if (o.halt === true || (o.tacticalAction !== undefined && HOLD_ACTIONS.has(o.tacticalAction))) {
+    cancelLogisticsTaskByPlayer(state, u);
+  }
   if (o.maneuverMode) u.maneuverMode = o.maneuverMode;
   if (o.tacticalAction !== undefined) u.tacticalAction = o.tacticalAction;
   if (o.fireTargetId === null) { u.fireTargetId = null; u.fireTargetSource = null; u.fireManualOverride = false; }
@@ -2512,6 +2515,7 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
     ? buildManeuverRoute(state, u, routeWps, planMode, null, routeOpts)
     : buildManeuverRoute(state, u, wps, planMode);
   if (!built.found) return { ok: false, unitId, error: "Маршрут невозможен: " + built.reason, ...(built.code ? { code: built.code } : {}) };
+  cancelLogisticsTaskByPlayer(state, u);
   if (mode) u.maneuverMode = mode;
   if (marchRx) u.marchContactReaction = marchRx;
   const mr = built.route;
@@ -2893,6 +2897,7 @@ export function cancelLastChainOrder(state, unitId) {
   }
   const hasCurrent = Boolean(u.route || u.tacticalAction || u.order || u.fireTargetId);
   if (hasCurrent) {
+    cancelLogisticsTaskByPlayer(state, u);
     u.route = null;
     u.etaMin = 0;
     u.etaTurns = 0;
@@ -4682,6 +4687,13 @@ function applyQueuedPayload(state, entry, sink) {
       return { ok: false, blockedByComms: true, reason: chk.reason };
     }
   }
+  const queuedByAi = entry.source === "ai" || payload.source === "ai" || !isSideHuman(state, unit.side);
+  const queuedHoldAction = payload.tacticalAction !== undefined ? payload.tacticalAction : payload.type;
+  if (queuedByAi && protectedLogisticsTaskOfUnit(state, unit)
+      && ((Array.isArray(payload.waypoints) && payload.waypoints.length) || payload.type === "hold"
+          || payload.maneuverMode || HOLD_ACTIONS.has(queuedHoldAction))) {
+    return { ok: false, dropped: true, reason: "Средство выполняет задачу логистики." };
+  }
   if (payload.maneuverMode && MANEUVER_MODES[payload.maneuverMode]) {
     unit.maneuverMode = payload.maneuverMode;
     if (unit.route) replanRemaining(state, unit);
@@ -4708,15 +4720,19 @@ function applyQueuedPayload(state, entry, sink) {
         ? buildManeuverRoute(state, unit, pts, unit.maneuverMode ?? "contact", null, queuedRouteOpts)
         : buildManeuverRoute(state, unit, norm.waypoints, unit.maneuverMode ?? "contact");
       if (built.found) {
+        cancelLogisticsTaskByPlayer(state, unit, sink);
         unit.route = makeUnitRouteObject(state, unit, pts, built.route, null, qMarchRx);
         if (queuedRouteOpts) attachRouteMode(unit.route, pts, queuedRouteOpts);
         recomputeEta(state, unit);
       }
     }
   } else if (payload.type === "hold") {
+    cancelLogisticsTaskByPlayer(state, unit, sink);
     unit.route = null;
     unit.etaMin = 0;
     unit.etaTurns = 0;
+  } else if (HOLD_ACTIONS.has(queuedHoldAction)) {
+    cancelLogisticsTaskByPlayer(state, unit, sink);
   }
   if (payload.digIn === true || payload.action === "dig_in" || payload.type === "dig_in") {
     try { startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit); } catch { /* ignore */ }
@@ -4839,6 +4855,143 @@ function reconcileUnitEngineeringWork(state, u) {
   else u.activeEngineeringWork.objectIds = stillActive;
 }
 
+function activeLogisticsTaskOfUnit(state, unit) {
+  const store = state?.logisticsTasksBySide;
+  if (!store || typeof store !== "object" || !unit) return null;
+  const tag = unit.route?.logisticsTaskFor ?? null;
+  const ownSide = sideGroup(unit.side);
+  let evacHit = null;
+  let otherHit = null;
+  for (const side of Object.keys(store)) {
+    if (sideGroup(side) !== ownSide) continue;
+    const tasks = store[side]?.tasks;
+    if (!Array.isArray(tasks)) continue;
+    for (const task of tasks) {
+      if (!task || !LOGISTICS_TASK_OPEN.has(task.status) || task.assignedAssetId == null) continue;
+      const asset = logisticsAssetUnit(state, side, task.assignedAssetId);
+      if (!asset || String(asset.id) !== String(unit.id)) continue;
+      if (tag != null && String(tag) === String(task.id)) return { task, side };
+      if (task.kind === "evac_casualties") {
+        const vehicles = Array.isArray(state.casevac?.vehicles) ? state.casevac.vehicles : [];
+        const vehicle = vehicles.find((v) => v && (v.logisticsTaskId === task.id || (!v.logisticsTaskId && v.assignment?.taskId === task.id)));
+        if (vehicle) evacHit = { task, side, vehicle };
+        else if (!evacHit) evacHit = { task, side };
+      } else if (!otherHit || ((task.status === "en_route" || task.status === "executing")
+          && otherHit.task.status === "assigned")) {
+        otherHit = { task, side };
+      }
+    }
+  }
+  // Для защиты ИИ учитывается только маршрут с меткой; остальные задачи нужны для отмены приказом игрока.
+  if (evacHit?.vehicle) return evacHit;
+  if (otherHit && (otherHit.task.status === "en_route" || otherHit.task.status === "executing")) return otherHit;
+  return evacHit ?? otherHit;
+}
+
+function protectedLogisticsTaskOfUnit(state, unit) {
+  const store = state?.logisticsTasksBySide;
+  if (!store || typeof store !== "object" || !unit) return null;
+  const ownSide = sideGroup(unit.side);
+  const tag = unit.route?.logisticsTaskFor ?? null;
+  const vehicles = Array.isArray(state.casevac?.vehicles) ? state.casevac.vehicles : [];
+  if (tag == null && !vehicles.length) return null;
+  for (const side of Object.keys(store)) {
+    if (sideGroup(side) !== ownSide) continue;
+    const tasks = store[side]?.tasks;
+    if (!Array.isArray(tasks)) continue;
+    for (const task of tasks) {
+      if (!task || !LOGISTICS_TASK_OPEN.has(task.status) || task.assignedAssetId == null) continue;
+      const tagged = tag != null && String(tag) === String(task.id);
+      const vehicle = task.kind === "evac_casualties"
+        ? vehicles.find((v) => v && v.logisticsTaskId === task.id) ?? null
+        : null;
+      if (!tagged && !vehicle) continue;
+      const asset = logisticsAssetUnit(state, side, task.assignedAssetId);
+      if (asset && String(asset.id) === String(unit.id)) return { task, side, vehicle };
+    }
+  }
+  return null;
+}
+
+function snapshotLogisticsRoutes(state) {
+  if (!state?.logisticsTasksBySide) return null;
+  const saved = [];
+  for (const unit of state.units || []) {
+    const hit = protectedLogisticsTaskOfUnit(state, unit);
+    if (!hit) continue;
+    const fields = {};
+    for (const k of ["route", "etaMin", "etaTurns", "maneuverMode", "tacticalAction", "order"]) {
+      fields[k] = { present: Object.prototype.hasOwnProperty.call(unit, k), value: unit[k] };
+    }
+    const v = hit.vehicle;
+    saved.push({
+      unit, task: hit.task, fields,
+      routeFields: unit.route ? {
+        logisticsTaskFor: unit.route.logisticsTaskFor,
+        maneuverMode: unit.route.maneuverMode,
+        maneuverRoute: unit.route.maneuverRoute,
+        points: unit.route.points,
+      } : null,
+      vehicle: v,
+      vehicleFields: v ? { route: v.route, logisticsTaskId: v.logisticsTaskId, assignment: v.assignment } : null,
+    });
+  }
+  return saved.length ? saved : null;
+}
+
+function restoreLogisticsRoutes(saved) {
+  if (!saved) return;
+  for (const item of saved) {
+    if (!LOGISTICS_TASK_OPEN.has(item.task.status)) continue;
+    const u = item.unit;
+    for (const [k, f] of Object.entries(item.fields)) {
+      if (f.present) u[k] = f.value;
+      else if (Object.prototype.hasOwnProperty.call(u, k)) delete u[k];
+    }
+    if (u.route && item.routeFields) {
+      const rf = item.routeFields;
+      if (rf.logisticsTaskFor !== undefined) u.route.logisticsTaskFor = rf.logisticsTaskFor;
+      if (rf.maneuverMode !== undefined) u.route.maneuverMode = rf.maneuverMode;
+      if (rf.maneuverRoute !== undefined) u.route.maneuverRoute = rf.maneuverRoute;
+      if (rf.points !== undefined) u.route.points = rf.points;
+    }
+    // Сохранённые партии могли уже получить оборонительный приказ ИИ, останавливающий движение.
+    if (HOLD_ACTIONS.has(u.tacticalAction) && u.order?.source === "ai") u.tacticalAction = null;
+    if (item.vehicle) Object.assign(item.vehicle, item.vehicleFields);
+  }
+}
+
+function cancelLogisticsTaskByPlayer(state, unit, sink) {
+  const hit = activeLogisticsTaskOfUnit(state, unit);
+  if (!hit) return false;
+  const { task, side } = hit;
+  const reasonRu = "задача отменена приказом игрока";
+  const res = cancelLogisticsTask(state, side, task.id, reasonRu);
+  if (!res?.ok) {
+    task.status = "cancelled";
+    task.reasonRu = reasonRu;
+    delete task.assignedAssetId;
+  }
+  if (task.kind === "evac_casualties") reconcileCancelledEvacTasks(state);
+  if (task.kind === "repair" || task.kind === "recover_vehicle") {
+    const target = logisticsTarget(state, task)?.unit;
+    if (target?.repair?.status === "in_progress" && String(target.repair.maintenanceUnitId) === String(unit.id)) {
+      target.repair.status = "cancelled";
+    }
+  }
+  unit.route = null;
+  unit.etaMin = 0;
+  unit.etaTurns = 0;
+  addLog(state, "command", {
+    unitId: unit.id,
+    side: unit.side,
+    category: "логистика",
+    text: (unit.name ?? unit.id) + ": " + task.id + " — " + reasonRu + ". Средство освобождено.",
+    details: { taskId: task.id, status: "cancelled", reasonRu },
+  }, sink);
+  return true;
+}
+
 function phaseOrders(state, sink, options = {}) {
   const out = [];
   const aiSides = aiSidesForState(state);
@@ -4887,9 +5040,16 @@ function phaseOrders(state, sink, options = {}) {
           planOpts.objectives = [];
           planOpts.ao = null;
         }
-        const plan = withRuntimeBattleTerrain(state, () => planAiTurn(state, aiSide, planOpts));
-        const aiPrevFireTargets = new Map(state.units.map((x) => [x.id, x.fireTargetId ?? null]));
-        const sideApplied = withRuntimeBattleTerrain(state, () => applyAiOrders(state, plan));
+        const savedLogisticsRoutes = snapshotLogisticsRoutes(state);
+        let plan, aiPrevFireTargets, sideApplied;
+        try {
+          plan = withRuntimeBattleTerrain(state, () => planAiTurn(state, aiSide, planOpts));
+          restoreLogisticsRoutes(savedLogisticsRoutes);
+          aiPrevFireTargets = new Map(state.units.map((x) => [x.id, x.fireTargetId ?? null]));
+          sideApplied = withRuntimeBattleTerrain(state, () => applyAiOrders(state, plan));
+        } finally {
+          restoreLogisticsRoutes(savedLogisticsRoutes);
+        }
         aiResult = sideApplied;
         aiResultsBySide[aiSide] = sideApplied;
         for (const x of state.units) {
@@ -4933,7 +5093,9 @@ function phaseOrders(state, sink, options = {}) {
     }
   }
 
+  const beforeAiCrossings = snapshotLogisticsRoutes(state);
   planAiCrossings(state, sink);
+  restoreLogisticsRoutes(beforeAiCrossings);
 
   // 2c. Оценка SOP (src/sop_engine.js)
   let sopTurn = null;
