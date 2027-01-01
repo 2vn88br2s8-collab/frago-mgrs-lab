@@ -99,7 +99,8 @@ export function mountHudNext(app) {
   const friendly = () => asArray(state().units).filter((u) => app.isPlayerControllable?.(u));
   const selected = () => {
     const s = state();
-    return asArray(s.units).find((u) => u.id === s.selectedUnitId) || null;
+    const unit = asArray(s.units).find((u) => u.id === s.selectedUnitId) || null;
+    return unit && app.isPlayerControllable?.(unit) ? unit : null;
   };
   const knownIntel = () => {
     try {
