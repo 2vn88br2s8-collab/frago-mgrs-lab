@@ -14,6 +14,8 @@ import { buildDoctrineBattleConfig } from "../src/victory.js";
 import { offsetMeters, distanceMeters } from "../src/mgrs.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment } from "../src/soldier_model.js";
 import { describePosition } from "../src/mgrs.js";
+import { createLocalDatasetTerrainEnv, findLocalDatasetForBbox } from "../src/terrain_dem.js";
+import { checkShooterLos } from "../src/squad_combat.js";
 
 let passed = 0;
 let failed = 0;
@@ -748,6 +750,56 @@ test("Волна B+C WEGO: одновременные подшаги и чест
   TE.resolveTurn(st, { subStepMin: 0.5 });
   assert.ok(distanceMeters(posZ1, z1.position) < 1, "ЗСУ остаётся в точке контакта на следующем ходе");
   assert.ok(distanceMeters(posR1, r1.position) < 1, "РФ остаётся в точке контакта на следующем ходе");
+});
+
+test("Десятиметровый растр застройки перекрывает LOS на прежней линии встречного контакта: контакта нет", () => {
+  // Исходные позиции сценария встречного контакта: линия от ANCHOR на 1400 м к востоку пересекает застройку.
+  const startZ = { ...ANCHOR };
+  const startR = offsetMeters(ANCHOR, 1400, 0);
+  const units = [
+    { id: "z1", name: "ЗСУ-1", side: "zsu", position: { ...startZ }, soldiers: squad("zsu", startZ, 81, ["sq2"]), maneuverMode: "contact" },
+    { id: "r1", name: "РФ-1", side: "rf", position: { lat: startR.lat, lon: startR.lon }, soldiers: squad("rf", startR, 82, ["sq2"]), maneuverMode: "contact" },
+  ];
+  const st = TE.createGameState({ seed: 301, units, aiEnabled: false });
+  const dataset = findLocalDatasetForBbox({ latMin: ANCHOR.lat, latMax: ANCHOR.lat, lonMin: ANCHOR.lon, lonMax: ANCHOR.lon });
+  const raster = createLocalDatasetTerrainEnv(dataset.id).landCoverRaster;
+  assert.equal(raster.resolutionM, 10);
+
+  const assertRasterBlocks = (from, to) => {
+    assert.equal(checkShooterLos(from, to, null, null, {}).hasLOS, true, "без растра между этими точками LOS открыта");
+    const los = checkShooterLos(from, to, null, null, { landCoverRaster: raster });
+    assert.equal(los.hasLOS, false, "10 м растр застройки перекрывает LOS");
+    assert.ok(los.blockingPoint);
+    assert.equal(los.blockingPoint.obstacleType, "urban", "LOS называет препятствием застройку");
+    const traced = raster.sampleSegment(from, to);
+    assert.equal(traced.firstHit?.kind, "building");
+    assert.ok(Math.abs(los.blockingPoint.distanceM - traced.firstBuiltupHit.distanceM) <= 1, "точка перекрытия совпадает с первой ячейкой застройки растра");
+    assert.equal(raster.landCoverAt(traced.firstBuiltupHit.lat, traced.firstBuiltupHit.lon), "building");
+  };
+  assertRasterBlocks(startZ, startR);
+
+  TE.setUnitRoute(st, "z1", [{ lat: startR.lat, lon: startR.lon }], { maneuverMode: "contact" });
+  const rRoute = planManeuverRoute(st.units[1], startZ, "contact", { season: "dry" });
+  st.units[1].route = { waypoints: [{ lat: startZ.lat, lon: startZ.lon }], maneuverRoute: rRoute, maneuverMode: "contact", waypointsReached: 0, totalM: rRoute.distanceM, remainingM: rRoute.distanceM };
+
+  const rep = TE.resolveTurn(st, { subStepMin: 0.5 });
+  const z1 = st.units[0];
+  const r1 = st.units[1];
+  assert.ok(!z1.contactHalt && !r1.contactHalt, "подразделения не останавливаются во встречном контакте");
+  assert.ok(!z1.contactReaction && !r1.contactReaction, "реакция SOP на контакт не запускается");
+  assert.deepEqual(z1.detectedEnemyIds ?? [], []);
+  assert.deepEqual(r1.detectedEnemyIds ?? [], []);
+  assert.ok(!rep.logEntries.some((l) => l.phase === "movement" && l.category === "встречный бой"), "в журнале нет встречного контакта");
+  assert.ok(distanceMeters(startZ, z1.position) > 500 && distanceMeters(startR, r1.position) > 500, "оба подразделения продолжают сближение");
+
+  const detection = rep.phases.find((p) => p.id === "detection");
+  assert.equal(detection.results.length, 2);
+  for (const d of detection.results) {
+    assert.ok(d.distanceM <= d.detectRangeM, "противник находится в пределах дальности обнаружения");
+    assert.equal(d.los, false);
+    assert.equal(d.detected, false);
+  }
+  assertRasterBlocks(z1.position, r1.position);
 });
 
 test("Волна B+C WEGO: разная реакция SOP в точке контакта (огонь vs prone + постепенная отрывка без мгновенного dug_in)", () => {
