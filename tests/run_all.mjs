@@ -209,6 +209,7 @@ const specialists = [
   { name: "universal_ui_cleanup", file: "./universal_ui_cleanup.test.mjs" },
   { name: "logistics_queue_preconditions", file: "./logistics_queue_preconditions.test.mjs" },
   { name: "logistics_route_hold", file: "./logistics_route_hold.test.mjs" },
+  { name: "terrain_10m_raster", file: "./terrain_10m_raster.test.mjs" },
 ];
 
 function parseCounts(text) {
