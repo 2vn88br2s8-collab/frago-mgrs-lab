@@ -180,6 +180,9 @@ import { getVictoryStatusForSide } from "../src/victory.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import { createDeploymentUI } from "./deployment_ui.js";
 import { attachBottomSheet } from "./bottom_sheet.js";
+import { createLogisticsTab, nakazSignSvg, renderAssetQueueHtml } from "./logistics_ui.js";
+import { getAssetQueue } from "../src/quick_battle.js";
+import { getLogisticsDashboard } from "../src/quick_battle.js";
 import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_RU } from "./contact_axis_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
@@ -666,6 +669,7 @@ export function shouldOpenMapPointPopover({ selectedUnitId = null, hitCount = 0,
 
 
 export function initMgrsHud() {
+  let logisticsTab = null;
   registerVehicleCasevacApi(vehicleCasevacApi);
   const root = document.getElementById("ttHudRoot");
   const canvas = document.getElementById("map");
@@ -2471,6 +2475,25 @@ export function initMgrsHud() {
     requestAnimationFrame(() => { go(sheetPageIndex, false); syncTabs(); });
   }
 
+  function syncAssetQueueOnCard(unit) {
+    const details = q("details");
+    if (!details || !unit) return;
+    const prev = details.querySelector('[data-lg="cardQueues"]');
+    if (prev) prev.remove();
+    const side = state.playerSide || "zsu";
+    if (unit.side !== side) return;
+    const ids = [String(unit.id)];
+    const nets = [state.logisticsBySide, state.sandboxSetup?.logisticsBySide];
+    for (const n of nets) {
+      const net = n && n[side];
+      if (!net || !Array.isArray(net.carriers)) continue;
+      for (const c of net.carriers) if (c && String(c.unitId) === String(unit.id) && c.id) ids.push(String(c.id));
+      break;
+    }
+    const html = renderAssetQueueHtml(state, ids, side);
+    if (html) details.insertAdjacentHTML("beforeend", html);
+  }
+
   function renderUnitSheet() {
     const unit = selectedUnit();
     renderUnitCycler();
@@ -2585,6 +2608,7 @@ export function initMgrsHud() {
       renderCasevacShuttleStatus(unit);
       layoutSheetPages(unit);
       renderChainListSection(unit);
+      syncAssetQueueOnCard(unit);
       // Единая «Готовн.»: шкала «Готовность» в «5 шкал» показывает то же значение, что и полоса карточки.
       const readyVal = summary && summary.metrics ? summary.metrics.readinessPct : null;
       const ueReady = q("details")?.querySelector('[data-ue-scale="readiness"]');
@@ -3453,6 +3477,13 @@ export function initMgrsHud() {
     symbolsLayer,
     onMapTap({ worldPos, screenPos, hitUnits }) {
       lastCursorWorld = worldPos;
+      if (supplyRoutesOn() && screenPos && typeof mapLayer.hitTestSupplyRoute === "function") {
+        const rect = canvas.getBoundingClientRect();
+        const leg = mapLayer.hitTestSupplyRoute(screenPos.x - rect.left, screenPos.y - rect.top);
+        if (showSupplyRouteReason(leg, screenPos)) return;
+      } else if (supplyRouteTip) {
+        supplyRouteTip.hidden = true;
+      }
       hideStackPicker();
       if (legendTooltip) legendTooltip.hide();
       if (contactAxisActive && worldPos && Number.isFinite(worldPos.lat) && Number.isFinite(worldPos.lon)) {
@@ -4063,6 +4094,7 @@ export function initMgrsHud() {
     syncDeploymentStartGate();
     syncNextTurnGate();
     syncBattleWeatherHud();
+    syncSupplyRoutesOverlay();
     mapLayer.render(state);
     tacticalPanels?.onStateRendered();
     scheduleChainControlsUpdate();
@@ -6093,6 +6125,79 @@ export function initMgrsHud() {
     host.appendChild(form);
   }
 
+  let supplyRouteTip = null;
+  function supplyRoutesOn() {
+    return Boolean(mapLayer.getLayerFlags && mapLayer.getLayerFlags().supplyRoutes);
+  }
+  function setSupplyRoutesOn(on) {
+    mapLayer.setLayerFlags({ supplyRoutes: Boolean(on) });
+    syncSupplyRoutesOverlay();
+    logisticsTab?.render();
+  }
+  function syncSupplyRoutesOverlay() {
+    if (typeof mapLayer.setSupplyRoutesOverlay !== "function") return;
+    const side = state.playerSide || "zsu";
+    let d = null;
+    try { d = getLogisticsDashboard(state, side); } catch (_) { d = null; }
+    let legend = document.getElementById("ttSupplyRoutesLegend");
+    if (!legend) {
+      legend = document.createElement("div");
+      legend.id = "ttSupplyRoutesLegend";
+      legend.className = "lg-map-legend";
+      legend.hidden = true;
+      (document.getElementById("ttHudRoot") || document.body).appendChild(legend);
+    }
+    if (!d || !d.ok) {
+      mapLayer.setSupplyRoutesOverlay(null);
+      legend.hidden = true;
+      return;
+    }
+    const nodes = [];
+    const net = d.stocks.network || {};
+    const signOf = { depot: "combat_supply_point", transport: "automobile_platoon", repair: "repair_recovery_unit" };
+    for (const k of ["depot", "transport", "repair"]) for (const e of net[k] || []) if (e.position) nodes.push({ position: e.position, svg: nakazSignSvg(signOf[k], side, 30), kind: k });
+    const convoys = (d.routes.convoys || [])
+      .filter((c) => c.source !== "logistics_network" || c.detached === true || c.kind === "battalion_truck" || c.kind === "battalion_medical")
+      .map((c) => ({
+        ...c,
+        svg: nakazSignSvg(c.source === "casevac_shuttle" || c.kind === "battalion_medical" ? "sanitary_apc" : "automobile", side, 24),
+      }));
+    mapLayer.setSupplyRoutesOverlay({ legs: d.routes.legs || [], activeLegs: d.routes.activeTransportLegs || [], nodes, convoys });
+    legend.hidden = !supplyRoutesOn();
+    legend.innerHTML = "<b>Маршруты снабжения</b><br>сплошная — открыто<br>жёлтый пунктир — под угрозой<br>красный пунктир — сорвано<br>касание плеча — причина";
+  }
+  function showSupplyRouteReason(hit, screenPos) {
+    if (!supplyRouteTip) {
+      supplyRouteTip = document.createElement("div");
+      supplyRouteTip.className = "lg-route-tip";
+      supplyRouteTip.hidden = true;
+      document.body.appendChild(supplyRouteTip);
+    }
+    if (!hit) { supplyRouteTip.hidden = true; return false; }
+    const st = hit.blocked ? "Сорвано" : hit.threatened ? "Под угрозой" : "Открыто";
+    supplyRouteTip.textContent = st + (hit.reasonRu ? ": " + hit.reasonRu : "");
+    supplyRouteTip.hidden = false;
+    const x = screenPos && Number.isFinite(screenPos.x) ? screenPos.x : 20;
+    const y = screenPos && Number.isFinite(screenPos.y) ? screenPos.y : 80;
+    supplyRouteTip.style.left = Math.max(8, Math.min(window.innerWidth - 248, x + 8)) + "px";
+    supplyRouteTip.style.top = Math.max(8, y - 36) + "px";
+    clearTimeout(supplyRouteTip._t);
+    supplyRouteTip._t = setTimeout(() => { supplyRouteTip.hidden = true; }, 4000);
+    return true;
+  }
+  logisticsTab = createLogisticsTab({
+    getState: () => state,
+    isLayerOn: () => supplyRoutesOn(),
+    setLayerOn: (on) => setSupplyRoutesOn(on),
+    closeHq: () => tacticalPanels?.closeModal?.(),
+  });
+  document.addEventListener("click", (ev) => {
+    const tile = ev.target && ev.target.closest ? ev.target.closest('[data-layer-key="supplyRoutes"], [data-lg-layer-toggle]') : null;
+    if (tile) setTimeout(() => syncSupplyRoutesOverlay(), 0);
+    const b = ev.target && ev.target.closest ? ev.target.closest('[data-hq-tab="logistics"]') : null;
+    if (b) setTimeout(() => logisticsTab.onTabSelected(), 0);
+  });
+
   function syncBattleWeatherHud() {
     if (typeof document === "undefined") return;
     const statusShown = Boolean(battleTerrainStatusUi && battleTerrainStatusUi.root && !battleTerrainStatusUi.root.hidden);
@@ -7372,7 +7477,7 @@ export function initMgrsHud() {
     const panel = coaIstarUi?.element;
     if (!modal || !panel) return;
     const body = modal.querySelector('[data-tp="modalBody"]');
-    const HQ_TABS = [["reserve", "Резерв"], ["fire", "ОВгП"], ["istar", "ISTAR"], ["doctrine", "Доктрина"]];
+    const HQ_TABS = [["reserve", "Резерв"], ["fire", "ОВгП"], ["istar", "ISTAR"], ["doctrine", "Доктрина"], ["logistics", "Логистика"]];
     let hqTab = "reserve";
     let syncing = false;
     const pickHost = document.createElement("div");
@@ -7568,6 +7673,18 @@ export function initMgrsHud() {
           reservePage.appendChild(rgHost);
         }
         renderReserveGroups(rgHost);
+      }
+      const logisticsPage = body.querySelector('[data-hq-page="logistics"]');
+      if (logisticsPage) {
+        let lgHost = logisticsPage.querySelector('[data-ux="hqLogistics"]');
+        if (!lgHost) {
+          lgHost = document.createElement("div");
+          lgHost.setAttribute("data-ux", "hqLogistics");
+          logisticsPage.appendChild(lgHost);
+          logisticsTab.mount(lgHost);
+        } else {
+          logisticsTab.render();
+        }
       }
       if (doctrinePage) {
         let docHost = doctrinePage.querySelector('[data-ux="hqSideDoctrine"]');

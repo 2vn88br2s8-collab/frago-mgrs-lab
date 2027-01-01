@@ -568,6 +568,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     sensors: true,
     engineering: true,
     battleRoads: true,
+    supplyRoutes: false,
     battleForests: true,
     battleBuiltUp: true,
     ...(opts.layerFlags || {}),
@@ -3319,6 +3320,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
     drawEngineeringCoverLayer(lastState);
     if (layerFlags.units) drawUnitLinkBadges(lastState);
+    drawSupplyRoutesLayer();
     drawRound2Overlays(lastState);
     drawRulerLayer();
     ctx.restore();
@@ -3582,6 +3584,114 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   let poligonObjectiveOverlay = null;
   let battleRoadsOverlay = null;
+  let supplyRoutesOverlay = null;
+  const supplySignImages = new Map();
+
+  function distPointToSegPx(px, py, a, b) {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 0 ? ((px - a.x) * dx + (py - a.y) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+  }
+
+  function supplySignImage(svg) {
+    if (!svg || typeof Image === "undefined") return null;
+    if (supplySignImages.has(svg)) return supplySignImages.get(svg);
+    const img = new Image();
+    img.onload = () => { try { render(lastState); } catch (_) { /* слой уже снят */ } };
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    supplySignImages.set(svg, img);
+    return img;
+  }
+
+  function drawSupplySign(svg, x, y, size) {
+    const img = supplySignImage(svg);
+    if (img && img.complete && img.naturalWidth > 0) ctx.drawImage(img, x - size / 2, y - size / 2, size, size);
+  }
+
+  // Слой «Маршруты снабжения»: плечи по lat/lon, конвои и пункты снабжения знаками Наказа №140.
+  function drawSupplyRoutesLayer() {
+    if (!layerFlags.supplyRoutes || !supplyRoutesOverlay) return;
+    const ov = supplyRoutesOverlay;
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineCap = "round";
+    const strokeLeg = (leg, active) => {
+      const pts = (leg.geometry || []).filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)).map((p) => worldToScreen(p.lat, p.lon));
+      if (pts.length < 2) return;
+      const blocked = leg.blocked === true;
+      const threatened = !blocked && leg.threatened === true;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      if (blocked) {
+        ctx.strokeStyle = "#ef4444";
+        ctx.lineWidth = 3.5;
+        ctx.setLineDash([9, 6]);
+      } else if (threatened) {
+        ctx.strokeStyle = "#facc15";
+        ctx.lineWidth = 3.5;
+        ctx.setLineDash([3, 5]);
+      } else if (leg.layer === "evac") {
+        ctx.strokeStyle = "#a78bfa";
+        ctx.lineWidth = active ? 3 : 2.5;
+        ctx.setLineDash(active ? [12, 4] : []);
+      } else {
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = active ? 3 : 2.5;
+        ctx.setLineDash(active ? [12, 4] : []);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (blocked || threatened) {
+        const m = pts[Math.floor(pts.length / 2)];
+        const a = pts[Math.max(0, Math.floor(pts.length / 2) - 1)];
+        const mx = (m.x + a.x) / 2;
+        const my = (m.y + a.y) / 2;
+        ctx.strokeStyle = blocked ? "#ef4444" : "#facc15";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        if (blocked) {
+          ctx.moveTo(mx - 6, my - 6); ctx.lineTo(mx + 6, my + 6);
+          ctx.moveTo(mx + 6, my - 6); ctx.lineTo(mx - 6, my + 6);
+        } else {
+          ctx.moveTo(mx, my - 8); ctx.lineTo(mx + 7, my + 5); ctx.lineTo(mx - 7, my + 5); ctx.closePath();
+        }
+        ctx.stroke();
+      }
+    };
+    for (const leg of ov.legs || []) strokeLeg(leg, false);
+    for (const leg of ov.activeLegs || []) strokeLeg(leg, true);
+    for (const n of ov.nodes || []) {
+      if (!n.position) continue;
+      const p = worldToScreen(n.position.lat, n.position.lon);
+      drawSupplySign(n.svg, p.x, p.y, 30);
+    }
+    const statusRing = { idle: "#94a3b8", loading: "#38bdf8", en_route: "#3ecf8e", unloading: "#c4b5fd" };
+    for (const c of ov.convoys || []) {
+      if (!c.position) continue;
+      const p = worldToScreen(c.position.lat, c.position.lon);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 17, 0, Math.PI * 2);
+      ctx.strokeStyle = c.operational === false ? "#ef4444" : (statusRing[c.status] || "#94a3b8");
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash(c.status === "idle" ? [3, 3] : []);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      drawSupplySign(c.svg, p.x, p.y, 24);
+      if (c.status === "loading" || c.status === "unloading") {
+        ctx.fillStyle = statusRing[c.status];
+        ctx.beginPath();
+        if (c.status === "loading") { ctx.moveTo(p.x - 4, p.y - 22); ctx.lineTo(p.x + 4, p.y - 22); ctx.lineTo(p.x, p.y - 16); }
+        else { ctx.moveTo(p.x - 4, p.y - 16); ctx.lineTo(p.x + 4, p.y - 16); ctx.lineTo(p.x, p.y - 22); }
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
   let battleAreasOverlay = null;
   let hatchPattern = null;
 
@@ -4136,6 +4246,24 @@ export function createMgrsMapLayer(canvas, options = {}) {
       battleRoadsOverlay = Array.isArray(segments) ? segments : null;
     },
     getBattleRoadsOverlay() { return battleRoadsOverlay; },
+    setSupplyRoutesOverlay(next) {
+      supplyRoutesOverlay = next && typeof next === "object" ? next : null;
+      render(lastState);
+    },
+    getSupplyRoutesOverlay() { return supplyRoutesOverlay; },
+    hitTestSupplyRoute(sx, sy, tolPx = 14) {
+      if (!layerFlags.supplyRoutes || !supplyRoutesOverlay) return null;
+      let best = null;
+      const segs = [...(supplyRoutesOverlay.legs || []), ...(supplyRoutesOverlay.activeLegs || [])];
+      for (const leg of segs) {
+        const pts = (leg.geometry || []).map((p) => worldToScreen(p.lat, p.lon));
+        for (let i = 1; i < pts.length; i++) {
+          const d = distPointToSegPx(sx, sy, pts[i - 1], pts[i]);
+          if (d <= tolPx && (!best || d < best.d)) best = { d, leg };
+        }
+      }
+      return best ? best.leg : null;
+    },
     setBattleAreasOverlay(areas) {
       battleAreasOverlay = areas && typeof areas === "object" ? areas : null;
     },
