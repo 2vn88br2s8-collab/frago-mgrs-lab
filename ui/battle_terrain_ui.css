@@ -148,3 +148,58 @@
   color: #cbd5e1;
   font-size: 11px;
 }
+
+/* Компактный значок «Местность и погода» во вкладке ISTAR; подробности по касанию. */
+.istar-weather {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 8px;
+}
+.bw-hud.bw-istar-row {
+  position: static;
+  left: auto;
+  top: auto;
+  max-width: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  pointer-events: auto;
+  cursor: pointer;
+  min-height: 32px;
+}
+.bw-istar-icon { flex: none; }
+.bw-istar-row .bw-istar-text { font-size: 0; }
+.bw-istar-row .bw-istar-text::before { content: attr(data-short); font-size: 12px; }
+.bw-istar-row.is-open .bw-istar-text { font-size: 12px; }
+.bw-istar-row.is-open .bw-istar-text::before { content: none; }
+.bt-status.bt-status-in-istar,
+.istar-weather .bt-status {
+  position: static;
+  left: auto;
+  top: auto;
+  width: auto;
+  max-width: none;
+  z-index: auto;
+}
+.bt-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #2a3544;
+  background: rgba(28, 35, 45, 0.92);
+  color: #e6edf3;
+  font-size: 15px;
+  cursor: pointer;
+}
+.istar-weather .bt-status:not(.bt-status-icon-open) > :not(.bt-status-icon) { display: none !important; }
+.istar-weather .bt-status:not(.bt-status-icon-open) {
+  width: max-content;
+  padding: 2px;
+  background: transparent;
+  border-color: transparent;
+}

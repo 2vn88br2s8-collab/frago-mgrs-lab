@@ -123,6 +123,7 @@ export function createBattleTerrainStatusUI(doc = document) {
   root.setAttribute("aria-live", "polite");
   root.setAttribute("aria-label", "Загрузка рельефа и дорог района боя");
   root.innerHTML = `
+    <button type="button" class="bt-status-icon" data-bt="icon" aria-expanded="false" aria-label="Местность и погода: подробности" title="Местность и погода">⛰</button>
     <button type="button" class="bt-status-toggle" data-bt="toggle" hidden>
       <span class="bt-status-toggle-text" data-bt="summary"></span>
       <span class="bt-status-toggle-icon" aria-hidden="true"></span>
@@ -185,6 +186,15 @@ export function createBattleTerrainStatusUI(doc = document) {
     root.classList.toggle("bt-status-collapsed", collapsed);
     root.classList.toggle("bt-status-expanded", finished && expanded);
   }
+  const iconBtn = root.querySelector('[data-bt="icon"]');
+  let iconOpen = false;
+  iconBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    iconOpen = !iconOpen;
+    root.classList.toggle("bt-status-icon-open", iconOpen);
+    iconBtn.setAttribute("aria-expanded", String(iconOpen));
+  });
+
   toggle.addEventListener("click", (e) => {
     e.stopPropagation();
     if (!finished) return;
