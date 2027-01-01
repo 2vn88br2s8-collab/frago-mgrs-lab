@@ -9,6 +9,10 @@
 
 import { latLonToUtm, utmToLatLon, mgrsToUtm, describePosition } from "./mgrs.js";
 import { getSoilLiteAtLatLon, SOIL_DATA } from "./theater_soil_map.js";
+import {
+  localTerrainDatasetsForBbox, localAreaZonesForBbox as localAreaZonesFromData,
+  defaultLocalTerrainDataset,
+} from "./local_terrain_data.js";
 
 export const LANDCOVER_PROVIDER_ID = "landcover_raster_10m";
 export const LANDCOVER_PROVIDER_VERSION = "ghlc10m-2020-v1";
@@ -25,19 +29,22 @@ export const SOIL_WCS_ENDPOINT = "https://maps.isric.org/mapserv";
 
 export const ROAD_EXTRA_TAGS = Object.freeze(["smoothness", "tracktype"]);
 
-// Классы земного покрова: 1 — застройка; 13..26 — древесный покров; 255 — нет данных.
+// Классы земного покрова: 1 — застройка; 13..26 — древесный покров; 27..30 и 90 — болота/заболоченность; 255 — нет данных.
 export const LANDCOVER_BUILTUP_CLASS = 1;
 export function isForestClass(c) { return c >= 13 && c <= 26; }
 export function isBuiltupClass(c) { return c === LANDCOVER_BUILTUP_CLASS; }
+export function isWetlandClass(c) { return c === 90 || (c >= 27 && c <= 30); }
+export function isWaterClass(c) { return c === 80 || c === 31 || c === 32 || c === 210; }
 
 export const AREA_FOREST_TAGS = Object.freeze({ landuse: ["forest"], natural: ["wood"] });
 export const AREA_BUILTUP_TAGS = Object.freeze({
   landuse: ["residential", "industrial", "commercial", "retail"],
   place: ["village", "hamlet"],
 });
+export const AREA_WETLAND_TAGS = Object.freeze({ natural: ["wetland"] });
 
-// Протяжённость нарисованных вручную зон Гостомеля (по их координатам).
-export const HOSTOMEL_ZONES_EXTENT = Object.freeze({ latMin: 50.5299, latMax: 50.6228, lonMin: 30.1725, lonMax: 30.3394 });
+// Протяжённость зон встроенного локального набора (из data/local_terrain/*.json). Имя экспорта сохранено для совместимости.
+export const HOSTOMEL_ZONES_EXTENT = Object.freeze({ ...(defaultLocalTerrainDataset()?.extent ?? {}) });
 
 export const BATTLE_AREAS_LABELS_RU = Object.freeze({
   areas: Object.freeze({
@@ -58,7 +65,6 @@ export const BATTLE_AREAS_LABELS_RU = Object.freeze({
   }),
 });
 
-const ZONE36 = 36;
 const r2 = (v) => Math.round(v * 100) / 100;
 const r6 = (v) => Math.round(v * 1e6) / 1e6;
 const fmt6 = (v) => Number(v).toFixed(6);
@@ -386,12 +392,16 @@ export function buildOverpassAreasClause(bbox) {
     const pat = "^(" + vals.join("|") + ")$";
     parts.push('way["' + k + '"~"' + pat + '"](' + s + ");relation[" + '"' + k + '"~"' + pat + '"](' + s + ");");
   }
+  for (const [k, vals] of Object.entries(AREA_WETLAND_TAGS)) {
+    for (const v of vals) parts.push('way["' + k + '"="' + v + '"](' + s + ");relation[" + '"' + k + '"="' + v + '"](' + s + ");");
+  }
   return parts.join("");
 }
 
 function areaKindOfTags(tags) {
   if (!tags) return null;
   if (tags.landuse === "forest" || tags.natural === "wood") return "forest";
+  if (tags.natural === "wetland") return "wetland";
   if (AREA_BUILTUP_TAGS.landuse.includes(tags.landuse) || AREA_BUILTUP_TAGS.place.includes(tags.place)) return "building";
   return null;
 }
@@ -422,24 +432,28 @@ function stitchRings(members) {
   return rings;
 }
 
+// Зона и полушарие берутся из самой точки (без принудительной зоны), поэтому координаты
+// корректны в любой зоне UTM и в обоих полушариях.
 function zonePoint(lat, lon) {
-  const u = latLonToUtm(lat, lon, { zone: ZONE36 });
-  const d = describePosition({ zone: ZONE36, hemisphere: "N", eastingM: u.eastingM, northingM: u.northingM });
+  const u = latLonToUtm(lat, lon);
+  const hemisphere = u.hemisphere ?? (lat >= 0 ? "N" : "S");
+  const d = describePosition({ zone: u.zone, hemisphere, eastingM: u.eastingM, northingM: u.northingM });
   return {
     eastingM: r2(u.eastingM), northingM: r2(u.northingM), easting: r2(u.eastingM), northing: r2(u.northingM),
-    zone: ZONE36, hemisphere: "N", mgrs: d.mgrs, lat: r6(lat), lon: r6(lon),
+    zone: u.zone, hemisphere, mgrs: d.mgrs, lat: r6(lat), lon: r6(lon),
   };
 }
 
 function makeZone(id, kind, ringLL, extra = {}) {
   const forest = kind === "forest";
+  const wetland = kind === "wetland" || kind === "swamp";
   return {
     id,
     kind,
-    labelRu: forest ? "Лес" : "Застройка (urban_light, допущение)",
-    heightM: forest ? 15 : 8,
-    density: forest ? 1 : 0.5,
-    ...(forest ? {} : { surface: "urban_light", assumption: "допущение" }),
+    labelRu: forest ? "Лес" : wetland ? "Болото" : "Застройка (urban_light, допущение)",
+    heightM: forest ? 15 : wetland ? 0 : 8,
+    density: forest ? 1 : wetland ? 0 : 0.5,
+    ...(wetland ? { surface: "wetland" } : forest ? {} : { surface: "urban_light", assumption: "допущение" }),
     polygon: ringLL.map((p) => zonePoint(p.lat, p.lon)),
     ...extra,
   };
@@ -493,7 +507,7 @@ export function coverGridToZones(values, cols, rows, bbox) {
   const { lonEdge, latEdge } = cellEdges(bbox, cols, rows);
   const cls = (r, c) => {
     const v = values[r * cols + c];
-    return isForestClass(v) ? 1 : isBuiltupClass(v) ? 2 : 0;
+    return isForestClass(v) ? 1 : isBuiltupClass(v) ? 2 : isWetlandClass(v) ? 3 : 0;
   };
   const used = new Uint8Array(cols * rows);
   const zones = [];
@@ -514,22 +528,35 @@ export function coverGridToZones(values, cols, rows, bbox) {
       const s = latEdge(r);
       const nn = latEdge(r1 + 1);
       const ring = [{ lat: s, lon: w }, { lat: s, lon: e }, { lat: nn, lon: e }, { lat: nn, lon: w }];
-      zones.push(makeZone("cover_" + (k === 1 ? "forest" : "builtup") + "_" + r + "_" + c, k === 1 ? "forest" : "building", ring, { source: "landcover_raster" }));
+      const kindName = k === 1 ? "forest" : k === 2 ? "building" : "wetland";
+      const idTag = k === 1 ? "forest" : k === 2 ? "builtup" : "wetland";
+      zones.push(makeZone("cover_" + idTag + "_" + r + "_" + c, kindName, ring, { source: "landcover_raster" }));
     }
   }
   return zones;
 }
 
-// ------------------------------------------------------------------ Гостомель
+// ------------------------------------------------------------------ локальные наборы данных
 
-export function bboxOverlapsHostomel(b) {
-  const h = HOSTOMEL_ZONES_EXTENT;
-  return Boolean(b) && b.latMin <= h.latMax && b.latMax >= h.latMin && b.lonMin <= h.lonMax && b.lonMax >= h.lonMin;
+/** Пересекает ли bbox extent хотя бы одного локального набора данных (выбор по bbox, не по названию места). */
+export function bboxOverlapsLocalTerrain(b) {
+  return localTerrainDatasetsForBbox(b).length > 0;
 }
 
+/** Локальные зоны леса/застройки всех наборов, пересекающих bbox. */
+export function localAreaZonesForBbox(b) {
+  return localAreaZonesFromData(b);
+}
+
+/** Совместимость: прежнее имя, теперь проверка пересечения с любым локальным набором. */
+export function bboxOverlapsHostomel(b) {
+  return bboxOverlapsLocalTerrain(b);
+}
+
+/** Совместимость: зоны леса/застройки переданного списка зон встроенного набора. */
 export function hostomelLocalAreaZones(zones) {
   return (zones ?? []).filter((z) => z.kind === "forest" || z.kind === "treeline" || z.kind === "building")
-    .map((z) => ({ ...z, polygon: z.polygon.map((p) => ({ ...p })), source: "local_hostomel" }));
+    .map((z) => ({ ...z, polygon: z.polygon.map((p) => ({ ...p })), source: "local_" + (defaultLocalTerrainDataset()?.id ?? "local") }));
 }
 
 // ------------------------------------------------------------------ покрытия дорог
