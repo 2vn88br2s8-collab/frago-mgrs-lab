@@ -541,7 +541,7 @@ function drawRoute(ctx, pts, etaMin, opts) {
 // Правила включаются, только если вызывающий передал контекст мира (opts.world):
 // 1) до боя (выбор поля боя, развёртывание, подготовка) медицинские пункты не рисуются;
 // 2) в бою рисуются только реальные пункты своей стороны; автосозданный движком
-//    тыл по умолчанию (casevac.staging.defaultPlacement === true) — заглушка;
+//    тыл по умолчанию (casevac.staging.defaultPlacement === true) виден только при активной эвакуации или доставленных;
 // 3) плашки статуса и «Доставлено» — только при раненых/эвакуациях, иначе только
 //    знак медицинского пункта по Наказу №140;
 // 4) пункты противника видны только при выключенном тумане войны или обнаружении.
@@ -708,7 +708,8 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
     let pickups = pickupPointsOf(casevacState);
     let showPills = true;
     if (rules) {
-      if (isDefaultCasevacPlacement(casevacState)) {
+      showPills = casevacHasActivity(casevacState);
+      if (isDefaultCasevacPlacement(casevacState) && !showPills) {
         result.hidden = "default_placement";
         safeCall(ctx, "restore");
         return result;
@@ -727,7 +728,6 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
       stabs = stabs.filter(visibleToViewer);
       vehicles = vehicles.filter(visibleToViewer);
       if (!stabs.length && !vehicles.length) pickups = [];
-      showPills = casevacHasActivity(casevacState);
     }
 
     // 1. Маршруты — под знаками.

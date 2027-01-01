@@ -170,5 +170,106 @@ test("гигиена: без Math.random и без запрещённой абб
   }
 });
 
+function markLegacyDefault(w) {
+  delete w.casevac.staging;
+  return w;
+}
+
+function defaultWorlds() {
+  return [freshWorld(), markLegacyDefault(freshWorld())];
+}
+
+function addQueuedRequest(w) {
+  w.casevac.queue.push({ requestId: "q-default", unitId: "z1", casualties: [{ soldierId: "s1" }], status: "queued", pickupPos: { lat: 50.6, lon: 30.19 } });
+}
+
+function addDelivery(w) {
+  const sp = w.casevac.stabPoints[0];
+  const rec = { soldierId: "s9", stabPointId: sp.id, status: "stabilized_at_stab" };
+  w.casevac.delivered.push(rec);
+  sp.admitted.push(rec);
+  sp.admittedCount = sp.admitted.length;
+}
+
+test("тыл по умолчанию в бою без эвакуаций скрыт (включая старые сохранения)", () => {
+  for (const w of defaultWorlds()) {
+    assert.equal(isDefaultCasevacPlacement(w.casevac), true);
+    const { res, t } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
+    assert.equal(res.stabPoints, 0);
+    assert.equal(res.vehicles, 0);
+    assert.equal(res.hidden, "default_placement");
+    assert.equal(t.length, 0);
+  }
+});
+
+test("тыл по умолчанию с заявкой в очереди показывается вместе с плашками", () => {
+  for (const w of defaultWorlds()) {
+    addQueuedRequest(w);
+    const { res, t } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
+    assert.equal(res.stabPoints, 1);
+    assert.equal(res.vehicles, 1);
+    assert.equal(res.hidden, null);
+    assert.equal(res.pills, 2);
+    assert.ok(t.includes("Доставлено: 0"), t.join("|"));
+    assert.ok(t.includes("Ожидание"), t.join("|"));
+    assert.equal(isDefaultCasevacPlacement(w.casevac), true, "отрисовка не меняет признак размещения");
+  }
+  const states = [
+    (w) => { w.casevac.vehicles[0].assignment = { requestIds: ["a1"], pickupPos: { lat: 50.6, lon: 30.19 } }; },
+    (w) => { w.casevac.vehicles[0].stage = "en_route_to_pickup"; },
+    (w) => { w.casevac.vehicles[0].onboard = [{ soldierId: "s1" }]; },
+    (w) => { w.casevac.inProgress.push({ requestId: "ip1", unitId: "z1", casualties: [{ soldierId: "s1" }], status: "in_progress" }); },
+  ];
+  for (const activate of states) {
+    const w = freshWorld();
+    activate(w);
+    const { res } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
+    assert.equal(res.stabPoints, 1);
+    assert.equal(res.vehicles, 1);
+    assert.equal(res.pills, 2);
+  }
+});
+
+test("тыл по умолчанию показывается после доставки раненых", () => {
+  for (const w of defaultWorlds()) {
+    addDelivery(w);
+    const { res, t } = draw(w.casevac, { ...w, phaseLabel: "Планирование: ЗСУ" });
+    assert.equal(res.stabPoints, 1);
+    assert.equal(res.vehicles, 1);
+    assert.ok(t.includes("Доставлено: 1"), t.join("|"));
+  }
+});
+
+test("активный тыл по умолчанию скрыт до боя", () => {
+  for (const w of defaultWorlds()) {
+    addQueuedRequest(w);
+    addDelivery(w);
+    for (const phase of [
+      { phaseLabel: "Выбор поля боя", contactAxisActive: true },
+      { phaseLabel: "Развёртывание: ЗСУ", deploymentActive: true },
+    ]) {
+      const { res, t } = draw(w.casevac, { ...w, ...phase });
+      assert.equal(res.stabPoints, 0);
+      assert.equal(res.vehicles, 0);
+      assert.equal(res.routes, 0);
+      assert.equal(res.pickupPoints, 0);
+      assert.equal(res.hidden, "pre_battle");
+      assert.equal(t.length, 0);
+    }
+  }
+});
+
+test("активный тыл по умолчанию противника скрыт до обнаружения", () => {
+  const w = freshWorld();
+  addQueuedRequest(w);
+  const rf = { ...w, phaseLabel: "Планирование: ЗСУ", playerSide: "rf", fowEnabled: true, intelView: { enemyContacts: [] }, intelVisibleEnemyIds: [] };
+  const hidden = draw(w.casevac, rf);
+  assert.equal(hidden.res.stabPoints, 0);
+  assert.equal(hidden.res.vehicles, 0);
+  const seen = draw(w.casevac, { ...rf, intelVisibleEnemyIds: [w.casevac.stabPoints[0].id, w.casevac.vehicles[0].id] });
+  assert.equal(seen.res.stabPoints, 1);
+  assert.equal(seen.res.vehicles, 1);
+});
+
 console.log("medpost_marker_visibility: " + passed + "/" + (passed + failures.length) + " PASS");
 if (failures.length) process.exit(1);
