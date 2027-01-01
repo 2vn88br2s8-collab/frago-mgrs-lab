@@ -19,8 +19,10 @@ import {
   removeCrossing,
   listCrossings,
   pointToUtmSafe,
+  getAmphibiousProfile,
+  isWaterSwimmableForProfile,
 } from "./battle_terrain_water.js";
-export { registerCrossing, removeCrossing, listCrossings };
+export { registerCrossing, removeCrossing, listCrossings, getAmphibiousProfile, isWaterSwimmableForProfile };
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const SOIL_WETNESS = JSON.parse(readFileSync(new URL("../data/soil_trafficability_params.json", import.meta.url), "utf8"));
@@ -866,6 +868,21 @@ function pointInWaterIndex(idx, e, n) {
   return findCrossedWater(idx, e, n, e, n) !== null;
 }
 
+// Доля длины отрезка (ae,an)->(be,bn), лежащая внутри водного участка it (локальная выборка, детерминированно).
+function waterFractionOnItem(it, ae, an, be, bn) {
+  const N = Math.max(24, Math.min(400, Math.ceil(Math.hypot(be - ae, bn - an) / 2)));
+  let inside = 0;
+  for (let k = 0; k < N; k++) {
+    const t = (k + 0.5) / N;
+    const px = ae + (be - ae) * t; const py = an + (bn - an) * t;
+    let hit;
+    if (it.kind === "line") hit = pointSegDistSq(px, py, it.ax, it.ay, it.bx, it.by) <= it.halfW2;
+    else hit = pointInPolyXY(px, py, it.poly);
+    if (hit) inside++;
+  }
+  return inside / N;
+}
+
 function nearestWaterNormal(idx, e, n, maxDistM = 160) {
   if (!idx) return null;
   const maxD2 = maxDistM * maxDistM;
@@ -1416,6 +1433,10 @@ function planSingleLeg(req, modeId) {
   const usableCrossings = waterIndex
     ? collectActiveCrossings(req).filter((c) => isCrossingUsableForMover(c, mover, fordLimits, moverMassT))
     : [];
+  // Плавание: только плавающие профили и не в режиме «только по дорогам».
+  const amphib = waterIndex ? getAmphibiousProfile(mover.id) : null;
+  const swimAllowed = Boolean(waterIndex && amphib?.amphibious && modeId !== "roads_only");
+  const swimPenaltyS = swimAllowed ? (amphib.entryTimeS + amphib.exitTimeS + amphib.preparationTimeS) : 0;
 
   // Дорожный граф
   const roadSegments = Array.isArray(req.roadSegments) ? req.roadSegments : [];
@@ -1434,19 +1455,45 @@ function planSingleLeg(req, modeId) {
       const t = i / nSub;
       pts.push(makeWaypoint(oe + Gt.x * t, on + Gt.y * t, zone, hemisphere, elevUtm));
     }
+    let straightSwimRun = false;
     for (let i = 0; i < nSub; i++) {
       const a = pts[i]; const b = pts[i + 1];
       const len = Math.hypot(b.eastingM - a.eastingM, b.northingM - a.northingM);
       if (len < EPS) continue;
+      let straightSwim = null;
+      let straightSwimExtraS = 0;
       if (waterIndex) {
         const wHits = findCrossedWater(waterIndex, a.eastingM, a.northingM, b.eastingM, b.northingM);
         if (wHits && wHits.length > 0) {
-          const allFordable = wHits.every((h) => isWaterFordableForMover(h.seg, mover));
+          const allFordable = wHits.every((h) => isWaterFordableForMover(h.seg, mover)
+            || (swimAllowed && isWaterSwimmableForProfile(h.seg, mover.id)));
           if (!allFordable) {
             return { ...fail("straight leg crosses water without crossing"), blockedByWater: true };
           }
+          const needsSwim = wHits.some((h) => !isWaterFordableForMover(h.seg, mover));
+          if (needsSwim) {
+            let wet = 0;
+            for (const h of wHits) {
+              if (isWaterFordableForMover(h.seg, mover)) continue;
+              wet += waterFractionOnItem(h, a.eastingM, a.northingM, b.eastingM, b.northingM) * len;
+            }
+            wet = Math.min(len, Math.max(wet, 1));
+            const penalty = straightSwimRun ? 0 : swimPenaltyS;
+            straightSwimExtraS = wet / amphib.waterSpeedMps - wet / mover.vOffroad + penalty;
+            straightSwim = {
+              id: "swim_" + wHits[0].seg.id,
+              type: "swim",
+              labelRu: CROSSING_TYPE_LABELS_RU.swim ?? "вплавь",
+              waitTimeS: penalty,
+              capacityT: null,
+              throughput: null,
+              widthM: r1(wet),
+              waterSpeedKmh: amphib.waterSpeedKmh,
+            };
+          }
         }
       }
+      straightSwimRun = straightSwim !== null;
       const mx = (a.eastingM + b.eastingM) * 0.5;
       const my = (a.northingM + b.northingM) * 0.5;
       const sl = evalSlope(a.eastingM - oe, a.northingM - on, b.eastingM - oe, b.northingM - on, len);
@@ -1467,11 +1514,11 @@ function planSingleLeg(req, modeId) {
         surface = off.surface;
         speed = computeOffroadSpeedMps(mover, surface, off.soilFactor, groundState, slFactor, off.soilHasCover);
       }
-      const timeS = len / speed;
+      const timeS = Math.max(0, len / speed + straightSwimExtraS);
       totalDistM += len;
       totalTimeS += timeS;
       if (coverIdx && pointInPolyIndex(coverIdx, mx, my)) coveredDistM += len;
-      steps.push({ from: a, to: b, kind, surface, lengthM: len, timeS });
+      steps.push({ from: a, to: b, kind, surface, lengthM: len, timeS, ...(straightSwim ? { crossing: straightSwim } : {}) });
     }
     const segments = mergeStyledSegments(steps);
     const { breakdown, breakdownRu } = formatRouteBreakdown(segments);
@@ -1527,25 +1574,57 @@ function planSingleLeg(req, modeId) {
       const wHits = findCrossedWater(waterIndex, oe + ax, on + ay, oe + bx, on + by);
       if (wHits && wHits.length > 0) {
         let maxW = 0;
+        let swimWetM = 0;
+        let swimSeg = null;
+        let allFord = true;
         for (let hi = 0; hi < wHits.length; hi++) {
           const seg = wHits[hi].seg;
-          if (!isWaterFordableForMover(seg, mover)) return null;
-          if ((seg.widthM || 0) > maxW) maxW = seg.widthM || 0;
+          if (isWaterFordableForMover(seg, mover)) {
+            if ((seg.widthM || 0) > maxW) maxW = seg.widthM || 0;
+            continue;
+          }
+          allFord = false;
+          if (!swimAllowed || !isWaterSwimmableForProfile(seg, mover.id)) return null;
+          const frac = waterFractionOnItem(wHits[hi], oe + ax, on + ay, oe + bx, on + by);
+          const wet = Math.max(frac * len, Math.min(len, Number(seg.widthM) || 0) * 0.25, 1);
+          swimWetM += wet;
+          if (!swimSeg) swimSeg = seg;
         }
-        const fFactor = WATER_LIMITS.estimatedFord?.fordSpeedFactor ?? 0.35;
-        const wetLen = Math.min(len, Math.max(3, maxW));
-        const fordSpd = Math.max(0.2, mover.vOffroad * fFactor);
-        fordExtraTimeS = wetLen / fordSpd - wetLen / mover.vOffroad;
-        waterCrossing = {
-          id: "est_ford_" + wHits[0].seg.id,
-          type: "ford",
-          labelRu: CROSSING_TYPE_LABELS_RU.ford,
-          waitTimeS: 0,
-          capacityT: null,
-          throughput: null,
-          estimated: true,
-          depthM: wHits[0].seg.depthM,
-        };
+        if (allFord) {
+          const fFactor = WATER_LIMITS.estimatedFord?.fordSpeedFactor ?? 0.35;
+          const wetLen = Math.min(len, Math.max(3, maxW));
+          const fordSpd = Math.max(0.2, mover.vOffroad * fFactor);
+          fordExtraTimeS = wetLen / fordSpd - wetLen / mover.vOffroad;
+          waterCrossing = {
+            id: "est_ford_" + wHits[0].seg.id,
+            type: "ford",
+            labelRu: CROSSING_TYPE_LABELS_RU.ford,
+            waitTimeS: 0,
+            capacityT: null,
+            throughput: null,
+            estimated: true,
+            depthM: wHits[0].seg.depthM,
+          };
+        } else {
+          // Вплавь: ширина участка / скорость на плаву; вход, выход и подготовка — один раз,
+          // если ребро начинается или заканчивается вне воды (иначе участок внутри воды).
+          swimWetM = Math.min(swimWetM, len);
+          const aIn = pointInWaterIndex(waterIndex, oe + ax, on + ay);
+          const bIn = pointInWaterIndex(waterIndex, oe + bx, on + by);
+          const boundary = !(aIn && bIn);
+          const swimTimeS = swimWetM / amphib.waterSpeedMps;
+          fordExtraTimeS = swimTimeS - swimWetM / mover.vOffroad + (boundary ? swimPenaltyS : 0);
+          waterCrossing = {
+            id: "swim_" + swimSeg.id,
+            type: "swim",
+            labelRu: CROSSING_TYPE_LABELS_RU.swim ?? "вплавь",
+            waitTimeS: boundary ? swimPenaltyS : 0,
+            capacityT: null,
+            throughput: null,
+            widthM: r1(swimWetM),
+            waterSpeedKmh: amphib.waterSpeedKmh,
+          };
+        }
       }
     }
     const sl = evalSlope(ax, ay, bx, by, len);

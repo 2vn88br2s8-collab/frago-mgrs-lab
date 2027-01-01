@@ -369,6 +369,45 @@ export function isWaterFordableForMover(waterSeg, moverOrProfileId) {
   return true;
 }
 
+/**
+ * Параметры плавания профиля. amphibious=false, если профиль не плавающий или неизвестен.
+ */
+export function getAmphibiousProfile(profileId) {
+  const id = typeof profileId === "string" ? profileId : (profileId?.id ?? profileId?.profileId ?? null);
+  const rec = id ? WATER_LIMITS.amphibious?.profiles?.[id] : null;
+  if (!rec || rec.amphibious !== true) {
+    return { profileId: id, amphibious: false };
+  }
+  const speedKmh = Number(rec.waterSpeedKmh) > 0 ? Number(rec.waterSpeedKmh) : 5;
+  return {
+    profileId: id,
+    amphibious: true,
+    maxCurrentMps: Number.isFinite(rec.maxCurrentMps) ? rec.maxCurrentMps : 1.0,
+    maxEntryBankSlopeDeg: Number.isFinite(rec.maxEntryBankSlopeDeg) ? rec.maxEntryBankSlopeDeg : 20,
+    maxExitBankSlopeDeg: Number.isFinite(rec.maxExitBankSlopeDeg) ? rec.maxExitBankSlopeDeg : 15,
+    waterSpeedKmh: speedKmh,
+    waterSpeedMps: speedKmh / 3.6,
+    entryTimeS: Number.isFinite(rec.entryTimeS) ? rec.entryTimeS : 30,
+    exitTimeS: Number.isFinite(rec.exitTimeS) ? rec.exitTimeS : 30,
+    preparationTimeS: Number.isFinite(rec.preparationTimeS) ? rec.preparationTimeS : 120,
+  };
+}
+
+/**
+ * Можно ли преодолеть водный участок вплавь: плавающий профиль, течение и крутизна берега в пределах.
+ * Глубина не ограничивается.
+ */
+export function isWaterSwimmableForProfile(waterSeg, profileId) {
+  const a = getAmphibiousProfile(profileId);
+  if (!a.amphibious || !waterSeg) return false;
+  if (Number.isFinite(waterSeg.currentMps) && waterSeg.currentMps > a.maxCurrentMps + 1e-6) return false;
+  if (Number.isFinite(waterSeg.bankSlopeDeg)) {
+    if (waterSeg.bankSlopeDeg > a.maxEntryBankSlopeDeg + 1e-6) return false;
+    if (waterSeg.bankSlopeDeg > a.maxExitBankSlopeDeg + 1e-6) return false;
+  }
+  return true;
+}
+
 function buildWaterSegmentRecord({ id, kind, geometryType, points, polygon, tags = {}, frame, elevationAt, soilAt, widthFromRasterM = null }) {
   const defs = WATER_LIMITS.waterwayDefaults?.[kind] ?? WATER_LIMITS.waterwayDefaults.river;
   const geomPts = geometryType === "polygon" ? polygon : points;

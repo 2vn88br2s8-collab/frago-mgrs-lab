@@ -14,11 +14,13 @@ import {
   ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
   DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
   computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
+  getAmphibiousProfile, isWaterSwimmableForProfile,
 } from "./fastest_route.js";
 export {
   ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
   DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
   computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
+  getAmphibiousProfile, isWaterSwimmableForProfile,
 };
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));

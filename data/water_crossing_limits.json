@@ -71,11 +71,10 @@
       "maxBankSlopeDeg": 25,
       "maxCurrentMps": 1.6,
       "massT": 13.6,
-      "source": "открытые ТТХ БТР-80 (масса 13.6 т) и data/physical_profiles.json (fordMaxDepthM=1.0 м; плавание пока не моделируется — допущение)",
+      "source": "открытые ТТХ БТР-80 (масса 13.6 т) и data/physical_profiles.json (fordMaxDepthM=1.0 м); плавание описано в разделе amphibious",
       "assumptions": [
         "maxBankSlopeDeg",
-        "maxCurrentMps",
-        "noAmphibious"
+        "maxCurrentMps"
       ]
     },
     "bmp2": {
@@ -84,11 +83,10 @@
       "maxBankSlopeDeg": 28,
       "maxCurrentMps": 1.8,
       "massT": 14.3,
-      "source": "открытые ТТХ БМП-2 (масса 14.3 т) и data/physical_profiles.json (fordMaxDepthM=1.2 м; плавание пока не моделируется — допущение)",
+      "source": "открытые ТТХ БМП-2 (масса 14.3 т) и data/physical_profiles.json (fordMaxDepthM=1.2 м); плавание описано в разделе amphibious",
       "assumptions": [
         "maxBankSlopeDeg",
-        "maxCurrentMps",
-        "noAmphibious"
+        "maxCurrentMps"
       ]
     },
     "t72b": {
@@ -212,6 +210,62 @@
     "pontoon": "понтон",
     "ferry": "паром",
     "avlb": "танковый мост",
-    "crossing": "переправа"
+    "crossing": "переправа",
+    "swim": "вплавь"
+  },
+  "amphibious": {
+    "note": "Плавание через водные преграды. В data/physical_profiles.json нет поля amphibious, поэтому признак задан здесь по profileId. Глубина для плавания не ограничена; ограничены течение и крутизна берегов на входе и выходе. Время = ширина участка / скорость на плаву + вход + выход + подготовка.",
+    "profiles": {
+      "bmp2": {
+        "amphibious": true,
+        "maxCurrentMps": 1.2,
+        "maxEntryBankSlopeDeg": 25,
+        "maxExitBankSlopeDeg": 20,
+        "waterSpeedKmh": 7,
+        "entryTimeS": 10,
+        "exitTimeS": 15,
+        "preparationTimeS": 15,
+        "source": "скорость на плаву 7 км/ч — открытые ТТХ БМП-2; предельное течение, крутизна берегов входа/выхода, время входа, выхода и подготовки — допущение",
+        "assumptions": [
+          "maxCurrentMps",
+          "maxEntryBankSlopeDeg",
+          "maxExitBankSlopeDeg",
+          "entryTimeS",
+          "exitTimeS",
+          "preparationTimeS"
+        ]
+      },
+      "btr80": {
+        "amphibious": true,
+        "maxCurrentMps": 1.2,
+        "maxEntryBankSlopeDeg": 25,
+        "maxExitBankSlopeDeg": 20,
+        "waterSpeedKmh": 9.5,
+        "entryTimeS": 8,
+        "exitTimeS": 12,
+        "preparationTimeS": 10,
+        "source": "скорость на плаву 9–10 км/ч — открытые ТТХ БТР-80, принято 9.5 км/ч; предельное течение, крутизна берегов входа/выхода, время входа, выхода и подготовки — допущение",
+        "assumptions": [
+          "maxCurrentMps",
+          "maxEntryBankSlopeDeg",
+          "maxExitBankSlopeDeg",
+          "entryTimeS",
+          "exitTimeS",
+          "preparationTimeS"
+        ]
+      },
+      "t72b": {
+        "amphibious": false,
+        "source": "Т-72Б преодолевает водные преграды по дну (брод/ОПВТ), плавание не предусмотрено"
+      },
+      "ural_4320": {
+        "amphibious": false,
+        "source": "Урал-4320 не плавающий"
+      },
+      "soldier": {
+        "amphibious": false,
+        "source": "допущение: переправа пехоты вплавь в модели не учитывается"
+      }
+    }
   }
 }
