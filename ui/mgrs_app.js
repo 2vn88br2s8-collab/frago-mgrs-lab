@@ -188,6 +188,7 @@ import { attachBottomSheet } from "./bottom_sheet.js";
 import { createLogisticsTab, nakazSignSvg, renderAssetQueueHtml } from "./logistics_ui.js";
 import { getAssetQueue } from "../src/quick_battle.js";
 import { getLogisticsDashboard } from "../src/quick_battle.js";
+import { readLogisticsDashboard } from "../src/logistics_dashboard.js";
 import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_RU } from "./contact_axis_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
@@ -7284,6 +7285,7 @@ export function initMgrsHud() {
     openAar,
     closeAar,
     getAarReport,
+    getLogisticsDashboard: (side = state.playerSide || "zsu") => readLogisticsDashboard(state, side),
     callArtilleryStrike,
     deploySmoke,
     orderEngineering,
