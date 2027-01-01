@@ -65,7 +65,7 @@ export const RADIAL_SCHEMA = [
   },
   {
     id: "defense",
-    label: "Оборона",
+    label: "Действия",
     icon: "defense",
     items: [
       { id: "def_dig", label: "Окоп", icon: "dig" },
@@ -270,7 +270,7 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon, getItems
     ret.innerHTML = '<circle cx="0" cy="0" r="8"/><path d="M0 -13 V-8 M0 8 V13 M-13 0 H-8 M8 0 H13"/>';
     svg.appendChild(ret);
 
-    // Inner ring (4 equal 90° sectors, starting at -135° so top = Манёвр, right = Огонь, bottom = Оборона, left = Отряд)
+    // Inner ring (4 equal 90° sectors, starting at -135° so top = Манёвр, right = Огонь, bottom = Действия, left = Отряд)
     const step = 360 / RADIAL_SCHEMA.length;
     const startAngle = -135;
 

@@ -39,6 +39,8 @@ FragO is a professional operational command environment, not a conventional stra
 - On mobile, native map controls, unit-sheet transitions and overlay workflows dismiss the workspace before handing control to the existing interface; desktop keeps its persistent workspace.
 - HUD Next hides only Legacy shell chrome. Native drawers, the unit sheet and AAR remain mounted and interactive above the new workspace.
 - The mobile panel is a dismissible bottom workspace; the command dock remains compact and map controls are not permanently obscured.
+- Portrait, landscape, tablet and desktop use the same browser HUD and application state, with responsive panel placement rather than a second command system. Selecting a unit does not open a hidden mobile panel; explicit close controls collapse both the HUD workspace and expanded unit card.
+- Periodic HUD refreshes leave unchanged content mounted and preserve scroll and command-tab focus when data changes, so navigation does not jump between views during play.
 - Desktop uses a persistent left workspace with a separate command dock.
 - The workspace is progressively disclosed; panel visibility is independent from simulation state.
 - Deferred cross-panel actions are tracked and cancelled on HUD teardown, preventing delayed UI work after unmount.

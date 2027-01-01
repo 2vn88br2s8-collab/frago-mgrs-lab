@@ -3,7 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
-import { mountHudNext } from "./hud_next.js?v=20270101-r15";
+import { mountHudNext } from "./hud_next.js?v=20270101-r16";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -2516,6 +2516,8 @@ export function initMgrsHud() {
     sheetEl.hidden = false;
     sheetEl.dataset.side = unit.side;
     sheetEl.classList.toggle("expanded", !!state.sheetExpanded);
+    const sheetClose = q("sheetClose");
+    if (sheetClose) sheetClose.hidden = !state.sheetExpanded;
 
     stampManeuverFlagsFromChain();
     const summary = cardRoster.renderUnitCardSummary(unit, state);
@@ -4402,6 +4404,11 @@ export function initMgrsHud() {
   q("handle")?.addEventListener("click", (ev) => {
     if (sheetHandleGesture.suppressClick) { sheetHandleGesture.suppressClick = false; ev.preventDefault(); return; }
     toggleSheetExpanded();
+  });
+  q("sheetClose")?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    toggleSheetExpanded(false);
   });
   bindSheetHandleSwipe(sheetEl);
   q("more")?.addEventListener("click", () => toggleSheetExpanded());

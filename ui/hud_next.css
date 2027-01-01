@@ -62,6 +62,9 @@ body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
 .hn-tabs button[aria-pressed="true"] small { color: #a7c7d8; }
 .hn-content { min-height: 0; flex: 1 1 auto; overflow: auto; padding: 15px; overscroll-behavior: contain; scrollbar-color: #38516a transparent; }
 .hn-panel-foot { display: flex; justify-content: space-between; gap: 8px; padding: 7px 10px; border-top: 1px solid var(--hn-line); color: #748ba2; font-size: 8px; letter-spacing: .09em; }
+.hn-panel-foot [data-hn="selection"] { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hn-panel-foot > span:last-child { flex: 0 0 auto; }
+.hn-panel-close { display: none; min-height: 30px; padding: 3px 10px; border: 1px solid #3a5268; background: #122033; color: var(--hn-cyan) !important; font-size: 9px !important; font-weight: 700 !important; }
 .hn-section-head { margin-bottom: 13px; }
 .hn-kicker { color: var(--hn-cyan); font-size: 9px; font-weight: 700; letter-spacing: .15em; margin-bottom: 5px; }
 .hn-section-head h2 { margin: 0; font-size: 17px; font-weight: 680; letter-spacing: -.02em; }
@@ -178,6 +181,8 @@ body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
   .hn-tabs button { min-height: 39px; }
   .hn-tabs button small { display: none; }
   .hn-content { padding: 11px; }
+  .hn-panel-foot { align-items: center; }
+  .hn-panel-close { display: block; }
   .hn-commandbar { left: 50%; right: auto; bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); transform: translateX(-50%); max-width: calc(100vw - 12px); }
   .hn-commandbar button { min-width: 0; flex: 1 1 0; padding: 5px 8px; }
 }

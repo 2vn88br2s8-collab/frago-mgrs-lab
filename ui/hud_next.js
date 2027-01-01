@@ -45,7 +45,7 @@ export function mountHudNext(app) {
         ${NAV.map(([id, short, full], i) => `<button type="button" data-hn-tab="${id}" aria-pressed="${i === 0}" title="${full}"><span>${short}</span><small>${full}</small></button>`).join("")}
       </nav>
       <div class="hn-content" data-hn="content" aria-live="off"></div>
-      <footer class="hn-panel-foot"><span data-hn="selection">NO ACTIVE SELECTION</span><span>FRAGO / HUD NEXT</span></footer>
+      <footer class="hn-panel-foot"><span data-hn="selection">NO ACTIVE SELECTION</span><button class="hn-panel-close" type="button" data-hn="close-panel" aria-label="Свернуть рабочую панель">Свернуть</button><span>FRAGO / HUD NEXT</span></footer>
     </aside>
     <nav class="hn-commandbar" aria-label="Картографические и командные инструменты">
       <button type="button" data-hn="map" aria-pressed="true"><b>MAP</b><small>Карта</small></button>
@@ -364,7 +364,13 @@ export function mountHudNext(app) {
       analytics: () => renderAnalytics(s, units),
       settings: () => renderSettings(s),
     };
-    contentEl.innerHTML = (renderers[active] || renderers.overview)();
+    const nextContent = (renderers[active] || renderers.overview)();
+    // Keep live panel elements stable when data has not changed.
+    if (contentEl.innerHTML !== nextContent) {
+      const scrollTop = contentEl.scrollTop;
+      contentEl.innerHTML = nextContent;
+      contentEl.scrollTop = scrollTop;
+    }
     const input = contentEl.querySelector("[data-hn-filter]");
     if (input) {
       const updateFilter = (ev) => {
@@ -384,7 +390,11 @@ export function mountHudNext(app) {
     const workspace = root.querySelector("#hnWorkspace");
     workspace.inert = mobilePanel && !panelOpen;
     workspace.setAttribute("aria-hidden", String(mobilePanel && !panelOpen));
-    root.querySelector('[data-hn="toggle-panel"]').setAttribute("aria-expanded", String(panelOpen));
+    const panelToggle = root.querySelector('[data-hn="toggle-panel"]');
+    panelToggle.setAttribute("aria-expanded", String(panelOpen));
+    panelToggle.setAttribute("aria-label", panelOpen ? "Свернуть рабочую панель" : "Показать рабочую панель");
+    panelToggle.title = panelOpen ? "Свернуть рабочую панель" : "Показать рабочую панель";
+    panelToggle.textContent = panelOpen ? "Свернуть" : "PANEL";
     root.classList.toggle("hn-panel-open", panelOpen);
   }
 
@@ -421,7 +431,6 @@ export function mountHudNext(app) {
     if (unit) {
       app.selectUnit?.(unit.dataset.hnUnit);
       app.renderAll?.();
-      panelOpen = true;
       render();
       return;
     }
@@ -453,6 +462,7 @@ export function mountHudNext(app) {
     switch (action.dataset.hn) {
       case "overview": active = "overview"; panelOpen = true; render(); break;
       case "toggle-panel": panelOpen = !panelOpen; render(); break;
+      case "close-panel": panelOpen = false; render(); break;
       case "legacy":
         document.body.classList.remove("hud-next-active");
         root.hidden = true;
@@ -508,7 +518,7 @@ export function mountHudNext(app) {
     const focused = document.activeElement;
     let focusDescriptor = null;
     if (contentEl.contains(focused)) {
-      for (const attr of ["data-hn", "data-hn-tab", "data-hn-unit"]) {
+      for (const attr of ["data-hn", "data-hn-tab", "data-hn-unit", "data-hn-command-tab", "data-hn-command-action"]) {
         if (!focused.hasAttribute(attr)) continue;
         const value = focused.getAttribute(attr);
         const peers = [...contentEl.querySelectorAll(`[${attr}]`)].filter((el) => el.getAttribute(attr) === value);
