@@ -68,6 +68,35 @@ function engineProbe(seed, { api = true, carriers = null } = {}) {
   };
 }
 
+// requirement change 2027-01-01: no non-TOE units per user
+function withToeCasevac(st) {
+  const rear = offsetMeters(ANCHOR, 0, -1500);
+  const pos = { lat: rear.lat, lon: rear.lon };
+  st.units.push({
+    id: "toe-medical", name: "Медицинский пункт батальона", side: "zsu", structureRole: "medical",
+    position: { ...pos }, soldiers: [], holdFire: true,
+    vehicle: { category: "ambulance", count: 1 },
+  });
+  // Запасной путь через челнок действует, когда машина не выделена в прямую трёхэтапную цепочку.
+  // Штатная санитарная машина батальона явно размещается в челночном CASEVAC.
+  st.logisticsBySide = {
+    zsu: {
+      side: "zsu",
+      nodes: [{ id: "toe-medical-point", kind: "battalion_medical", side: "zsu", labelRu: "Медицинский пункт батальона",
+        position: { ...pos }, hostUnitId: "toe-medical" }],
+      carriers: [{ id: "toe-medical#0", unitId: "toe-medical", side: "zsu", kind: "battalion_medical",
+        detached: false, detachRole: null, litterCapacity: 2, ambulatoryCapacity: 4,
+        mobilityClass: "wheeled", maxSpeedKmh: 50, armorLevel: 1 }],
+    },
+  };
+  const placed = TE.setCasevacStaging(st, {
+    stabilizationPoint: { id: "toe-medical-point", pos: { ...pos } },
+    medevacVehicle: { id: "toe-medical#0", pos: { ...pos }, homeStabPointId: "toe-medical-point" },
+  });
+  assert(placed.ok, "размещение штатных медсредств: " + placed.reason);
+  return st;
+}
+
 const report = {};
 
 function run() {
@@ -87,8 +116,9 @@ function run() {
   });
 
   suite("Модуль: запасной путь");
+  // requirement change 2027-01-01: no non-TOE units per user
   test("есть санитарная машина челнока: раненые передаются в заявку челнока, без managed", () => {
-    const st = engineState(3);
+    const st = withToeCasevac(engineState(3));
     const u = st.units[0];
     for (const s of u.soldiers) { s.mounted = false; s.dismounted = true; s.inVehicle = false; }
     const wounded = u.soldiers.filter((s) => !dead(s)).slice(0, 2);

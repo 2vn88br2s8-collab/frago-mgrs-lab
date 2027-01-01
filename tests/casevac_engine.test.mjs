@@ -31,6 +31,36 @@ function world(seed = 107, extra = {}) {
   return TE.createGameState({ seed, units: isolatedUnits(), turnDurationMin: 10, ...extra });
 }
 
+// requirement change 2027-01-01: no non-TOE units per user
+function withToeCasevac(st) {
+  const rear = offsetMeters(ANCHOR, 0, -1500);
+  const pos = { lat: rear.lat, lon: rear.lon };
+  st.units.push({
+    id: "toe-medical", name: "Медицинский пункт батальона", side: "zsu", structureRole: "medical",
+    position: { ...pos }, soldiers: [], holdFire: true,
+    vehicle: { category: "ambulance", count: 1 },
+  });
+  st.logisticsBySide = {
+    zsu: {
+      side: "zsu",
+      nodes: [{ id: "toe-medical-point", kind: "battalion_medical", side: "zsu", labelRu: "Медицинский пункт батальона",
+        position: { ...pos }, hostUnitId: "toe-medical" }],
+      carriers: [{ id: "toe-medical#0", unitId: "toe-medical", side: "zsu", kind: "battalion_medical",
+        detached: true, detachRole: "evac", litterCapacity: 2, ambulatoryCapacity: 4,
+        mobilityClass: "wheeled", maxSpeedKmh: 50, armorLevel: 1 }],
+    },
+  };
+  const placed = TE.setCasevacStaging(st, {
+    stabilizationPoint: { id: "toe-medical-point", pos: { ...pos } },
+    medevacVehicle: { id: "toe-medical#0", pos: { ...pos }, homeStabPointId: "toe-medical-point" },
+  });
+  assert(placed.ok, "размещение штатных медсредств: " + placed.reason);
+  return st;
+}
+function toeWorld(seed = 107, extra = {}) {
+  return withToeCasevac(world(seed, extra));
+}
+
 function woundedOf(unit, n) {
   const list = unit.soldiers.filter((s) => !s.isPlatoonMedic).slice(0, n);
   for (const s of list) inflictWound(s, { severity: "moderate", location: "leg" });
@@ -40,30 +70,18 @@ function woundedOf(unit, n) {
 const gh = (s) => (typeof s.goldenHourElapsedMin === "number" ? s.goldenHourElapsedMin : s.tccc?.casualty?.minute ?? 0);
 
 suite("Стабпункт и медмашина по умолчанию");
-test("createGameState создаёт тыловой стабпункт и медмашину старшего начальника в координатах AO (MGRS/UTM)", () => {
+// requirement change 2027-01-01: no non-TOE units per user
+test("createGameState не создаёт нештатный тыловой стабпункт и медмашину старшего начальника", () => {
   const st = world();
   assert(st.casevac && typeof st.casevac === "object", "world.casevac создан");
-  assertEqual(st.casevac.stabPoints.length, 1);
-  assertEqual(st.casevac.vehicles.length, 1);
-  const sp = st.casevac.stabPoints[0];
-  const v = st.casevac.vehicles[0];
-  assertEqual(typeof sp.mgrs, "string");
-  assert(/^[0-9]{1,2}[A-Z]/.test(sp.mgrs), "MGRS стабпункта: " + sp.mgrs);
-  assert(sp.pos && typeof sp.pos.lat === "number" && sp.pos.utm && typeof sp.pos.utm.eastingM === "number", "UTM/lat стабпункта");
-  assertEqual(sp.side, "zsu");
-  const d = distanceMeters(sp.pos, ANCHOR);
-  assert(d > 1000 && d < 2500, "стабпункт в тылу дружественных сил, дистанция " + d);
-  assert(sp.pos.lat < ANCHOR.lat, "стабпункт южнее (в тылу) подразделения ЗСУ");
-  assertEqual(v.homeStabPointId, sp.id);
-  assertEqual(v.stage, "idle_at_stab");
-  assert(distanceMeters(v.pos, sp.pos) < 1, "машина стоит на стабпункте");
-  assert(v.litterCapacity >= 1 && v.ambulatoryCapacity >= 1, "вместимость лежачих/сидячих");
-  assert(!("hex" in sp) && !("hex" in v), "без гексов");
+  assertEqual(st.casevac.stabPoints.length, 0);
+  assertEqual(st.casevac.vehicles.length, 0);
   JSON.parse(JSON.stringify(TE.serializeGameState(st)));
 });
 
+// requirement change 2027-01-01: no non-TOE units per user
 test("setCasevacStaging переставляет стабпункт и машину, проверяет координаты и не портит состояние при ошибке", () => {
-  const st = world();
+  const st = toeWorld();
   const target = offsetMeters(ANCHOR, -800, -2200);
   const r = TE.setCasevacStaging(st, { stabilizationPoint: { pos: { lat: target.lat, lon: target.lon }, name: "Стабпункт «Запад»" } });
   assert(r.ok, "перестановка принята: " + r.reason);
@@ -83,7 +101,7 @@ test("setCasevacStaging переставляет стабпункт и маши�
   const rv = TE.setCasevacStaging(st, { medevacVehicle: { pos: { lat: Infinity, lon: 30 } } });
   assert(!rv.ok, "неверные координаты машины отклонены");
   assertEqual(JSON.stringify(st.casevac.stabPoints) + JSON.stringify(st.casevac.vehicles), before, "состояние не испорчено");
-  const bounded = world(5, { scene: { bounds: { minLat: 50.5, maxLat: 50.7, minLon: 30.0, maxLon: 30.3 } } });
+  const bounded = toeWorld(5, { scene: { bounds: { minLat: 50.5, maxLat: 50.7, minLon: 30.0, maxLon: 30.3 } } });
   const out = TE.setCasevacStaging(bounded, { stabilizationPoint: { pos: { lat: 49.0, lon: 30.1 } } });
   assert(!out.ok, "за пределами AO отклонено");
   const cap = TE.setCasevacStaging(st, { medevacVehicle: { litterCapacity: 3, mobilityClass: "tracked" } });
@@ -97,8 +115,9 @@ test("setCasevacStaging переставляет стабпункт и маши�
 });
 
 suite("Заявка CASEVAC");
+// requirement change 2027-01-01: no non-TOE units per user
 test("submitCasevacRequest ставит реальную заявку и не лечит/не эвакуирует/не телепортирует", () => {
-  const st = world();
+  const st = toeWorld();
   const z1 = st.units[0];
   const [a, b] = woundedOf(z1, 2);
   const posBefore = JSON.stringify(a.position);
@@ -129,8 +148,9 @@ test("submitCasevacRequest ставит реальную заявку и не л
 });
 
 suite("Челночный цикл через resolveTurn");
+// requirement change 2027-01-01: no non-TOE units per user
 test("выезд → погрузка → доставка → автоматический второй рейс при превышении вместимости", () => {
-  const st = world();
+  const st = toeWorld();
   const z1 = st.units[0];
   const ws = woundedOf(z1, 3);
   assert(TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: ws.map((s) => s.id) }).ok);
@@ -164,8 +184,9 @@ test("выезд → погрузка → доставка → автомати�
   assert(st.casevac.stabPoints[0].admittedCount === 3);
 });
 
+// requirement change 2027-01-01: no non-TOE units per user
 test("наблюдаются стадии движения к точке погрузки, погрузки, движения на стабпункт и выгрузки", () => {
-  const st = world(21);
+  const st = toeWorld(21);
   const z1 = st.units[0];
   const [a] = woundedOf(z1, 1);
   const far = offsetMeters(ANCHOR, 0, -4500);
@@ -192,8 +213,9 @@ test("наблюдаются стадии движения к точке пог�
 });
 
 suite("Нет двойного тика TCCC");
+// requirement change 2027-01-01: no non-TOE units per user
 test("управляемый челноком раненый: ровно turnMinutes за ход; неуправляемый тоже; после доставки ЗЧ стоит", () => {
-  const st = world();
+  const st = toeWorld();
   const z1 = st.units[0];
   const [m1, m2, m3, free] = woundedOf(z1, 4);
   assert(TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: [m1.id, m2.id, m3.id] }).ok);
@@ -271,8 +293,9 @@ test("одинаковый seed → одинаковые world.casevac, собы
   assertEqual(run(77), run(77), "детерминизм по seed");
 });
 
+// requirement change 2027-01-01: no non-TOE units per user
 test("сохранение/загрузка JSON: после round-trip челнок работает с актуальными бойцами мира", () => {
-  const st = world(9);
+  const st = toeWorld(9);
   const z1 = st.units[0];
   const ws = woundedOf(z1, 3);
   TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: ws.map((s) => s.id) });

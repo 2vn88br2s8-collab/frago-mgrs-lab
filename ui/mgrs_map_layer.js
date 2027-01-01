@@ -3630,7 +3630,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     round2DrawStats.coa = null; round2DrawStats.istar = null; round2DrawStats.casevac = null;
     try { if (coa) round2DrawStats.coa = drawCoaFscmOverlay(ctx, view, coa); } catch { /* оверлей не должен ломать карту */ }
     try { if (istar) round2DrawStats.istar = drawIstarOverlay(ctx, view, istar); } catch { /* оверлей не должен ломать карту */ }
-    try { if (cv) round2DrawStats.casevac = drawCasevacOverlay(ctx, view, cv); } catch { /* оверлей не должен ломать карту */ }
+    try { if (cv) round2DrawStats.casevac = drawCasevacOverlay(ctx, view, cv, { world: st ?? null, deploymentOverlay: Boolean(deploymentOverlay) }); } catch { /* оверлей не должен ломать карту */ }
   }
 
   // Блок 3B: бейджи NOCOMM (с причиной) и NOGNSS справа от знака подразделения.

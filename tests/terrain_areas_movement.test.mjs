@@ -148,6 +148,7 @@ test("without battle terrain the result matches the base hashes", () => {
   // with compactInitialUnits; its original serialized-state hash was 25e84080….
   const canonical = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
   TE.compactInitialUnits(canonical);
-  assert.equal(sha(JSON.stringify(canonical)), "add6210ae765f204fe84a03c79d51b12d2266df4dad5917b99795bd740c4dded");
+  // requirement change 2027-01-01: no non-TOE casevac default per user; diff = casevac.stabPoints/vehicles/staging only
+  assert.equal(sha(JSON.stringify(canonical)), "a942de4a7dc242975316ebe7dfee3d85190f4efb9992bc315a4b89a32ed1f8f0");
   assert.equal(sha(JSON.stringify(reps.map((r) => r.phases))), "22311e28b347eafa800f1071ecdc2164d6010daaaf8c462c714c82527c9403ef");
 });

@@ -491,9 +491,14 @@ function shuttleSystemPresent(state) {
 }
 
 /** Исправные санитарные машины челночного CASEVAC своей стороны. */
+const isNonToeCasevac = (x) => Boolean(x && (/^(stab_rear_|medevac_hq_)/.test(String(x.id ?? "")) || x.isDefault === true || x.placeholder === true));
+
 function shuttleAmbulances(state, side) {
   if (!shuttleSystemPresent(state)) return [];
-  return state.casevac.vehicles.filter((v) => v && (!v.side || sideOf(v.side) === side)
+  if (state.casevac.staging?.defaultPlacement === true) return [];
+  const stabs = Array.isArray(state.casevac.stabPoints) ? state.casevac.stabPoints : [];
+  if (!stabs.some((p) => p && !isNonToeCasevac(p) && (!p.side || sideOf(p.side) === side))) return [];
+  return state.casevac.vehicles.filter((v) => v && !isNonToeCasevac(v) && (!v.side || sideOf(v.side) === side)
     && v.stage !== "destroyed" && v.stage !== "immobilized");
 }
 
@@ -789,7 +794,7 @@ function stagePoint(state, vc, rec, stage) {
     const bn = nodes.filter((n) => n.kind === "battalion_medical").map((n) => ({ pos: normPos(n.position) })).filter((p) => p.pos);
     const best = nearest(bn, from);
     if (best) { rec.points.battalion = clone(best.pos); return rec.points.battalion; }
-    const stabs = (state?.casevac?.stabPoints || []).filter((p) => p && (!p.side || sideOf(p.side) === side))
+    const stabs = (state?.casevac?.stabPoints || []).filter((p) => p && state.casevac.staging?.defaultPlacement !== true && !isNonToeCasevac(p) && (!p.side || sideOf(p.side) === side))
       .map((p) => ({ pos: normPos(p.pos, p.mgrs ?? null) })).filter((p) => p.pos);
     const bs = nearest(stabs, from);
     if (bs) { rec.points.battalion = clone(bs.pos); return rec.points.battalion; }

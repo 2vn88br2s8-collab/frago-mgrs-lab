@@ -2774,7 +2774,7 @@ export function initMgrsHud() {
       const q = casevacQueueCount();
       showFlash(`CASEVAC: заявка ${res.requestId || ""} в очереди (раненых в очереди: ${q}). Медмашина выедет со следующего хода.`);
     } else {
-      const why = REASON_RU[res.reason] || (res.rejected && res.rejected[0] && REASON_RU[res.rejected[0].reason]) || res.reason || "недоступно";
+      const why = REASON_RU[res.reason] || res.reasonRu || (res.rejected && res.rejected[0] && REASON_RU[res.rejected[0].reason]) || res.reason || "недоступно";
       addLog("эвакуация", `CASEVAC отклонён: ${why}.`);
       showFlash(`CASEVAC отклонён: ${why}`);
     }
@@ -4629,6 +4629,7 @@ export function initMgrsHud() {
     }
     Object.assign(state, snapshot);
     dropLegacyRepairDispatch(state);
+    ensureCasevacState(state);
     if (savedRng && typeof savedRng.seed === "number") {
       state.rng = createRng(savedRng.seed, savedRng.state, savedRng.calls);
     } else {
@@ -6645,7 +6646,7 @@ export function initMgrsHud() {
         medevac_vehicle_busy: "медмашина на рейсе",
         stabilization_point_outside_ao: "точка вне района операции",
         medevac_vehicle_outside_ao: "точка вне района операции",
-      }[res.reason] || res.reason || "отклонено";
+      }[res.reason] || res.reasonRu || res.reason || "отклонено";
       addLog("эвакуация", `Планирование CASEVAC отклонено: ${why}.`);
       showFlash(`CASEVAC: ${why}`);
     }
@@ -6668,7 +6669,7 @@ export function initMgrsHud() {
     state.casevac = null;
     ensureCasevacState(state);
     state.casevacStaging = null;
-    addLog("эвакуация", "Планирование CASEVAC: стабпункт и медмашина возвращены в тыл по умолчанию.");
+    addLog("эвакуация", "Планирование CASEVAC: размещение медсредств сброшено.");
     menuMdmpUi?.setCasevacPreview(null);
     pushCasevacToMap();
     renderAll();
