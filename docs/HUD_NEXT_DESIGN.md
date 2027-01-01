@@ -31,7 +31,7 @@ FragO is a professional operational command environment, not a conventional stra
 ## Interaction model
 
 - Selecting an element in FORCE delegates to `app.selectUnit` and `app.renderAll`, keeping map and legacy selection state synchronized.
-- Contextual command actions route through the existing radial menu and command handlers.
+- Contextual maneuver/route actions route through the existing radial menu; fire targeting enters the native target-selection flow.
 - HQ, layers, AAR, journal and CASEVAC actions reuse existing controls and APIs.
 - The mobile panel is a dismissible bottom workspace; the command dock remains compact and map controls are not permanently obscured.
 - Desktop uses a persistent left workspace with a separate command dock.
@@ -49,12 +49,13 @@ FragO is a professional operational command environment, not a conventional stra
 
 - `ui/hud_next.js`: operational workspace, eight navigation areas, selected-element summary, friendly force search, side-scoped intelligence list, contextual command routing, system controls.
 - `ui/hud_next.css`: responsive desktop workspace, mobile bottom sheet, compact command dock, typography and visual tokens.
+- `tests/hud_next_ui.test.mjs`: focused static integration-contract checks, included in `tests/run_all.mjs`.
 - `index.html`: HUD Next stylesheet and application cache versions updated.
 - `ui/mgrs_app.js`: existing mount point retained; no simulation logic changed.
 
 ## Validation still required
 
-1. Run the repository's essential batched test suite.
+1. Run the repository's essential batched test suite, including the HUD Next integration-contract checks.
 2. Open the `Newhud` branch build and verify the HUD Next shell mounts after game initialization.
 3. Verify FORCE selection synchronizes the map and existing unit sheet.
 4. Verify command, route, fire, HQ, layers, logistics, CASEVAC, AAR and journal entry points against the live API.
