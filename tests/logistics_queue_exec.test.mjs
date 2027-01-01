@@ -1,0 +1,204 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import * as TE from "../src/turn_engine.js";
+import { generatePlatoon } from "../src/soldier_model.js";
+import { offsetMeters, describePosition } from "../src/mgrs.js";
+import { createVehicleDamageState } from "../src/vehicle_damage_ballistics.js";
+import { classifyVehicleState } from "../src/vehicle_recovery.js";
+import { assignLogisticsTask } from "../src/logistics_task_queue.js";
+
+const ANCHOR = { lat: 50.6025, lon: 30.1895 };
+const at = (e, n) => { const p = offsetMeters(ANCHOR, e, n); return { lat: p.lat, lon: p.lon }; };
+
+function squad(side, anchor, seed) {
+  const p = generatePlatoon({ side, templateId: "mechanized_platoon", anchorMgrs: describePosition(anchor).mgrs, seed });
+  return p.soldiers.filter((s) => s.squadId === "sq1");
+}
+
+function immobilize(u) {
+  const ds = createVehicleDamageState({ id: "btr", name: "БТР", hullHp: 60 });
+  ds.components.mobility.status = "destroyed";
+  u.damageState = ds;
+  u.vehicle = { name: "БТР", profileId: "btr80", category: "apc", damageState: ds };
+}
+
+function game(extra = [], opts = {}) {
+  const far = at(0, 6000);
+  const st = TE.createGameState({
+    seed: 5, aiEnabled: false,
+    units: [
+      { id: "z1", name: "БТР-1", side: "zsu", position: { ...ANCHOR }, vehicleProfileId: "btr80", soldiers: squad("zsu", ANCHOR, 11) },
+      { id: "z2", name: "БТР-2", side: "zsu", position: at(50, 0), vehicleProfileId: "btr80", soldiers: squad("zsu", at(50, 0), 13) },
+      { id: "m1", name: "Ремонт", side: "zsu", position: at(0, -2500), structureRole: "maintenance", vehicleProfileId: "truck_cargo", soldiers: [] },
+      { id: "t1", name: "Грузовик", side: "zsu", position: at(100, -2000), structureRole: "logistics", vehicleProfileId: "truck_cargo", soldiers: [] },
+      { id: "r1", name: "r1", side: "rf", position: far, soldiers: squad("rf", far, 12) },
+      ...extra,
+    ],
+    ...opts,
+  });
+  for (const u of st.units) u.holdFire = true;
+  return st;
+}
+
+function putTask(st, side, task) {
+  if (!st.logisticsTasksBySide) st.logisticsTasksBySide = {};
+  if (!st.logisticsTasksBySide[side]) st.logisticsTasksBySide[side] = { side, nextSeq: 1, tasks: [] };
+  const q = st.logisticsTasksBySide[side];
+  const full = { id: side + "_lt_" + String(q.nextSeq++).padStart(4, "0"), createdTurn: st.turn, status: "assigned", priority: "normal", order: q.tasks.length + 1, reasonRu: "", ...task };
+  q.tasks.push(full);
+  return full;
+}
+
+const U = (st, id) => st.units.find((u) => u.id === id);
+
+function runUntil(st, pred, max = 80) {
+  const seen = [];
+  for (let i = 0; i < max; i++) {
+    TE.resolveTurn(st);
+    seen.push(pred.status);
+    if (pred.status === "done" || pred.status === "failed") break;
+  }
+  return seen;
+}
+
+test("player side: immobilized vehicle does not dispatch a repair unit automatically", () => {
+  const st = game();
+  immobilize(U(st, "z1"));
+  const start = { ...U(st, "m1").position };
+  for (let i = 0; i < 3; i++) TE.resolveTurn(st);
+  assert.equal(st.repairDispatch, undefined);
+  assert.equal(U(st, "m1").route ?? null, null);
+  assert.deepEqual(U(st, "m1").position, start);
+  assert.equal(st.logisticsTasksBySide, undefined);
+});
+
+test("repair task: assigned -> en_route -> executing -> done", () => {
+  const st = game();
+  immobilize(U(st, "z1"));
+  const task = putTask(st, "zsu", { kind: "repair", targetUnitId: "z1", assignedAssetId: "m1" });
+  TE.resolveTurn(st);
+  assert.equal(task.status, "en_route");
+  assert.ok(U(st, "m1").route, "asset got a route");
+  const seen = runUntil(st, task);
+  assert.ok(seen.includes("executing"), seen.join(","));
+  assert.equal(task.status, "done", task.reasonRu);
+  assert.equal(classifyVehicleState(U(st, "z1")), "operational");
+  assert.match(task.reasonRu, /[А-Яа-я]/);
+});
+
+test("recover_vehicle task restores an immobilized vehicle", () => {
+  const st = game();
+  immobilize(U(st, "z1"));
+  const task = putTask(st, "zsu", { kind: "recover_vehicle", targetUnitId: "z1", assignedAssetId: "m1" });
+  runUntil(st, task);
+  assert.equal(task.status, "done", task.reasonRu);
+  assert.equal(classifyVehicleState(U(st, "z1")), "operational");
+});
+
+for (const [kind, cargo] of [
+  ["supply_ammo", { ammoByType: { ak74: 60 } }],
+  ["supply_fuel", { fuelLiters: 50 }],
+  ["supply_water_rations", { waterL: 20, rations: 10 }],
+]) {
+  test(kind + " task delivers to the target", () => {
+    const st = game();
+    const tgt = U(st, "z2");
+    if (kind === "supply_water_rations") { tgt.waterL = 0; tgt.rations = 0; }
+    if (kind === "supply_fuel") { tgt.fuelLiters = 0; tgt.fuelCapacityLiters = 300; }
+    const task = putTask(st, "zsu", { kind, targetUnitId: "z2", assignedAssetId: "t1", cargo });
+    const seen = runUntil(st, task);
+    assert.ok(seen.includes("en_route") || seen.includes("executing") || seen.includes("done"), seen.join(","));
+    assert.equal(task.status, "done", task.reasonRu);
+    if (kind === "supply_water_rations") { assert.equal(tgt.waterL, 20); assert.equal(tgt.rations, 10); }
+    if (kind === "supply_fuel") assert.ok(tgt.fuelLiters > 0);
+  });
+}
+
+test("failure sets failed with a Russian reasonRu: target gone and asset lost", () => {
+  const st = game();
+  const task = putTask(st, "zsu", { kind: "supply_ammo", targetUnitId: "missing", assignedAssetId: "t1", cargo: { ammoByType: {} } });
+  TE.resolveTurn(st);
+  assert.equal(task.status, "failed");
+  assert.match(task.reasonRu, /отсутствует/);
+
+  const st2 = game();
+  immobilize(U(st2, "z1"));
+  const t2 = putTask(st2, "zsu", { kind: "repair", targetUnitId: "z1", assignedAssetId: "m1" });
+  TE.resolveTurn(st2);
+  U(st2, "m1").vehicleLost = true;
+  TE.resolveTurn(st2);
+  assert.equal(t2.status, "failed");
+  assert.match(t2.reasonRu, /потеряно/);
+});
+
+test("one task at a time per asset, priority before queue order", () => {
+  const st = game();
+  immobilize(U(st, "z1"));
+  immobilize(U(st, "z2"));
+  const low = putTask(st, "zsu", { kind: "repair", targetUnitId: "z1", assignedAssetId: "m1", priority: "normal", order: 1 });
+  const high = putTask(st, "zsu", { kind: "repair", targetUnitId: "z2", assignedAssetId: "m1", priority: "high", order: 2 });
+  TE.resolveTurn(st);
+  assert.equal(high.status, "en_route");
+  assert.equal(low.status, "assigned");
+  assert.equal(U(st, "m1").route.logisticsTaskFor, high.id);
+  runUntil(st, high);
+  assert.equal(high.status, "done", high.reasonRu);
+  assert.notEqual(low.status, "done");
+  runUntil(st, low);
+  assert.equal(low.status, "done", low.reasonRu);
+});
+
+test("evac_casualties waits without a handler and is passed to a registered handler", () => {
+  const st = game();
+  const task = putTask(st, "zsu", { kind: "evac_casualties", pointId: "z2", assignedAssetId: "t1" });
+  TE.resolveTurn(st);
+  assert.equal(task.status, "assigned");
+  const calls = [];
+  TE.registerLogisticsEvacHandler((state, t) => { calls.push(t.id); t.status = "en_route"; });
+  try { TE.resolveTurn(st); } finally { TE.registerLogisticsEvacHandler(null); }
+  assert.deepEqual(calls, [task.id]);
+  assert.equal(task.status, "en_route");
+});
+
+test("save/load mid-task continues the task", () => {
+  const st = game();
+  immobilize(U(st, "z1"));
+  const task = putTask(st, "zsu", { kind: "repair", targetUnitId: "z1", assignedAssetId: "m1" });
+  TE.resolveTurn(st);
+  assert.equal(task.status, "en_route");
+  const loaded = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  const lt = loaded.logisticsTasksBySide.zsu.tasks[0];
+  assert.equal(lt.status, "en_route");
+  runUntil(loaded, lt);
+  assert.equal(lt.status, "done", lt.reasonRu);
+});
+
+test("AI side assigns pending tasks by posture and executes them", () => {
+  const st = game([
+    { id: "e1", name: "БТР ИИ", side: "rf", position: at(0, 6000), vehicleProfileId: "btr80", soldiers: [] },
+    { id: "em", name: "Ремонт ИИ", side: "rf", position: at(0, 8500), structureRole: "maintenance", vehicleProfileId: "truck_cargo", soldiers: [] },
+  ], { controllers: { zsu: "human", rf: "ai" } });
+  immobilize(U(st, "e1"));
+  TE.resolveTurn(st);
+  const tasks = st.logisticsTasksBySide?.rf?.tasks ?? [];
+  const rec = tasks.find((t) => t.kind === "recover_vehicle" && t.targetUnitId === "e1");
+  assert.ok(rec, JSON.stringify(tasks));
+  assert.notEqual(rec.status, "pending");
+  assert.equal(rec.assignedAssetId, "em");
+});
+
+test("no queue keeps the baseline state byte-identical", () => {
+  const far = offsetMeters(ANCHOR, 900, 0);
+  const st = TE.createGameState({ seed: 21, aiEnabled: false, units: [
+    { id: "z1", name: "z1", side: "zsu", position: { ...ANCHOR }, vehicleProfileId: "btr80", soldiers: squad("zsu", ANCHOR, 11) },
+    { id: "r1", name: "r1", side: "rf", position: { lat: far.lat, lon: far.lon }, soldiers: squad("rf", far, 12) },
+  ] });
+  st.units[0].fireTargetId = "r1";
+  TE.setUnitRoute(st, "z1", [offsetMeters(ANCHOR, 0, 600)]);
+  for (let i = 0; i < 3; i++) TE.resolveTurn(st);
+  const canonical = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  TE.compactInitialUnits(canonical);
+  assert.equal(Object.hasOwn(canonical, "logisticsTasksBySide"), false);
+  assert.equal(createHash("sha256").update(JSON.stringify(canonical)).digest("hex"), "add6210ae765f204fe84a03c79d51b12d2266df4dad5917b99795bd740c4dded");
+});

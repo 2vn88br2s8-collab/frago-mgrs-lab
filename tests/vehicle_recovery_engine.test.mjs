@@ -92,6 +92,8 @@ test("repair over turns returns an immobilized vehicle to operational", () => {
   const st = baseState(5, [{ id: "m1", name: "Ремонт", side: "zsu", position: { lat: near.lat, lon: near.lon }, structureRole: "maintenance", soldiers: [] }]);
   const u = st.units.find((x) => x.id === "z1");
   immobilize(u);
+  // requirement change 2027-01-01: repair only on player order per user
+  assignRepairTask(st, "z1", "m1");
   let repaired = false;
   for (let i = 0; i < 12 && !repaired; i++) {
     TE.resolveTurn(st);
@@ -209,6 +211,16 @@ test("recrew skips donors that are in vehicle casevac", () => {
   }
 });
 
+
+function assignRepairTask(st, targetId, assetId) {
+  if (!st.logisticsTasksBySide) st.logisticsTasksBySide = {};
+  if (!st.logisticsTasksBySide.zsu) st.logisticsTasksBySide.zsu = { side: "zsu", nextSeq: 1, tasks: [] };
+  const q = st.logisticsTasksBySide.zsu;
+  const task = { id: "zsu_lt_" + String(q.nextSeq++).padStart(4, "0"), kind: "repair", targetUnitId: targetId, createdTurn: st.turn, status: "assigned", priority: "normal", order: q.tasks.length + 1, assignedAssetId: assetId, reasonRu: "" };
+  q.tasks.push(task);
+  return task;
+}
+
 // ---- Выезд ремонтников (r17) ----
 
 function repairUnit(id, pos, extra = {}) {
@@ -224,14 +236,14 @@ test("far repair unit is dispatched, moves, arrives, starts the repair, and the 
   const st = baseState(5, [repairUnit("m_far", far)]);
   const u = st.units.find((x) => x.id === "z1");
   immobilize(u);
+  // requirement change 2027-01-01: repair only on player order per user
+  const task = assignRepairTask(st, "z1", "m_far");
   TE.resolveTurn(st);
   const m = st.units.find((x) => x.id === "m_far");
-  assert.equal(st.repairDispatch?.z1?.repairUnitId, "m_far");
+  assert.equal(task.status, "en_route");
   assert.ok(m.route, "repair unit got a route");
-  const d0 = Math.hypot(0, 0) + 0;
-  const logs1 = repairLogs(st);
-  assert.ok(logs1.some((x) => /отклонён — Ремонтники дальше/.test(x)), logs1.join("\n"));
-  assert.ok(logs1.some((x) => /направлен к обездвиженной машине/.test(x)), logs1.join("\n"));
+  const logs1 = (st.log || []).filter((l) => l.category === "логистика").map((l) => l.text);
+  assert.ok(logs1.some((x) => /выдвигается к цели задачи/.test(x)), logs1.join("\n"));
   let moved = false;
   let arrived = false;
   let completed = false;
@@ -239,17 +251,16 @@ test("far repair unit is dispatched, moves, arrives, starts the repair, and the 
   for (let i = 0; i < 60; i++) {
     TE.resolveTurn(st);
     if (Math.abs(m.position.lat - start.lat) > 1e-6 || Math.abs(m.position.lon - start.lon) > 1e-6) moved = true;
-    if (st.repairDispatch?.z1?.arrivedTurn != null || u.repair) arrived = true;
+    if (task.status === "executing" || task.status === "done" || u.repair) arrived = true;
     if (classifyVehicleState(u) === "operational") { completed = true; break; }
   }
   assert.ok(moved, "repair unit moved");
   assert.ok(arrived, "repair started on arrival");
   assert.ok(completed, "repair completed");
-  const logs = repairLogs(st);
-  assert.ok(logs.some((x) => /прибыли к/.test(x)), logs.join("\n"));
-  assert.ok(logs.some((x) => /ремонт начат/.test(x)), logs.join("\n"));
+  const logs = (st.log || []).filter((l) => l.category === "логистика").map((l) => l.text);
+  assert.ok(logs.some((x) => /работа начата/.test(x)), logs.join("\n"));
   TE.resolveTurn(st);
-  assert.equal(st.repairDispatch?.z1, undefined, "dispatch cleared after completion");
+  assert.equal(task.status, "done", "task done after completion");
 });
 
 test("rmtz_vtz is preferred over a nearer generic repair unit; one repair unit is not dispatched twice", () => {
@@ -259,11 +270,10 @@ test("rmtz_vtz is preferred over a nearer generic repair unit; one repair unit i
   const u = st.units.find((x) => x.id === "z1");
   immobilize(u);
   TE.resolveTurn(st);
-  assert.equal(st.repairDispatch?.z1?.repairUnitId, "z_vtz");
-  TE.resolveTurn(st);
-  assert.equal(st.repairDispatch?.z1?.repairUnitId, "z_vtz");
-  const assigned = Object.values(st.repairDispatch).map((d) => d.repairUnitId);
-  assert.equal(new Set(assigned).size, assigned.length);
+  // requirement change 2027-01-01: repair only on player order per user
+  assert.equal(st.repairDispatch, undefined, "no automatic dispatch");
+  assert.equal(st.units.find((x) => x.id === "z_vtz").route ?? null, null);
+  assert.equal(st.units.find((x) => x.id === "a_generic").route ?? null, null);
 });
 
 test("old save without logisticsBySide works", () => {
@@ -281,7 +291,9 @@ test("old save without logisticsBySide works", () => {
   TE.resolveTurn(withData);
   assert.deepEqual(withData.logisticsBySide.zsu.reserves, []);
   assert.ok(withData.logisticsBySide.zsu, "existing logistics data is kept");
-  assert.equal(saved.repairDispatch?.z1?.repairUnitId, "m_far");
+  // requirement change 2027-01-01: repair only on player order per user
+  assert.equal(saved.repairDispatch, undefined, "no automatic dispatch");
+  assert.equal(saved.units.find((x) => x.id === "m_far").route ?? null, null);
 });
 
 test("repair dispatch is deterministic", () => {

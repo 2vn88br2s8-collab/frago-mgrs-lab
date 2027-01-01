@@ -131,7 +131,8 @@ import {
   advanceFireSupportTurn,
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
-import { createLogisticsState, stepSupplyRuns } from "./logistics_economy.js";
+import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
+import { generateLogisticsRequests, isPlayerControlledSide } from "./logistics_task_queue.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
   createDoctrineState,
@@ -5490,6 +5491,201 @@ function stepRepairDispatch(state, units, classes, log) {
   if (Object.keys(dispatch).length === 0 && "repairDispatch" in state) delete state.repairDispatch;
 }
 
+
+// ---------------------------------------------------------------------------
+// Исполнение очереди задач логистики (контракт logistics_task_queue_contract.md).
+// Правило: автоматической логистики нет; ремонтные подразделения выезжают только
+// по назначенной задаче. Назначение выполняет игрок, а для сторон ИИ —
+// generateLogisticsRequests (назначение по замыслу стороны, SANDBOX).
+// На каждое средство — одна задача за раз: по приоритету, затем по порядку очереди.
+// Статусы: assigned → en_route → executing → done / failed.
+// ---------------------------------------------------------------------------
+
+let logisticsEvacHandler = null;
+
+/** Обработчик задач evac_casualties (MEDMODEL). Без обработчика задача остаётся assigned. */
+export function registerLogisticsEvacHandler(handler) {
+  logisticsEvacHandler = typeof handler === "function" ? handler : null;
+  return logisticsEvacHandler;
+}
+
+const LOGISTICS_TASK_PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
+const LOGISTICS_TASK_OPEN = new Set(["assigned", "en_route", "executing"]);
+
+function logisticsAssetUnit(state, side, assetId) {
+  const units = state.units || [];
+  const direct = units.find((u) => u && String(u.id) === String(assetId));
+  if (direct) return direct;
+  for (const net of [state.logisticsBySide?.[side], state.sandboxSetup?.logisticsBySide?.[side], state.setup?.logisticsBySide?.[side]]) {
+    const c = net?.carriers?.find((x) => x && String(x.id) === String(assetId));
+    if (c) return units.find((u) => u && String(u.id) === String(c.unitId)) ?? null;
+  }
+  return null;
+}
+
+function logisticsTarget(state, task) {
+  if (task.targetUnitId != null) {
+    const u = (state.units || []).find((x) => x && String(x.id) === String(task.targetUnitId));
+    return u ? { unit: u, position: u.position } : null;
+  }
+  if (task.pointId != null) {
+    const id = String(task.pointId);
+    const u = (state.units || []).find((x) => x && (String(x.id) === id || String(x.id) === id.split(":")[0]));
+    if (u) return { unit: u, position: u.position };
+    const pools = [state.logisticsPoints, state.points];
+    for (const p of pools) {
+      const hit = Array.isArray(p) ? p.find((x) => x && String(x.id ?? x.pointId) === id) : null;
+      if (hit?.position) return { unit: null, position: hit.position };
+    }
+  }
+  return null;
+}
+
+function setLogisticsTaskStatus(task, status, reasonRu) {
+  task.status = status;
+  if (reasonRu !== undefined) task.reasonRu = reasonRu;
+}
+
+function deliverLogisticsSupply(task, target) {
+  const cargo = task.cargo && typeof task.cargo === "object" ? task.cargo : {};
+  if (task.kind === "supply_water_rations") {
+    const e = target.endurance && typeof target.endurance === "object" ? target.endurance : null;
+    const add = (key, alt, amount) => {
+      if (!(amount > 0)) return 0;
+      if (e && typeof e[key] === "number") { e[key] += amount; return amount; }
+      if (typeof target[alt] === "number") { target[alt] += amount; return amount; }
+      if (e) { e[key] = amount; return amount; }
+      target[alt] = amount;
+      return amount;
+    };
+    const w = add("waterL", "waterL", Number(cargo.waterL) || 0);
+    const r = add("rations", "rations", Number(cargo.rations) || 0);
+    return { ok: true, waterL: w, rations: r };
+  }
+  const delivery = task.kind === "supply_fuel"
+    ? { fuelLiters: Number(cargo.fuelLiters) || 0 }
+    : { ammo: cargo.ammoByType && typeof cargo.ammoByType === "object" ? { ...cargo.ammoByType } : (cargo.ammo ?? {}) };
+  const res = executeResupply(target, delivery);
+  return { ok: res.ok !== false, report: res.report };
+}
+
+function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
+  const results = [];
+  // Стороны ИИ: заявки и назначение по замыслу выполняет модуль очереди.
+  for (const side of ["zsu", "rf"]) {
+    if (isPlayerControlledSide(state, side)) continue;
+    try { generateLogisticsRequests(state, side); } catch { /* очередь не обязательна */ }
+  }
+  const store = state.logisticsTasksBySide;
+  if (!store || typeof store !== "object") return results;
+  const log = (u, text, details) => addLog(state, "tccc", { unitId: u?.id ?? null, side: u?.side ?? null, category: "логистика", text, details }, sink);
+  const label = (u) => "«" + (u?.name ?? u?.id ?? "?") + "»";
+  const evac = options.logisticsEvacHandler ?? logisticsEvacHandler;
+
+  for (const side of Object.keys(store).sort()) {
+    const q = store[side];
+    if (!q || !Array.isArray(q.tasks)) continue;
+    const byAsset = new Map();
+    for (const t of q.tasks) {
+      if (!t || !LOGISTICS_TASK_OPEN.has(t.status) || t.assignedAssetId == null) continue;
+      const k = String(t.assignedAssetId);
+      if (!byAsset.has(k)) byAsset.set(k, []);
+      byAsset.get(k).push(t);
+    }
+    for (const assetId of [...byAsset.keys()].sort()) {
+      const queue = byAsset.get(assetId).sort((a, b) =>
+        ((LOGISTICS_TASK_PRIORITY_RANK[a.priority] ?? 1) - (LOGISTICS_TASK_PRIORITY_RANK[b.priority] ?? 1)) || ((a.order ?? 0) - (b.order ?? 0)) || String(a.id).localeCompare(String(b.id)));
+      // Одна задача за раз: сначала уже начатая, иначе первая по приоритету и порядку.
+      const task = queue.find((t) => t.status === "en_route" || t.status === "executing") ?? queue[0];
+      const asset = logisticsAssetUnit(state, side, assetId);
+      const failTask = (reasonRu) => {
+        setLogisticsTaskStatus(task, "failed", reasonRu);
+        if (asset?.route && asset.route.logisticsTaskFor === task.id) asset.route = null;
+        log(asset, label(asset) + ": задача " + task.id + " не выполнена — " + reasonRu, { taskId: task.id, status: "failed" });
+        results.push({ taskId: task.id, status: "failed", reasonRu });
+      };
+      if (task.kind === "evac_casualties") {
+        if (typeof evac === "function") {
+          try { evac(state, task, { turnNumber: state.turn, turnMinutes: state.turnDurationMin, assetUnit: asset }); } catch (e) { /* обработчик отвечает за статус */ }
+        }
+        results.push({ taskId: task.id, status: task.status, evac: typeof evac === "function" });
+        continue;
+      }
+      if (!asset) { failTask("Назначенное средство не найдено."); continue; }
+      const assetState = classifyVehicleState(asset);
+      if (!unitAlive(asset) || assetState === "destroyed" || assetState === "crew_lost" || asset.vehicleLost === true) {
+        failTask("Средство " + label(asset) + " потеряно или без экипажа.");
+        continue;
+      }
+      const tgt = logisticsTarget(state, task);
+      if (!tgt || !tgt.position) { failTask("Цель задачи отсутствует."); continue; }
+      if (tgt.unit && (!unitAlive(tgt.unit) && classifyVehicleState(tgt.unit) !== "immobilized" && classifyVehicleState(tgt.unit) !== "crew_lost")) {
+        // цель без живых бойцов, но машина может быть обездвижена — проверяем ниже
+      }
+      if (tgt.unit && classifyVehicleState(tgt.unit) === "destroyed") { failTask("Целевая машина уничтожена."); continue; }
+      const isVehicleJob = task.kind === "repair" || task.kind === "recover_vehicle";
+      if (isVehicleJob && tgt.unit) {
+        const ts = classifyVehicleState(tgt.unit);
+        if (task.status !== "executing" && ts !== "immobilized" && ts !== "crew_lost") {
+          if (tgt.unit.repair?.status === "completed" || ts === "operational") { failTask("Целевая машина больше не требует ремонта или эвакуации."); continue; }
+        }
+      }
+      const dist = asset.position && tgt.position ? distanceMeters(asset.position, tgt.position) : Infinity;
+      const arrived = dist <= REPAIR_RANGE_M;
+
+      if (task.status === "assigned" || (task.status === "en_route" && !arrived)) {
+        if (!arrived) {
+          const onRoute = asset.route && asset.route.logisticsTaskFor === task.id;
+          if (!onRoute) {
+            const plan = planRepairDispatchRoute(state, asset, { position: tgt.position });
+            const a = assignRepairRoute(state, asset, plan.waypoints);
+            if (!a.ok) { failTask("Маршрут к цели невозможен: " + a.reason + "."); continue; }
+            asset.route.logisticsTaskFor = task.id;
+            log(asset, label(asset) + ": выдвигается к цели задачи " + task.id + " (" + Math.round(dist) + " м)" + (plan.avoided ? ", маршрут в обход известного противника" : "") + ".", { taskId: task.id });
+          }
+          if (task.status === "assigned") setLogisticsTaskStatus(task, "en_route", "Средство выдвигается к цели.");
+          results.push({ taskId: task.id, status: task.status });
+          continue;
+        }
+      }
+
+      if (task.status !== "executing") {
+        if (asset.route && asset.route.logisticsTaskFor === task.id) asset.route = null;
+        setLogisticsTaskStatus(task, "executing", "Средство прибыло, работа начата.");
+        log(asset, label(asset) + ": прибыло к цели задачи " + task.id + " (" + Math.round(dist) + " м), работа начата.", { taskId: task.id });
+      }
+
+      if (isVehicleJob) {
+        const v = tgt.unit;
+        if (!v) { failTask("Цель ремонта или эвакуации не является машиной."); continue; }
+        if (!(v.repair && v.repair.status === "in_progress" && v.repair.maintenanceUnitId === asset.id) && !(v.repair && v.repair.status === "completed")) {
+          const r = requestRepair(v, asset);
+          if (!r.ok) {
+            if (v.repair && v.repair.status === "in_progress") { results.push({ taskId: task.id, status: task.status }); continue; }
+            failTask(r.reasonRu);
+            continue;
+          }
+          log(v, label(v) + ": " + r.reasonRu + " Работу выполняет " + label(asset) + " по задаче " + task.id + ".");
+        }
+        if (v.repair && v.repair.status === "completed") {
+          setLogisticsTaskStatus(task, "done", task.kind === "recover_vehicle" ? "Машина восстановлена." : "Ремонт завершён.");
+          log(v, label(v) + ": задача " + task.id + " выполнена — " + task.reasonRu, { taskId: task.id, status: "done" });
+        }
+        results.push({ taskId: task.id, status: task.status });
+        continue;
+      }
+
+      if (!tgt.unit) { failTask("Цель снабжения не является подразделением."); continue; }
+      const d = deliverLogisticsSupply(task, tgt.unit);
+      if (!d.ok) { failTask("Снабжение не доставлено."); continue; }
+      setLogisticsTaskStatus(task, "done", "Снабжение доставлено.");
+      log(tgt.unit, label(tgt.unit) + ": задача " + task.id + " выполнена — снабжение доставлено силами " + label(asset) + ".", { taskId: task.id, status: "done" });
+      results.push({ taskId: task.id, status: "done" });
+    }
+  }
+  return results;
+}
+
 function stepVehicleRecoveryTurn(state, sink, options = {}) {
   const api = vehicleCasevacApiFor(options);
   const results = [];
@@ -5565,8 +5761,9 @@ function stepVehicleRecoveryTurn(state, sink, options = {}) {
     }
   }
 
-  // 3a. Ремонт рядом стоящими ремонтниками, выезд дальних ремонтников и начало ремонта по прибытии.
-  stepRepairDispatch(state, units, classes, log);
+  // 3a. Исполнение очереди задач логистики. Автоматический выезд ремонтников отключён:
+  // requirement change 2027-01-01: repair only on player order per user.
+  const logisticsTasks = stepLogisticsTaskQueueTurn(state, sink, options);
 
   // 3. Ремонт обездвиженных машин.
   for (const u of units) {
