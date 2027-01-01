@@ -232,6 +232,7 @@ export function renderFireMissionPanelHtml(model) {
       + "Свернуть батарею (" + dMin + " мин)</button>"
       + '<button type="button" class="chu-btn" data-fm-action="deployBattery"' + (deployDisabled ? " disabled" : "") + ' style="min-height:40px">'
       + "Развернуть батарею (" + eMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-fm-action="relocateBattery" style="min-height:40px">Сменить позицию</button>'
       + "</div></div>");
   }
   p.push('<div class="chu-label">Режим</div>' + segHtml("data-fm-mode", m.fireModes));
@@ -438,10 +439,14 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
     if (d.fmAction === "submit") return submit(false);
     if (d.fmAction === "confirmClearance") return submit(true);
     if (d.fmAction === "cancel") { options.onCancel?.(); return; }
-    if (d.fmAction === "toggleAutoDisplace" || d.fmAction === "stowBattery" || d.fmAction === "deployBattery") {
+    if (d.fmAction === "toggleAutoDisplace" || d.fmAction === "stowBattery" || d.fmAction === "deployBattery" || d.fmAction === "relocateBattery") {
       const bId = st.draft.batteryId;
       const cur = st.batteries.find((b) => (b.batteryId ?? b.id) === bId);
       if (!bId || !cur) return;
+      if (d.fmAction === "relocateBattery") {
+        options.onRelocateBattery?.(bId, cur);
+        return;
+      }
       let res = null;
       if (d.fmAction === "toggleAutoDisplace") {
         res = callSafe(deps.setBatteryAutoDisplace, stateOf(), bId, !(cur.autoDisplace === true), { side: side() });

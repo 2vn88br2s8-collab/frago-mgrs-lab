@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGameState } from "../src/turn_engine.js";
-import { createFireSupportState, addBattery, stowBattery, deployBattery, setBatteryAutoDisplace, advanceFireSupportTurn, batteryThroughput } from "../src/fire_support.js";
+import { createFireSupportState, addBattery, stowBattery, deployBattery, setBatteryAutoDisplace, requestBatteryDisplacement, advanceFireSupportTurn, batteryThroughput } from "../src/fire_support.js";
 import { listFireSupportBatteries, previewFireMission } from "../src/fire_mission_api.js";
 import { buildFireMissionPanelModel, renderFireMissionPanelHtml, mountFireMissionPanel } from "../ui/fire_mission_ui.js";
 import { formatRestoreMismatchRu } from "../ui/battle_terrain_ui.js";
@@ -164,6 +164,13 @@ test("6. Управление батареей: автосмена позици�
   advanceFireSupportTurn(fsState, st.units, { turn: stow.readyTurn });
   assert.equal(fsState.batteries[0].posture, "stowed");
 
+  // Перенос свёрнутой батареи учитывает только марш и сохраняет статус stowed.
+  const moved = requestBatteryDisplacement(fsState, bty.id, { lat: bty.position.lat + 0.002, lon: bty.position.lon + 0.002 }, { side: "zsu", turn: stow.readyTurn });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.onlyMarch, true);
+  assert.equal(moved.posture, "stowed");
+  assert.equal(moved.lostMinutes, autoOn.marchMin);
+
   const dep = deployBattery(st, bty.id, { side: "zsu", turn: stow.readyTurn });
   assert.equal(dep.ok, true);
   assert.equal(dep.posture, "deploying");
@@ -189,6 +196,7 @@ test("6. Управление батареей: автосмена позици�
   assert.ok(html.includes('data-fm-action="toggleAutoDisplace"'), "кнопка автосмены");
   assert.ok(html.includes('data-fm-action="stowBattery"'), "кнопка свернуть");
   assert.ok(html.includes('data-fm-action="deployBattery"'), "кнопка развернуть");
+  assert.ok(html.includes('data-fm-action="relocateBattery"'), "кнопка сменить позицию");
   assert.ok(html.includes("Сворачивание:") && html.includes("Разворачивание:"), "времена показаны");
 });
 

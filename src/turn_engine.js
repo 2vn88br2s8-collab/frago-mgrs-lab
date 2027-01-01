@@ -8112,6 +8112,24 @@ export function getUnitCombatStatus(state, unitId) {
       })()
     : null;
 
+  const mountControl = unitHasVehicleForMount(u) && !pureVehicleUnit(u)
+    ? (() => {
+        const passengers = (u.soldiers || []).filter((s) => s && !soldierDead(s) && !isVehicleCrewSoldier(s));
+        const isDismounted = u.mountIntent === "dismount"
+          || u.dismounted === true
+          || (passengers.length > 0 && passengers.some((s) => s.dismounted === true || s.mounted === false));
+        const unusable = vehicleUnusableForMount(u);
+        return {
+          hasVehicle: true,
+          dismounted: isDismounted,
+          status: isDismounted ? "dismounted" : "mounted",
+          statusRu: isDismounted ? "Спешились" : "По машинам",
+          canMount: !unusable,
+          canDismount: true,
+        };
+      })()
+    : null;
+
   return {
     unitId: u.id,
     suppression,
@@ -8124,6 +8142,7 @@ export function getUnitCombatStatus(state, unitId) {
     marchContactReaction,
     vehicleComponents,
     batteryControl,
+    mountControl,
     status,
     statusRu,
   };
@@ -8193,7 +8212,7 @@ export function deployFireSupportBattery(state, batteryId, opts = {}) {
 }
 
 export function setFireSupportBatteryAutoDisplace(state, batteryId, enabled, opts = {}) {
-  const fs = state?.fireSupport;
+  const fs = state && state.fireSupport;
   if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
   const side = opts.side ?? state.playerSide ?? null;
   const res = setBatteryAutoDisplace(fs, batteryId, enabled, {
@@ -8210,6 +8229,39 @@ export function setFireSupportBatteryAutoDisplace(state, batteryId, enabled, opt
     });
   }
   return res;
+}
+
+/**
+ * Ручная команда погрузки / выгрузки подразделения на технике:
+ * mode: "mount" («По машинам») | "dismount" («Спешиться») | "toggle".
+ */
+export function setUnitMountState(state, unitId, mode = "toggle") {
+  const u = findUnit(state, unitId);
+  if (!u) return { ok: false, reasonRu: "Подразделение не найдено." };
+  if (!unitHasVehicleForMount(u)) return { ok: false, reasonRu: "У подразделения нет техники для погрузки." };
+  const passengers = (u.soldiers || []).filter((s) => s && !soldierDead(s) && !isVehicleCrewSoldier(s));
+  const curDismounted = u.mountIntent === "dismount"
+    || u.dismounted === true
+    || (passengers.length > 0 && passengers.some((s) => s.dismounted === true || s.mounted === false));
+  const next = mode === "toggle" ? (curDismounted ? "mount" : "dismount") : mode;
+  if (next !== "mount" && next !== "dismount") {
+    return { ok: false, reasonRu: "Некорректный режим погрузки: " + mode };
+  }
+  if (next === "mount" && vehicleUnusableForMount(u)) {
+    return { ok: false, reasonRu: "Машина выведена из строя — посадка невозможна." };
+  }
+  applyMountIntent(u, next);
+  u.mounted = next === "mount";
+  u.dismounted = next === "dismount";
+  const statusRu = next === "mount" ? "По машинам" : "Спешились";
+  addLog(state, "orders", {
+    unitId: u.id,
+    side: u.side,
+    category: "приказ",
+    text: (u.name ?? u.id) + ": " + statusRu + ".",
+    details: { mountIntent: next },
+  });
+  return { ok: true, unitId: u.id, mountIntent: next, status: next === "mount" ? "mounted" : "dismounted", statusRu };
 }
 
 const CONTACT_LEVEL_SUMMARY_RU = Object.freeze({

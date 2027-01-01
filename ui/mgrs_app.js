@@ -96,6 +96,8 @@ import {
   stowFireSupportBattery,
   deployFireSupportBattery,
   setFireSupportBatteryAutoDisplace,
+  displaceFireSupportBattery,
+  setUnitMountState,
 } from "../src/turn_engine.js";
 import { vehicleCasevacApi } from "../src/vehicle_casevac.js";
 import {
@@ -1106,6 +1108,9 @@ export function initMgrsHud() {
           if (typeof saveState === "function") try { saveState(); } catch { /* ignore */ }
           renderAll();
         }
+      },
+      onRelocateBattery(batteryId, cur) {
+        startBatteryRelocatePick(batteryId, cur?.unitId ?? null);
       },
       side,
       requesterUnitId: unit.id,
@@ -3621,6 +3626,30 @@ export function initMgrsHud() {
         return;
       }
 
+      if (state.pendingAction && state.pendingAction.type === "battery_relocate") {
+        if (!worldPos) return;
+        const { batteryId, unitId: linkedId } = state.pendingAction;
+        const res = displaceFireSupportBattery(state, batteryId, { lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs }, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          const bty = (state.fireSupport?.batteries || []).find((b) => b && b.id === batteryId);
+          const uId = linkedId ?? bty?.sourceUnitId ?? null;
+          const u = uId != null ? (state.units || []).find((x) => x && String(x.id) === String(uId)) : null;
+          if (u) {
+            u.position = { lat: worldPos.lat, lon: worldPos.lon };
+            u.mgrs = worldPos.mgrs;
+          }
+          addLog("огн.подд.", (bty?.nameRu || batteryId) + ": новая позиция " + worldPos.mgrs + (res.onlyMarch ? " (марш " + res.lostMinutes + " мин, остаётся свёрнутой)." : " (готовность — ход " + res.readyTurn + ")."));
+          showFlash(res.onlyMarch ? ("Позиция задана (марш " + res.lostMinutes + " мин, разверните)") : ("Смена позиции: готовность ход " + res.readyTurn));
+          try { persistHistory(); } catch {}
+        } else {
+          showFlash(res?.reason || "Не удалось сменить позицию батареи");
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
+        return;
+      }
+
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
         const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         const enemyHit = hitUnits.find((h) => h.unit && !checkControllable(h.unit));
@@ -3993,6 +4022,15 @@ export function initMgrsHud() {
     }
   }
 
+  function startBatteryRelocatePick(batteryId, unitId = null) {
+    if (!batteryId) return { ok: false, reason: "Не указана батарея" };
+    if (typeof closeFireMissionSheet === "function") closeFireMissionSheet();
+    if (radial && radial.isOpen()) radial.close();
+    state.pendingAction = { type: "battery_relocate", batteryId, unitId };
+    setPrompt("Коснитесь карты — новая огневая позиция батареи");
+    return { ok: true, picking: true, batteryId };
+  }
+
   function combatStatusDeps() {
     return {
       getState: () => state,
@@ -4025,6 +4063,20 @@ export function initMgrsHud() {
           showFlash(res.already ? "Батарея уже развёрнута" : ("Разворачивание батареи (" + res.durationMin + " мин)"));
           try { persistHistory(); } catch {}
           renderAll();
+        }
+        return res;
+      },
+      onRelocateBattery: (st, batteryId, unitId) => startBatteryRelocatePick(batteryId, unitId),
+      setUnitMountState: (st, unitId, mode) => {
+        const unit = (state.units || []).find((u) => u && u.id === unitId);
+        if (!unit || !checkControllable(unit)) return { ok: false, reasonRu: "Подразделение недоступно" };
+        const res = setUnitMountState(st, unitId, mode);
+        if (res && res.ok) {
+          showFlash((unit.shortName || unit.name || unit.id) + ": " + res.statusRu);
+          try { persistHistory(); } catch {}
+          renderAll();
+        } else {
+          showFlash(res?.reasonRu || "Не удалось изменить статус погрузки");
         }
         return res;
       },

@@ -303,7 +303,28 @@ test("Карточка батареи/взвода показывает авто
   assert(expanded.includes("Автосмена: ВКЛ (4/4 мин)"), "кнопка автосмены с временами");
   assert(expanded.includes("Свернуть (4 мин)"), "кнопка свернуть");
   assert(expanded.includes("Развернуть (4 мин)"), "кнопка развернуть");
+  assert(expanded.includes('data-battery-action="relocateBattery"'), "кнопка смены позиции батареи");
   assert(/data-battery-action="stowBattery"[^>]*disabled/.test(expanded), "свёрнутую нельзя свернуть повторно");
+});
+
+test("Погрузка/выгрузка юнита: кнопки По машинам и Спешиться", () => {
+  const mHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    mountControl: { hasVehicle: true, dismounted: false, status: "mounted", statusRu: "По машинам", canMount: true, canDismount: true },
+  })), "expanded");
+  assert(mHtml.includes('data-mount-status="mounted"'), "статус в машине");
+  assert(mHtml.includes("По машинам"), "текст статуса");
+  assert(mHtml.includes('data-mount-action="dismount"') && mHtml.includes("Спешиться"), "кнопка спешиться");
+
+  const dHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    mountControl: { hasVehicle: true, dismounted: true, status: "dismounted", statusRu: "Спешились", canMount: true, canDismount: true },
+  })), "compact");
+  assert(dHtml.includes('data-mount-status="dismounted"'), "статус спешены");
+  assert(dHtml.includes('data-mount-action="mount"') && dHtml.includes("По машинам"), "кнопка по машинам");
+
+  const disHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    mountControl: { hasVehicle: true, dismounted: true, status: "dismounted", statusRu: "Спешились", canMount: false, canDismount: true },
+  })), "expanded");
+  assert(/data-mount-action="mount"[^>]*disabled/.test(disHtml), "в выведенную машину посадка недоступна");
 });
 
 test("Марш: подсказка маршрута показывает выбранную реакцию", () => {

@@ -46,6 +46,25 @@ export const BATTERY_POSTURE_RU = Object.freeze({
   deploying: "Разворачивается",
 });
 
+export const MOUNT_STATUS_RU = Object.freeze({
+  mounted: "По машинам",
+  dismounted: "Спешились",
+});
+
+function normalizeMountControl(mc) {
+  if (!mc || typeof mc !== "object" || mc.hasVehicle !== true) return null;
+  const dismounted = mc.dismounted === true || mc.status === "dismounted";
+  const status = dismounted ? "dismounted" : "mounted";
+  return {
+    hasVehicle: true,
+    dismounted,
+    status,
+    statusRu: str(mc.statusRu) || MOUNT_STATUS_RU[status],
+    canMount: mc.canMount !== false,
+    canDismount: mc.canDismount !== false,
+  };
+}
+
 function normalizeBatteryControl(bc) {
   if (!bc || typeof bc !== "object" || !bc.batteryId) return null;
   const posture = BATTERY_POSTURE_RU[bc.posture] ? bc.posture : "deployed";
@@ -113,6 +132,7 @@ export function buildUnitCombatStatusModel(status) {
       : null,
     vehicleComponents: normalizeVehicleComponents(status.vehicleComponents),
     batteryControl: normalizeBatteryControl(status.batteryControl),
+    mountControl: normalizeMountControl(status.mountControl),
   };
 }
 
@@ -224,7 +244,22 @@ export function renderUnitCombatStatusHtml(model, view = "expanded") {
       + "Свернуть (" + bc.displaceMin + " мин)</button>"
       + '<button type="button" class="chu-btn" data-battery-action="deployBattery" data-battery-id="' + escapeHtml(bc.batteryId) + '"' + (deployDisabled ? " disabled" : "") + ' style="min-height:36px">'
       + "Развернуть (" + bc.emplaceMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-battery-action="relocateBattery" data-battery-id="' + escapeHtml(bc.batteryId) + '" style="min-height:36px">Сменить позицию</button>'
       + "</div></div>");
+  }
+  if (m.mountControl) {
+    const mc = m.mountControl;
+    const nextAction = mc.dismounted ? "mount" : "dismount";
+    const btnLabel = mc.dismounted ? "По машинам" : "Спешиться";
+    const btnDisabled = nextAction === "mount" ? !mc.canMount : !mc.canDismount;
+    p.push('<div class="chu-mount-control' + (compact ? " chu-mount-control-compact" : "") + '" data-mount-status="' + escapeHtml(mc.status) + '"'
+      + (m.unitId != null ? ' data-mount-unit="' + escapeHtml(m.unitId) + '"' : "")
+      + ' style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">'
+      + '<span class="chu-status-line">Погрузка: <b>' + escapeHtml(mc.statusRu) + "</b></span>"
+      + '<button type="button" class="chu-btn" data-mount-action="' + nextAction + '"'
+      + (m.unitId != null ? ' data-mount-unit="' + escapeHtml(m.unitId) + '"' : "")
+      + (btnDisabled ? " disabled" : "")
+      + ' style="min-height:36px">' + escapeHtml(btnLabel) + "</button></div>");
   }
   p.push(renderMarchReactionHtml(m, compact));
   p.push("</div>");
@@ -306,6 +341,8 @@ export function mountUnitCombatStatus(container, deps = {}, options = {}) {
         result = deps.stowBattery(stateOf(), batteryId);
       } else if (action === "deployBattery" && typeof deps.deployBattery === "function") {
         result = deps.deployBattery(stateOf(), batteryId);
+      } else if (action === "relocateBattery" && typeof deps.onRelocateBattery === "function") {
+        result = deps.onRelocateBattery(stateOf(), batteryId, unitId);
       }
     } catch (err) {
       result = { ok: false, error: String(err && err.message || err) };
@@ -313,12 +350,35 @@ export function mountUnitCombatStatus(container, deps = {}, options = {}) {
     update(unitId);
     if (typeof options.onChange === "function") options.onChange(result, action, unitId);
   };
+  const onMountClick = (event) => {
+    const btn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-mount-action]") : null;
+    if (!btn || (typeof container.contains === "function" && !container.contains(btn))) return;
+    const mode = btn.getAttribute("data-mount-action");
+    const targetUnitId = btn.getAttribute("data-mount-unit") || unitId;
+    if ((mode !== "mount" && mode !== "dismount") || !targetUnitId || typeof deps.setUnitMountState !== "function") return;
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    let result = null;
+    try {
+      result = deps.setUnitMountState(stateOf(), targetUnitId, mode);
+    } catch (err) {
+      result = { ok: false, error: String(err && err.message || err) };
+    }
+    update(unitId);
+    if (typeof options.onChange === "function") options.onChange(result, mode, targetUnitId);
+  };
   container.addEventListener?.("click", onBatteryClick);
+  container.addEventListener?.("click", onMountClick);
   update(unitId);
   return {
     update,
     getModel: () => model,
-    unmount() { unbind(); container.removeEventListener?.("click", onBatteryClick); container.innerHTML = ""; },
+    unmount() {
+      unbind();
+      container.removeEventListener?.("click", onBatteryClick);
+      container.removeEventListener?.("click", onMountClick);
+      container.innerHTML = "";
+    },
   };
 }
 

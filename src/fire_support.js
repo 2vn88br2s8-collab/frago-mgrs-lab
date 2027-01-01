@@ -1767,9 +1767,14 @@ export function requestBatteryDisplacement(state, batteryId, newPosition = null,
   if (!b) return { ok: false, reason: "Батарея не найдена: " + batteryId };
   if (opts.side && b.side !== opts.side) return { ok: false, reason: "Батарея " + batteryId + " принадлежит другой стороне." };
   const turn = isNum(opts.turn) ? opts.turn : fs.turn;
+  const posture = getBatteryPostureState(b, turn);
   const ap = assetThroughputParams(b.assetId) ?? {};
   const dm = ap.displacementMin ?? {};
-  const totalMin = (dm.displace ?? 0) + (dm.march ?? 0) + (dm.emplace ?? 0);
+  // Если батарея уже свёрнута вручную, учитываем только марш и оставляем её свёрнутой до ручного разворачивания.
+  const onlyMarch = posture === "stowed";
+  const totalMin = onlyMarch
+    ? (dm.march ?? 0)
+    : ((dm.displace ?? 0) + (dm.march ?? 0) + (dm.emplace ?? 0));
   const turnMin = turnMinutesOf(fs, { ...opts, state: fs });
   const fullTurns = Math.floor(totalMin / turnMin);
   const rest = totalMin - fullTurns * turnMin;
@@ -1779,14 +1784,19 @@ export function requestBatteryDisplacement(state, batteryId, newPosition = null,
   if (!res.ok) return res;
   b.displacement = {
     startedTurn: turn,
-    untilTurn: Math.max(untilTurn, turn + 1),
+    untilTurn: Math.max(untilTurn, turn + (totalMin > 0 ? 1 : 0)),
     minutesInReadyTurn: rest > 0 ? r1(rest) : 0,
     totalMin: r1(totalMin),
     from,
     target: b.position ? clone(b.position) : null,
+    keepStowed: onlyMarch,
   };
-  log(fs, turn, "battery_displacement_started", "ОВгП: " + b.nameRu + " (" + b.id + ") меняет огневую позицию, готовность к огню — ход " + b.displacement.untilTurn + ".", { batteryId });
-  return { ok: true, batteryId, readyTurn: b.displacement.untilTurn, lostMinutes: r1(totalMin), battery: clone(b) };
+  if (onlyMarch) b.posture = "stowed";
+  log(fs, turn, "battery_displacement_started",
+    "ОВгП: " + b.nameRu + " (" + b.id + ") меняет огневую позицию"
+      + (onlyMarch ? " (марш " + r1(totalMin) + " мин, останется свёрнутой до разворачивания)." : ", готовность к огню — ход " + b.displacement.untilTurn + "."),
+    { batteryId, onlyMarch });
+  return { ok: true, batteryId, readyTurn: b.displacement.untilTurn, lostMinutes: r1(totalMin), posture: b.posture || "deployed", onlyMarch, battery: clone(b) };
 }
 
 /**
