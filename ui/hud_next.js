@@ -345,7 +345,23 @@ export function mountHudNext(app) {
   render();
   const refresh = () => {
     if (root.hidden || document.activeElement?.matches?.("[data-hn-filter]")) return;
+    const focused = document.activeElement;
+    let focusDescriptor = null;
+    if (contentEl.contains(focused)) {
+      for (const attr of ["data-hn", "data-hn-tab", "data-hn-unit"]) {
+        if (!focused.hasAttribute(attr)) continue;
+        const value = focused.getAttribute(attr);
+        const peers = [...contentEl.querySelectorAll(`[${attr}]`)].filter((el) => el.getAttribute(attr) === value);
+        focusDescriptor = { attr, value, index: Math.max(0, peers.indexOf(focused)) };
+        break;
+      }
+    }
     render();
+    if (focusDescriptor) {
+      const peers = [...contentEl.querySelectorAll(`[${focusDescriptor.attr}]`)]
+        .filter((el) => el.getAttribute(focusDescriptor.attr) === focusDescriptor.value);
+      peers[focusDescriptor.index]?.focus({ preventScroll: true });
+    }
   };
   const timer = window.setInterval(refresh, 1800);
   return {
