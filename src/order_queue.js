@@ -6,6 +6,7 @@
 // (в т.ч. через save_history.js). Чистый детерминированный ES-модуль без DOM.
 
 import { canReceiveNewOrder } from "./comms_ew.js";
+import { ROUTE_MODES, ROUTE_MODE_IDS, normalizeRouteMode } from "./mgrs_pathfinding.js";
 
 export const ORDER_QUEUE_VERSION = "1.0.0";
 export const ORDER_QUEUE_SCHEMA = "frago-mgrs-order-queue-v1";
@@ -107,26 +108,51 @@ function findUnit(opts, unitId) {
   return { id: unitId };
 }
 
-export const PLAYER_ROUTE_MODES = Object.freeze(["fastest", "roads", "cross_country", "manual"]);
-const PLAYER_LEG_MODES = ["fastest", "roads", "cross_country", "straight"];
-
 function showValue(v) {
   if (typeof v === "string") return v;
   try { return String(JSON.stringify(v)); } catch { return String(v); }
 }
 
+// normalizeRouteMode возвращает режим по умолчанию для неизвестного значения.
+// Псевдонимы берутся из самой экспортированной функции и из описаний режимов, чтобы отклонять неизвестные значения.
+const NORMALIZER_ALIASES = new Set(
+  [...String(normalizeRouteMode).matchAll(/===\s*(["'])(.*?)\1/g)].map((m) => m[2].toLowerCase()),
+);
+
+function canonicalRouteMode(value) {
+  if (typeof value !== "string") return null;
+  const k = value.trim().toLowerCase();
+  if (!k) return null;
+  const normalized = normalizeRouteMode(value);
+  if (!ROUTE_MODE_IDS.includes(normalized)) return null;
+  if (ROUTE_MODE_IDS.includes(k) || NORMALIZER_ALIASES.has(k)) return normalized;
+  const knownLabel = Object.values(ROUTE_MODES).some((m) =>
+    [m.label, m.labelUk].some((l) => typeof l === "string" && l.toLowerCase() === k));
+  if (knownLabel) return normalized;
+  return normalized !== normalizeRouteMode(null) ? normalized : null;
+}
+
+/** Участок ручного маршрута: любой режим маршрута либо прямой участок "straight", который поддерживает планировщик. */
+export function canonicalLegMode(value) {
+  if (typeof value !== "string") return null;
+  if (value.toLowerCase() === "straight") return "straight";
+  return canonicalRouteMode(value);
+}
+
 /** Параметры выбора маршрута игроком. Без routeMode ничего не добавляется. */
 export function readRouteModeOptions(src) {
   if (!src || typeof src !== "object" || src.routeMode === undefined) return { ok: true, options: null };
-  if (typeof src.routeMode !== "string" || !PLAYER_ROUTE_MODES.includes(src.routeMode)) {
-    return { ok: false, code: "INVALID_ROUTE_MODE", reason: "Неизвестный режим маршрута: " + showValue(src.routeMode) + ". Допустимо: " + PLAYER_ROUTE_MODES.join(", ") + "." };
+  const routeMode = canonicalRouteMode(src.routeMode);
+  if (!routeMode) {
+    return { ok: false, code: "INVALID_ROUTE_MODE", reason: "Неизвестный режим маршрута: " + showValue(src.routeMode) + ". Допустимо: " + ROUTE_MODE_IDS.join(", ") + "." };
   }
-  const options = { routeMode: src.routeMode };
+  const options = { routeMode };
   if (src.legMode !== undefined) {
-    if (typeof src.legMode !== "string" || !PLAYER_LEG_MODES.includes(src.legMode)) {
-      return { ok: false, code: "INVALID_LEG_MODE", reason: "Неизвестный режим участка маршрута: " + showValue(src.legMode) + ". Допустимо: " + PLAYER_LEG_MODES.join(", ") + "." };
+    const legMode = canonicalLegMode(src.legMode);
+    if (!legMode) {
+      return { ok: false, code: "INVALID_LEG_MODE", reason: "Неизвестный режим участка маршрута: " + showValue(src.legMode) + ". Допустимо: " + [...ROUTE_MODE_IDS, "straight"].join(", ") + "." };
     }
-    options.legMode = src.legMode;
+    options.legMode = legMode;
   }
   if (src.straightLegs !== undefined) {
     if (typeof src.straightLegs !== "boolean") {
@@ -167,6 +193,14 @@ export function enqueueOrder(queue, order = {}, opts = {}) {
       const reason = unitName(unit, unitId) + ": приказ «" + label + "» отклонён — " + routeCheck.reason;
       logEntries.push({ turn, unitId, side: unit?.side ?? order.side ?? null, category: "очередь приказов", text: reason, details: { code: routeCheck.code } });
       return { ok: false, blocked: false, code: routeCheck.code, reason, entry: null, logEntries };
+    }
+    Object.assign(payload, routeCheck.options);
+    if (routeCheck.options.routeMode === "manual" && Array.isArray(payload.waypoints)) {
+      payload.waypoints = payload.waypoints.map((w) => {
+        if (!w || typeof w !== "object" || !Object.hasOwn(w, "mode")) return w;
+        const mode = canonicalLegMode(w.mode);
+        return mode ? { ...w, mode } : w;
+      });
     }
   }
 

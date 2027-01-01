@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as TE from "../src/turn_engine.js";
-import { enqueueOrder, serializeOrderQueue, deserializeOrderQueue } from "../src/order_queue.js";
+import { enqueueOrder, serializeOrderQueue, deserializeOrderQueue, readRouteModeOptions } from "../src/order_queue.js";
+import { ROUTE_MODE_IDS, normalizeRouteMode } from "../src/mgrs_pathfinding.js";
 import { restoreBaseStateRefs } from "../src/save_compact.js";
 import { applyAiOrders } from "../src/ai_commander.js";
 import { generatePlatoon } from "../src/soldier_model.js";
@@ -50,7 +51,7 @@ function modeFields(obj) {
 }
 
 test("setUnitRoute plans each player route mode with the requested planner mode", () => {
-  const expected = { fastest: "fastest", roads: "roads_only", cross_country: "cross_country", manual: "manual" };
+  const expected = { fastest: "fastest", roads_only: "roads_only", cross_country: "cross_country", manual: "manual" };
   for (const [routeMode, planned] of Object.entries(expected)) {
     const st = game();
     const res = TE.setUnitRoute(st, "z1", [END], { routeMode });
@@ -86,7 +87,7 @@ test("invalid route options are refused and logged without changing the route", 
   const st = game();
   assert.equal(TE.setUnitRoute(st, "z1", [END], { routeMode: "fastest" }).ok, true);
   const before = JSON.stringify(st.units[0].route);
-  for (const bad of ["teleport", "roads_only", "", null, 3, ["roads"]]) {
+  for (const bad of ["teleport", "roadside", "", null, 3, ["roads_only"], "straight", "constructor", "__proto__"]) {
     const res = TE.setUnitRoute(st, "z1", [MID], { routeMode: bad });
     assert.equal(res.ok, false);
     assert.equal(res.code, "INVALID_ROUTE_MODE");
@@ -219,4 +220,45 @@ test("AI units do not receive player route modes", () => {
   assert.ok(st.units[1].route, "AI unit executed the default movement");
   assert.equal(Object.hasOwn(st.units[1].route, "routeMode"), false);
   assert.equal(Object.hasOwn(st.units[1].order, "routeMode"), false);
+});
+
+test("canonical route and leg modes and planner aliases are stored as canonical ids", () => {
+  for (const id of ROUTE_MODE_IDS) {
+    const st = game();
+    const q = enqueueOrder(st.orderQueue, {
+      unitId: "z1", planned: true,
+      order: { type: "move", waypoints: [END], routeMode: id, legMode: id },
+    }, { state: st });
+    assert.equal(q.ok, true, id + ": " + q.reason);
+    assert.equal(q.entry.order.routeMode, id);
+    assert.equal(q.entry.order.legMode, id);
+  }
+  for (const alias of ["roads", "road_only", "offroad", "off_road", "waypoints", "fast", "Быстрейший"]) {
+    const st = game();
+    const canonical = normalizeRouteMode(alias);
+    const q = enqueueOrder(st.orderQueue, {
+      unitId: "z1", planned: true,
+      order: { type: "move", waypoints: [{ ...MID, mode: "offroad" }, END], routeMode: alias, legMode: alias },
+    }, { state: st });
+    assert.equal(q.ok, true, alias + ": " + q.reason);
+    assert.equal(q.entry.order.routeMode, canonical);
+    assert.equal(q.entry.order.legMode, canonical);
+
+    const c = TE.enqueueChainedOrder(st, "z1", { type: "move", waypoints: [END], routeMode: alias });
+    assert.equal(c.ok, true, c.reason);
+    assert.equal(c.entry.order.routeMode, canonical);
+
+    const direct = TE.setUnitRoute(st, "z1", [END], { routeMode: alias, legMode: alias });
+    assert.equal(direct.ok, true, alias + ": " + direct.error);
+    assert.equal(st.units[0].order.routeMode, canonical);
+    assert.equal(st.units[0].route.legMode, canonical);
+  }
+  assert.equal(readRouteModeOptions({ routeMode: "manual", legMode: "STRAIGHT" }).options.legMode, "straight");
+
+  const st = game();
+  const q = enqueueOrder(st.orderQueue, {
+    unitId: "z1", planned: true,
+    order: { type: "move", waypoints: [{ ...MID, mode: "offroad" }, END], routeMode: "manual" },
+  }, { state: st });
+  assert.equal(q.entry.order.waypoints[0].mode, "cross_country");
 });

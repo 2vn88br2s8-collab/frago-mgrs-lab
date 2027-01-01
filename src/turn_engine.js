@@ -78,7 +78,7 @@ import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./co
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
 import { submitFireMission, previewFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
 import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from "./ai_commander.js";
-import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders, readRouteModeOptions, clearRouteModeOptions } from "./order_queue.js";
+import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders, readRouteModeOptions, clearRouteModeOptions, canonicalLegMode } from "./order_queue.js";
 import { splitUnit, mergeNumericPool } from "./mission_planner.js";
 import unitSplitParams from "../data/unit_split_params.json" with { type: "json" };
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
@@ -1924,7 +1924,8 @@ function withWaypointLegOptions(rawList, normalized, opts) {
     const out = { ...p };
     if (raw.straight === true) out.straight = true;
     if (raw.straightNext === true) out.straightNext = true;
-    if (typeof raw.mode === "string" && ["fastest", "roads", "cross_country", "straight"].includes(raw.mode)) out.mode = raw.mode;
+    const legMode = canonicalLegMode(raw.mode);
+    if (legMode) out.mode = legMode;
     return out;
   });
 }
