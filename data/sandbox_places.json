@@ -1,0 +1,329 @@
+{
+  "schema": "frago-sandbox-places-v1",
+  "noteRu": "Места и профили районов вынесены из кода: логика не привязана к конкретной местности. Значения сохранены без изменений.",
+  "defaultAoCenterMgrs": "36UUB0129709498",
+  "defaultPersonnelPositionMgrs": "36UUB0129709498",
+  "defaultDepotPositionMgrs": "36UUB0129709498",
+  "terrainCoverageBounds": {
+    "utmZone": 36,
+    "hemisphere": "N",
+    "minE": 297800,
+    "maxE": 311763.5,
+    "minN": 5601071.4,
+    "maxN": 5613800,
+    "minLat": 50.526608,
+    "maxLat": 50.645614,
+    "minLon": 30.147115,
+    "maxLon": 30.337449
+  },
+  "terrainCoverageNoteRu": "Границы встроенного рельефа по умолчанию (прежние контрольные точки рельефа Гостомеля). Используются только как данные покрытия.",
+  "flotPolyline": [
+    {
+      "id": "wp_zhytomyr",
+      "nameRu": "Житомирский участок границы",
+      "regionRu": "Житомирская область (северная граница)",
+      "sectorId": "northern_chernihiv",
+      "lat": 51.45,
+      "lon": 28.55,
+      "terrainType": "forest_marsh"
+    },
+    {
+      "id": "wp_kyiv_north",
+      "nameRu": "Полесский участок границы",
+      "regionRu": "Киевская область (северная граница)",
+      "sectorId": "northern_chernihiv",
+      "lat": 51.35,
+      "lon": 30.05,
+      "terrainType": "forest_marsh"
+    },
+    {
+      "id": "wp_chernihiv",
+      "nameRu": "Черниговский участок границы",
+      "regionRu": "Черниговская область",
+      "sectorId": "northern_chernihiv",
+      "lat": 52.1,
+      "lon": 31.85,
+      "terrainType": "forest_marsh"
+    },
+    {
+      "id": "wp_novhorod",
+      "nameRu": "Новгород-Северский участок",
+      "regionRu": "Черниговская область (восток)",
+      "sectorId": "northern_sumy",
+      "lat": 52,
+      "lon": 33.25,
+      "terrainType": "forest_steppe"
+    },
+    {
+      "id": "wp_sumy",
+      "nameRu": "Сумской участок",
+      "regionRu": "Сумская область",
+      "sectorId": "northern_sumy",
+      "lat": 51.18,
+      "lon": 35.15,
+      "terrainType": "forest_steppe"
+    },
+    {
+      "id": "wp_kharkiv",
+      "nameRu": "Харьковско-Волчанский участок",
+      "regionRu": "Харьковская область (север)",
+      "sectorId": "kharkiv_vovchansk",
+      "lat": 50.29,
+      "lon": 36.94,
+      "terrainType": "urban_river"
+    },
+    {
+      "id": "wp_kupiansk",
+      "nameRu": "Купянский участок",
+      "regionRu": "Харьковская область (восток)",
+      "sectorId": "kupiansk",
+      "lat": 49.71,
+      "lon": 37.68,
+      "terrainType": "river_crossing"
+    },
+    {
+      "id": "wp_lyman",
+      "nameRu": "Лиманско-Кременской участок",
+      "regionRu": "Донецкая / Луганская области (Лиман)",
+      "sectorId": "lyman_kreminna",
+      "lat": 49.03,
+      "lon": 38.12,
+      "terrainType": "pine_forest"
+    },
+    {
+      "id": "wp_chasiv_yar",
+      "nameRu": "Бахмутско-Часовоярский участок",
+      "regionRu": "Донецкая область (Часов Яр — Бахмут)",
+      "sectorId": "chasiv_yar_bakhmut",
+      "lat": 48.59,
+      "lon": 37.85,
+      "terrainType": "urban_heights"
+    },
+    {
+      "id": "wp_pokrovsk",
+      "nameRu": "Покровский участок",
+      "regionRu": "Донецкая область (Покровск)",
+      "sectorId": "pokrovsk",
+      "lat": 48.25,
+      "lon": 37.38,
+      "terrainType": "steppe_industrial"
+    },
+    {
+      "id": "wp_vuhledar",
+      "nameRu": "Угледарско-Кураховский участок",
+      "regionRu": "Донецкая область (Угледар — Курахово)",
+      "sectorId": "vuhledar_kurakhove",
+      "lat": 47.82,
+      "lon": 37.24,
+      "terrainType": "open_steppe"
+    },
+    {
+      "id": "wp_zaporizhzhia",
+      "nameRu": "Запорожско-Ореховский участок",
+      "regionRu": "Запорожская область (Орехов)",
+      "sectorId": "zaporizhzhia_orikhiv",
+      "lat": 47.48,
+      "lon": 35.8,
+      "terrainType": "open_steppe"
+    },
+    {
+      "id": "wp_kakhovka",
+      "nameRu": "Днепровско-Каховский рубеж",
+      "regionRu": "Херсонская область (Днепр)",
+      "sectorId": "kherson_dnipro",
+      "lat": 46.78,
+      "lon": 33.37,
+      "terrainType": "river_delta"
+    },
+    {
+      "id": "wp_kherson",
+      "nameRu": "Херсонский участок",
+      "regionRu": "Херсонская область (Херсон)",
+      "sectorId": "kherson_dnipro",
+      "lat": 46.63,
+      "lon": 32.66,
+      "terrainType": "river_delta"
+    }
+  ],
+  "flotSectors": [
+    {
+      "id": "northern_chernihiv",
+      "nameRu": "Черниговский (северная граница)",
+      "regionRu": "Черниговская область",
+      "descriptionRu": "Лесисто-болотистое Полесье вдоль северной границы: узкие дороги, каналы и ограниченный обзор.",
+      "lat": 52.1,
+      "lon": 31.85,
+      "terrainType": "forest_marsh",
+      "aoWidthM": 6000,
+      "aoDepthM": 5000,
+      "flotBearingDeg": 82
+    },
+    {
+      "id": "northern_sumy",
+      "nameRu": "Сумской (северо-восточный)",
+      "regionRu": "Сумская область",
+      "descriptionRu": "Лесостепные холмы, балки и пограничные сёла с перепадом высот и лесополосами.",
+      "lat": 51.18,
+      "lon": 35.15,
+      "terrainType": "forest_steppe",
+      "aoWidthM": 6000,
+      "aoDepthM": 5000,
+      "flotBearingDeg": 132
+    },
+    {
+      "id": "kharkiv_vovchansk",
+      "nameRu": "Харьковский (Волчанск)",
+      "regionRu": "Харьковская область (север)",
+      "descriptionRu": "Приграничная застройка, пойма реки Волчья, пересечённые овраги и промышленные кварталы.",
+      "lat": 50.29,
+      "lon": 36.94,
+      "terrainType": "urban_river",
+      "aoWidthM": 5500,
+      "aoDepthM": 5000,
+      "flotBearingDeg": 140
+    },
+    {
+      "id": "kupiansk",
+      "nameRu": "Купянский (Оскол)",
+      "regionRu": "Харьковская область (восток)",
+      "descriptionRu": "Рубеж реки Оскол, переправы, меловые склоны и лесополосы на подступах к железнодорожному узлу.",
+      "lat": 49.71,
+      "lon": 37.68,
+      "terrainType": "river_crossing",
+      "aoWidthM": 6000,
+      "aoDepthM": 5500,
+      "flotBearingDeg": 156
+    },
+    {
+      "id": "lyman_kreminna",
+      "nameRu": "Лиманский (Кременской лес)",
+      "regionRu": "Донецкая / Луганская области",
+      "descriptionRu": "Сплошной сосновый лес Серебрянского лесничества и песчаные грунты с ближними огневыми дистанциями.",
+      "lat": 49.03,
+      "lon": 38.12,
+      "terrainType": "pine_forest",
+      "aoWidthM": 5500,
+      "aoDepthM": 5000,
+      "flotBearingDeg": 175
+    },
+    {
+      "id": "chasiv_yar_bakhmut",
+      "nameRu": "Бахмутско-Часовоярский",
+      "regionRu": "Донецкая область (Часов Яр — Бахмут)",
+      "descriptionRu": "Господствующие высоты, канал Северский Донец — Донбасс и разрушенная городская застройка.",
+      "lat": 48.59,
+      "lon": 37.85,
+      "terrainType": "urban_heights",
+      "aoWidthM": 5500,
+      "aoDepthM": 5000,
+      "flotBearingDeg": 205
+    },
+    {
+      "id": "pokrovsk",
+      "nameRu": "Покровский",
+      "regionRu": "Донецкая область (Покровск)",
+      "descriptionRu": "Степные поля, посадки, терриконы и узлы железнодорожных насыпей с широкими секторами огня.",
+      "lat": 48.25,
+      "lon": 37.38,
+      "terrainType": "steppe_industrial",
+      "aoWidthM": 6500,
+      "aoDepthM": 5500,
+      "flotBearingDeg": 215
+    },
+    {
+      "id": "vuhledar_kurakhove",
+      "nameRu": "Угледарско-Кураховский",
+      "regionRu": "Донецкая область (Угледар — Курахово)",
+      "descriptionRu": "Открытая степь с плотными минными полями, балками и капитальными опорными пунктами.",
+      "lat": 47.82,
+      "lon": 37.24,
+      "terrainType": "open_steppe",
+      "aoWidthM": 7000,
+      "aoDepthM": 6000,
+      "flotBearingDeg": 235
+    },
+    {
+      "id": "zaporizhzhia_orikhiv",
+      "nameRu": "Запорожский (Орехов)",
+      "regionRu": "Запорожская область",
+      "descriptionRu": "Открытые чернозёмные поля, прямые лесополосы, эшелонированные траншеи и плотное минирование.",
+      "lat": 47.48,
+      "lon": 35.8,
+      "terrainType": "open_steppe",
+      "aoWidthM": 7000,
+      "aoDepthM": 6000,
+      "flotBearingDeg": 255
+    },
+    {
+      "id": "kherson_dnipro",
+      "nameRu": "Херсонский (рубеж Днепра)",
+      "regionRu": "Херсонская область",
+      "descriptionRu": "Широкая пойма Днепра, острова и плавни; бой за плацдармы, переправы и контрбатарейное господство.",
+      "lat": 46.63,
+      "lon": 32.66,
+      "terrainType": "river_delta",
+      "aoWidthM": 6500,
+      "aoDepthM": 5500,
+      "flotBearingDeg": 248
+    }
+  ],
+  "aoProfiles": {
+    "hostomel_5km": {
+      "titleRu": "Гостомель · Встречный бой за ВПП",
+      "aoLabelRu": "Район операции 5 км вокруг ВПП",
+      "aoPerimeterRationaleRu": "Радиус 5 км вокруг ВПП — зона досягаемости ПЗРК (около 5 км) и 120-мм миномётов (5–7 км). Пока противник держит силы внутри этого периметра, транспортные Ил-76 не могут безопасно сесть и выгрузить основные силы.",
+      "keyTerrain": [
+        {
+          "id": "kt_runway_tower",
+          "nameRu": "Ключевая местность 1: ВПП и КДП",
+          "shape": "circle",
+          "eastM": 0,
+          "northM": 200,
+          "radiusM": 450
+        },
+        {
+          "id": "kt_hangars_apron",
+          "nameRu": "Ключевая местность 2: ангары / перрон «Антонова»",
+          "shape": "circle",
+          "eastM": 550,
+          "northM": -350,
+          "radiusM": 350
+        },
+        {
+          "id": "kt_south_threshold",
+          "nameRu": "Ключевая местность 3: южный подход / торец глиссады",
+          "shape": "rect",
+          "eastMinM": 150,
+          "northMinM": -1300,
+          "eastMaxM": 1100,
+          "northMaxM": -800
+        }
+      ],
+      "keyTerrainDefaults": {
+        "pointsPerTurn": 12,
+        "captureBonus": 30,
+        "stage": "immediate",
+        "stageLabelRu": "Ключевая местность",
+        "holdTurnsRequired": 2
+      },
+      "keyTerrainRuleRu": "РФ достигает полной победы (ВПП очищена для посадки Ил-76) только при полном контроле ВСЕХ зон ключевой местности и отсутствии боеспособных отрядов ЗСУ в любой из них. Пока ЗСУ удерживает или оспаривает боеспособными силами хотя бы часть ключевой местности, полная победа РФ блокируется, а посадка Ил-76 не допускается.",
+      "tasks": {
+        "rf": {
+          "role": "meeting",
+          "taskType": "seize_runway_secure_perimeter",
+          "summaryRu": "Высадиться с вертолётов на площадках у ВПП, захватить ВПП и зачистить/удержать периметр 5 км, чтобы транспортные Ил-76 смогли посадить основные силы."
+        },
+        "zsu": {
+          "role": "meeting",
+          "taskType": "retake_runway_deny_airlift",
+          "summaryRu": "Развернуть контратакующие силы на точках за пределами периметра 5 км, отбить ВПП и не дать Ил-76 доставить основные силы РФ."
+        }
+      },
+      "outcomeCodes": {
+        "fullControl": "hostomel_rf_key_terrain_full_control",
+        "denied": "hostomel_zsu_denies_il76",
+        "incomplete": "hostomel_rf_key_terrain_incomplete"
+      }
+    }
+  }
+}

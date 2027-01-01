@@ -8,6 +8,7 @@
 // Чистый ES-модуль без DOM. Состояние JSON-сериализуемо. Случайность — только src/rng.js.
 
 import PROFILES from "../data/physical_profiles.json" with { type: "json" };
+import PLACES_DATA from "../data/sandbox_places.json" with { type: "json" };
 import { createRng } from "./rng.js";
 import { describePosition, distanceMeters } from "./mgrs.js";
 import { planManeuverRoute } from "./maneuver_modes.js";
@@ -149,7 +150,7 @@ export function addSupplyCarrier(state, spec = {}) {
     maxCargoKg: spec.maxCargoKg ?? t.maxCargoKg,
     armored: t.armored,
     depotId: depot ? depot.id : null,
-    position: worldPos(spec.position ?? depot?.position ?? "36UUB0129709498"),
+    position: worldPos(spec.position ?? depot?.position ?? PLACES_DATA.defaultDepotPositionMgrs),
     fuelLiters: t.fuelTankL > 0 ? (spec.fuelLiters ?? t.fuelTankL) : 0,
     fuelTankL: t.fuelTankL,
     cargo: normalizeStocks({}),

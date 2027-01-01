@@ -17,7 +17,8 @@ import { DeterministicRng, hashSeed } from "./rng.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
 import OVT from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { computeLineOfSight } from "./physical_los.js";
-import { elevationAt, HOSTOMEL_DEM_CONTROL_POINTS, HOSTOMEL_TERRAIN_ZONES } from "./terrain_dem.js";
+import { elevationAt } from "./terrain_dem.js";
+import PLACES_DATA from "../data/sandbox_places.json" with { type: "json" };
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import THEATER_DATA from "../data/theater_regions_soil.json" with { type: "json" };
 
@@ -95,43 +96,8 @@ const DEGENERATE_SEGMENT_M = 10;
 const MITER_LIMIT = 1.35;
 const ARC_STEP_RAD = Math.PI / 8;
 
-function computeDefaultTerrainCoverageBounds() {
-  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-  for (const p of HOSTOMEL_DEM_CONTROL_POINTS) {
-    if (p.eastingM < minE) minE = p.eastingM;
-    if (p.eastingM > maxE) maxE = p.eastingM;
-    if (p.northingM < minN) minN = p.northingM;
-    if (p.northingM > maxN) maxN = p.northingM;
-  }
-  for (const z of HOSTOMEL_TERRAIN_ZONES) {
-    for (const v of z.polygon || []) {
-      const e = v.e ?? v.eastingM;
-      const n = v.n ?? v.northingM;
-      if (Number.isFinite(e) && Number.isFinite(n)) {
-        if (e < minE) minE = e;
-        if (e > maxE) maxE = e;
-        if (n < minN) minN = n;
-        if (n > maxN) maxN = n;
-      }
-    }
-  }
-  const sw = utmToLatLon(36, "N", minE, minN);
-  const ne = utmToLatLon(36, "N", maxE, maxN);
-  return Object.freeze({
-    utmZone: 36,
-    hemisphere: "N",
-    minE: r1(minE),
-    maxE: r1(maxE),
-    minN: r1(minN),
-    maxN: r1(maxN),
-    minLat: r6(sw.lat),
-    maxLat: r6(ne.lat),
-    minLon: r6(sw.lon),
-    maxLon: r6(ne.lon),
-  });
-}
-
-export const DEFAULT_TERRAIN_COVERAGE_BOUNDS = computeDefaultTerrainCoverageBounds();
+// Границы встроенного рельефа по умолчанию хранятся в data/sandbox_places.json (terrainCoverageBounds).
+export const DEFAULT_TERRAIN_COVERAGE_BOUNDS = Object.freeze({ ...PLACES_DATA.terrainCoverageBounds });
 
 /**
  * Разобрать точку оси соприкосновения: MGRS-строку, { lat, lon } или { mgrs }.
@@ -1095,7 +1061,7 @@ function attackerObjectiveCfg() {
 }
 
 function gridOfLatLon(p, refZone) {
-  const u = latLonToUtm(p.lat, p.lon, { forceZone: refZone });
+  const u = latLonToUtm(p.lat, p.lon, { zone: refZone });
   return { e: u.eastingM, n: u.northingM };
 }
 

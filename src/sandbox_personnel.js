@@ -16,7 +16,8 @@ const SYMBOLS = JSON.parse(readFileSync(new URL("../data/nato_weapon_symbols.jso
 
 export const PERSONNEL_FACTION = "zsu";
 export const ENGINE_SIDES = Object.freeze(["zsu", "rf"]);
-const DEFAULT_POSITION = "36UUB0129709498";
+const PLACES_DATA = JSON.parse(readFileSync(new URL("../data/sandbox_places.json", import.meta.url), "utf8"));
+const DEFAULT_POSITION = PLACES_DATA.defaultPersonnelPositionMgrs;
 const SOLDIER_SPACING_M = 3;
 
 // ---------- роли и эшелоны ----------
