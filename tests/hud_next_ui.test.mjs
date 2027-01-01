@@ -14,6 +14,7 @@ const checks = [
   ["route workflow is available through native radial menu", hud.includes('case "open-route": openOrders(); break;') && routePicker.includes("function open(unit, dest, extra = {})")],
   ["native fog-of-war setter", hud.includes("app.setFowEnabled?.(") && app.includes("setFowEnabled,")],
   ["legacy HUD return path", hud.includes('case "legacy":') && hud.includes("hudNextReopen")],
+  ["deferred HQ action is lifecycle-safe", hud.includes("const pendingTimers = new Set()") && hud.includes("schedule(() => openExisting") && hud.includes("for (const id of pendingTimers) window.clearTimeout(id)")],
   ["mobile workspace leaves keyboard navigation while closed", hud.includes("workspace.inert = mobilePanel && !panelOpen") && hud.includes('workspace.setAttribute("aria-hidden"')],
   ["Escape closes mobile workspace and restores focus", hud.includes('ev.key !== "Escape"') && hud.includes(".focus();")],
   ["visible keyboard focus indicator", read("../ui/hud_next.css").includes("button:focus-visible")],
