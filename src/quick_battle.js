@@ -2813,3 +2813,8 @@ export {
   crewSizeFor,
   VEHICLE_RECOVERY_DATA,
 } from "./vehicle_recovery.js";
+
+export {
+  getLogisticsDashboard,
+  LOGISTICS_DASHBOARD_DATA,
+} from "./logistics_dashboard.js";

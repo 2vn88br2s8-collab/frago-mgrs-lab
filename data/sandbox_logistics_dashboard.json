@@ -1,0 +1,26 @@
+{
+  "schema": "frago-sandbox-logistics-dashboard-v1",
+  "threatRadiusM": 500,
+  "threatRadiusTag": "допущение",
+  "threatRadiusNoteRu": "Радиус вокруг плеча маршрута, в котором известный противник или известный огонь считается угрозой плечу. Источник не найден.",
+  "turnDurationMin": 10,
+  "turnDurationTag": "допущение",
+  "turnDurationNoteRu": "Длительность хода, если в состоянии не задана turnDurationMin.",
+  "waterLPerSoldierHour": 0.18,
+  "rationsPerSoldierHour": 0.125,
+  "enduranceRateSource": "src/logistics_economy.js stepInfantryEndurance (базовые коэффициенты, погода обычная, режим удержания)",
+  "waterLPerSoldier": 2,
+  "rationsPerSoldier": 3,
+  "enduranceNormSource": "src/logistics_economy.js createInfantryEndurance",
+  "ammoFullLoadWhenUnrecorded": true,
+  "ammoFullLoadTag": "допущение",
+  "ammoFullLoadNoteRu": "Если текущий БК подразделения не записан, текущий запас принимается равным штатному боекомплекту (combatLoadFor × число единиц оружия).",
+  "ifakPerSoldier": 1,
+  "ifakTag": "допущение",
+  "ifakNoteRu": "Если аптечки бойцов не записаны, медицинский запас считается по одной IFAK на бойца.",
+  "engineeringDefaultSource": "src/engineering.js getEngineeringStock (data/engineering_rules.json stock.defaultSquad)",
+  "engineeringRoles": [
+    "engineer"
+  ],
+  "fuelCapacitySource": "src/logistics_economy.js vehicleFuelCapacity"
+}
