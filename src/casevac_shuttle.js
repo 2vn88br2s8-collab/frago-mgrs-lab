@@ -24,7 +24,7 @@
 
 import { createRng } from "./rng.js";
 import { readFileSync } from "node:fs";
-import { toUtm, utmToLatLon, utmToMgrs, latitudeBand, latLonToUtm } from "./mgrs.js";
+import { toUtm, utmToLatLon, utmToMgrs, latitudeBand, latLonToUtm, resolveHemisphere } from "./mgrs.js";
 import { sampleSoil, resolveGroundState } from "./maneuver_modes.js";
 import { advanceTo, casevac as timelineCasevac, worstSeverity } from "./tccc_timeline.js";
 
@@ -87,15 +87,135 @@ function isLocalXY(p) {
     && typeof p.lat !== "number" && typeof p.mgrs !== "string" && typeof p.eastingM !== "number" && !p.utm;
 }
 
-/** Нормализованная позиция: локальные метры { x, y } либо UTM (MGRS / lat,lon / UTM). */
-export function normalizeShuttlePosition(pos, mgrs = null) {
+export class CasevacHemisphereError extends Error {
+  constructor(point) {
+    let label = String(point);
+    if (point && typeof point === "object") {
+      label = "зона " + String(point.zone ?? "?") + ", E " + String(point.eastingM ?? point.easting ?? "?")
+        + ", N " + String(point.northingM ?? point.northing ?? "?");
+    }
+    super("Не удалось определить полушарие для координат (" + label + "): укажите N или S, широту, MGRS или геопривязку района операции");
+    this.name = "CasevacHemisphereError";
+    this.code = "CASEVAC_HEMISPHERE_UNKNOWN";
+  }
+}
+
+const isHemi = (h) => h === "N" || h === "S";
+const hemiFin = (v) => typeof v === "number" && Number.isFinite(v);
+
+/** Сведения о полушарии, содержащиеся в самой точке. Допустимы только явные "N" и "S". */
+function directHemisphereInfo(o) {
+  if (isHemi(o)) return { hemisphere: o };
+  if (typeof o === "string") return /^\d{1,2}[C-HJ-NP-X]/i.test(o.replace(/\s+/g, "")) ? { mgrs: o } : null;
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  if (isHemi(o.hemisphere)) return { hemisphere: o.hemisphere };
+  if (hemiFin(o.lat)) return { lat: o.lat };
+  if (hemiFin(o.latitude)) return { latitude: o.latitude };
+  if (typeof o.band === "string" && /^[C-HJ-NP-X]$/i.test(o.band)) return { band: o.band };
+  if (typeof o.mgrs === "string") {
+    const m = directHemisphereInfo(o.mgrs);
+    if (m) return m;
+  }
+  if (hemiFin(o.centerLat)) return { centerLat: o.centerLat };
+  if (isHemi(o.utmHemisphere)) return { utmHemisphere: o.utmHemisphere };
+  return null;
+}
+
+function contextHemisphereInfo(c, depth = 0, seen = new Set()) {
+  if (c === null || c === undefined || depth > 6) return null;
+  if (typeof c === "function") return contextHemisphereInfo(c(), depth + 1, seen);
+  const direct = directHemisphereInfo(c);
+  if (direct) return direct;
+  if (typeof c !== "object" || seen.has(c)) return null;
+  seen.add(c);
+  if (Array.isArray(c)) {
+    for (const x of c) {
+      const h = contextHemisphereInfo(x, depth + 1, seen);
+      if (h) return h;
+    }
+    return null;
+  }
+  for (const k of ["utm", "pose", "aoGridFrame", "georef", "aoGeoref", "localOrigin", "aoOrigin", "mapOrigin", "origin",
+    "georeference", "position", "pos", "center", "location", "ao", "scene", "terrain", "terrainRequest"]) {
+    if (c[k] && typeof c[k] === "object") {
+      const h = contextHemisphereInfo(c[k], depth + 1, seen);
+      if (h) return h;
+    }
+  }
+  for (const b of [c.bbox, c.bounds, c]) {
+    if (!b || typeof b !== "object") continue;
+    const south = hemiFin(b.latMin) ? b.latMin : hemiFin(b.minLat) ? b.minLat : hemiFin(b.south) ? b.south : null;
+    const north = hemiFin(b.latMax) ? b.latMax : hemiFin(b.maxLat) ? b.maxLat : hemiFin(b.north) ? b.north : null;
+    if (south !== null || north !== null) return { lat: south !== null && north !== null ? (south + north) / 2 : (south ?? north) };
+  }
+  return null;
+}
+
+/** Полушарие: сама точка → владелец → сетка или геопривязка AO. Без сведений — ошибка. */
+export function resolveCasevacHemisphere(point, context = null) {
+  const sources = [point, context?.outer, context?.mgrs, context?.unit, context?.ao];
+  for (const src of sources) {
+    const info = contextHemisphereInfo(src);
+    if (info) {
+      const h = resolveHemisphere(info);
+      if (isHemi(h)) return h;
+    }
+  }
+  try {
+    const h = resolveHemisphere(null); // активная сетка боя, если задана
+    if (isHemi(h)) return h;
+  } catch { /* ниже — ошибка на русском */ }
+  throw new CasevacHemisphereError(point);
+}
+
+function withShuttleHemisphere(p, context, depth = 0) {
+  if (!p || typeof p !== "object" || depth > 10) return p;
+  const outerContext = () => ({ ...(context ?? {}), outer: [...(context?.outer ?? []), () => directHemisphereInfo(p)] });
+  const u = p.utm;
+  if (u && typeof u === "object") {
+    const inner = withShuttleHemisphere(u, outerContext(), depth + 1);
+    return inner === u ? p : { ...p, utm: inner };
+  }
+  if (p.pose && typeof p.pose === "object") {
+    const inner = withShuttleHemisphere(p.pose, outerContext(), depth + 1);
+    return inner === p.pose ? p : { ...p, pose: inner };
+  }
+  if (typeof p.eastingM === "number" && typeof p.northingM === "number" && p.zone !== undefined) {
+    if (isHemi(p.hemisphere)) return p;
+    return { ...p, hemisphere: resolveCasevacHemisphere(p, context) };
+  }
+  return p;
+}
+
+/** Геопривязка района операции из состояния боя или среды: для определения полушария. */
+export function hemisphereAoContext(state) {
+  if (!state || typeof state !== "object") return null;
+  return {
+    hemisphere: isHemi(state.hemisphere) ? state.hemisphere : null,
+    aoGridFrame: state.aoGridFrame,
+    georef: state.georef ?? state.aoGeoref,
+    localOrigin: state.localOrigin ?? state.aoOrigin ?? state.mapOrigin ?? state.origin,
+    georeference: state.georeference,
+    ao: state.ao,
+    scene: state.scene,
+    terrain: state.terrain && typeof state.terrain === "object" ? state.terrain : null,
+    terrainRequest: state.terrainRequest,
+    bbox: state.bbox,
+    bounds: state.bounds ?? state.aoBounds,
+  };
+}
+
+/** Нормализованная позиция: локальные метры { x, y } либо UTM (MGRS / lat,lon / UTM).
+ * context: { unit, ao } — владелец точки и сетка/геопривязка района операции. */
+export function normalizeShuttlePosition(pos, mgrs = null, context = null) {
   let p = pos;
   if ((p === undefined || p === null) && typeof mgrs === "string") p = mgrs;
   if (p === undefined || p === null) return null;
   if (isLocalXY(p)) return { frame: "local", x: p.x, y: p.y };
   if (typeof p === "object" && p.frame === "local") return { frame: "local", x: p.x, y: p.y };
-  const u = toUtm(p);
-  return { frame: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+  const ctx = typeof mgrs === "string" ? { ...(context ?? {}), mgrs } : context;
+  const u = toUtm(withShuttleHemisphere(p, ctx));
+  return { frame: "utm", zone: u.zone, hemisphere: isHemi(u.hemisphere) ? u.hemisphere : resolveCasevacHemisphere(u, context), eastingM: u.eastingM, northingM: u.northingM };
 }
 
 function xy(n) {
@@ -124,24 +244,27 @@ function pointAlong(a, b, d) {
 
 const isFin = (v) => typeof v === "number" && Number.isFinite(v);
 
-function utmFromAny(o) {
+function utmFromAny(o, contexts = []) {
   if (!o || typeof o !== "object") return null;
   try {
     if (isFin(o.lat) && isFin(o.lon)) {
       const u = latLonToUtm(o.lat, o.lon);
-      return { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+      return { zone: u.zone, hemisphere: isHemi(u.hemisphere) ? u.hemisphere : resolveCasevacHemisphere(u, { unit: o, ao: contexts }), eastingM: u.eastingM, northingM: u.northingM };
     }
     if (typeof o.mgrs === "string") {
       const u = toUtm(o.mgrs);
-      return { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+      return { zone: u.zone, hemisphere: isHemi(u.hemisphere) ? u.hemisphere : resolveCasevacHemisphere(u, { unit: o, ao: contexts }), eastingM: u.eastingM, northingM: u.northingM };
     }
     const src = o.utm && typeof o.utm === "object" ? o.utm : o;
     const e = isFin(src.eastingM) ? src.eastingM : src.easting;
     const n = isFin(src.northingM) ? src.northingM : src.northing;
     if (isFin(e) && isFin(n) && Number.isInteger(Number(src.zone)) && src.zone !== null && src.zone !== undefined) {
-      return { zone: Number(src.zone), hemisphere: String(src.hemisphere ?? "N").toUpperCase() === "S" ? "S" : "N", eastingM: e, northingM: n };
+      return { zone: Number(src.zone), hemisphere: isHemi(src.hemisphere) ? src.hemisphere : resolveCasevacHemisphere(src, { outer: src !== o ? [() => directHemisphereInfo(o)] : [], ao: contexts }), eastingM: e, northingM: n };
     }
-  } catch { /* нет геопривязки */ }
+  } catch (e) {
+    if (e instanceof CasevacHemisphereError) throw e;
+    /* нет геопривязки */
+  }
   return null;
 }
 
@@ -163,7 +286,8 @@ export function resolveAoGeoreference(terrain) {
     }
   }
   for (const c of cands) {
-    const o = utmFromAny(c.origin && typeof c.origin === "object" ? c.origin : c) ?? (typeof c.mgrs === "string" ? utmFromAny(c) : null);
+    const hemiAo = () => [...(c.origin && typeof c.origin === "object" ? [directHemisphereInfo(c)] : []), cands.filter((x) => x !== c), hemisphereAoContext(terrain)];
+    const o = utmFromAny(c.origin && typeof c.origin === "object" ? c.origin : c, [hemiAo]) ?? (typeof c.mgrs === "string" ? utmFromAny(c, [hemiAo]) : null);
     if (!o) continue;
     const ol = c.originLocal && typeof c.originLocal === "object" ? c.originLocal : null;
     const bearing = isFin(c.xAxisBearingDeg) ? c.xAxisBearingDeg : 90;
@@ -312,9 +436,9 @@ function isLitter(sev) { return sev !== "light"; }
 // ------------------------------------------------------------------ создание объектов
 
 /** Стабпункт на карте (MGRS / UTM / lat,lon / локальные метры { x, y }). */
-export function createStabilizationPoint({ id, side = null, name = null, pos = null, mgrs = null, capacity = CASEVAC_SHUTTLE_DEFAULTS.stabCapacity } = {}) {
+export function createStabilizationPoint({ id, side = null, name = null, pos = null, mgrs = null, capacity = CASEVAC_SHUTTLE_DEFAULTS.stabCapacity, hemisphereContext = null } = {}) {
   if (id === undefined || id === null) throw new TypeError("createStabilizationPoint: id required");
-  const n = normalizeShuttlePosition(pos, mgrs);
+  const n = normalizeShuttlePosition(pos, mgrs, hemisphereContext);
   if (!n) throw new TypeError("createStabilizationPoint: pos or mgrs required");
   const d = describeNorm(n);
   return {
@@ -449,9 +573,13 @@ export function requestCasevac(state, { unitId, soldierIds, pickupPos = null, pr
   const events = [];
   const rejected = [];
   const unit = findUnit(state, unitId);
-  let pickup = pickupPos !== null && pickupPos !== undefined ? normalizeShuttlePosition(pickupPos) : null;
+  const hemiContext = { unit, ao: () => [hemisphereAoContext(state), (state.stabPoints || []).filter((sp) => sp && (!sp.side || sp.side === (side ?? unit?.side))).map((sp) => sp.pos)] };
+  let pickup = pickupPos !== null && pickupPos !== undefined ? normalizeShuttlePosition(pickupPos, null, hemiContext) : null;
   if (!pickup && unit) {
-    try { pickup = normalizeShuttlePosition(unit.pos ?? unit.position ?? unit.mgrs ?? null); } catch { pickup = null; }
+    try { pickup = normalizeShuttlePosition(unit.pos ?? unit.position ?? unit.mgrs ?? null, null, hemiContext); } catch (e) {
+      if (e instanceof CasevacHemisphereError) throw e;
+      pickup = null;
+    }
   }
   const reqSide = side ?? unit?.side ?? null;
   const busy = activeSoldierIds(state);
@@ -572,7 +700,13 @@ export function effectiveVehicleSpeedKmh(vehicle, { weather = null, terrain = nu
   } else {
     const samples = [];
     let n = null;
-    try { n = atPos ? normalizeShuttlePosition(atPos) : (vehicle.pos ? normalizeShuttlePosition(vehicle.pos) : null); } catch { n = null; }
+    try {
+      const ctx = { unit: vehicle, ao: () => hemisphereAoContext(terrain) };
+      n = atPos ? normalizeShuttlePosition(atPos, null, ctx) : (vehicle.pos ? normalizeShuttlePosition(vehicle.pos, null, ctx) : null);
+    } catch (e) {
+      if (e instanceof CasevacHemisphereError) throw e;
+      n = null;
+    }
     if (n && n.frame === "utm") {
       const ll = utmToLatLon(n.zone, n.hemisphere, n.eastingM, n.northingM);
       samples.push({ lat: ll.lat, lon: ll.lon });

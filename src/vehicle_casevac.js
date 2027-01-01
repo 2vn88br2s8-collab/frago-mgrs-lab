@@ -29,6 +29,9 @@ import {
   CASEVAC_SHUTTLE_DEFAULTS,
   requestCasevac as shuttleRequestCasevac,
   normalizeShuttlePosition,
+  resolveCasevacHemisphere,
+  hemisphereAoContext,
+  CasevacHemisphereError,
   effectiveVehicleSpeedKmh,
   resolveAoGeoreference,
   localToAoUtm,
@@ -96,7 +99,7 @@ function isLocalXY(p) {
     && typeof p.lat !== "number" && typeof p.mgrs !== "string" && typeof p.eastingM !== "number" && !p.utm;
 }
 
-function normPos(pos, mgrs = null) {
+function normPos(pos, mgrs = null, context = null) {
   let p = pos;
   if ((p === undefined || p === null) && typeof mgrs === "string") p = mgrs;
   if (p === undefined || p === null) return null;
@@ -104,17 +107,20 @@ function normPos(pos, mgrs = null) {
     if (isLocalXY(p)) return { frame: "local", x: p.x, y: p.y };
     if (typeof p === "object" && p.frame === "local" && typeof p.x === "number") return { frame: "local", x: p.x, y: p.y };
     if (typeof p === "object" && p.frame === "utm" && typeof p.eastingM === "number") {
-      return { frame: "utm", zone: p.zone, hemisphere: p.hemisphere ?? "N", eastingM: p.eastingM, northingM: p.northingM };
+      const ctx = typeof mgrs === "string" ? { ...(context ?? {}), mgrs } : context;
+      const hemisphere = p.hemisphere === "N" || p.hemisphere === "S" ? p.hemisphere : resolveCasevacHemisphere(p, ctx);
+      return { frame: "utm", zone: p.zone, hemisphere, eastingM: p.eastingM, northingM: p.northingM };
     }
-    return normalizeShuttlePosition(p, mgrs);
-  } catch {
+    return normalizeShuttlePosition(p, mgrs, context);
+  } catch (e) {
+    if (e instanceof CasevacHemisphereError) throw e;
     return null;
   }
 }
 
-function unitPos(u) {
+function unitPos(u, state = null) {
   if (!u) return null;
-  return normPos(u.position ?? u.pos ?? null, u.mgrs ?? null);
+  return normPos(u.position ?? u.pos ?? null, u.mgrs ?? null, { unit: () => ({ hemisphere: u.hemisphere, mgrs: u.mgrs }), ao: () => hemisphereAoContext(state) });
 }
 
 function xy(n) {
@@ -174,7 +180,8 @@ function sideGeoref(state) {
 /** Позиция в плоской сетке, общей с from: локальные метры либо UTM в зоне from. */
 function toFrameOf(pos, from, state) {
   if (pos === undefined || pos === null || !from) return null;
-  const n = normPos(pos, pos && typeof pos === "object" ? pos.mgrs ?? null : null);
+  const n = normPos(pos, pos && typeof pos === "object" ? pos.mgrs ?? null : null,
+    { ao: () => [hemisphereAoContext(state), from.frame === "utm" ? from : null] });
   if (!n) return null;
   if (n.frame === from.frame) {
     if (n.frame === "local" || (n.zone === from.zone && n.hemisphere === from.hemisphere)) return xy(n);
@@ -279,7 +286,7 @@ function ownSideOfAxis(state, side, from, axisPts) {
 /** Единичный вектор тыла { dx, dy, source } либо null. */
 export function resolveRearDirection(state, side, fromPos) {
   const sd = sideOf(side);
-  const from = normPos(fromPos);
+  const from = normPos(fromPos, null, { ao: () => hemisphereAoContext(state) });
   if (!from || !sd) return null;
   const F = xy(from);
   const known = knownContactPoints(state, sd, from);
@@ -785,7 +792,7 @@ export function collectVehicleCasualties(state, unit, { turnNumber = null, vehic
       vehicleState: vs, collected, dismounted, dead, alreadyCollected: already, events };
   }
   const side = sideOf(unit.side) ?? sideOf(state.playerSide ?? "zsu");
-  const vpos = unitPos(unit);
+  const vpos = unitPos(unit, state);
 
   const crew = crewMembers(unit).filter((s) => s && typeof s === "object");
   const crewSet = new Set(crew);
@@ -958,7 +965,7 @@ function stagePoint(state, vc, rec, stage) {
   if (stage === "company") {
     const unit = findUnit(state, rec.vehicleUnitId) ?? findUnit(state, rec.unitId);
     const co = unit ? companyIdOfUnit(state, unit) : null;
-    let posts = nodes.filter((n) => n.kind === "company_medical_post").map((n) => ({ pos: normPos(n.position), companyId: n.companyId ?? null })).filter((p) => p.pos);
+    let posts = nodes.filter((n) => n.kind === "company_medical_post").map((n) => ({ pos: normPos(n.position, n.mgrs ?? null, { unit: () => ({ hemisphere: n.hemisphere }), ao: () => [hemisphereAoContext(state), from?.frame === "utm" ? from : null] }), companyId: n.companyId ?? null })).filter((p) => p.pos);
     if (co !== null) {
       const own = posts.filter((p) => p.companyId === co);
       if (own.length) posts = own;
@@ -966,11 +973,11 @@ function stagePoint(state, vc, rec, stage) {
     const best = nearest(posts, from);
     if (best) { rec.points.company = clone(best.pos); return rec.points.company; }
   } else {
-    const bn = nodes.filter((n) => n.kind === "battalion_medical").map((n) => ({ pos: normPos(n.position) })).filter((p) => p.pos);
+    const bn = nodes.filter((n) => n.kind === "battalion_medical").map((n) => ({ pos: normPos(n.position, n.mgrs ?? null, { unit: () => ({ hemisphere: n.hemisphere }), ao: () => [hemisphereAoContext(state), from?.frame === "utm" ? from : null] }) })).filter((p) => p.pos);
     const best = nearest(bn, from);
     if (best) { rec.points.battalion = clone(best.pos); return rec.points.battalion; }
     const stabs = (state?.casevac?.stabPoints || []).filter((p) => p && state.casevac.staging?.defaultPlacement !== true && !isNonToeCasevac(p) && (!p.side || sideOf(p.side) === side))
-      .map((p) => ({ pos: normPos(p.pos, p.mgrs ?? null) })).filter((p) => p.pos);
+      .map((p) => ({ pos: normPos(p.pos, p.mgrs ?? null, { unit: () => ({ hemisphere: p.hemisphere }), ao: () => [hemisphereAoContext(state), from?.frame === "utm" ? from : null] }) })).filter((p) => p.pos);
     const bs = nearest(stabs, from);
     if (bs) { rec.points.battalion = clone(bs.pos); return rec.points.battalion; }
   }
@@ -989,7 +996,7 @@ export function setVehicleCasevacPoints(state, side, points = {}) {
   for (const stage of VEHICLE_CASEVAC_STAGES) {
     if (!(stage in (points || {}))) continue;
     if (points[stage] === null) { delete vc.points[sd][stage]; changed.push(stage); continue; }
-    const n = normPos(points[stage]?.pos ?? points[stage], points[stage]?.mgrs ?? null);
+    const n = normPos(points[stage]?.pos ?? points[stage], points[stage]?.mgrs ?? null, { ao: () => hemisphereAoContext(state) });
     if (!n) return { ok: false, reasonRu: "Некорректные координаты пункта «" + STAGE_RU[stage] + "»." };
     vc.points[sd][stage] = n;
     changed.push(stage);
@@ -1039,22 +1046,22 @@ function evacTransports(state, vc, side) {
     if (u && classifyVehicleState(u) !== "operational") continue;
     if (c.lost === true || c.destroyed === true) continue;
     seenUnits.add(c.unitId);
-    out.push(makeTransport(vc, side, String(c.id), c, u));
+    out.push(makeTransport(vc, side, String(c.id), c, u, state));
   }
   for (const u of unitsOf(state)) {
     if (sideOf(u.side) !== side) continue;
     if (!EVAC_ROLES.has(u.detachRole) || u.detached === false) continue;
     if (seenUnits.has(unitIdOf(u))) continue;
     if (classifyVehicleState(u) !== "operational") continue;
-    out.push(makeTransport(vc, side, String(unitIdOf(u)), u, u));
+    out.push(makeTransport(vc, side, String(unitIdOf(u)), u, u, state));
   }
   out.sort((a, b) => String(a.id).localeCompare(String(b.id)));
   return out;
 }
 
-function makeTransport(vc, side, id, src, unit) {
+function makeTransport(vc, side, id, src, unit, state = null) {
   let t = vc.transports[id];
-  const pos = unitPos(unit);
+  const pos = unitPos(unit, state);
   if (!t) {
     t = {
       id,
