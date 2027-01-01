@@ -251,10 +251,16 @@ export function mountHudNext(app) {
     const el = document.querySelector(selector);
     if (el && typeof el.click === "function") el.click();
   }
+  function dismissPanelForMapAction() {
+    if (!window.matchMedia("(max-width: 979px)").matches) return;
+    panelOpen = false;
+    render();
+  }
   function openOrders() {
     const u = selected();
     if (!u) return;
     try { app.openRadialForUnit?.(u.id); } catch { openExisting("#map"); }
+    dismissPanelForMapAction();
   }
   function openUnitCard() {
     const u = selected();
@@ -306,7 +312,7 @@ export function mountHudNext(app) {
         openExisting("#ttHqEdgeTab");
         schedule(() => openExisting('[data-hq-tab="logistics"]'), 100);
         break;
-      case "open-casevac": app.beginCasevacPick?.("stabPoint"); break;
+      case "open-casevac": app.beginCasevacPick?.("stabPoint"); dismissPanelForMapAction(); break;
       case "open-aar": app.openAar?.(); break;
       case "open-log": openExisting('[data-tt="logBtn"]'); break;
       case "fow": app.setFowEnabled?.(state().fowEnabled === false); app.renderAll?.(); render(); break;
