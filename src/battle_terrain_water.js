@@ -2,12 +2,12 @@
 // Чистый ES-модуль без DOM, детерминированный, без Math.random.
 // Онлайн-данные не кэшируются и не сохраняются: в сохранениях хранятся только параметры запроса и контрольная сумма.
 
-import { readFileSync } from "node:fs";
+import WATER_LIMITS_DATA from "../data/water_crossing_limits.json" with { type: "json" };
 import { latLonToUtm, utmToLatLon, toUtm } from "./mgrs.js";
 import { clipRingToBbox, simplifyRing } from "./battle_terrain_areas.js";
 
 export const WATER_LIMITS = Object.freeze(
-  JSON.parse(readFileSync(new URL("../data/water_crossing_limits.json", import.meta.url), "utf8")),
+  WATER_LIMITS_DATA,
 );
 
 export const WATER_SIMPLIFY_M = 15;

@@ -13,7 +13,52 @@ function deepFreeze(o) {
 }
 
 /** Все зарегистрированные локальные наборы. Добавление нового района = новый JSON + строка здесь. */
-export const LOCAL_TERRAIN_DATASETS = deepFreeze([HOSTOMEL_LOCAL]);
+import { mgrsToLatLon, utmToLatLon } from "./mgrs.js";
+
+/** Запас вокруг геометрии набора, м: локальная модель рельефа экстраполирует за опорные точки. */
+export const LOCAL_DATASET_COVERAGE_MARGIN_M = 300;
+
+/**
+ * Покрытие набора = объединение всей его геометрии (опорные точки DEM, зоны, опорные точки, поправки рельефа,
+ * scene) в lat/lon плюс LOCAL_DATASET_COVERAGE_MARGIN_M. Введённый вручную extent из файла не используется.
+ */
+export function computeLocalDatasetCoverage(ds, marginM = LOCAL_DATASET_COVERAGE_MARGIN_M) {
+  let latMin = Infinity, latMax = -Infinity, lonMin = Infinity, lonMax = -Infinity;
+  const zone = ds?.grid?.zone;
+  const hemi = ds?.grid?.hemisphere ?? "N";
+  const add = (lat, lon) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    latMin = Math.min(latMin, lat); latMax = Math.max(latMax, lat);
+    lonMin = Math.min(lonMin, lon); lonMax = Math.max(lonMax, lon);
+  };
+  const walk = (o) => {
+    if (Array.isArray(o)) { o.forEach(walk); return; }
+    if (!o || typeof o !== "object") return;
+    if (typeof o.lat === "number" && typeof o.lon === "number") add(o.lat, o.lon);
+    else if (typeof o.mgrs === "string") { try { const l = mgrsToLatLon(o.mgrs); add(l.lat, l.lon); } catch { /* не MGRS */ } }
+    else if (typeof o.e === "number" && typeof o.n === "number" && Number.isInteger(zone)) {
+      const l = utmToLatLon(zone, hemi, o.e, o.n); add(l.lat, l.lon);
+    } else if (typeof o.eastingM === "number" && typeof o.northingM === "number" && Number.isInteger(o.zone ?? zone)) {
+      const l = utmToLatLon(o.zone ?? zone, o.hemisphere ?? hemi, o.eastingM, o.northingM); add(l.lat, l.lon);
+    }
+    for (const v of Object.values(o)) walk(v);
+  };
+  for (const k of ["controlPoints", "zones", "referencePoints", "elevationFeatures", "scene", "buildings"]) walk(ds?.[k]);
+  if (!Number.isFinite(latMin)) {
+    const e = normalizeLatLonBbox(ds?.extent);
+    if (!e) throw new RangeError("computeLocalDatasetCoverage: у набора нет геометрии");
+    return e;
+  }
+  const dLat = marginM / 111320;
+  const dLon = marginM / (111320 * Math.max(0.01, Math.cos(((latMin + latMax) / 2) * Math.PI / 180)));
+  return { latMin: latMin - dLat, latMax: latMax + dLat, lonMin: lonMin - dLon, lonMax: lonMax + dLon };
+}
+
+export const LOCAL_TERRAIN_DATASETS = deepFreeze([HOSTOMEL_LOCAL].map((ds) => ({
+  ...ds,
+  fileExtent: ds.extent,
+  extent: computeLocalDatasetCoverage(ds),
+})));
 
 export function normalizeLatLonBbox(b) {
   if (!b || typeof b !== "object") return null;

@@ -927,18 +927,6 @@ function terrainAoBbox(state) {
   return null;
 }
 
-function terrainDatasetForBbox(bbox) {
-  const found = findLocalDatasetForBbox(bbox);
-  if (found) return found;
-  // Объявленная область встроенного DEM шире extent локального набора данных.
-  const box = ENGINE_AREA_DEFAULTS.builtinDemCoverage;
-  if (box && bbox.latMin <= box.latMax && bbox.latMax >= box.latMin
-      && bbox.lonMin <= box.lonMax && bbox.lonMax >= box.lonMin) {
-    return { id: ENGINE_AREA_DEFAULTS.defaultLocalTerrainDatasetId, bbox: box };
-  }
-  return null;
-}
-
 function flatTerrainEnv(state, bbox) {
   const key = [bbox.latMin, bbox.latMax, bbox.lonMin, bbox.lonMax].join(",");
   const cacheable = Boolean(state && typeof state === "object");
@@ -959,7 +947,7 @@ function getTerrainEnv(state, options = {}) {
   if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return null;
   const bbox = terrainAoBbox(state);
   if (!bbox) return localDatasetTerrainEnv(ENGINE_AREA_DEFAULTS.defaultLocalTerrainDatasetId);
-  const dataset = terrainDatasetForBbox(bbox);
+  const dataset = findLocalDatasetForBbox(bbox);
   if (dataset) {
     return localDatasetTerrainEnv(dataset.id);
   }
@@ -7010,7 +6998,7 @@ export function statusAoFrame(state, fallback) {
   const active = getActiveAoGridFrame();
   const bbox = state ? terrainAoBbox(state) : null;
   if (bbox) {
-    const dataset = terrainDatasetForBbox(bbox);
+    const dataset = findLocalDatasetForBbox(bbox);
     if (!dataset) {
       try { return createAoGridFrame(bbox); } catch { /* сетка района не определена */ }
     } else {

@@ -431,7 +431,7 @@ export function computeLineOfSight(spec = {}) {
     }
   } else if (fastUniform) {
     count = n + 1;
-    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && obsZone === 36 && obsHemi === "N" ? elevFn._evalEN : null;
+    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && elevFn._evalENZone === obsZone && elevFn._evalENHemisphere === obsHemi ? elevFn._evalEN : null;
     for (let i = 0; i < count; i++) {
       const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
       let terr;
@@ -495,7 +495,7 @@ export function computeLineOfSight(spec = {}) {
 
     const extDefault = optics.forest?.extinctionPerM ?? 0.015;
     const forestDensDefault = optics.forest?.defaultDensity ?? 1;
-    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && obsZone === 36 && obsHemi === "N" ? elevFn._evalEN : null;
+    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && elevFn._evalENZone === obsZone && elevFn._evalENHemisphere === obsHemi ? elevFn._evalEN : null;
     const segLen = hasSegs ? segments.length : 0;
     const segStart = segLen ? new Float64Array(segLen) : null;
     const segEnd = segLen ? new Float64Array(segLen) : null;

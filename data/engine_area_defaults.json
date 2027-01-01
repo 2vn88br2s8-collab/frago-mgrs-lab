@@ -94,18 +94,5 @@
       },
       "keyTerrainBlockRole": "defender"
     }
-  },
-  "builtinDemCoverage": {
-    "zone": 36,
-    "hemisphere": "N",
-    "eastingMinM": 297800,
-    "eastingMaxM": 311763.5,
-    "northingMinM": 5601071.37,
-    "northingMaxM": 5613800,
-    "latMin": 50.526608121243406,
-    "latMax": 50.64561357923229,
-    "lonMin": 30.140192969546206,
-    "lonMax": 30.34389514323641,
-    "sourceRu": "Объединение габаритов опорных точек DEM и зон местности встроенного рельефа"
   }
 }

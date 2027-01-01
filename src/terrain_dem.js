@@ -89,21 +89,12 @@ function datasetFrame(ds) {
 const LOCAL_FRAME = datasetFrame(LOCAL_DATASET);
 let ACTIVE_FRAME = null;
 
-// Якорь моста устаревшей сетки (mgrs.js): центр активной сетки AO, иначе центр extent встроенного набора.
+// Якорь моста устаревшей сетки (mgrs.js): только центр активной сетки боя; без неё — null (без места по умолчанию).
 function publishGridAnchor() {
   const f = ACTIVE_FRAME;
-  if (f && Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) {
-    setActiveGridAnchor({ lat: f.centerLat, lon: f.centerLon });
-    return;
-  }
-  const ext = (f ? null : LOCAL_DATASET?.extent) ?? null;
-  if (ext) setActiveGridAnchor({ lat: (ext.latMin + ext.latMax) / 2, lon: (ext.lonMin + ext.lonMax) / 2 });
-  else if (LOCAL_DATASET?.extent && f) {
-    const e = LOCAL_DATASET.extent;
-    setActiveGridAnchor({ lat: (e.latMin + e.latMax) / 2, lon: (e.lonMin + e.lonMax) / 2 });
-  } else setActiveGridAnchor(null);
+  if (f && Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) setActiveGridAnchor({ lat: f.centerLat, lon: f.centerLon });
+  else setActiveGridAnchor(null);
 }
-publishGridAnchor();
 
 /** Задать сетку AO текущего боя (frame из createAoGridFrame, bbox или центр). null — сброс к сетке локального набора. */
 export function setActiveAoGridFrame(frameOrBbox) {
@@ -989,7 +980,7 @@ function buildLocalTerrainEnv(DS, options = {}) {
       return model(g.e, g.n);
     }
     return NaN;
-  }, { _reusePointSafe: true, _evalEN: model });
+  }, { _reusePointSafe: true, _evalEN: model, _evalENZone: ZONE, _evalENHemisphere: HEMI });
 
   const env = {
     contractVersion: TERRAIN_DEM_CONTRACT_VERSION,
@@ -1023,6 +1014,14 @@ function buildLocalTerrainEnv(DS, options = {}) {
   // зоны укрытий для preferCover в src/mgrs_pathfinding.js / planManeuverRoute
   env.coverAreas = [...env.forests, ...env.brush].map((z) => ({ id: z.id, polygon: z.polygon, cover: z.kind === "brush" ? "brush" : "forest" }));
   env.coverZones = env.coverAreas;
+  // Статус рельефа — как у сред боя (battle_terrain_online): локальные данные набора загружены, без плоской замены.
+  env.reliefStatus = {
+    loaded: true,
+    flatFallback: false,
+    baselineM: null,
+    source: "local_dataset:" + (DS?.id ?? "unknown"),
+    labelRu: "рельеф: локальные данные",
+  };
   env.coverLines = env.berms.map((z) => ({ id: z.id, points: z.polygon, radiusM: 8 }));
   // препятствия LOS: здания непрозрачны, лес ослабляет (Beer-Lambert)
   env.obstacles = [

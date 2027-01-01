@@ -96,7 +96,7 @@ import { offsetMeters as offsetAt } from "../src/mgrs.js";
 
 test("AO outside built-in DEM coverage uses flat terrain and reports it", () => {
   const outside = { lat: 52.52, lon: 13.405 };
-  const box = defaults.builtinDemCoverage;
+  const box = listLocalDatasets().find((d) => d.id === defaults.defaultLocalTerrainDatasetId).bbox;
   assert.ok(outside.lat < box.latMin || outside.lat > box.latMax || outside.lon < box.lonMin || outside.lon > box.lonMax);
   const st = battleAt(outside);
   assert.equal(st.terrainStatus, undefined);
@@ -197,7 +197,7 @@ test("status grid frame follows the area for another UTM zone", () => {
 
 import { attachBattleTerrain } from "../src/turn_engine.js";
 import { utmToLatLon, latLonToUtm, distanceMeters } from "../src/mgrs.js";
-import { toAoGrid } from "../src/terrain_dem.js";
+import { toAoGrid, listLocalDatasets } from "../src/terrain_dem.js";
 
 function mapCasevacLocal(terrain, local) {
   const g = terrain.georef;
