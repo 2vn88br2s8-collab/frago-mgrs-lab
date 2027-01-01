@@ -5716,7 +5716,7 @@ function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
   if (!store || typeof store !== "object") return results;
   const log = (u, text, details) => addLog(state, "tccc", { unitId: u?.id ?? null, side: u?.side ?? null, category: "логистика", text, details }, sink);
   const label = (u) => "«" + (u?.name ?? u?.id ?? "?") + "»";
-  const evac = options.logisticsEvacHandler ?? logisticsEvacHandler;
+  const evac = options?.logisticsEvacHandler === null ? null : (options?.logisticsEvacHandler ?? logisticsEvacHandler);
 
   for (const side of Object.keys(store).sort()) {
     const q = store[side];

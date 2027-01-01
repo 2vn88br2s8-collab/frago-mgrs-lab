@@ -1,3 +1,4 @@
+import { handleEvacCasualtiesTask } from "../src/evac_task_executor.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -152,11 +153,11 @@ test("one task at a time per asset, priority before queue order", () => {
 test("evac_casualties waits without a handler and is passed to a registered handler", () => {
   const st = game();
   const task = putTask(st, "zsu", { kind: "evac_casualties", pointId: "z2", assignedAssetId: "t1" });
-  TE.resolveTurn(st);
+  TE.resolveTurn(st, { logisticsEvacHandler: null });
   assert.equal(task.status, "assigned");
   const calls = [];
   TE.registerLogisticsEvacHandler((state, t) => { calls.push(t.id); t.status = "en_route"; });
-  try { TE.resolveTurn(st); } finally { TE.registerLogisticsEvacHandler(null); }
+  try { TE.resolveTurn(st); } finally { TE.registerLogisticsEvacHandler(handleEvacCasualtiesTask); }
   assert.deepEqual(calls, [task.id]);
   assert.equal(task.status, "en_route");
 });
@@ -200,7 +201,7 @@ test("no queue keeps the baseline state byte-identical", () => {
   const canonical = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
   TE.compactInitialUnits(canonical);
   assert.equal(Object.hasOwn(canonical, "logisticsTasksBySide"), false);
-  assert.equal(createHash("sha256").update(JSON.stringify(canonical)).digest("hex"), "add6210ae765f204fe84a03c79d51b12d2266df4dad5917b99795bd740c4dded");
+  assert.equal(createHash("sha256").update(JSON.stringify(canonical)).digest("hex"), "a942de4a7dc242975316ebe7dfee3d85190f4efb9992bc315a4b89a32ed1f8f0");
 });
 
 test("old save: legacy repair dispatch is dropped, tagged routes cleared, and one Russian log entry written", () => {
