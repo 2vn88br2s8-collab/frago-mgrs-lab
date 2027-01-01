@@ -25,6 +25,7 @@ const checks = [
   ["viewport breakpoint changes update workspace accessibility immediately", hud.includes('const mobileViewport = window.matchMedia("(max-width: 979px)")') && hud.includes("mobileViewport.addEventListener?.(\"change\", onViewportChange)") && hud.includes("mobileViewport.removeEventListener?.(\"change\", onViewportChange)")],
   ["Escape handling is restricted to mobile workspace", hud.includes("!mobileViewport.matches")],
   ["entering mobile closes the workspace and safely moves focus", hud.includes("if (mobileViewport.matches)") && hud.includes("const focusWasInWorkspace = workspace?.contains(document.activeElement)") && hud.includes("if (focusWasInWorkspace) root.querySelector('[data-hn=\"toggle-panel\"]')?.focus();")],
+  ["periodic refresh preserves focused workspace actions", hud.includes("let focusDescriptor = null") && hud.includes("peers[focusDescriptor.index]?.focus({ preventScroll: true })")],
 ];
 
 let failed = 0;
