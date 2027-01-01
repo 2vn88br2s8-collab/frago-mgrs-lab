@@ -180,6 +180,7 @@ import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
 import { applySandboxScenarioToState, battleStartIso, battleWeatherSourceForSetup, restoreSandboxBattleDate } from "../src/quick_battle.js";
+import { listBattleReconAssets } from "../src/battle_assets.js";
 import {
   isPoligonState,
   isZsuFactionSide,
@@ -6549,6 +6550,7 @@ export function initMgrsHud() {
         side,
         units: (state.units || []).filter((u) => isPlayerControllable(u, side)).map((u) => ({ id: u.id, name: u.shortName || u.name })),
         uavs: Array.isArray(state.uavs) ? state.uavs.filter((u) => !u.side || u.side === side) : [],
+        reconAssets: listBattleReconAssets(state, side).assets,
       };
     },
     onCoaChange: (coaState, detail) => {

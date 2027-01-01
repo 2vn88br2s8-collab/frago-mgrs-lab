@@ -5,6 +5,7 @@ import * as PF from "../src/sandbox_personnel_factory.js";
 import * as TE from "../src/turn_engine.js";
 import { listBattleFireAssets, listBattleFireAssetChoices, listBattleReconAssets } from "../src/battle_assets.js";
 import { listObserverCandidates } from "../ui/mgrs_coa_istar_ui.js";
+import * as FireUI from "../ui/fire_mission_ui.js";
 import { offsetMeters } from "../src/mgrs.js";
 import fs from "node:fs";
 
@@ -80,7 +81,12 @@ test("средства разведки: только свои расчёты, �
       assert(["available", "busy", "unavailable"].includes(a.status) && cyr(a.reasonRu), "статус и причина");
     }
     assert(res.assets.some((a) => a.kind === "recon_platoon"), "разведывательный взвод");
-    assert(!res.assets.some((a) => /mr1_pl1_sq1/.test(a.id)), "механизированное отделение не средство разведки");
+    assert(!res.dedicated.some((a) => /mr1_pl1_sq1/.test(a.id)), "механизированное отделение не средство разведки");
+    assert(res.groups[0].id === "dedicated_recon" && res.groups[1].id === "observation_post", "разведка первой, наблюдательные посты отдельно");
+    assert(res.groups[1].nameRu === "Наблюдательный пост (любое подразделение)", "название группы наблюдательных постов");
+    assert(JSON.stringify(res.assets.map(a=>a.id)) === JSON.stringify([...res.dedicated, ...res.observationPosts].map(a=>a.id)), "порядок списка");
+    const own = gs.units.filter(u => u.side === side).map(u => String(u.id)).sort();
+    assert(JSON.stringify(res.assets.map(a=>a.id).sort()) === JSON.stringify(own), "все свои подразделения и только они");
   }
   const rzv = gs.units.find((u) => u.id === "zsu_rzv");
   rzv.destroyed = true;
@@ -89,16 +95,41 @@ test("средства разведки: только свои расчёты, �
   assert(lost && lost.status === "unavailable" && /выведено/.test(lost.reasonRu), JSON.stringify(lost));
 });
 
-test("выбор наблюдателя ISTAR не предлагает все свои подразделения", () => {
+test("выбор наблюдателя ISTAR: разведка, затем любые свои подразделения как наблюдательные посты", () => {
   const gs = poligon();
   const side = "zsu";
   const projected = gs.units.filter((u) => u.side === side).map((u) => ({ id: u.id, name: u.shortName || u.name }));
   const c = listObserverCandidates({ units: projected, uavs: [] });
-  assert(c.length > 0 && c.length < projected.length, "список сокращён: " + c.length + "/" + projected.length);
-  assert(!c.some((x) => /mr1_pl1_sq1/.test(x.id)), "отделение не наблюдатель");
+  assert(c.length === projected.length && c[0].groupId === "dedicated_recon", "все свои подразделения, разведка первой");
+  const squad = c.find((x) => /mr1_pl1_sq1/.test(x.id));
+  assert(squad && squad.groupNameRu === "Наблюдательный пост (любое подразделение)", "отделение доступно как наблюдательный пост");
+  const line = gs.units.find((u) => u.id === squad.id);
+  gs.istarUi = { ...(gs.istarUi || {}), zones: [{ id: "z1", observerId: line.id }] };
+  const busy = listBattleReconAssets(gs, side).observationPosts.find((a) => a.id === line.id);
+  assert(busy.status === "busy" && /наблюдение/.test(busy.reasonRu), JSON.stringify(busy));
+  line.destroyed = true;
+  const lost = listBattleReconAssets(gs, side).observationPosts.find((a) => a.id === line.id);
+  assert(lost.status === "unavailable" && /выведено/.test(lost.reasonRu), JSON.stringify(lost));
   const recon = listBattleReconAssets(gs, side).assets;
   const c2 = listObserverCandidates({ reconAssets: recon });
-  assert(c2.length === recon.length, "переданный список средств разведки используется");
+  assert(c2.length === recon.length, "переданный список средств используется");
+  assert(!c2.some((x) => x.id.startsWith("rf_")), "нет противника");
+});
+
+test("заявка ОВгП и зоны огня показывают батареи и их взводы", () => {
+  const gs = poligon();
+  const batteries = listBattleFireAssetChoices(gs, "zsu");
+  const htmls = [
+    FireUI.renderFireMissionPanelHtml(FireUI.buildFireMissionPanelModel({ batteries })),
+    FireUI.renderFireZoneSectionHtml(FireUI.buildFireZoneSectionModel({ batteries })),
+  ];
+  for (const html of htmls) {
+    assert((html.match(/data-battery-group="/g) || []).length === 1, "один заголовок батареи");
+    assert(html.includes("Миномётная батарея № 1"), "русское название батареи");
+    assert((html.match(/Взвод: /g) || []).length === 2, "два взвода под батареей");
+    assert(html.indexOf("data-battery-group=") < html.indexOf("data-fm-battery=") || html.indexOf("data-battery-group=") < html.indexOf("data-fz-battery="), "заголовок перед взводами");
+    assert(html.includes("min-height:44px") && html.includes("max-width:100%"), "мобильная разметка");
+  }
 });
 
 test("панели заявки ОВгП и зон огня берут список из средств боя", () => {

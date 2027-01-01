@@ -9,6 +9,9 @@ import {
   listUnitSoldiers,
 } from "./fire_support.js";
 import { normalizeFireSide } from "./fire_mission_api.js";
+import { HIGHER_FIRE_SALVO_PRESETS, HIGHER_RECON_ASSET_PRESETS } from "./higher_hq_reserves.js";
+
+export const OBSERVATION_POST_GROUP_RU = "Наблюдательный пост (любое подразделение)";
 
 export const BATTLE_ASSETS_CONTRACT_VERSION = "1.0.0";
 
@@ -84,18 +87,79 @@ function batteryParentOf(u) {
   return p.replace(/_(pl|vzv|vzvod|section|sq)\d+$/i, "") || p;
 }
 
+function grantForSide(g, side) {
+  if (!g) return null;
+  if (g === true) return { side: null };
+  if (Array.isArray(g)) return g.length ? { side: null, assets: g } : null;
+  if (typeof g !== "object" || g.granted === false || g.enabled === false) return null;
+  if (g.side === undefined && (g.zsu !== undefined || g.rf !== undefined)) return grantForSide(g[side], side);
+  if (g.side !== undefined && normalizeFireSide(g.side) !== side) return null;
+  return g;
+}
+
 function higherHqGranted(state, side) {
   const grants = [
     state?.higherHqSupport,
     state?.scenario?.higherHqSupport,
+    state?.sideTasks?.[side]?.higherHqSupport,
+    state?.sideProfiles?.[side]?.higherHqSupport,
+    state?.sandboxSetup?.higherHqSupport,
     state?.higherHqState?.granted === true ? state.higherHqState : null,
   ];
-  for (const g of grants) {
-    if (!g) continue;
-    if (g === true) return { side: null };
-    if (typeof g === "object" && (g.side === undefined || normalizeFireSide(g.side) === side)) return g;
+  for (const raw of grants) {
+    const g = grantForSide(raw, side);
+    if (g) return g;
   }
   return null;
+}
+
+/** listGrantedHigherHqAssets(state, side) → только выделенные сценарием средства старшего начальника. */
+export function listGrantedHigherHqAssets(state, side) {
+  const s = normalizeFireSide(side);
+  const g = higherHqGranted(state, s);
+  const result = { side: s, granted: false, fire: [], recon: [] };
+  if (!g) return result;
+  const choose = (value, presets) => {
+    const all = Object.values(presets);
+    if (value === true) return all;
+    if (!Array.isArray(value)) return [];
+    const ids = new Set(value.map((x) => String(x && typeof x === "object" ? (x.id ?? x.assetId) : x)));
+    return all.filter((item) => ids.has(item.id));
+  };
+  const common = g.assets ?? g.assetIds;
+  const fire = g.fire ?? g.fireAssets ?? g.salvoAssets;
+  const recon = g.recon ?? g.reconAssets;
+  const specific = common !== undefined || fire !== undefined || recon !== undefined;
+  const hp = state?.higherHqState;
+  const hq = hp?.higherHq && (hp.side === undefined || normalizeFireSide(hp.side) === s) ? hp.higherHq : null;
+  const make = (item, left) => ({
+    id: item.id, assetId: item.id, nameRu: item.labelRu,
+    labelRu: item.labelRu + (left === 0 ? " — лимит исчерпан" : ""),
+    higherHq: true, available: left !== 0,
+    reasonRu: left === 0 ? "Лимит поддержки старшего начальника исчерпан" : "Выделено старшим начальником",
+  });
+  result.fire = choose(fire ?? common ?? (specific ? [] : true), HIGHER_FIRE_SALVO_PRESETS).map((x) => make(x, hq?.salvosRemaining));
+  result.recon = choose(recon ?? common ?? (specific ? [] : true), HIGHER_RECON_ASSET_PRESETS).map((x) => make(x, hq?.reconRemaining));
+  result.granted = result.fire.length > 0 || result.recon.length > 0;
+  return result;
+}
+
+function batteryGroupName(units, side, parent, def, fallback) {
+  if (!parent) return fallback;
+  const hq = units.find((u) => u && normalizeFireSide(u.side) === side && String(u.structureNodeId ?? "") === parent);
+  if (hq) return hq.name || unitName(hq);
+  const num = /(\d+)$/.exec(parent)?.[1] ?? "";
+  const suffix = num ? " № " + num : "";
+  if (/minbat|mortar/i.test(parent) || def?.kind === "mortar") return "Миномётная батарея" + suffix;
+  if (def?.kind === "artillery") return "Артиллерийская батарея" + suffix;
+  return "Батарея" + suffix;
+}
+
+function sectionInfo(u, fallback) {
+  const id = String(u?.structureNodeId ?? u?.id ?? "");
+  const platoon = /(?:^|_)(?:pl|vzv|vzvod)\d*$/.test(id) || u?.echelon === "platoon" || /взвод/i.test(String(u?.name ?? ""));
+  const name = u ? (u.shortName || u.name || fallback) : fallback;
+  return { sectionId: u ? String(u.id) : null, sectionNameRu: (platoon ? "Взвод: " : "Отделение / секция: ") + name };
 }
 
 /**
@@ -154,8 +218,7 @@ export function listBattleFireAssets(state, side, target = null) {
     }
     const parent = batteryParentOf(src);
     const groupId = parent ? s + "_" + parent : String(b.id);
-    const hqUnit = parent ? units.find((u) => u && normalizeFireSide(u.side) === s && String(u.structureNodeId ?? "") === parent) : null;
-    assets.push({
+      assets.push({
       id: b.id,
       batteryId: b.id,
       unitId: src ? src.id : null,
@@ -163,7 +226,8 @@ export function listBattleFireAssets(state, side, target = null) {
       assetId: b.assetId,
       caliberMm: def.caliberMm ?? null,
       groupId,
-      groupNameRu: hqUnit ? (hqUnit.name || unitName(hqUnit)) : (parent ? "Батарея " + parent : (b.nameRu ?? b.id)),
+      groupNameRu: batteryGroupName(units, s, parent, def, b.nameRu ?? b.id),
+      ...sectionInfo(src, b.nameRu ?? b.id),
       position: b.position ? { ...b.position } : null,
       ammo,
       status,
@@ -195,7 +259,8 @@ export function listBattleFireAssets(state, side, target = null) {
       assetId: null,
       caliberMm: null,
       groupId: parent ? s + "_" + parent : String(u.id),
-      groupNameRu: parent ? "Батарея " + parent : unitName(u),
+      groupNameRu: batteryGroupName(units, s, parent, null, unitName(u)),
+      ...sectionInfo(u, unitName(u)),
       position: u.position ? { ...u.position } : null,
       ammo: null,
       status: "busy",
@@ -221,8 +286,8 @@ export function listBattleFireAssets(state, side, target = null) {
     g.sections.push(a);
   }
 
-  const grant = higherHqGranted(state, s);
-  if (grant) {
+  const higher = listGrantedHigherHqAssets(state, s);
+  if (higher.fire.length) {
     const hq = state?.higherHqState?.higherHq ?? null;
     const left = hq && Number.isFinite(hq.salvosRemaining) ? hq.salvosRemaining : null;
     const section = {
@@ -243,7 +308,7 @@ export function listBattleFireAssets(state, side, target = null) {
     groups.push({ id: "higher_hq", nameRu: "Старший начальник", kind: "higher_hq", higherHq: true, sections: [section] });
     assets.push(section);
   }
-  return { side: s, groups, assets, higherHqGranted: Boolean(grant) };
+  return { side: s, groups, assets, higherHqGranted: higher.granted };
 }
 
 /** Плоский список для панелей «Заявка ОВгП» и зон огня: только реально присутствующие средства. */
@@ -264,7 +329,7 @@ function reconKindOf(u) {
 }
 
 /**
- * listBattleReconAssets(state, side) → { side, assets: [{ id, unitId, nameRu, kind, kindRu, status, statusRu, reasonRu, available }] }
+ * listBattleReconAssets(state, side) → { side, assets, dedicated, observationPosts, groups }
  */
 export function listBattleReconAssets(state, side) {
   const s = normalizeFireSide(side);
@@ -307,6 +372,38 @@ export function listBattleReconAssets(state, side) {
     else if (["transit", "on_station", "returning", "recharging"].includes(st)) { status = "busy"; reasonRu = "Занято: БпЛА выполняет задачу"; }
     assets.push({ id, unitId: null, nameRu: v.name || id, kind: "uav", kindRu: "БпЛА", status, statusRu: RECON_ASSET_STATUS_RU[status], reasonRu, available: status === "available" });
   }
-  assets.sort((a, b) => a.id.localeCompare(b.id));
-  return { side: s, assets };
+  const order = { uav_crew: 0, uav: 0, recon_platoon: 1, observer: 2 };
+  assets.sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || a.id.localeCompare(b.id));
+  const dedicated = assets.map((a) => ({ ...a, groupId: "dedicated_recon", groupNameRu: "Средства разведки" }));
+  const watchers = new Set();
+  for (const z of Array.isArray(state?.istarUi?.zones) ? state.istarUi.zones : []) {
+    if (!z) continue;
+    if (z.observerId !== undefined && z.observerId !== null && z.observerId !== "") watchers.add(String(z.observerId));
+    for (const w of Array.isArray(z.watchers) ? z.watchers : []) {
+      if (w !== undefined && w !== null) watchers.add(String(typeof w === "object" ? w.id : w));
+    }
+  }
+  const observationPosts = [];
+  const added = new Set(dedicated.map((a) => a.id));
+  for (const u of gameUnits(state)) {
+    if (!u || u.id === undefined || u.id === null || normalizeFireSide(u.side) !== s || added.has(String(u.id))) continue;
+    added.add(String(u.id));
+    const wps = Array.isArray(u.route?.waypoints) ? u.route.waypoints : [];
+    let status = "available", reasonRu = "Доступно";
+    if (!unitPresent(u)) { status = "unavailable"; reasonRu = "Недоступно: подразделение выведено из строя"; }
+    else if (u.reconTask || u.istarTaskId || watchers.has(String(u.id))) { status = "busy"; reasonRu = "Занято: ведёт наблюдение или разведку"; }
+    else if (wps.length > (u.route?.waypointsReached ?? 0)) { status = "busy"; reasonRu = "Занято: подразделение совершает манёвр"; }
+    else if (u.fireTargetId !== undefined && u.fireTargetId !== null) { status = "busy"; reasonRu = "Занято: подразделение ведёт огонь"; }
+    observationPosts.push({
+      id: String(u.id), unitId: u.id, nameRu: u.name || unitName(u),
+      kind: "observation_post", kindRu: "Отряд",
+      groupId: "observation_post", groupNameRu: OBSERVATION_POST_GROUP_RU,
+      status, statusRu: RECON_ASSET_STATUS_RU[status], reasonRu, available: status === "available",
+    });
+  }
+  observationPosts.sort((a, b) => a.id.localeCompare(b.id, "ru", { numeric: true }));
+  const groups = [];
+  if (dedicated.length) groups.push({ id: "dedicated_recon", nameRu: "Средства разведки", assets: dedicated });
+  if (observationPosts.length) groups.push({ id: "observation_post", nameRu: OBSERVATION_POST_GROUP_RU, assets: observationPosts });
+  return { side: s, assets: [...dedicated, ...observationPosts], dedicated, observationPosts, groups };
 }

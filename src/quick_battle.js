@@ -2629,6 +2629,7 @@ export function applySandboxScenarioToState(state, scenario, opts = {}) {
   state.scenario = {
     sideTasks: Object.fromEntries(Object.entries(state.sideTasks || {}).map(([side, t]) => [side, { type: t?.type }])),
     attackerObjectivesBySide: coarseObjectives,
+    ...(scenario.higherHqSupport !== undefined ? { higherHqSupport: clone(scenario.higherHqSupport) } : {}),
   };
   state.sandboxVictory = clone(scenario.sandboxVictory);
   state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };

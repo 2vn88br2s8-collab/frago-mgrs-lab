@@ -30,6 +30,22 @@ export function escapeHtml(value) {
 const AMMO_RU = Object.freeze({ he: "ОФ", smoke: "Дым", illum: "Осветительный" });
 const ZONE_STATUS_RU = Object.freeze({ armed: "в готовности", active: "ведёт огонь", completed: "выполнена", cancelled: "отменена" });
 
+const BATTERY_CHILD_STYLE = ' style="box-sizing:border-box;width:calc(100% - 8px);max-width:100%;margin-left:8px;min-height:44px;white-space:normal;overflow-wrap:anywhere"';
+
+function batteryGroupHeader(list, i) {
+  const b = list[i];
+  if (!b.groupId || (i > 0 && list[i - 1].groupId === b.groupId)) return "";
+  return '<div class="chu-label chu-battery-group" data-battery-group="' + escapeHtml(b.groupId) + '" style="max-width:100%;white-space:normal;overflow-wrap:anywhere;margin-top:6px;font-weight:700">' + escapeHtml(b.groupNameRu || b.groupId) + "</div>";
+}
+
+function batteryGroupsMeta(b) {
+  return b.groupId ? { groupId: b.groupId, groupNameRu: b.groupNameRu, sectionNameRu: b.sectionNameRu } : {};
+}
+
+function batterySectionHtml(b) {
+  return b.sectionNameRu ? '<span class="chu-battery-meta">' + escapeHtml(b.sectionNameRu) + "</span>" : "";
+}
+
 function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 
 function segHtml(attr, items) {
@@ -111,6 +127,7 @@ export function buildFireMissionPanelModel(input = {}) {
       unavailable,
       reasonRu,
       selected: id === draft.batteryId,
+      ...batteryGroupsMeta(b),
     };
   });
   const preview = input.preview || null;
@@ -170,9 +187,10 @@ export function renderFireMissionPanelHtml(model) {
   p.push('<h3 class="chu-title">' + escapeHtml(m.title || "Заявка ОВгП") + (m.targetText ? ' <small>' + escapeHtml(m.targetText) + "</small>" : "") + "</h3>");
   p.push('<div class="chu-label">Батарея</div><div class="chu-battery-list" role="radiogroup">');
   if (!m.batteries.length) p.push('<div class="chu-empty">Батарей нет</div>');
-  for (const b of m.batteries) {
-    p.push('<button type="button" class="chu-battery' + (b.selected ? " is-active" : "") + (b.unavailable ? " is-unavailable" : "") + '" role="radio" aria-checked="' + (b.selected ? "true" : "false") + '" data-fm-battery="' + escapeHtml(b.id) + '"' + (b.unavailable ? ' aria-disabled="true"' : "") + ">"
-      + '<span class="chu-battery-name">' + escapeHtml(b.nameRu) + "</span>"
+  for (const [i, b] of m.batteries.entries()) {
+    p.push(batteryGroupHeader(m.batteries, i));
+    p.push('<button type="button" class="chu-battery' + (b.selected ? " is-active" : "") + (b.unavailable ? " is-unavailable" : "") + '" role="radio" aria-checked="' + (b.selected ? "true" : "false") + '" data-fm-battery="' + escapeHtml(b.id) + '"' + (b.unavailable ? ' aria-disabled="true"' : "") + (b.groupId ? BATTERY_CHILD_STYLE : "") + ">"
+      + '<span class="chu-battery-name">' + escapeHtml(b.nameRu) + "</span>" + batterySectionHtml(b)
       + '<span class="chu-battery-meta">' + escapeHtml(b.ammoText) + (b.rangeM !== null ? " · " + b.rangeM + " м" : "")
       + (b.roundsRemainingThisTurn !== null ? " · на ход: " + b.roundsRemainingThisTurn : "") + "</span>"
       + (b.unavailable && b.reasonRu ? '<span class="chu-battery-reason">' + escapeHtml(b.reasonRu) + "</span>" : "")
@@ -440,7 +458,7 @@ export function buildFireZoneSectionModel(input = {}) {
   const batteries = (Array.isArray(input.batteries) ? input.batteries : []).map((b) => {
     const id = b.batteryId ?? b.id;
     const why = b.available === false && b.reasonRu ? " — " + b.reasonRu : "";
-    return { id, labelRu: (b.nameRu || id) + why, active: (draft.batteryIds || []).includes(id) };
+    return { id, labelRu: (b.nameRu || id) + why, active: (draft.batteryIds || []).includes(id), ...batteryGroupsMeta(b) };
   });
   const plan = input.planResult || null;
   const fscm = classifyFscm(plan?.fscm);
@@ -501,8 +519,9 @@ export function renderFireZoneSectionHtml(model) {
   p.push('<div class="chu-label">Интенсивность</div>' + segHtml("data-fz-intensity", m.intensities));
   p.push('<div class="chu-label">Батареи</div><div class="chu-battery-list">');
   if (!m.batteries.length) p.push('<div class="chu-empty">Батарей нет</div>');
-  for (const b of m.batteries) {
-    p.push('<button type="button" class="chu-battery' + (b.active ? " is-active" : "") + '" aria-pressed="' + (b.active ? "true" : "false") + '" data-fz-battery="' + escapeHtml(b.id) + '"><span class="chu-battery-name">' + escapeHtml(b.nameRu ?? b.labelRu) + "</span></button>");
+  for (const [i, b] of m.batteries.entries()) {
+    p.push(batteryGroupHeader(m.batteries, i));
+    p.push('<button type="button" class="chu-battery' + (b.active ? " is-active" : "") + '" aria-pressed="' + (b.active ? "true" : "false") + '" data-fz-battery="' + escapeHtml(b.id) + '"' + (b.groupId ? BATTERY_CHILD_STYLE : "") + '><span class="chu-battery-name">' + escapeHtml(b.nameRu ?? b.labelRu) + "</span>" + batterySectionHtml(b) + "</button>");
   }
   p.push("</div>");
   p.push('<div class="chu-row chu-row-inline"><div class="chu-label">Вершин контура: ' + m.vertexCount + '</div><button type="button" class="chu-btn" data-fz-action="pickGeometry">Указать на карте</button></div>');

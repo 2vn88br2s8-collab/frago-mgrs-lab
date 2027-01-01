@@ -24,9 +24,8 @@ import {
   createHigherHqState,
   commitBattalionReserve,
   requestHigherHqSupport,
-  HIGHER_FIRE_SALVO_PRESETS,
-  HIGHER_RECON_ASSET_PRESETS,
 } from "../src/higher_hq_reserves.js";
+import { listGrantedHigherHqAssets } from "../src/battle_assets.js";
 import { distanceMeters, azimuthDeg, utmToLatLon, latLonToUtm, mgrsToLatLon } from "../src/mgrs.js";
 
 export const TACTICAL_PANELS_CONTRACT_VERSION = "1.0.0";
@@ -444,7 +443,14 @@ export const HQ_REQUEST_STATUS_RU = Object.freeze({
   denied: "отказ",
 });
 
-export function buildReservePanelModel(hqState) {
+function buildHigherHqPresets(hqState, battleState) {
+  const source = battleState || (hqState?.granted === true ? { higherHqState: hqState } : null);
+  const side = battleState?.playerSide || hqState?.side || "zsu";
+  const granted = listGrantedHigherHqAssets(source, side);
+  return { salvoPresets: granted.fire, reconPresets: granted.recon };
+}
+
+export function buildReservePanelModel(hqState, battleState = null) {
   const pool = hqState?.battalionReserves;
   const hq = hqState?.higherHq;
   return {
@@ -474,8 +480,7 @@ export function buildReservePanelModel(hqState) {
       targetMgrs: r.target?.mgrs ?? null,
       reasonRu: r.reasonRu ?? "",
     })),
-    salvoPresets: Object.values(HIGHER_FIRE_SALVO_PRESETS).map((p) => ({ id: p.id, labelRu: p.labelRu })),
-    reconPresets: Object.values(HIGHER_RECON_ASSET_PRESETS).map((p) => ({ id: p.id, labelRu: p.labelRu })),
+    ...buildHigherHqPresets(hqState, battleState),
   };
 }
 
@@ -1353,6 +1358,15 @@ export function mountTacticalPanels(deps) {
 
   function requestHq(type, point, assetId) {
     const hq = ensureHigherHqState(state);
+    const allowed = buildHigherHqPresets(hq, state);
+    const choices = type === "higher_fire_salvo" ? allowed.salvoPresets : allowed.reconPresets;
+    const selected = assetId ? choices.find((p) => p.id === assetId) : choices[0];
+    if (!selected) {
+      const reasonRu = "Сценарий не выделил это средство старшего начальника";
+      showFlash(reasonRu);
+      return { ok: false, reasonCode: "not_granted", reasonRu };
+    }
+    assetId = selected.id;
     const res = requestHigherHqSupport(hq, { type, target: point || defaultTargetPoint(), assetId, turn: state.turn ?? 0 });
     const last = hq.logRu[hq.logRu.length - 1];
     hqLog(last?.messageRu || (res.ok ? "Запрос утверждён" : res.reasonRu));
@@ -1363,7 +1377,7 @@ export function mountTacticalPanels(deps) {
 
   function openReserves() {
     const hq = ensureHigherHqState(state);
-    const m = buildReservePanelModel(hq);
+    const m = buildReservePanelModel(hq, state);
     const body = showModal("reserves", "Штаб · HQ", `
       <div class="tp-res" data-tp="reserves">
         <div class="tp-section-title">Резерв батальона <small>связь КП батальона: ${m.battalionCommsOk ? "есть" : "нет"}</small></div>
@@ -1377,15 +1391,15 @@ export function mountTacticalPanels(deps) {
         </div>
         <div class="tp-section-title">Запросы старшему начальнику <small>${escHtml(m.hqLabelRu)} · связь: ${m.hqCommsOk ? "есть" : "нет"}</small></div>
         <div class="tp-hq-grid">
-          <label>Средство залпа<select class="tp-input" data-tp="salvoAsset">${m.salvoPresets.map((p) => `<option value="${p.id}">${escHtml(p.labelRu)}</option>`).join("")}</select></label>
+          <label>Средство залпа<select class="tp-input" data-tp="salvoAsset" style="max-width:100%;width:100%;box-sizing:border-box" ${m.salvoPresets.length ? "" : "disabled"}>${m.salvoPresets.map((p) => `<option value="${p.id}">${escHtml(p.labelRu)}</option>`).join("") || `<option value="">Не выделено сценарием</option>`}</select></label>
           <div class="tp-res-actions">
-            <button type="button" class="tt-btn" data-tp="reqSalvo">Залп артиллерии (осталось ${m.salvosRemaining}/${m.maxSalvos})</button>
-            <button type="button" class="tt-btn" data-tp="reqSalvoPick">По точке на карте</button>
+            <button type="button" class="tt-btn" data-tp="reqSalvo" ${m.salvoPresets.length ? "" : "disabled"}>Залп артиллерии (осталось ${m.salvosRemaining}/${m.maxSalvos})</button>
+            <button type="button" class="tt-btn" data-tp="reqSalvoPick" ${m.salvoPresets.length ? "" : "disabled"}>По точке на карте</button>
           </div>
-          <label>Средство доразведки<select class="tp-input" data-tp="reconAsset">${m.reconPresets.map((p) => `<option value="${p.id}">${escHtml(p.labelRu)}</option>`).join("")}</select></label>
+          <label>Средство доразведки<select class="tp-input" data-tp="reconAsset" style="max-width:100%;width:100%;box-sizing:border-box" ${m.reconPresets.length ? "" : "disabled"}>${m.reconPresets.map((p) => `<option value="${p.id}">${escHtml(p.labelRu)}</option>`).join("") || `<option value="">Не выделено сценарием</option>`}</select></label>
           <div class="tp-res-actions">
-            <button type="button" class="tt-btn" data-tp="reqRecon">Доразведка (осталось ${m.reconRemaining}/${m.maxReconRequests})</button>
-            <button type="button" class="tt-btn" data-tp="reqReconPick">По точке на карте</button>
+            <button type="button" class="tt-btn" data-tp="reqRecon" ${m.reconPresets.length ? "" : "disabled"}>Доразведка (осталось ${m.reconRemaining}/${m.maxReconRequests})</button>
+            <button type="button" class="tt-btn" data-tp="reqReconPick" ${m.reconPresets.length ? "" : "disabled"}>По точке на карте</button>
           </div>
         </div>
         <div class="tp-section-title">Очередь запросов</div>
