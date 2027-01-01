@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 104610)
-Total output lines: 8576
+Warning: truncated output (original token count: 104713)
+Total output lines: 8578
 
 // src/turn_engine.js — Волны A+B+C: детерминированное ядро разрешения хода для MGRS-игры.
 //
@@ -2425,7 +2425,7 @@ function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = nul
     if (routeOpts.routeMode === "manual" && waypointPositions.length > 1) {
       // Ручной маршрут: промежуточные точки передаются планировщику одним списком.
       planEnv.waypoints = waypointPositions.slice(0, -1).map((p) => ({ ...p }));
-      planPoints = [way…44610 tokens truncated…e.coverBySoldierId } : undefined,
+      planPoints = [way…44713 tokens truncated…e.coverBySoldierId } : undefined,
     losByPair: state.losByPair && typeof state.losByPair === "object" ? { ...state.losByPair } : undefined,
     weather: weatherForState(state) ?? null,
     onSpawnSmoke: (smokeOpts) => {

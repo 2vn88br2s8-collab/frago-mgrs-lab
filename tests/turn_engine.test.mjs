@@ -1017,6 +1017,7 @@ test("Автозахват трофейной рации: только на за
   companyMap.units.find((unit) => unit.id === "capture_r").orbatEchelon = "company";
   TE.resolveTurn(companyMap);
   assert.equal(companyMap.units[0].capturedMaps[0].scopeEchelon, "battalion");
+  assert.equal(companyMap.units[0].capturedMaps[0].zones[0].kind, "battalion_area");
   assert.equal(companyMap.units[0].capturedMaps[0].zones.some((zone) => zone.kind === "rop"), true);
   const battalionMap = makeState(successSeed);
   battalionMap.units.find((unit) => unit.id === "capture_r").orbatEchelon = "battalion";
