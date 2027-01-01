@@ -575,14 +575,22 @@ test("начало боя создаёт сеть снабжения обеих 
     assert.deepEqual(net.nodes, getLogisticsNetwork(sc, side).nodes);
     const medical = net.carriers.filter((c) => c.kind === "battalion_medical");
     assert.ok(medical.length > 0);
+    // requirement change 2027-01-01: no automatic logistics for player per user
     for (const c of medical) {
-      assert.equal(c.detached, true);
-      assert.equal(c.detachRole, "evac");
-      assert.equal(net.detached.includes(c.id), true);
+      if (st.controllers[side] === "ai") {
+        assert.equal(c.detached, true);
+        assert.equal(c.detachRole, "evac");
+        assert.equal(net.detached.includes(c.id), true);
+      } else {
+        assert.equal(c.detached, false);
+        assert.equal(c.detachRole, null);
+        assert.equal((net.detached || []).includes(c.id), false);
+      }
     }
     const posts = net.nodes.filter((n) => n.kind === "company_medical_post");
     for (const post of posts) {
-      assert.ok(net.routes.some((r) => r.from === post.id && r.to === side + "_bn_medical" && r.cargo === "wounded"));
+      if (st.controllers[side] === "ai") assert.ok(net.routes.some((r) => r.from === post.id && r.to === side + "_bn_medical" && r.cargo === "wounded"));
+      else assert.equal(net.routes.some((r) => r.from === post.id && r.to === side + "_bn_medical" && r.cargo === "wounded"), false);
     }
     const company = net.carriers.filter((c) => c.kind === "company_vehicle");
     assert.ok(company.length > 0);
@@ -602,10 +610,10 @@ test("начало боя создаёт сеть снабжения обеих 
     assert.equal(JSON.stringify(view).includes('"side":"' + side + '"'), false);
   }
 
-  const medId = st.logisticsBySide.zsu.carriers.find((c) => c.kind === "battalion_medical").id;
-  const returned = returnVehicle(st, "zsu", medId);
+  const medId = st.logisticsBySide.rf.carriers.find((c) => c.kind === "battalion_medical").id;
+  const returned = returnVehicle(st, "rf", medId);
   assert.equal(returned.ok, true, returned.reasonRu);
-  assert.equal(getLogisticsNetwork(st, "zsu").carriers.find((c) => c.id === medId).detached, false);
+  assert.equal(getLogisticsNetwork(st, "rf").carriers.find((c) => c.id === medId).detached, false);
 });
 
 test("при отсутствии санитарного транспорта батальона добавляется предупреждение без выделения машин рот", () => {

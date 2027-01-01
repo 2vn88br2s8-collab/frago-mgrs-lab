@@ -89,6 +89,9 @@ test("ходы до исчерпания: запас / расход за ход"
 
 test("угроза плечу только при известном противнике", () => {
   const gs = battle();
+  // requirement change 2027-01-01: no automatic logistics for player per user
+  assert.equal(Q.detachVehicle(gs, "zsu", "zsu_mr1_pl1_sq2#0", "supply", { phase: "battle", servedCompanyId: "mr1" }).ok, true);
+  assert.equal(Q.addLogisticsRoute(gs, "zsu", { from: "zsu_co_supply_mr1", to: "zsu_pl_pos_mr1_pl1", cargo: "ammo", carrierIds: ["zsu_mr1_pl1_sq2#0"], mode: "on_request" }, { phase: "battle" }).ok, true);
   const leg = getLogisticsDashboard(gs, "zsu").routes.legs[0];
   const a = leg.geometry[0];
   const b = leg.geometry[1];
@@ -113,6 +116,9 @@ test("угроза плечу только при известном проти�
 
 test("сорванный маршрут из-за потери транспорта", () => {
   const gs = battle();
+  // requirement change 2027-01-01: no automatic logistics for player per user
+  assert.equal(Q.detachVehicle(gs, "zsu", "zsu_mr1_pl1_sq2#0", "supply", { phase: "battle", servedCompanyId: "mr1" }).ok, true);
+  assert.equal(Q.addLogisticsRoute(gs, "zsu", { from: "zsu_co_supply_mr1", to: "zsu_pl_pos_mr1_pl1", cargo: "ammo", carrierIds: ["zsu_mr1_pl1_sq2#0"], mode: "on_request" }, { phase: "battle" }).ok, true);
   const net = gs.logisticsBySide.zsu;
   net.routes[0].status = "сорван";
   const l = getLogisticsDashboard(gs, "zsu").routes.legs.find((x) => x.id === net.routes[0].id);
@@ -148,8 +154,20 @@ test("стоимость вызова", () => {
 });
 
 test("заявки: структуры нет — пустой список с пояснением", () => {
-  const d = getLogisticsDashboard(battle(), "zsu");
-  assert.deepEqual(d.needs.requests, []);
-  assert.equal(d.needs.requestsAvailable, false);
-  assert.ok(d.needs.requestsNoteRu);
+  // requirement change 2027-01-01: no automatic logistics for player per user
+  const gs = battle();
+  const empty = getLogisticsDashboard(gs, "zsu");
+  assert.deepEqual(empty.needs.requests, []);
+  assert.equal(empty.needs.requestsAvailable, true);
+  gs.units.find((u) => u.id === "zsu_mr1_pl1_sq1").fuelPct = 10;
+  const generated = Q.generateLogisticsRequests(gs, "zsu");
+  assert.equal(generated.ok, true);
+  assert.equal(generated.created.length, 1);
+  const d = getLogisticsDashboard(gs, "zsu");
+  assert.equal(d.needs.requestsAvailable, true);
+  assert.deepEqual(d.needs.requests, generated.created);
+  assert.equal(d.needs.requests[0].kind, "supply_fuel");
+  assert.equal(d.needs.requests[0].targetUnitId, "zsu_mr1_pl1_sq1");
+  assert.equal(d.needs.requests[0].status, "pending");
+  assert.equal(d.needs.requests[0].assignedAssetId, undefined);
 });
