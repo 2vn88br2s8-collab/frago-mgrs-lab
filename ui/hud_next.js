@@ -77,6 +77,7 @@ export function mountHudNext(app) {
   let panelOpen = false;
   let filter = "";
   let destroyed = false;
+  let lastRenderedContent = null;
   const pendingTimers = new Set();
   const mobileViewport = window.matchMedia("(max-width: 979px)");
   const onViewportChange = () => {
@@ -366,10 +367,13 @@ export function mountHudNext(app) {
     };
     const nextContent = (renderers[active] || renderers.overview)();
     // Keep live panel elements stable when data has not changed.
-    if (contentEl.innerHTML !== nextContent) {
-      const scrollTop = contentEl.scrollTop;
-      contentEl.innerHTML = nextContent;
-      contentEl.scrollTop = scrollTop;
+    if (lastRenderedContent !== nextContent) {
+      if (contentEl.innerHTML !== nextContent) {
+        const scrollTop = contentEl.scrollTop;
+        contentEl.innerHTML = nextContent;
+        contentEl.scrollTop = scrollTop;
+      }
+      lastRenderedContent = nextContent;
     }
     const input = contentEl.querySelector("[data-hn-filter]");
     if (input) {

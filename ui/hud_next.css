@@ -213,8 +213,23 @@ body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
     left: auto;
     right: 8px;
     bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
-    width: min(380px, 34vw);
+    width: min(410px, 44vw);
     transform: none;
+  }
+  body.hud-next-active .tt-unit-sheet .tt-peek {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "sym head more"
+      "bars bars bars";
+    gap: 4px 8px;
+  }
+  body.hud-next-active .tt-unit-sheet .tt-sym {
+    width: 44px;
+    height: 32px;
+  }
+  body.hud-next-active #radialPromptPill,
+  body.hud-next-active #flash {
+    top: calc(env(safe-area-inset-top, 0px) + 158px) !important;
   }
 }
 @media (max-width: 420px) {
@@ -235,7 +250,7 @@ body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
 }
 
 #hudNextReopen {
-  position: fixed; z-index: 120; top: calc(env(safe-area-inset-top, 0px) + 8px); right: 8px;
+  position: fixed; z-index: 120; top: calc(env(safe-area-inset-top, 0px) + 64px); right: 64px;
   min-height: 34px; padding: 0 12px; border: 1px solid #4c7792; border-radius: 3px;
   background: #101d2a; color: #75d3ee; font: 700 10px/1 system-ui, sans-serif;
   letter-spacing: .1em; box-shadow: 0 5px 18px #0008; cursor: pointer;

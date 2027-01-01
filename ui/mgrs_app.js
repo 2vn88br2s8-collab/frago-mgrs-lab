@@ -2140,6 +2140,27 @@ export function initMgrsHud() {
       ctl.hide();
       return;
     }
+    const avoidBoxes = [];
+    const seenIds = new Set([unit.id]);
+    for (const other of state.units) {
+      if (!other || seenIds.has(other.id) || !other.position) continue;
+      if (other.side !== unit.side && !isUnitVisibleToPlayer(other)) continue;
+      seenIds.add(other.id);
+      const ob = chainUnitScreenBounds(other, vp);
+      avoidBoxes.push(ob.unitBox, ob.labelBox);
+    }
+    try {
+      const iv = getIntelView?.(state.playerSide || "zsu");
+      const contacts = Array.isArray(iv?.enemyContacts) ? iv.enemyContacts : [];
+      for (const c of contacts) {
+        if (!c || seenIds.has(c.id || c.unitId)) continue;
+        const pos = c.position || (Number.isFinite(c.lat) && Number.isFinite(c.lon) ? { lat: c.lat, lon: c.lon } : null);
+        if (!pos) continue;
+        seenIds.add(c.id || c.unitId || `${pos.lat},${pos.lon}`);
+        const ob = chainUnitScreenBounds({ id: c.id || "contact", shortName: c.shortName || c.name || c.label || "Контакт", position: pos, soldiers: c.soldiers }, vp);
+        avoidBoxes.push(ob.unitBox, ob.labelBox);
+      }
+    } catch { /* intelView optional */ }
     ctl.update({
       x: b.x,
       y: b.y,
@@ -2147,6 +2168,7 @@ export function initMgrsHud() {
       canRemove: hasCurrentOrder(unit) || queuedChainCount(unit.id) > 0,
       unitBox: b.unitBox,
       labelBox: b.labelBox,
+      avoidBoxes,
       viewport: safe,
     });
   }
@@ -2154,14 +2176,32 @@ export function initMgrsHud() {
   /** Видимая часть карты между верхней панелью HUD и нижней карточкой отряда (экранные координаты). */
   function chainControlsSafeViewport() {
     const rect = canvas.getBoundingClientRect();
-    const left = rect.left;
+    let left = rect.left;
     let top = rect.top;
     let right = rect.left + (rect.width || window.innerWidth);
     let bottom = rect.top + (rect.height || window.innerHeight);
-    const topbar = document.querySelector(".tt-topbar");
-    if (topbar && !topbar.hidden) {
-      const tr = topbar.getBoundingClientRect();
-      if (tr.height > 0) top = Math.max(top, tr.bottom);
+    if (document.body.classList.contains("hud-next-active")) {
+      const hnTop = document.querySelector("#hudNextRoot .hn-top");
+      if (hnTop) {
+        const hr = hnTop.getBoundingClientRect();
+        if (hr.height > 0) top = Math.max(top, hr.bottom);
+      }
+      const hnWs = document.querySelector("#hudNextRoot .hn-workspace");
+      if (hnWs && getComputedStyle(hnWs).visibility !== "hidden") {
+        const wr = hnWs.getBoundingClientRect();
+        if (wr.width > 0 && wr.right > left && wr.right < right - 120) left = Math.max(left, wr.right);
+      }
+      const hnCmd = document.querySelector("#hudNextRoot .hn-commandbar");
+      if (hnCmd) {
+        const cr = hnCmd.getBoundingClientRect();
+        if (cr.height > 0 && cr.top < top + 160 && cr.bottom > top) top = Math.max(top, cr.bottom);
+      }
+    } else {
+      const topbar = document.querySelector(".tt-topbar");
+      if (topbar && !topbar.hidden) {
+        const tr = topbar.getBoundingClientRect();
+        if (tr.height > 0) top = Math.max(top, tr.bottom);
+      }
     }
     const sheet = document.querySelector('[data-tt="sheet"]');
     if (sheet && !sheet.hidden && getComputedStyle(sheet).display !== "none") {
@@ -4428,7 +4468,10 @@ export function initMgrsHud() {
       if (g.active && g.source === "touch") return;
       g.pointerId = ev.pointerId;
       begin(ev.clientX, ev.clientY, "pointer", ev.target);
-      try { sheet.setPointerCapture(ev.pointerId); } catch { /* захват недоступен */ }
+      const isInteractive = ev.target instanceof Element && ev.target.closest("button, a, input, select, textarea, [role='button']");
+      if (!isInteractive) {
+        try { sheet.setPointerCapture(ev.pointerId); } catch { /* захват недоступен */ }
+      }
     });
     sheet.addEventListener("pointermove", (ev) => {
       if (!g.active || g.source !== "pointer" || ev.pointerId !== g.pointerId) return;

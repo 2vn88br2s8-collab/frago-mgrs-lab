@@ -438,6 +438,10 @@ export function placeChainControls(input = {}) {
     { name: "left", left: avoid.left - g - colW, top: cy - colH / 2, w: colW, h: colH, vertical: true },
     { name: "below", left: cx - rowW / 2, top: avoid.bottom + g, w: rowW, h: rowH, vertical: false },
     { name: "above", left: cx - rowW / 2, top: avoid.top - g - rowH, w: rowW, h: rowH, vertical: false },
+    { name: "left-below", left: avoid.left - g - colW, top: avoid.bottom + g, w: colW, h: colH, vertical: true },
+    { name: "right-below", left: avoid.right + g, top: avoid.bottom + g, w: colW, h: colH, vertical: true },
+    { name: "left-above", left: avoid.left - g - colW, top: avoid.top - g - colH, w: colW, h: colH, vertical: true },
+    { name: "right-above", left: avoid.right + g, top: avoid.top - g - colH, w: colW, h: colH, vertical: true },
   ];
 
   const clampGroup = (c) => ({
@@ -446,22 +450,29 @@ export function placeChainControls(input = {}) {
     top: Math.min(Math.max(c.top, vp.top), Math.max(vp.top, vp.bottom - c.h)),
   });
 
+  const avoidBoxes = Array.isArray(input.avoidBoxes) ? input.avoidBoxes.map(normBox).filter(Boolean) : [];
+  const extraOverlap = (box) => avoidBoxes.reduce((sum, ab) => sum + overlapArea(box, ab), 0);
+
   let chosen = null;
   for (const c of candidates) {
     const box = { left: c.left, top: c.top, right: c.left + c.w, bottom: c.top + c.h };
-    if (inside(box, vp) && !overlaps(box, unitBox) && !overlaps(box, labelBox)) { chosen = { ...c, fits: true }; break; }
+    if (inside(box, vp) && !overlaps(box, unitBox) && !overlaps(box, labelBox) && extraOverlap(box) === 0) {
+      chosen = { ...c, fits: true };
+      break;
+    }
   }
   if (!chosen) {
-    // Край экрана: сдвигаем кандидатов внутрь и выбираем вариант без перекрытия, иначе — с наименьшим перекрытием.
+    // Край экрана или соседние отряды: сдвигаем кандидатов внутрь и выбираем вариант с наименьшим перекрытием.
     let best = null;
     for (const c of candidates) {
       const cc = clampGroup(c);
       const box = { left: cc.left, top: cc.top, right: cc.left + cc.w, bottom: cc.top + cc.h };
-      const pen = overlapArea(box, unitBox) + overlapArea(box, labelBox);
-      if (!best || pen < best.pen) best = { ...cc, pen };
+      const selfPen = overlapArea(box, unitBox) + overlapArea(box, labelBox);
+      const pen = selfPen * 10 + extraOverlap(box);
+      if (!best || pen < best.pen) best = { ...cc, pen, selfPen };
       if (pen === 0) break;
     }
-    chosen = { ...best, fits: best.pen === 0 };
+    chosen = { ...best, fits: best.selfPen === 0 };
   }
 
   const group = { left: chosen.left, top: chosen.top, width: chosen.w, height: chosen.h };

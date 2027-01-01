@@ -185,6 +185,9 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon, getItems
     const g = el("g", {
       class: `radial-sector${isOuter ? " outer" : ""}${isActive ? " active" : ""}`,
       "data-radial-id": id,
+      role: "button",
+      tabindex: availability?.disabled ? "-1" : "0",
+      "aria-label": label,
     });
     if (availability) {
       g.setAttribute("aria-disabled", String(Boolean(availability.disabled)));
@@ -251,6 +254,9 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon, getItems
       onClick();
     };
     g.addEventListener("click", fire);
+    g.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") fire(ev);
+    });
     return g;
   }
 
