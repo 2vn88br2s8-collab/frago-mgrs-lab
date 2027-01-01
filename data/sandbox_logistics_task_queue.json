@@ -6,8 +6,18 @@
     "supply_fuel",
     "supply_water_rations",
     "evac_casualties",
-    "recover_vehicle"
+    "recover_vehicle",
+    "recrew_vehicle"
   ],
+  "kindLabelsRu": {
+    "repair": "Ремонт",
+    "supply_ammo": "Снабжение БК",
+    "supply_fuel": "Снабжение топливом",
+    "supply_water_rations": "Снабжение водой и пайками",
+    "evac_casualties": "Эвакуация раненых",
+    "recover_vehicle": "Эвакуация техники",
+    "recrew_vehicle": "Замена экипажа"
+  },
   "statuses": [
     "pending",
     "assigned",
@@ -30,6 +40,7 @@
     "defence": [
       "evac_casualties",
       "repair",
+      "recrew_vehicle",
       "recover_vehicle",
       "supply_ammo",
       "supply_fuel",
@@ -38,6 +49,7 @@
     "attack": [
       "supply_ammo",
       "supply_fuel",
+      "recrew_vehicle",
       "evac_casualties",
       "repair",
       "recover_vehicle",
@@ -61,6 +73,12 @@
       "battalion_truck",
       "detached_company_vehicle"
     ],
-    "companyRuleRu": "Машины роты обслуживают только свою роту; машины бронегруппы батальона могут обслуживать любую роту."
+    "companyRuleRu": "Машины роты обслуживают только свою роту; машины бронегруппы батальона могут обслуживать любую роту.",
+    "recrew_vehicle": [
+      "zvrez_company",
+      "zvrez_battalion",
+      "designatedReserve"
+    ],
+    "recrewRuleRu": "Резерв роты заменяет экипаж только машин своей роты; ЗВРез батальона заменяет экипаж машин любой роты."
   }
 }
