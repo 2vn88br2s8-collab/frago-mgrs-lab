@@ -9,9 +9,10 @@
 
 import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
 import TRACKER_PARAMS from "../data/sensor_fusion_params.json" with { type: "json" };
-import { toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters } from "./mgrs.js";
+import { toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters, latLonToUtm, utmToLatLon } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
 import { createRng, hashSeed } from "./rng.js";
+import { withBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const SENSOR_FUSION_VERSION = "1.0.0";
 export const RENDER_STYLE_UNCERTAIN = "pale_red_dashed";
@@ -28,8 +29,34 @@ export const SENSOR_FUSION_TRACKER_LIMITS = Object.freeze({
 });
 
 const DEG = Math.PI / 180;
-const ZONE = 36;
-const HEMI = "N";
+// Сетка боя: явно заданная боем сетка AO, иначе сетка, выведенная из геопривязанных точек вызова.
+let INFERRED_FRAME = null;
+
+function battleFrame() {
+  const f = currentBattleFrame();
+  if (!f || !Number.isInteger(f.zone)) return null;
+  return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+}
+
+function currentFrame() {
+  return battleFrame() ?? INFERRED_FRAME ?? missingBattleFrame("sensor_fusion");
+}
+
+function adoptFrame(u) {
+  if (battleFrame() || INFERRED_FRAME || !u || !Number.isInteger(u.zone)) return;
+  INFERRED_FRAME = { zone: u.zone, hemisphere: u.hemisphere === "S" ? "S" : "N" };
+}
+
+function projectInto(u, f) {
+  const h = u.hemisphere === "S" ? "S" : "N";
+  if (u.zone === f.zone && h === f.hemisphere) return { e: u.eastingM, n: u.northingM };
+  const ll = utmToLatLon(u.zone, h, u.eastingM, u.northingM);
+  const re = latLonToUtm(ll.lat, ll.lon, { zone: f.zone });
+  let n = re.northingM;
+  if (f.hemisphere === "N" && re.hemisphere === "S") n -= 10000000;
+  if (f.hemisphere === "S" && re.hemisphere === "N") n += 10000000;
+  return { e: re.eastingM, n };
+}
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -39,21 +66,25 @@ const r3 = (v) => Math.round(v * 1000) / 1000;
 // ------------------------------------------------------------------ справочник
 
 export function getSensorCatalog() {
+  INFERRED_FRAME = null;
   return CATALOG;
 }
 
 export function listCounterBatteryRadars() {
+  INFERRED_FRAME = null;
   return (CATALOG.cbr ?? []).map((r) => ({ ...r }));
 }
 
 export function listSigintStations() {
+  INFERRED_FRAME = null;
   return (CATALOG.sigint ?? []).map((r) => ({ ...r }));
 }
 
 // ------------------------------------------------------------------ позиции
 
-/** Позиция любого поддерживаемого формата -> { e, n } в сетке UTM зоны 36N (AO Гостомеля). */
+/** Позиция любого поддерживаемого формата -> { e, n } в сетке UTM текущего боя. */
 export function toGrid(pos) {
+  INFERRED_FRAME = null;
   if (pos === null || pos === undefined) throw new TypeError("Позиция не задана");
   if (typeof pos === "object" && !Array.isArray(pos)) {
     if (pos.center && typeof pos.mgrs !== "string" && typeof pos.eastingM !== "number" && typeof pos.easting !== "number"
@@ -80,19 +111,19 @@ export function toGrid(pos) {
   }
   if (typeof p === "object" && !p.utm && !p.pose && typeof p.easting === "number" && typeof p.northing === "number"
       && p.zone !== undefined && typeof p.eastingM !== "number") {
-    p = { zone: p.zone, hemisphere: p.hemisphere ?? HEMI, eastingM: p.easting, northingM: p.northing };
+    p = { zone: p.zone, hemisphere: p.hemisphere ?? currentFrame().hemisphere, eastingM: p.easting, northingM: p.northing };
   }
   const u = toUtm(p);
-  const h = u.hemisphere ?? HEMI;
-  if (u.zone === ZONE && h === HEMI) return { e: u.eastingM, n: u.northingM };
-  return { e: u.eastingM, n: u.northingM, zone: u.zone };
+  adoptFrame(u);
+  return projectInto(u, currentFrame());
 }
 
 function gridPoint(e, n) {
-  const d = describePosition({ zone: ZONE, hemisphere: HEMI, eastingM: e, northingM: n });
+  const f = currentFrame();
+  const d = describePosition({ zone: f.zone, hemisphere: f.hemisphere, eastingM: e, northingM: n });
   return {
     eastingM: r2(e), northingM: r2(n), easting: r2(e), northing: r2(n),
-    zone: ZONE, hemisphere: HEMI, mgrs: d.mgrs, lat: d.lat, lon: d.lon,
+    zone: f.zone, hemisphere: f.hemisphere, mgrs: d.mgrs, lat: d.lat, lon: d.lon,
   };
 }
 
@@ -198,8 +229,8 @@ function losViaPhysicalLos(A, hA, B, hB, sampler) {
   try {
     const D = dist(A, B);
     const res = computeLineOfSight({
-      observer: { zone: ZONE, hemisphere: HEMI, eastingM: A.e, northingM: A.n },
-      target: { zone: ZONE, hemisphere: HEMI, eastingM: B.e, northingM: B.n },
+      observer: { zone: currentFrame().zone, hemisphere: currentFrame().hemisphere, eastingM: A.e, northingM: A.n },
+      target: { zone: currentFrame().zone, hemisphere: currentFrame().hemisphere, eastingM: B.e, northingM: B.n },
       observerEyeHeightM: hA,
       targetSilhouetteHeightM: Math.max(0.1, hB),
       targetSilhouetteBottomM: Math.max(0, hB - 0.1),
@@ -316,6 +347,11 @@ function buildTrajectory(L, I, kind, apexM, gL, gI, samples = 24) {
  * options: { env?, seed?, radar? }.
  */
 export function trackArtilleryShot(radar, shot, options = {}) {
+  return withBattleFrame({ opts: [options], contexts: [radar, shot], sources: [radar, options?.radar, shot?.launchPos, shot?.origin, shot?.from, shot?.firingPos, shot?.launch, shot?.impactPos, shot?.target, shot?.to, shot?.impact] }, () => trackArtilleryShotWithBattleFrame(radar, shot, options));
+}
+
+function trackArtilleryShotWithBattleFrame(radar, shot, options = {}) {
+  INFERRED_FRAME = null;
   const R = resolveRadar(radar ?? options.radar);
   const s = shot ?? {};
   const launchRaw = s.launchPos ?? s.origin ?? s.from ?? s.firingPos ?? s.launch;
@@ -465,6 +501,11 @@ function normalizeObserver(src) {
  * Точка прилёта фиксируется точно, обратная баллистическая траектория и зона вылета сужаются.
  */
 export function refineCbrTrackWithVisualConfirmation(track, visualImpactPos, observerSource = "ground_observer") {
+  return withBattleFrame({ contexts: [track], sources: [track?.launchZone?.center, visualImpactPos, track] }, () => refineCbrTrackWithVisualConfirmationWithBattleFrame(track, visualImpactPos, observerSource));
+}
+
+function refineCbrTrackWithVisualConfirmationWithBattleFrame(track, visualImpactPos, observerSource = "ground_observer") {
+  INFERRED_FRAME = null;
   if (!track || track.detected === false) {
     return { ...(track ?? {}), refined: false, reason: "Нет трека КБР для уточнения", logEntries: [...(track?.logEntries ?? []), "Уточнение КБР невозможно: трек отсутствует или выстрел не был засечён."] };
   }
@@ -550,9 +591,11 @@ export function refineCbrTrackWithVisualConfirmation(track, visualImpactPos, obs
 
 /** Радиогоризонт, км: d ≈ 3.57·(√h1 + √h2), высоты антенн в метрах над местным рельефом. */
 export function radioHorizonKm(h1M, h2M) {
+  INFERRED_FRAME = null;
   return RADIO_HORIZON_FACTOR * (Math.sqrt(Math.max(0, h1M)) + Math.sqrt(Math.max(0, h2M)));
 }
 export function radioHorizonM(h1M, h2M) {
+  INFERRED_FRAME = null;
   return 1000 * radioHorizonKm(h1M, h2M);
 }
 
@@ -577,6 +620,7 @@ const MOUNT_ALIASES = Object.freeze({
 });
 
 export function normalizeMountType(m) {
+  INFERRED_FRAME = null;
   if (m === undefined || m === null || m === "") return null;
   return MOUNT_ALIASES[String(m).toLowerCase().trim()] ?? null;
 }
@@ -594,6 +638,7 @@ function explicitMountHeightM(o) {
  * Приоритет: observerHeightM -> antennaHeightM -> mountHeightM -> mountType -> fallback (по умолчанию 1.7).
  */
 export function resolveObserverHeightM(observer = {}, opts = {}) {
+  INFERRED_FRAME = null;
   const o = observer ?? {};
   if (typeof o.observerHeightM === "number") return o.observerHeightM;
   if (typeof opts.observerHeightM === "number") return opts.observerHeightM;
@@ -607,6 +652,7 @@ export function resolveObserverHeightM(observer = {}, opts = {}) {
 // ------------------------------------------------------------------ активные РЛС разведки движения (GMTI) для РТР
 
 export function listGmtiRadars() {
+  INFERRED_FRAME = null;
   return (CATALOG.gmti_radars ?? []).map((r) => ({ ...r }));
 }
 
@@ -617,6 +663,7 @@ const GMTI_ALIASES = Object.freeze({
 });
 
 export function resolveGmtiRadar(radar) {
+  INFERRED_FRAME = null;
   const r = typeof radar === "string" ? { radarId: radar } : (radar ?? {});
   const rawId = r.radarId ?? r.gmtiRadarId ?? r.typeId ?? r.specId ?? r.model ?? r.id ?? null;
   const key = rawId === null ? null : (GMTI_ALIASES[String(rawId).toLowerCase().trim()] ?? String(rawId));
@@ -631,6 +678,11 @@ export function resolveGmtiRadar(radar) {
  * РЛС и постов РТР (observerHeightM / mountType), радиогоризонт и складки рельефа.
  */
 export function detectActiveGmtiRadarBySigint(stations, radar, options = {}) {
+  return withBattleFrame({ opts: [options], contexts: [radar], sources: [stations, radar] }, () => detectActiveGmtiRadarBySigintWithBattleFrame(stations, radar, options));
+}
+
+function detectActiveGmtiRadarBySigintWithBattleFrame(stations, radar, options = {}) {
+  INFERRED_FRAME = null;
   const spec = resolveGmtiRadar(radar);
   const rd = typeof radar === "object" && radar ? radar : {};
   const active = rd.active === true || (rd.active === undefined && rd.radarActive === true);
@@ -681,6 +733,7 @@ export const HORIZON_BAND_COEFFICIENTS = Object.freeze({
 });
 
 export function horizonBandCoefficient(band = "radar") {
+  INFERRED_FRAME = null;
   const k = HORIZON_BAND_COEFFICIENTS[String(band ?? "radar").toLowerCase().trim()];
   if (!k) throw new RangeError("Unknown horizon band: " + band);
   return k;
@@ -688,9 +741,11 @@ export function horizonBandCoefficient(band = "radar") {
 
 /** Горизонт по диапазону, км: коэффициент диапазона × 3.57·(√h1 + √h2). radioHorizonKm остаётся базовым (коэффициент 1). */
 export function computeBandHorizonKm(h1M, h2M, band = "radar") {
+  INFERRED_FRAME = null;
   return horizonBandCoefficient(band) * radioHorizonKm(h1M, h2M);
 }
 export function computeBandHorizonM(h1M, h2M, band = "radar") {
+  INFERRED_FRAME = null;
   return 1000 * computeBandHorizonKm(h1M, h2M, band);
 }
 
@@ -734,6 +789,11 @@ function dbmToW(dbm) { return Math.pow(10, (dbm - 30) / 10); }
  * options: { env?, seed? }.
  */
 export function locateSigintEmitter(stations, emitter, options = {}) {
+  return withBattleFrame({ opts: [options], sources: [emitter, stations] }, () => locateSigintEmitterWithBattleFrame(stations, emitter, options));
+}
+
+function locateSigintEmitterWithBattleFrame(stations, emitter, options = {}) {
+  INFERRED_FRAME = null;
   const list = (Array.isArray(stations) ? stations : [stations]).map(resolveSigintStation);
   const em = emitter ?? {};
   const E = toGrid(em.position ?? em.pos ?? em.mgrs ?? em);
@@ -925,6 +985,7 @@ const SOURCE_ALIASES = {
 };
 
 export function normalizeSourceType(t) {
+  INFERRED_FRAME = null;
   const k = String(t ?? "").toLowerCase().trim();
   return SOURCE_ALIASES[k] ?? (k || "unknown");
 }
@@ -1144,10 +1205,20 @@ function fuseSensorContactsCore(contacts, options = {}) {
 }
 
 export function createSensorFusionState(options = {}) {
-  return { version: SENSOR_FUSION_VERSION, correlationRadiusM: options.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M, contacts: [], cbrTracks: [], sigintFixes: [], fusedTracks: [], logEntries: [] };
+  return withBattleFrame({ opts: [options], sources: [] }, () => createSensorFusionStateWithBattleFrame(options));
+}
+
+function createSensorFusionStateWithBattleFrame(options = {}) {
+  INFERRED_FRAME = null;
+  return { ...(contextBattleFrame(options) ? { frame: plainBattleFrame(contextBattleFrame(options)) } : {}), version: SENSOR_FUSION_VERSION, correlationRadiusM: options.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M, contacts: [], cbrTracks: [], sigintFixes: [], fusedTracks: [], logEntries: [] };
 }
 
 export function addSensorContact(state, contact) {
+  return withBattleFrame({ states: [state], sources: [state, contact] }, () => addSensorContactWithBattleFrame(state, contact));
+}
+
+function addSensorContactWithBattleFrame(state, contact) {
+  INFERRED_FRAME = null;
   const contacts = [...(state.contacts ?? []), JSON.parse(JSON.stringify(contact))];
   const fused = fuseSensorContacts(contacts, { correlationRadiusM: state.correlationRadiusM });
   return { ...state, contacts, fusedTracks: fused.tracks, logEntries: [...(state.logEntries ?? []), ...fused.logEntries] };
@@ -1167,6 +1238,7 @@ function isOpticalSource(c) {
 
 /** Тип/класс машины по оптическому наблюдению (БТР, БМП, танк, пушка, пехота) — без конкретной модификации. */
 export function opticalVehicleType(observations) {
+  INFERRED_FRAME = null;
   const obs = (Array.isArray(observations) ? observations : [observations]).filter((c) => c && isOpticalSource(c));
   for (const c of obs) {
     const explicit = c.vehicleType ?? c.vehicleClass ?? null;
@@ -1201,6 +1273,7 @@ export function opticalVehicleType(observations) {
  * Оптика (БпЛА, наземный наблюдатель) даёт тип машины, но не ОРБАТ и не позывной.
  */
 export function orbatFromObservations(observations) {
+  INFERRED_FRAME = null;
   const obs = Array.isArray(observations) ? observations : [observations];
   const sig = obs.filter((c) => c && normalizeSourceType(c.sourceType ?? c.source ?? c.sensorType) === "sigint");
   let affiliation = null;
@@ -1693,6 +1766,7 @@ function exactIdentityOf(c) {
 
 /** Ступень опознания, которую даёт одно наблюдение: unknown → type → class_model → exact_id. */
 export function classifyContactTier(observation) {
+  INFERRED_FRAME = null;
   const c = observation ?? {};
   const kind = block8SensorKind(c);
   const exact = exactIdentityOf(c);
@@ -1732,6 +1806,7 @@ function ensureTierFields(tr) {
 
 /** Монотонное повышение ступени опознания контакта с записью в classificationHistory. */
 export function upgradeContactClassification(contact, observation, ctx = {}) {
+  INFERRED_FRAME = null;
   const tr = contact;
   ensureTierFields(tr);
   const c = observation ?? {};
@@ -1854,8 +1929,15 @@ function sameExactIdentity(ghost, c) {
 }
 
 export function createContactTracker(options = {}) {
+  return withBattleFrame({ opts: [options], sources: [] }, () => createContactTrackerWithBattleFrame(options));
+}
+
+function createContactTrackerWithBattleFrame(options = {}) {
+  INFERRED_FRAME = null;
   const st = createContactTrackerCore(options);
   st.observerHistories = {};
+  const initialFrame = contextBattleFrame(options);
+  if (initialFrame) st.frame = plainBattleFrame(initialFrame);
   return st;
 }
 
@@ -1865,6 +1947,11 @@ export function createContactTracker(options = {}) {
  * метка «была тут», расширение зоны неопределённости и её схлопывание только для exact_id.
  */
 export function trackContacts(state, observations, turn, options = {}) {
+  return withBattleFrame({ opts: [options], states: [state], sources: [state, observations] }, () => trackContactsWithBattleFrame(state, observations, turn, options));
+}
+
+function trackContactsWithBattleFrame(state, observations, turn, options = {}) {
+  INFERRED_FRAME = null;
   const prev = cloneTrackerState(state, options);
   if (!prev.observerHistories) prev.observerHistories = {};
   const radius = typeof options.correlationRadiusM === "number" ? options.correlationRadiusM : (prev.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M);
@@ -2134,6 +2221,11 @@ function pushHistoryFor(hist, list, t, tr, maxHist) {
 
 /** Слияние контактов с добавлением ступени опознания Блока 8 (существующие поля не меняются). */
 export function fuseSensorContacts(contacts, options = {}) {
+  return withBattleFrame({ opts: [options], sources: [contacts] }, () => fuseSensorContactsWithBattleFrame(contacts, options));
+}
+
+function fuseSensorContactsWithBattleFrame(contacts, options = {}) {
+  INFERRED_FRAME = null;
   const out = fuseSensorContactsCore(contacts, options);
   const trackMembers = out._trackMembers ?? [];
   const rawList = out._list ?? [];
@@ -2181,6 +2273,7 @@ function bdaHasObserver(ctx) {
  * Без активного наблюдателя — «результат не подтверждён». С наблюдателем — только видимые признаки.
  */
 export function evaluateObservedBda(target, observationCtx = {}) {
+  INFERRED_FRAME = null;
   const tg = target ?? {};
   const ctx = observationCtx ?? {};
   const targetId = tg.targetId ?? tg.id ?? tg.unitId ?? null;

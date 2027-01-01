@@ -2,6 +2,8 @@
 import { readFileSync } from "node:fs";
 import { suite, test, assert, assertEqual, summarize } from "./harness.mjs";
 import * as C from "../src/comms_ew.js";
+// requirement change 2027-01-01: universal sandbox — explicit battle frame
+import { setActiveAoGridFrame } from "../src/terrain_dem.js";
 import * as M from "../src/morale.js";
 import { offsetMeters, toUtm, distanceMeters } from "../src/mgrs.js";
 import { createSoldier, inflictWound } from "../src/soldier_model.js";
@@ -51,6 +53,9 @@ test("переопределение справочника", () => {
 suite("Прямая связь: дистанция MGRS и радио-LOS");
 
 test("позиции разных форматов дают одну метрическую дистанцию", () => {
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  setActiveAoGridFrame({ zone: 36, hemisphere: "N" });
+  try {
   const p = at(3000, 0);
   const u = toUtm(p);
   const d0 = distanceMeters(ANCHOR, p);
@@ -59,6 +64,9 @@ test("позиции разных форматов дают одну метри�
   assert(Math.abs(C.metricDistanceM({ position: ANCHOR }, { pos: p }) - d0) < 1e-6);
   assert(Math.abs(C.metricDistanceM({ easting: u.eastingM, northing: u.northingM, zone: u.zone }, ANCHOR) - d0) < 1e-6);
   assert(Math.abs(C.metricDistanceM({ x: u.eastingM, y: u.northingM }, { x: toUtm(ANCHOR).eastingM, y: toUtm(ANCHOR).northingM }) - d0) < 1e-6);
+  } finally {
+    setActiveAoGridFrame(null);
+  }
 });
 
 test("качество прямой связи падает с метрической дистанцией: good → degraded → lost", () => {
@@ -713,6 +721,9 @@ test("инварианты: 0 недетерминированной случа�
 suite("Блок 3A: глушение GNSS и метка NOGNSS");
 
 test("evaluateGnssJamming: зона NOGNSS, сила глушения, рост КВО и активное излучение для РТР", () => {
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  setActiveAoGridFrame({ zone: 36, hemisphere: "N" });
+  try {
   const jam = [{ id: "pole", typeId: "r340rp_pole21", side: "rf", position: ANCHOR }];
   const inside = C.evaluateGnssJamming(at(500, 0), jam);
   assertEqual(inside.nognss, true);
@@ -736,6 +747,9 @@ test("evaluateGnssJamming: зона NOGNSS, сила глушения, рост 
   assertEqual(commsOnly.nognss, false, "станция без GNSS-подавления не даёт NOGNSS");
   assertEqual(C.evaluateGnssJamming({ x: 0, y: 0 }, []).nognss, false);
   assert(C.listEwEmitters(jam).every((e) => e.activeEmission === true && e.gnssJammer === true));
+  } finally {
+    setActiveAoGridFrame(null);
+  }
 });
 
 suite("Блок 3A: шумовые помехи по наземным РЛС (OECM)");

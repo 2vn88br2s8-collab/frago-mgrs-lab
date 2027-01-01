@@ -10,13 +10,13 @@
 
 import { createRng, hashSeed } from "./rng.js";
 import {
-  HOSTOMEL_LEGACY_ANCHOR,
   latLonToUtm,
   mgrsToUtm,
   utmToLatLon,
   utmToMgrs,
   distanceMeters,
 } from "./mgrs.js";
+import { withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, frameOfPoint, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const HIGHER_HQ_SCHEMA = "frago-mgrs-higher-hq-v1";
 export const HIGHER_HQ_VERSION = "1.0.0";
@@ -138,6 +138,17 @@ function sideLabelRu(side) {
   return normalizeSide(side) === "rf" ? "РФ" : "ЗСУ";
 }
 
+function resolveHqFrame(_explicit, opts, units, originalFrame, fallback = null, asFrameOnly = false) {
+  // Полная сетка резерва с началом локальных координат сохраняется как есть.
+  if (originalFrame && Number.isFinite(originalFrame.zone) && Number.isFinite(originalFrame.originEastingM)
+      && Number.isFinite(originalFrame.originNorthingM)) return defaultFrame(originalFrame);
+  const current = asFrameOnly ? scopedBattleFrame() : null;
+  const f = current ?? resolveBattleFrame({
+    opts, sources: [fallback, ...(Array.isArray(units) ? units : [])], required: false,
+  });
+  return asFrameOnly ? f : defaultFrame(f);
+}
+
 function defaultFrame(frame = null) {
   if (
     frame &&
@@ -145,20 +156,29 @@ function defaultFrame(frame = null) {
     Number.isFinite(frame.originEastingM) &&
     Number.isFinite(frame.originNorthingM)
   ) {
+    const hemisphere = frame.hemisphere === "S" || frame.hemisphere === "N" ? frame.hemisphere : asBattleFrame(frame)?.hemisphere;
+    if (!hemisphere) missingBattleFrame("higher_hq_reserves: hemisphere");
     return {
       zone: Math.floor(frame.zone),
-      hemisphere: frame.hemisphere === "S" ? "S" : "N",
+      hemisphere,
       originEastingM: Number(frame.originEastingM),
       originNorthingM: Number(frame.originNorthingM),
     };
   }
-  const anchorUtm = latLonToUtm(HOSTOMEL_LEGACY_ANCHOR.lat, HOSTOMEL_LEGACY_ANCHOR.lon);
-  return {
-    zone: anchorUtm.zone,
-    hemisphere: anchorUtm.hemisphere,
-    originEastingM: Math.round(anchorUtm.eastingM),
-    originNorthingM: Math.round(anchorUtm.northingM),
-  };
+  const af = asBattleFrame(frame) ?? currentBattleFrame();
+  if (!af || !Number.isInteger(af.zone)) return null;
+  const zone = af.zone;
+  const hemisphere = af.hemisphere === "S" ? "S" : "N";
+  let originEastingM = 500000;
+  let originNorthingM = 5000000;
+  if (Number.isFinite(af.centerLat) && Number.isFinite(af.centerLon)) {
+    const c = latLonToUtm(af.centerLat, af.centerLon, { zone });
+    originEastingM = Math.round(c.eastingM);
+    originNorthingM = Math.round(c.northingM);
+  } else if (Number.isInteger(frame?.zone) && frame.hemisphere) {
+    // zone and hemisphere are sufficient for UTM positions
+  }
+  return { zone, hemisphere, originEastingM, originNorthingM };
 }
 
 /**
@@ -169,7 +189,8 @@ export function normalizePoint(input, frame = null) {
   if (input == null) {
     throw new TypeError("normalizePoint: не задана координата");
   }
-  const f = defaultFrame(frame);
+  const own = frameOfPoint(input);
+  let f = defaultFrame(frame);
   let utm;
 
   if (typeof input === "string") {
@@ -178,15 +199,15 @@ export function normalizePoint(input, frame = null) {
     if (typeof input.mgrs === "string" && input.mgrs.trim().length > 0 && !Number.isFinite(input.eastingM)) {
       utm = mgrsToUtm(input.mgrs.trim());
     } else if (Number.isFinite(input.eastingM) && Number.isFinite(input.northingM)) {
-      utm = {
-        zone: Number.isFinite(input.zone) ? Math.floor(input.zone) : f.zone,
-        hemisphere: input.hemisphere === "S" ? "S" : f.hemisphere,
-        eastingM: Number(input.eastingM),
-        northingM: Number(input.northingM),
-      };
+      const zone = Number.isFinite(input.zone) ? Math.floor(input.zone) : f?.zone;
+      const hemisphere = input.hemisphere === "S" || input.hemisphere === "N" ? input.hemisphere
+        : Number.isFinite(input.lat) ? (input.lat < 0 ? "S" : "N") : f?.hemisphere;
+      if (!Number.isFinite(zone) || !hemisphere) missingBattleFrame("higher_hq_reserves");
+      utm = { zone, hemisphere, eastingM: Number(input.eastingM), northingM: Number(input.northingM) };
     } else if (Number.isFinite(input.lat) && Number.isFinite(input.lon)) {
       utm = latLonToUtm(Number(input.lat), Number(input.lon));
     } else if (Number.isFinite(input.x) && Number.isFinite(input.y)) {
+      if (!f) missingBattleFrame("higher_hq_reserves");
       utm = {
         zone: f.zone,
         hemisphere: f.hemisphere,
@@ -200,6 +221,8 @@ export function normalizePoint(input, frame = null) {
     throw new TypeError("normalizePoint: координата должна быть строкой MGRS или объектом");
   }
 
+  if (!f && own) f = defaultFrame(own);
+  else if (!f) f = defaultFrame({ zone: utm.zone, hemisphere: utm.hemisphere });
   const ll = utmToLatLon(utm.zone, utm.hemisphere, utm.eastingM, utm.northingM);
   const mgrs = utmToMgrs(utm, 1);
   return {
@@ -240,7 +263,7 @@ function appendLog(logRu, turn, kind, refId, messageRu) {
  */
 export function createBattalionReservePool(units = [], opts = {}) {
   const side = normalizeSide(opts.side);
-  const frame = defaultFrame(opts.frame);
+  const frame = resolveHqFrame(asBattleFrame(opts.frame), opts, units, opts.frame);
   const seen = new Set();
   const list = [];
 
@@ -334,6 +357,10 @@ function materializeCommittedUnit(reserveEntry, turn) {
  * и наличие связи КП батальона.
  */
 export function commitBattalionReserve(stateOrPool, unitId, order = {}) {
+  return withBattleFrame({ opts: [order], states: [stateOrPool, stateOrPool?.battalionReserves], sources: [stateOrPool, unitId, order] }, () => commitBattalionReserveWithBattleFrame(stateOrPool, unitId, order));
+}
+
+function commitBattalionReserveWithBattleFrame(stateOrPool, unitId, order = {}) {
   const ctx = resolveReserveContainer(stateOrPool);
   const turn = Number.isFinite(order.turn) ? Math.floor(order.turn) : ctx.turn;
   const id = String(unitId ?? "");
@@ -372,6 +399,14 @@ export function commitBattalionReserve(stateOrPool, unitId, order = {}) {
     return { ok: false, unitId: id, status: entry.status, reasonCode: "missing_entry_point", reasonRu };
   }
 
+  if (!ctx.frame) {
+    const adopted = defaultFrame(resolveHqFrame(null, order, null, null, rawPoint, true));
+    if (adopted) {
+      stateOrPool.frame = adopted;
+      if (stateOrPool.battalionReserves && !stateOrPool.battalionReserves.frame) stateOrPool.battalionReserves.frame = { ...adopted };
+      ctx.frame = adopted;
+    }
+  }
   const entryPoint = normalizePoint(rawPoint, ctx.frame);
   const deployDelayTurns = Math.max(0, Math.floor(order.deployDelayTurns ?? 1));
   const task = String(order.task || "Выдвижение в указанный район и ввод в бой").trim();
@@ -432,7 +467,7 @@ export function createHigherHqState(opts = {}) {
   const side = normalizeSide(opts.side);
   const seed = hashSeed(opts.seed ?? 10601);
   const rng = createRng(seed);
-  const frame = defaultFrame(opts.frame);
+  const frame = resolveHqFrame(asBattleFrame(opts.frame), opts, opts.reserves, opts.frame);
   const maxSalvos = Math.max(0, Math.floor(opts.maxSalvos ?? 3));
   const maxReconRequests = Math.max(0, Math.floor(opts.maxReconRequests ?? 4));
   const maxConcurrentRequests = Math.max(1, Math.floor(opts.maxConcurrentRequests ?? 2));
@@ -482,6 +517,10 @@ export function createHigherHqState(opts = {}) {
  *   - "higher_recon": доразведка сектора бригадным БпЛА/РТР/КБР.
  */
 export function requestHigherHqSupport(state, req = {}) {
+  return withBattleFrame({ opts: [req], states: [state], sources: [state, req] }, () => requestHigherHqSupportWithBattleFrame(state, req));
+}
+
+function requestHigherHqSupportWithBattleFrame(state, req = {}) {
   if (!state || !state.higherHq) {
     throw new TypeError("requestHigherHqSupport: некорректное состояние state");
   }
@@ -588,6 +627,9 @@ export function requestHigherHqSupport(state, req = {}) {
     return { ok: false, request: clone(denied), reasonCode: "missing_target", reasonRu };
   }
 
+  if (!state.frame) {
+    adoptHigherHqFrame(state, resolveHqFrame(null, req, null, null, rawTarget, true));
+  }
   const target = normalizePoint(rawTarget, state.frame);
 
   let asset;
@@ -645,6 +687,13 @@ export function requestHigherHqSupport(state, req = {}) {
     salvosRemaining: hq.salvosRemaining,
     reconRemaining: hq.reconRemaining,
   };
+}
+
+function adoptHigherHqFrame(state, candidate) {
+  const f = candidate ? defaultFrame(candidate) : null;
+  if (!f) return;
+  state.frame = f;
+  if (state.battalionReserves && !state.battalionReserves.frame) state.battalionReserves.frame = { ...f };
 }
 
 function resolveEnemyPosition(unit, frame) {
@@ -824,10 +873,18 @@ function executeReconStep(state, req, turn, enemyUnits, rng, env = {}) {
  * - согласование/подлёт и исполнение запросов старшего начальника (higher_fire_salvo, higher_recon).
  */
 export function stepHigherHqTurn(state, context = {}) {
+  return withBattleFrame({ opts: [context], states: [state], sources: [state, context] }, () => stepHigherHqTurnWithBattleFrame(state, context));
+}
+
+function stepHigherHqTurnWithBattleFrame(state, context = {}) {
   if (!state || !state.higherHq || !state.battalionReserves) {
     throw new TypeError("stepHigherHqTurn: некорректное состояние state");
   }
 
+  if (!state.frame) {
+    const saved = (state.higherHq.requests || []).map((q) => q?.target).find((q) => frameOfPoint(q));
+    adoptHigherHqFrame(state, resolveHqFrame(null, context, null, null, saved, true));
+  }
   const turn = Number.isFinite(context.turn) ? Math.floor(context.turn) : state.turn + 1;
   state.turn = turn;
 

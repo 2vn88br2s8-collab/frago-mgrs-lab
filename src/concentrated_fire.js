@@ -14,11 +14,24 @@ import {
   utmToMgrs,
   latitudeBand,
 } from "./mgrs.js";
+import { withBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const CONCENTRATED_FIRE_SCHEMA = "frago-mgrs-concentrated-fire-v1";
 export const CONCENTRATED_FIRE_VERSION = "1.0.0";
 export const DEFAULT_TURN_DURATION_SEC = 300;
-const DEFAULT_FRAME = Object.freeze({ kind: "utm", zone: 37, hemisphere: "N" });
+function localMetricAnchorNorthing(f) {
+  const af = Number.isFinite(f.centerLat) ? f : (currentBattleFrame());
+  if (af && af.zone === f.zone && Number.isFinite(af.centerLat) && Number.isFinite(af.centerLon)) {
+    return latLonToUtm(af.centerLat, af.centerLon, { zone: f.zone }).northingM;
+  }
+  return 5000000;
+}
+
+function defaultFrame() {
+  const f = currentBattleFrame();
+  if (f && Number.isInteger(f.zone)) return { kind: "utm", zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  return missingBattleFrame("concentrated_fire");
+}
 
 function clone(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
@@ -296,7 +309,7 @@ function detectGeoFrame(input) {
 }
 
 function projectToFrame(eastingM, northingM, frame) {
-  const f = frame || DEFAULT_FRAME;
+  const f = frame || defaultFrame();
   const ll = utmToLatLon(f.zone, f.hemisphere, eastingM, northingM);
   const band = latitudeBand(ll.lat);
   const mgrs = utmToMgrs({ zone: f.zone, hemisphere: f.hemisphere, band, eastingM, northingM }, 1);
@@ -321,7 +334,7 @@ export function normalizeCoordinate(point, frame = null) {
   if (point === null || point === undefined) {
     throw new TypeError("normalizeCoordinate: ожидается координата (MGRS, lat/lon или UTM/x,y)");
   }
-  const f = frame || detectGeoFrame(point) || DEFAULT_FRAME;
+  const f = frame || detectGeoFrame(point) || defaultFrame();
 
   // Уже нормализованная локальная метрическая точка
   if (point && typeof point === "object" && point.localMetric === true && isNum(point.x) && isNum(point.y)) {
@@ -377,7 +390,7 @@ export function normalizeCoordinate(point, frame = null) {
       }
       // Локальная метрическая сетка (например, x: 1000, y: 2000) — сохраняем точные метры и вычисляем геопривязку относительно опорной точки (500000E, 5350000N в зоне f)
       const anchorE = 500000;
-      const anchorN = 5350000;
+      const anchorN = localMetricAnchorNorthing(f);
       const ll = utmToLatLon(f.zone, f.hemisphere, anchorE + e, anchorN + n);
       const band = latitudeBand(ll.lat);
       const mgrs = utmToMgrs(
@@ -429,11 +442,15 @@ export function computePolygonAreaM2(vertices) {
  * Вычисляет геометрический центроид полигона.
  */
 export function computePolygonCentroid(vertices, frame = null) {
+  return withBattleFrame({ frames: [frame], sources: [vertices, frame] }, () => computePolygonCentroidWithBattleFrame(vertices, frame));
+}
+
+function computePolygonCentroidWithBattleFrame(vertices, frame = null) {
   if (!Array.isArray(vertices) || vertices.length === 0) {
     throw new RangeError("computePolygonCentroid: пустой список вершин");
   }
   const pts = vertices.map(vertexXY);
-  const f = frame || (vertices[0] && vertices[0].zone ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || "N" } : DEFAULT_FRAME);
+  const f = frame || (vertices[0] && vertices[0].zone ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || defaultFrame().hemisphere } : defaultFrame());
   const isLocal = Boolean(vertices[0] && vertices[0].localMetric);
 
   let signedArea2 = 0;
@@ -505,12 +522,16 @@ function pointToSegmentDist(px, py, ax, ay, bx, by) {
  * Проверяет принадлежность точки полигону (ray-casting + допуск на границе).
  */
 export function isPointInPolygon(point, vertices, opts = {}) {
+  return withBattleFrame({ opts: [opts], sources: [point, vertices, opts] }, () => isPointInPolygonWithBattleFrame(point, vertices, opts));
+}
+
+function isPointInPolygonWithBattleFrame(point, vertices, opts = {}) {
   if (!Array.isArray(vertices) || vertices.length < 3 || !point) return false;
   const eps = isNum(opts.boundaryEpsM) ? opts.boundaryEpsM : 0.5;
   const frame =
     opts.frame ||
     (vertices[0] && vertices[0].zone
-      ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || "N" }
+      ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || defaultFrame().hemisphere }
       : null);
 
   let p;
@@ -557,7 +578,8 @@ function normalizePolygon(rawVertices, frame = null) {
       }
     }
   }
-  const f = resolvedFrame || DEFAULT_FRAME;
+  if (!resolvedFrame) resolvedFrame = contextBattleFrame(...rawVertices);
+  const f = resolvedFrame || defaultFrame();
   const list = rawVertices.map((v) => normalizeCoordinate(v, f));
 
   // Убираем дублирующую замыкающую вершину (если последняя совпадает с первой)
@@ -594,8 +616,9 @@ function extractPosition(entity) {
 }
 
 function distanceBetween(posA, posB, frame = null) {
-  const a = normalizeCoordinate(posA, frame);
-  const b = normalizeCoordinate(posB, frame);
+  const common = frame || plainBattleFrame(currentBattleFrame()) || frameOfPoint(posA) || frameOfPoint(posB);
+  const a = normalizeCoordinate(posA, common);
+  const b = normalizeCoordinate(posB, common);
   return r2(Math.hypot(b.x - a.x, b.y - a.y));
 }
 
@@ -638,6 +661,10 @@ function resolveBallisticSpec(unit) {
  * Рассчитывает подлётное время снаряда (секунды) от батареи к центру зоны.
  */
 export function computeFlightTimeSec(unit, targetCentroid, opts = {}) {
+  return withBattleFrame({ opts: [opts], sources: [unit, targetCentroid, opts] }, () => computeFlightTimeSecWithBattleFrame(unit, targetCentroid, opts));
+}
+
+function computeFlightTimeSecWithBattleFrame(unit, targetCentroid, opts = {}) {
   if (unit && isNum(unit.flightTimeSec) && unit.flightTimeSec > 0) {
     return r2(unit.flightTimeSec);
   }
@@ -664,6 +691,10 @@ export function computeFlightTimeSec(unit, targetCentroid, opts = {}) {
  * пришли в цель одновременно в момент totSec.
  */
 export function computeTotSchedule(batteries, targetCentroid, totSec, opts = {}) {
+  return withBattleFrame({ opts: [opts], sources: [batteries, targetCentroid, totSec, opts] }, () => computeTotScheduleWithBattleFrame(batteries, targetCentroid, totSec, opts));
+}
+
+function computeTotScheduleWithBattleFrame(batteries, targetCentroid, totSec, opts = {}) {
   if (!Array.isArray(batteries) || batteries.length === 0) {
     throw new RangeError("computeTotSchedule: требуется минимум одна батарея/подразделение");
   }
@@ -746,6 +777,10 @@ function appendLog(state, entry) {
  * Создаёт полигональную зону огня (ЗСО / НЗО / ПЗО) и регистрирует её в состоянии.
  */
 export function createFireZone(state, config) {
+  return withBattleFrame({ opts: [config], states: [state], sources: [state, config] }, () => createFireZoneWithBattleFrame(state, config));
+}
+
+function createFireZoneWithBattleFrame(state, config) {
   if (!state || typeof state !== "object" || !state.zones) {
     throw new TypeError("createFireZone: некорректное состояние зон огня");
   }
@@ -935,6 +970,10 @@ function refreshAssignedUnitMetrics(assigned, centroid, frame, liveUnit = null) 
  * отделения) в зону огня с расчётом дальности, подлётного времени и готовности.
  */
 export function assignUnitsToFireZone(state, zoneId, unitItems, opts = {}) {
+  return withBattleFrame({ opts: [opts], states: [state], sources: [state, zoneId, unitItems, opts] }, () => assignUnitsToFireZoneWithBattleFrame(state, zoneId, unitItems, opts));
+}
+
+function assignUnitsToFireZoneWithBattleFrame(state, zoneId, unitItems, opts = {}) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`assignUnitsToFireZone: зона "${zoneId}" не найдена`);
   if (!Array.isArray(unitItems) || unitItems.length === 0) {
@@ -1009,6 +1048,10 @@ export function unassignUnitFromFireZone(state, zoneId, unitId) {
  * Переносит рубеж подвижного заградительного огня (ПЗО) на следующую линию.
  */
 export function advancePzoLine(state, zoneId, opts = {}) {
+  return withBattleFrame({ opts: [opts], states: [state], sources: [state, zoneId, opts] }, () => advancePzoLineWithBattleFrame(state, zoneId, opts));
+}
+
+function advancePzoLineWithBattleFrame(state, zoneId, opts = {}) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`advancePzoLine: зона "${zoneId}" не найдена`);
   if (zone.type !== "pzo") {
@@ -1070,6 +1113,10 @@ export function advancePzoLine(state, zoneId, opts = {}) {
  * Подаёт команду старшего начальника на открытие огня в зоне (для manual / armed).
  */
 export function triggerFireZoneManual(state, zoneId, turn = null) {
+  return withBattleFrame({ states: [state], sources: [state, zoneId, turn] }, () => triggerFireZoneManualWithBattleFrame(state, zoneId, turn));
+}
+
+function triggerFireZoneManualWithBattleFrame(state, zoneId, turn = null) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`triggerFireZoneManual: зона "${zoneId}" не найдена`);
   if (zone.status === "completed" || zone.status === "cancelled") {
@@ -1101,6 +1148,10 @@ export function triggerFireZoneManual(state, zoneId, turn = null) {
  * интенсивности, нормы расхода БК, длительности и периодичности.
  */
 export function planArtilleryFireMission(state, zoneId, config = {}) {
+  return withBattleFrame({ opts: [config], states: [state], sources: [state, zoneId, config] }, () => planArtilleryFireMissionWithBattleFrame(state, zoneId, config));
+}
+
+function planArtilleryFireMissionWithBattleFrame(state, zoneId, config = {}) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`planArtilleryFireMission: зона "${zoneId}" не найдена`);
 
@@ -1240,6 +1291,10 @@ function targetPriorityScore(target) {
  * длительность, рассчитывает покрытие площади, подавление и готовность батарей.
  */
 export function stepFireZonesTurn(state, context = {}) {
+  return withBattleFrame({ opts: [context], states: [state], sources: [state, context] }, () => stepFireZonesTurnWithBattleFrame(state, context));
+}
+
+function stepFireZonesTurnWithBattleFrame(state, context = {}) {
   if (!state || typeof state !== "object" || !state.zones) {
     throw new TypeError("stepFireZonesTurn: некорректное состояние зон огня");
   }

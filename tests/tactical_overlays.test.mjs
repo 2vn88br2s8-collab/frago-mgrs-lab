@@ -106,7 +106,8 @@ suite("Блок 9.3: справка по точке карты");
 
 test("inspectMapPoint: полный срез точки, грунт и локальная зона среды", () => {
   const fog = E.createEnvironmentZone({ id: "fog_rwy", shape: "circle", centerX: 301298, centerY: 5609499, radiusM: 400, preset: "river_fog" });
-  const state = { weather: { cloudProfileId: "clear", precipitation: "none" }, environmentZones: [fog] };
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const state = { frame: { kind: "utm", zone: 36, hemisphere: "N" }, weather: { cloudProfileId: "clear", precipitation: "none" }, environmentZones: [fog] };
   const forest = O.inspectMapPoint({ x: 310774, y: 5609605 }, state);
   assert(/^36UUB\d{10}$/.test(forest.mgrs), "MGRS 1 м: " + forest.mgrs);
   assertNear(forest.obstacleHeightM, 18, 1e-6);
@@ -141,7 +142,9 @@ test("inspectMapPoint: полный срез точки, грунт и лока�
 
 suite("Блок 9.5: состав сил «горячие точки»");
 
+// requirement change 2027-01-01: universal sandbox — explicit battle frame
 const OOB_STATE = {
+  frame: { kind: "utm", zone: 36, hemisphere: "N" },
   units: [
     { id: "f1", side: "blue", x: 301000, y: 5609000, name: "1-я рота" },
     { id: "f2", side: "blue", x: 303000, y: 5609000, name: "2-я рота" },
@@ -322,7 +325,8 @@ test("одинаковые входы дают одинаковые выходы
   const run = () => stable({
     los: O.computeLosField({ x: 0, y: 0 }, { radiusM: 200, stepM: 25, ...FLAT_FOREST }),
     grid: O.computeElevationColorGrid({ centerX: 301300, centerY: 5609500, radiusM: 1000 }, { stepM: 200 }),
-    inspect: O.inspectMapPoint({ x: 310774, y: 5609605 }, {}),
+    // requirement change 2027-01-01: universal sandbox — explicit battle frame
+    inspect: O.inspectMapPoint({ x: 310774, y: 5609605 }, { frame: { kind: "utm", zone: 36, hemisphere: "N" } }),
     oob: O.buildOobHotspotView(OOB_STATE),
     fire: O.evaluateFireOrderAllocation({ ...SHOOTER, roe: "weapons_hold" }, TGT, {}, CLEAR),
   });
@@ -333,7 +337,8 @@ test("JSON round-trip без потерь", () => {
   const outs = [
     O.computeLosField({ x: 0, y: 0 }, { radiusM: 200, stepM: 25, ...FLAT_FOREST }),
     O.computeElevationColorGrid({ minX: 301000, maxX: 302000, minY: 5609000, maxY: 5610000 }, { stepM: 200 }),
-    O.inspectMapPoint({ x: 301298, y: 5609499 }, {}),
+    // requirement change 2027-01-01: universal sandbox — explicit battle frame
+    O.inspectMapPoint({ x: 301298, y: 5609499 }, { frame: { kind: "utm", zone: 36, hemisphere: "N" } }),
     O.buildOobHotspotView(OOB_STATE),
     O.evaluateFireOrderAllocation({ ...SHOOTER, ammo: 0 }, TGT, {}, { hasLos: false }),
   ];

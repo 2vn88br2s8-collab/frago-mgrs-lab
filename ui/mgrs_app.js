@@ -207,6 +207,7 @@ import {
   recordCausalEvent,
   buildAarReport,
 } from "../src/aar_causality.js";
+import { battleFrameOption } from "../src/battle_grid_frame.js";
 
 export const DEFAULT_SECTOR_ARC_DEG = 60;
 export const DEFAULT_OBSERVATION_RANGE_M = 600;
@@ -4995,6 +4996,7 @@ export function initMgrsHud() {
     if (state.higherHqState) {
       try {
         const hqStep = stepHigherHqTurn(state.higherHqState, {
+          ...battleFrameOption(state),
           turn: state.turn,
           enemyUnits: (state.units || []).filter((u) => u.side === "rf"),
         });

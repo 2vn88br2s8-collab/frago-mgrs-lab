@@ -134,7 +134,8 @@ test("1. Резерв батальона: проверка связи, ввод 
   assert.equal(state.committedUnits.length, 1);
 
   // Проверка автономного пула createBattalionReservePool + немедленный ввод (delay 0)
-  const pool = createBattalionReservePool([{ id: "res_standalone", nameRu: "Отделение резерва" }], { side: "rf" });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const pool = createBattalionReservePool([{ id: "res_standalone", nameRu: "Отделение резерва" }], { side: "rf", frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 } });
   const imm = commitBattalionReserve(pool, "res_standalone", {
     entryPoint: { x: 400, y: -200 },
     deployDelayTurns: 0,
@@ -152,7 +153,9 @@ test("1. Резерв батальона: проверка связи, ввод 
 test("2. Старший начальник: огневые залпы (лимит, leadTimeTurns, перегрузка, связь с КП, отчёт удара)", () => {
   assert.deepEqual(HIGHER_HQ_REQUEST_TYPE_LIST, ["higher_fire_salvo", "higher_recon"]);
 
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
   const state = createHigherHqState({
+    frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
     side: "zsu",
     seed: 2026,
     maxSalvos: 2,
@@ -242,7 +245,9 @@ test("2. Старший начальник: огневые залпы (лими�
 // 3. Старший начальник: higher_recon (leadTimeTurns + durationTurns, контакты в секторе, logRu)
 // ---------------------------------------------------------------------------
 test("3. Старший начальник: доразведка сектора (leadTimeTurns, durationTurns, контакты и журнал)", () => {
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
   const state = createHigherHqState({
+    frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
     side: "zsu",
     seed: 3033,
     maxReconRequests: 2,
@@ -295,7 +300,9 @@ test("3. Старший начальник: доразведка сектора 
 // ---------------------------------------------------------------------------
 test("4. Детерминизм higher_hq_reserves по seed и lossless JSON round-trip", () => {
   function runScenario(splitAtTurn2) {
+    // requirement change 2027-01-01: universal sandbox — explicit battle frame
     let st = createHigherHqState({
+      frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
       side: "rf",
       seed: 987654,
       reserves: [{ id: "rf_res_1", nameRu: "Резервная рота", type: "mechanized_company", echelon: "company" }],

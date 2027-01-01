@@ -7,7 +7,7 @@
 
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import { createRng } from "./rng.js";
-import { toUtm } from "./mgrs.js";
+import { toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import {
   FIRE_SUPPORT_ASSETS,
   FIRE_MODES,
@@ -38,6 +38,7 @@ import {
   FIRE_ZONE_TYPES,
   TRIGGER_MODES,
 } from "./concentrated_fire.js";
+import { plainBattleFrame, resolveBattleFrame } from "./battle_grid_frame.js";
 
 function clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); }
 function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
@@ -191,10 +192,18 @@ function polygonCentroid(poly) {
     let e = 0, n = 0, zone = null, hemisphere = null;
     for (const p of pts) {
       const u = toUtm(p);
-      e += u.eastingM;
-      n += u.northingM;
-      zone = u.zone;
-      hemisphere = u.hemisphere;
+      if (zone === null) { zone = u.zone; hemisphere = u.hemisphere; }
+      let ue = u.eastingM, un = u.northingM;
+      if (u.zone !== zone || u.hemisphere !== hemisphere) {
+        const ll = utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM);
+        const re = latLonToUtm(ll.lat, ll.lon, { zone });
+        ue = re.eastingM;
+        un = re.northingM;
+        if (hemisphere === "N" && re.hemisphere === "S") un -= 10000000;
+        if (hemisphere === "S" && re.hemisphere === "N") un += 10000000;
+      }
+      e += ue;
+      n += un;
     }
     return { eastingM: e / pts.length, northingM: n / pts.length, zone, hemisphere };
   } catch {
@@ -909,7 +918,9 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
 
 function ensureFireZones(state) {
   const fs = fsOf(state);
-  const frame = fs?.frame && fs.frame.kind === "utm" ? fs.frame : null;
+  const resolved = fs?.frame && fs.frame.kind === "utm" ? fs.frame
+    : plainBattleFrame(resolveBattleFrame({ state, required: false }));
+  const frame = resolved || null;
   if (!state.fireZones || typeof state.fireZones !== "object" || !state.fireZones.zones) {
     state.fireZones = createFireZonesState({ seed: state.seed ?? 9701, turn: Math.max(0, (state.turn ?? 1) - 1), frame: frame ? clone(frame) : null });
   }

@@ -65,7 +65,8 @@ test("smoke_registry: spawnLocalSmokeScreen стареет, дрейфует и 
     wind: { speedMs: 4, directionDeg: 90 },
   });
   const created = spawnLocalSmokeScreen(fs, {
-    center: { easting: 500000, northing: 5600000, zone: 36 },
+    // requirement change 2027-01-01: universal sandbox — explicit battle frame
+    center: { easting: 500000, northing: 5600000, zone: 36, hemisphere: "N" },
     radiusM: 40,
     density: 0.9,
     durationTurns: 2,
@@ -411,7 +412,8 @@ test("resolveAntiVehicleEngagementShot: пробитие кумулятивно�
 });
 
 test("resolveAntiVehicleEngagementShot: evaluateAtgmDefense (дым -> onSpawnSmoke, КОЭП, КАЗ)", () => {
-  const fs = createFireSupportState({ turn: 1 });
+  // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  const fs = createFireSupportState({ turn: 1, frame: { kind: "utm", zone: 36, hemisphere: "N" } });
   let smokeSpawned = 0;
   let interceptedBySmoke = false;
   for (let seed = 1; seed <= 30; seed += 1) {
@@ -421,7 +423,8 @@ test("resolveAntiVehicleEngagementShot: evaluateAtgmDefense (дым -> onSpawnSm
       side: "rf",
       vehicleProfileId: "t72b",
       headingDeg: 0,
-      position: { easting: 500000, northing: 5600000, zone: 36 },
+      // requirement change 2027-01-01: universal sandbox — explicit battle frame
+      position: { easting: 500000, northing: 5600000, zone: 36, hemisphere: "N" },
     };
     const res = resolveAntiVehicleEngagementShot({
       attackerUnit: atk,
