@@ -19,6 +19,8 @@ import {
 import { describePosition, mgrsToLatLon } from "./mgrs.js";
 import { getActiveAoGridFrame } from "./terrain_dem.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
+import { localTerrainDatasetsForBbox, normalizeLatLonBbox } from "./local_terrain_data.js";
+import { utmToLatLon } from "./mgrs.js";
 import { canEngageByRoe, evaluateWra, ROE_MODES } from "./doctrine_roe_wra.js";
 
 export const TACTICAL_OVERLAYS_CONTRACT_VERSION = "1.0.0";
@@ -375,9 +377,56 @@ const ZONE_KIND_TO_LAND_COVER = Object.freeze({
   trench: "trench_field",
 });
 
+function registryDatasetsAt(x, y, opts, state, t) {
+  let point = null;
+  try {
+    const f = overlayFrame();
+    if (f) {
+      const ll = utmToLatLon(f.zone, f.hemisphere, x, y);
+      if (isNum(ll.lat) && isNum(ll.lon)) point = { latMin: ll.lat, latMax: ll.lat, lonMin: ll.lon, lonMax: ll.lon };
+    }
+  } catch { point = null; }
+  if (!point) return [];
+  const candidates = [
+    opts?.bbox, opts?.aoBbox, t?.bbox, t?.extent,
+    state?.bbox, state?.aoBbox,
+    opts?.maneuverEnv?.bbox, state?.maneuverEnv?.bbox,
+    state?.ao, state?.scenario?.bbox,
+  ];
+  const explicit = candidates.map(normalizeLatLonBbox).find(Boolean);
+  const atPoint = localTerrainDatasetsForBbox(point);
+  if (!explicit) return atPoint;
+  const inArea = new Set(localTerrainDatasetsForBbox(explicit));
+  return atPoint.filter((ds) => inArea.has(ds));
+}
+
+function registryZonesAt(datasets) {
+  const f = overlayFrame();
+  const out = [];
+  for (const ds of datasets) {
+    const dz = ds.grid?.zone;
+    const dh = ds.grid?.hemisphere;
+    const same = !f || !Number.isInteger(dz) || (dz === f.zone && (dh ?? "N") === f.hemisphere);
+    for (const z of ds.zones ?? []) {
+      if (same || !Array.isArray(z.polygon)) { out.push(z); continue; }
+      const frame = { zone: f.zone, hemisphere: f.hemisphere };
+      const polygon = z.polygon.map((q) => {
+        const g = isNum(q.lat) && isNum(q.lon)
+          ? toAoGrid({ lat: q.lat, lon: q.lon }, frame)
+          : toAoGrid({ ...q, zone: q.zone ?? dz, hemisphere: q.hemisphere ?? dh }, frame);
+        return { e: g.e, n: g.n };
+      });
+      out.push({ ...z, polygon });
+    }
+  }
+  return out;
+}
+
 function landCoverFromTerrain(x, y, opts, state) {
   const t = terrainOf(opts, state);
-  const zones = t && Array.isArray(t.zones) ? t.zones : null;
+  const hasEnvZones = Boolean(t && Array.isArray(t.zones) && t.zones.length);
+  const datasets = hasEnvZones ? null : registryDatasetsAt(x, y, opts, state, t);
+  const zones = hasEnvZones ? t.zones : registryZonesAt(datasets);
   if (zones) {
     for (const z of zones) {
       if (!ZONE_KIND_TO_LAND_COVER[z.kind]) continue;
@@ -389,7 +438,15 @@ function landCoverFromTerrain(x, y, opts, state) {
     }
   }
   let cover = null;
-  try { cover = demCoverAt({ x, y }, t && (t._zones || t.zones) ? t : null); } catch { cover = null; }
+  try {
+    const env = t && (t._zones || (Array.isArray(t.zones) && t.zones.length)) ? t : null;
+    // Стандартное окружение DEM относится к встроенному набору: используем его только при пересечении районов.
+    const active = getActiveAoGridFrame();
+    const compatibleDefault = (datasets ?? registryDatasetsAt(x, y, opts, state, t)).some((ds) =>
+      active && ds.grid && ds.grid.zone === active.zone && (ds.grid.hemisphere ?? "N") === active.hemisphere);
+    if (env) cover = demCoverAt({ x, y }, env);
+    else if (compatibleDefault) cover = demCoverAt({ x, y }, null);
+  } catch { cover = null; }
   const ct = cover?.coverType ?? "open";
   if (ct === "forest") return { type: "forest", source: "terrain_cover", zoneId: null, zoneLabelRu: cover?.labelRu ?? null };
   if (ct === "building") return { type: "urban_light", source: "terrain_cover", zoneId: null, zoneLabelRu: cover?.labelRu ?? null };

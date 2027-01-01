@@ -108,6 +108,14 @@ for (const area of AREAS) {
     const info = TO.inspectMapPoint({ lat: o.lat, lon: o.lon }, {}, { terrainEnv: { elevationAt: () => 10 } });
     const blob = JSON.stringify(info);
     assert(!/hostomel|гостом/i.test(blob), "нет локального набора в справке");
+    // Те же UTM-координаты, что у ангара и леса другого района: в этой зоне их зон быть не должно.
+    for (const [x, y] of [[301818, 5609379], [310774, 5609605]]) {
+      for (const options of [{}, { terrainEnv: { elevationAt: () => 10 } }, { terrainEnv: { zones: [] } }]) {
+        const sameGrid = TO.inspectMapPoint({ x, y }, {}, options);
+        assert(sameGrid.landCover.type === "open_field" && sameGrid.landCover.source === "default",
+          "перенос чужой зоны: " + JSON.stringify(sameGrid.landCover));
+      }
+    }
     setActiveAoGridFrame(null);
   });
 
