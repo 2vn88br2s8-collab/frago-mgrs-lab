@@ -36,6 +36,7 @@ FragO is a professional operational command environment, not a conventional stra
 - The mobile panel is a dismissible bottom workspace; the command dock remains compact and map controls are not permanently obscured.
 - Desktop uses a persistent left workspace with a separate command dock.
 - The workspace is progressively disclosed; panel visibility is independent from simulation state.
+- On mobile, a collapsed workspace is visually hidden and removed from keyboard navigation; Escape closes it and restores focus to the panel toggle. Visible controls expose keyboard focus styling.
 
 ## Visual system
 
