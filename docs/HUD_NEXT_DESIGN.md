@@ -65,7 +65,7 @@ FragO is a professional operational command environment, not a conventional stra
 - `ui/hud_next.css`: responsive desktop workspace, mobile bottom sheet, compact command dock, typography and visual tokens.
 - `tests/hud_next_ui.test.mjs`: focused static integration-contract checks, included in `tests/run_all.mjs`.
 - `index.html`: HUD Next stylesheet and application cache versions updated; `ui/mgrs_app.js` points to the refreshed HUD Next module.
-- `src/turn_engine.js`: deterministically resolves one radio-capture attempt when a friendly unit occupies the position of a neutralized enemy. The existing capture and radio-intel APIs remain responsible for radio condition and network-limited SIGINT. The captured commander's echelon is persisted; an echelon-scoped captured-map data model is still needed before displaying map contents.
+- `src/turn_engine.js`: radio and commander-map capture use separate deterministic attempts when a friendly unit occupies a neutralized enemy position. Radio SIGINT remains network-limited. Captured maps retain the next-higher-echelon defense zones and show the platoon's neighboring sections; HUD Next draws the captured data as cyan map overlays and markers for the player side only.
 
 ## Validation still required
 

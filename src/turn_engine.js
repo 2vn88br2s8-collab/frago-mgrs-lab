@@ -267,6 +267,7 @@ const OBSERVER_RANGE_MUL = Object.freeze({ recon: 1.35, ambush: 1.2, defend: 1.1
 const COMMS_RANGE_M = Object.freeze({ radio: 5000, degraded: 7000 });
 const CASEVAC_BLOOD_LOSS = 0.3;
 const RADIO_CAPTURE_CHANCE = 0.5;
+const COMMANDER_MAP_CAPTURE_CHANCE = 0.5;
 const RADIO_POSITION_OCCUPATION_M = 25;
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -3254,6 +3255,70 @@ function stepCapturedRadios(state, sink) {
   return out;
 }
 
+function buildCapturedCommanderMap(state, commander, turn) {
+  const side = sideGroup(commander?.side);
+  const task = side ? state.sideTasks?.[side] : null;
+  const strongpoints = Array.isArray(task?.strongpoints) ? task.strongpoints : [];
+  const echelonByUnit = state.deployment?.sides?.[side]?.echelonByUnit?.[commander?.id] ?? {};
+  const rawEchelon = String(commander?.orbatEchelon ?? commander?.echelon ?? echelonByUnit.level ?? "").toLowerCase();
+  const echelon = /battalion|баталь/.test(rawEchelon) ? "battalion" : /company|рота/.test(rawEchelon) ? "company" : /platoon|взвод/.test(rawEchelon) ? "platoon" : null;
+  if (!echelon) return null;
+  const companyId = commander.companyId ?? echelonByUnit.companyId ?? null;
+  const companyRop = strongpoints.find((zone) => (zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))
+    && (companyId ? zone.companyId === companyId : (zone.unitIds || []).includes(commander.id)));
+  const zones = [];
+  if (echelon === "platoon" && companyRop) {
+    zones.push({ id: companyRop.id, kind: "rop", labelRu: companyRop.nameRu || "РОП роты", polygon: deepClone(companyRop.polygon), centre: deepClone(companyRop.centre ?? null) });
+    const cp = companyRop.cpArea;
+    if (cp && Array.isArray(cp.polygon) && cp.polygon.length >= 3) {
+      zones.push({ id: cp.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(cp.polygon), centre: deepClone(cp.centre ?? null) });
+    }
+  } else if (echelon === "company") {
+    for (const rop of strongpoints.filter((zone) => zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))) {
+      if (Array.isArray(rop.polygon) && rop.polygon.length >= 3) zones.push({ id: rop.id, kind: "rop", labelRu: rop.nameRu || "РОП роты", polygon: deepClone(rop.polygon), centre: deepClone(rop.centre ?? null) });
+      if (rop.cpArea && Array.isArray(rop.cpArea.polygon) && rop.cpArea.polygon.length >= 3) zones.push({ id: rop.cpArea.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(rop.cpArea.polygon), centre: deepClone(rop.cpArea.centre ?? null) });
+    }
+  } else if (echelon === "battalion") {
+    const area = state.defensiveAreas?.[side] ?? state.sandboxVictory?.defensiveAreas?.[side] ?? task?.area ?? null;
+    if (Array.isArray(area?.polygon) && area.polygon.length >= 3) zones.push({ id: area.id ?? `captured_battalion_area_${commander.id}`, kind: "battalion_area", labelRu: "Район обороны батальона", polygon: deepClone(area.polygon), centre: deepClone(area.centre ?? null) });
+    for (const rop of strongpoints.filter((zone) => zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))) {
+      if (Array.isArray(rop.polygon) && rop.polygon.length >= 3) zones.push({ id: rop.id, kind: "rop", labelRu: rop.nameRu || "РОП роты", polygon: deepClone(rop.polygon), centre: deepClone(rop.centre ?? null) });
+      if (rop.cpArea && Array.isArray(rop.cpArea.polygon) && rop.cpArea.polygon.length >= 3) zones.push({ id: rop.cpArea.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(rop.cpArea.polygon), centre: deepClone(rop.cpArea.centre ?? null) });
+    }
+  }
+  if (!zones.length) return null;
+  const markers = [];
+  if (echelon === "platoon" && companyRop) {
+    const memberIds = new Set(companyRop.unitIds || []);
+    const sourcePosition = commander.position ?? commander.pos ?? null;
+    let sourceEast = null;
+    let sourceNorth = null;
+    try {
+      const sourceUtm = sourcePosition ? toUtm(sourcePosition) : null;
+      sourceEast = sourceUtm?.eastingM ?? null;
+      sourceNorth = sourceUtm?.northingM ?? null;
+    } catch { sourceEast = null; sourceNorth = null; }
+    const axisBearingDeg = commander.facingBearingDeg ?? commander.bearingDeg ?? state.deployment?.sides?.[side]?.zone?.axisBearingDeg ?? task?.area?.axisBearingDeg ?? 0;
+    const axisRad = (Number(axisBearingDeg) * Math.PI) / 180;
+    const peers = (state.units || []).filter((unit) => unit && unit.id !== commander.id && memberIds.has(unit.id) && unit.position)
+      .map((unit) => {
+        let lateral = null;
+        try {
+          const p = toUtm(unit.position);
+          lateral = (p.eastingM - sourceEast) * Math.cos(axisRad) - (p.northingM - sourceNorth) * Math.sin(axisRad);
+        } catch { lateral = null; }
+        return { unit, lateral };
+      }).filter((item) => Number.isFinite(item.lateral));
+    const left = peers.filter((item) => item.lateral < 0).sort((a, b) => b.lateral - a.lateral)[0];
+    const right = peers.filter((item) => item.lateral > 0).sort((a, b) => a.lateral - b.lateral)[0];
+    for (const [labelRu, item] of [["Соседнее отделение слева", left], ["Соседнее отделение справа", right]]) {
+      if (!item) continue;
+      markers.push({ id: item.unit.id, labelRu, nameRu: item.unit.name ?? item.unit.shortName ?? labelRu, position: deepClone(item.unit.position) });
+    }
+  }
+  return { id: `captured_map_${commander.id}_t${turn}`, capturedAtTurn: turn, commanderUnitId: commander.id, commanderName: commander.name ?? commander.id, commanderEchelon: echelon, scopeEchelon: echelon === "platoon" ? "company" : "battalion", zones, markers };
+}
+
 /** Автоматический поиск трофейной станции после занятия позиции нейтрализованного противника. */
 function captureRadiosAtOccupiedPositions(state, sink) {
   const events = [];
@@ -3262,7 +3327,7 @@ function captureRadiosAtOccupiedPositions(state, sink) {
     || unit.neutralized === true || unit.alive === false || /destroyed|captured|surrender|neutrali|eliminated|уничтож|захв|плен|сда/i.test(String(unit.status ?? unit.state ?? ""))
     || (Array.isArray(unit.soldiers) && unit.soldiers.length > 0 && unit.soldiers.every((soldier) => soldier
       && (soldier.alive === false || soldier.dead === true || soldier.captured === true || soldier.statuses?.casualtyStatus === "dead"))));
-  const enemies = (state.units || []).filter((u) => u && u.id && isNeutralized(u) && !u.radioCaptureResolved && !capturedSources.has(u.id));
+  const enemies = (state.units || []).filter((u) => u && u.id && isNeutralized(u) && (!u.radioCaptureResolved || !u.commanderMapResolved) && !capturedSources.has(u.id));
   const friendlies = (state.units || []).filter((u) => u && u.id && unitAlive(u));
   for (const enemy of enemies) {
     const enemySide = sideGroup(enemy.side);
@@ -3270,31 +3335,48 @@ function captureRadiosAtOccupiedPositions(state, sink) {
       && unit.position && enemy.position
       && distanceMeters(unit.position, enemy.position) <= RADIO_POSITION_OCCUPATION_M);
     if (!occupiers.length) continue;
-    enemy.radioCaptureResolved = true;
     const captor = occupiers.sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0)[0];
     const seed = `${state.seed ?? 1}|radio-occupation|${state.turn}|${enemy.id}|${captor.id}`;
-    const roll = createRng(seed).next();
-    const details = { sourceUnitId: enemy.id, capturedByUnitId: captor.id, roll: r3(roll), chance: RADIO_CAPTURE_CHANCE, turn: state.turn };
-    if (roll >= RADIO_CAPTURE_CHANCE) {
-      const text = (captor.name ?? captor.id) + ": позиция «" + (enemy.name ?? enemy.id) + "» занята; радиостанция не обнаружена (" + Math.round(RADIO_CAPTURE_CHANCE * 100) + "% шанс захвата).";
-      addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text, details }, sink);
-      events.push({ ...details, captured: false });
-      continue;
+    const event = { sourceUnitId: enemy.id, capturedByUnitId: captor.id, turn: state.turn };
+    if (!enemy.radioCaptureResolved) {
+      enemy.radioCaptureResolved = true;
+      const radioRoll = createRng(seed + "|radio").next();
+      event.radioRoll = r3(radioRoll);
+      event.radioChance = RADIO_CAPTURE_CHANCE;
+      if (radioRoll < RADIO_CAPTURE_CHANCE) {
+        const radio = captureEnemyRadio(captor, enemy, { turn: state.turn, seed: seed + "|radio" });
+        if (radio.ok) {
+          radio.capturedCommanderEchelon = enemy.orbatEchelon ?? enemy.echelon ?? null;
+          radio.capturedCommanderOrbat = enemy.orbatAffiliation ?? enemy.orbat ?? enemy.unitName ?? enemy.name ?? null;
+          const prior = Array.isArray(captor.capturedRadio) ? captor.capturedRadio : captor.capturedRadio && typeof captor.capturedRadio === "object" ? [captor.capturedRadio] : [];
+          captor.capturedRadio = [...prior, radio];
+          event.radioCaptured = true;
+          event.radioId = radio.id;
+          addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text: radio.logEntries?.[0]?.text ?? "Захвачена трофейная радиостанция.", details: event }, sink);
+        } else {
+          event.radioCaptured = false;
+          event.radioFailureCode = radio.failureCode ?? null;
+        }
+      } else event.radioCaptured = false;
     }
-    const radio = captureEnemyRadio(captor, enemy, { turn: state.turn, seed });
-    if (radio.ok) {
-      radio.capturedCommanderEchelon = enemy.orbatEchelon ?? enemy.echelon ?? null;
-      radio.capturedCommanderOrbat = enemy.orbatAffiliation ?? enemy.orbat ?? enemy.unitName ?? enemy.name ?? null;
-      const prior = Array.isArray(captor.capturedRadio) ? captor.capturedRadio
-        : captor.capturedRadio && typeof captor.capturedRadio === "object" ? [captor.capturedRadio] : [];
-      captor.capturedRadio = [...prior, radio];
-      addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text: radio.logEntries?.[0]?.text ?? "Захвачена трофейная радиостанция.", details }, sink);
-      events.push({ ...details, captured: true, radioId: radio.id, sourceEchelon: radio.capturedCommanderEchelon });
-    } else {
-      const text = (captor.name ?? captor.id) + ": радиостанция на занятой позиции не пригодна для захвата — " + (radio.reason ?? "захват не удался") + ".";
-      addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text, details: { ...details, failureCode: radio.failureCode ?? null } }, sink);
-      events.push({ ...details, captured: false, failureCode: radio.failureCode ?? null });
+    if (!enemy.commanderMapResolved) {
+      enemy.commanderMapResolved = true;
+      const mapRoll = createRng(seed + "|commander-map").next();
+      event.mapRoll = r3(mapRoll);
+      event.mapChance = COMMANDER_MAP_CAPTURE_CHANCE;
+      const mapIntel = mapRoll < COMMANDER_MAP_CAPTURE_CHANCE ? buildCapturedCommanderMap(state, enemy, state.turn) : null;
+      if (mapIntel) {
+        const priorMaps = Array.isArray(captor.capturedMaps) ? captor.capturedMaps : [];
+        captor.capturedMaps = [...priorMaps, mapIntel];
+        event.mapCaptured = true;
+        event.mapIntelId = mapIntel.id;
+        addLog(state, "intel", { unitId: captor.id, side: captor.side, category: "трофейная карта", text: (captor.name ?? captor.id) + ": захвачена карта командира " + mapIntel.commanderEchelon + "-го эшелона — нанесены зоны " + mapIntel.zones.map((zone) => zone.labelRu).join(", ") + ".", details: event }, sink);
+      } else {
+        event.mapCaptured = false;
+        event.mapFailureCode = mapRoll < COMMANDER_MAP_CAPTURE_CHANCE ? "map_data_unavailable" : "map_not_found";
+      }
     }
+    events.push(event);
   }
   return events;
 }

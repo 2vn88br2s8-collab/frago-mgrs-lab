@@ -6654,19 +6654,33 @@ export function initMgrsHud() {
 
   function syncPoligonObjectiveOverlay() {
     if (typeof mapLayer.setPoligonObjectiveOverlay !== "function") return;
-    if (contactAxisActive) {
+    let base = null;
+    if (deploymentPhase) {
+      if (!contactAxisActive) base = poligonObjectiveOverlayFor(deploymentPhase.scenario, deploymentSide);
+    } else if (!contactAxisActive && state.mode === "poligon" && !state.deploymentActive) {
+      base = poligonObjectiveOverlayFor(state, state.playerSide || "zsu");
+    }
+    const playerSide = state.playerSide || "zsu";
+    const capturedMaps = (Array.isArray(state.units) ? state.units : [])
+      .filter((unit) => unit && unit.side === playerSide && Array.isArray(unit.capturedMaps))
+      .flatMap((unit) => unit.capturedMaps)
+      .filter((map) => map && Array.isArray(map.zones))
+      .flatMap((map) => map.zones.map((zone) => ({ ...zone, capturedIntel: true, nameRu: zone.labelRu || zone.nameRu })))
+      .slice(-12);
+    const capturedMarkers = (Array.isArray(state.units) ? state.units : [])
+      .filter((unit) => unit && unit.side === playerSide && Array.isArray(unit.capturedMaps))
+      .flatMap((unit) => unit.capturedMaps)
+      .flatMap((map) => Array.isArray(map?.markers) ? map.markers : [])
+      .slice(-24);
+    if (!base && !capturedMaps.length && !capturedMarkers.length) {
       mapLayer.setPoligonObjectiveOverlay(null);
       return;
     }
-    if (deploymentPhase) {
-      mapLayer.setPoligonObjectiveOverlay(poligonObjectiveOverlayFor(deploymentPhase.scenario, deploymentSide));
-      return;
-    }
-    if (state.mode === "poligon" && !state.deploymentActive) {
-      mapLayer.setPoligonObjectiveOverlay(poligonObjectiveOverlayFor(state, state.playerSide || "zsu"));
-      return;
-    }
-    mapLayer.setPoligonObjectiveOverlay(null);
+    mapLayer.setPoligonObjectiveOverlay({
+      ...(base || {}),
+      strongpoints: [...(Array.isArray(base?.strongpoints) ? base.strongpoints : []), ...capturedMaps],
+      markers: capturedMarkers,
+    });
   }
 
 
