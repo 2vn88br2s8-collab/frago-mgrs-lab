@@ -9,6 +9,8 @@
 // Чистый ES-модуль без DOM, состояние сериализуемо в JSON, случайность только через ./rng.js.
 
 import { distanceMeters, toUtm } from "./mgrs.js";
+import { createAoGridFrame, toAoGrid } from "./terrain_dem.js";
+import { isPlainXY } from "./soldier_model.js";
 
 export const MORALE_VERSION = "1.0.0";
 
@@ -111,10 +113,60 @@ function unitAlive(u) {
   return true;
 }
 
-function posOf(u) {
+/**
+ * Сетка AO боя для позиций: context.aoGridFrame, state.aoGridFrame или unit.aoGridFrame
+ * (результат createAoGridFrame, bbox, центр или { zone, hemisphere }). Без сетки — null.
+ */
+function moraleFrameOf(unit, state, context) {
+  const cand = context?.aoGridFrame ?? state?.aoGridFrame ?? unit?.aoGridFrame ?? null;
+  if (!cand || typeof cand !== "object") return null;
+  if (typeof cand.toGrid === "function" && Number.isInteger(cand.zone)) return cand;
+  try { return createAoGridFrame(cand); } catch { return null; }
+}
+
+/**
+ * Позиция подразделения -> UTM { zone, hemisphere, eastingM, northingM }.
+ * Географические позиции сохраняют собственную зону и полушарие.
+ * Плоские { x, y } — координаты сетки AO боя, если она задана; иначе зона берётся у самой точки
+ * (p.zone / u.zone). Без сетки и без зоны точка остаётся плоской ({ plain: true }): расстояние до
+ * другой плоской точки считается напрямую, а до географической — в зоне этой географической точки.
+ */
+function posOf(u, frame = null) {
   const p = u?.position ?? u?.pos ?? u?.mgrs;
   if (!p) return null;
-  try { return toUtm(typeof p === "object" && typeof p.x === "number" && p.eastingM === undefined && p.lat === undefined ? { eastingM: p.x, northingM: p.y, zone: 36 } : p); } catch { return null; }
+  try {
+    if (isPlainXY(p)) {
+      if (frame) {
+        const g = toAoGrid(p, frame);
+        return { zone: frame.zone, hemisphere: frame.hemisphere, eastingM: g.e, northingM: g.n };
+      }
+      const ownZone = Number.isInteger(p.zone) ? p.zone : (Number.isInteger(u?.zone) ? u.zone : null);
+      if (ownZone) {
+        const h = p.hemisphere ?? u?.hemisphere;
+        return { zone: ownZone, hemisphere: h === "S" ? "S" : "N", eastingM: p.x, northingM: p.y };
+      }
+      return { plain: true, x: p.x, y: p.y };
+    }
+    if (frame && typeof p === "object" && (typeof p.eastingM === "number" || typeof p.easting === "number")
+        && p.zone === undefined && typeof p.lat !== "number" && typeof p.mgrs !== "string" && p.utm === undefined) {
+      // UTM без зоны: принадлежит сетке AO боя
+      const g = toAoGrid({ ...p, zone: frame.zone, hemisphere: p.hemisphere ?? frame.hemisphere }, frame);
+      return { zone: frame.zone, hemisphere: frame.hemisphere, eastingM: g.e, northingM: g.n };
+    }
+    return toUtm(p);
+  } catch { return null; }
+}
+
+/** Расстояние между результатами posOf с учётом плоских { x, y }. */
+function posDistanceM(a, b) {
+  if (!a || !b) return Infinity;
+  if (a.plain && b.plain) return Math.hypot(a.x - b.x, a.y - b.y);
+  if (a.plain || b.plain) {
+    const flat = a.plain ? a : b;
+    const geo = a.plain ? b : a;
+    return distanceMeters({ zone: geo.zone, hemisphere: geo.hemisphere ?? "N", eastingM: flat.x, northingM: flat.y }, geo);
+  }
+  return distanceMeters(a, b);
 }
 
 function coverOf(unit, state) {
@@ -197,21 +249,22 @@ export function assessMoraleFactors(unit, state = null, context = {}) {
   // близость союзников
   const friends = [];
   let nearHq = false;
-  const p = posOf(unit);
+  const frame = moraleFrameOf(unit, state, context);
+  const p = posOf(unit, frame);
   const side = sideGroup(unit.side);
   if (p && state) {
     for (const o of state.units || []) {
       if (!o || o === unit || o.id === unit.id || sideGroup(o.side) !== side || !unitAlive(o)) continue;
-      const q = posOf(o);
+      const q = posOf(o, frame);
       if (!q) continue;
-      const d = distanceMeters(p, q);
+      const d = posDistanceM(p, q);
       if (o.isHq && d <= rules.hq.radiusM) nearHq = true;
       if (d <= rules.friends.radiusM && !["routed"].includes(o.moraleState)) friends.push({ id: o.id, distanceM: r2(d) });
     }
     for (const h of state.hq || []) {
       if (!h || sideGroup(h.side) !== side || !h.position) continue;
-      const q = posOf(h);
-      if (q && distanceMeters(p, q) <= rules.hq.radiusM) nearHq = true;
+      const q = posOf(h, frame);
+      if (q && posDistanceM(p, q) <= rules.hq.radiusM) nearHq = true;
     }
   }
   return {
