@@ -202,6 +202,7 @@
   },
   "reliefRequest": {
     "marginM": 300,
+    "neutralElevationM": 0,
     "resolutionM": 90,
     "maxSamples": 65536,
     "tag": "допущение",
