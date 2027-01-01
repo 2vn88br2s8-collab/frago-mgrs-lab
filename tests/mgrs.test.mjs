@@ -182,29 +182,31 @@ export function run() {
   });
 
   test("Мост к устаревшей сетке: квадраты 100 м и гексы odd-q, обратимость", () => {
+    // Изменение требования: универсальный код без места, зоны и полушария по умолчанию: якорь устаревшей сетки задаётся явно (раньше — неявный якорь Гостомеля).
+    const legacyAnchor = { anchor: M.HOSTOMEL_LEGACY_ANCHOR };
     for (const [col, row] of [[0, 0], [10, 20], [92, 60], [184, 119]]) {
-      const c = M.gridCellToMgrs(col, row, { cellSizeM: 100 });
-      const back = M.mgrsToGridCell(c.mgrs, { cellSizeM: 100 });
+      const c = M.gridCellToMgrs(col, row, { ...legacyAnchor, cellSizeM: 100 });
+      const back = M.mgrsToGridCell(c.mgrs, { ...legacyAnchor, cellSizeM: 100 });
       assertEqual(back.col, col, "square col");
       assertEqual(back.row, row, "square row");
     }
-    const origin = M.gridCellToMgrs(0, 0, { grid: "hex" });
+    const origin = M.gridCellToMgrs(0, 0, { ...legacyAnchor, grid: "hex" });
     // центр гекса (0,0): 57.735 м на восток и 50 м на юг от СЗ угла -> MGRS 36UTB
     assert(origin.mgrs.startsWith("36UTB"), origin.mgrs);
     assertNear(origin.utm.eastingM, 295035.064 + 57.735, 0.05);
     assertNear(origin.utm.northingM, 5612244.542 - 50, 0.05);
     for (const [col, row] of [[0, 0], [1, 0], [3, 5], [50, 77], [184, 119]]) {
-      const c = M.gridCellToMgrs(col, row, { grid: "hex" });
-      const back = M.mgrsToGridCell(c, { grid: "hex" });
+      const c = M.gridCellToMgrs(col, row, { ...legacyAnchor, grid: "hex" });
+      const back = M.mgrsToGridCell(c, { ...legacyAnchor, grid: "hex" });
       assertEqual(back.col, col, "hex col");
       assertEqual(back.row, row, "hex row");
-      const byStr = M.mgrsToGridCell(c.mgrs, { grid: "hex" });
+      const byStr = M.mgrsToGridCell(c.mgrs, { ...legacyAnchor, grid: "hex" });
       assertEqual(byStr.col, col);
       assertEqual(byStr.row, row);
     }
     // сосед по горизонтали в гекс-сетке — ровно 100 м
-    const h1 = M.gridCellToMgrs(4, 4, { grid: "hex" });
-    const h2 = M.gridCellToMgrs(4, 5, { grid: "hex" });
+    const h1 = M.gridCellToMgrs(4, 4, { ...legacyAnchor, grid: "hex" });
+    const h2 = M.gridCellToMgrs(4, 5, { ...legacyAnchor, grid: "hex" });
     assertNear(M.distanceMeters(h1, h2), 100, 0.01);
   });
   test("Кэш MGRS -> UTM: полный результат, порядок полей и изоляция мутаций", () => {
@@ -291,7 +293,8 @@ export function run() {
 
       const input = { utm: { ...u, square: "ignored" } };
       check(() => M.toUtm(input), M.toUtm({ ...u }), label + " toUtm");
-      const noHemi = { zone: u.zone, eastingM: u.eastingM, northingM: u.northingM };
+      // Изменение требования: универсальный код без места, зоны и полушария по умолчанию: полушарие без широты задаётся явно ("N"), раньше подставлялось "N" по умолчанию.
+      const noHemi = { zone: u.zone, hemisphere: "N", eastingM: u.eastingM, northingM: u.northingM };
       check(() => M.toUtm({ utm: { ...noHemi } }),
         { zone: u.zone, hemisphere: "N", eastingM: u.eastingM, northingM: u.northingM },
         label + " toUtm без полушария");

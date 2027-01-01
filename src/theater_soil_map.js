@@ -92,8 +92,13 @@ export function regionAt(lat, lon) {
   }
   if (hits.length === 1) return { region: hits[0], method: "polygon" };
   if (hits.length > 1) return { region: nearestRegion(lat, lon, hits).region, method: "polygon_overlap_nearest_anchor" };
-  return { region: nearestRegion(lat, lon, DATA.regions).region, method: "nearest_anchor" };
+  // Вне покрытия: общий грунт из данных (допущение), а не грунт ближайшего региона другого места.
+  return { region: DEFAULT_SOIL_REGION, method: DEFAULT_SOIL.source };
 }
+const DEFAULT_SOIL = DATA.defaultSoil;
+const DEFAULT_SOIL_REGION = Object.freeze({
+  id: null, nameRu: DEFAULT_SOIL.labelRu, soilClass: DEFAULT_SOIL.soilClass,
+});
 
 function overlayAt(lat, lon) {
   for (let i = 0; i < DATA.overlays.length; i++) {
@@ -219,7 +224,9 @@ function ensureMgrs(entry) {
 
 function ensureTex(entry) {
   if (entry._tex === null) {
-    const t = interpolateTexture(entry.lat, entry.lon);
+    const t = entry.regionMethod === DEFAULT_SOIL.source
+      ? { ...DEFAULT_SOIL.texture, nearestSampleId: null, nearestSampleKm: null, method: DEFAULT_SOIL.source }
+      : interpolateTexture(entry.lat, entry.lon);
     entry._tex = { ...t, usdaTexture: usdaTextureClass(t.clayPct, t.sandPct, t.siltPct) };
   }
   return entry._tex;
@@ -241,6 +248,7 @@ function buildSoilRecord(entry) {
     soilClass: entry.soilClass,
     soilClassRu: entry.soilClassRu,
     soilSource: entry.soilSource,
+    ...(entry.soilSource === DEFAULT_SOIL.source ? { source: DEFAULT_SOIL.source, assumptionRu: DEFAULT_SOIL.tagRu } : {}),
     feature: entry.feature,
     wrb: entry.wrb,
     drainage: entry.drainage,
@@ -280,9 +288,15 @@ export function getSoilLiteAtLatLon(lat, lon) {
   if (overlay) return FROZEN_LITE[overlay.soilClass];
   const river = riverAt(lat, lon);
   if (river) return FROZEN_LITE.river_floodplain_alluvial;
-  const { region } = regionAt(lat, lon);
+  const { region, method } = regionAt(lat, lon);
+  if (method === DEFAULT_SOIL.source) return FROZEN_DEFAULT_SOIL;
   return FROZEN_LITE[region.soilClass];
 }
+const FROZEN_DEFAULT_SOIL = Object.freeze({
+  ...FROZEN_LITE[DEFAULT_SOIL.soilClass],
+  source: DEFAULT_SOIL.source,
+  assumptionRu: DEFAULT_SOIL.tagRu,
+});
 
 export function getSoilAtLatLon(lat, lon) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) throw new TypeError("lat/lon must be finite numbers");
@@ -293,7 +307,7 @@ export function getSoilAtLatLon(lat, lon) {
   const overlay = overlayAt(lat, lon);
   const river = overlay ? null : riverAt(lat, lon);
   let soilClass = region.soilClass;
-  let soilSource = "region";
+  let soilSource = method === DEFAULT_SOIL.source ? DEFAULT_SOIL.source : "region";
   let feature = null;
   if (overlay) {
     soilClass = overlay.soilClass;

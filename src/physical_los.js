@@ -3,11 +3,12 @@
 // Все вычисления детерминированы.
 
 import { readFileSync } from "node:fs";
-import {
+import { withHemisphere, resolveHemisphere,
   toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters,
   latLonToMgrs, mgrsToLatLon, utmToMgrs, NATO_MILS_PER_CIRCLE,
 } from "./mgrs.js";
 import { postureSilhouette } from "./physics_model.js";
+import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 
@@ -25,11 +26,12 @@ function finite(v, name) {
 // ---------------------------------------------------------------- позиции
 
 /** Позиция: строка MGRS, {mgrs}, {lat, lon}, UTM {eastingM|easting, northingM|northing, zone}, pose. */
-export function normalizePosition(pos) {
+export function normalizePosition(pos, context = null, context2 = null) {
+  pos = withHemisphere(pos, context, context2);
   if (pos && typeof pos === "object" && !pos.utm && !pos.pose
       && typeof pos.easting === "number" && typeof pos.northing === "number" && pos.zone !== undefined
       && typeof pos.eastingM !== "number") {
-    pos = { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
+    pos = { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.easting, northingM: pos.northing };
   }
   return toUtm(pos);
 }
@@ -232,8 +234,8 @@ function buildLosCacheKey(spec, obsU, tgtU, eyeH, sil, terrain, segments, obsGro
       segKey += ";" + s.startM + "," + s.endM + "," + s.type + "," + (s.heightM ?? "") + "," + (s.density ?? "") + "," + (s.extinctionPerM ?? "") + "," + (s.opaque ? 1 : 0);
     }
   }
-  return terrTag + "|" + obsU.zone + "|" + (obsU.hemisphere ?? "N") + "|" + obsU.eastingM + "," + obsU.northingM
-    + "|" + tgtU.zone + "|" + (tgtU.hemisphere ?? "N") + "|" + tgtU.eastingM + "," + tgtU.northingM
+  return terrTag + "|" + obsU.zone + "|" + resolveHemisphere(obsU) + "|" + obsU.eastingM + "," + obsU.northingM
+    + "|" + tgtU.zone + "|" + resolveHemisphere(tgtU) + "|" + tgtU.eastingM + "," + tgtU.northingM
     + "|" + eyeH + "|" + sil.bottomM + "," + sil.topM + "|" + obsGround + "," + tgtGround
     + "|" + (curv ? 1 : 0) + "|" + k + "|" + step + "|" + threshold + "|" + segKey;
 }
@@ -287,8 +289,21 @@ function cloneLosResultFromEntry(entry) {
 }
 
 export function computeLineOfSight(spec = {}) {
-  const obsU = normalizePosition(spec.observer);
-  const tgtU = normalizePosition(spec.target);
+  let obsU, tgtU;
+  const obs = spec.observer, tgt = spec.target;
+  if ((!obs || typeof obs !== "object" || obs.hemisphere === "N" || obs.hemisphere === "S" || typeof obs.lat === "number"
+        || (obs.utm && (obs.utm.hemisphere === "N" || obs.utm.hemisphere === "S")))
+      && (!tgt || typeof tgt !== "object" || tgt.hemisphere === "N" || tgt.hemisphere === "S" || typeof tgt.lat === "number"
+        || (tgt.utm && (tgt.utm.hemisphere === "N" || tgt.utm.hemisphere === "S")))) {
+    obsU = normalizePosition(obs);
+    tgtU = normalizePosition(tgt);
+  } else {
+    // Недостающее полушарие берётся из среды/рельефа запроса, активной сетки или другого конца отрезка.
+    const frameH = spec.aoGridFrame ?? spec.env ?? null;
+    const terrainH = typeof spec.terrain === "function" ? (spec.terrain._evalENHemisphere ?? null) : null;
+    obsU = normalizePosition(withHemisphere(obs, frameH, terrainH), null, tgt);
+    tgtU = normalizePosition(withHemisphere(tgt, frameH, terrainH), null, obsU);
+  }
   const D = distanceMeters(obsU, tgtU);
   if (!(D > 0)) throw new RangeError("Observer and target must be distinct positions");
   const az = azimuthDeg(obsU, tgtU);
@@ -352,7 +367,7 @@ export function computeLineOfSight(spec = {}) {
   const obsE = obsU.eastingM;
   const obsN = obsU.northingM;
   const obsZone = obsU.zone;
-  const obsHemi = obsU.hemisphere ?? "N";
+  const obsHemi = resolveHemisphere(obsU);
   const dE = tgtU.eastingM - obsE;
   const dN = tgtU.northingM - obsN;
   const reusablePt = elevNeedsPoint && elevReusePoint ? { eastingM: 0, northingM: 0, zone: obsZone, hemisphere: obsHemi } : null;
@@ -430,7 +445,7 @@ export function computeLineOfSight(spec = {}) {
     }
   } else if (fastUniform) {
     count = n + 1;
-    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && obsZone === 36 && obsHemi === "N" ? elevFn._evalEN : null;
+    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && elevFn._evalENZone === obsZone && elevFn._evalENHemisphere === obsHemi ? elevFn._evalEN : null;
     for (let i = 0; i < count; i++) {
       const x = i === 0 ? 0 : (i === n ? D : (D * i) / n);
       let terr;
@@ -494,7 +509,7 @@ export function computeLineOfSight(spec = {}) {
 
     const extDefault = optics.forest?.extinctionPerM ?? 0.015;
     const forestDensDefault = optics.forest?.defaultDensity ?? 1;
-    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && obsZone === 36 && obsHemi === "N" ? elevFn._evalEN : null;
+    const directEN = elevNeedsPoint && typeof elevFn._evalEN === "function" && elevFn._evalENZone === obsZone && elevFn._evalENHemisphere === obsHemi ? elevFn._evalEN : null;
     const segLen = hasSegs ? segments.length : 0;
     const segStart = segLen ? new Float64Array(segLen) : null;
     const segEnd = segLen ? new Float64Array(segLen) : null;
@@ -634,7 +649,7 @@ export function computeLineOfSight(spec = {}) {
   if (blockingIdx >= 0 && (critical > baseAlt + EPS)) {
     const bx = bDistVal;
     const bf = bx / D;
-    const bp = { eastingM: obsE + dE * bf, northingM: obsN + dN * bf, zone: obsZone };
+    const bp = { eastingM: obsE + dE * bf, northingM: obsN + dN * bf, zone: obsZone, hemisphere: obsHemi };
     const bTerr = bTerrVal;
     const bHard = bHardVal;
     const bDrop = curv ? (bx * bx) / twoR : 0;
@@ -1244,15 +1259,8 @@ export function evaluateSlopePassability(profileId, spec = {}) {
 
 // ---------------------------------------------------------------- опорные точки Гостомеля (AO, 36UUB)
 
-const REFERENCE_RAW = [
-  { id: "antonov_rwy15_threshold", nameRu: "Аэропорт Антонов, порог ВПП 15", lat: 50.617698669433594, lon: 30.181299209594727, elevationM: 156, aoRu: "Аэропорт Антонов (Гостомель), северо-западный порог ВПП 15/33", source: "OurAirports runways.csv UKKM" },
-  { id: "antonov_rwy33_threshold", nameRu: "Аэропорт Антонов, порог ВПП 33", lat: 50.589298248291016, lon: 30.202600479125977, elevationM: 154, aoRu: "Аэропорт Антонов (Гостомель), юго-восточный порог ВПП 15/33", source: "OurAirports runways.csv UKKM" },
-  { id: "antonov_airport_ref", nameRu: "Аэропорт Антонов, контрольная точка аэродрома", lat: 50.6035, lon: 30.1919, elevationM: 156, aoRu: "Аэропорт Антонов (Гостомель), ARP", source: "Wikipedia / OurAirports UKKM" },
-  { id: "hostomel_center", nameRu: "Гостомель, центр посёлка", lat: 50.56917, lon: 30.26528, elevationM: 111, aoRu: "Посёлок Гостомель, центр", source: "Wikipedia Gostomel" },
-  { id: "irpin_bridge_hostomel", nameRu: "Мост через р. Ирпень у Гостомеля", lat: 50.55333, lon: 30.28444, elevationM: 107, aoRu: "Переправа через р. Ирпень (Мостище)", source: "Wikipedia Irpin Bridge, Hostomel" },
-  { id: "moshchun_forest_edge", nameRu: "Мощун, окраина у леса", lat: 50.603, lon: 30.313, elevationM: 114, aoRu: "Мощун, восточная часть AO у леса", source: "Wikipedia Moshchun" },
-  { id: "bucha_station_approach", nameRu: "Станция Буча, подход со стороны Гостомеля", lat: 50.54889, lon: 30.22139, elevationM: 134, aoRu: "Буча, железнодорожная станция, юго-западный подход", source: "Wikipedia Bucha railway station" },
-];
+// Опорные точки встроенного локального набора местности — данные (data/local_terrain/*.json), не логика.
+const REFERENCE_RAW = defaultLocalTerrainDataset()?.referencePoints ?? [];
 
 export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) => {
   const mgrs = latLonToMgrs(r.lat, r.lon, 1);
@@ -1273,7 +1281,7 @@ export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) 
 
 export function hostomelReferencePoint(id) {
   const p = HOSTOMEL_AO_REFERENCE_POINTS.find((q) => q.id === id);
-  if (!p) throw new RangeError("Unknown Hostomel reference point: " + id);
+  if (!p) throw new RangeError("Unknown local reference point: " + id);
   return p;
 }
 

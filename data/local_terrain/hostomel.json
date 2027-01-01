@@ -1,0 +1,2107 @@
+{
+ "format": "frago-local-terrain-1",
+ "id": "hostomel",
+ "labelRu": "Гостомель",
+ "note": "Локальные данные офлайн-модели: нарисованные вручную зоны, опорные высоты и поправки рельефа. Используются только если район боя пересекает extent.",
+ "defaultOffline": true,
+ "extent": {
+  "latMin": 50.5299,
+  "latMax": 50.6228,
+  "lonMin": 30.1725,
+  "lonMax": 30.3394
+ },
+ "zonesExtentComputed": {
+  "latMin": 50.529984356759265,
+  "latMax": 50.62278040409159,
+  "lonMin": 30.172590223932957,
+  "lonMax": 30.339365691803778
+ },
+ "grid": {
+  "zone": 36,
+  "hemisphere": "N"
+ },
+ "envKind": "hostomel_terrain_env",
+ "aoLabelRu": "Гостомель",
+ "referencePoints": [
+  {
+   "id": "antonov_rwy15_threshold",
+   "nameRu": "Аэропорт Антонов, порог ВПП 15",
+   "lat": 50.617698669433594,
+   "lon": 30.181299209594727,
+   "elevationM": 156,
+   "aoRu": "Аэропорт Антонов (Гостомель), северо-западный порог ВПП 15/33",
+   "source": "OurAirports runways.csv UKKM",
+   "mgrs": "36UUB0060711105",
+   "mgrs1m": "36UUB0060711105",
+   "mgrs10m": "36UUB00601110",
+   "mgrs100m": "36UUB006111",
+   "zone": 36,
+   "eastingM": 300607.5,
+   "northingM": 5611105.5,
+   "gridZone": "36U",
+   "square": "UB"
+  },
+  {
+   "id": "antonov_rwy33_threshold",
+   "nameRu": "Аэропорт Антонов, порог ВПП 33",
+   "lat": 50.589298248291016,
+   "lon": 30.202600479125977,
+   "elevationM": 154,
+   "aoRu": "Аэропорт Антонов (Гостомель), юго-восточный порог ВПП 15/33",
+   "source": "OurAirports runways.csv UKKM",
+   "mgrs": "36UUB0199407890",
+   "mgrs1m": "36UUB0199407890",
+   "mgrs10m": "36UUB01990789",
+   "mgrs100m": "36UUB019078",
+   "zone": 36,
+   "eastingM": 301994.5,
+   "northingM": 5607890.5,
+   "gridZone": "36U",
+   "square": "UB"
+  },
+  {
+   "id": "antonov_airport_ref",
+   "nameRu": "Аэропорт Антонов, контрольная точка аэродрома",
+   "lat": 50.6035,
+   "lon": 30.1919,
+   "elevationM": 156,
+   "aoRu": "Аэропорт Антонов (Гостомель), ARP",
+   "source": "Wikipedia / OurAirports UKKM",
+   "mgrs": "36UUB0129709498",
+   "mgrs1m": "36UUB0129709498",
+   "mgrs10m": "36UUB01290949",
+   "mgrs100m": "36UUB012094",
+   "zone": 36,
+   "eastingM": 301297.5,
+   "northingM": 5609498.5,
+   "gridZone": "36U",
+   "square": "UB"
+  },
+  {
+   "id": "hostomel_center",
+   "nameRu": "Гостомель, центр посёлка",
+   "lat": 50.56917,
+   "lon": 30.26528,
+   "elevationM": 111,
+   "aoRu": "Посёлок Гостомель, центр",
+   "source": "Wikipedia Gostomel",
+   "mgrs": "36UUB0634805487",
+   "mgrs1m": "36UUB0634805487",
+   "mgrs10m": "36UUB06340548",
+   "mgrs100m": "36UUB063054",
+   "zone": 36,
+   "eastingM": 306348.5,
+   "northingM": 5605487.5,
+   "gridZone": "36U",
+   "square": "UB"
+  },
+  {
+   "id": "irpin_bridge_hostomel",
+   "nameRu": "Мост через р. Ирпень у Гостомеля",
+   "lat": 50.55333,
+   "lon": 30.28444,
+   "elevationM": 107,
+   "aoRu": "Переправа через р. Ирпень (Мостище)",
+   "source": "Wikipedia Irpin Bridge, Hostomel",
+   "mgrs": "36UUB0764003676",
+   "mgrs1m": "36UUB0764003676",
+   "mgrs10m": "36UUB07640367",
+   "mgrs100m": "36UUB076036",
+   "zone": 36,
+   "eastingM": 307640.5,
+   "northingM": 5603676.5,
+   "gridZone": "36U",
+   "square": "UB"
+  },
+  {
+   "id": "moshchun_forest_edge",
+   "nameRu": "Мощун, окраина у леса",
+   "lat": 50.603,
+   "lon": 30.313,
+   "elevationM": 114,
+   "aoRu": "Мощун, восточная часть AO у леса",
+   "source": "Wikipedia Moshchun",
+   "mgrs": "36UUB0986309124",
+   "mgrs1m": "36UUB0986309124",
+   "mgrs10m": "36UUB09860912",
+   "mgrs100m": "36UUB098091",
+   "zone": 36,
+   "eastingM": 309863.5,
+   "northingM": 5609124.5,
+   "gridZone": "36U",
+   "square": "UB"
+  },
+  {
+   "id": "bucha_station_approach",
+   "nameRu": "Станция Буча, подход со стороны Гостомеля",
+   "lat": 50.54889,
+   "lon": 30.22139,
+   "elevationM": 134,
+   "aoRu": "Буча, железнодорожная станция, юго-западный подход",
+   "source": "Wikipedia Bucha railway station",
+   "mgrs": "36UUB0315603348",
+   "mgrs1m": "36UUB0315603348",
+   "mgrs10m": "36UUB03150334",
+   "mgrs100m": "36UUB031033",
+   "zone": 36,
+   "eastingM": 303156.5,
+   "northingM": 5603348.5,
+   "gridZone": "36U",
+   "square": "UB"
+  }
+ ],
+ "controlPoints": [
+  {
+   "id": "antonov_rwy15_threshold",
+   "kind": "reference",
+   "eastingM": 300607.5,
+   "northingM": 5611105.5,
+   "elevationM": 156,
+   "mgrs": "36UUB0060711105"
+  },
+  {
+   "id": "antonov_rwy33_threshold",
+   "kind": "reference",
+   "eastingM": 301994.5,
+   "northingM": 5607890.5,
+   "elevationM": 154,
+   "mgrs": "36UUB0199407890"
+  },
+  {
+   "id": "antonov_airport_ref",
+   "kind": "reference",
+   "eastingM": 301297.5,
+   "northingM": 5609498.5,
+   "elevationM": 156,
+   "mgrs": "36UUB0129709498"
+  },
+  {
+   "id": "hostomel_center",
+   "kind": "reference",
+   "eastingM": 306348.5,
+   "northingM": 5605487.5,
+   "elevationM": 111,
+   "mgrs": "36UUB0634805487"
+  },
+  {
+   "id": "irpin_bridge_hostomel",
+   "kind": "reference",
+   "eastingM": 307640.5,
+   "northingM": 5603676.5,
+   "elevationM": 107,
+   "mgrs": "36UUB0764003676"
+  },
+  {
+   "id": "moshchun_forest_edge",
+   "kind": "reference",
+   "eastingM": 309863.5,
+   "northingM": 5609124.5,
+   "elevationM": 114,
+   "mgrs": "36UUB0986309124"
+  },
+  {
+   "id": "bucha_station_approach",
+   "kind": "reference",
+   "eastingM": 303156.5,
+   "northingM": 5603348.5,
+   "elevationM": 134,
+   "mgrs": "36UUB0315603348"
+  },
+  {
+   "id": "ridge_west_of_airport",
+   "kind": "model",
+   "eastingM": 297800,
+   "northingM": 5610500,
+   "elevationM": 178,
+   "mgrs": "36UTB9780010500"
+  },
+  {
+   "id": "ridge_northwest",
+   "kind": "model",
+   "eastingM": 299200,
+   "northingM": 5613200,
+   "elevationM": 174,
+   "mgrs": "36UTB9920013200"
+  },
+  {
+   "id": "high_ground_north",
+   "kind": "model",
+   "eastingM": 303800,
+   "northingM": 5613800,
+   "elevationM": 170,
+   "mgrs": "36UUB0380013800"
+  },
+  {
+   "id": "ridge_southwest_bucha",
+   "kind": "model",
+   "eastingM": 300600,
+   "northingM": 5602600,
+   "elevationM": 168,
+   "mgrs": "36UUB0060002600"
+  },
+  {
+   "id": "upland_south",
+   "kind": "model",
+   "eastingM": 305000,
+   "northingM": 5601500,
+   "elevationM": 150,
+   "mgrs": "36UUB0500001500"
+  },
+  {
+   "id": "terrace_east_airport",
+   "kind": "model",
+   "eastingM": 304200,
+   "northingM": 5608600,
+   "elevationM": 140,
+   "mgrs": "36UUB0420008600"
+  }
+ ],
+ "zones": [
+  {
+   "id": "antonov_hangar_1",
+   "kind": "building",
+   "labelRu": "Ангар аэродрома Антонов №1",
+   "heightM": 18,
+   "polygon": [
+    {
+     "eastingM": 301809.13,
+     "northingM": 5609309.54,
+     "easting": 301809.13,
+     "northing": 5609309.54,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0180909309",
+     "lat": 50.601978537031634,
+     "lon": 30.19922157170913
+    },
+    {
+     "eastingM": 301761.6,
+     "northingM": 5609419.73,
+     "easting": 301761.6,
+     "northing": 5609419.73,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0176109419",
+     "lat": 50.602952102151455,
+     "lon": 30.19849187119098
+    },
+    {
+     "eastingM": 301825.87,
+     "northingM": 5609447.46,
+     "easting": 301825.87,
+     "northing": 5609447.46,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0182509447",
+     "lat": 50.60322299955313,
+     "lon": 30.199384238371294
+    },
+    {
+     "eastingM": 301873.4,
+     "northingM": 5609337.27,
+     "easting": 301873.4,
+     "northing": 5609337.27,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0187309337",
+     "lat": 50.6022494286477,
+     "lon": 30.200113925101732
+    }
+   ]
+  },
+  {
+   "id": "antonov_hangar_2",
+   "kind": "building",
+   "labelRu": "Ангар аэродрома Антонов №2",
+   "heightM": 18,
+   "polygon": [
+    {
+     "eastingM": 301929.9,
+     "northingM": 5609105.32,
+     "easting": 301929.9,
+     "northing": 5609105.32,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0192909105",
+     "lat": 50.600185149453125,
+     "lon": 30.201035038792725
+    },
+    {
+     "eastingM": 301886.33,
+     "northingM": 5609206.32,
+     "easting": 301886.33,
+     "northing": 5609206.32,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0188609206",
+     "lat": 50.60107759598073,
+     "lon": 30.200366208544096
+    },
+    {
+     "eastingM": 301945.1,
+     "northingM": 5609231.68,
+     "easting": 301945.1,
+     "northing": 5609231.68,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0194509231",
+     "lat": 50.60132526043223,
+     "lon": 30.201182065025478
+    },
+    {
+     "eastingM": 301988.67,
+     "northingM": 5609130.68,
+     "easting": 301988.67,
+     "northing": 5609130.68,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0198809130",
+     "lat": 50.60043280905632,
+     "lon": 30.20185088371909
+    }
+   ]
+  },
+  {
+   "id": "antonov_terminal",
+   "kind": "building",
+   "labelRu": "Служебно-техническое здание аэродрома",
+   "heightM": 9,
+   "polygon": [
+    {
+     "eastingM": 301677.5,
+     "northingM": 5609658.5,
+     "easting": 301677.5,
+     "northing": 5609658.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0167709658",
+     "lat": 50.60506826861684,
+     "lon": 30.19717744470927
+    },
+    {
+     "eastingM": 301767.5,
+     "northingM": 5609658.5,
+     "easting": 301767.5,
+     "northing": 5609658.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0176709658",
+     "lat": 50.60509884709918,
+     "lon": 30.198447762956903
+    },
+    {
+     "eastingM": 301767.5,
+     "northingM": 5609718.5,
+     "easting": 301767.5,
+     "northing": 5609718.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0176709718",
+     "lat": 50.60563778819886,
+     "lon": 30.19841573617134
+    },
+    {
+     "eastingM": 301677.5,
+     "northingM": 5609718.5,
+     "easting": 301677.5,
+     "northing": 5609718.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0167709718",
+     "lat": 50.605607209133844,
+     "lon": 30.197145403448076
+    }
+   ]
+  },
+  {
+   "id": "antonov_tower",
+   "kind": "building",
+   "labelRu": "КДП (вышка) аэродрома",
+   "heightM": 24,
+   "polygon": [
+    {
+     "eastingM": 301627.5,
+     "northingM": 5609748.5,
+     "easting": 301627.5,
+     "northing": 5609748.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0162709748",
+     "lat": 50.60585968485723,
+     "lon": 30.196423638979468
+    },
+    {
+     "eastingM": 301647.5,
+     "northingM": 5609748.5,
+     "easting": 301647.5,
+     "northing": 5609748.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0164709748",
+     "lat": 50.6058664831741,
+     "lon": 30.196705936286207
+    },
+    {
+     "eastingM": 301647.5,
+     "northingM": 5609768.5,
+     "easting": 301647.5,
+     "northing": 5609768.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0164709768",
+     "lat": 50.6060461299231,
+     "lon": 30.196695253876328
+    },
+    {
+     "eastingM": 301627.5,
+     "northingM": 5609768.5,
+     "easting": 301627.5,
+     "northing": 5609768.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0162709768",
+     "lat": 50.60603933156308,
+     "lon": 30.196412955497408
+    }
+   ]
+  },
+  {
+   "id": "gostomel_block_1",
+   "kind": "building",
+   "labelRu": "Гостомель, квартал застройки №1",
+   "heightM": 12,
+   "polygon": [
+    {
+     "eastingM": 306128.5,
+     "northingM": 5605427.5,
+     "easting": 306128.5,
+     "northing": 5605427.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0612805427",
+     "lat": 50.56855750227433,
+     "lon": 30.262210899931915
+    },
+    {
+     "eastingM": 306208.5,
+     "northingM": 5605427.5,
+     "easting": 306208.5,
+     "northing": 5605427.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0620805427",
+     "lat": 50.5685840397691,
+     "lon": 30.26333926074426
+    },
+    {
+     "eastingM": 306208.5,
+     "northingM": 5605527.5,
+     "easting": 306208.5,
+     "northing": 5605527.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0620805527",
+     "lat": 50.5694823298192,
+     "lon": 30.263287185259742
+    },
+    {
+     "eastingM": 306128.5,
+     "northingM": 5605527.5,
+     "easting": 306128.5,
+     "northing": 5605527.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0612805527",
+     "lat": 50.56945579148184,
+     "lon": 30.262158803041302
+    }
+   ]
+  },
+  {
+   "id": "gostomel_block_2",
+   "kind": "building",
+   "labelRu": "Гостомель, квартал застройки №2",
+   "heightM": 9,
+   "polygon": [
+    {
+     "eastingM": 306248.5,
+     "northingM": 5605567.5,
+     "easting": 306248.5,
+     "northing": 5605567.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0624805567",
+     "lat": 50.569854911030895,
+     "lon": 30.263830550350463
+    },
+    {
+     "eastingM": 306368.5,
+     "northingM": 5605567.5,
+     "easting": 306368.5,
+     "northing": 5605567.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0636805567",
+     "lat": 50.56989469037298,
+     "lon": 30.265523140976597
+    },
+    {
+     "eastingM": 306368.5,
+     "northingM": 5605617.5,
+     "easting": 306368.5,
+     "northing": 5605617.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0636805617",
+     "lat": 50.57034383613765,
+     "lon": 30.26549712311703
+    },
+    {
+     "eastingM": 306248.5,
+     "northingM": 5605617.5,
+     "easting": 306248.5,
+     "northing": 5605617.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0624805617",
+     "lat": 50.570304056164034,
+     "lon": 30.263804516435243
+    }
+   ]
+  },
+  {
+   "id": "gostomel_block_3",
+   "kind": "building",
+   "labelRu": "Гостомель, квартал застройки №3",
+   "heightM": 6,
+   "polygon": [
+    {
+     "eastingM": 306408.5,
+     "northingM": 5605307.5,
+     "easting": 306408.5,
+     "northing": 5605307.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0640805307",
+     "lat": 50.56757238490406,
+     "lon": 30.266222593064867
+    },
+    {
+     "eastingM": 306498.5,
+     "northingM": 5605307.5,
+     "easting": 306498.5,
+     "northing": 5605307.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0649805307",
+     "lat": 50.56760219467936,
+     "lon": 30.267491976879683
+    },
+    {
+     "eastingM": 306498.5,
+     "northingM": 5605367.5,
+     "easting": 306498.5,
+     "northing": 5605367.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0649805367",
+     "lat": 50.56814117069006,
+     "lon": 30.267460780371493
+    },
+    {
+     "eastingM": 306408.5,
+     "northingM": 5605367.5,
+     "easting": 306408.5,
+     "northing": 5605367.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0640805367",
+     "lat": 50.568111360346855,
+     "lon": 30.266191382108445
+    }
+   ]
+  },
+  {
+   "id": "bucha_block_1",
+   "kind": "building",
+   "labelRu": "Буча, застройка у станции",
+   "heightM": 9,
+   "polygon": [
+    {
+     "eastingM": 302896.5,
+     "northingM": 5603468.5,
+     "easting": 302896.5,
+     "northing": 5603468.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0289603468",
+     "lat": 50.54987940548004,
+     "lon": 30.217663524613954
+    },
+    {
+     "eastingM": 303036.5,
+     "northingM": 5603468.5,
+     "easting": 303036.5,
+     "northing": 5603468.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0303603468",
+     "lat": 50.549926581653814,
+     "lon": 30.21963730285779
+    },
+    {
+     "eastingM": 303036.5,
+     "northingM": 5603548.5,
+     "easting": 303036.5,
+     "northing": 5603548.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0303603548",
+     "lat": 50.550645189582454,
+     "lon": 30.219595005961537
+    },
+    {
+     "eastingM": 302896.5,
+     "northingM": 5603548.5,
+     "easting": 302896.5,
+     "northing": 5603548.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0289603548",
+     "lat": 50.55059801221054,
+     "lon": 30.21762119778566
+    }
+   ]
+  },
+  {
+   "id": "moshchun_forest",
+   "kind": "forest",
+   "labelRu": "Лес у Мощуна",
+   "heightM": 18,
+   "density": 1,
+   "polygon": [
+    {
+     "eastingM": 310013.5,
+     "northingM": 5608824.5,
+     "easting": 310013.5,
+     "northing": 5608824.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB1001308824",
+     "lat": 50.60034977781315,
+     "lon": 30.315272998042246
+    },
+    {
+     "eastingM": 311363.5,
+     "northingM": 5608624.5,
+     "easting": 311363.5,
+     "northing": 5608624.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB1136308624",
+     "lat": 50.59899098061879,
+     "lon": 30.334429530629905
+    },
+    {
+     "eastingM": 311763.5,
+     "northingM": 5610024.5,
+     "easting": 311763.5,
+     "northing": 5610024.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB1176310024",
+     "lat": 50.61169688931192,
+     "lon": 30.339365691803778
+    },
+    {
+     "eastingM": 310763.5,
+     "northingM": 5610624.5,
+     "easting": 310763.5,
+     "northing": 5610624.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB1076310624",
+     "lat": 50.616763367387115,
+     "lon": 30.324941636115
+    },
+    {
+     "eastingM": 309963.5,
+     "northingM": 5609924.5,
+     "easting": 309963.5,
+     "northing": 5609924.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0996309924",
+     "lat": 50.610215045800494,
+     "lon": 30.314004374342858
+    }
+   ]
+  },
+  {
+   "id": "airport_perimeter_treeline_w",
+   "kind": "treeline",
+   "labelRu": "Лесополоса западной границы аэродрома",
+   "heightM": 14,
+   "density": 0.8,
+   "polygon": [
+    {
+     "eastingM": 300024.8,
+     "northingM": 5611146.27,
+     "easting": 300024.8,
+     "northing": 5611146.27,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0002411146",
+     "lat": 50.61786765637901,
+     "lon": 30.17304921574805
+    },
+    {
+     "eastingM": 301570.25,
+     "northingM": 5607563.99,
+     "easting": 301570.25,
+     "northing": 5607563.99,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0157007563",
+     "lat": 50.58621819812073,
+     "lon": 30.196782185358302
+    },
+    {
+     "eastingM": 301537.2,
+     "northingM": 5607549.73,
+     "easting": 301537.2,
+     "northing": 5607549.73,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0153707549",
+     "lat": 50.586078872487896,
+     "lon": 30.196323423911736
+    },
+    {
+     "eastingM": 299991.75,
+     "northingM": 5611132.01,
+     "easting": 299991.75,
+     "northing": 5611132.01,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UTB9999111132",
+     "lat": 50.61772823396162,
+     "lon": 30.172590223932957
+    }
+   ]
+  },
+  {
+   "id": "gostomel_treeline",
+   "kind": "treeline",
+   "labelRu": "Лесополоса у Гостомеля",
+   "heightM": 12,
+   "density": 0.7,
+   "polygon": [
+    {
+     "eastingM": 305746.61,
+     "northingM": 5606001.37,
+     "easting": 305746.61,
+     "northing": 5606001.37,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0574606001",
+     "lat": 50.57358567251073,
+     "lon": 30.256524937786594
+    },
+    {
+     "eastingM": 306846.61,
+     "northingM": 5606151.37,
+     "easting": 306846.61,
+     "northing": 5606151.37,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0684606151",
+     "lat": 50.57529783257794,
+     "lon": 30.271963744697928
+    },
+    {
+     "eastingM": 306850.39,
+     "northingM": 5606123.63,
+     "easting": 306850.39,
+     "northing": 5606123.63,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0685006123",
+     "lat": 50.57504986707054,
+     "lon": 30.272031517082382
+    },
+    {
+     "eastingM": 305750.39,
+     "northingM": 5605973.63,
+     "easting": 305750.39,
+     "northing": 5605973.63,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0575005973",
+     "lat": 50.573337717185105,
+     "lon": 30.256592788127705
+    }
+   ]
+  },
+  {
+   "id": "irpin_floodplain_brush",
+   "kind": "brush",
+   "labelRu": "Кустарник поймы р. Ирпень",
+   "heightM": 2.5,
+   "polygon": [
+    {
+     "eastingM": 307775.4,
+     "northingM": 5604233.44,
+     "easting": 307775.4,
+     "northing": 5604233.44,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0777504233",
+     "lat": 50.55837526478606,
+     "lon": 30.286056502653423
+    },
+    {
+     "eastingM": 307745.4,
+     "northingM": 5603793.44,
+     "easting": 307745.4,
+     "northing": 5603793.44,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0774503793",
+     "lat": 50.554412839867624,
+     "lon": 30.28586060377279
+    },
+    {
+     "eastingM": 307655.6,
+     "northingM": 5603799.56,
+     "easting": 307655.6,
+     "northing": 5603799.56,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0765503799",
+     "lat": 50.55443830018929,
+     "lon": 30.28459133259321
+    },
+    {
+     "eastingM": 307685.6,
+     "northingM": 5604239.56,
+     "easting": 307685.6,
+     "northing": 5604239.56,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0768504239",
+     "lat": 50.55840072554805,
+     "lon": 30.284787124902095
+    }
+   ]
+  },
+  {
+   "id": "irpin_river",
+   "kind": "river",
+   "labelRu": "Русло р. Ирпень",
+   "polygon": [
+    {
+     "eastingM": 309733.76,
+     "northingM": 5611315.93,
+     "easting": 309733.76,
+     "northing": 5611315.93,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0973311315",
+     "lat": 50.62263961698949,
+     "lon": 30.310047699164784
+    },
+    {
+     "eastingM": 309184.6,
+     "northingM": 5610018.28,
+     "easting": 309184.6,
+     "northing": 5610018.28,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0918410018",
+     "lat": 50.61080324844729,
+     "lon": 30.302960113458767
+    },
+    {
+     "eastingM": 307921.8,
+     "northingM": 5605171,
+     "easting": 307921.8,
+     "northing": 5605171,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0792105171",
+     "lat": 50.5668456269504,
+     "lon": 30.287637341952745
+    },
+    {
+     "eastingM": 307702.18,
+     "northingM": 5604272.74,
+     "easting": 307702.18,
+     "northing": 5604272.74,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0770204272",
+     "lat": 50.55870425085797,
+     "lon": 30.285003690306212
+    },
+    {
+     "eastingM": 307662.34,
+     "northingM": 5603673.81,
+     "easting": 307662.34,
+     "northing": 5603673.81,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0766203673",
+     "lat": 50.55331090548711,
+     "lon": 30.28475118086476
+    },
+    {
+     "eastingM": 307542.49,
+     "northingM": 5602975.95,
+     "easting": 307542.49,
+     "northing": 5602975.95,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0754202975",
+     "lat": 50.547002513807804,
+     "lon": 30.283421912083895
+    },
+    {
+     "eastingM": 307622.19,
+     "northingM": 5602080.15,
+     "easting": 307622.19,
+     "northing": 5602080.15,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0762202080",
+     "lat": 50.538981710047345,
+     "lon": 30.285007974371865
+    },
+    {
+     "eastingM": 307861.89,
+     "northingM": 5601081.63,
+     "easting": 307861.89,
+     "northing": 5601081.63,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0786101081",
+     "lat": 50.53009065052102,
+     "lon": 30.288901296933204
+    },
+    {
+     "eastingM": 307819.11,
+     "northingM": 5601071.37,
+     "easting": 307819.11,
+     "northing": 5601071.37,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0781901071",
+     "lat": 50.529984356759265,
+     "lon": 30.288303604212047
+    },
+    {
+     "eastingM": 307578.81,
+     "northingM": 5602072.85,
+     "easting": 307578.81,
+     "northing": 5602072.85,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0757802072",
+     "lat": 50.53890179332213,
+     "lon": 30.284400138870183
+    },
+    {
+     "eastingM": 307498.51,
+     "northingM": 5602977.05,
+     "easting": 307498.51,
+     "northing": 5602977.05,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0749802977",
+     "lat": 50.5469979138043,
+     "lon": 30.28280121201101
+    },
+    {
+     "eastingM": 307618.66,
+     "northingM": 5603679.19,
+     "easting": 307618.66,
+     "northing": 5603679.19,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0761803679",
+     "lat": 50.55334481939287,
+     "lon": 30.284132641792667
+    },
+    {
+     "eastingM": 307658.82,
+     "northingM": 5604280.26,
+     "easting": 307658.82,
+     "northing": 5604280.26,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0765804280",
+     "lat": 50.55875749111732,
+     "lon": 30.28438844455286
+    },
+    {
+     "eastingM": 307879.2,
+     "northingM": 5605182,
+     "easting": 307879.2,
+     "northing": 5605182,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0787905181",
+     "lat": 50.56693036472213,
+     "lon": 30.287030757119624
+    },
+    {
+     "eastingM": 309142.4,
+     "northingM": 5610030.72,
+     "easting": 309142.4,
+     "northing": 5610030.72,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0914210030",
+     "lat": 50.61090124321733,
+     "lon": 30.302357907272608
+    },
+    {
+     "eastingM": 309693.24,
+     "northingM": 5611333.07,
+     "easting": 309693.24,
+     "northing": 5611333.07,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0969311333",
+     "lat": 50.62278040409159,
+     "lon": 30.309466676820307
+    }
+   ],
+   "centerline": [
+    {
+     "eastingM": 309713.5,
+     "northingM": 5611324.5,
+     "easting": 309713.5,
+     "northing": 5611324.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0971311324",
+     "lat": 50.622710010910154,
+     "lon": 30.30975718841478
+    },
+    {
+     "eastingM": 309163.5,
+     "northingM": 5610024.5,
+     "easting": 309163.5,
+     "northing": 5610024.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0916310024",
+     "lat": 50.61085224622683,
+     "lon": 30.302659010664684
+    },
+    {
+     "eastingM": 307900.5,
+     "northingM": 5605176.5,
+     "easting": 307900.5,
+     "northing": 5605176.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0790005176",
+     "lat": 50.56688799623595,
+     "lon": 30.2873340497938
+    },
+    {
+     "eastingM": 307680.5,
+     "northingM": 5604276.5,
+     "easting": 307680.5,
+     "northing": 5604276.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0768004276",
+     "lat": 50.558730871397074,
+     "lon": 30.284696067587447
+    },
+    {
+     "eastingM": 307640.5,
+     "northingM": 5603676.5,
+     "easting": 307640.5,
+     "northing": 5603676.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0764003676",
+     "lat": 50.55332786285278,
+     "lon": 30.28444191142387
+    },
+    {
+     "eastingM": 307520.5,
+     "northingM": 5602976.5,
+     "easting": 307520.5,
+     "northing": 5602976.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0752002976",
+     "lat": 50.547000214219736,
+     "lon": 30.283111562016188
+    },
+    {
+     "eastingM": 307600.5,
+     "northingM": 5602076.5,
+     "easting": 307600.5,
+     "northing": 5602076.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0760002076",
+     "lat": 50.53894175207775,
+     "lon": 30.284704056349256
+    },
+    {
+     "eastingM": 307840.5,
+     "northingM": 5601076.5,
+     "easting": 307840.5,
+     "northing": 5601076.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0784001076",
+     "lat": 50.53003750401887,
+     "lon": 30.28860245022281
+    }
+   ]
+  },
+  {
+   "id": "irpin_bridge_hostomel",
+   "kind": "bridge",
+   "labelRu": "Мост через р. Ирпень у Гостомеля",
+   "widthM": 12,
+   "polygon": [
+    {
+     "eastingM": 307565.5,
+     "northingM": 5603667.5,
+     "easting": 307565.5,
+     "northing": 5603667.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0756503667",
+     "lat": 50.553222333599464,
+     "lon": 30.283389045830745
+    },
+    {
+     "eastingM": 307715.5,
+     "northingM": 5603667.5,
+     "easting": 307715.5,
+     "northing": 5603667.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0771503667",
+     "lat": 50.55327168702115,
+     "lon": 30.28550407455998
+    },
+    {
+     "eastingM": 307715.5,
+     "northingM": 5603685.5,
+     "easting": 307715.5,
+     "northing": 5603685.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0771503685",
+     "lat": 50.553433382651654,
+     "lon": 30.285494782083788
+    },
+    {
+     "eastingM": 307565.5,
+     "northingM": 5603685.5,
+     "easting": 307565.5,
+     "northing": 5603685.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0756503685",
+     "lat": 50.55338402894791,
+     "lon": 30.283379746136006
+    }
+   ],
+   "points": [
+    {
+     "eastingM": 307570.5,
+     "northingM": 5603672.5,
+     "easting": 307570.5,
+     "northing": 5603672.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0757003672",
+     "lat": 50.55326889470954,
+     "lon": 30.28345696351994
+    },
+    {
+     "eastingM": 307710.5,
+     "northingM": 5603680.5,
+     "easting": 307710.5,
+     "northing": 5603680.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0771003680",
+     "lat": 50.55338682269675,
+     "lon": 30.285426862109034
+    }
+   ]
+  },
+  {
+   "id": "irpin_ford_south",
+   "kind": "ford",
+   "labelRu": "Брод через р. Ирпень южнее моста",
+   "widthM": 10,
+   "depthM": 0.6,
+   "polygon": [
+    {
+     "eastingM": 307465.5,
+     "northingM": 5602978.5,
+     "easting": 307465.5,
+     "northing": 5602978.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0746502978",
+     "lat": 50.54700007425473,
+     "lon": 30.282335121738924
+    },
+    {
+     "eastingM": 307595.5,
+     "northingM": 5602978.5,
+     "easting": 307595.5,
+     "northing": 5602978.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0759502978",
+     "lat": 50.54704286224966,
+     "lon": 30.284167903450452
+    },
+    {
+     "eastingM": 307595.5,
+     "northingM": 5602994.5,
+     "easting": 307595.5,
+     "northing": 5602994.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0759502994",
+     "lat": 50.54718659169465,
+     "lon": 30.28415964124099
+    },
+    {
+     "eastingM": 307465.5,
+     "northingM": 5602994.5,
+     "easting": 307465.5,
+     "northing": 5602994.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0746502994",
+     "lat": 50.54714380348238,
+     "lon": 30.282326853970517
+    }
+   ],
+   "points": [
+    {
+     "eastingM": 307470.5,
+     "northingM": 5602986.5,
+     "easting": 307470.5,
+     "northing": 5602986.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0747002986",
+     "lat": 50.547073585098296,
+     "lon": 30.282401479492137
+    },
+    {
+     "eastingM": 307590.5,
+     "northingM": 5602986.5,
+     "easting": 307590.5,
+     "northing": 5602986.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0759002986",
+     "lat": 50.54711308180931,
+     "lon": 30.284093280560796
+    }
+   ]
+  },
+  {
+   "id": "railway_kyiv_korosten",
+   "kind": "railway",
+   "labelRu": "Железная дорога Киев — Коростень (насыпь)",
+   "type": "embankment",
+   "polygon": [
+    {
+     "eastingM": 300553.37,
+     "northingM": 5602456.94,
+     "easting": 300553.37,
+     "northing": 5602456.94,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0055302456",
+     "lat": 50.539998667021734,
+     "lon": 30.185171224338546
+    },
+    {
+     "eastingM": 301953.56,
+     "northingM": 5602977,
+     "easting": 301953.56,
+     "northing": 5602977,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0195302977",
+     "lat": 50.54514593940667,
+     "lon": 30.20463088897816
+    },
+    {
+     "eastingM": 303154.04,
+     "northingM": 5603357.16,
+     "easting": 303154.04,
+     "northing": 5603357.16,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0315403357",
+     "lat": 50.54896601852069,
+     "lon": 30.221353282274777
+    },
+    {
+     "eastingM": 304454.8,
+     "northingM": 5603687.34,
+     "easting": 304454.8,
+     "northing": 5603687.34,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0445403687",
+     "lat": 50.552368388118154,
+     "lon": 30.239518477681713
+    },
+    {
+     "eastingM": 305855.79,
+     "northingM": 5603877.47,
+     "easting": 305855.79,
+     "northing": 5603877.47,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0585503877",
+     "lat": 50.554543242642055,
+     "lon": 30.259172757688816
+    },
+    {
+     "eastingM": 307356.26,
+     "northingM": 5603917.5,
+     "easting": 307356.26,
+     "northing": 5603917.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0735603917",
+     "lat": 50.55539915880514,
+     "lon": 30.28030942458247
+    },
+    {
+     "eastingM": 307356.74,
+     "northingM": 5603899.5,
+     "easting": 307356.74,
+     "northing": 5603899.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0735603899",
+     "lat": 50.555237679504486,
+     "lon": 30.280325498086086
+    },
+    {
+     "eastingM": 305857.21,
+     "northingM": 5603859.53,
+     "easting": 305857.21,
+     "northing": 5603859.53,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0585703859",
+     "lat": 50.55438252932798,
+     "lon": 30.259202177491034
+    },
+    {
+     "eastingM": 304458.2,
+     "northingM": 5603669.66,
+     "easting": 304458.2,
+     "northing": 5603669.66,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0445803669",
+     "lat": 50.55221075494643,
+     "lon": 30.239575752287465
+    },
+    {
+     "eastingM": 303158.96,
+     "northingM": 5603339.84,
+     "easting": 303158.96,
+     "northing": 5603339.84,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0315803339",
+     "lat": 50.54881213771545,
+     "lon": 30.221431758816266
+    },
+    {
+     "eastingM": 301959.44,
+     "northingM": 5602960,
+     "easting": 301959.44,
+     "northing": 5602960,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0195902959",
+     "lat": 50.54499514336742,
+     "lon": 30.204722930695652
+    },
+    {
+     "eastingM": 300559.63,
+     "northingM": 5602440.06,
+     "easting": 300559.63,
+     "northing": 5602440.06,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0055902440",
+     "lat": 50.53984923891415,
+     "lon": 30.1852685912296
+    }
+   ],
+   "points": [
+    {
+     "eastingM": 300556.5,
+     "northingM": 5602448.5,
+     "easting": 300556.5,
+     "northing": 5602448.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0055602448",
+     "lat": 50.539923952979805,
+     "lon": 30.18521990786303
+    },
+    {
+     "eastingM": 301956.5,
+     "northingM": 5602968.5,
+     "easting": 301956.5,
+     "northing": 5602968.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0195602968",
+     "lat": 50.54507054139777,
+     "lon": 30.20467690991245
+    },
+    {
+     "eastingM": 303156.5,
+     "northingM": 5603348.5,
+     "easting": 303156.5,
+     "northing": 5603348.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0315603348",
+     "lat": 50.548889078126166,
+     "lon": 30.221392520611744
+    },
+    {
+     "eastingM": 304456.5,
+     "northingM": 5603678.5,
+     "easting": 304456.5,
+     "northing": 5603678.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0445603678",
+     "lat": 50.55228957153707,
+     "lon": 30.23954711503484
+    },
+    {
+     "eastingM": 305856.5,
+     "northingM": 5603868.5,
+     "easting": 305856.5,
+     "northing": 5603868.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0585603868",
+     "lat": 50.55446288598684,
+     "lon": 30.259187467617608
+    },
+    {
+     "eastingM": 307356.5,
+     "northingM": 5603908.5,
+     "easting": 307356.5,
+     "northing": 5603908.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0735603908",
+     "lat": 50.555318419155796,
+     "lon": 30.280317461350705
+    }
+   ]
+  },
+  {
+   "id": "railway_level_crossing_bucha",
+   "kind": "level_crossing",
+   "labelRu": "Железнодорожный переезд восточнее ст. Буча",
+   "widthM": 12,
+   "polygon": [
+    {
+     "eastingM": 304447.5,
+     "northingM": 5603646.5,
+     "easting": 304447.5,
+     "northing": 5603646.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0444703646",
+     "lat": 50.55199911348534,
+     "lon": 30.23943702005306
+    },
+    {
+     "eastingM": 304465.5,
+     "northingM": 5603646.5,
+     "easting": 304465.5,
+     "northing": 5603646.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0446503646",
+     "lat": 50.55200513360029,
+     "lon": 30.23969080729853
+    },
+    {
+     "eastingM": 304465.5,
+     "northingM": 5603710.5,
+     "easting": 304465.5,
+     "northing": 5603710.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0446503710",
+     "lat": 50.552580029493484,
+     "lon": 30.239657211304348
+    },
+    {
+     "eastingM": 304447.5,
+     "northingM": 5603710.5,
+     "easting": 304447.5,
+     "northing": 5603710.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0444703710",
+     "lat": 50.55257400925621,
+     "lon": 30.239403420979556
+    }
+   ],
+   "points": [
+    {
+     "eastingM": 304456.5,
+     "northingM": 5603648.5,
+     "easting": 304456.5,
+     "northing": 5603648.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0445603648",
+     "lat": 50.552020089107735,
+     "lon": 30.23956286375858
+    },
+    {
+     "eastingM": 304456.5,
+     "northingM": 5603708.5,
+     "easting": 304456.5,
+     "northing": 5603708.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0445603708",
+     "lat": 50.55255905395027,
+     "lon": 30.23953136607065
+    }
+   ]
+  },
+  {
+   "id": "airport_berm_east",
+   "kind": "berm",
+   "labelRu": "Земляной вал восточной стоянки аэродрома",
+   "heightM": 2.5,
+   "polygon": [
+    {
+     "eastingM": 302057.5,
+     "northingM": 5609078.5,
+     "easting": 302057.5,
+     "northing": 5609078.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0205709078",
+     "lat": 50.59998749819521,
+     "lon": 30.202850116591435
+    },
+    {
+     "eastingM": 302072.5,
+     "northingM": 5609078.5,
+     "easting": 302072.5,
+     "northing": 5609078.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0207209078",
+     "lat": 50.59999258489503,
+     "lon": 30.20306181437695
+    },
+    {
+     "eastingM": 302072.5,
+     "northingM": 5609458.5,
+     "easting": 302072.5,
+     "northing": 5609458.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0207209458",
+     "lat": 50.60340589389307,
+     "lon": 30.202859332095954
+    },
+    {
+     "eastingM": 302057.5,
+     "northingM": 5609458.5,
+     "easting": 302057.5,
+     "northing": 5609458.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0205709458",
+     "lat": 50.603400806579366,
+     "lon": 30.202647619033428
+    }
+   ]
+  },
+  {
+   "id": "airport_berm_north",
+   "kind": "berm",
+   "labelRu": "Обвалование укрытия техники у порога ВПП 15",
+   "heightM": 3,
+   "polygon": [
+    {
+     "eastingM": 300867.5,
+     "northingM": 5611225.5,
+     "easting": 300867.5,
+     "northing": 5611225.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0086711225",
+     "lat": 50.61886761083241,
+     "lon": 30.184904143760832
+    },
+    {
+     "eastingM": 300937.5,
+     "northingM": 5611225.5,
+     "easting": 300937.5,
+     "northing": 5611225.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0093711225",
+     "lat": 50.61889150404354,
+     "lon": 30.185892447558672
+    },
+    {
+     "eastingM": 300937.5,
+     "northingM": 5611240.5,
+     "easting": 300937.5,
+     "northing": 5611240.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0093711240",
+     "lat": 50.61902623755437,
+     "lon": 30.185884401158546
+    },
+    {
+     "eastingM": 300867.5,
+     "northingM": 5611240.5,
+     "easting": 300867.5,
+     "northing": 5611240.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0086711240",
+     "lat": 50.619002344229415,
+     "lon": 30.184896094544
+    }
+   ]
+  },
+  {
+   "id": "shell_crater_1",
+   "kind": "crater",
+   "labelRu": "Воронка от снаряда №1",
+   "radiusM": 6,
+   "polygon": [
+    {
+     "eastingM": 301153.5,
+     "northingM": 5608798.5,
+     "easting": 301153.5,
+     "northing": 5608798.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0115308798",
+     "lat": 50.597165186560176,
+     "lon": 30.190241771555293
+    },
+    {
+     "eastingM": 301152.7,
+     "northingM": 5608801.5,
+     "easting": 301152.7,
+     "northing": 5608801.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0115208801",
+     "lat": 50.597191859640844,
+     "lon": 30.190228821951223
+    },
+    {
+     "eastingM": 301150.5,
+     "northingM": 5608803.7,
+     "easting": 301150.5,
+     "northing": 5608803.7,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0115008803",
+     "lat": 50.59721083803784,
+     "lon": 30.190196654056535
+    },
+    {
+     "eastingM": 301147.5,
+     "northingM": 5608804.5,
+     "easting": 301147.5,
+     "northing": 5608804.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114708804",
+     "lat": 50.59721703649392,
+     "lon": 30.190153887236534
+    },
+    {
+     "eastingM": 301144.5,
+     "northingM": 5608803.7,
+     "easting": 301144.5,
+     "northing": 5608803.7,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114408803",
+     "lat": 50.5972087941334,
+     "lon": 30.190111980858205
+    },
+    {
+     "eastingM": 301142.3,
+     "northingM": 5608801.5,
+     "easting": 301142.3,
+     "northing": 5608801.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114208801",
+     "lat": 50.597188319496965,
+     "lon": 30.19008216373072
+    },
+    {
+     "eastingM": 301141.5,
+     "northingM": 5608798.5,
+     "easting": 301141.5,
+     "northing": 5608798.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114108798",
+     "lat": 50.59716109875804,
+     "lon": 30.19007242532564
+    },
+    {
+     "eastingM": 301142.3,
+     "northingM": 5608795.5,
+     "easting": 301142.3,
+     "northing": 5608795.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114208795",
+     "lat": 50.59713442569597,
+     "lon": 30.190085375008493
+    },
+    {
+     "eastingM": 301144.5,
+     "northingM": 5608793.3,
+     "easting": 301144.5,
+     "northing": 5608793.3,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114408793",
+     "lat": 50.597115447329365,
+     "lon": 30.190117542893177
+    },
+    {
+     "eastingM": 301147.5,
+     "northingM": 5608792.5,
+     "easting": 301147.5,
+     "northing": 5608792.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0114708792",
+     "lat": 50.59710924888514,
+     "lon": 30.190160309624844
+    },
+    {
+     "eastingM": 301150.5,
+     "northingM": 5608793.3,
+     "easting": 301150.5,
+     "northing": 5608793.3,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0115008793",
+     "lat": 50.59711749122706,
+     "lon": 30.1902022159245
+    },
+    {
+     "eastingM": 301152.7,
+     "northingM": 5608795.5,
+     "easting": 301152.7,
+     "northing": 5608795.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0115208795",
+     "lat": 50.597137965833085,
+     "lon": 30.190232033061875
+    }
+   ]
+  },
+  {
+   "id": "shell_crater_2",
+   "kind": "crater",
+   "labelRu": "Воронка от снаряда №2",
+   "radiusM": 5,
+   "polygon": [
+    {
+     "eastingM": 305953.5,
+     "northingM": 5605687.5,
+     "easting": 305953.5,
+     "northing": 5605687.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0595305687",
+     "lat": 50.570834960202674,
+     "lon": 30.259607037390197
+    },
+    {
+     "eastingM": 305952.83,
+     "northingM": 5605690,
+     "easting": 305952.83,
+     "northing": 5605690,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0595205690",
+     "lat": 50.57085719490325,
+     "lon": 30.259596284994586
+    },
+    {
+     "eastingM": 305951,
+     "northingM": 5605691.83,
+     "easting": 305951,
+     "northing": 5605691.83,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0595105691",
+     "lat": 50.57087302688117,
+     "lon": 30.259569516357033
+    },
+    {
+     "eastingM": 305948.5,
+     "northingM": 5605692.5,
+     "easting": 305948.5,
+     "northing": 5605692.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594805692",
+     "lat": 50.57087821396299,
+     "lon": 30.259533904114733
+    },
+    {
+     "eastingM": 305946,
+     "northingM": 5605691.83,
+     "easting": 305946,
+     "northing": 5605691.83,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594605691",
+     "lat": 50.570871366271305,
+     "lon": 30.25949899056161
+    },
+    {
+     "eastingM": 305944.17,
+     "northingM": 5605690,
+     "easting": 305944.17,
+     "northing": 5605690,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594405690",
+     "lat": 50.570854318644265,
+     "lon": 30.259474130776198
+    },
+    {
+     "eastingM": 305943.5,
+     "northingM": 5605687.5,
+     "easting": 305943.5,
+     "northing": 5605687.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594305687",
+     "lat": 50.57083163898753,
+     "lon": 30.259465985915313
+    },
+    {
+     "eastingM": 305944.17,
+     "northingM": 5605685,
+     "easting": 305944.17,
+     "northing": 5605685,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594405685",
+     "lat": 50.57080940429977,
+     "lon": 30.259476738365606
+    },
+    {
+     "eastingM": 305946,
+     "northingM": 5605683.17,
+     "easting": 305946,
+     "northing": 5605683.17,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594605683",
+     "lat": 50.57079357234296,
+     "lon": 30.25950350699668
+    },
+    {
+     "eastingM": 305948.5,
+     "northingM": 5605682.5,
+     "easting": 305948.5,
+     "northing": 5605682.5,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0594805682",
+     "lat": 50.57078838526941,
+     "lon": 30.259539119177703
+    },
+    {
+     "eastingM": 305951,
+     "northingM": 5605683.17,
+     "easting": 305951,
+     "northing": 5605683.17,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0595105683",
+     "lat": 50.570795232948264,
+     "lon": 30.25957403267614
+    },
+    {
+     "eastingM": 305952.83,
+     "northingM": 5605685,
+     "easting": 305952.83,
+     "northing": 5605685,
+     "zone": 36,
+     "hemisphere": "N",
+     "mgrs": "36UUB0595205685",
+     "lat": 50.570812280554186,
+     "lon": 30.259598892468148
+    }
+   ]
+  }
+ ],
+ "elevationFeatures": {
+  "runway": {
+   "a": {
+    "e": 300607.5,
+    "n": 5611105.5
+   },
+   "b": {
+    "e": 301994.5,
+    "n": 5607890.5
+   }
+  },
+  "riverCuts": [
+   {
+    "id": "river_cut",
+    "centerline": [
+     {
+      "e": 309713.5,
+      "n": 5611324.5
+     },
+     {
+      "e": 309163.5,
+      "n": 5610024.5
+     },
+     {
+      "e": 307900.5,
+      "n": 5605176.5
+     },
+     {
+      "e": 307680.5,
+      "n": 5604276.5
+     },
+     {
+      "e": 307640.5,
+      "n": 5603676.5
+     },
+     {
+      "e": 307520.5,
+      "n": 5602976.5
+     },
+     {
+      "e": 307600.5,
+      "n": 5602076.5
+     },
+     {
+      "e": 307840.5,
+      "n": 5601076.5
+     }
+    ],
+    "gaps": [
+     {
+      "at": {
+       "e": 307640.5,
+       "n": 5603676.5
+      },
+      "fullWithinM": 45,
+      "rampM": 25
+     }
+    ]
+   }
+  ],
+  "embankments": [
+   {
+    "id": "rail_embankment",
+    "line": [
+     {
+      "e": 300556.5,
+      "n": 5602448.5
+     },
+     {
+      "e": 301956.5,
+      "n": 5602968.5
+     },
+     {
+      "e": 303156.5,
+      "n": 5603348.5
+     },
+     {
+      "e": 304456.5,
+      "n": 5603678.5
+     },
+     {
+      "e": 305856.5,
+      "n": 5603868.5
+     },
+     {
+      "e": 307356.5,
+      "n": 5603908.5
+     }
+    ],
+    "gaps": [
+     {
+      "at": {
+       "e": 304456.5,
+       "n": 5603678.5
+      },
+      "fullWithinM": 30,
+      "rampM": 20
+     },
+     {
+      "at": {
+       "e": 303156.5,
+       "n": 5603348.5
+      },
+      "fullWithinM": 40,
+      "rampM": 30
+     }
+    ]
+   }
+  ]
+ },
+ "mapDefaultCenter": {
+  "lat": 50.6035,
+  "lon": 30.1919
+ }
+}

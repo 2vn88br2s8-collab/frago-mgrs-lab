@@ -6,10 +6,22 @@
 // Полностью детерминировано.
 
 import { readFileSync } from "node:fs";
-import { describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
+import { withHemisphere, resolveHemisphere, describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
+import {
+  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
+  DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
+  computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
+  getAmphibiousProfile, isWaterSwimmableForProfile,
+} from "./fastest_route.js";
+export {
+  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
+  DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
+  computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
+  getAmphibiousProfile, isWaterSwimmableForProfile,
+};
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const PF = PROFILES.pathfinding ?? {};
@@ -19,11 +31,12 @@ const DEG = Math.PI / 180;
 
 // ------------------------------------------------------------------ геометрия
 
-function normPos(pos) {
+function normPos(pos, context = null) {
+  pos = withHemisphere(pos, context);
   if (pos && typeof pos === "object" && !pos.utm && !pos.pose
       && typeof pos.easting === "number" && typeof pos.northing === "number" && pos.zone !== undefined
       && typeof pos.eastingM !== "number") {
-    pos = { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
+    pos = { zone: pos.zone, hemisphere: resolveHemisphere(pos), eastingM: pos.easting, northingM: pos.northing };
   }
   return toUtm(pos);
 }
@@ -244,7 +257,7 @@ function getCachedUtmPoints(pts) {
   const utm = new Array(len);
   for (let i = 0; i < len; i++) {
     const u = normPos(pts[i]);
-    utm[i] = { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+    utm[i] = { zone: u.zone, hemisphere: resolveHemisphere(u), eastingM: u.eastingM, northingM: u.northingM };
   }
   utmPtsCache.set(pts, { input: snapshotInput(pts), utm });
   return utm;
@@ -256,10 +269,10 @@ function toLocalFactory(origin) {
   const oe = origin.eastingM;
   const on = origin.northingM;
   const fn = (pos) => {
-    const u = normPos(pos);
+    const u = normPos(pos, oh);
     let e = u.eastingM; let n = u.northingM;
-    if (u.zone !== oz || (u.hemisphere ?? "N") !== oh) {
-      const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+    if (u.zone !== oz || resolveHemisphere(u, oh) !== oh) {
+      const ll = utmToLatLon(u.zone, resolveHemisphere(u, oh), u.eastingM, u.northingM);
       const re = latLonToUtm(ll.lat, ll.lon, { zone: oz });
       e = re.eastingM; n = re.northingM;
     }
@@ -805,6 +818,16 @@ function getCachedRoadFactor(moverId, gait, surface) {
  * Поиск маршрута.
  */
 export function findPath(req = {}) {
+  // Честное планирование по времени и дорожному графу:
+  // активируется при явном routeMode/fastestRoute либо когда заданы дороги/болота без мелких препятствий заборов/ЖД.
+  const hasExplicitMode = req.routeMode !== undefined || req.fastestRoute === true;
+  const hasWetlands = (Array.isArray(req.wetlands) && req.wetlands.length > 0)
+    || (Array.isArray(req.swamps) && req.swamps.length > 0);
+  const hasWater = (Array.isArray(req.waterSegments) && req.waterSegments.length > 0)
+    || (Array.isArray(req.water?.segments) && req.water.segments.length > 0);
+  if (hasExplicitMode || hasWetlands || hasWater) {
+    return planFastestRoute(req);
+  }
   const mover = moverInfo(req.profileId);
   const surfaceReq = req.surface ?? "dirt";
   const loadInfo = mover.isVehicle ? effectiveVehicleMass(mover.id, { surface: surfaceReq, payloadKg: req.payloadKg, loadRatio: req.loadRatio }) : null;
@@ -813,8 +836,9 @@ export function findPath(req = {}) {
     mover.maxSideSlopeDeg = loadInfo.effectiveMaxSideSlopeDeg;
     mover.massRatio = loadInfo.massRatio;
   }
-  const startU = normPos(req.start);
-  const origin = { zone: startU.zone, hemisphere: startU.hemisphere ?? "N", eastingM: startU.eastingM, northingM: startU.northingM };
+  const requestFrame = req.aoGridFrame ?? req.env ?? null;
+  const startU = normPos(requestFrame ? withHemisphere(req.start, requestFrame) : req.start);
+  const origin = { zone: startU.zone, hemisphere: resolveHemisphere(startU), eastingM: startU.eastingM, northingM: startU.northingM };
   const toLocal = toLocalFactory(origin);
   const S = { x: 0, y: 0 };
   const Gt = toLocal(req.goal);

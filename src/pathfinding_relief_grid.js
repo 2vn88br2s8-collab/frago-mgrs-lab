@@ -12,7 +12,7 @@
 // Координаты маршрута переводятся в зоне самого маршрута, даже если она отличается от зоны местности.
 // За пределами 9 км от опорной точки используется точный utmToLatLon.
 
-import { utmToLatLon } from "./mgrs.js";
+import { resolveHemisphere, utmToLatLon } from "./mgrs.js";
 
 export const RELIEF_GRID_STEP_M = 5;
 const BATTLE_DEM_ID_BASE = 1_000_000;
@@ -32,7 +32,7 @@ const fits = new Map();
 
 /** Запоминает зону UTM, в которой функция боевой местности принимает числовые координаты. */
 export function setBattleElevationFrame(elevationAt, zone, hemisphere) {
-  terrainFrames.set(elevationAt, { zone, hemisphere: hemisphere ?? "N" });
+  terrainFrames.set(elevationAt, { zone, hemisphere: resolveHemisphere(hemisphere ?? null) });
 }
 
 function cacheFor(elevationAt, zone, hemisphere, step) {
@@ -115,7 +115,8 @@ export function reliefGridSampler(elevationAt, zone, hemisphere, originE, origin
     const resM = elevationAt && Number.isFinite(elevationAt._demResolutionM) ? elevationAt._demResolutionM : 0;
     stepM = resM >= 60 ? Math.min(25, Math.max(RELIEF_GRID_STEP_M, Math.floor(resM / 6))) : RELIEF_GRID_STEP_M;
   }
-  const hemi = hemisphere ?? "N";
+  const terrainFrame = elevationAt && (typeof elevationAt === "function" || typeof elevationAt === "object") ? terrainFrames.get(elevationAt) : null;
+  const hemi = hemisphere === "N" || hemisphere === "S" ? hemisphere : resolveHemisphere(hemisphere ?? null, terrainFrame ?? null);
   const c = cacheFor(elevationAt, zone, hemi, stepM);
   const table = c.table;
   const inv = 1 / stepM;

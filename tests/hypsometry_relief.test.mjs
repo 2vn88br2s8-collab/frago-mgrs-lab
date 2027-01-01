@@ -85,7 +85,9 @@ test("bounds в UTM и в широте/долготе согласованы", (
   const b = latLonToUtm(ne.lat, ne.lon, { zone: 36 });
   const c = latLonToUtm(sw.lat, ne.lon, { zone: 36 });
   const d = latLonToUtm(ne.lat, sw.lon, { zone: 36 });
+  // Изменение требования: универсальный код без места, зоны и полушария по умолчанию: UTM-bounds без зоны больше не получают зону 36 по умолчанию — зона и полушарие задаются явно.
   const utm = {
+    zone: 36, hemisphere: "N",
     minEasting: Math.min(a.eastingM, b.eastingM, c.eastingM, d.eastingM),
     maxEasting: Math.max(a.eastingM, b.eastingM, c.eastingM, d.eastingM),
     minNorthing: Math.min(a.northingM, b.northingM, c.northingM, d.northingM),
