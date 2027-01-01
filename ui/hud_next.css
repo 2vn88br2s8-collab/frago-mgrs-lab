@@ -1,7 +1,14 @@
 /* FragO HUD Next — professional operational interface */
-body.hud-next-active .tt-root,
+/* Keep native drawers, unit sheet and dialogs mounted above HUD Next. */
+body.hud-next-active .tt-root > .tt-topbar,
+body.hud-next-active .tt-root > .tt-elev-legend,
+body.hud-next-active .tt-root > .tt-hq-edge-tab,
+body.hud-next-active .tt-root > #ttUnitCycler,
+body.hud-next-active .tt-root > .tt-victory-banner,
+body.hud-next-active .tt-root > .tt-empty-hint,
 body.hud-next-active #tacRightControls,
 body.hud-next-active #legend { display:none !important; }
+body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
 
 #hudNextRoot {
   --hn-bg: rgba(9, 15, 24, .965);
