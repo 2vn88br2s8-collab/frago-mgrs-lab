@@ -310,9 +310,46 @@ function asPolygon(o, toLocal) {
   return convertPtsToLocal(pts, toLocal);
 }
 
+function geometryError(o, detail) {
+  const id = o && typeof o === "object" && !Array.isArray(o) && o.id != null
+    ? " объекта «" + String(o.id) + "»" : "";
+  const err = new Error("Некорректная геометрия" + id + ": " + detail + ".");
+  err.code = "INVALID_GEOMETRY";
+  return err;
+}
+
+function convertGeometry(o, pts, toLocal) {
+  if (!Array.isArray(pts)) {
+    throw geometryError(o, "требуется массив точек в поле points, line или polyline");
+  }
+  try {
+    const local = convertPtsToLocal(pts, toLocal);
+    for (let i = 0; i < local.length; i++) {
+      if (!Number.isFinite(local[i].x) || !Number.isFinite(local[i].y)) {
+        throw geometryError(o, "неверные координаты точки " + (i + 1));
+      }
+    }
+    return local;
+  } catch (e) {
+    if (e && e.code === "INVALID_GEOMETRY") throw e;
+    throw geometryError(o, "не удалось прочитать координаты точек");
+  }
+}
+
 function asLine(o, toLocal) {
-  const pts = o.points ?? o.line ?? o;
-  return convertPtsToLocal(pts, toLocal);
+  if (!o || typeof o !== "object") {
+    throw geometryError(o, "отсутствует описание линии");
+  }
+  let pts;
+  if (Array.isArray(o)) pts = o;
+  else {
+    pts = o.points ?? o.line ?? o.polyline ?? o;
+    if (Array.isArray(o.points) && o.points.length < 2
+        && Array.isArray(o.polyline) && o.polyline.length >= 2 && o.line == null) {
+      pts = o.polyline;
+    }
+  }
+  return convertGeometry(o, pts, toLocal);
 }
 
 const FAIL_BUILDING = Object.freeze({ ok: false, why: "building" });
@@ -819,6 +856,21 @@ function getCachedRoadFactor(moverId, gait, surface) {
  * Поиск маршрута.
  */
 export function findPath(req = {}) {
+  try {
+    return findPathUnchecked(req);
+  } catch (e) {
+    if (!e || e.code !== "INVALID_GEOMETRY") throw e;
+    return {
+      found: false, reason: e.message, code: "INVALID_GEOMETRY",
+      profileId: req?.profileId ?? "soldier",
+      waypoints: [], totalDistanceM: 0, totalTimeS: 0, etaSec: 0,
+      crossedFences: [], usedCrossings: [], crossedObstacles: [], bypassedObstacles: [],
+      coverFraction: 0, exposedDistanceM: 0, fuelLiters: 0, fatigueDelta: 0, elevationGainM: 0,
+    };
+  }
+}
+
+function findPathUnchecked(req) {
   // Честное планирование по времени и дорожному графу:
   // активируется при явном routeMode/fastestRoute либо когда заданы дороги/болота без мелких препятствий заборов/ЖД.
   const hasExplicitMode = req.routeMode !== undefined || req.fastestRoute === true;
@@ -858,7 +910,41 @@ export function findPath(req = {}) {
     return { id: r.id ?? "river_" + i, poly, ...computeBounds(poly) };
   });
   const corridorPoly = (c) => {
-    if (c.polygon) return asPolygon(c, toLocal);
+    if (!c || typeof c !== "object") {
+      throw geometryError(c, "отсутствует описание переправы");
+    }
+    const incompletePolygon = !Array.isArray(c) && Array.isArray(c.polygon) && c.polygon.length < 3;
+    const hasAlternative = !Array.isArray(c) && (
+      (Array.isArray(c.points) && c.points.length >= 2)
+      || (Array.isArray(c.polyline) && c.polyline.length > 0)
+      || c.line != null || Boolean(c.position));
+    if (c.polygon && !(incompletePolygon && hasAlternative)) {
+      return convertGeometry(c, Array.isArray(c) ? c : c.polygon, toLocal);
+    }
+    const hasLine = Array.isArray(c)
+      || c.points != null || c.line != null || c.polyline != null;
+    let anchor = null;
+    if (c.position && !Array.isArray(c)) {
+      const points = Array.isArray(c.points) && c.points.length >= 2;
+      const polyline = Array.isArray(c.polyline) && c.polyline.length >= 2;
+      if (!points && !polyline && c.line == null) anchor = c.position;
+    } else if (Array.isArray(c.polyline) && c.polyline.length === 1
+        && (c.points == null || (Array.isArray(c.points) && c.points.length < 2)) && c.line == null) {
+      anchor = c.polyline[0];
+    }
+    if (anchor) {
+      const center = convertGeometry(c, [anchor], toLocal)[0];
+      const width = c.widthM ?? 12;
+      if (!Number.isFinite(width) || width <= 0) throw geometryError(c, "неверная ширина переправы");
+      const half = width / 2;
+      return [
+        { x: center.x - half, y: center.y - half },
+        { x: center.x + half, y: center.y - half },
+        { x: center.x + half, y: center.y + half },
+        { x: center.x - half, y: center.y + half },
+      ];
+    }
+    if (!hasLine) throw geometryError(c, "переправа должна содержать points, line, polyline, polygon или position");
     const line = asLine(c, toLocal);
     const w = (c.widthM ?? 8) / 2;
     const pts = [];
@@ -877,6 +963,7 @@ export function findPath(req = {}) {
     ? applyKnownCrossingView(Array.isArray(req.crossings) ? req.crossings : [], crossingView)
     : (req.crossings ?? []);
   const crossings = crossingSource.map((c, i) => {
+    if (!c || typeof c !== "object") throw geometryError(c, "отсутствует описание переправы");
     const depthOk = c.type !== "ford" || (c.depthM ?? 0) <= (c.maxDepthM ?? fordLimit) + EPS && (c.depthM ?? 0) <= fordLimit + EPS;
     const allowed = !c.allowedProfiles || c.allowedProfiles.includes(mover.id) || (!mover.isVehicle && c.allowedProfiles.includes("infantry"));
     const poly = corridorPoly(c);
