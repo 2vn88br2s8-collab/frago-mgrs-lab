@@ -169,9 +169,17 @@ await test("2. Растр земного покрова — основной и�
   assert.equal(g.values[(g.rows - 1) * g.cols], 18);
 });
 
+// Изменение требования (универсальная местность, без заимствованного локального рельефа):
+// район вне локальных наборов без DEM больше не получает рельеф другого места. Тесты 3 и 11 проверяют
+// влияние леса/почвы, а не рельеф, поэтому получают синтетическую плоскую сетку высот.
+function withFlatRelief(loaded) {
+  const cols = 7, rows = 5;
+  return { ...loaded, relief: { ...(loaded.relief ?? {}), grid: { bbox: { ...BBOX }, cols, rows, elevations: new Array(cols * rows).fill(0) } } };
+}
+
 await test("3. Лес ослабляет LOS, лес/застройка меняют укрытие", async () => {
   const loaded = await BT.loadBattleTerrain(makeRequest(), { fetchImpl: makeFetch([]) });
-  const env = BT.createBattleTerrainEnv(loaded);
+  const env = BT.createBattleTerrainEnv(withFlatRelief(loaded)); // изменение требования: универсальная местность, плоский синтетический рельеф
   assert.ok(env.forests.length && env.buildings.length && env._zones && env.obstacles.length);
   const centroid = (z) => {
     const lat = z.polygon.reduce((s, p) => s + p.lat, 0) / z.polygon.length;
@@ -193,7 +201,7 @@ await test("3. Лес ослабляет LOS, лес/застройка меня
   const b = { lat: Math.max(...lats) + 0.001, lon };
   const mk = (id, side, position) => ({ id, side, position, soldiers: [{ id: id + "_s1", position }] });
   const withForest = DEM.buildCombatEnvironmentForSquads(mk("a", "zsu", a), mk("b", "rf", b), env, null, {});
-  const bare = BT.createBattleTerrainEnv({ ...loaded, areas: { ...loaded.areas, zones: [], coverGrid: null, forests: [], buildings: [] } });
+  const bare = BT.createBattleTerrainEnv({ ...withFlatRelief(loaded), areas: { ...loaded.areas, zones: [], coverGrid: null, forests: [], buildings: [] } });
   const noForest = DEM.buildCombatEnvironmentForSquads(mk("a", "zsu", a), mk("b", "rf", b), bare, null, {});
   const tWith = Math.min(...Object.values(withForest.losByPair).map((p) => p.visibleFraction ?? 1));
   const pairsWith = Object.values(withForest.losByPair);
@@ -318,7 +326,7 @@ await test("11. Почвы: растр по сетке, откат на встр
   assert.equal(loaded.soil.source, "online_network");
   assert.equal(loaded.soil.grid.values.length, 35);
   assert.equal(loaded.soil.labelRu, "Грунты: загружены");
-  const env = BT.createBattleTerrainEnv(loaded);
+  const env = BT.createBattleTerrainEnv(withFlatRelief(loaded)); // изменение требования: универсальная местность, плоский синтетический рельеф
   const openPt = { lat: BBOX.latMin + 0.002, lon: BBOX.lonMin + 0.004 };
   const s = env.soilAt(openPt.lat, openPt.lon);
   assert.equal(s.soilClass, "chernozem_clay_loam");

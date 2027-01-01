@@ -10,7 +10,7 @@
 import { toAoGrid, elevationAt as demElevationAt, createHostomelTerrainEnv, getActiveAoGridFrame } from "./terrain_dem.js";
 import { getSoilAtLatLon, usdaTextureClass, SOIL_DATA } from "./theater_soil_map.js";
 import { LAND_COVER_MATRIX, getLandCoverProfile } from "./environment_weather.js";
-import { utmToLatLon, describePosition } from "./mgrs.js";
+import { utmToLatLon, describePosition, toUtm } from "./mgrs.js";
 
 export const TERRAIN_PROVIDERS_CONTRACT_VERSION = "1.0.0";
 
@@ -207,9 +207,21 @@ export function mapSoilGridsToTheaterSoil(input = {}) {
 
 // ------------------------------------------------------------------ координаты
 
+// Сетка точки: активная сетка боя; без неё — собственная зона точки (UTM с zone / MGRS), иначе сетка g.
+function frameForPoint(p) {
+  const fr = getActiveAoGridFrame();
+  if (fr) return fr;
+  try {
+    const u = toUtm(typeof p === "string" ? p : p);
+    if (u && Number.isInteger(u.zone)) return { zone: u.zone, hemisphere: u.hemisphere ?? (typeof u.lat === "number" && u.lat < 0 ? "S" : "N") };
+  } catch { /* нет собственной зоны */ }
+  return null;
+}
+
 function pointLatLon(p, g) {
   if (p && typeof p === "object" && typeof p.lat === "number" && typeof p.lon === "number") return { lat: p.lat, lon: p.lon };
-  const fr = getActiveAoGridFrame();
+  const fr = frameForPoint(p);
+  if (!fr) throw new Error("не задана сетка района боя (aoGridFrame): точка без широты/долготы и без зоны UTM");
   const ll = utmToLatLon(fr.zone, fr.hemisphere, g.e, g.n);
   return { lat: ll.lat, lon: ll.lon };
 }
@@ -796,7 +808,8 @@ export function createTerrainProviderRegistry(options = {}) {
     }
 
     const buildingsAtPoint = buildings.filter((b) => pointInPolyEN(g, b.polygonEN)).map((b) => b.id);
-    const fr = getActiveAoGridFrame();
+    const fr = frameForPoint(point);
+    if (!fr) throw new Error("не задана сетка района боя (aoGridFrame)");
     const d = describePosition({ zone: fr.zone, hemisphere: fr.hemisphere, eastingM: g.e, northingM: g.n });
     const logEntries = [];
     logEntries.push(demSource === "offline_terrain_dem"

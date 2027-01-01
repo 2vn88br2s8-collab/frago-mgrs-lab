@@ -1271,7 +1271,7 @@ export async function loadBattleTerrain(request, options = {}) {
     ? (pt) => sampleGridBilinear(reliefResult.grid, pt.lat, pt.lon)
     : (localTerrainDatasetsForBbox(bbox).length > 0
       ? (pt) => localDemElevationAt({ lat: pt.lat, lon: pt.lon })
-      : () => NaN);
+      : () => FLAT_RELIEF_BASELINE_M);
   const waterSoilFn = (lat, lon) => {
     if (soilResult.grid) {
       const g = soilResult.grid;
@@ -1439,6 +1439,10 @@ function payloadHasAreas(payload) {
 
 // ------------------------------------------------------------------ синхронная среда боя createBattleTerrainEnv
 
+/** Плоская базовая высота, когда рельеф не загружен и нет локального набора данных, м. */
+export const FLAT_RELIEF_BASELINE_M = 0;
+export const RELIEF_NOT_LOADED_LABEL_RU = "рельеф не загружен";
+
 // Начинаем с 1_000_000, чтобы _demCacheId не пересекался с идентификаторами terrain_dem.js (1, 2, ...).
 let nextBattleDemCacheId = 1_000_000;
 
@@ -1481,18 +1485,23 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   const defaultHemisphere = options.hemisphere ?? centerUtm.hemisphere;
   const grid = loaded?.relief?.grid ?? null;
   // Локальная офлайн-модель рельефа применима только там, где есть локальный набор данных;
-  // вне его extent без загруженного рельефа высота неизвестна (NaN), а не рельеф другого места.
+  // вне его extent без загруженного рельефа — плоская базовая высота (по умолчанию 0 м, options.flatElevationM),
+  // а не рельеф другого места и не NaN; статус отдаётся в env.reliefStatus.
   const localReliefApplies = localTerrainDatasetsForBbox(bbox).length > 0;
+  const flatBaselineM = Number.isFinite(options.flatElevationM) ? options.flatElevationM
+    : (Number.isFinite(loaded?.flatElevationM) ? loaded.flatElevationM : FLAT_RELIEF_BASELINE_M);
+  const flatFallback = !grid && typeof options.fallbackElevationAt !== "function" && !localReliefApplies;
   const fallbackElevationAt = typeof options.fallbackElevationAt === "function"
     ? options.fallbackElevationAt
-    : (localReliefApplies ? localDemElevationAt : () => NaN);
+    : (localReliefApplies ? localDemElevationAt : () => flatBaselineM);
+  const finiteOrFlat = (z) => (Number.isFinite(z) ? z : flatBaselineM);
   const roadSegments = normalizeRoadSegmentsPrecision(loaded?.roads?.roadSegments || []);
 
   let demCacheId = nextBattleDemCacheId++;
 
   function elevationAtLatLon(lat, lon) {
-    if (grid) return sampleGridBilinear(grid, lat, lon);
-    return fallbackElevationAt({ lat, lon });
+    if (grid) return finiteOrFlat(sampleGridBilinear(grid, lat, lon));
+    return finiteOrFlat(fallbackElevationAt({ lat, lon }));
   }
 
   function elevationAt(a, b) {
@@ -1503,11 +1512,12 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     if (typeof a === "number" && (b === undefined || b === null)) return NaN;
     const target = (b !== undefined && b !== null && typeof b === "object") ? b : a;
     const ll = resolveLatLonFromPoint(target, defaultZone, defaultHemisphere);
-    if (!ll) return NaN;
+    if (!ll) return flatBaselineM;
     return elevationAtLatLon(ll.lat, ll.lon);
   }
 
   elevationAt._demCacheId = demCacheId;
+  elevationAt._flatFallback = flatFallback;
   elevationAt._demResolutionM = Number.isFinite(loaded?.resolutionM) && loaded.resolutionM > 0 ? loaded.resolutionM : null;
   // Максимальный возможный уклон на DEM-сетке (в градусах) для безопасного пропуска проверки бокового уклона.
   let maxDemSlopeDeg = null;
@@ -1554,7 +1564,8 @@ export function createBattleTerrainEnv(loaded, options = {}) {
         return elevationAtLatLon(oLl.lat + (tLl.lat - oLl.lat) * f, oLl.lon + (tLl.lon - oLl.lon) * f);
       }
       if (oLl) return elevationAtLatLon(oLl.lat, oLl.lon);
-      return NaN;
+      if (tLl) return elevationAtLatLon(tLl.lat, tLl.lon);
+      return flatBaselineM;
     };
     fn._demCacheId = demCacheId;
     fn._reusePointSafe = true;
@@ -1837,6 +1848,14 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     getDemCacheId: () => demCacheId,
   };
   env.coverZones = env.coverAreas;
+  // Статус рельефа: flatFallback — плоская базовая высота вместо незагруженного рельефа («рельеф не загружен»).
+  env.reliefStatus = {
+    loaded: Boolean(grid) || typeof options.fallbackElevationAt === "function" || localReliefApplies,
+    flatFallback,
+    baselineM: flatBaselineM,
+    source: grid ? (loaded?.relief?.source ?? "dem_grid") : (typeof options.fallbackElevationAt === "function" ? "custom_fallback" : (localReliefApplies ? "local_terrain_dem" : "flat_fallback")),
+    labelRu: flatFallback ? RELIEF_NOT_LOADED_LABEL_RU : (loaded?.relief?.labelRu ?? BATTLE_TERRAIN_LABELS_RU.relief.local_terrain_dem),
+  };
   env.scene = { buildings, forests, wetlands };
   env.groundLookup = groundLookup;
   // Почвы/покров подключаются к стоимости движения только если есть данные слоя;
