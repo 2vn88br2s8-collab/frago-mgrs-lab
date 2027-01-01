@@ -26,6 +26,8 @@ const checks = [
   ["Escape handling is restricted to mobile workspace", hud.includes("!mobileViewport.matches")],
   ["entering mobile closes the workspace and safely moves focus", hud.includes("if (mobileViewport.matches)") && hud.includes("const focusWasInWorkspace = workspace?.contains(document.activeElement)") && hud.includes("if (focusWasInWorkspace) root.querySelector('[data-hn=\"toggle-panel\"]')?.focus();")],
   ["periodic refresh preserves focused workspace actions", hud.includes("let focusDescriptor = null") && hud.includes("peers[focusDescriptor.index]?.focus({ preventScroll: true })")],
+  ["unit search preserves active IME composition", hud.includes("if (ev.isComposing) return;") && hud.includes('input.addEventListener("compositionend", updateFilter)')],
+  ["delegated click handling tolerates non-Element event targets", hud.includes("const target = ev.target?.closest ? ev.target : ev.target?.parentElement") && hud.includes("if (!target?.closest) return;")],
 ];
 
 let failed = 0;
