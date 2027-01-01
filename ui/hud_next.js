@@ -70,7 +70,7 @@ export function mountHudNext(app) {
     try {
       const view = app.getIntelView?.();
       if (Array.isArray(view)) return view;
-      return asArray(view?.contacts || view?.tracks || view?.knownContacts);
+      return asArray(view?.enemyContacts || view?.contacts || view?.tracks || view?.knownContacts);
     } catch { return []; }
   };
   const countLabel = (n) => Number.isFinite(n) ? String(n) : "—";
