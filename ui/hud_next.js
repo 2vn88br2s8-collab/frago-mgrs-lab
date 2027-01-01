@@ -242,14 +242,18 @@ export function mountHudNext(app) {
     contentEl.innerHTML = (renderers[active] || renderers.overview)();
     const input = contentEl.querySelector("[data-hn-filter]");
     if (input) {
-      input.addEventListener("input", () => {
+      const updateFilter = (ev) => {
+        // Do not replace the input while an IME composition session is active.
+        if (ev.isComposing) return;
         filter = input.value;
         const start = input.selectionStart;
         const end = input.selectionEnd;
         render();
         const next = contentEl.querySelector("[data-hn-filter]");
         if (next) { next.focus(); next.setSelectionRange(start, end); }
-      }, { once: true });
+      };
+      input.addEventListener("input", updateFilter);
+      input.addEventListener("compositionend", updateFilter);
     }
     const mobilePanel = mobileViewport.matches;
     const workspace = root.querySelector("#hnWorkspace");
@@ -284,9 +288,11 @@ export function mountHudNext(app) {
   }
 
   root.addEventListener("click", (ev) => {
-    const tab = ev.target.closest("[data-hn-tab]");
+    const target = ev.target?.closest ? ev.target : ev.target?.parentElement;
+    if (!target?.closest) return;
+    const tab = target.closest("[data-hn-tab]");
     if (tab) { active = tab.dataset.hnTab; panelOpen = true; render(); return; }
-    const unit = ev.target.closest("[data-hn-unit]");
+    const unit = target.closest("[data-hn-unit]");
     if (unit) {
       app.selectUnit?.(unit.dataset.hnUnit);
       app.renderAll?.();
@@ -294,7 +300,7 @@ export function mountHudNext(app) {
       render();
       return;
     }
-    const action = ev.target.closest("[data-hn]");
+    const action = target.closest("[data-hn]");
     if (!action) return;
     switch (action.dataset.hn) {
       case "overview": active = "overview"; panelOpen = true; render(); break;
