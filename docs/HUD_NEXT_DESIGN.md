@@ -74,3 +74,8 @@ FragO is a professional operational command environment, not a conventional stra
 - HUD Next reads the same state and uses existing command handlers.
 - Known and Actual fog-of-war remain separated.
 - No external runtime dependency is added.
+
+
+## Responsive transition focus policy
+
+When the viewport crosses from desktop to the mobile breakpoint, HUD Next closes the mobile workspace instead of carrying an open desktop panel into the map workspace. If keyboard focus was inside the workspace, focus moves to the panel toggle after the workspace becomes inert and hidden. Returning to desktop keeps the workspace available without forcing focus changes. The viewport listener is removed during HUD teardown.
