@@ -1498,6 +1498,12 @@ async function verifyViewport(label, width, height) {
     assert(tpReplay.closed && !tpReplay.replaying && tpReplay.overflowX <= 0 && tpReplay.inView, `${label}: replay exit/layout ${JSON.stringify(tpReplay)}`);
 
     const tpRes = await evalJs(`(() => {
+      // requirement change 2027-01-01: higher-HQ support only when the scenario grants it
+      const hqGame = window.__MGRS_APP__.state;
+      hqGame.scenario = {
+        ...(hqGame.scenario || {}),
+        higherHqSupport: { zsu: { fire: ['brigade_155_battery', 'brigade_mlrs_section'], recon: ['brigade_uav', 'brigade_rtr', 'brigade_kbr'] } },
+      };
       document.querySelector('[data-tt="layersBtn"]').click();
       document.querySelector('[data-tp-open="reserves"]').click();
       const modal = document.querySelector('[data-tp="modal"]');
