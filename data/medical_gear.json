@@ -369,5 +369,57 @@
       "shockFollowRate": 0.25,
       "survivalBonus": 0.06
     }
+  },
+  "casevac": {
+    "note": "Параметры эвакуации CASEVAC — допущения модели, не привязаны к району. Нейтральный грунт применяется, только если локальные метры { x, y } нельзя привязать к геопривязке района операции.",
+    "neutralSoil": {
+      "soilClass": "gray_forest_loam",
+      "trafficability": {
+        "dry": {
+          "infantry": 0.95,
+          "wheeled": 0.75,
+          "tracked": 0.9
+        },
+        "wet_rasputitsa": {
+          "infantry": 0.68,
+          "wheeled": 0.32,
+          "tracked": 0.6
+        },
+        "frozen": {
+          "infantry": 0.92,
+          "wheeled": 0.72,
+          "tracked": 0.86
+        }
+      }
+    },
+    "fire": {
+      "armorMitigationHalfLevel": 1.5,
+      "exposureMinFraction": 0.2,
+      "exposureMaxFraction": 2,
+      "underFireProbabilityFactor": 0.9,
+      "underFireProbabilityCap": 0.98,
+      "suppressionProbabilityBase": 0.35,
+      "suppressionProbabilityPerIntensity": 0.5,
+      "suppressionProbabilityCap": 0.95,
+      "suppressionExtraMinPerIntensity": 5,
+      "hitProbabilityBase": 0.25,
+      "hitProbabilityPerIntensity": 0.55,
+      "hitArmorReduction": 0.6,
+      "hitProbabilityCap": 0.95,
+      "damageBase": 10,
+      "damagePerIntensity": 35,
+      "damageRollMin": 0.6,
+      "damageRollMax": 1.2,
+      "damageArmorReduction": 0.8,
+      "immobilizeProbabilityBase": 0.25,
+      "damagedSpeedLoss": 0.5,
+      "enemyFireRangeFallbackM": 300,
+      "enemyFireIntensityFallback": 0.45
+    },
+    "rearFallback": {
+      "companyRearOffsetM": 500,
+      "battalionRearOffsetM": 1500,
+      "lightWalkSpeedKmh": 2
+    }
   }
 }
