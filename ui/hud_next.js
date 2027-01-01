@@ -185,12 +185,26 @@ export function mountHudNext(app) {
   }
 
   function renderComms(s, units) {
-    const reports = s.commsReports || s.commsState || {};
-    const side = playerSide();
-    const report = reports?.[side] || reports;
-    return sectionHead("NETWORK STATUS", "Связь и управление", "Сводка доступных данных связи для стороны игрока.")
-      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("NETWORK", label(report?.status || report?.state || "Данные по сети не агрегированы"))}${metric("EW", label(report?.ewStatus || report?.jamming || "—"))}</div>`
-      + (units.length ? units.map((u) => `<div class="hn-contact"><div><strong>${esc(unitName(u))}</strong><small>${esc(label(u.commsStatus || u.comms?.status || "Статус канала не указан"))}</small></div>${tag(u.radioStatus || u.comms?.quality || "LINK")}</div>`).join("") : empty("Нет доступных подразделений."));
+    const network = s.commsNetwork || {};
+    const counts = { ok: 0, degraded: 0, lost: 0 };
+    for (const u of units) {
+      const status = u.comms?.status;
+      if (Object.hasOwn(counts, status)) counts[status] += 1;
+    }
+    const jammed = units.filter((u) => u.comms?.jammed === true).length;
+    const weather = label(network.weatherLabel, "Данные погоды отсутствуют");
+    const statusLabel = (u) => ({
+      ok: "Связь устойчивая",
+      degraded: "Связь неустойчивая",
+      lost: "Связь потеряна",
+    }[u.comms?.status] || "Статус канала не рассчитан");
+    const qualityLabel = (u) => {
+      const quality = finite(u.comms?.quality);
+      return quality == null ? "Качество —" : `Качество ${pct(quality * 100)}`;
+    };
+    return sectionHead("NETWORK STATUS", "Связь и управление", "Состояние каналов управляемых подразделений из текущего состояния симуляции.")
+      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("LINKS", `${counts.ok} OK · ${counts.degraded} DEGRADED · ${counts.lost} LOST`)}${metric("EW IMPACT", jammed ? `${jammed} channels jammed` : "No unit impact")}${metric("WEATHER", weather)}</div>`
+      + (units.length ? units.map((u) => `<div class="hn-contact"><div><strong>${esc(unitName(u))}</strong><small>${esc(statusLabel(u))} · ${esc(qualityLabel(u))}</small></div>${tag(u.comms?.jammed ? "JAMMED" : u.comms?.status || "NO DATA")}</div>`).join("") : empty("Нет доступных подразделений."));
   }
 
   function renderLogistics(s, units) {
