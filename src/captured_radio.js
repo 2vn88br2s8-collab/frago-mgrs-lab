@@ -12,6 +12,7 @@ import { describePosition } from "./mgrs.js";
 import { createRng, hashSeed } from "./rng.js";
 import { resolveUnitRadio, evaluateDirectLink, toMetricPosition, metricDistanceM } from "./comms_ew.js";
 import { trackContacts, ECHELON_RU } from "./sensor_fusion.js";
+import { withBattleFrame } from "./battle_grid_frame.js";
 
 export const CAPTURED_RADIO_VERSION = "1.0.0";
 
@@ -165,6 +166,10 @@ function failed(reason, code, turn, extra = {}) {
  * options: { turn, seed, radioModelId, networkId, maxCaptureDistanceM, radioCondition, forceSalvage, catalog, id }
  */
 export function captureEnemyRadio(captor, enemyUnit, options = {}) {
+  return withBattleFrame({ opts: [options], contexts: [captor], sources: [captor, enemyUnit] }, () => captureEnemyRadioWithBattleFrame(captor, enemyUnit, options));
+}
+
+function captureEnemyRadioWithBattleFrame(captor, enemyUnit, options = {}) {
   const turn = options.turn ?? enemyUnit?.turn ?? 0;
   const seed = options.seed ?? 1;
   const maxD = typeof options.maxCaptureDistanceM === "number" ? options.maxCaptureDistanceM : DEFAULT_MAX_CAPTURE_DISTANCE_M;
@@ -273,6 +278,10 @@ function unitOrbat(u) {
  * Переданный contactTracker не изменяется: возвращается обновлённая копия.
  */
 export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTracker = null, options = {}) {
+  return withBattleFrame({ opts: [options, options?.comms], states: [capturedState, contactTracker], sources: [options?.listenerPosition, capturedState, enemyUnits, contactTracker] }, () => getCapturedRadioIntelWithBattleFrame(capturedState, enemyUnits, contactTracker, options));
+}
+
+function getCapturedRadioIntelWithBattleFrame(capturedState, enemyUnits = [], contactTracker = null, options = {}) {
   const cs = capturedState;
   if (!cs || cs.status !== "active") {
     return {
@@ -315,8 +324,8 @@ export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTra
     let position = null;
     if (up !== null) {
       const mp = toMetricPosition(up);
-      try { const d = describePosition(mp); position = { mgrs: d.mgrs, eastingM: d.utm.eastingM, northingM: d.utm.northingM }; }
-      catch { position = { mgrs: null, easting: mp.eastingM, northing: mp.northingM }; }
+      try { const d = describePosition(mp); position = { mgrs: d.mgrs, eastingM: d.utm.eastingM, northingM: d.utm.northingM, zone: d.utm.zone, hemisphere: d.utm.hemisphere }; }
+      catch { position = { mgrs: null, easting: mp.eastingM, northing: mp.northingM, zone: mp.zone, hemisphere: mp.hemisphere }; }
     }
     const chatter = options.chatter?.[u.id] ?? ("Перехват радиосети «" + cs.networkId + "»: " + (callsign ? "позывной «" + callsign + "»" : "станция без позывного")
       + (affiliation ? ", " + affiliation : "") + " ведёт переговоры" + (u.currentOrderRu ? " (" + u.currentOrderRu + ")" : "") + ".");
@@ -328,7 +337,7 @@ export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTra
       unitId: u.id ?? null,
       emitterId: u.id ?? null,
       networkId: cs.networkId,
-      position: position ? (position.mgrs ?? { easting: position.easting, northing: position.northing }) : null,
+      position: position ? (position.mgrs ?? { easting: position.easting, northing: position.northing, zone: position.zone, hemisphere: position.hemisphere }) : null,
       mgrs: position ? position.mgrs : null,
       uncertaintyM: options.uncertaintyM ?? 150,
       vehicleType: u.vehicleType ?? null,
@@ -362,7 +371,7 @@ export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTra
       if (obs.position !== null && obs.position !== undefined) {
         let best = null;
         for (const tr of actives) {
-          const tp = tr.position?.mgrs ?? (tr.position ? { eastingM: tr.position.eastingM, northingM: tr.position.northingM, zone: tr.position.zone } : null);
+          const tp = tr.position?.mgrs ?? (tr.position ? { eastingM: tr.position.eastingM, northingM: tr.position.northingM, zone: tr.position.zone, hemisphere: tr.position.hemisphere ?? tr.position.utm?.hemisphere } : null);
           if (!tp) continue;
           let d;
           try { d = metricDistanceM(obs.position, tp); } catch { continue; }

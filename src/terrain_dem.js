@@ -15,6 +15,7 @@ import { updateSoldiersWorldPositions, isSoldierAlive, worldPoint } from "./mane
 import { getFortificationCoverAt } from "./engineering.js";
 import { smokeTransmittanceAlong } from "./fow_istar.js";
 import { parseOsmBuilding } from "./terrain_providers.js";
+import { registerActiveBattleFrameProvider } from "./battle_grid_frame.js";
 
 export const TERRAIN_DEM_CONTRACT_VERSION = "1.0.0";
 
@@ -97,6 +98,8 @@ function publishGridAnchor() {
 }
 
 /** Задать сетку AO текущего боя (frame из createAoGridFrame, bbox или центр). null — сброс к сетке локального набора. */
+registerActiveBattleFrameProvider(() => ACTIVE_FRAME);
+
 export function setActiveAoGridFrame(frameOrBbox) {
   if (frameOrBbox === null || frameOrBbox === undefined) { ACTIVE_FRAME = null; publishGridAnchor(); return getActiveAoGridFrame(); }
   ACTIVE_FRAME = typeof frameOrBbox.toGrid === "function" ? frameOrBbox : createAoGridFrame(frameOrBbox);

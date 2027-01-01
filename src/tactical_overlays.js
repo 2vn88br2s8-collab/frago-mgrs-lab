@@ -9,7 +9,6 @@ import {
   slopeAt as demSlopeAt,
   obstacleHeightAt as demObstacleHeightAt,
   coverAt as demCoverAt,
-  HOSTOMEL_TERRAIN_ZONES,
 } from "./terrain_dem.js";
 import {
   getLandCoverProfile,
@@ -18,13 +17,28 @@ import {
   computeHorizonDistanceM,
 } from "./environment_weather.js";
 import { describePosition, mgrsToLatLon } from "./mgrs.js";
+import { createAoGridFrame } from "./terrain_dem.js";
+import { asBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame, withBattleFrame, scopedBattleFrame } from "./battle_grid_frame.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
+import { localTerrainDatasetsForBbox, normalizeLatLonBbox } from "./local_terrain_data.js";
+import { utmToLatLon } from "./mgrs.js";
 import { canEngageByRoe, evaluateWra, ROE_MODES } from "./doctrine_roe_wra.js";
 
 export const TACTICAL_OVERLAYS_CONTRACT_VERSION = "1.0.0";
 
-const AO_ZONE = 36;
-const AO_HEMI = "N";
+function overlayFrame() {
+  const f = currentBattleFrame();
+  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  return null;
+}
+
+function withOverlayFrame(opts, state, points, fn) {
+  return withBattleFrame({
+    opts: [opts],
+    states: [state],
+    sources: [...points, ...(Array.isArray(opts?.friendlyUnits) ? opts.friendlyUnits : []), ...(Array.isArray(opts?.contacts) ? opts.contacts : [])],
+  }, fn);
+}
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -45,12 +59,31 @@ function deepFreeze(o) {
 // ------------------------------------------------------------------ позиции
 
 /**
- * Любая позиция -> точка сетки AO { x, y } (UTM 36N, метры): { x, y }, { e, n },
+ * Любая позиция -> точка сетки AO { x, y } (UTM района боя, метры): { x, y }, { e, n },
  * { eastingM, northingM }, { lat, lon }, строка MGRS, { mgrs }, юнит с .position/.pos.
  */
-export function toOverlayPoint(p) {
+function overlayContext(context, p = null) {
+  if (!context) {
+    const current = scopedBattleFrame();
+    return current ? { opts: { frame: current } } : { sources: [p] };
+  }
+  const direct = asBattleFrame(context);
+  return direct ? { opts: { frame: direct } } : { opts: context, sources: [p] };
+}
+
+export function toOverlayPoint(p, context = null) {
+  const f = resolveBattleFrame({ ...overlayContext(context, p), required: false });
+  const frame = f ? (typeof f.toGrid === "function" ? f : createAoGridFrame({ zone: f.zone, hemisphere: f.hemisphere })) : null;
+  const convert = (q) => {
+    if (!frame) {
+      const own = frameOfPoint(q);
+      if (!own) missingBattleFrame("tactical_overlays");
+      return toAoGrid(q, createAoGridFrame({ zone: own.zone, hemisphere: own.hemisphere }));
+    }
+    return toAoGrid(q, frame);
+  };
   if (typeof p === "string") {
-    const g = toAoGrid(p);
+    const g = convert(p);
     return { x: g.e, y: g.n };
   }
   if (!p || typeof p !== "object") throw new TypeError("Позиция не задана");
@@ -58,14 +91,14 @@ export function toOverlayPoint(p) {
   if (isNum(p.e) && isNum(p.n) && !isNum(p.lat)) return { x: p.e, y: p.n };
   if (isNum(p.eastingM) && isNum(p.northingM) && p.zone === undefined && !isNum(p.lat)) return { x: p.eastingM, y: p.northingM };
   if (isNum(p.easting) && isNum(p.northing) && p.zone === undefined && !isNum(p.lat) && !p.utm) return { x: p.easting, y: p.northing };
-  if (isNum(p.lat) && isNum(p.lon)) { const g = toAoGrid({ lat: p.lat, lon: p.lon }); return { x: g.e, y: g.n }; }
-  if (typeof p.mgrs === "string") { const g = toAoGrid(p.mgrs); return { x: g.e, y: g.n }; }
+  if (isNum(p.lat) && isNum(p.lon)) { const g = convert({ lat: p.lat, lon: p.lon }); return { x: g.e, y: g.n }; }
+  if (typeof p.mgrs === "string") { const g = convert(p.mgrs); return { x: g.e, y: g.n }; }
   for (const k of ["position", "pos", "location", "coords", "worldPoint"]) {
     if (p[k] !== undefined && p[k] !== null && p[k] !== p) {
-      try { return toOverlayPoint(p[k]); } catch { /* следующий вариант */ }
+      try { return toOverlayPoint(p[k], context ?? f); } catch { /* следующий вариант */ }
     }
   }
-  if (p.utm) { const g = toAoGrid(p.utm); return { x: g.e, y: g.n }; }
+  if (p.utm) { const g = convert(p.utm); return { x: g.e, y: g.n }; }
   throw new TypeError("Неизвестный формат позиции");
 }
 
@@ -74,9 +107,12 @@ function tryPoint(p) {
 }
 
 /** Точка сетки AO -> { x, y, mgrs, lat, lon } (MGRS с точностью 1 м). */
-export function describeOverlayPoint(x, y, elevationM = 0) {
+export function describeOverlayPoint(x, y, elevationM = 0, context = null) {
   try {
-    const d = describePosition({ zone: AO_ZONE, hemisphere: AO_HEMI, eastingM: x, northingM: y }, elevationM);
+    const explicit = context ? resolveBattleFrame({ ...overlayContext(context), required: false }) : null;
+    const f = explicit ? { zone: explicit.zone, hemisphere: explicit.hemisphere } : overlayFrame();
+    if (!f) return { x: r2(x), y: r2(y), mgrs: null, lat: null, lon: null };
+    const d = describePosition({ zone: f.zone, hemisphere: f.hemisphere, eastingM: x, northingM: y }, elevationM);
     return { x: r2(x), y: r2(y), mgrs: d.mgrs, lat: d.lat, lon: d.lon };
   } catch {
     // локальные модельные координаты вне сетки MGRS зоны 36: возвращаем только метры
@@ -170,6 +206,10 @@ function classifyBlock(bp, useCurv) {
  *         obstacleHeightAt, curvatureBand, earthCurvature, sampleStepM, includeOutsideRadius, maxCells }
  */
 export function computeLosField(observerPoint, opts = {}) {
+  return withOverlayFrame(opts, opts?.state ?? null, [observerPoint], () => computeLosFieldInFrame(observerPoint, opts));
+}
+
+function computeLosFieldInFrame(observerPoint, opts = {}) {
   const o = toOverlayPoint(observerPoint);
   const radiusM = Math.max(1, num(opts.radiusM, 1000));
   const stepM = Math.max(0.5, num(opts.stepM, 50));
@@ -289,6 +329,10 @@ function normalizeBounds(bounds = {}, opts = {}) {
  * opts: { stepM, bands, terrainEnv, elevationAt, palette, maxCells }
  */
 export function computeElevationColorGrid(bounds, opts = {}) {
+  return withOverlayFrame(opts, opts?.state ?? null, [bounds?.center], () => computeElevationColorGridInFrame(bounds, opts));
+}
+
+function computeElevationColorGridInFrame(bounds, opts = {}) {
   const bb = normalizeBounds(bounds, opts);
   const stepM = Math.max(0.5, num(opts.stepM, 50));
   const bandCount = Math.max(2, Math.floor(num(opts.bands, Array.isArray(opts.palette) ? opts.palette.length : 8)));
@@ -370,9 +414,56 @@ const ZONE_KIND_TO_LAND_COVER = Object.freeze({
   trench: "trench_field",
 });
 
+function registryDatasetsAt(x, y, opts, state, t) {
+  let point = null;
+  try {
+    const f = overlayFrame();
+    if (f) {
+      const ll = utmToLatLon(f.zone, f.hemisphere, x, y);
+      if (isNum(ll.lat) && isNum(ll.lon)) point = { latMin: ll.lat, latMax: ll.lat, lonMin: ll.lon, lonMax: ll.lon };
+    }
+  } catch { point = null; }
+  if (!point) return [];
+  const candidates = [
+    opts?.bbox, opts?.aoBbox, t?.bbox, t?.extent,
+    state?.bbox, state?.aoBbox,
+    opts?.maneuverEnv?.bbox, state?.maneuverEnv?.bbox,
+    state?.ao, state?.scenario?.bbox,
+  ];
+  const explicit = candidates.map(normalizeLatLonBbox).find(Boolean);
+  const atPoint = localTerrainDatasetsForBbox(point);
+  if (!explicit) return atPoint;
+  const inArea = new Set(localTerrainDatasetsForBbox(explicit));
+  return atPoint.filter((ds) => inArea.has(ds));
+}
+
+function registryZonesAt(datasets) {
+  const f = overlayFrame();
+  const out = [];
+  for (const ds of datasets) {
+    const dz = ds.grid?.zone;
+    const dh = ds.grid?.hemisphere;
+    const same = !f || !Number.isInteger(dz) || (dz === f.zone && (dh ?? "N") === f.hemisphere);
+    for (const z of ds.zones ?? []) {
+      if (same || !Array.isArray(z.polygon)) { out.push(z); continue; }
+      const frame = { zone: f.zone, hemisphere: f.hemisphere };
+      const polygon = z.polygon.map((q) => {
+        const g = isNum(q.lat) && isNum(q.lon)
+          ? toAoGrid({ lat: q.lat, lon: q.lon }, frame)
+          : toAoGrid({ ...q, zone: q.zone ?? dz, hemisphere: q.hemisphere ?? dh }, frame);
+        return { e: g.e, n: g.n };
+      });
+      out.push({ ...z, polygon });
+    }
+  }
+  return out;
+}
+
 function landCoverFromTerrain(x, y, opts, state) {
   const t = terrainOf(opts, state);
-  const zones = t && Array.isArray(t.zones) ? t.zones : (t ? null : HOSTOMEL_TERRAIN_ZONES);
+  const hasEnvZones = Boolean(t && Array.isArray(t.zones) && t.zones.length);
+  const datasets = hasEnvZones ? null : registryDatasetsAt(x, y, opts, state, t);
+  const zones = hasEnvZones ? t.zones : registryZonesAt(datasets);
   if (zones) {
     for (const z of zones) {
       if (!ZONE_KIND_TO_LAND_COVER[z.kind]) continue;
@@ -384,7 +475,15 @@ function landCoverFromTerrain(x, y, opts, state) {
     }
   }
   let cover = null;
-  try { cover = demCoverAt({ x, y }, t && (t._zones || t.zones) ? t : null); } catch { cover = null; }
+  try {
+    const env = t && (t._zones || (Array.isArray(t.zones) && t.zones.length)) ? t : null;
+    // Стандартное окружение DEM относится к встроенному набору: используем его только при пересечении районов.
+    const active = overlayFrame();
+    const compatibleDefault = (datasets ?? registryDatasetsAt(x, y, opts, state, t)).some((ds) =>
+      active && ds.grid && ds.grid.zone === active.zone && (ds.grid.hemisphere ?? "N") === active.hemisphere);
+    if (env) cover = demCoverAt({ x, y }, env);
+    else if (compatibleDefault) cover = demCoverAt({ x, y }, null);
+  } catch { cover = null; }
   const ct = cover?.coverType ?? "open";
   if (ct === "forest") return { type: "forest", source: "terrain_cover", zoneId: null, zoneLabelRu: cover?.labelRu ?? null };
   if (ct === "building") return { type: "urban_light", source: "terrain_cover", zoneId: null, zoneLabelRu: cover?.labelRu ?? null };
@@ -452,8 +551,15 @@ function slopeDegAt(x, y, opts, state, elevFn) {
  * worldPoint: { x, y } | { lat, lon } | строка MGRS | { mgrs }.
  */
 export function inspectMapPoint(worldPoint, state = {}, opts = {}) {
+  return withOverlayFrame(opts, state, [worldPoint], () => inspectMapPointInFrame(worldPoint, state, opts));
+}
+
+function inspectMapPointInFrame(worldPoint, state = {}, opts = {}) {
   const S = state && typeof state === "object" ? state : {};
   const p = toOverlayPoint(worldPoint);
+  if (!overlayFrame() && p.x >= 100000 && p.x <= 900000 && p.y >= 100000 && p.y <= 10000000) {
+    missingBattleFrame("tactical_overlays");
+  }
   const elevFn = makeElevationFn(opts, S);
   const obstFn = makeObstacleFn(opts, S);
   const elevationM = elevFn(p.x, p.y);
@@ -631,6 +737,10 @@ function contactView(c, distM = null) {
  * обнаруженные контакты противника без наших сил рядом.
  */
 export function buildOobHotspotView(state = {}, opts = {}) {
+  return withOverlayFrame(opts, state, [], () => buildOobHotspotViewInFrame(state, opts));
+}
+
+function buildOobHotspotViewInFrame(state = {}, opts = {}) {
   const S = state && typeof state === "object" ? state : {};
   const contactRadiusM = Math.max(0, num(opts.contactRadiusM, 700));
   const { friendly, contacts, friendlySide } = collectForces(S, opts);
@@ -900,6 +1010,10 @@ function block(code, category, reasonRu, extra = {}) {
  * доктринальные ограничения (softBlocks), допускающие ручное подтверждение «Всё равно выстрелить».
  */
 export function evaluateFireOrderAllocation(attacker, target, state = {}, opts = {}) {
+  return withOverlayFrame(opts, state, [attacker, target], () => evaluateFireOrderAllocationInFrame(attacker, target, state, opts));
+}
+
+function evaluateFireOrderAllocationInFrame(attacker, target, state = {}, opts = {}) {
   const S = state && typeof state === "object" ? state : {};
   const A = attacker ?? {};
   const Tg = target ?? {};
