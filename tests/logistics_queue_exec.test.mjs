@@ -202,3 +202,49 @@ test("no queue keeps the baseline state byte-identical", () => {
   assert.equal(Object.hasOwn(canonical, "logisticsTasksBySide"), false);
   assert.equal(createHash("sha256").update(JSON.stringify(canonical)).digest("hex"), "add6210ae765f204fe84a03c79d51b12d2266df4dad5917b99795bd740c4dded");
 });
+
+test("old save: legacy repair dispatch is dropped, tagged routes cleared, and one Russian log entry written", () => {
+  const st = game();
+  immobilize(U(st, "z1"));
+  const m = U(st, "m1");
+  m.route = { waypoints: [at(0, -150)], points: [at(0, -150)], repairDispatchFor: "z1" };
+  m.etaMin = 10;
+  m.etaTurns = 1;
+  U(st, "t1").route = { waypoints: [at(100, -1000)], points: [], repairDispatchFor: "z2" };
+  st.repairDispatch = {
+    z1: { repairUnitId: "m1", startedTurn: st.turn, arrivedTurn: null, repairStartedTurn: null },
+  };
+  const clean = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  delete clean.repairDispatch;
+
+  // A save without the legacy field is left exactly as it was.
+  const cleanBefore = JSON.stringify(clean);
+  assert.equal(TE.dropLegacyRepairDispatch(clean), false);
+  assert.equal(JSON.stringify(clean), cleanBefore);
+
+  const saved = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  TE.resolveTurn(saved);
+  assert.equal(Object.hasOwn(saved, "repairDispatch"), false);
+  assert.equal(U(saved, "m1").route, null);
+  assert.equal(U(saved, "t1").route, null);
+  const migrated = (state) => state.log.filter((l) => /Автоматические выезды ремонтников из старого сохранения отменены/.test(l.text));
+  assert.equal(migrated(saved).length, 1);
+  assert.equal(migrated(saved)[0].category, "восстановление машин");
+  TE.resolveTurn(saved);
+  assert.equal(migrated(saved).length, 1, "migration is logged only once");
+
+  // Direct call, as used by the interface when restoring a save.
+  const direct = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  U(direct, "t1").route = { waypoints: [at(100, -1000)], points: [] };
+  const otherRoute = structuredClone(U(direct, "t1").route);
+  assert.equal(TE.dropLegacyRepairDispatch(direct), true);
+  assert.equal(Object.hasOwn(direct, "repairDispatch"), false);
+  assert.equal(U(direct, "m1").route, null);
+  assert.deepEqual(U(direct, "t1").route, otherRoute);
+  assert.equal(migrated(direct).length, 1);
+
+  const normal = game();
+  TE.resolveTurn(normal);
+  assert.equal(Object.hasOwn(normal, "repairDispatch"), false);
+  assert.equal(migrated(normal).length, 0);
+});

@@ -69,6 +69,7 @@ import {
   setUnitRoute as engineSetUnitRoute,
   isPlayerControllable,
   serializeGameState,
+  dropLegacyRepairDispatch,
   MANEUVER_MODES as ENGINE_MANEUVER_MODES,
   ensureCasevacState,
   setCasevacStaging,
@@ -4627,6 +4628,7 @@ export function initMgrsHud() {
       delete state[k];
     }
     Object.assign(state, snapshot);
+    dropLegacyRepairDispatch(state);
     if (savedRng && typeof savedRng.seed === "number") {
       state.rng = createRng(savedRng.seed, savedRng.state, savedRng.calls);
     } else {
