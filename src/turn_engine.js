@@ -1446,31 +1446,42 @@ function deriveCasevacFireZones(state) {
   return zones;
 }
 
-function casevacAoBbox(state) {
-  const req = state?.terrainRequest;
-  const b = req && typeof req === "object" ? req.bbox : null;
-  if (b && [b.latMin, b.latMax, b.lonMin, b.lonMax].every((v) => Number.isFinite(v))) {
-    return { latMin: b.latMin, latMax: b.latMax, lonMin: b.lonMin, lonMax: b.lonMax };
-  }
-  const cov = ENGINE_AREA_DEFAULTS.builtinDemCoverage;
-  if (cov && aoInsideBuiltinDemCoverage(state)) {
-    return { latMin: cov.latMin, latMax: cov.latMax, lonMin: cov.lonMin, lonMax: cov.lonMax };
-  }
-  return null;
-}
-
 export function casevacTerrain(state) {
   const t = { season: soilSeasonFor(state.season) };
   if (state.ground !== undefined && state.ground !== null) t.ground = state.ground;
   if (state.groundState !== undefined && state.groundState !== null) t.groundState = state.groundState;
-  // Геопривязка локальных метров { x, y }: юго-западный угол bbox = (0, 0), иначе центр района.
-  const bbox = casevacAoBbox(state);
-  if (bbox) {
-    t.bbox = bbox;
-    t.georef = { origin: { lat: bbox.latMin, lon: bbox.lonMin } };
+  // Координаты { x, y } движка — абсолютные UTM востока и севера в сетке района операции.
+  const ref = aoReferencePoint(state);
+  let frame = null;
+  const battle = battleTerrainEnvFor(state);
+  const savedBox = state.terrainRequest?.bbox;
+  if (!battle && savedBox && [savedBox.latMin, savedBox.latMax, savedBox.lonMin, savedBox.lonMax].every((v) => Number.isFinite(v))) {
+    frame = createAoGridFrame({ latMin: savedBox.latMin, latMax: savedBox.latMax, lonMin: savedBox.lonMin, lonMax: savedBox.lonMax });
   } else {
-    const p = aoReferencePoint(state);
-    if (p) t.georef = { origin: { lat: p.lat, lon: p.lon } };
+    frame = statusAoFrame(state, ref);
+  }
+  if (!frame || !Number.isInteger(frame.zone)) return t;
+  const hemisphere = frame.hemisphere ?? "N";
+  const centralLon = (frame.zone - 1) * 6 - 180 + 3;
+  const sameHemisphereLat = hemisphere === "S"
+    ? (typeof ref?.lat === "number" && ref.lat < 0 ? ref.lat : -1)
+    : (typeof ref?.lat === "number" && ref.lat >= 0 ? ref.lat : 1);
+  const candidates = [
+    ref,
+    Number.isFinite(frame.centerLat) && Number.isFinite(frame.centerLon) ? { lat: frame.centerLat, lon: frame.centerLon } : null,
+    { lat: sameHemisphereLat, lon: centralLon },
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    const u = toUtm({ lat: c.lat, lon: c.lon });
+    if (u.zone !== frame.zone || (u.hemisphere ?? "N") !== hemisphere) continue;
+    t.georef = {
+      origin: { lat: c.lat, lon: c.lon },
+      originLocal: { x: u.eastingM, y: u.northingM },
+      xAxisBearingDeg: 90,
+      ySign: 1,
+    };
+    break;
   }
   return t;
 }

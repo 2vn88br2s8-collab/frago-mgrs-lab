@@ -195,21 +195,71 @@ test("status grid frame follows the area for another UTM zone", () => {
   assert.equal(statusAoFrame(home, { lat: 50.6025, lon: 30.1895 }).zone, 36);
 });
 
-test("casevac terrain carries the AO georeference", () => {
-  const home = battleAt({ lat: 50.6025, lon: 30.1895 });
-  const t = casevacTerrain(home);
-  assert.ok(t.georef?.origin);
-  assert.equal(t.bbox.latMin, defaults.builtinDemCoverage.latMin);
-  assert.equal(t.georef.origin.lat, defaults.builtinDemCoverage.latMin);
-  assert.equal(t.georef.origin.lon, defaults.builtinDemCoverage.lonMin);
+import { attachBattleTerrain } from "../src/turn_engine.js";
+import { utmToLatLon, latLonToUtm, distanceMeters } from "../src/mgrs.js";
+import { toAoGrid } from "../src/terrain_dem.js";
 
-  const outside = battleAt({ lat: 52.52, lon: 13.405 });
-  const o = casevacTerrain(outside);
-  assert.ok(o.georef?.origin);
-  assert.ok(Math.abs(o.georef.origin.lat - 52.52) < 0.05);
-  assert.ok(Math.abs(o.georef.origin.lon - 13.405) < 0.05);
-  assert.equal(o.bbox, undefined);
-});
+function mapCasevacLocal(terrain, local) {
+  const g = terrain.georef;
+  const o = latLonToUtm(g.origin.lat, g.origin.lon);
+  const ol = g.originLocal ?? { x: 0, y: 0 };
+  const dx = local.x - ol.x;
+  const dy = (local.y - ol.y) * (g.ySign ?? 1);
+  const a = ((g.xAxisBearingDeg ?? 90) * Math.PI) / 180;
+  const east = dx * Math.sin(a) - dy * Math.cos(a);
+  const north = dx * Math.cos(a) + dy * Math.sin(a);
+  return utmToLatLon(o.zone, o.hemisphere, o.eastingM + east, o.northingM + north);
+}
+
+function attachFlatBattleTerrain(st, center) {
+  const sw = offsetMeters(center, -4000, -4000);
+  const ne = offsetMeters(center, 4000, 4000);
+  const bbox = { latMin: sw.lat, latMax: ne.lat, lonMin: sw.lon, lonMax: ne.lon };
+  const cols = 5, rows = 5;
+  const res = attachBattleTerrain(st, {
+    bbox,
+    request: {
+      provider: { id: "synthetic", version: "1" },
+      zoom: null,
+      transport: "endpoint",
+      roads: { classes: [], tags: [] },
+    },
+    resolutionM: 50,
+    cols,
+    rows,
+    relief: { source: "synthetic", providerId: "synthetic", providerVersion: "1", grid: { bbox, cols, rows, elevations: Array(cols * rows).fill(120) } },
+    roads: { source: "synthetic", providerId: "synthetic", providerVersion: "1", roadSegments: [] },
+  });
+  assert.equal(res.ok, true, JSON.stringify(res));
+}
+
+for (const [kind, anchor, zone, hemisphere] of [
+  ["builtin", { lat: 50.6025, lon: 30.1895 }, 36, "N"],
+  ["battle", { lat: 52.52, lon: 13.405 }, 33, "N"],
+  ["battle", { lat: -33.9249, lon: 18.4241 }, 34, "S"],
+  ["battle", { lat: 50.6025, lon: 30.1895 }, 36, "N"],
+  ["flat", { lat: 48.7, lon: 44.5 }, 38, "N"],
+  ["flat", { lat: -33.9249, lon: 18.4241 }, 34, "S"],
+]) {
+  test("casevac georeference round-trip: " + kind + ", zone " + zone + hemisphere, () => {
+    const st = battleAt(anchor);
+    if (kind === "battle") attachFlatBattleTerrain(st, anchor);
+    const frame = statusAoFrame(st, anchor);
+    assert.equal(frame.zone, zone);
+    assert.equal(frame.hemisphere, hemisphere);
+    const terrain = casevacTerrain(st);
+    assert.ok(terrain.georef);
+    assert.equal(terrain.bbox, undefined);
+    assert.equal(toUtm(terrain.georef.origin).zone, zone);
+    for (const [east, north] of [[0, 0], [350, -220], [-800, 640]]) {
+      const known = offsetMeters(st.units[0].position, east, north);
+      const g = toAoGrid({ lat: known.lat, lon: known.lon }, frame);
+      const back = mapCasevacLocal(terrain, { x: g.e, y: g.n });
+      const err = distanceMeters({ lat: known.lat, lon: known.lon }, back);
+      assert.ok(err < 3, "round-trip error " + err + " m");
+    }
+  });
+}
 
 test("outside coverage the built-in dataset is not used", () => {
   const st = battleAt({ lat: 48.7, lon: 44.5 });
