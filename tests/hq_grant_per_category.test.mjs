@@ -30,13 +30,19 @@ test("только инженерная категория не выделяет
 test("каждая категория выделяет только свои перечисленные идентификаторы", () => {
   const t = templates[1];
   const onlyFire = listGrantedHigherHqAssets(game({ zsu: { fire: ["brigade_mlrs_section"] } }), "zsu");
-  assert.deepEqual([ids(onlyFire.fire), ids(onlyFire.recon), ids(onlyFire.engineering)], [["brigade_mlrs_section"], [], []]);
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  assert.deepEqual([ids(onlyFire.fire), ids(onlyFire.recon), ids(onlyFire.engineering)], [[], [], []]);
+  assert.deepEqual(onlyFire.refusals.map((r) => r.reasonRu), [catalog.higherHqSupport.refusalReasonsRu.fire]);
   const onlyRecon = listGrantedHigherHqAssets(game({ zsu: { recon: ["brigade_rtr"] } }), "zsu");
-  assert.deepEqual([ids(onlyRecon.fire), ids(onlyRecon.recon), ids(onlyRecon.engineering)], [[], ["brigade_rtr"], []]);
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  assert.deepEqual([ids(onlyRecon.fire), ids(onlyRecon.recon), ids(onlyRecon.engineering)], [[], [], []]);
+  assert.deepEqual(onlyRecon.refusals.map((r) => r.reasonRu), [catalog.higherHqSupport.refusalReasonsRu.recon]);
   const all = listGrantedHigherHqAssets(game({
     zsu: { fire: [{ id: "brigade_155_battery" }], recon: ["brigade_uav"], engineering: [t.id, t.id] },
   }), "zsu");
-  assert.deepEqual([ids(all.fire), ids(all.recon), ids(all.engineering)], [["brigade_155_battery"], ["brigade_uav"], [t.id]]);
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  assert.deepEqual([ids(all.fire), ids(all.recon), ids(all.engineering)], [[], [], [t.id]]);
+  assert.deepEqual(all.refusals.map((r) => r.category), ["fire", "recon"]);
 });
 
 test("общие, пустые, неизвестные и межкатегорийные выделения ничего не дают", () => {
@@ -48,7 +54,13 @@ test("общие, пустые, неизвестные и межкатегори
     { zsu: { enabled: false, engineering: [templates[0].id] } },
   ]) {
     const g = listGrantedHigherHqAssets(game(grant), "zsu");
-    assert.deepEqual(g, { side: "zsu", granted: false, fire: [], recon: [], engineering: [] }, JSON.stringify(grant));
+    // requirement change 2027-01-01 06:16: higher-HQ grants outside the higher HQ structure are refused
+    const { refusals = [], ...assets } = g;
+    assert.deepEqual(assets, { side: "zsu", granted: false, fire: [], recon: [], engineering: [] }, JSON.stringify(grant));
+    const expectedRefusals = grant && typeof grant === "object" && grant.zsu && typeof grant.zsu === "object" && grant.zsu.fire
+      ? ["fire", "recon", "engineering"] : [];
+    assert.deepEqual(refusals.map((r) => r.category).filter((c, i, all) => all.indexOf(c) === i), expectedRefusals, JSON.stringify(grant));
+    for (const r of refusals) assert.ok(Object.values(catalog.higherHqSupport.refusalReasonsRu).includes(r.reasonRu));
   }
 });
 
@@ -80,8 +92,12 @@ test("состояние старшего начальника сохраняе�
 
   const fire = requestHigherHqSupport(restored, { type: "higher_fire_salvo", target: { lat: -33.8688, lon: 151.2093 } });
   const recon = requestHigherHqSupport(restored, { type: "higher_recon", target: { lat: -33.8688, lon: 151.2093 } });
-  assert.equal(fire.reasonCode, "not_granted");
-  assert.equal(recon.reasonCode, "not_granted");
+  // requirement change 2027-01-01 06:16: higher-HQ grants outside the higher HQ structure are refused
+  assert.equal(fire.reasonCode, "not_in_structure");
+  assert.equal(fire.reasonRu, catalog.higherHqSupport.refusalReasonsRu.fire);
+  // requirement change 2027-01-01 06:16: higher-HQ grants outside the higher HQ structure are refused
+  assert.equal(recon.reasonCode, "not_in_structure");
+  assert.equal(recon.reasonRu, catalog.higherHqSupport.refusalReasonsRu.recon);
   assert.equal(restored.higherHq.requests.length, 0);
 
   const empty = createHigherHqState({ side: "zsu", seed: 7, frame });
@@ -89,14 +105,21 @@ test("состояние старшего начальника сохраняе�
   assert.deepEqual(listHigherHqEngineering(empty), []);
 });
 
-test("запрос без указанного средства использует только выделенное средство категории", () => {
+// requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+test("запросы огневой и разведывательной поддержки вне штата старшего начальника отклоняются", () => {
   const hq = createHigherHqState({
     side: "zsu", seed: 7, frame,
     higherHqSupport: { zsu: { fire: ["brigade_mlrs_section"], recon: ["brigade_rtr"] } },
   });
-  const wrong = requestHigherHqSupport(hq, { type: "higher_fire_salvo", assetId: "brigade_155_battery", target: { lat: -33.8688, lon: 151.2093 } });
-  assert.equal(wrong.reasonCode, "not_granted");
-  const ok = requestHigherHqSupport(hq, { type: "higher_fire_salvo", target: { lat: -33.8688, lon: 151.2093 } });
-  assert.equal(ok.ok, true, JSON.stringify(ok));
-  assert.equal(ok.request.assetId, "brigade_mlrs_section");
+  for (const req of [
+    { type: "higher_fire_salvo", assetId: "brigade_155_battery" },
+    { type: "higher_fire_salvo" },
+    { type: "higher_recon", assetId: "brigade_rtr" },
+  ]) {
+    const res = requestHigherHqSupport(hq, { ...req, target: { lat: -33.8688, lon: 151.2093 } });
+    assert.equal(res.ok, false);
+    assert.equal(res.reasonCode, "not_in_structure");
+    assert.equal(res.reasonRu, catalog.higherHqSupport.refusalReasonsRu[req.type === "higher_fire_salvo" ? "fire" : "recon"]);
+  }
+  assert.equal(hq.higherHq.requests.length, 0);
 });

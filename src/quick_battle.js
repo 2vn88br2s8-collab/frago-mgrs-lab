@@ -42,6 +42,7 @@ import {
   applyBrigadeEngineerManualPositions,
 } from "./sandbox_deployment.js";
 import ORBAT_CATALOG from "../data/orbat_catalog.json" with { type: "json" };
+import { HIGHER_ENGINEERING_ASSET_PRESETS, resolveHigherHqGrants, listHigherHqGrantRefusals, higherHqRefusalReason } from "./higher_hq_reserves.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
 import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
@@ -2280,8 +2281,7 @@ function engineeringGrantIds(grant, side) {
 }
 
 function brigadeEngineerTemplates() {
-  const block = ORBAT_CATALOG.brigadeEngineerSupport;
-  return Array.isArray(block?.units) ? block.units : [];
+  return Object.values(HIGHER_ENGINEERING_ASSET_PRESETS);
 }
 
 function buildBrigadeEngineerUnit({ side, template, unitId, factory, seed, sideSetup, facingDeg }) {
@@ -2379,16 +2379,40 @@ function buildBrigadeEngineerUnit({ side, template, unitId, factory, seed, sideS
  * Создаются только при покатегорийной выдаче { zsu: { engineering: [id] }, rf: ... }.
  * Неизвестные идентификаторы и шаблоны, недоступные стороне, отклоняются с предупреждением.
  */
+function filterSandboxHigherHqSupport(grant) {
+  const result = {};
+  for (const side of SANDBOX_SIDE_IDS) {
+    const resolved = resolveHigherHqGrants({ higherHqSupport: grant }, side);
+    result[side] = {
+      fire: resolved.fire.map((x) => x.id),
+      recon: resolved.recon.map((x) => x.id),
+      engineering: resolved.engineering.map((x) => x.id),
+    };
+  }
+  return result;
+}
+
 function applyBrigadeEngineerSupport(scenario, factory) {
   const grant = scenario.setup?.higherHqSupport;
   if (grant === undefined) return;
-  scenario.higherHqSupport = clone(grant);
+  scenario.higherHqSupport = filterSandboxHigherHqSupport(grant);
   const templates = brigadeEngineerTemplates();
   const byId = new Map(templates.map((t) => [t.id, t]));
   const warnings = [];
   const created = [];
   const used = new Set(scenario.units.map((u) => u.id));
   for (const side of SANDBOX_SIDE_IDS) {
+    for (const refusal of listHigherHqGrantRefusals({ higherHqSupport: grant }, side)) {
+      if (refusal.category === "engineering" && Array.isArray(engineeringGrantIds(grant, side))) continue;
+      if (refusal.category === null) continue;
+      warnings.push({
+        side,
+        category: refusal.category,
+        templateId: refusal.assetId,
+        reasonCode: refusal.reasonCode,
+        warningRu: refusal.reasonRu,
+      });
+    }
     const ids = engineeringGrantIds(grant, side);
     if (ids === null) continue;
     if (!Array.isArray(ids)) {
@@ -2403,22 +2427,23 @@ function applyBrigadeEngineerSupport(scenario, factory) {
     const facing = scenario.anchors?.[side]?.directionDeg;
     const facingDeg = Number.isFinite(facing) ? normBearing(facing + 180) : 0; // anchors.directionDeg — направление развёртывания, фронт противоположен
     for (const raw of ids) {
-      const templateId = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? (raw.id ?? raw.templateId) : null);
-      const template = typeof templateId === "string" ? byId.get(templateId) : null;
+      const templateId = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? (raw.id ?? raw.assetId ?? raw.templateId) : null);
+      const candidate = typeof templateId === "string" ? byId.get(templateId) : null;
+      const enabled = scenario.higherHqSupport[side].engineering;
+      const template = candidate && enabled.includes(templateId) ? candidate : null;
       if (!template || !template.root) {
         warnings.push({
           side,
+          category: "engineering",
           templateId: templateId ?? null,
-          warningRu: "Неизвестный шаблон бригадного инженерного подразделения: " + String(templateId ?? raw) + ".",
-        });
-        continue;
-      }
-      const allowed = Array.isArray(template.allowedSides) ? template.allowedSides : SANDBOX_SIDE_IDS;
-      if (!allowed.includes(side)) {
-        warnings.push({
-          side,
-          templateId,
-          warningRu: "Шаблон «" + templateId + "» недоступен стороне " + side + ".",
+          reasonCode: "not_in_structure",
+          warningRu: candidate && scenario.higherHqSupport[side].engineering.includes(templateId)
+            ? ORBAT_CATALOG.higherHqSupport.refusalReasonsRu.notInStructure
+            : candidate
+              ? (Array.isArray(candidate.allowedSides) && candidate.allowedSides.includes(side)
+                  ? ORBAT_CATALOG.higherHqSupport.refusalReasonsRu.notGranted
+                  : higherHqRefusalReason("engineering", side, templateId))
+              : higherHqRefusalReason("engineering", side, templateId ?? ""),
         });
         continue;
       }
@@ -2691,11 +2716,15 @@ export function applySandboxScenarioToState(state, scenario, opts = {}) {
   state.scenario = {
     sideTasks: Object.fromEntries(Object.entries(state.sideTasks || {}).map(([side, t]) => [side, { type: t?.type }])),
     attackerObjectivesBySide: coarseObjectives,
-    ...(scenario.higherHqSupport !== undefined ? { higherHqSupport: clone(scenario.higherHqSupport) } : {}),
+    ...(scenario.higherHqSupport !== undefined ? { higherHqSupport: filterSandboxHigherHqSupport(scenario.higherHqSupport) } : {}),
   };
   state.sandboxVictory = clone(scenario.sandboxVictory);
   state.sandboxVictoryState = { lastUpdatedTurn: 0, hold: {} };
+  if (scenario.higherHqSupportWarnings?.length) state.scenario.higherHqSupportWarnings = clone(scenario.higherHqSupportWarnings);
   state.sandboxSetup = clone(scenario.setup);
+  if (state.sandboxSetup?.higherHqSupport !== undefined) {
+    state.sandboxSetup.higherHqSupport = filterSandboxHigherHqSupport(state.sandboxSetup.higherHqSupport);
+  }
   if (state.sandboxSetup && typeof state.sandboxSetup === "object" && missingBattleDate(state.sandboxSetup.startDate)) {
     state.sandboxSetup.startDate = theaterToday(opts);
   }

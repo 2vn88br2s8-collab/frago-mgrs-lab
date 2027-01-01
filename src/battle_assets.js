@@ -9,7 +9,7 @@ import {
   listUnitSoldiers,
 } from "./fire_support.js";
 import { normalizeFireSide } from "./fire_mission_api.js";
-import { resolveHigherHqGrants, listHigherHqEngineering } from "./higher_hq_reserves.js";
+import { resolveHigherHqGrants, listHigherHqEngineering, listHigherHqGrantRefusals } from "./higher_hq_reserves.js";
 
 export const OBSERVATION_POST_GROUP_RU = "Наблюдательный пост (любое подразделение)";
 
@@ -107,6 +107,8 @@ export function listGrantedHigherHqAssets(state, side) {
     engineering: listHigherHqEngineering(state, s),
   };
   result.granted = result.fire.length > 0 || result.recon.length > 0 || result.engineering.length > 0;
+  const refusals = listHigherHqGrantRefusals(state, s);
+  if (refusals.length) result.refusals = refusals;
   return result;
 }
 

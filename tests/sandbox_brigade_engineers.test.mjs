@@ -61,7 +61,9 @@ test("повторная сборка без выдачи совпадает п�
   const empty = grantedSetup({ zsu: { fire: ["x"] }, rf: {} });
   const c = build(empty);
   assert.equal(c.units.some((u) => u.brigadeEngineerSupport), false);
-  assert.deepEqual(c.higherHqSupport, empty.higherHqSupport);
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  assert.deepEqual(c.higherHqSupport, { zsu: { fire: [], recon: [], engineering: [] }, rf: { fire: [], recon: [], engineering: [] } });
+  assert.deepEqual(c.higherHqSupportWarnings.map((w) => w.warningRu), [catalog.higherHqSupport.refusalReasonsRu.fire]);
 });
 
 test("выдача создаёт подразделения со штатной численностью и ОВТ, в своём тылу и своём AO", () => {
@@ -72,7 +74,8 @@ test("выдача создаёт подразделения со штатной
   const sc = build(grantedSetup(grant));
   const again = build(grantedSetup(grant));
   assert.equal(JSON.stringify(sc), JSON.stringify(again), "детерминированно");
-  assert.deepEqual(sc.higherHqSupport, grant);
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  assert.deepEqual(sc.higherHqSupport, Object.fromEntries(Object.entries(grant).map(([side, g]) => [side, { fire: [], recon: [], engineering: g.engineering }])));
   const cfg = deploymentData.supportPlacement.brigadeEngineer;
   assert.equal(cfg.tag, "допущение");
   const templates = new Map(catalog.brigadeEngineerSupport.units.map((t) => [t.id, t]));
@@ -111,7 +114,8 @@ test("неизвестный шаблон даёт предупреждение 
   assert.equal(sc.units.some((u) => u.brigadeEngineerSupport), false);
   assert.ok(Array.isArray(sc.higherHqSupportWarnings) && sc.higherHqSupportWarnings.length === 1);
   assert.equal(typeof sc.higherHqSupportWarnings[0].warningRu, "string");
-  assert.match(sc.higherHqSupportWarnings[0].warningRu, /Неизвестный шаблон/);
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  assert.equal(sc.higherHqSupportWarnings[0].warningRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
 });
 
 test("чужая сторона не видит выделенные бригадные подразделения в представлении развёртывания", () => {
@@ -179,6 +183,21 @@ test("engineerType копируется из узла штата, если он 
   const granted = build(grantedSetup({ rf: { engineering: ["brigade_pontoon_bridge_company"] } }));
   const g = granted.units.find((u) => u.id === "rf_brigade_pontoon_bridge_company");
   assert.equal(g.engineerType, "pontoon");
+});
+
+test("загрузка сценария не сохраняет устаревшие средства старшего начальника вне штата", () => {
+  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+  const sc = build(grantedSetup({ rf: { engineering: ["brigade_pontoon_bridge_company"] } }));
+  const saved = structuredClone(sc);
+  saved.higherHqSupport.rf.fire = ["brigade_155_battery"];
+  saved.higherHqSupport.rf.recon = ["brigade_uav"];
+  saved.higherHqSupport.rf.engineering.push("no_such_bridge_template");
+  saved.setup.higherHqSupport = structuredClone(saved.higherHqSupport);
+  const state = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  Q.applySandboxScenarioToState(state, saved);
+  const expected = { fire: [], recon: [], engineering: ["brigade_pontoon_bridge_company"] };
+  assert.deepEqual(state.scenario.higherHqSupport.rf, expected);
+  assert.deepEqual(state.sandboxSetup.higherHqSupport.rf, expected);
 });
 
 console.log("passed", passed, "failed", failed);
