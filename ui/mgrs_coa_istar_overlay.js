@@ -6,6 +6,7 @@ import {
   normalizeOverlayPosition,
   projectOverlayPoint,
   projectWorld,
+  resolveOverlayHemisphere,
 } from "./mgrs_casevac_overlay.js";
 
 export const COA_ISTAR_OVERLAY_CONTRACT_VERSION = "1.0.0";
@@ -94,7 +95,7 @@ function metersToPx(norm, radiusM, view, opts) {
   if (!norm) return null;
   if (isNum(norm.e) && isNum(norm.n)) {
     const a = projectOverlayPoint(norm, view, opts);
-    const b = projectOverlayPoint({ ...norm, e: norm.e + radiusM, lon: null, lat: null, ...(norm.local ? {} : latShift(norm, radiusM)) }, view, opts);
+    const b = projectOverlayPoint({ ...norm, e: norm.e + radiusM, lon: null, lat: null, ...(norm.local ? {} : latShift(norm, radiusM, view, opts)) }, view, opts);
     if (a && b) {
       const d = Math.hypot(b.x - a.x, b.y - a.y);
       if (d > 0) return d;
@@ -104,10 +105,13 @@ function metersToPx(norm, radiusM, view, opts) {
   return null;
 }
 
-function latShift(norm, radiusM) {
+function latShift(norm, radiusM, view, opts) {
   // Для режима lat/lon пересчитываем смещённую на восток точку обратно в lat/lon.
   if (!isNum(norm.lat) || !isNum(norm.lon)) return {};
-  const shifted = normalizeOverlayPosition({ eastingM: norm.e + radiusM, northingM: norm.n, zone: norm.zone, hemisphere: norm.hemisphere ?? "N" }, null, {});
+  // Полушарие: точка, вид, известная широта точки, центр вида. Без него северное не предполагается.
+  const hemisphere = resolveOverlayHemisphere(norm, view, opts);
+  if (!hemisphere) return {};
+  const shifted = normalizeOverlayPosition({ eastingM: norm.e + radiusM, northingM: norm.n, zone: norm.zone, hemisphere }, view, opts);
   return shifted && isNum(shifted.lat) ? { lat: shifted.lat, lon: shifted.lon } : {};
 }
 

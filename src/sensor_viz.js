@@ -127,6 +127,7 @@ function makeProjector(options) {
       const rp = readPoint(p);
       if (rp && rp.kind === "m") {
         try {
+          src = withSensorHemisphere(src, options);
           const d = describePosition(typeof p === "string" ? p : (src.mgrs && !src.utm && src.lat === undefined && src.eastingM === undefined && src.easting === undefined ? src.mgrs : src));
           src = { ...(typeof src === "object" && !Array.isArray(src) ? src : {}), eastingM: d.utm.eastingM, northingM: d.utm.northingM,
             zone: d.utm.zone, hemisphere: d.utm.hemisphere, mgrs: d.mgrs, lat: d.lat, lon: d.lon, utm: { ...d.utm } };
@@ -148,7 +149,7 @@ function makeProjector(options) {
     const r = readPoint(p);
     if (!r || r.kind !== "m") return ppm;
     const c = projectPoint(p);
-    const probe = eastProbe(p, r);
+    const probe = eastProbe(p, r, 0, options);
     if (!c || !probe) return ppm;
     let q = null;
     try { q = projectPoint(probe); } catch { q = null; }
@@ -159,8 +160,56 @@ function makeProjector(options) {
   return { projectPoint, scaleAt, ppm };
 }
 
+/**
+ * Полушарие: точка -> вид/параметры -> известная широта точки -> центр вида.
+ * src/mgrs.js не определяет полушарие по умолчанию для координат только с зоной,
+ * поэтому при отсутствии сведений возвращается null (плоские метры).
+ */
+function sensorHemisphere(p, options = {}) {
+  const view = options?.view ?? options?.viewport ?? null;
+  const valid = (h) => {
+    if (typeof h !== "string") return null;
+    const v = h.toUpperCase();
+    return v === "N" || v === "S" ? v : null;
+  };
+  const fromLat = (lat) => (isNum(lat) ? (lat < 0 ? "S" : "N") : null);
+  return valid(p?.hemisphere)
+    ?? valid(view?.hemisphere)
+    ?? valid(options?.hemisphere)
+    ?? fromLat(p?.lat)
+    ?? fromLat(p?.latitude)
+    ?? fromLat(view?.centerLat)
+    ?? fromLat(view?.center?.lat)
+    ?? fromLat(options?.centerLat);
+}
+
+/** Дополняет копию UTM-точки полушарием из контекста; исходный объект не изменяется. */
+function withSensorHemisphere(p, options) {
+  if (!p || typeof p !== "object" || Array.isArray(p)) return p;
+  if (p.utm && typeof p.utm === "object" && p.utm.zone !== undefined && (p.utm.hemisphere === undefined || p.utm.hemisphere === null)) {
+    const h = sensorHemisphere({ ...p.utm, hemisphere: p.hemisphere, lat: p.utm.lat ?? p.lat, latitude: p.utm.latitude ?? p.latitude }, options);
+    return h ? { ...p, utm: { ...p.utm, hemisphere: h } } : p;
+  }
+  if (p.zone !== undefined && (p.hemisphere === undefined || p.hemisphere === null)
+      && (p.eastingM !== undefined || p.easting !== undefined)) {
+    const h = sensorHemisphere(p, options);
+    return h ? { ...p, hemisphere: h } : p;
+  }
+  for (const k of ["position", "center", "point", "location", "pos", "estimatedPosition"]) {
+    if (p.eastingM !== undefined || p.easting !== undefined || p.lat !== undefined || p.mgrs !== undefined || p.utm) break;
+    const child = p[k];
+    if (child && child !== p && typeof child === "object" && !Array.isArray(child)) {
+      const parentHem = p.hemisphere;
+      const ctx = parentHem !== undefined && parentHem !== null ? { ...options, hemisphere: parentHem } : options;
+      const next = withSensorHemisphere(child, ctx);
+      return next === child ? p : { ...p, [k]: next };
+    }
+  }
+  return p;
+}
+
 /** Точка, смещённая на 100 м к востоку, в представлении, понятном проекции (UTM с зоной). */
-function eastProbe(p, r, depth = 0) {
+function eastProbe(p, r, depth = 0, options = {}) {
   if (depth > 4 || p === null || p === undefined) return null;
   try {
     if (typeof p === "string") {
@@ -171,10 +220,17 @@ function eastProbe(p, r, depth = 0) {
       if (isNum(p.x) && isNum(p.y)) return null;
       const hasUtm = isNum(num(p.eastingM, num(p.easting, undefined))) && isNum(num(p.northingM, num(p.northing, undefined)));
       if (hasUtm) {
-        if (p.zone !== undefined) return { zone: p.zone, hemisphere: p.hemisphere ?? "N", eastingM: r.e + 100, northingM: r.n };
+        if (p.zone !== undefined) {
+          const hemisphere = sensorHemisphere(p, options);
+          if (hemisphere) return { zone: p.zone, hemisphere, eastingM: r.e + 100, northingM: r.n };
+          return { eastingM: r.e + 100, northingM: r.n, easting: r.e + 100, northing: r.n };
+        }
         return { eastingM: r.e + 100, northingM: r.n, easting: r.e + 100, northing: r.n };
       }
-      if (p.utm && typeof p.utm === "object") return { ...p, utm: { ...p.utm, eastingM: r.e + 100, northingM: r.n } };
+      if (p.utm && typeof p.utm === "object") {
+        const q = withSensorHemisphere(p, options);
+        return { ...q, utm: { ...q.utm, eastingM: r.e + 100, northingM: r.n } };
+      }
       if (typeof p.mgrs === "string") {
         const d = describePosition(p.mgrs);
         return { ...d.utm, eastingM: r.e + 100 };
@@ -189,7 +245,10 @@ function eastProbe(p, r, depth = 0) {
       for (const k of ["position", "center", "point", "location", "pos", "estimatedPosition"]) {
         if (p[k] !== undefined && p[k] !== p) {
           const rr = readPoint(p[k]);
-          if (rr) return eastProbe(p[k], rr, depth + 1);
+          if (rr) {
+            const ctx = p.hemisphere !== undefined && p.hemisphere !== null ? { ...options, hemisphere: p.hemisphere } : options;
+            return eastProbe(p[k], rr, depth + 1, ctx);
+          }
         }
       }
     }
