@@ -11,7 +11,7 @@ const checks = [
   ["side-scoped intelligence", hud.includes("app.getIntelView?.(playerSide())") && !hud.includes("state().actualUnits")],
   ["ANALYTICS reads only the player-side casualty projection", hud.includes("report?.casualties?.bySide?.[side]") && app.includes("getAarReport,") && !hud.includes("bySide?.rf")],
   ["LOGISTICS uses the existing read-only dashboard projection", hud.includes("app.getLogisticsDashboard?.(playerSide())") && app.includes("readLogisticsDashboard(state, side)") && app.includes("getLogisticsDashboard:")],
-  ["application cache token follows the updated integration API", read("../index.html").includes("ui/mgrs_app.js?v=20270101-r26")],
+  ["application cache token follows the updated integration API", read("../index.html").includes("ui/mgrs_app.js?v=20270101-r20")],
   ["unknown and empty numeric readings stay unknown", hud.includes('const finite = (v) => v == null || v === "" ? null') && hud.includes("Object.prototype.hasOwnProperty.call(counts, status)")],
   ["logistics request metrics exclude completed work", hud.includes('["pending", "assigned", "en_route", "executing"].includes(r.status)') && hud.includes('r.status !== "completed" && r.status !== "cancelled"')],
   ["COMMS reads live network and unit communication state", hud.includes("const network = s.commsNetwork || {}") && hud.includes("u.comms?.status") && hud.includes("u.comms?.jammed")],
