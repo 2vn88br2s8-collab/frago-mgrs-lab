@@ -185,15 +185,24 @@ test("9. 10.6 Резерв и штаб: ввод резерва, залп и д�
   assert(!again.ok, "повторный ввод запрещён");
   const salvo = requestHigherHqSupport(hq, { type: "higher_fire_salvo", target: { ...B }, turn: 2 });
   const recon = requestHigherHqSupport(hq, { type: "higher_recon", target: { ...B }, turn: 2 });
-  assert(salvo.ok && recon.ok, "запросы утверждены");
+  // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+  const refusalData = JSON.parse(fs.readFileSync(path.join(ROOT, "data/orbat_catalog.json"), "utf8")).higherHqSupport.refusalReasonsRu;
+  const refusal = refusalData.notInStructure;
+  assert(refusal === "Отказано: нет в штате батальона.", "причина отказа задана в данных");
+  for (const res of [salvo, recon]) {
+    assert(!res.ok && res.reasonCode === "not_in_structure" && res.reasonRu === refusal, "запросы отклонены: " + JSON.stringify(res));
+  }
   m = buildReservePanelModel(hq);
   assert(m.reserves[0].status === "deploying" && !m.reserves[0].available, "статус резерва обновлён");
-  assert(m.requests.length === 2 && m.salvosRemaining === m.maxSalvos - 1 && m.reconRemaining === m.maxReconRequests - 1, "очередь и лимиты");
+  // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+  assert(m.requests.length === 0 && m.salvosRemaining === m.maxSalvos && m.reconRemaining === m.maxReconRequests, "очередь и лимиты не изменились");
+  assert(m.higherHqRefusalRu === refusal, "панель штаба содержит причину отказа");
   assert(m.salvoPresets.length === 0 && m.reconPresets.length === 0, "без разрешения сценария средств старшего начальника нет");
   st.scenario = { higherHqSupport: { zsu: { fire: ["brigade_mlrs_section"], recon: ["brigade_uav"] }, rf: { fire: ["brigade_155_battery"], recon: ["brigade_rtr"] } } };
   m = buildReservePanelModel(hq, st);
-  assert(m.salvoPresets.map((p) => p.id).join(",") === "brigade_mlrs_section" && m.reconPresets.map((p) => p.id).join(",") === "brigade_uav", "только выделенные сценарием средства своей стороны");
-  assert([...m.salvoPresets, ...m.reconPresets].every((p) => p.higherHq === true), "средства помечены как поддержка старшего начальника");
+  // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+  assert(m.salvoPresets.length === 0 && m.reconPresets.length === 0, "старые выделения сценария не дают средств старшего начальника");
+  assert(m.higherHqRefusalRu === refusal, "для старых выделений панель показывает причину отказа");
   st.scenario.higherHqSupport = false;
   m = buildReservePanelModel(hq, st);
   assert(m.salvoPresets.length === 0 && m.reconPresets.length === 0, "отозванная поддержка не показывается");

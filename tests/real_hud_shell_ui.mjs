@@ -10,6 +10,8 @@ import { generatePlatoon } from "../src/soldier_model.js";
 import { createRng } from "../src/rng.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+// requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+const hqRefusalRu = JSON.parse(fs.readFileSync(path.join(ROOT, "data/orbat_catalog.json"), "utf8")).higherHqSupport.refusalReasonsRu.notInStructure;
 const SHOTS_DIR = "/tmp/mgrs-real-hud";
 fs.mkdirSync(SHOTS_DIR, { recursive: true });
 
@@ -1497,8 +1499,8 @@ async function verifyViewport(label, width, height) {
     assert(tpReplay.speed === 4 && /\d+\/\d+/.test(tpReplay.lbl), `${label}: replay speed/slider ${JSON.stringify(tpReplay)}`);
     assert(tpReplay.closed && !tpReplay.replaying && tpReplay.overflowX <= 0 && tpReplay.inView, `${label}: replay exit/layout ${JSON.stringify(tpReplay)}`);
 
-    const tpRes = await evalJs(`(() => {
-      // requirement change 2027-01-01: higher-HQ support only when the scenario grants it
+    const tpRes = await evalJs(`(async () => {
+      // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
       const hqGame = window.__MGRS_APP__.state;
       hqGame.scenario = {
         ...(hqGame.scenario || {}),
@@ -1511,15 +1513,42 @@ async function verifyViewport(label, width, height) {
       const before = modal.querySelectorAll('[data-reserve-id]').length;
       modal.querySelector('[data-tp-commit]')?.click();
       const st1 = modal.querySelector('[data-reserve-id]')?.dataset.reserveStatus;
+      // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+      const controls = ['salvoAsset', 'reqSalvo', 'reqSalvoPick', 'reconAsset', 'reqRecon', 'reqReconPick'];
+      const controlsDisabled = controls.every((k) => modal.querySelector('[data-tp="' + k + '"]')?.disabled === true);
       modal.querySelector('[data-tp="reqSalvo"]').click();
       modal.querySelector('[data-tp="reqRecon"]').click();
       const reqs = [...modal.querySelectorAll('[data-hq-request]')].length;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const refusals = [['fire', 'hqFireRefusal'], ['istar', 'hqReconRefusal']].map(([tab, key]) => {
+        const el = modal.querySelector('[data-tp="' + key + '"]');
+        if (!el) return { missing: true };
+        [...modal.querySelectorAll('.hq-tab')].find((b) => b.dataset.hqTab === tab)?.click();
+        const pages = modal.querySelector('.hq-pages');
+        const page = el.closest('.hq-page');
+        if (pages && page) pages.scrollTo({ left: [...pages.children].indexOf(page) * pages.clientWidth, behavior: 'instant' });
+        el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        return {
+          text: el.textContent.trim(),
+          visible: r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden',
+          fits: r.left >= -1 && r.right <= window.innerWidth + 1 && el.scrollWidth <= el.clientWidth + 1,
+          tab: page?.dataset.hqPage || null,
+        };
+      });
+      const hqOverflow = document.documentElement.scrollWidth - window.innerWidth;
       const logOk = window.__MGRS_APP__.state.log.some((e) => /старш|Резерв/i.test(String(e.text || '')));
       modal.querySelector('[data-tp="modalClose"]').click();
       document.querySelector('[data-tt="closeLayers"]').click();
-      return { title, before, st1, reqs, logOk, closed: modal.hidden, drawerClosed: document.getElementById('ttLayersDrawer').hidden };
+      return { title, before, st1, reqs, controlsDisabled, refusals, hqOverflow, logOk, closed: modal.hidden, drawerClosed: document.getElementById('ttLayersDrawer').hidden };
     })()`);
-    assert(/Штаб.*HQ/.test(tpRes.title) && tpRes.before >= 1 && tpRes.st1 === "deploying" && tpRes.reqs === 2 && tpRes.logOk, `${label}: reserves panel ${JSON.stringify(tpRes)}`);
+    // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+    assert(/Штаб.*HQ/.test(tpRes.title) && tpRes.before >= 1 && tpRes.st1 === "deploying" && tpRes.reqs === 0 && tpRes.logOk, `${label}: reserves panel ${JSON.stringify(tpRes)}`);
+    // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+    assert(tpRes.controlsDisabled && tpRes.hqOverflow <= 0 && tpRes.refusals.length === 2 &&
+      tpRes.refusals.every((r, i) => r.visible && r.fits && r.text === hqRefusalRu && r.tab === (i === 0 ? 'fire' : 'istar')),
+      label + ': reserves refusal ' + JSON.stringify(tpRes));
     assert(tpRes.closed && tpRes.drawerClosed, `${label}: reserves close ${JSON.stringify(tpRes)}`);
 
     const tpPoint = await evalJs(`(() => {
@@ -1924,10 +1953,20 @@ async function verifyViewport(label, width, height) {
       assert(reservesOpen, `${label}: reserves modal did not open by real tap`);
       const selH = await evalJs(`[...document.querySelectorAll('.tp-modal select')].map((s) => Math.round(s.getBoundingClientRect().height))`);
       assert(selH.length >= 2 && selH.every((h) => h > 0 && h <= 52), `${label}: reserves selects too tall ${JSON.stringify(selH)}`);
-      const reqBefore = await evalJs(`document.querySelectorAll('.tp-modal [data-hq-request]').length`);
+      // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+      const reqBefore = await evalJs('document.querySelectorAll(".tp-modal [data-hq-request]").length');
+      await realTap('.tp-modal [data-hq-tab="istar"]', 'HQ ISTAR tab');
+      await sleep(500);
       await realTap('.tp-modal [data-tp="reqRecon"]', 'reserves request recon');
-      const reqAfter = await evalJs(`document.querySelectorAll('.tp-modal [data-hq-request]').length`);
-      assert(reqAfter === reqBefore + 1, `${label}: real touch tap on reserves button did not fire (${reqBefore} -> ${reqAfter})`);
+      const reqAfter = await evalJs('document.querySelectorAll(".tp-modal [data-hq-request]").length');
+      assert(reqAfter === reqBefore, label + ': touch on disabled higher-HQ button created a request (' + reqBefore + ' -> ' + reqAfter + ')');
+      const touchRefusal = await evalJs('document.querySelector(".tp-modal [data-tp=hqReconRefusal]")?.textContent.trim()');
+      assert(touchRefusal === hqRefusalRu, label + ': touch refusal ' + touchRefusal);
+      // requirement change 2027-01-01 06:23: the working touch action is retargeted to the battalion fire assets tab
+      await realTap('.tp-modal [data-hq-tab="fire"]', 'HQ battalion fire assets tab');
+      await sleep(500);
+      const battalionTouch = JSON.parse(await evalJs('JSON.stringify((() => { const m = document.querySelector(".tp-modal"); const sel = m.querySelector("[data-tp=battalionFireAsset]"); const r = sel?.getBoundingClientRect(); return { tab: m.querySelector(".hq-tab.active")?.dataset.hqTab || null, enabled: !!sel && !sel.disabled, visible: !!r && r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= window.innerWidth + 1 }; })())'));
+      assert(battalionTouch.tab === 'fire' && battalionTouch.enabled && battalionTouch.visible, label + ': real touch tap on battalion fire tab did not fire (' + JSON.stringify(battalionTouch) + ')');
       await realTap('.tp-modal [data-tp="modalClose"]', 'reserves close');
       const reservesClosed = await evalJs(`document.querySelector('.tp-modal').hidden`);
       assert(reservesClosed, `${label}: reserves modal did not close by real tap on ×`);
@@ -3008,7 +3047,7 @@ async function verifyViewport(label, width, height) {
 
 
     await evalJs(`(() => {
-      // requirement change 2027-01-01: higher-HQ support only when the scenario grants it
+      // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
       const hqGame = window.__MGRS_APP__.state;
       hqGame.scenario = {
         ...(hqGame.scenario || {}),
@@ -3078,11 +3117,15 @@ async function verifyViewport(label, width, height) {
       const afterTab = await evalJs(`(() => { const m = document.querySelector('.tp-modal[data-tp="modal"]'); return { hidden: m.hidden, tab: [...m.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(',') }; })()`);
       assert(afterTab.hidden === false && afterTab.tab === 'fire', label + ': next deliberate HQ tab tap did not switch on first try ' + JSON.stringify(afterTab));
 
+      // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
       // ОгВП: выбор средства залпа сохраняет значение и не закрывает HQ; перерисовка тела сохраняет вкладку и значение.
       const fireSel = await evalJs(`(async () => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const modal = document.querySelector('.tp-modal[data-tp="modal"]');
-        const sel = modal.querySelector('[data-tp="salvoAsset"]');
+        const sel = modal.querySelector('[data-tp="battalionFireAsset"]');
+        const battalionBatteryIds = new Set((window.__MGRS_APP__.state.fireSupport?.batteries || [])
+          .filter((b) => b.side === (window.__MGRS_APP__.state.playerSide || 'zsu')).map((b) => String(b.id)));
+        if (sel && ![...sel.options].some((o, i) => i > 0 && battalionBatteryIds.has(o.value))) return { missing: true };
         if (!sel || sel.options.length < 2) return { missing: true };
         sel.focus();
         sel.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -3093,12 +3136,12 @@ async function verifyViewport(label, width, height) {
         modal.dispatchEvent(new MouseEvent('click', { bubbles: true }));
         await sleep(120);
         const wanted = sel.options[1].value;
-        const before = { hidden: modal.hidden, value: modal.querySelector('[data-tp="salvoAsset"]').value, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(','), font: getComputedStyle(modal.querySelector('[data-tp="salvoAsset"]')).fontSize };
-        window.__MGRS_APP__ && document.querySelector('.tp-modal [data-tp="reqSalvo"]');
+        const before = { hidden: modal.hidden, value: modal.querySelector('[data-tp="battalionFireAsset"]').value, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(','), font: getComputedStyle(modal.querySelector('[data-tp="battalionFireAsset"]')).fontSize };
+        window.__MGRS_APP__ && document.querySelector('.tp-modal [data-tp="battalionFireInfo"]');
         // перерисовка тела HQ через повторное открытие
         document.getElementById('ttHqEdgeTab').click();
         await sleep(300);
-        const after = { hidden: modal.hidden, value: modal.querySelector('[data-tp="salvoAsset"]')?.value, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(',') };
+        const after = { hidden: modal.hidden, value: modal.querySelector('[data-tp="battalionFireAsset"]')?.value, tab: [...modal.querySelectorAll('.hq-tab.active')].map((b) => b.dataset.hqTab).join(',') };
         return { wanted, before, after };
       })()`);
       assert(!fireSel.missing && fireSel.before.hidden === false && fireSel.before.value === fireSel.wanted && fireSel.before.tab === 'fire' && parseFloat(fireSel.before.font) >= 16,
@@ -3167,7 +3210,8 @@ async function verifyViewport(label, width, height) {
       assert(backPt.open && closedByTap, label + ': normal backdrop tap did not close HQ ' + JSON.stringify({ backPt, closedByTap }));
       console.log('PASS  Chrome ' + label + ': HQ selects keep drawer/tab/value, ghost backdrop click ignored, next tab tap works, zone observer binds, backdrop tap closes');
 
-      // Лимит 2/2: «По точке на карте» сообщает о перегрузке и не закрывает HQ.
+      // requirement change 2027-01-01 06:23: higher-HQ grants are disabled; only the selected battalion's TOE is available
+      // Средства старшего начальника: «По точке на карте» сообщает об отказе и не закрывает HQ.
       const limitCheck = await evalJs(`(async () => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const modal = document.querySelector('.tp-modal[data-tp="modal"]');
@@ -3188,6 +3232,8 @@ async function verifyViewport(label, width, height) {
         const pill = document.getElementById('radialPromptPill');
         const recon = {
           active,
+          refusal: modal.querySelector('[data-tp="hqReconRefusal"]')?.textContent.trim(),
+          disabled: modal.querySelector('[data-tp="reqReconPick"]')?.disabled === true,
           hidden: modal.hidden,
           flash: flash ? flash.textContent : '',
           pick: document.body.classList.contains('hq-map-pick'),
@@ -3201,6 +3247,8 @@ async function verifyViewport(label, width, height) {
         await sleep(200);
         const salvo = {
           hidden: modal.hidden,
+          refusal: modal.querySelector('[data-tp="hqFireRefusal"]')?.textContent.trim(),
+          disabled: modal.querySelector('[data-tp="reqSalvoPick"]')?.disabled === true,
           flash: flash ? flash.textContent : '',
           pick: document.body.classList.contains('hq-map-pick'),
           pill: !!pill && pill.classList.contains('show'),
@@ -3211,12 +3259,11 @@ async function verifyViewport(label, width, height) {
         await sleep(120);
         return { recon, salvo };
       })()`);
-      const overload = 'Средства старшего начальника перегружены (активных задач: 2/2)';
-      assert(limitCheck.recon.active >= 2 && limitCheck.recon.hidden === false && limitCheck.recon.flash === overload && limitCheck.recon.pick === false && limitCheck.recon.pill === false && limitCheck.recon.hintHidden,
-        label + ': ISTAR map pick at 2/2 ' + JSON.stringify(limitCheck.recon));
-      assert(limitCheck.salvo.hidden === false && limitCheck.salvo.flash === overload && limitCheck.salvo.pick === false && limitCheck.salvo.pill === false && limitCheck.salvo.hintHidden,
-        label + ': ОгВП map pick at 2/2 ' + JSON.stringify(limitCheck.salvo));
-      console.log('PASS  Chrome ' + label + ': senior HQ 2/2 blocks map pick immediately and keeps HQ open');
+      assert(limitCheck.recon.active === 0 && limitCheck.recon.hidden === false && limitCheck.recon.disabled && limitCheck.recon.refusal === hqRefusalRu && limitCheck.recon.pick === false && limitCheck.recon.pill === false && limitCheck.recon.hintHidden,
+        label + ': ISTAR higher-HQ map pick refused ' + JSON.stringify(limitCheck.recon));
+      assert(limitCheck.salvo.hidden === false && limitCheck.salvo.disabled && limitCheck.salvo.refusal === hqRefusalRu && limitCheck.salvo.pick === false && limitCheck.salvo.pill === false && limitCheck.salvo.hintHidden,
+        label + ': ОгВП higher-HQ map pick refused ' + JSON.stringify(limitCheck.salvo));
+      console.log('PASS  Chrome ' + label + ': senior HQ refusal disables map pick and keeps HQ open');
 
       const bars = await evalJs(`(async () => {
         const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

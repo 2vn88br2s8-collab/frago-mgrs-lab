@@ -7735,6 +7735,20 @@ export function initMgrsHud() {
         } else {
           hqFireZoneCtrl.render();
         }
+        const battalionSelect = fire.querySelector('[data-tp="battalionFireAsset"]');
+        if (battalionSelect && !battalionSelect.dataset.fzBound) {
+          battalionSelect.dataset.fzBound = "1";
+          battalionSelect.addEventListener("change", () => {
+            for (const b of [...(hqFireZoneCtrl.getDraft().batteryIds || [])]) {
+              const pressed = [...fzHost.querySelectorAll("[data-fz-battery]")].find((x) => x.dataset.fzBattery === String(b));
+              pressed?.click();
+            }
+            if (battalionSelect.value) {
+              const next = [...fzHost.querySelectorAll("[data-fz-battery]")].find((x) => x.dataset.fzBattery === battalionSelect.value);
+              next?.click();
+            }
+          });
+        }
       }
       if (fire && coaPane && coaPane.parentElement !== fire) {
         const t = document.createElement("div");

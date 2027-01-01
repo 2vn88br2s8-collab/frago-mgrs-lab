@@ -25,7 +25,7 @@ import { higherHqRefusalReason,
   commitBattalionReserve,
   requestHigherHqSupport,
 } from "../src/higher_hq_reserves.js";
-import { listGrantedHigherHqAssets } from "../src/battle_assets.js";
+import { listBattleFireAssets } from "../src/battle_assets.js";
 import { distanceMeters, azimuthDeg, utmToLatLon, latLonToUtm, mgrsToLatLon } from "../src/mgrs.js";
 
 export const TACTICAL_PANELS_CONTRACT_VERSION = "1.0.0";
@@ -448,10 +448,8 @@ export const HQ_REQUEST_STATUS_RU = Object.freeze({
 });
 
 function buildHigherHqPresets(hqState, battleState) {
-  const source = battleState || (hqState?.granted === true ? { higherHqState: hqState } : null);
-  const side = battleState?.playerSide || hqState?.side || "zsu";
-  const granted = listGrantedHigherHqAssets(source, side);
-  return { salvoPresets: granted.fire, reconPresets: granted.recon };
+  // Доступны только средства штата выбранного батальона.
+  return { salvoPresets: [], reconPresets: [] };
 }
 
 export function buildReservePanelModel(hqState, battleState = null) {
@@ -485,6 +483,7 @@ export function buildReservePanelModel(hqState, battleState = null) {
       reasonRu: r.reasonRu ?? "",
     })),
     ...buildHigherHqPresets(hqState, battleState),
+    higherHqRefusalRu: higherHqRefusalReason("fire", battleState?.playerSide || hqState?.side || "zsu"),
   };
 }
 
@@ -1385,9 +1384,24 @@ export function mountTacticalPanels(deps) {
     return res;
   }
 
+  let battalionFireSelection = "";
+
   function openReserves() {
     const hq = ensureHigherHqState(state);
     const m = buildReservePanelModel(hq, state);
+    const ownSide = state?.playerSide || hq.side || "zsu";
+    const fireReasonRu = higherHqRefusalReason("fire", ownSide);
+    const reconReasonRu = higherHqRefusalReason("recon", ownSide);
+    const hasBattle = Boolean(state && (state.fireSupport || Array.isArray(state.units)));
+    const battalionFire = hasBattle ? listBattleFireAssets(state, ownSide).assets.filter((a) => !a.higherHq) : [];
+    const fireInfo = (a) => a ? [a.statusRu, a.ammo ? "ОФ: " + a.ammo.he + ", дымовые: " + a.ammo.smoke + ", осветительные: " + a.ammo.illum : ""].filter(Boolean).join(" · ") : "";
+    const selectedBattalionFire = battalionFire.find((a) => String(a.id) === battalionFireSelection);
+    const battalionFireHtml = hasBattle
+      ? '<label>Огневые средства штата батальона<select class="tp-input" data-tp="battalionFireAsset"' + (battalionFire.length ? "" : " disabled") + '>' +
+        '<option value="">' + (battalionFire.length ? "Выберите средство" : "Огневых средств нет") + '</option>' +
+        battalionFire.map((a) => '<option value="' + escHtml(String(a.id)) + '"' + (String(a.id) === battalionFireSelection ? " selected" : "") + '>' + escHtml(a.nameRu || String(a.id)) + '</option>').join("") +
+        '</select></label><div class="tp-battalion-fire-info" data-tp="battalionFireInfo" aria-live="polite">' + escHtml(fireInfo(selectedBattalionFire)) + '</div>'
+      : "";
     const body = showModal("reserves", "Штаб · HQ", `
       <div class="tp-res" data-tp="reserves">
         <div class="tp-section-title">Резерв батальона <small>связь КП батальона: ${m.battalionCommsOk ? "есть" : "нет"}</small></div>
@@ -1401,22 +1415,31 @@ export function mountTacticalPanels(deps) {
         </div>
         <div class="tp-section-title">Запросы старшему начальнику <small>${escHtml(m.hqLabelRu)} · связь: ${m.hqCommsOk ? "есть" : "нет"}</small></div>
         <div class="tp-hq-grid">
-          <label>Средство залпа<select class="tp-input" data-tp="salvoAsset" style="max-width:100%;width:100%;box-sizing:border-box" ${m.salvoPresets.length ? "" : "disabled"}>${m.salvoPresets.map((p) => `<option value="${p.id}">${escHtml(p.labelRu)}</option>`).join("") || `<option value="">Не выделено сценарием</option>`}</select></label>
+          ${battalionFireHtml}
+          <label>Средство залпа старшего начальника<select class="tp-input" data-tp="salvoAsset" disabled aria-describedby="tp-hq-fire-refusal"><option value="">Недоступно</option></select></label>
           <div class="tp-res-actions">
-            <button type="button" class="tt-btn" data-tp="reqSalvo" ${m.salvoPresets.length ? "" : "disabled"}>Залп артиллерии (осталось ${m.salvosRemaining}/${m.maxSalvos})</button>
-            <button type="button" class="tt-btn" data-tp="reqSalvoPick" ${m.salvoPresets.length ? "" : "disabled"}>По точке на карте</button>
+            <button type="button" class="tt-btn" data-tp="reqSalvo" disabled aria-describedby="tp-hq-fire-refusal">Залп артиллерии старшего начальника</button>
+            <button type="button" class="tt-btn" data-tp="reqSalvoPick" disabled aria-describedby="tp-hq-fire-refusal">По точке на карте</button>
           </div>
-          <label>Средство доразведки<select class="tp-input" data-tp="reconAsset" style="max-width:100%;width:100%;box-sizing:border-box" ${m.reconPresets.length ? "" : "disabled"}>${m.reconPresets.map((p) => `<option value="${p.id}">${escHtml(p.labelRu)}</option>`).join("") || `<option value="">Не выделено сценарием</option>`}</select></label>
+          <div class="tp-hq-refusal" id="tp-hq-fire-refusal" role="status" data-tp="hqFireRefusal">${escHtml(fireReasonRu)}</div>
+          <label>Средство доразведки старшего начальника<select class="tp-input" data-tp="reconAsset" disabled aria-describedby="tp-hq-recon-refusal"><option value="">Недоступно</option></select></label>
           <div class="tp-res-actions">
-            <button type="button" class="tt-btn" data-tp="reqRecon" ${m.reconPresets.length ? "" : "disabled"}>Доразведка (осталось ${m.reconRemaining}/${m.maxReconRequests})</button>
-            <button type="button" class="tt-btn" data-tp="reqReconPick" ${m.reconPresets.length ? "" : "disabled"}>По точке на карте</button>
+            <button type="button" class="tt-btn" data-tp="reqRecon" disabled aria-describedby="tp-hq-recon-refusal">Доразведка старшего начальника</button>
+            <button type="button" class="tt-btn" data-tp="reqReconPick" disabled aria-describedby="tp-hq-recon-refusal">По точке на карте</button>
           </div>
+          <div class="tp-hq-refusal" id="tp-hq-recon-refusal" role="status" data-tp="hqReconRefusal">${escHtml(reconReasonRu)}</div>
         </div>
         <div class="tp-section-title">Очередь запросов</div>
         <div class="tp-res-list" data-tp="hqRequests">
           ${m.requests.map((r) => `<div class="tp-res-row" data-hq-request="${escHtml(r.id)}"><div><strong>${escHtml(r.labelRu)}</strong><small>${escHtml(r.statusRu)}${r.assetLabelRu ? " · " + escHtml(r.assetLabelRu) : ""}${r.targetMgrs ? " · " + escHtml(r.targetMgrs) : ""}${r.reasonRu ? " · " + escHtml(r.reasonRu) : ""}</small></div></div>`).join("") || `<div class="tp-empty">Запросов нет</div>`}
         </div>
       </div>`);
+    const battalionSelect = body.querySelector('[data-tp="battalionFireAsset"]');
+    battalionSelect?.addEventListener("change", () => {
+      battalionFireSelection = battalionSelect.value;
+      const info = doc.querySelector('[data-tp="battalionFireInfo"]');
+      if (info) info.textContent = fireInfo(battalionFire.find((a) => String(a.id) === battalionFireSelection));
+    });
     const salvoAsset = () => body.querySelector('[data-tp="salvoAsset"]')?.value;
     const reconAsset = () => body.querySelector('[data-tp="reconAsset"]')?.value;
     body.querySelectorAll("[data-tp-commit]").forEach((b) => b.addEventListener("click", () => commitReserve(b.dataset.tpCommit)));
