@@ -121,24 +121,6 @@ function addRequest(state, side, q, spec, created, turn = state.turn ?? 0) {
   return task;
 }
 
-function observedVehicleDamage(u) {
-  const v = u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u ? u.vehicle : null;
-  for (const o of [u, v]) {
-    if (!o) continue;
-    if (o.damaged === true || o.vehicleState === "damaged") return true;
-  }
-  for (const ds of [u.damageState, v?.damageState]) {
-    if (!ds || typeof ds !== "object") continue;
-    if (typeof ds.hullHp === "number" && ds.hullHp > 0 && ds.hullHp < DATA.vehicleDamage.intactHullHp) return true;
-    if (ds.components && typeof ds.components === "object") {
-      for (const c of Object.values(ds.components)) {
-        if (c && DATA.vehicleDamage.componentStatuses.includes(c.status)) return true;
-      }
-    }
-  }
-  return false;
-}
-
 function collectRequestSpecs(state, s) {
   const specs = [];
   const dash = readLogisticsDashboard(state, s);
@@ -154,9 +136,9 @@ function collectRequestSpecs(state, s) {
     const st = classifyVehicleState(u);
     if (st === "immobilized") {
       specs.push({ kind: "recover_vehicle", targetUnitId: u.id, reasonRu: "Машина обездвижена: требуется эвакуация или ремонт." });
-    } else if (st !== "destroyed" && !u.destroyed && observedVehicleDamage(u)) {
-      specs.push({ kind: "repair", targetUnitId: u.id, reasonRu: "Машина повреждена: требуется ремонт." });
     }
+    // Исполнитель ремонтирует только обездвиженные машины.
+    // Полевой ремонт повреждённых, но подвижных машин отложен.
     if (st !== "destroyed" && (st === "crew_lost" || (st === "immobilized" && crewLost(u)))) {
       specs.push({ kind: "recrew_vehicle", targetUnitId: u.id, cargo: { recrewCount: recrewCountFor(u) }, reasonRu: "Замена экипажа: экипаж машины погиб, требуются солдаты резерва." });
     }
@@ -181,6 +163,7 @@ export function generateLogisticsRequests(state, side, options = {}) {
   }
   let assigned = [];
   if (!isPlayerControlledSide(state, s)) assigned = aiAssign(state, s);
+  refreshPendingReasons(state, s);
   return { ok: true, reasonRu: created.length ? "Создано заявок: " + created.length + "." : "Новых заявок нет.", created: created.map(view), assigned, playerControlled: isPlayerControlledSide(state, s) };
 }
 
@@ -197,6 +180,7 @@ export function stepLogisticsRequestsTurn(state, { turn } = {}) {
   const assigned = [];
   const bySide = {};
   if (!observed.some((o) => o.specs.length > 0)) {
+    for (const s of SIDES) refreshPendingReasons(state, s);
     for (const s of SIDES) bySide[s] = { created: 0, assigned: 0, playerControlled: isPlayerControlledSide(state, s) };
     return { ok: true, reasonRu: "Новых заявок нет.", turn: recordedTurn, created, assigned, bySide };
   }
@@ -204,6 +188,7 @@ export function stepLogisticsRequestsTurn(state, { turn } = {}) {
     const player = isPlayerControlledSide(state, side);
     const aiPending = !player && tasksOf(state, side).some((t) => t.status === "pending");
     if (!specs.length && !aiPending) {
+      refreshPendingReasons(state, side);
       bySide[side] = { created: 0, assigned: 0, playerControlled: player };
       continue;
     }
@@ -354,8 +339,45 @@ function validateAsset(state, side, task, asset) {
 }
 
 function assignInternal(state, side, task, assetId) {
+  clearPendingReason(task);
   task.assignedAssetId = assetId;
   task.status = "assigned";
+}
+
+function clearPendingReason(task) {
+  if (!Object.prototype.hasOwnProperty.call(task, "requestReasonRu")) return;
+  const original = task.requestReasonRu;
+  delete task.requestReasonRu;
+  if (original === null) delete task.reasonRu;
+  else task.reasonRu = original;
+}
+
+/** Причина ожидания для обеих сторон. Ничего не назначает; пишет только при изменении. */
+function refreshPendingReasons(state, side) {
+  for (const task of tasksOf(state, side)) {
+    if (!task || task.status !== "pending") continue;
+    let eligible = false;
+    let free = false;
+    for (const id of candidateAssetIds(state, side, task)) {
+      const check = validateLogisticsAssignment(state, side, task.id, id);
+      if (!check.ok) continue;
+      eligible = true;
+      if (!check.busy) { free = true; break; }
+    }
+    if (free) {
+      clearPendingReason(task);
+      continue;
+    }
+    const reasons = DATA.pendingReasonsRu;
+    const reason = eligible ? reasons.busy : reasons.byKind[task.kind];
+    if (!reason) continue;
+    if (Object.prototype.hasOwnProperty.call(task, "requestReasonRu")) {
+      if (task.reasonRu !== reason) task.reasonRu = reason;
+    } else {
+      task.requestReasonRu = task.reasonRu ?? null;
+      task.reasonRu = reason;
+    }
+  }
 }
 
 function aiAssign(state, side) {
@@ -509,11 +531,7 @@ function estimateEtaMin(state, side, task, asset) {
   }
 }
 
-/** Средства своей стороны для задачи: сначала допустимые, затем по assetId. Состояние не изменяется. */
-export function listEligibleAssetsForTask(state, side, taskId) {
-  const loc = locateTask(state, side, taskId);
-  if (loc.error) return [];
-  const { s, task } = loc;
+function candidateAssetIds(state, s, task) {
   const net = networkOf(state, s);
   const units = unitsOf(state);
   const ownUnit = new Map();
@@ -538,6 +556,16 @@ export function listEligibleAssetsForTask(state, side, taskId) {
       if (g && g.id != null && (g.side === undefined || normSide(g.side) === s)) add(g.id);
     }
   }
+
+  return [...ids.values()];
+}
+
+/** Средства своей стороны для задачи: сначала допустимые, затем по assetId. Состояние не изменяется. */
+export function listEligibleAssetsForTask(state, side, taskId) {
+  const loc = locateTask(state, side, taskId);
+  if (loc.error) return [];
+  const { s, task } = loc;
+  const ids = candidateAssetIds(state, s, task);
 
   const out = [];
   for (const id of ids.values()) {
