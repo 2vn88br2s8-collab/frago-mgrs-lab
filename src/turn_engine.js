@@ -74,7 +74,7 @@ import {
   ROE_MODES,
 } from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
-import { classifyVehicleState, transferCargoFromImmobilized, requestRepair, advanceRepair, recrewVehicle } from "./vehicle_recovery.js";
+import { classifyVehicleState, transferCargoFromImmobilized, requestRepair, advanceRepair, recrewVehicle, crewLost, recrewCountFor } from "./vehicle_recovery.js";
 import { syncLogisticsCarrierLosses, pickupImmobilizedCargo } from "./sandbox_logistics_network.js";
 import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./combat_ballistics_bridge.js";
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
@@ -5676,6 +5676,35 @@ function deliverLogisticsSupply(task, target) {
   return { ok: res.ok !== false, report: res.report };
 }
 
+// Солдаты резерва под эвакуацией из машин не становятся заменой экипажа.
+function availableRecrewDonors(state, donor, options) {
+  const api = vehicleCasevacApiFor(options);
+  const soldiers = Array.isArray(donor.soldiers) ? donor.soldiers : [];
+  if (soldiers.length) {
+    return soldiers.filter((s) => s && !soldierDead(s) && !inVehicleCasevac(api, state, s.id)).length;
+  }
+  return Number(donor.personnelCount) || 0;
+}
+
+function recrewFromLogisticsDonor(state, vehicle, donor, options) {
+  const api = vehicleCasevacApiFor(options);
+  const held = [];
+  if (Array.isArray(donor.soldiers) && api) {
+    donor.soldiers = donor.soldiers.filter((s, i) => {
+      if (s && inVehicleCasevac(api, state, s.id)) { held.push({ i, s }); return false; }
+      return true;
+    });
+  }
+  try {
+    if (held.length && donor.soldiers.length === 0) {
+      return { ok: false, reasonRu: "В резерве недостаточно живых солдат вне эвакуации: нужно " + recrewCountFor(vehicle) + ", есть 0." };
+    }
+    return recrewVehicle(vehicle, donor, state);
+  } finally {
+    for (const h of held.reverse()) donor.soldiers.splice(Math.min(h.i, donor.soldiers.length), 0, h.s);
+  }
+}
+
 function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
   const results = [];
   // Стороны ИИ: заявки и назначение по замыслу выполняет модуль очереди.
@@ -5718,11 +5747,22 @@ function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
         results.push({ taskId: task.id, status: task.status, evac: typeof evac === "function" });
         continue;
       }
-      if (!asset) { failTask("Назначенное средство не найдено."); continue; }
-      const assetState = classifyVehicleState(asset);
-      if (!unitAlive(asset) || assetState === "destroyed" || assetState === "crew_lost" || asset.vehicleLost === true) {
-        failTask("Средство " + label(asset) + " потеряно или без экипажа.");
-        continue;
+      const isRecrew = task.kind === "recrew_vehicle";
+      if (!asset) { failTask(isRecrew ? "Резервное подразделение не найдено." : "Назначенное средство не найдено."); continue; }
+      if (isRecrew) {
+        // Резерв может быть пешим подразделением: состояние машины донора не проверяем.
+        const donorSoldiers = Array.isArray(asset.soldiers) ? asset.soldiers.filter(Boolean) : [];
+        const living = donorSoldiers.length ? donorSoldiers.filter((s) => !soldierDead(s)).length : (Number(asset.personnelCount) || 0);
+        if (living <= 0) {
+          failTask("Резервное подразделение " + label(asset) + " погибло: живых солдат нет.");
+          continue;
+        }
+      } else {
+        const assetState = classifyVehicleState(asset);
+        if (!unitAlive(asset) || assetState === "destroyed" || assetState === "crew_lost" || asset.vehicleLost === true) {
+          failTask("Средство " + label(asset) + " потеряно или без экипажа.");
+          continue;
+        }
       }
       const tgt = logisticsTarget(state, task);
       if (!tgt || !tgt.position) { failTask("Цель задачи отсутствует."); continue; }
@@ -5730,6 +5770,16 @@ function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
         // цель без живых бойцов, но машина может быть обездвижена — проверяем ниже
       }
       if (tgt.unit && classifyVehicleState(tgt.unit) === "destroyed") { failTask("Целевая машина уничтожена."); continue; }
+      if (isRecrew) {
+        if (!tgt.unit) { failTask("Цель замены экипажа не является машиной."); continue; }
+        if (!crewLost(tgt.unit)) { failTask("Замена экипажа нужна, когда экипаж погиб."); continue; }
+        const need = recrewCountFor(tgt.unit);
+        const have = availableRecrewDonors(state, asset, options);
+        if (have < need) {
+          failTask("В резерве " + label(asset) + " недостаточно живых солдат: нужно " + need + ", есть " + have + ".");
+          continue;
+        }
+      }
       const isVehicleJob = task.kind === "repair" || task.kind === "recover_vehicle";
       if (isVehicleJob && tgt.unit) {
         const ts = classifyVehicleState(tgt.unit);
@@ -5760,6 +5810,18 @@ function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
         if (asset.route && asset.route.logisticsTaskFor === task.id) asset.route = null;
         setLogisticsTaskStatus(task, "executing", "Средство прибыло, работа начата.");
         log(asset, label(asset) + ": прибыло к цели задачи " + task.id + " (" + Math.round(dist) + " м), работа начата.", { taskId: task.id });
+      }
+
+      if (isRecrew) {
+        const r = recrewFromLogisticsDonor(state, tgt.unit, asset, options);
+        if (!r || !r.ok) {
+          failTask(r?.reasonRu || "Экипаж не заменён.");
+          continue;
+        }
+        setLogisticsTaskStatus(task, "done", r.reasonRu);
+        log(tgt.unit, label(tgt.unit) + ": задача " + task.id + " выполнена — " + r.reasonRu, { taskId: task.id, status: "done" });
+        results.push({ taskId: task.id, status: "done" });
+        continue;
       }
 
       if (isVehicleJob) {
@@ -5891,32 +5953,9 @@ function stepVehicleRecoveryTurn(state, sink, options = {}) {
     }
   }
 
-  // 4. Замена экипажа из резерва. Солдаты под эвакуацией из машин не доноры.
-  for (const u of units) {
-    if (classifyVehicleState(u) !== "crew_lost") continue;
-    const row = rowOf(u);
-    const donors = (state.units || [])
-      .filter((d) => d && d !== u && d.side === u.side)
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    for (const d of donors) {
-      const held = [];
-      if (Array.isArray(d.soldiers) && api) {
-        d.soldiers = d.soldiers.filter((s, i) => {
-          if (s && inVehicleCasevac(api, state, s.id)) { held.push({ i, s }); return false; }
-          return true;
-        });
-      }
-      let r;
-      try { r = recrewVehicle(u, d, state); } finally {
-        for (const h of held.reverse()) d.soldiers.splice(Math.min(h.i, d.soldiers.length), 0, h.s);
-      }
-      if (r.ok) {
-        row.recrew = { donorId: d.id ?? null, moved: r.moved ?? 0 };
-        log(u, label(u) + ": " + r.reasonRu);
-        break;
-      }
-    }
-  }
+  // 4. Замена экипажа выполняется только задачами recrew_vehicle из очереди логистики.
+  // requirement change 2027-01-01: recrew only on player order per user.
+  // ИИ назначает такие задачи через очередь по своему замыслу.
   for (const r of results) delete r.unit;
   return results;
 }

@@ -113,9 +113,11 @@ test("recrew from reserve replaces a dead crew", () => {
   assert.equal(classifyVehicleState(u), "crew_lost");
   const donor = st.units.find((x) => x.id === "res");
   const before = donor.soldiers.length;
-  const rep = TE.resolveTurn(st);
-  const row = rep.phases.find((p) => p.id === "tccc").results.vehicleRecovery.find((r) => r.unitId === "z1");
-  assert.equal(row.recrew?.donorId, "res");
+  // requirement change 2027-01-01: recrew only on player order per user
+  const task = assignRepairTask(st, "z1", "res");
+  task.kind = "recrew_vehicle";
+  TE.resolveTurn(st);
+  assert.equal(task.status, "done", task.reasonRu);
   assert.ok(donor.soldiers.length < before);
   assert.notEqual(classifyVehicleState(u), "crew_lost");
 });
@@ -202,8 +204,12 @@ test("recrew skips donors that are in vehicle casevac", () => {
   const donor = st.units.find((x) => x.id === "res");
   const blocked = new Set(donor.soldiers.map((s) => s.id));
   TE.registerVehicleCasevacApi({ isInVehicleCasevac: (state, id) => blocked.has(id) });
+  // requirement change 2027-01-01: recrew only on player order per user
+  const task = assignRepairTask(st, "z1", "res");
+  task.kind = "recrew_vehicle";
   try {
     TE.resolveTurn(st);
+    assert.equal(task.status, "failed");
     assert.equal(classifyVehicleState(u), "crew_lost", "no donor available");
     assert.equal(donor.soldiers.length, blocked.size);
   } finally {

@@ -292,3 +292,86 @@ test("engine relink on resolveTurn migrates an old save and stops the legacy rep
   assert.equal(Object.hasOwn(noLegacy, "repairDispatch"), false);
   assert.equal(noLegacy.log.some((l) => /старого сохранения отменены/.test(l.text)), false);
 });
+
+function recrewGame({ count = null, immobilized = false, distance = 600 } = {}) {
+  const donorPos = at(0, -distance);
+  let soldiers = squad("zsu", donorPos, 21);
+  if (count !== null) soldiers = soldiers.slice(0, count);
+  for (const s of soldiers) { s.mounted = false; s.dismounted = true; s.inVehicle = false; }
+  const st = game([{ id: "res", name: "ЗВРез", side: "zsu", position: donorPos, designatedReserve: true, soldiers }]);
+  const v = U(st, "z1");
+  v.soldiers = v.soldiers.filter((s) => ["driver_mechanic", "gunner_operator", "vehicle_commander_bmp", "vehicle_commander_btr", "btr_driver"].includes(s.billetId));
+  assert.ok(v.soldiers.length > 0);
+  for (const s of v.soldiers) {
+    s.alive = false;
+    s.statuses = { ...(s.statuses || {}), casualtyStatus: "dead" };
+    s.deathCause = "test";
+  }
+  if (immobilized) immobilize(v);
+  return st;
+}
+
+for (const immobilized of [false, true]) {
+  test("recrew_vehicle: foot reserve walks to " + (immobilized ? "an immobilized vehicle" : "a crew_lost vehicle") + " and restores the crew", () => {
+    const st = recrewGame({ immobilized });
+    const v = U(st, "z1");
+    const donor = U(st, "res");
+    assert.equal(classifyVehicleState(v), immobilized ? "immobilized" : "crew_lost");
+    const before = donor.soldiers.length;
+    const start = { lat: donor.position.lat, lon: donor.position.lon };
+    const task = putTask(st, "zsu", { kind: "recrew_vehicle", targetUnitId: "z1", assignedAssetId: "res", status: "pending", cargo: { recrewCount: v.soldiers.length } });
+    delete task.assignedAssetId;
+    const assigned = assignLogisticsTask(st, "zsu", task.id, "res");
+    assert.equal(assigned.ok, true, assigned.reasonRu);
+    assert.equal(task.status, "assigned");
+
+    TE.resolveTurn(st);
+    assert.equal(task.status, "en_route", task.reasonRu);
+    assert.equal(donor.route?.logisticsTaskFor, task.id);
+    const seen = runUntil(st, task, 100);
+    assert.equal(task.status, "done", task.reasonRu + " " + seen.join(","));
+    assert.notDeepEqual({ lat: donor.position.lat, lon: donor.position.lon }, start);
+    const moved = v.soldiers.filter((s) => s.replacementCrew === true);
+    assert.ok(moved.length > 0);
+    assert.equal(donor.soldiers.length, before - moved.length);
+    assert.ok(moved.every((s) => s.alive !== false));
+    assert.match(task.reasonRu, /Экипаж заменён/);
+    assert.equal(classifyVehicleState(v), immobilized ? "immobilized" : "operational");
+  });
+}
+
+test("recrew_vehicle fails with a Russian reason when the donor has too few soldiers", () => {
+  const st = recrewGame({ count: 1 });
+  const donor = U(st, "res");
+  assert.ok(U(st, "z1").soldiers.length > 1);
+  const task = putTask(st, "zsu", { kind: "recrew_vehicle", targetUnitId: "z1", assignedAssetId: "res" });
+  TE.resolveTurn(st);
+  assert.equal(task.status, "failed");
+  assert.match(task.reasonRu, /недостаточно живых солдат/);
+  assert.equal(donor.soldiers.length, 1);
+  assert.equal(donor.route ?? null, null);
+
+  const gone = recrewGame();
+  const missing = putTask(gone, "zsu", { kind: "recrew_vehicle", targetUnitId: "z1", assignedAssetId: "no_such_unit" });
+  TE.resolveTurn(gone);
+  assert.equal(missing.status, "failed");
+  assert.match(missing.reasonRu, /не найдено/);
+
+  const dead = recrewGame();
+  const t = putTask(dead, "zsu", { kind: "recrew_vehicle", targetUnitId: "z1", assignedAssetId: "res" });
+  for (const s of U(dead, "res").soldiers) { s.alive = false; s.statuses = { ...(s.statuses || {}), casualtyStatus: "dead" }; }
+  TE.resolveTurn(dead);
+  assert.equal(t.status, "failed");
+  assert.match(t.reasonRu, /погибло/);
+});
+
+test("player side: a vehicle without crew is not recrewed automatically", () => {
+  const st = recrewGame({ distance: 50 });
+  const donor = U(st, "res");
+  const before = donor.soldiers.length;
+  for (let i = 0; i < 2; i++) TE.resolveTurn(st);
+  assert.equal(classifyVehicleState(U(st, "z1")), "crew_lost");
+  assert.equal(donor.soldiers.length, before);
+  assert.equal(donor.route ?? null, null);
+  assert.equal(st.logisticsTasksBySide, undefined);
+});
