@@ -1,4 +1,5 @@
 // Честное планирование маршрутов по минимальному времени движения (foot / wheeled / tracked).
+import SOIL_WETNESS_DATA from "../data/soil_trafficability_params.json" with { type: "json" };
 // Иерархический дорожный граф (точные полилинии дорог) + внедорожная решётка с коннекторами.
 // Учитывает класс и покрытие дорог, проходимость грунта, погодную распутицу/грязь,
 // земной покров (лес, застройка, болото) и уклон рельефа.
@@ -25,7 +26,7 @@ import {
 export { registerCrossing, removeCrossing, listCrossings, getAmphibiousProfile, isWaterSwimmableForProfile };
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
-const SOIL_WETNESS = JSON.parse(readFileSync(new URL("../data/soil_trafficability_params.json", import.meta.url), "utf8"));
+const SOIL_WETNESS = SOIL_WETNESS_DATA;
 const PF = PROFILES.pathfinding ?? {};
 
 const EPS = 1e-7;

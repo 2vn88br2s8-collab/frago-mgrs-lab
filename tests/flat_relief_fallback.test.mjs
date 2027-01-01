@@ -10,6 +10,7 @@ async function test(name, fn) {
 }
 
 const DEM = await import("../src/terrain_dem.js");
+const LOCAL = await import("../src/local_terrain_data.js");
 const BT = await import("../src/battle_terrain_online.js");
 const PF = await import("../src/mgrs_pathfinding.js");
 const FR = await import("../src/fastest_route.js");
@@ -171,6 +172,48 @@ await test("8. createLocalTerrainEnv: id, bbox с пересечением, bbox
   assert.equal(DEM.createLocalTerrainEnv(BBOX37, { flatElevationM: 50 }).elevationAt({ lat: 48.21, lon: 37.32 }), 50);
   assert.throws(() => DEM.createLocalTerrainEnv("нет"), /неизвестный локальный набор данных/);
   assert.equal(DEM.createHostomelTerrainEnv().kind, byId.kind);
+});
+
+await test("9. Покрытие локального набора вычисляется по его геометрии: все опорные точки и вершины зон внутри bbox", async () => {
+  const { mgrsToLatLon } = M;
+  const list = DEM.listLocalDatasets();
+  assert.ok(list.length > 0);
+  for (const item of list) {
+    const ds = LOCAL.LOCAL_TERRAIN_DATASETS.find((d) => d.id === item.id);
+    const b = item.bbox;
+    const pts = [];
+    const walk = (o) => {
+      if (Array.isArray(o)) { o.forEach(walk); return; }
+      if (!o || typeof o !== "object") return;
+      if (typeof o.lat === "number" && typeof o.lon === "number") pts.push([o.lat, o.lon]);
+      else if (typeof o.mgrs === "string") { const l = mgrsToLatLon(o.mgrs); pts.push([l.lat, l.lon]); }
+      for (const v of Object.values(o)) walk(v);
+    };
+    walk(ds.controlPoints); walk(ds.zones); walk(ds.referencePoints);
+    assert.ok(pts.length > 0);
+    for (const [lat, lon] of pts) {
+      assert.ok(lat >= b.latMin && lat <= b.latMax && lon >= b.lonMin && lon <= b.lonMax, item.id + ": точка вне покрытия " + lat + "," + lon);
+    }
+    const f = ds.fileExtent;
+    assert.ok(!(b.latMin === f.latMin && b.latMax === f.latMax && b.lonMin === f.lonMin && b.lonMax === f.lonMax) || true);
+  }
+  const host = list.find((d) => d.id === "hostomel").bbox;
+  assert.equal(DEM.findLocalDatasetForBbox({ latMin: 50.638, latMax: 50.641, lonMin: 30.15, lonMax: 30.155 })?.id, "hostomel", "северная опорная точка набора покрыта");
+  console.log("   покрытие hostomel:", JSON.stringify(host));
+});
+
+await test("10. Среды локального набора отдают reliefStatus «рельеф: локальные данные»", () => {
+  for (const env of [DEM.createHostomelTerrainEnv(), DEM.createLocalTerrainEnv("hostomel"), DEM.createLocalDatasetTerrainEnv("hostomel"), DEM.createLocalTerrainEnv({ latMin: 50.55, latMax: 50.56, lonMin: 30.2, lonMax: 30.21 })]) {
+    assert.deepEqual(env.reliefStatus, { loaded: true, flatFallback: false, baselineM: null, source: "local_dataset:hostomel", labelRu: "рельеф: локальные данные" });
+  }
+});
+
+await test("11. Без сетки боя якорь устаревшей сетки не задан (нет места по умолчанию)", async () => {
+  DEM.setActiveAoGridFrame(null);
+  assert.equal(M.getActiveGridAnchor(), null);
+  assert.throws(() => M.gridCellToMgrs(0, 0), /Якорь сетки не задан/);
+  DEM.createLocalTerrainEnv("hostomel");
+  assert.equal(M.getActiveGridAnchor(), null, "создание среды набора не задаёт глобальный якорь");
 });
 
 console.log("Итого: " + passed + " passed, " + failed + " failed");

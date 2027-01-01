@@ -96,7 +96,10 @@ await test("4. Район вне локальных данных: без дан�
     assert.equal(env.obstacles.length, 0);
     assert.equal(env.aoGridFrame.zone, latLonToUtm((bbox.latMin + bbox.latMax) / 2, (bbox.lonMin + bbox.lonMax) / 2).zone);
     const c = { lat: (bbox.latMin + bbox.latMax) / 2, lon: (bbox.lonMin + bbox.lonMax) / 2 };
-    assert.ok(Number.isNaN(env.elevationAt(c)), "без рельефа и вне локального набора высота неизвестна, а не рельеф другого места");
+    // Изменение требования: высота никогда не NaN — плоская базовая высота 0 м и статус «рельеф не загружен», но не рельеф другого места.
+    assert.equal(env.elevationAt(c), 0, "без рельефа и вне локального набора — плоская базовая высота, а не рельеф другого места");
+    assert.equal(env.reliefStatus.flatFallback, true);
+    assert.equal(env.reliefStatus.labelRu, "рельеф не загружен");
     const cov = DEM.coverAt(c, env);
     assert.equal(cov.coverType, "open");
   }
@@ -105,10 +108,8 @@ await test("4. Район вне локальных данных: без дан�
 });
 
 await test("5. Активная сетка AO: setActiveAoGridFrame переключает toAoGrid, сброс возвращает сетку локального набора", () => {
-  const local = DEM.getActiveAoGridFrame();
-  const ext = LOCAL.defaultLocalTerrainDataset().extent;
-  const expectLocal = latLonToUtm((ext.latMin + ext.latMax) / 2, (ext.lonMin + ext.lonMax) / 2).zone;
-  assert.equal(local.zone, expectLocal);
+  // Изменение требования: без заданной сетки боя активной сетки нет (null), сетка встроенного набора не подставляется.
+  assert.equal(DEM.getActiveAoGridFrame(), null);
   try {
     DEM.setActiveAoGridFrame({ lat: -33.45, lon: -70.66 });
     assert.equal(DEM.getActiveAoGridFrame().zone, 19);
@@ -118,7 +119,7 @@ await test("5. Активная сетка AO: setActiveAoGridFrame перекл
   } finally {
     DEM.setActiveAoGridFrame(null);
   }
-  assert.equal(DEM.getActiveAoGridFrame().zone, expectLocal);
+  assert.equal(DEM.getActiveAoGridFrame(), null);
 });
 
 await test("6. Встроенный локальный набор: окружение совпадает с данными файла", () => {
