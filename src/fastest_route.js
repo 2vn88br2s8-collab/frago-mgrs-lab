@@ -30,25 +30,25 @@ export const ROUTE_MODES = Object.freeze({
   fastest: Object.freeze({
     id: "fastest",
     labelUk: "Найшвидший",
-    label: "Найшвидший",
+    label: "Быстрейший",
     descriptionRu: "Минимальное время движения по дорогам и местности с учётом грунта, погоды, покрова и уклона.",
   }),
   roads_only: Object.freeze({
     id: "roads_only",
     labelUk: "Тільки дорогами",
-    label: "Тільки дорогами",
+    label: "Только по дорогам",
     descriptionRu: "Движение только по дорогам (внедорожные подходы лишь в начале и в конце маршрута).",
   }),
   cross_country: Object.freeze({
     id: "cross_country",
     labelUk: "Пересіченою місцевістю",
-    label: "Пересіченою місцевістю",
+    label: "По пересечённой местности",
     descriptionRu: "Предпочтение бездорожью; дороги штрафуются.",
   }),
   manual: Object.freeze({
     id: "manual",
     labelUk: "Вручну",
-    label: "Вручну",
+    label: "Вручную",
     descriptionRu: "По точкам игрока; каждый участок строится выбранным подрежимом или по прямой.",
   }),
 });
@@ -59,10 +59,13 @@ export function normalizeRouteMode(mode) {
   if (!mode) return "fastest";
   const k = String(mode).trim().toLowerCase();
   if (ROUTE_MODES[k]) return k;
-  if (k === "найшвидший" || k === "fast") return "fastest";
-  if (k === "тільки дорогами" || k === "roads" || k === "road_only") return "roads_only";
-  if (k === "пересіченою місцевістю" || k === "offroad" || k === "off_road") return "cross_country";
-  if (k === "вручну" || k === "waypoints") return "manual";
+  for (const mode of Object.values(ROUTE_MODES)) {
+    if (k === mode.label.toLowerCase() || k === mode.labelUk.toLowerCase()) return mode.id;
+  }
+  if (k === "fast") return "fastest";
+  if (k === "roads" || k === "road_only") return "roads_only";
+  if (k === "offroad" || k === "off_road") return "cross_country";
+  if (k === "waypoints") return "manual";
   return "fastest";
 }
 
@@ -70,8 +73,8 @@ export function normalizeRouteMode(mode) {
 
 export const ROUTE_SURFACE_STYLES = Object.freeze({
   asphalt: Object.freeze({ kind: "road", dashed: false, lineDash: Object.freeze([]), color: "#38bdf8", lineWidth: 3.2 }),
-  gravel: Object.freeze({ kind: "road", dashed: false, lineDash: Object.freeze([]), color: "#f59e0b", lineWidth: 3.0 }),
-  dirt_road: Object.freeze({ kind: "road", dashed: false, lineDash: Object.freeze([]), color: "#d97706", lineWidth: 2.8 }),
+  gravel: Object.freeze({ kind: "road", dashed: false, lineDash: Object.freeze([]), color: "#fde68a", lineWidth: 3.0 }),
+  dirt_road: Object.freeze({ kind: "road", dashed: false, lineDash: Object.freeze([]), color: "#f0abfc", lineWidth: 2.8 }),
   open_field: Object.freeze({ kind: "cross_country", dashed: true, lineDash: Object.freeze([8, 5]), color: "#a3e635", lineWidth: 2.6 }),
   forest: Object.freeze({ kind: "cross_country", dashed: true, lineDash: Object.freeze([8, 5]), color: "#22c55e", lineWidth: 2.6 }),
   urban_light: Object.freeze({ kind: "cross_country", dashed: true, lineDash: Object.freeze([8, 5]), color: "#94a3b8", lineWidth: 2.6 }),
@@ -81,7 +84,7 @@ export const ROUTE_SURFACE_STYLES = Object.freeze({
 export const SURFACE_BREAKDOWN_LABELS_RU = Object.freeze({
   asphalt: "асфальт",
   gravel: "гравий",
-  dirt_road: "ґрунтовка",
+  dirt_road: "грунтовка",
   open_field: "поле",
   forest: "лес",
   urban_light: "застройка",
@@ -868,7 +871,7 @@ function planSingleLeg(req, modeId) {
     const eta = computeRouteEta(0, turnDurationMin);
     return {
       found: false, reason,
-      routeMode: modeCfg.id, routeModeLabel: modeCfg.labelUk,
+      routeMode: modeCfg.id, routeModeLabel: modeCfg.label,
       profileId: mover.id, moverClass: mover.moverClass, groundState,
       waypoints: [], points: [], segments: [],
       totalDistanceM: 0, totalTimeS: 0, etaSec: 0, etaMinutes: 0, etaTurns: 0, eta,
@@ -1139,7 +1142,7 @@ function planSingleLeg(req, modeId) {
     return {
       found: true,
       routeMode: "manual",
-      routeModeLabel: ROUTE_MODES.manual.labelUk,
+      routeModeLabel: ROUTE_MODES.manual.label,
       profileId: mover.id, moverClass: mover.moverClass, groundState, preferCover,
       waypoints: pts, points: pts, segments,
       totalDistanceM: r1(totalDistM), totalTimeS: r1(totalTimeS), etaSec: r1(totalTimeS),
@@ -1159,7 +1162,7 @@ function planSingleLeg(req, modeId) {
     const eta = computeRouteEta(0, turnDurationMin);
     return {
       found: true,
-      routeMode: modeCfg.id, routeModeLabel: modeCfg.labelUk,
+      routeMode: modeCfg.id, routeModeLabel: modeCfg.label,
       profileId: mover.id, moverClass: mover.moverClass, groundState, preferCover,
       waypoints: [wp], points: [wp], segments: [],
       totalDistanceM: 0, totalTimeS: 0, etaSec: 0, etaMinutes: 0, etaTurns: 0, eta,
@@ -1226,7 +1229,7 @@ function planSingleLeg(req, modeId) {
     let cost = timeS;
     const offroadRefTime = len / mover.vOffroad;
     if (modeId === "cross_country") {
-      // Пересіченою місцевістю: дорога всегда дороже бездорожья
+      // По пересечённой местности: дорога всегда дороже бездорожья
       cost = Math.max(timeS * 2.8, offroadRefTime * 1.8);
     } else if (avoidRoads) {
       // Тактическое правило ИИ наступающего у контакта (< 2000 м от Known противника или AO):
@@ -1593,7 +1596,7 @@ function planSingleLeg(req, modeId) {
   return {
     found: true,
     routeMode: modeCfg.id,
-    routeModeLabel: modeCfg.labelUk,
+    routeModeLabel: modeCfg.label,
     profileId: mover.id,
     moverClass: mover.moverClass,
     groundState,
@@ -1637,8 +1640,8 @@ function planSingleLeg(req, modeId) {
 
 /**
  * Честное планирование маршрута по минимальному времени движения.
- * Поддерживает 4 режима: fastest («Найшвидший»), roads_only («Тільки дорогами»),
- * cross_country («Пересіченою місцевістю»), manual («Вручну»).
+ * Поддерживает 4 режима: fastest («Быстрейший»), roads_only («Только по дорогам»),
+ * cross_country («По пересечённой местности»), manual («Вручную»).
  */
 export function planFastestRoute(req = {}) {
   const modeId = normalizeRouteMode(req.routeMode ?? req.mode);
@@ -1648,7 +1651,7 @@ export function planFastestRoute(req = {}) {
     return planSingleLeg(req, modeId);
   }
 
-  // Режим «Вручну»: последовательность пользовательских точек (start -> waypoints -> goal)
+  // Режим «Вручную»: последовательность пользовательских точек (start -> waypoints -> goal)
   const rawPts = [];
   if (req.start) rawPts.push(req.start);
   if (Array.isArray(req.waypoints)) {
@@ -1678,7 +1681,7 @@ export function planFastestRoute(req = {}) {
       : defaultLegMode;
     const leg = planSingleLeg({ ...req, start: a, goal: b }, legMode);
     if (!leg.found) {
-      return { ...leg, routeMode: "manual", routeModeLabel: ROUTE_MODES.manual.labelUk };
+      return { ...leg, routeMode: "manual", routeModeLabel: ROUTE_MODES.manual.label };
     }
     lastLeg = leg;
     if (allWaypoints.length === 0) allWaypoints.push(...leg.waypoints);
@@ -1715,7 +1718,7 @@ export function planFastestRoute(req = {}) {
     ...lastLeg,
     found: true,
     routeMode: "manual",
-    routeModeLabel: ROUTE_MODES.manual.labelUk,
+    routeModeLabel: ROUTE_MODES.manual.label,
     legMode: defaultLegMode,
     waypoints: allWaypoints,
     points: allWaypoints,

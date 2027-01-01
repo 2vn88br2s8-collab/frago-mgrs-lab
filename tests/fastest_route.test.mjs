@@ -7,10 +7,13 @@ import {
   ROUTE_MODES,
   ROUTE_MODE_IDS,
   ROUTE_SURFACE_STYLES,
+  SURFACE_BREAKDOWN_LABELS_RU,
+  normalizeRouteMode,
   formatRouteBreakdown,
   computeRouteEta,
 } from "../src/mgrs_pathfinding.js";
 import { latLonToUtm, utmToLatLon } from "../src/mgrs.js";
+import { styleForSegment } from "../src/fastest_route.js";
 import { buildAreaZonesFromOsm, buildOverpassAreasClause, isWetlandClass, coverGridToZones } from "../src/battle_terrain_areas.js";
 import { createBattleTerrainEnv } from "../src/battle_terrain_online.js";
 import { createMgrsMapLayer } from "../ui/mgrs_map_layer.js";
@@ -151,12 +154,16 @@ suite("fastest_route: swamp vs asphalt, mover types, modes, segments, ETA & brea
     assert(roadSegs[0].points.length >= 5, "road segment must preserve intermediate polyline vertices, got " + roadSegs[0].points.length);
   });
 
-  test("5. All 4 route modes (exact Ukrainian labels & distinct behaviours)", () => {
+  test("5. All 4 route modes (exact Russian and Ukrainian labels & distinct behaviours)", () => {
     assert(ROUTE_MODE_IDS.length === 4, "4 route modes");
     assert(ROUTE_MODES.fastest.labelUk === "Найшвидший", "fastest label");
+    assert(ROUTE_MODES.fastest.label === "Быстрейший", "fastest Russian label");
     assert(ROUTE_MODES.roads_only.labelUk === "Тільки дорогами", "roads_only label");
+    assert(ROUTE_MODES.roads_only.label === "Только по дорогам", "roads_only Russian label");
     assert(ROUTE_MODES.cross_country.labelUk === "Пересіченою місцевістю", "cross_country label");
+    assert(ROUTE_MODES.cross_country.label === "По пересечённой местности", "cross_country Russian label");
     assert(ROUTE_MODES.manual.labelUk === "Вручну", "manual label");
+    assert(ROUTE_MODES.manual.label === "Вручную", "manual Russian label");
 
     // Параллельная асфальтовая дорога в 30 м севернее прямой
     const nearRoad = [{ points: [P(-20, 30), P(300, 30), P(620, 30)], surface: "asphalt", widthM: 8 }];
@@ -174,10 +181,10 @@ suite("fastest_route: swamp vs asphalt, mover types, modes, segments, ETA & brea
     });
 
     assert(rFast.found && rRoads.found && rOff.found && rManAuto.found && rManStraight.found, "all modes found");
-    assert(rFast.routeModeLabel === "Найшвидший", "rFast label");
-    assert(rRoads.routeModeLabel === "Тільки дорогами", "rRoads label");
-    assert(rOff.routeModeLabel === "Пересіченою місцевістю", "rOff label");
-    assert(rManAuto.routeModeLabel === "Вручну", "rManAuto label");
+    assert(rFast.routeModeLabel === "Быстрейший", "rFast label");
+    assert(rRoads.routeModeLabel === "Только по дорогам", "rRoads label");
+    assert(rOff.routeModeLabel === "По пересечённой местности", "rOff label");
+    assert(rManAuto.routeModeLabel === "Вручную", "rManAuto label");
 
     const roadFrac = (r) => r.segments.filter((s) => s.kind === "road").reduce((a, s) => a + s.lengthM, 0) / Math.max(1, r.totalDistanceM);
     assert(roadFrac(rFast) > 0.7, "fastest uses asphalt road");
@@ -221,8 +228,8 @@ suite("fastest_route: swamp vs asphalt, mover types, modes, segments, ETA & brea
     }
 
     assert(res.eta && res.eta.turns >= 1 && res.eta.minutes > 0 && res.eta.turnDurationMin === 10, "ETA populated");
-    assert(res.breakdownRu.includes("асфальт") && res.breakdownRu.includes("ґрунтовка") && res.breakdownRu.includes("поле"),
-      "breakdownRu must contain асфальт, ґрунтовка, поле; got: " + res.breakdownRu);
+    assert(res.breakdownRu.includes("асфальт") && res.breakdownRu.includes("грунтовка") && res.breakdownRu.includes("поле"),
+      "breakdownRu must contain асфальт, грунтовка, поле; got: " + res.breakdownRu);
     assert(res.breakdownRu.includes(" · ") && res.breakdownRu.includes(",") && res.breakdownRu.includes("км"),
       "breakdownRu format with comma km and middle dot: " + res.breakdownRu);
   });
@@ -321,6 +328,97 @@ suite("fastest_route: swamp vs asphalt, mover types, modes, segments, ETA & brea
     const b = planFastestRoute(req);
     assert(JSON.stringify(a) === JSON.stringify(b), "planFastestRoute must be bit-identical deterministic");
   });
+  test("11. Russian route labels and *Ru fields contain no Ukrainian-only letters", () => {
+    const expected = {
+      asphalt: "асфальт", gravel: "гравий", dirt_road: "грунтовка", open_field: "поле",
+      forest: "лес", urban_light: "застройка", wetland: "болото",
+    };
+    for (const [key, label] of Object.entries(expected)) {
+      assert(SURFACE_BREAKDOWN_LABELS_RU[key] === label, key + " Russian surface label");
+    }
+    const allSurfaces = formatRouteBreakdown(Object.keys(expected).map((surface) => ({
+      kind: ROUTE_SURFACE_STYLES[surface].kind, surface, lengthM: 100, timeS: 10,
+    })));
+    const ukrainian = /[ґєіїҐЄІЇ]/;
+    let checked = 0;
+    const visit = (value, where, russian = false) => {
+      if (typeof value === "string") {
+        if (russian) {
+          checked++;
+          assert(!ukrainian.test(value), where + " must be Russian; got: " + value);
+        }
+        return;
+      }
+      if (!value || typeof value !== "object") return;
+      for (const [key, child] of Object.entries(value)) {
+        if (key === "SURFACE_BREAKDOWN_LABELS_RU" || /Ru$/.test(key)) visit(child, where + "." + key, true);
+        else visit(child, where + "." + key, russian);
+      }
+    };
+    visit({ ROUTE_MODES, SURFACE_BREAKDOWN_LABELS_RU, allSurfaces, eta: computeRouteEta(120), emptyEta: computeRouteEta(0) }, "data");
+
+    const texts = [];
+    const ctx = {
+      save() {}, restore() {}, setTransform() {}, translate() {}, rotate() {}, scale() {},
+      beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, rect() {}, clip() {}, closePath() {},
+      fill() {}, fillRect() {}, strokeRect() {}, clearRect() {},
+      fillText(t) { texts.push(String(t)); }, strokeText(t) { texts.push(String(t)); },
+      measureText: (t) => ({ width: String(t).length * 6 }),
+      createLinearGradient: () => ({ addColorStop() {} }),
+      createRadialGradient: () => ({ addColorStop() {} }),
+      quadraticCurveTo() {}, bezierCurveTo() {}, ellipse() {}, setLineDash() {}, stroke() {},
+      strokeStyle: "", fillStyle: "", lineWidth: 1, globalAlpha: 1,
+    };
+    const layer = createMgrsMapLayer({ width: 800, height: 600, getContext: () => ctx }, { width: 800, height: 600, center: { lat: 50.6, lon: 30.2 } });
+    for (const id of ROUTE_MODE_IDS) {
+      const mode = ROUTE_MODES[id];
+      assert(!ukrainian.test(mode.label), id + " label must be Russian");
+      assert(normalizeRouteMode(mode.label) === id && normalizeRouteMode(mode.labelUk) === id, id + " accepts both labels");
+      const roadSegments = [{ points: [P(0, 0), P(800, 0)], surface: "dirt_road", widthM: 5 }];
+      const route = planFastestRoute({
+        start: P(0, 0), goal: P(800, 0), waypoints: [P(400, 0)], profileId: "btr80",
+        roadSegments, routeMode: id,
+      });
+      assert(route.found, id + " route found");
+      assert(route.routeModeLabel === mode.label, id + " result uses Russian label");
+      visit(route, id);
+      const trivial = planFastestRoute({ start: P(0, 0), goal: P(0, 0), profileId: "btr80", routeMode: id });
+      visit(trivial, id + " trivial");
+
+      texts.length = 0;
+      layer.setActiveRoute(route);
+      layer.render();
+      const badge = texts.join(" | ");
+      assert(badge.includes(mode.label), id + " map badge shows Russian label; got: " + badge);
+      if (mode.labelUk !== mode.label) assert(!ukrainian.test(badge), id + " map badge has no Ukrainian; got: " + badge);
+
+      texts.length = 0;
+      layer.setActiveRoute({ ...route, routeModeLabel: mode.labelUk });
+      layer.render();
+      assert(texts.join(" | ").includes(mode.label), id + " map badge resolves mode id to Russian");
+    }
+    assert(checked > 0, "Russian fields checked");
+    layer.destroy();
+  });
+
+  test("12. No route style colour is orange (same criterion as the map-layer test)", () => {
+    const ORANGE_RE = /#(?:f97316|fb923c|f59e0b|ea580c|fdba74|fb923c|f97316|ff8c00|ffa500|ff7f00|f60|f90)\b|orange|rgba?\(\s*(?:249\s*,\s*115|251\s*,\s*146|245\s*,\s*158|234\s*,\s*88)/i;
+    const entries = Object.entries(ROUTE_SURFACE_STYLES);
+    for (const [key, style] of entries) {
+      assert(!ORANGE_RE.test(String(style.color)), key + " must not be orange: " + style.color);
+      assert(style.color.toLowerCase() !== "#431407", key + " must not use dark orange");
+      for (const kind of ["road", "cross_country"]) {
+        const seg = styleForSegment(kind, key);
+        assert(!ORANGE_RE.test(String(seg.color)), kind + " " + key + " must not be orange: " + seg.color);
+      }
+    }
+    for (const kind of ["road", "cross_country"]) {
+      const seg = styleForSegment(kind, undefined);
+      assert(!ORANGE_RE.test(String(seg.color)), kind + " fallback must not be orange: " + seg.color);
+    }
+    assert(new Set(entries.map(([, style]) => style.color.toLowerCase())).size === entries.length, "surface colours are distinct");
+  });
+
 const summary = summarize();
 for (const r of summary.results) {
   console.log((r.ok ? "PASS" : "FAIL") + " " + r.name + (r.ok ? "" : "\n  " + r.error));

@@ -14,7 +14,7 @@ import { HOSTOMEL_TERRAIN_ZONES } from "../src/terrain_dem.js";
 import {
   getSoilAtLatLon, getTopoTileUrl, latLonToTileFraction, tileToLatLon, SOIL_DATA, TOPO_PROVIDERS,
 } from "../src/theater_soil_map.js";
-import { findPath } from "../src/mgrs_pathfinding.js";
+import { findPath, ROUTE_MODES } from "../src/mgrs_pathfinding.js";
 import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
 import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPACITY } from "../src/sensor_viz.js";
 import { drawEngineeringOnCanvas, drawEngineeringCoverIndicators } from "../src/engineering_viz.js";
@@ -1176,7 +1176,11 @@ export function createMgrsMapLayer(canvas, options = {}) {
       if (routeResult.preferCover) extra.push("укрытие " + Math.round((routeResult.coverFraction || 0) * 100) + "%");
       const used = (routeResult.usedCrossings || []).map((c) => c.id);
       if (used.length) extra.push("переправы: " + used.join(", "));
-      if (routeResult.routeModeLabel) extra.unshift(routeResult.routeModeLabel);
+      if (routeResult.routeModeLabel) {
+        const mode = typeof routeResult.routeMode === "string" && Object.prototype.hasOwnProperty.call(ROUTE_MODES, routeResult.routeMode)
+          ? ROUTE_MODES[routeResult.routeMode] : null;
+        extra.unshift(mode ? mode.label : routeResult.routeModeLabel);
+      }
       if (extra.length) lines.push(extra.join(" · "));
       if (routeResult.breakdownRu) lines.push(routeResult.breakdownRu);
     }
