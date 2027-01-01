@@ -16,6 +16,7 @@ import { generatePlatoon, inflictWound, applyTcccTreatment } from "../src/soldie
 import { describePosition } from "../src/mgrs.js";
 import { createLocalDatasetTerrainEnv, findLocalDatasetForBbox } from "../src/terrain_dem.js";
 import { checkShooterLos } from "../src/squad_combat.js";
+import { createRng } from "../src/rng.js";
 
 let passed = 0;
 let failed = 0;
@@ -973,6 +974,34 @@ test("Связь и разведка: трофейная рация — прос
   assert.equal(killA.killReason, "remote_kill_switch");
   assert.equal(killT.killReason, "crypto_rekey");
   assert.ok(killA.turn < killT.turn, "«Арахис» блокируется быстрее коммерческой TYT");
+});
+
+test("Автозахват трофейной рации: только на занятой позиции, однократно и детерминированно", () => {
+  const makeState = (seed, occupied = true) => {
+    const pos = { ...ANCHOR };
+    const enemyPos = occupied ? { ...pos } : offsetMeters(pos, 100, 0);
+    return TE.createGameState({ seed, aiEnabled: false, units: [
+      { id: "capture_z", name: "Штурмовая группа", side: "zsu", position: pos, soldiers: squad("zsu", pos, 701, ["sq1"]) },
+      { id: "capture_r", name: "Командир взвода", side: "rf", position: enemyPos, destroyed: true, networkId: "rf_platoon_net", orbatEchelon: "platoon", radioId: "Harris" },
+    ] });
+  };
+  let successSeed = null;
+  for (let seed = 1; seed < 100; seed++) {
+    const roll = createRng(`${seed}|radio-occupation|1|capture_r|capture_z`).next();
+    if (roll < 0.5) { successSeed = seed; break; }
+  }
+  assert.notEqual(successSeed, null);
+  const occupied = makeState(successSeed);
+  const first = TE.resolveTurn(occupied);
+  assert.equal(occupied.units[0].capturedRadio?.length, 1, "успешный бросок сохраняет станцию у занявшего позицию отряда");
+  assert.equal(occupied.units[0].capturedRadio[0].sourceUnitId, "capture_r");
+  assert.equal(occupied.units[0].capturedRadio[0].capturedCommanderEchelon, "platoon");
+  assert.equal(first.phases.find((phase) => phase.id === "combat").results.radioCaptures[0].captured, true);
+  TE.resolveTurn(occupied);
+  assert.equal(occupied.units[0].capturedRadio.length, 1, "повторный ход не дублирует захват");
+  const notOccupied = makeState(successSeed, false);
+  TE.resolveTurn(notOccupied);
+  assert.equal(notOccupied.units[0].capturedRadio, undefined, "рядом, но вне позиции противника, захвата нет");
 });
 
 test("Инициатива OODA: быстрее реагирующее подразделение открывает огонь первым", () => {

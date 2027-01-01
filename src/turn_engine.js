@@ -62,7 +62,7 @@ import {
   bufferOfflineIntel,
   flushOfflineIntel,
 } from "./comms_ew.js";
-import { stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
+import { captureEnemyRadio, stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
 import {
   createDoctrineNode,
   setDoctrineOverride,
@@ -266,6 +266,8 @@ const BASE_DETECT_RANGE_M = Object.freeze({ infantry: 900, vehicle: 1500 });
 const OBSERVER_RANGE_MUL = Object.freeze({ recon: 1.35, ambush: 1.2, defend: 1.1 });
 const COMMS_RANGE_M = Object.freeze({ radio: 5000, degraded: 7000 });
 const CASEVAC_BLOOD_LOSS = 0.3;
+const RADIO_CAPTURE_CHANCE = 0.5;
+const RADIO_POSITION_OCCUPATION_M = 25;
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -3250,6 +3252,51 @@ function stepCapturedRadios(state, sink) {
     });
   }
   return out;
+}
+
+/** Автоматический поиск трофейной станции после занятия позиции нейтрализованного противника. */
+function captureRadiosAtOccupiedPositions(state, sink) {
+  const events = [];
+  const capturedSources = new Set(capturedRadioRefs(state).map((ref) => ref.holder[ref.key]?.sourceUnitId).filter(Boolean));
+  const isNeutralized = (unit) => unit && (unit.destroyed === true || unit.captured === true || unit.surrendered === true
+    || unit.neutralized === true || unit.alive === false || /destroyed|captured|surrender|neutrali|eliminated|уничтож|захв|плен|сда/i.test(String(unit.status ?? unit.state ?? ""))
+    || (Array.isArray(unit.soldiers) && unit.soldiers.length > 0 && unit.soldiers.every((soldier) => soldier
+      && (soldier.alive === false || soldier.dead === true || soldier.captured === true || soldier.statuses?.casualtyStatus === "dead"))));
+  const enemies = (state.units || []).filter((u) => u && u.id && isNeutralized(u) && !u.radioCaptureResolved && !capturedSources.has(u.id));
+  const friendlies = (state.units || []).filter((u) => u && u.id && unitAlive(u));
+  for (const enemy of enemies) {
+    const enemySide = sideGroup(enemy.side);
+    const occupiers = friendlies.filter((unit) => sideGroup(unit.side) !== enemySide
+      && unit.position && enemy.position
+      && distanceMeters(unit.position, enemy.position) <= RADIO_POSITION_OCCUPATION_M);
+    if (!occupiers.length) continue;
+    enemy.radioCaptureResolved = true;
+    const captor = occupiers.sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0)[0];
+    const seed = `${state.seed ?? 1}|radio-occupation|${state.turn}|${enemy.id}|${captor.id}`;
+    const roll = createRng(seed).next();
+    const details = { sourceUnitId: enemy.id, capturedByUnitId: captor.id, roll: r3(roll), chance: RADIO_CAPTURE_CHANCE, turn: state.turn };
+    if (roll >= RADIO_CAPTURE_CHANCE) {
+      const text = (captor.name ?? captor.id) + ": позиция «" + (enemy.name ?? enemy.id) + "» занята; радиостанция не обнаружена (" + Math.round(RADIO_CAPTURE_CHANCE * 100) + "% шанс захвата).";
+      addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text, details }, sink);
+      events.push({ ...details, captured: false });
+      continue;
+    }
+    const radio = captureEnemyRadio(captor, enemy, { turn: state.turn, seed });
+    if (radio.ok) {
+      radio.capturedCommanderEchelon = enemy.orbatEchelon ?? enemy.echelon ?? null;
+      radio.capturedCommanderOrbat = enemy.orbatAffiliation ?? enemy.orbat ?? enemy.unitName ?? enemy.name ?? null;
+      const prior = Array.isArray(captor.capturedRadio) ? captor.capturedRadio
+        : captor.capturedRadio && typeof captor.capturedRadio === "object" ? [captor.capturedRadio] : [];
+      captor.capturedRadio = [...prior, radio];
+      addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text: radio.logEntries?.[0]?.text ?? "Захвачена трофейная радиостанция.", details }, sink);
+      events.push({ ...details, captured: true, radioId: radio.id, sourceEchelon: radio.capturedCommanderEchelon });
+    } else {
+      const text = (captor.name ?? captor.id) + ": радиостанция на занятой позиции не пригодна для захвата — " + (radio.reason ?? "захват не удался") + ".";
+      addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text, details: { ...details, failureCode: radio.failureCode ?? null } }, sink);
+      events.push({ ...details, captured: false, failureCode: radio.failureCode ?? null });
+    }
+  }
+  return events;
 }
 
 /** Фаза 1 (дополнение): EMCON, NOCOMM / NOGNSS, knownState «последний доклад», выгрузка офлайн-буфера, трофейные рации. */
@@ -7436,6 +7483,7 @@ export function resolveTurn(state, options = {}) {
   phases.push({ id: "detection", order: 4, labelRu: "Обнаружение", results: detection });
   const combat = phaseCombat(state, logEntries, options, terrainEnv);
   phases.push({ id: "combat", order: 5, labelRu: "Огонь", results: combat });
+  combat.radioCaptures = captureRadiosAtOccupiedPositions(state, logEntries);
   // Разрывы непрямого огня считаются в fire_support.js; здесь они передаются переправам после фазы огня.
   stepCrossingsForTurn(state, logEntries, combat, options);
   const tccc = phaseTccc(state, logEntries, options);

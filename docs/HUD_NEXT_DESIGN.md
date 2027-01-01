@@ -32,7 +32,7 @@ FragO is a professional operational command environment, not a conventional stra
 
 - Selecting an element in FORCE delegates to `app.selectUnit` and `app.renderAll`, keeping map and legacy selection state synchronized.
 - HUD Next renders detailed selected-element summaries only for units accepted by `app.isPlayerControllable`; selecting a non-controllable unit does not expose its actual state in these panels.
-- Contextual maneuver/route actions route through the existing radial menu; fire targeting and CASEVAC enter native map-pick flows. The command dock opens the existing pre-turn summary for the next-turn action and respects the native terrain-loading gate. On mobile, the workspace dismisses before map-bound actions so it does not obstruct the interaction.
+- Contextual maneuver/route actions route through the existing radial menu; fire targeting and CASEVAC enter native map-pick flows. Captured-radio gameplay is resolved by the simulation when a friendly unit occupies a neutralized enemy position; the HUD displays the resulting station and its side-scoped SIGINT through existing unit and Intel views. The command dock opens the existing pre-turn summary for the next-turn action and respects the native terrain-loading gate. On mobile, the workspace dismisses before map-bound actions so it does not obstruct the interaction.
 - COMMAND has two views: Приказы lists all current and queued orders for the selected unit; Матрица синхронизации shows every controllable unit by P0 (current phase), P+1 and later queued turn offsets, with event-driven orders in a conditional row. Current routes and queued movement/indirect-fire points show their MGRS destination; direct-fire target coordinates appear only when the target is identified in the side-scoped INTEL projection. Огонь and Манёвр open their existing radial groups; Действия opens the existing unit-card orders page. In matrix view, those three controls toggle category filters, and clearing all filters restores the full matrix.
 - When terrain loading blocks the next-turn action, its disabled state and accessible name both explain that the terrain is still loading.
 - HQ, layers, AAR, journal, unit-sheet, logistics and CASEVAC actions reuse existing controls and APIs.
@@ -65,7 +65,7 @@ FragO is a professional operational command environment, not a conventional stra
 - `ui/hud_next.css`: responsive desktop workspace, mobile bottom sheet, compact command dock, typography and visual tokens.
 - `tests/hud_next_ui.test.mjs`: focused static integration-contract checks, included in `tests/run_all.mjs`.
 - `index.html`: HUD Next stylesheet and application cache versions updated; `ui/mgrs_app.js` points to the refreshed HUD Next module.
-- `ui/mgrs_app.js`: existing mount point retained; no simulation logic changed.
+- `src/turn_engine.js`: deterministically resolves one radio-capture attempt when a friendly unit occupies the position of a neutralized enemy. The existing capture and radio-intel APIs remain responsible for radio condition and network-limited SIGINT. The captured commander's echelon is persisted; an echelon-scoped captured-map data model is still needed before displaying map contents.
 
 ## Validation still required
 
