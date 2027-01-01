@@ -9,11 +9,15 @@
 //   Свет «с северо-запада» (азимут 315°) приходит из левого верхнего угла изображения.
 
 import { latLonToUtm } from "./mgrs.js";
-import { createHostomelTerrainEnv, elevationAt as demElevationAt } from "./terrain_dem.js";
+import { createHostomelTerrainEnv, elevationAt as demElevationAt, getActiveAoGridFrame } from "./terrain_dem.js";
 import { queryTerrainSampleSync, queryTerrainSample } from "./terrain_providers.js";
 
 const DEG = Math.PI / 180;
-const DEFAULT_ZONE = 36;
+// Зона UTM по умолчанию не фиксирована: без явной зоны берётся зона активной сетки AO.
+function activeZone() {
+  const f = getActiveAoGridFrame();
+  return f && Number.isInteger(f.zone) ? f.zone : null;
+}
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const isNum = (v) => typeof v === "number" && Number.isFinite(v);
@@ -32,7 +36,7 @@ function parseZone(z) {
       if (n >= 1 && n <= 60) return n;
     }
   }
-  return DEFAULT_ZONE;
+  return null;
 }
 
 /**
@@ -41,7 +45,7 @@ function parseZone(z) {
  */
 export function normalizeBounds(bounds, opts = {}) {
   if (!bounds || typeof bounds !== "object") throw new TypeError("bounds: ожидается объект с границами области");
-  const zone = parseZone(opts.zone ?? bounds.zone ?? bounds.gridZone);
+  let zone = parseZone(opts.zone ?? bounds.zone ?? bounds.gridZone);
   let minE = firstNum(bounds.minEasting, bounds.eastingMin, bounds.minEastingM, bounds.eastingMinM, bounds.minE, bounds.west);
   let maxE = firstNum(bounds.maxEasting, bounds.eastingMax, bounds.maxEastingM, bounds.eastingMaxM, bounds.maxE, bounds.east);
   let minN = firstNum(bounds.minNorthing, bounds.northingMin, bounds.minNorthingM, bounds.northingMinM, bounds.minN, bounds.south);
@@ -56,6 +60,8 @@ export function normalizeBounds(bounds, opts = {}) {
       throw new RangeError("bounds: нужны minEasting/maxEasting/minNorthing/maxNorthing или minLat/maxLat/minLon/maxLon");
     }
     kind = "latlon";
+    // зона по центру bounds, если зона не задана явно
+    if (zone === null) zone = latLonToUtm((minLat + maxLat) / 2, (minLon + maxLon) / 2).zone;
     const corners = [
       latLonToUtm(minLat, minLon, { zone }),
       latLonToUtm(minLat, maxLon, { zone }),
@@ -67,10 +73,27 @@ export function normalizeBounds(bounds, opts = {}) {
     minN = Math.min(...corners.map((c) => c.northingM));
     maxN = Math.max(...corners.map((c) => c.northingM));
   }
+  if (zone === null) zone = activeZone();
+  // UTM-bounds без зоны и без активной сетки: зона неизвестна (null), координаты уже в метрах сетки.
   if (maxE < minE) [minE, maxE] = [maxE, minE];
   if (maxN < minN) [minN, maxN] = [maxN, minN];
   if (!(maxE > minE) || !(maxN > minN)) throw new RangeError("bounds: область должна иметь ненулевую ширину и высоту");
-  return { minEasting: minE, maxEasting: maxE, minNorthing: minN, maxNorthing: maxN, zone, inputKind: kind };
+  // Полушарие: явное, по широтной зоне в строке зоны ("36U"), по широте bounds, иначе активная сетка AO, иначе null.
+  let hemisphere = null;
+  const hRaw = opts.hemisphere ?? bounds.hemisphere;
+  if (hRaw === "N" || hRaw === "S") hemisphere = hRaw;
+  if (!hemisphere) {
+    for (const z of [opts.zone, bounds.zone, bounds.gridZone]) {
+      const m = typeof z === "string" ? z.trim().match(/^\d{1,2}\s*([C-HJ-NP-X])/i) : null;
+      if (m) { hemisphere = m[1].toUpperCase() >= "N" ? "N" : "S"; break; }
+    }
+  }
+  if (!hemisphere && kind === "latlon") {
+    const cLat = (firstNum(bounds.minLat, bounds.latMin, bounds.south) + firstNum(bounds.maxLat, bounds.latMax, bounds.north)) / 2;
+    hemisphere = cLat < 0 ? "S" : "N";
+  }
+  if (!hemisphere) { const f = getActiveAoGridFrame(); if (f) hemisphere = f.hemisphere; }
+  return { minEasting: minE, maxEasting: maxE, minNorthing: minN, maxNorthing: maxN, zone, hemisphere, inputKind: kind };
 }
 
 function gridDims(opts) {
@@ -170,8 +193,8 @@ export function sampleElevationField(bounds, opts = {}) {
         let s = null;
         try {
           s = opts.registry && typeof opts.registry.queryTerrainSampleSync === "function"
-            ? opts.registry.queryTerrainSampleSync({ eastingM: e, northingM: n })
-            : queryTerrainSampleSync({ eastingM: e, northingM: n });
+            ? opts.registry.queryTerrainSampleSync({ eastingM: e, northingM: n, zone: b.zone ?? undefined, hemisphere: b.hemisphere ?? undefined })
+            : queryTerrainSampleSync({ eastingM: e, northingM: n, zone: b.zone ?? undefined, hemisphere: b.hemisphere ?? undefined });
         } catch { s = null; }
         if (s && isNum(s.elevationM)) {
           z = s.elevationM;
@@ -210,8 +233,8 @@ export async function sampleElevationFieldAsync(bounds, opts = {}) {
       let s = null;
       try {
         s = reg && typeof reg.queryTerrainSample === "function"
-          ? await reg.queryTerrainSample({ eastingM: e, northingM: n })
-          : await queryTerrainSample({ eastingM: e, northingM: n });
+          ? await reg.queryTerrainSample({ eastingM: e, northingM: n, zone: b.zone ?? undefined, hemisphere: b.hemisphere ?? undefined })
+          : await queryTerrainSample({ eastingM: e, northingM: n, zone: b.zone ?? undefined, hemisphere: b.hemisphere ?? undefined });
       } catch { s = null; }
       let z;
       let key;
@@ -226,7 +249,7 @@ export async function sampleElevationFieldAsync(bounds, opts = {}) {
 
 /** Создаёт поле высот из готовой матрицы (для синтетических поверхностей и тестов). */
 export function createElevationField(grid, cols, rows, bounds = null, extra = {}) {
-  const b = bounds ? normalizeBounds(bounds) : { minEasting: 0, maxEasting: cols - 1, minNorthing: 0, maxNorthing: rows - 1, zone: DEFAULT_ZONE };
+  const b = bounds ? normalizeBounds(bounds) : { minEasting: 0, maxEasting: cols - 1, minNorthing: 0, maxNorthing: rows - 1, zone: activeZone(), hemisphere: getActiveAoGridFrame()?.hemisphere ?? null };
   const g = grid instanceof Float32Array ? grid : Float32Array.from(grid);
   if (g.length !== cols * rows) throw new RangeError("createElevationField: длина матрицы не равна cols × rows");
   return finishField(b, cols, rows, g, extra.source ?? "custom", { [extra.source ?? "custom"]: cols * rows });
