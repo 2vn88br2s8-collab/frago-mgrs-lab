@@ -5294,12 +5294,13 @@ const REPAIR_RANGE_M = 200;
 const REPAIR_STOP_M = 150;
 const REPAIR_THREAT_CLEARANCE_M = 500;
 
+// Старые сохранения: переносим только существующие данные логистики; пустое поле не создаём.
 function ensureLogisticsBySide(state) {
   if (!state || typeof state !== "object") return;
   if (state.logisticsBySide && typeof state.logisticsBySide === "object") return;
   const fromSetup = [state.setup?.logisticsBySide, state.sandboxSetup?.logisticsBySide]
-    .find((x) => x && typeof x === "object");
-  state.logisticsBySide = fromSetup ? fromSetup : {};
+    .find((x) => x && typeof x === "object" && Object.keys(x).length > 0);
+  if (fromSetup) state.logisticsBySide = fromSetup;
 }
 
 function isRmtzVtz(m) {
@@ -5383,8 +5384,8 @@ function assignRepairRoute(state, repair, waypoints) {
 
 function stepRepairDispatch(state, units, classes, log) {
   ensureLogisticsBySide(state);
-  if (!state.repairDispatch || typeof state.repairDispatch !== "object") state.repairDispatch = {};
-  const dispatch = state.repairDispatch;
+  // Локальный учёт; в state сохраняется только при наличии выездов ремонтников.
+  const dispatch = state.repairDispatch && typeof state.repairDispatch === "object" ? state.repairDispatch : {};
   const byId = new Map((state.units || []).filter(Boolean).map((u) => [String(u.id), u]));
   const label = (u) => "«" + (u?.name ?? u?.id) + "»";
 
@@ -5482,9 +5483,11 @@ function stepRepairDispatch(state, units, classes, log) {
     }
     pick.route.repairDispatchFor = String(u.id);
     dispatch[String(u.id)] = { repairUnitId: pick.id ?? null, startedTurn: state.turn, arrivedTurn: null, repairStartedTurn: null };
+    state.repairDispatch = dispatch;
     assigned.add(String(pick.id));
     log(u, label(pick) + ": направлен к обездвиженной машине " + label(u) + " (" + Math.round(candidates[0].d) + " м)" + (plan.avoided ? ", маршрут в обход известного противника" : "") + ".");
   }
+  if (Object.keys(dispatch).length === 0 && "repairDispatch" in state) delete state.repairDispatch;
 }
 
 function stepVehicleRecoveryTurn(state, sink, options = {}) {
