@@ -3,7 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
-import { mountHudNext } from "./hud_next.js?v=20270101-r12";
+import { mountHudNext } from "./hud_next.js?v=20270101-r13";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -7291,6 +7291,10 @@ export function initMgrsHud() {
     closeAar,
     getAarReport,
     getLogisticsDashboard: (side = state.playerSide || "zsu") => readLogisticsDashboard(state, side),
+    getUnitOrderQueueView: (unitId) => {
+      const unit = Array.isArray(state.units) ? state.units.find((u) => u.id === unitId) : null;
+      return unit && checkControllable(unit) ? buildUnitOrderQueueView(state, unitId) : { unitId, count: 0, items: [] };
+    },
     callArtilleryStrike,
     deploySmoke,
     orderEngineering,

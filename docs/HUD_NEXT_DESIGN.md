@@ -33,6 +33,7 @@ FragO is a professional operational command environment, not a conventional stra
 - Selecting an element in FORCE delegates to `app.selectUnit` and `app.renderAll`, keeping map and legacy selection state synchronized.
 - HUD Next renders detailed selected-element summaries only for units accepted by `app.isPlayerControllable`; selecting a non-controllable unit does not expose its actual state in these panels.
 - Contextual maneuver/route actions route through the existing radial menu; fire targeting and CASEVAC enter native map-pick flows. The command dock opens the existing pre-turn summary for the next-turn action and respects the native terrain-loading gate. On mobile, the workspace dismisses before map-bound actions so it does not obstruct the interaction.
+- COMMAND summarizes queued orders per controllable player unit using the existing read-only queue view; opening a queue entry delegates to the unit card for management.
 - When terrain loading blocks the next-turn action, its disabled state and accessible name both explain that the terrain is still loading.
 - HQ, layers, AAR, journal, unit-sheet, logistics and CASEVAC actions reuse existing controls and APIs.
 - On mobile, native map controls, unit-sheet transitions and overlay workflows dismiss the workspace before handing control to the existing interface; desktop keeps its persistent workspace.
@@ -55,7 +56,7 @@ FragO is a professional operational command environment, not a conventional stra
 
 ## Current implementation
 
-- `ui/hud_next.js`: operational workspace, eight navigation areas, selected-element summary, friendly force search across identity/status/orders/MGRS, selection-aware force cards with personnel and supply readings, side-scoped intelligence list, contextual command routing, next-turn entry through the native summary, system controls.
+- `ui/hud_next.js`: operational workspace, eight navigation areas, selected-element summary, friendly force search across identity/status/orders/MGRS, selection-aware force cards with personnel and supply readings, side-scoped intelligence list, contextual command routing, read-only queued-order overview, next-turn entry through the native summary, system controls.
 - COMMS reads `state.commsNetwork` and per-unit `comms` projections created by the existing communications engine; it derives the friendly link and jamming summary without recomputing network state.
 - LOGISTICS reads the existing read-only dashboard projection through the application API; the panel summarizes nodes, active transport, unit shortfalls and CASEVAC requests without initializing or changing logistics state.
 - ANALYTICS reads the existing AAR report and displays only the active player's casualty totals; the detailed report remains in the native AAR view.

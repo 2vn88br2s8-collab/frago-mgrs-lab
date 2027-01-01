@@ -192,14 +192,24 @@ export function mountHudNext(app) {
       + `<p class="hn-note">Неподтверждённые контакты не повышаются до идентифицированных. Фактическое состояние противника не используется для построения этой панели.</p>`;
   }
 
-  function renderCommand(u) {
+  function renderCommand(u, units) {
+    const queues = units.map((unit) => {
+      let view = null;
+      try { view = app.getUnitOrderQueueView?.(unit.id) || null; } catch { view = null; }
+      return { unit, items: asArray(view?.items) };
+    }).filter((entry) => entry.items.length);
+    const queuedCount = queues.reduce((count, entry) => count + entry.items.length, 0);
+    const queuePanel = `<section class="hn-queue"><div class="hn-queue-head"><div><div class="hn-kicker">ORDER PIPELINE</div><h3>Отложенные приказы</h3></div><b>${queuedCount}</b></div>`
+      + (queues.length ? queues.map(({ unit, items }) => `<article class="hn-queue-unit"><div class="hn-queue-unit-head"><strong>${esc(unitName(unit))}</strong><button type="button" data-hn-queue-unit="${esc(unit.id)}" aria-label="Открыть карточку подразделения ${esc(unitName(unit))}">КАРТОЧКА ↗</button></div><ol>${items.map((item) => `<li><span>${esc(item.labelRu || "Приказ")}</span><small>${esc(item.triggerRu || "по готовности")}</small></li>`).join("")}</ol></article>`).join("") : empty("Нет ожидающих приказов."))
+      + `</section>`;
     return sectionHead("COMMAND INTERFACE", "Командование", "Команды выполняются штатными обработчиками симуляции.")
       + selectedSummary(u)
       + (u ? `<div class="hn-command-list">
         <button type="button" data-hn="open-orders"><b>Тактические приказы</b><small>Открыть контекстное меню выбранного подразделения</small><span>↗</span></button>
         <button type="button" data-hn="open-route"><b>Маршрут и манёвр</b><small>Открыть штатное меню манёвра и маршрута</small><span>↗</span></button>
         <button type="button" data-hn="open-fire"><b>Огневая задача</b><small>Открыть штатный интерфейс назначения цели</small><span>↗</span></button>
-      </div>` : empty("Для командования выберите доступное подразделение." ));
+      </div>` : empty("Для командования выберите доступное подразделение." ))
+      + queuePanel;
   }
 
   function renderComms(s, units) {
@@ -298,7 +308,7 @@ export function mountHudNext(app) {
       overview: () => renderOverview(s, units, u, intel),
       force: () => renderForce(units, u),
       intel: () => renderIntel(intel),
-      command: () => renderCommand(u),
+      command: () => renderCommand(u, units),
       comms: () => renderComms(s, units),
       logistics: () => renderLogistics(s, units),
       analytics: () => renderAnalytics(s, units),
@@ -343,9 +353,9 @@ export function mountHudNext(app) {
     try { app.openRadialForUnit?.(u.id); } catch { openExisting("#map"); }
     dismissPanelForMapAction();
   }
-  function openUnitCard() {
-    const u = selected();
-    if (!u) return;
+  function openUnitCard(unitId = selected()?.id) {
+    const u = asArray(state().units).find((unit) => unit.id === unitId);
+    if (!u || !app.isPlayerControllable?.(u)) return;
     app.selectUnit?.(u.id);
     app.toggleSheetExpanded?.();
     app.renderAll?.();
@@ -365,6 +375,8 @@ export function mountHudNext(app) {
       render();
       return;
     }
+    const queuedUnit = target.closest("[data-hn-queue-unit]");
+    if (queuedUnit) { openUnitCard(queuedUnit.dataset.hnQueueUnit); return; }
     const action = target.closest("[data-hn]");
     if (!action) return;
     switch (action.dataset.hn) {
