@@ -4232,42 +4232,11 @@ function logMapCrossingChange(state, sink, change) {
   }, sink);
 }
 
-function knownCrossingGeometry(c, state) {
-  // crossingView не преобразует геометрию; планировщик по умолчанию читает points или polygon.
-  const out = { id: c.id, type: c.type ?? "bridge", labelRu: c.labelRu };
-  if (Number.isFinite(c.widthM)) out.widthM = c.widthM;
-  if (Number.isFinite(c.depthM)) out.depthM = c.depthM;
-  if (c.position) out.position = c.position;
-  if (Array.isArray(c.polyline)) out.polyline = c.polyline;
-  if (Array.isArray(c.points) && c.points.length >= 2) out.points = c.points;
-  else if (Array.isArray(c.polyline) && c.polyline.length >= 2) out.points = c.polyline;
-  if (Array.isArray(c.polygon) && c.polygon.length >= 3) out.polygon = c.polygon;
-  if (!out.points && !out.polygon) {
-    const anchor = crossingAnchorLatLon(c, state);
-    if (!anchor) return null;
-    const half = (out.widthM ?? 12) / 2;
-    out.polygon = [[-half, -half], [half, -half], [half, half], [-half, half]]
-      .map(([e, n]) => {
-        const q = offsetMeters(anchor, e, n);
-        return { lat: q.lat, lon: q.lon };
-      });
-  }
-  if (Array.isArray(c.allowedClasses)) out.allowedClasses = c.allowedClasses;
-  if (Array.isArray(c.allowedProfiles)) out.allowedProfiles = c.allowedProfiles;
-  if (c.status !== undefined) out.status = c.status;
-  if (c.destroyed === true) out.destroyed = true;
-  if (c.removed === true) out.removed = true;
-  if (Number.isFinite(c.hp) && c.hp <= 0) out.destroyed = true;
-  return out;
-}
-
 function applyKnownMapCrossingsToPlanEnv(state, unit, env) {
   const side = sideGroup(unit?.side);
   if (!side) return env;
   if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state))) return env;
-  const known = knownMapCrossingsForSide(state, side)
-    .map((c) => knownCrossingGeometry(c, state))
-    .filter(Boolean);
+  const known = knownMapCrossingsForSide(state, side);
   return {
     ...env,
     crossings: [],
