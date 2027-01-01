@@ -318,19 +318,76 @@ export function createLandCoverRaster({ bbox, cols, rows, values, resolutionM = 
   const isWaterAt = (a, b) => isWaterClass(classAt(a, b));
   const landCoverAt = (a, b) => landCoverKindOfClass(classAt(a, b));
 
+
+  const COARSE_FACTOR = 8;
+  let coarseOcc = null;
+  let coarseCols = 0;
+  let coarseRows = 0;
+  function ensureCoarseOccupancy() {
+    if (coarseOcc) return;
+    coarseCols = Math.ceil(cCount / COARSE_FACTOR);
+    coarseRows = Math.ceil(rCount / COARSE_FACTOR);
+    coarseOcc = new Uint8Array(coarseCols * coarseRows);
+    for (let r = 0; r < rCount; r++) {
+      const cr = (r / COARSE_FACTOR) | 0;
+      const rowOff = r * cCount;
+      const cRow = cr * coarseCols;
+      for (let c = 0; c < cCount; c++) {
+        const code = data[rowOff + c];
+        if (code === 0 || code === 255) continue;
+        if (landCoverKindOfClass(code) === "open") continue;
+        coarseOcc[cRow + ((c / COARSE_FACTOR) | 0)] = 1;
+      }
+    }
+  }
+  function coarseSegmentIsOpen(p0, p1) {
+    ensureCoarseOccupancy();
+    const lonA = p0.lon < p1.lon ? p0.lon : p1.lon;
+    const lonB = p0.lon > p1.lon ? p0.lon : p1.lon;
+    const latA = p0.lat < p1.lat ? p0.lat : p1.lat;
+    const latB = p0.lat > p1.lat ? p0.lat : p1.lat;
+    if (lonB < lonMin || lonA > lonMax || latB < latMin || latA > latMax) return true;
+    let c0 = Math.floor((lonA - lonMin) * invSpanLon * coarseCols);
+    let c1 = Math.floor((lonB - lonMin) * invSpanLon * coarseCols);
+    let r0 = Math.floor((latA - latMin) * invSpanLat * coarseRows);
+    let r1 = Math.floor((latB - latMin) * invSpanLat * coarseRows);
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 >= coarseCols) c1 = coarseCols - 1;
+    if (r1 >= coarseRows) r1 = coarseRows - 1;
+    if (c1 < c0 || r1 < r0) return true;
+    for (let r = r0; r <= r1; r++) {
+      const off = r * coarseCols;
+      for (let c = c0; c <= c1; c++) {
+        if (coarseOcc[off + c]) return false;
+      }
+    }
+    return true;
+  }
+
   /** Точный проход отрезка (a → b) по 10 м ячейкам (2D DDA): доли классов, первое попадание и интервалы для LOS. */
   const sampleSegment = (a, b, opts = {}) => {
     const p0 = resolveLL(a);
     const p1 = resolveLL(b);
     const wantIntervals = opts.intervals === true;
-    const empty = {
+    const emptyResult = () => ({
       lengthM: 0,
       forestFraction: 0, builtupFraction: 0, wetlandFraction: 0, waterFraction: 0, openFraction: 1,
       forestLengthM: 0, builtupLengthM: 0, wetlandLengthM: 0, waterLengthM: 0,
       firstHit: null, firstForestHit: null, firstBuiltupHit: null,
       segments: wantIntervals ? [] : null,
-    };
-    if (!p0 || !p1) return empty;
+    });
+    if (!p0 || !p1) return emptyResult();
+    if (!wantIntervals && coarseSegmentIsOpen(p0, p1)) {
+      const lengthM0 = Math.hypot((p1.lat - p0.lat) * mLat, (p1.lon - p0.lon) * mLon);
+      return {
+        lengthM: lengthM0,
+        forestFraction: 0, builtupFraction: 0, wetlandFraction: 0, waterFraction: 0, openFraction: 1,
+        forestLengthM: 0, builtupLengthM: 0, wetlandLengthM: 0, waterLengthM: 0,
+        firstHit: null, firstForestHit: null, firstBuiltupHit: null,
+        segments: null,
+      };
+    }
     const dLat = p1.lat - p0.lat;
     const dLon = p1.lon - p0.lon;
     const lengthM = Math.hypot(dLat * mLat, dLon * mLon);
@@ -364,7 +421,7 @@ export function createLandCoverRaster({ bbox, cols, rows, values, resolutionM = 
       return true;
     };
     if (!clip(-dLon, p0.lon - lonMin) || !clip(dLon, lonMax - p0.lon) || !clip(-dLat, p0.lat - latMin) || !clip(dLat, latMax - p0.lat) || tMax <= tMin) {
-      return { ...empty, lengthM };
+      return { ...emptyResult(), lengthM };
     }
 
     // Координаты в пространстве ячеек [0..cCount] × [0..rCount]
@@ -459,6 +516,74 @@ export function createLandCoverRaster({ bbox, cols, rows, values, resolutionM = 
     };
   };
 
+  const hasCoverInEllipse = (a, b, factor) => {
+    const p0 = resolveLL(a);
+    const p1 = resolveLL(b);
+    if (!p0 || !p1) return true;
+    ensureCoarseOccupancy();
+    const k = Number(factor) > 1 ? Number(factor) : 1;
+    const ax = p0.lon * mLon, ay = p0.lat * mLat;
+    const bx = p1.lon * mLon, by = p1.lat * mLat;
+    const direct = Math.hypot(bx - ax, by - ay);
+    const limit = direct * k;
+    const pad = Math.max(0, (limit - direct) * 0.5) + Math.max(cellWidthM, cellHeightM) * COARSE_FACTOR;
+    const minX = Math.min(ax, bx) - pad;
+    const maxX = Math.max(ax, bx) + pad;
+    const minY = Math.min(ay, by) - pad;
+    const maxY = Math.max(ay, by) + pad;
+    const lon0 = minX / mLon, lon1 = maxX / mLon;
+    const lat0 = minY / mLat, lat1 = maxY / mLat;
+    let c0 = Math.floor((lon0 - lonMin) * invSpanLon * coarseCols);
+    let c1 = Math.floor((lon1 - lonMin) * invSpanLon * coarseCols);
+    let r0 = Math.floor((lat0 - latMin) * invSpanLat * coarseRows);
+    let r1 = Math.floor((lat1 - latMin) * invSpanLat * coarseRows);
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 >= coarseCols) c1 = coarseCols - 1;
+    if (r1 >= coarseRows) r1 = coarseRows - 1;
+    const cellLon = (lonMax - lonMin) / coarseCols;
+    const cellLat = (latMax - latMin) / coarseRows;
+    const dLonCell = (lonMax - lonMin) / cCount;
+    const dLatCell = (latMax - latMin) / rCount;
+    let fc0 = Math.floor((lon0 - lonMin) * invSpanLon * cCount);
+    let fc1 = Math.ceil((lon1 - lonMin) * invSpanLon * cCount) - 1;
+    let fr0 = Math.floor((lat0 - latMin) * invSpanLat * rCount);
+    let fr1 = Math.ceil((lat1 - latMin) * invSpanLat * rCount) - 1;
+    if (fc0 < 0) fc0 = 0;
+    if (fr0 < 0) fr0 = 0;
+    if (fc1 >= cCount) fc1 = cCount - 1;
+    if (fr1 >= rCount) fr1 = rCount - 1;
+    for (let r = fr0; r <= fr1; r++) {
+      const off = r * cCount;
+      const y0 = (latMin + r * dLatCell) * mLat;
+      const y1 = (latMin + (r + 1) * dLatCell) * mLat;
+      for (let c = fc0; c <= fc1; c++) {
+        const code = data[off + c];
+        if (code === 0 || code === 255 || landCoverKindOfClass(code) === "open") continue;
+        const x0 = (lonMin + c * dLonCell) * mLon;
+        const x1 = (lonMin + (c + 1) * dLonCell) * mLon;
+        const qx = Math.min(x1, Math.max(x0, ax));
+        const qy = Math.min(y1, Math.max(y0, ay));
+        const corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1], [qx, qy], [Math.min(x1, Math.max(x0, bx)), Math.min(y1, Math.max(y0, by))]];
+        let hit = false;
+        for (const [x, y] of corners) {
+          if (Math.hypot(x - ax, y - ay) + Math.hypot(x - bx, y - by) <= limit + 1e-6) { hit = true; break; }
+        }
+        if (hit) return true;
+      }
+    }
+    return false;
+  };
+
+  const coverFractionAlong = (a, b) => {
+    const p0 = resolveLL(a);
+    const p1 = resolveLL(b);
+    if (!p0 || !p1) return 0;
+    if (coarseSegmentIsOpen(p0, p1)) return 0;
+    const seg = sampleSegment(p0, p1);
+    return Math.min(1, seg.forestFraction + seg.builtupFraction);
+  };
+
   /**
    * Агрегация долей классов 10 м растра внутри крупной ячейки cellBbox ({ latMin, latMax, lonMin, lonMax }).
    * Используются все 10 м пиксели ячейки, а не выборка по центру.
@@ -532,6 +657,8 @@ export function createLandCoverRaster({ bbox, cols, rows, values, resolutionM = 
     isWaterAt,
     landCoverAt,
     sampleSegment,
+    coverFractionAlong,
+    hasCoverInEllipse,
     cellClassShares,
     countClasses,
   };
