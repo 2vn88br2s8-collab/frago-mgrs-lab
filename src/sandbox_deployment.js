@@ -17,7 +17,9 @@ import { DeterministicRng, hashSeed } from "./rng.js";
 import DEPLOY_DATA from "../data/sandbox_deployment.json" with { type: "json" };
 import OVT from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { computeLineOfSight } from "./physical_los.js";
-import { elevationAt, HOSTOMEL_DEM_CONTROL_POINTS, HOSTOMEL_TERRAIN_ZONES } from "./terrain_dem.js";
+import { elevationAt } from "./terrain_dem.js";
+import PLACES_DATA from "../data/sandbox_places.json" with { type: "json" };
+import { normalizeLatLonBbox, localTerrainDatasetsForBbox, defaultLocalTerrainDataset } from "./local_terrain_data.js";
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import THEATER_DATA from "../data/theater_regions_soil.json" with { type: "json" };
 
@@ -95,43 +97,145 @@ const DEGENERATE_SEGMENT_M = 10;
 const MITER_LIMIT = 1.35;
 const ARC_STEP_RAD = Math.PI / 8;
 
-function computeDefaultTerrainCoverageBounds() {
+const DATASET_COVERAGE = new Map();
+
+function coverageOfDataset(ds) {
+  if (!ds) return null;
+  if (DATASET_COVERAGE.has(ds)) return DATASET_COVERAGE.get(ds);
+  const extent = normalizeLatLonBbox(ds.extent);
+  let zone = ds.grid?.zone;
+  let hemisphere = ds.grid?.hemisphere;
+  if ((!Number.isFinite(zone) || !hemisphere) && extent) {
+    const lat = (extent.latMin + extent.latMax) / 2;
+    zone = Number.isFinite(zone) ? zone : utmZoneFor(lat, (extent.lonMin + extent.lonMax) / 2);
+    hemisphere = hemisphere || (lat >= 0 ? "N" : "S");
+  }
   let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-  for (const p of HOSTOMEL_DEM_CONTROL_POINTS) {
-    if (p.eastingM < minE) minE = p.eastingM;
-    if (p.eastingM > maxE) maxE = p.eastingM;
-    if (p.northingM < minN) minN = p.northingM;
-    if (p.northingM > maxN) maxN = p.northingM;
+  const add = (e, n) => {
+    if (!Number.isFinite(e) || !Number.isFinite(n)) return;
+    if (e < minE) minE = e;
+    if (e > maxE) maxE = e;
+    if (n < minN) minN = n;
+    if (n > maxN) maxN = n;
+  };
+  for (const p of ds.controlPoints || []) add(p.eastingM, p.northingM);
+  for (const z of ds.zones || []) {
+    for (const v of z.polygon || []) add(v.e ?? v.eastingM, v.n ?? v.northingM);
   }
-  for (const z of HOSTOMEL_TERRAIN_ZONES) {
-    for (const v of z.polygon || []) {
-      const e = v.e ?? v.eastingM;
-      const n = v.n ?? v.northingM;
-      if (Number.isFinite(e) && Number.isFinite(n)) {
-        if (e < minE) minE = e;
-        if (e > maxE) maxE = e;
-        if (n < minN) minN = n;
-        if (n > maxN) maxN = n;
-      }
-    }
+  let bounds = null;
+  if (Number.isFinite(zone) && hemisphere && Number.isFinite(minE) && Number.isFinite(maxE) && Number.isFinite(minN) && Number.isFinite(maxN)) {
+    const sw = utmToLatLon(zone, hemisphere, minE, minN);
+    const ne = utmToLatLon(zone, hemisphere, maxE, maxN);
+    bounds = Object.freeze({
+      utmZone: zone,
+      hemisphere,
+      minE: r1(minE),
+      maxE: r1(maxE),
+      minN: r1(minN),
+      maxN: r1(maxN),
+      minLat: r6(sw.lat),
+      maxLat: r6(ne.lat),
+      minLon: r6(sw.lon),
+      maxLon: r6(ne.lon),
+    });
+  } else if (extent) {
+    bounds = Object.freeze({ ...extent });
   }
-  const sw = utmToLatLon(36, "N", minE, minN);
-  const ne = utmToLatLon(36, "N", maxE, maxN);
-  return Object.freeze({
-    utmZone: 36,
-    hemisphere: "N",
-    minE: r1(minE),
-    maxE: r1(maxE),
-    minN: r1(minN),
-    maxN: r1(maxN),
-    minLat: r6(sw.lat),
-    maxLat: r6(ne.lat),
-    minLon: r6(sw.lon),
-    maxLon: r6(ne.lon),
-  });
+  DATASET_COVERAGE.set(ds, bounds);
+  return bounds;
 }
 
-export const DEFAULT_TERRAIN_COVERAGE_BOUNDS = computeDefaultTerrainCoverageBounds();
+// Совместимость с UI: границы выводятся из набора реестра по умолчанию.
+// Для выбора рельефа боя этот экспорт не используется: набор выбирается по bbox.
+export const DEFAULT_TERRAIN_COVERAGE_BOUNDS = coverageOfDataset(defaultLocalTerrainDataset())
+  ?? Object.freeze({ ...PLACES_DATA.terrainCoverageBounds });
+
+function terrainBboxOfPoints(points) {
+  let latMin = Infinity, latMax = -Infinity, lonMin = Infinity, lonMax = -Infinity;
+  for (const p of points || []) {
+    if (!p || !Number.isFinite(p.lat) || !Number.isFinite(p.lon)) continue;
+    latMin = Math.min(latMin, p.lat);
+    latMax = Math.max(latMax, p.lat);
+    lonMin = Math.min(lonMin, p.lon);
+    lonMax = Math.max(lonMax, p.lon);
+  }
+  return Number.isFinite(latMin) ? { latMin, latMax, lonMin, lonMax } : null;
+}
+
+function inDatasetCoverage(p, ds) {
+  const bounds = coverageOfDataset(ds);
+  if (!bounds || !p) return false;
+  if (Number.isFinite(bounds.utmZone) && bounds.hemisphere
+      && (p.lat >= 0 ? "N" : "S") !== bounds.hemisphere) return false;
+  return pointInCoverage(p, bounds);
+}
+
+function selectLocalDataset(bbox, points) {
+  if (!bbox) return { dataset: null, datasets: [], fullyCovered: false };
+  const datasets = localTerrainDatasetsForBbox(bbox);
+  const pts = points || [
+    { lat: bbox.latMin, lon: bbox.lonMin }, { lat: bbox.latMin, lon: bbox.lonMax },
+    { lat: bbox.latMax, lon: bbox.lonMin }, { lat: bbox.latMax, lon: bbox.lonMax },
+  ];
+  const full = datasets.find((ds) => pts.length > 0 && pts.every((p) => inDatasetCoverage(p, ds))) || null;
+  return { dataset: full || datasets[0] || null, datasets, fullyCovered: Boolean(full) };
+}
+
+function neutralElevationM() {
+  return DEPLOY_DATA.reliefRequest.neutralElevationM;
+}
+
+function describeTerrainSelection(bbox, selection) {
+  const ds = selection.dataset;
+  return {
+    datasetId: ds ? ds.id : null,
+    datasetIds: selection.datasets.map((d) => d.id),
+    source: ds ? "local" : "online",
+    fullyCovered: selection.fullyCovered,
+    onlineRequired: !selection.fullyCovered,
+    bbox: bbox ? { ...bbox } : null,
+    coverageBounds: ds ? { ...coverageOfDataset(ds) } : null,
+    offlineFallback: selection.fullyCovered ? null : { source: "neutral", elevationM: neutralElevationM() },
+  };
+}
+
+function terrainBboxOfInput(input) {
+  if (Array.isArray(input)) return terrainBboxOfPoints(input);
+  if (!input || typeof input !== "object") return null;
+  if (input.bbox) return normalizeLatLonBbox(input.bbox);
+  const direct = normalizeLatLonBbox(input);
+  if (direct) return direct;
+  if (input.deployment) {
+    const request = getSandboxReliefRequest(input);
+    if (request) return { ...request.bbox };
+  }
+  if (Array.isArray(input.units)) {
+    const b = terrainBboxOfPoints(input.units.map((u) => u?.position));
+    if (b) return b;
+  }
+  if (input.location?.center) return terrainBboxOfPoints([input.location.center]);
+  return terrainBboxOfPoints([input]);
+}
+
+/**
+ * Выбор локального набора рельефа по bbox района боя.
+ * input — bbox, массив точек, сценарий или запрос рельефа.
+ * Без подходящего набора: онлайн-рельеф, а без сети — нейтральная плоская местность.
+ */
+export function resolveSandboxLocalTerrain(input) {
+  const bbox = terrainBboxOfInput(input);
+  return describeTerrainSelection(bbox, selectLocalDataset(bbox, Array.isArray(input) && input.length ? input : null));
+}
+
+function terrainPositionLatLon(p) {
+  if (p && typeof p === "object" && Number.isFinite(p.lat) && Number.isFinite(p.lon)) return { lat: p.lat, lon: p.lon };
+  try {
+    const d = describePosition(p);
+    return Number.isFinite(d.lat) && Number.isFinite(d.lon) ? { lat: d.lat, lon: d.lon } : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Разобрать точку оси соприкосновения: MGRS-строку, { lat, lon } или { mgrs }.
@@ -635,7 +739,8 @@ const THEATER_COVERAGE_BOUNDS = Object.freeze({
 });
 
 function reliefInfoForZone(side, points) {
-  if (points.every((p) => pointInCoverage(p, DEFAULT_TERRAIN_COVERAGE_BOUNDS))) return null;
+  const selection = selectLocalDataset(terrainBboxOfPoints(points), points);
+  if (selection.fullyCovered) return null;
   return {
     code: "relief_online_required",
     level: "info",
@@ -652,7 +757,7 @@ export function validateContactAxis(contactAxis, opts = {}) {
   const errors = [];
   const warnings = [];
   const infos = [];
-  const coverageBounds = opts.coverageBounds || THEATER_COVERAGE_BOUNDS;
+  let coverageBounds = opts.coverageBounds || THEATER_COVERAGE_BOUNDS;
   const depthM = Number.isFinite(opts.depthM) && opts.depthM > 0 ? opts.depthM : DEPLOY_DATA.zone.depthM;
   const minLengthM = Number.isFinite(opts.minLengthM) && opts.minLengthM >= 0 ? opts.minLengthM : DEPLOY_DATA.norms.battalion.frontageMaxM;
   const axisSides = normalizeAxisSides(opts.axisSides);
@@ -698,6 +803,13 @@ export function validateContactAxis(contactAxis, opts = {}) {
     }
   }
   if (errors.length) return failOut();
+
+  if (opts.coverageBounds === DEFAULT_TERRAIN_COVERAGE_BOUNDS) {
+    // UI передаёт совместимый экспорт: границы выбираются по bbox самой оси.
+    const selected = localTerrainDatasetsForBbox(terrainBboxOfPoints(points))[0] || null;
+    if (!selected) coverageBounds = THEATER_COVERAGE_BOUNDS;
+    else if (selected !== defaultLocalTerrainDataset()) coverageBounds = coverageOfDataset(selected);
+  }
 
   const model = buildPolylineModel(points);
   if (model.totalLengthM < 1 || !model.segments.length) {
@@ -1095,7 +1207,7 @@ function attackerObjectiveCfg() {
 }
 
 function gridOfLatLon(p, refZone) {
-  const u = latLonToUtm(p.lat, p.lon, { forceZone: refZone });
+  const u = latLonToUtm(p.lat, p.lon, { zone: refZone });
   return { e: u.eastingM, n: u.northingM };
 }
 
@@ -1892,7 +2004,13 @@ export function getSandboxReliefRequest(scenario) {
     { lat: bbox.latMin, lon: bbox.lonMin }, { lat: bbox.latMin, lon: bbox.lonMax },
     { lat: bbox.latMax, lon: bbox.lonMin }, { lat: bbox.latMax, lon: bbox.lonMax },
   ];
-  const onlineRequired = infos.length > 0 || corners.some((p) => !pointInCoverage(p, DEFAULT_TERRAIN_COVERAGE_BOUNDS));
+  const selection = selectLocalDataset(bbox, corners);
+  const onlineRequired = infos.length > 0 || !selection.fullyCovered;
+  const localTerrain = describeTerrainSelection(bbox, selection);
+  localTerrain.onlineRequired = onlineRequired;
+  if (onlineRequired && !localTerrain.offlineFallback) {
+    localTerrain.offlineFallback = { source: "neutral", elevationM: neutralElevationM() };
+  }
   const rc = cfg.roads;
   const areaKm2 = widthM * heightM / 1e6;
   const roadPoints = Math.ceil(areaKm2 * rc.estimate.roadKmPerKm2 * 1000 / rc.estimate.segmentSpacingM);
@@ -1901,6 +2019,7 @@ export function getSandboxReliefRequest(scenario) {
   const roadsBytes = onlineRequired ? roadPoints * rc.estimate.bytesPerPoint + roadWays * rc.estimate.bytesPerSegment : 0;
   return {
     bbox,
+    localTerrain,
     marginM: cfg.marginM,
     widthM: Math.ceil(widthM),
     heightM: Math.ceil(heightM),
@@ -3151,14 +3270,66 @@ export function getDeploymentLosStats() {
   return { calls: losCalls, cached: losCache.size };
 }
 
-function realLos(a, b) {
-  if (!defaultElev) defaultElev = elevationAt;
+function datasetElevation(ds, p) {
+  if (!ds) return neutralElevationM();
+  if (ds === defaultLocalTerrainDataset()) {
+    if (!defaultElev) defaultElev = elevationAt;
+    return defaultElev(p);
+  }
+  const ll = terrainPositionLatLon(p);
+  const bounds = coverageOfDataset(ds);
+  const points = (ds.controlPoints || []).filter((c) => Number.isFinite(c.elevationM) && Number.isFinite(c.eastingM) && Number.isFinite(c.northingM));
+  if (!ll || !bounds || !Number.isFinite(bounds.utmZone) || !points.length) return neutralElevationM();
+  const u = latLonToUtm(ll.lat, ll.lon, { zone: bounds.utmZone });
+  let sum = 0, weights = 0;
+  for (const c of points) {
+    const d2 = (u.eastingM - c.eastingM) ** 2 + (u.northingM - c.northingM) ** 2;
+    if (d2 < 1e-8) return c.elevationM;
+    const w = 1 / (d2 * Math.sqrt(d2));
+    sum += w * c.elevationM;
+    weights += w;
+  }
+  return sum / weights;
+}
+
+function pairDataset(a, b) {
+  const bbox = terrainBboxOfPoints([terrainPositionLatLon(a), terrainPositionLatLon(b)]);
+  return bbox ? (localTerrainDatasetsForBbox(bbox)[0] || null) : null;
+}
+
+function realLos(a, b, ds) {
+  if (ds === undefined) ds = pairDataset(a, b);
+  if (!ds) {
+    const flat = neutralElevationM();
+    return Boolean(computeLineOfSight({
+      observer: a,
+      target: b,
+      terrain: { elevationM: flat },
+      observerGroundM: flat,
+      targetGroundM: flat,
+      observerStance: "prone",
+      targetStance: "prone",
+    }).hasLOS);
+  }
+  if (ds === defaultLocalTerrainDataset()) {
+    if (!defaultElev) defaultElev = elevationAt;
+    const res = computeLineOfSight({
+      observer: a,
+      target: b,
+      terrain: { elevationAt: (x, y) => defaultElev(x, y) },
+      observerGroundM: defaultElev(a),
+      targetGroundM: defaultElev(b),
+      observerStance: "prone",
+      targetStance: "prone",
+    });
+    return Boolean(res.hasLOS);
+  }
   const res = computeLineOfSight({
     observer: a,
     target: b,
-    terrain: { elevationAt: (x, y) => defaultElev(x, y) },
-    observerGroundM: defaultElev(a),
-    targetGroundM: defaultElev(b),
+    terrain: { elevationAt: (x, y) => (y ? datasetElevation(ds, y) : neutralElevationM()) },
+    observerGroundM: datasetElevation(ds, a),
+    targetGroundM: datasetElevation(ds, b),
     observerStance: "prone",
     targetStance: "prone",
   });
@@ -3170,18 +3341,22 @@ function posKey(p) {
   return p.lat.toFixed(6) + "," + p.lon.toFixed(6) + "/" + q;
 }
 
-/** Взаимное наблюдение: LOS в обе стороны, с кэшем. */
-export function mutualObservation(a, b) {
+function observeWithTerrain(a, b, ds) {
   const ka = posKey(a), kb = posKey(b);
-  const key = (losProvider ? "p|" : "r|") + (ka < kb ? ka + "|" + kb : kb + "|" + ka);
+  const key = (losProvider ? "p|" : "r|" + (ds ? ds.id : "neutral") + "|") + (ka < kb ? ka + "|" + kb : kb + "|" + ka);
   if (losCache.has(key)) return losCache.get(key);
-  const fn = losProvider || realLos;
+  const fn = losProvider || ((x, y) => realLos(x, y, ds));
   losCalls += 1;
   let ok = false;
   try { ok = Boolean(fn(a, b)) && Boolean(fn(b, a)); } catch { ok = false; }
   if (losCache.size >= LOS_CACHE_LIMIT) losCache.clear();
   losCache.set(key, ok);
   return ok;
+}
+
+/** Взаимное наблюдение: LOS в обе стороны, с кэшем. */
+export function mutualObservation(a, b) {
+  return observeWithTerrain(a, b, losProvider ? null : pairDataset(a, b));
 }
 
 function effectiveRangeOf(unit) {
@@ -3232,6 +3407,9 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
   const violations = [];
   const observation = [];
   const cover = [];
+  const battleTerrain = localTerrainDatasetsForBbox(terrainBboxOfInput(scenario));
+  const battleDataset = battleTerrain[0] || null;
+  const observe = (a, b) => observeWithTerrain(a, b, battleDataset);
   const add = (code, unitIds, reasonRu, valueM, limitM) => violations.push({ code, unitIds, reasonRu, ...(valueM !== undefined ? { valueM: r1(valueM) } : {}), ...(limitM !== undefined ? { limitM } : {}) });
   for (const u of units) {
     if (u.position && !insideFrameZone(frame, u.position)) {
@@ -3331,7 +3509,7 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
         if (!separatedRear && gap > N.platoon.intervalBetweenPlatoonsMaxM + 1) add("platoon_interval_max", [a.id, b.id], "Соседние отделения разных взводов: интервал " + Math.round(gap) + " м больше " + N.platoon.intervalBetweenPlatoonsMaxM + " м.", gap, N.platoon.intervalBetweenPlatoonsMaxM);
       }
       if (separatedRear) continue;
-      const seen = mutualObservation(a.position, b.position);
+      const seen = observe(a.position, b.position);
       observation.push({ a: a.id, b: b.id, ok: seen });
       if (!seen) add("observation", [a.id, b.id], "Соседние отделения " + (a.shortName || a.id) + " и " + (b.shortName || b.id) + " не видят друг друга.");
     }
@@ -3350,7 +3528,7 @@ export function evaluateDeploymentNorms(scenario, side, unitsOverride = null) {
     let seenAny = false;
     let coverAny = false;
     for (const s of supported) {
-      const seen = mutualObservation(u.position, s.position);
+      const seen = observe(u.position, s.position);
       const d = distanceMeters(u.position, s.position);
       if (seen) seenAny = true;
       if (seen && d <= range) coverAny = true;
