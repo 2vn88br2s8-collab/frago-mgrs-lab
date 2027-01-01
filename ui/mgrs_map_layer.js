@@ -3621,12 +3621,17 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const strokeLeg = (leg, active) => {
       const pts = (leg.geometry || []).filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon)).map((p) => worldToScreen(p.lat, p.lon));
       if (pts.length < 2) return;
-      const blocked = leg.blocked === true;
-      const threatened = !blocked && leg.threatened === true;
+      const derived = leg.derived === true && !active;
+      const blocked = !derived && leg.blocked === true;
+      const threatened = !derived && !blocked && leg.threatened === true;
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y);
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-      if (blocked) {
+      if (derived) {
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.45)";
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([2, 7]);
+      } else if (blocked) {
         ctx.strokeStyle = "#ef4444";
         ctx.lineWidth = 3.5;
         ctx.setLineDash([9, 6]);
@@ -3662,7 +3667,19 @@ export function createMgrsMapLayer(canvas, options = {}) {
         ctx.stroke();
       }
     };
-    for (const leg of ov.legs || []) strokeLeg(leg, false);
+    let derivedLabel = null;
+    for (const leg of ov.legs || []) {
+      strokeLeg(leg, false);
+      if (!derivedLabel && leg && leg.derived === true) {
+        const pts = (leg.geometry || []).filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon));
+        if (pts.length >= 2) derivedLabel = worldToScreen(pts[0].lat, pts[0].lon);
+      }
+    }
+    if (derivedLabel) {
+      ctx.font = "11px sans-serif";
+      ctx.fillStyle = "rgba(203, 213, 225, 0.85)";
+      ctx.fillText("возможная связь", derivedLabel.x + 6, derivedLabel.y - 6);
+    }
     for (const leg of ov.activeLegs || []) strokeLeg(leg, true);
     for (const n of ov.nodes || []) {
       if (!n.position) continue;

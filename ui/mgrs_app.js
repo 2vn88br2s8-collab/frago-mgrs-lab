@@ -6182,7 +6182,7 @@ export function initMgrsHud() {
       }));
     mapLayer.setSupplyRoutesOverlay({ legs: d.routes.legs || [], activeLegs: d.routes.activeTransportLegs || [], nodes, convoys });
     legend.hidden = !supplyRoutesOn();
-    legend.innerHTML = "<b>Маршруты снабжения</b><br>сплошная — открыто<br>жёлтый пунктир — под угрозой<br>красный пунктир — сорвано<br>касание плеча — причина";
+    legend.innerHTML = "<b>Маршруты снабжения</b><br>сплошная — открыто<br>жёлтый пунктир — под угрозой<br>красный пунктир — сорвано<br>бледный пунктир — возможная связь<br>касание плеча — причина";
   }
   function showSupplyRouteReason(hit, screenPos) {
     if (!supplyRouteTip) {
