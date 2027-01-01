@@ -53,6 +53,20 @@ export function mountHudNext(app) {
       <button type="button" data-hn="orders"><b>ORDERS</b><small>Приказ</small></button>
     </nav>`;
   document.body.appendChild(root);
+  const reopen = document.createElement("button");
+  reopen.id = "hudNextReopen";
+  reopen.type = "button";
+  reopen.textContent = "HUD NEXT";
+  reopen.setAttribute("aria-label", "Вернуться в FragO HUD Next");
+  reopen.hidden = true;
+  document.body.appendChild(reopen);
+  reopen.addEventListener("click", () => {
+    root.hidden = false;
+    reopen.hidden = true;
+    document.body.classList.add("hud-next-active");
+    panelOpen = false;
+    render();
+  });
 
   let active = "overview";
   let panelOpen = false;
@@ -256,6 +270,7 @@ export function mountHudNext(app) {
       case "legacy":
         document.body.classList.remove("hud-next-active");
         root.hidden = true;
+        reopen.hidden = false;
         break;
       case "map": active = "overview"; panelOpen = false; render(); break;
       case "center": openExisting("#tacBtnCenter"); break;
@@ -277,7 +292,10 @@ export function mountHudNext(app) {
 
   document.body.classList.add("hud-next-active");
   render();
-  const refresh = () => { if (!root.hidden) render(); };
+  const refresh = () => {
+    if (root.hidden || document.activeElement?.matches?.("[data-hn-filter]")) return;
+    render();
+  };
   const timer = window.setInterval(refresh, 1800);
   return {
     root,
@@ -286,6 +304,7 @@ export function mountHudNext(app) {
       destroyed = true;
       window.clearInterval(timer);
       root.remove();
+      reopen.remove();
       document.body.classList.remove("hud-next-active");
     },
   };
