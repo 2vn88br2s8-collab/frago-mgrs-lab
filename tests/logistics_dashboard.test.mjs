@@ -128,6 +128,15 @@ test("сорванный маршрут из-за потери транспор�
 
 test("статусы конвоев челнока эвакуации", () => {
   const gs = battle();
+  // requirement change 2027-01-01: no automatic logistics for player per user; no non-TOE units per user —
+  // челнок строится явно на штатной санитарной машине батальона, а не на первой машине casevac движка.
+  const med = gs.logisticsBySide.zsu.carriers.find((c) => c.kind === "battalion_medical");
+  assert.ok(med, "штатная санитарная машина батальона есть");
+  const host = gs.units.find((u) => u.id === med.unitId);
+  if (!gs.casevac) gs.casevac = {};
+  if (!Array.isArray(gs.casevac.vehicles)) gs.casevac.vehicles = [];
+  gs.casevac.vehicles = gs.casevac.vehicles.filter((x) => x.side !== "zsu");
+  gs.casevac.vehicles.push({ id: med.unitId, side: "zsu", stage: "idle_at_stab", pos: host?.position ?? null });
   const v = gs.casevac.vehicles.find((x) => x.side === "zsu");
   const map = { idle_at_stab: "idle", loading: "loading", unloading: "unloading", en_route_to_pickup: "en_route", en_route_to_stab: "en_route" };
   for (const [stage, status] of Object.entries(map)) {
