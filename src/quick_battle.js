@@ -38,7 +38,10 @@ import {
   copyDeploymentZoneLinesToTasks,
   assertDeploymentAxisLength,
   getAttackerObjectives,
+  placeBrigadeEngineerSupport,
+  applyBrigadeEngineerManualPositions,
 } from "./sandbox_deployment.js";
+import ORBAT_CATALOG from "../data/orbat_catalog.json" with { type: "json" };
 import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json" };
 import LAYOUTS_DATA from "../data/sandbox_layouts.json" with { type: "json" };
 import TASKS_DATA from "../data/sandbox_tasks.json" with { type: "json" };
@@ -2172,6 +2175,7 @@ function buildSideUnits({ side, sideSetup, anchor, facingDeg, axisDeg, factory, 
         unit.moverClass = n.mobility === "tracked" ? "tracked" : "wheeled";
       }
       if (isHq) unit.isHq = true;
+      if (n.engineerType !== undefined) unit.engineerType = clone(n.engineerType);
       units.push(unit);
     });
   }
@@ -2266,6 +2270,197 @@ function lineGeometry(line, center, axisDeg) {
  * options.personnelFactory — createPersonnelGenerator({ seed, side, faction, serviceType }).
  * Без него отряды создаются с пустым soldiers и personnelPending: true (численность хранится в personnelCount).
  */
+
+function engineeringGrantIds(grant, side) {
+  if (!grant || typeof grant !== "object" || Array.isArray(grant)) return null;
+  const sideGrant = grant[side];
+  if (!sideGrant || typeof sideGrant !== "object" || Array.isArray(sideGrant)) return null;
+  if (!Object.prototype.hasOwnProperty.call(sideGrant, "engineering")) return null;
+  return sideGrant.engineering;
+}
+
+function brigadeEngineerTemplates() {
+  const block = ORBAT_CATALOG.brigadeEngineerSupport;
+  return Array.isArray(block?.units) ? block.units : [];
+}
+
+function buildBrigadeEngineerUnit({ side, template, unitId, factory, seed, sideSetup, facingDeg }) {
+  const n = template.root;
+  const profile = STRUCTURES_DATA.sideProfiles[side];
+  const radios = STRUCTURES_DATA.radioBySide[side];
+  const generator = factory
+    ? factory({
+        seed: hashSeed("poligon_brigade_engineer_" + side + "_" + unitId + "_" + seed),
+        side,
+        faction: "zsu",
+        ...(sideSetup.serviceType ? { serviceType: sideSetup.serviceType } : {}),
+      })
+    : null;
+  if (generator && typeof generator.generateUnitPersonnel !== "function") {
+    throw new TypeError("personnelFactory должна возвращать генератор с generateUnitPersonnel().");
+  }
+  const count = Number(n.personnel?.current) || 0;
+  const engineRole = ROLE_TO_ENGINE[n.role] || "infantry";
+  const veh = mainVehicleOf(n);
+  const position = { lat: 0, lon: 0 };
+  let soldiers = [];
+  if (generator && count > 0) {
+    const billets = billetsOf(n);
+    const res = generator.generateUnitPersonnel({
+      unitId,
+      role: n.role,
+      echelon: n.echelon,
+      parentEchelon: null,
+      count,
+      ...(billets ? { billets } : {}),
+      weapons: clone(n.weapons || []),
+      position,
+    });
+    if (!Array.isArray(res)) throw new TypeError("generateUnitPersonnel должна вернуть массив бойцов (" + unitId + ").");
+    if (res.length !== count) {
+      throw new RangeError("Генератор личного состава вернул " + res.length + " бойцов для " + unitId + ", по структуре " + count + ".");
+    }
+    soldiers = res.map((s, si) => {
+      const c = clone(s);
+      if (typeof c.id !== "string" || !c.id.startsWith(unitId)) c.id = unitId + "_p" + (si + 1);
+      c.side = side;
+      c.faction = "zsu";
+      return c;
+    });
+  }
+  const unit = {
+    id: unitId,
+    name: (n.name || template.name) + " (" + profile.labelRu + ")",
+    shortName: n.shortName || n.name || template.name,
+    side,
+    faction: "zsu",
+    symbolTone: profile.symbolTone,
+    role: engineRole,
+    structureRole: n.role,
+    echelon: n.echelon,
+    structureNodeId: n.id,
+    parentNodeId: null,
+    position,
+    mgrs: "",
+    eastingM: 0,
+    northingM: 0,
+    soldiers,
+    personnelCount: count,
+    personnelAuthorized: Number(n.personnel?.authorized) || count,
+    personnelPending: !generator,
+    equipment: clone(n.equipment || []),
+    weapons: clone(n.weapons || []),
+    radioId: engineRole === "hq" ? radios.hq : radios.line,
+    morale: 100,
+    suppression: 0,
+    maneuverMode: "contact",
+    sectorBearingDeg: r1(normBearing(facingDeg)),
+    hiddenBonuses: false,
+    brigadeEngineerSupport: true,
+    higherHqTemplateId: template.id,
+  };
+  if (n.engineerType !== undefined) unit.engineerType = clone(n.engineerType);
+  if (veh) {
+    unit.vehicleProfileId = veh.combatProfileId;
+    unit.vehicle = {
+      type: veh.id,
+      labelRu: veh.name,
+      profileId: veh.combatProfileId,
+      count: Number(veh.current) || 0,
+      category: veh.category,
+    };
+    unit.moverClass = n.mobility === "tracked" ? "tracked" : "wheeled";
+  }
+  return unit;
+}
+
+/**
+ * Выделенные старшим начальником бригадные инженерные подразделения.
+ * Создаются только при покатегорийной выдаче { zsu: { engineering: [id] }, rf: ... }.
+ * Неизвестные идентификаторы и шаблоны, недоступные стороне, отклоняются с предупреждением.
+ */
+function applyBrigadeEngineerSupport(scenario, factory) {
+  const grant = scenario.setup?.higherHqSupport;
+  if (grant === undefined) return;
+  scenario.higherHqSupport = clone(grant);
+  const templates = brigadeEngineerTemplates();
+  const byId = new Map(templates.map((t) => [t.id, t]));
+  const warnings = [];
+  const created = [];
+  const used = new Set(scenario.units.map((u) => u.id));
+  for (const side of SANDBOX_SIDE_IDS) {
+    const ids = engineeringGrantIds(grant, side);
+    if (ids === null) continue;
+    if (!Array.isArray(ids)) {
+      warnings.push({
+        side,
+        templateId: null,
+        warningRu: "Выдача инженерных средств старшего начальника для стороны " + side + " должна быть списком идентификаторов шаблонов.",
+      });
+      continue;
+    }
+    const sideUnits = [];
+    const facing = scenario.anchors?.[side]?.directionDeg;
+    const facingDeg = Number.isFinite(facing) ? normBearing(facing + 180) : 0; // anchors.directionDeg — направление развёртывания, фронт противоположен
+    for (const raw of ids) {
+      const templateId = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? (raw.id ?? raw.templateId) : null);
+      const template = typeof templateId === "string" ? byId.get(templateId) : null;
+      if (!template || !template.root) {
+        warnings.push({
+          side,
+          templateId: templateId ?? null,
+          warningRu: "Неизвестный шаблон бригадного инженерного подразделения: " + String(templateId ?? raw) + ".",
+        });
+        continue;
+      }
+      const allowed = Array.isArray(template.allowedSides) ? template.allowedSides : SANDBOX_SIDE_IDS;
+      if (!allowed.includes(side)) {
+        warnings.push({
+          side,
+          templateId,
+          warningRu: "Шаблон «" + templateId + "» недоступен стороне " + side + ".",
+        });
+        continue;
+      }
+      let unitId = side + "_" + template.id;
+      let k = 2;
+      while (used.has(unitId)) unitId = side + "_" + template.id + "_" + k++;
+      used.add(unitId);
+      const unit = buildBrigadeEngineerUnit({
+        side,
+        template,
+        unitId,
+        factory,
+        seed: scenario.seed,
+        sideSetup: scenario.setup.sides[side] || {},
+        facingDeg,
+      });
+      sideUnits.push(unit);
+      created.push(unit);
+    }
+    if (!sideUnits.length) continue;
+    scenario.units.push(...sideUnits);
+    const records = placeBrigadeEngineerSupport(scenario, side, sideUnits);
+    const rejected = applyBrigadeEngineerManualPositions(scenario, side, sideUnits);
+    const dep = scenario.deployment?.sides?.[side];
+    if (dep) {
+      dep.echelonByUnit = { ...(dep.echelonByUnit || {}), ...records };
+      if (rejected.length) dep.rejectedManualMoves = [...(dep.rejectedManualMoves || []), ...rejected];
+    }
+  }
+  if (created.length) {
+    scenario.units = [...scenario.units.filter((u) => u.side === "zsu"), ...scenario.units.filter((u) => u.side === "rf")];
+    for (const side of SANDBOX_SIDE_IDS) {
+      const list = scenario.units.filter((u) => u.side === side);
+      if (scenario.forces?.[side]) {
+        scenario.forces[side].units = list;
+        scenario.forces[side].personnel = list.reduce((a, u) => a + (Number(u.personnelCount) || 0), 0);
+      }
+    }
+  }
+  if (warnings.length) scenario.higherHqSupportWarnings = warnings;
+}
+
 export function buildSandboxScenario(setup, options = {}) {
   const check = validateSandboxSetup(setup, options);
   if (!check.ok) throw new RangeError("buildSandboxScenario: " + check.errors.join(" "));
@@ -2454,6 +2649,7 @@ export function buildSandboxScenario(setup, options = {}) {
     scenarioDraft.batteries.push(...buildSideBatteries(side, scenarioDraft.units.filter((u) => u.side === side), anchors[side]));
   }
   assignStrongpointObjectives(scenarioDraft);
+  applyBrigadeEngineerSupport(scenarioDraft, factory);
   return scenarioDraft;
 }
 
