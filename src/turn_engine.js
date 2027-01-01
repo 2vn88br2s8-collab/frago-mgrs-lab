@@ -4268,22 +4268,36 @@ function logMapCrossingChange(state, sink, change) {
   }, sink);
 }
 
-function knownCrossingGeometry(c) {
-  const out = { id: c.id, type: c.type ?? "bridge", widthM: c.widthM, depthM: c.depthM, labelRu: c.labelRu };
+function knownCrossingGeometry(c, state) {
+  const out = { id: c.id, type: c.type ?? "bridge", labelRu: c.labelRu };
+  if (Number.isFinite(c.widthM)) out.widthM = c.widthM;
+  if (Number.isFinite(c.depthM)) out.depthM = c.depthM;
   if (c.position) out.position = c.position;
   if (Array.isArray(c.polyline)) out.polyline = c.polyline;
-  if (Array.isArray(c.points)) out.points = c.points;
-  if (Array.isArray(c.polygon)) out.polygon = c.polygon;
+  if (Array.isArray(c.points) && c.points.length >= 2) out.points = c.points;
+  else if (Array.isArray(c.polyline) && c.polyline.length >= 2) out.points = c.polyline;
+  if (Array.isArray(c.polygon) && c.polygon.length >= 3) out.polygon = c.polygon;
+  if (!out.points && !out.polygon) {
+    const anchor = crossingAnchorLatLon(c, state);
+    if (!anchor) return null;
+    const half = (out.widthM ?? 12) / 2;
+    out.polygon = [[-half, -half], [half, -half], [half, half], [-half, half]]
+      .map(([e, n]) => {
+        const q = offsetMeters(anchor, e, n);
+        return { lat: q.lat, lon: q.lon };
+      });
+  }
   if (Array.isArray(c.allowedClasses)) out.allowedClasses = c.allowedClasses;
+  if (Array.isArray(c.allowedProfiles)) out.allowedProfiles = c.allowedProfiles;
   return out;
 }
 
 function applyKnownMapCrossingsToPlanEnv(state, unit, env) {
   const side = sideGroup(unit?.side);
-  if (!side || !aiSidesForState(state).includes(side)) return env;
+  if (!side) return env;
   if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state))) return env;
   const known = knownMapCrossingsForSide(state, side);
-  const passable = known.filter((c) => !mapCrossingImpassable(c)).map(knownCrossingGeometry);
+  const passable = known.filter((c) => !mapCrossingImpassable(c)).map((c) => knownCrossingGeometry(c, state)).filter(Boolean);
   const next = { ...env };
   next.crossings = passable.filter((c) => c.type !== "bridge" && c.type !== "ford");
   next.bridges = passable.filter((c) => c.type === "bridge");
