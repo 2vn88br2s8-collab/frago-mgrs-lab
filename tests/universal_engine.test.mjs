@@ -90,3 +90,91 @@ test("no turn-number-driven events or spawns", () => {
   const texts = (st.log || []).map((e) => String(e.text || e.message || "")).join("\n");
   assert.equal(/подкреплени|волн[аы] подкреп|spawn/i.test(texts), false);
 });
+
+import { createDoctrineState, evaluateDoctrinalVictory } from "../src/victory.js";
+import { offsetMeters as offsetAt } from "../src/mgrs.js";
+
+test("AO outside built-in DEM coverage uses flat terrain and reports it", () => {
+  const outside = { lat: 52.52, lon: 13.405 };
+  const box = defaults.builtinDemCoverage;
+  assert.ok(outside.lat < box.latMin || outside.lat > box.latMax || outside.lon < box.lonMin || outside.lon > box.lonMax);
+  const st = battleAt(outside);
+  assert.equal(st.terrainStatus, undefined);
+  resolveTurn(st);
+  assert.equal(st.terrainStatus?.loaded, false);
+  assert.equal(st.terrainStatus?.labelRu, "рельеф не загружен");
+  assert.ok((st.log || []).some((e) => e.text === "рельеф не загружен"));
+
+  const inside = battleAt({ lat: 50.6025, lon: 30.1895 });
+  resolveTurn(inside);
+  assert.equal(inside.terrainStatus, undefined);
+  assert.equal((inside.log || []).some((e) => e.text === "рельеф не загружен"), false);
+});
+
+function ktPos(z) {
+  if (z.shape === "circle") return z.center;
+  return z.polygon[0];
+}
+
+function ktUnit(id, side, position, faction) {
+  return {
+    id, side, faction, alive: true, position,
+    composition: { personnel: { authorized: 30, current: 30 }, equipment: [{ id: "bmp", count: 3, present: 3 }] },
+  };
+}
+
+function evalKt(cfg, units, extra = {}) {
+  const state = { turn: cfg.maxTurns, units, doctrineState: createDoctrineState(cfg), ...extra };
+  state.doctrineState.lastUpdatedTurn = cfg.maxTurns - 1;
+  return evaluateDoctrinalVictory(state, cfg, units);
+}
+
+test("key terrain outcomes unchanged for the existing profile", () => {
+  const cfg = buildDoctrineBattleConfig({ aoProfile: defaults.defaultAoProfileId, attackerSide: "rf" });
+  const kt = cfg.keyTerrainZones;
+  const fullUnits = kt.map((z, i) => ktUnit("r" + i, "rf", ktPos(z), "rf")).concat([ktUnit("z1", "zsu", offsetAt(cfg.aoCenter, -6000, 0), "zsu")]);
+  const full = evalKt(cfg, fullUnits);
+  assert.equal(full.result.winner, "rf");
+  assert.equal(full.result.code, "hostomel_rf_key_terrain_full_control");
+  assert.equal(full.result.reason, defaults.aoProfiles[defaults.defaultAoProfileId].keyTerrainOutcomes.fullControl.reason);
+
+  const deniedUnits = fullUnits.concat([ktUnit("z2", "zsu", ktPos(kt[1]), "zsu")]);
+  const denied = evalKt(cfg, deniedUnits);
+  assert.equal(denied.result.winner, "zsu");
+  assert.equal(denied.result.code, "hostomel_zsu_denies_il76");
+  assert.equal(denied.result.reason, defaults.aoProfiles[defaults.defaultAoProfileId].keyTerrainOutcomes.denied.reason);
+
+  const incompleteUnits = fullUnits.filter((u) => u.id !== "r2");
+  const incomplete = evalKt(cfg, incompleteUnits);
+  assert.equal(incomplete.result.winner, "zsu");
+  assert.equal(incomplete.result.code, "hostomel_rf_key_terrain_incomplete");
+  assert.equal(incomplete.result.reason, defaults.aoProfiles[defaults.defaultAoProfileId].keyTerrainOutcomes.incomplete.reason);
+});
+
+test("key terrain outcomes follow attacker and defender roles when both sides are the same faction", () => {
+  const cfg = buildDoctrineBattleConfig({ aoProfile: defaults.defaultAoProfileId, attackerSide: "zsu" });
+  assert.equal(cfg.attackerSide, "zsu");
+  assert.equal(cfg.defenderSide, "rf");
+  const kt = cfg.keyTerrainZones;
+  const attackers = kt.map((z, i) => ktUnit("a" + i, "zsu", ktPos(z), "zsu"));
+  const defenderFar = ktUnit("d1", "rf", offsetAt(cfg.aoCenter, -6000, 0), "zsu");
+  const full = evalKt(cfg, attackers.concat([defenderFar]), {
+    sideTasks: { zsu: { type: "attack" }, rf: { type: "defense" } },
+  });
+  assert.equal(full.keyTerrain.attackerSide, "zsu");
+  assert.equal(full.keyTerrain.defenderSide, "rf");
+  assert.equal(full.result.winner, "zsu");
+  assert.equal(full.result.code, "hostomel_rf_key_terrain_full_control");
+
+  const denied = evalKt(cfg, attackers.concat([defenderFar, ktUnit("d2", "rf", ktPos(kt[1]), "zsu")]), {
+    sideTasks: { zsu: { type: "attack" }, rf: { type: "defense" } },
+  });
+  assert.equal(denied.result.winner, "rf");
+  assert.equal(denied.result.code, "hostomel_zsu_denies_il76");
+
+  const incomplete = evalKt(cfg, attackers.filter((u) => u.id !== "a2").concat([defenderFar]), {
+    sideTasks: { zsu: { type: "attack" }, rf: { type: "defense" } },
+  });
+  assert.equal(incomplete.result.winner, "rf");
+  assert.equal(incomplete.result.code, "hostomel_rf_key_terrain_incomplete");
+});

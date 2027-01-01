@@ -828,14 +828,62 @@ export function attachBattleWeather(state, loaded) {
   return { ok: true, attached: online, fallback: !online, labelRu: loaded.labelRu ?? null, pending: false };
 }
 
+function aoReferencePoint(state) {
+  const candidates = [
+    state?.doctrineConfig?.aoCenter,
+    state?.doctrineConfig?.ao?.center,
+    state?.ao?.center,
+    state?.ao,
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    try {
+      const d = describePosition(c);
+      if (Number.isFinite(d.lat) && Number.isFinite(d.lon)) return { lat: d.lat, lon: d.lon };
+    } catch { /* следующая опора */ }
+  }
+  const units = Array.isArray(state?.initialUnits) && state.initialUnits.length ? state.initialUnits : (state?.units || []);
+  let lat = 0, lon = 0, n = 0;
+  for (const u of units) {
+    const p = u?.position ?? u?.mgrs;
+    if (!p) continue;
+    try {
+      const d = describePosition(p);
+      lat += d.lat; lon += d.lon; n++;
+    } catch { /* позиция не разобрана */ }
+  }
+  return n ? { lat: lat / n, lon: lon / n } : null;
+}
+
+function aoInsideBuiltinDemCoverage(state) {
+  const box = ENGINE_AREA_DEFAULTS.builtinDemCoverage;
+  if (!box) return true;
+  const p = aoReferencePoint(state);
+  if (!p) return true;
+  return p.lat >= box.latMin && p.lat <= box.latMax && p.lon >= box.lonMin && p.lon <= box.lonMax;
+}
+
 function getTerrainEnv(state, options = {}) {
   if (options?.terrainEnv && typeof options.terrainEnv.elevationAt === "function") return options.terrainEnv;
   const battle = battleTerrainEnvFor(state);
   if (battle) return battle;
   if (state?.useTerrainDem === false) return null;
   if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return null;
+  if (!aoInsideBuiltinDemCoverage(state)) return null;
   if (!_cachedHostomelDem) _cachedHostomelDem = createHostomelTerrainEnv();
   return _cachedHostomelDem;
+}
+
+function noteUnloadedTerrain(state, terrainEnv, sink) {
+  if (terrainEnv) return;
+  if (state?.terrainRequest) return;
+  if (state?.useTerrainDem === false) return;
+  if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return;
+  if (aoInsideBuiltinDemCoverage(state)) return;
+  const labelRu = "рельеф не загружен";
+  if (state.terrainStatus?.labelRu === labelRu) return;
+  state.terrainStatus = { loaded: false, labelRu };
+  addLog(state, "turn", { category: "местность", text: labelRu }, sink);
 }
 
 function ensureWaveBCState(state) {
@@ -5899,6 +5947,7 @@ export function resolveTurn(state, options = {}) {
   for (const u of state.units) ensureFormation(u);
 
   const terrainEnv = getTerrainEnv(state, options);
+  noteUnloadedTerrain(state, terrainEnv, null);
   const resolvingTurn = state.turn;
   // Отладочный журнал боя хранит только текущий ход и ограничен combatDebugLogMaxEntries.
   if (Object.prototype.hasOwnProperty.call(state, "combatDebugLog")) delete state.combatDebugLog;

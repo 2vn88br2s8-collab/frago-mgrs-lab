@@ -976,6 +976,25 @@ export function evaluateZoneControl(zone, units, opts = {}) {
 // Доктринальная оценка победы и очки победы
 // ---------------------------------------------------------------------------
 
+function keyTerrainRoles(state, cfg) {
+  const sides = ["zsu", "rf"];
+  const tasks = state?.sideTasks;
+  if (tasks && typeof tasks === "object") {
+    const attackers = sides.filter((side) => tasks[side]?.type === "attack");
+    const defenders = sides.filter((side) => tasks[side]?.type === "defense");
+    if (attackers.length === 1 && defenders.length === 1) return { atk: attackers[0], def: defenders[0] };
+  }
+  const mission = cfg?.tasks;
+  if (mission && typeof mission === "object") {
+    const attackers = sides.filter((side) => mission[side]?.role === "attacker");
+    const defenders = sides.filter((side) => mission[side]?.role === "defender");
+    if (attackers.length === 1 && defenders.length === 1) return { atk: attackers[0], def: defenders[0] };
+  }
+  const atk = cfg?.attackerSide === "zsu" ? "zsu" : "rf";
+  const def = cfg?.defenderSide === "zsu" || cfg?.defenderSide === "rf" ? cfg.defenderSide : (atk === "rf" ? "zsu" : "rf");
+  return { atk, def };
+}
+
 export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = []) {
   const cfg = cfgOf(doctrineConfig);
   const atk = cfg.attackerSide;
@@ -1144,20 +1163,29 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
   const ktZones = Array.isArray(cfg.keyTerrainZones) ? cfg.keyTerrainZones : [];
   if (ktZones.length) {
     const contesting = (u) => isCapableUnit(u) && !isSuppressedForContest(u);
+    const roles = keyTerrainRoles(state, cfg);
     const zonesKt = ktZones.map((z) => {
       let nz = null;
       try { nz = normalizeZone(z, frame); } catch { nz = null; }
       const inZ = units.filter((u) => unitInZone(u, nz, frame) && contesting(u));
       const rfIn = inZ.filter((u) => u.side === "rf").length;
       const zsuIn = inZ.filter((u) => u.side === "zsu").length;
+      const atkIn = inZ.filter((u) => u.side === roles.atk).length;
+      const defIn = inZ.filter((u) => u.side === roles.def).length;
       let controller = null;
-      if (rfIn > 0 && zsuIn === 0) controller = "rf";
-      else if (zsuIn > 0 && rfIn === 0) controller = "zsu";
-      else if (rfIn > 0 && zsuIn > 0) controller = "contested";
-      return { id: z.id, name: z.name, shape: nz ? nz.shape : null, controller, rfUnits: rfIn, zsuUnits: zsuIn, rfControls: rfIn > 0 && zsuIn === 0 };
+      if (atkIn > 0 && defIn === 0) controller = roles.atk;
+      else if (defIn > 0 && atkIn === 0) controller = roles.def;
+      else if (atkIn > 0 && defIn > 0) controller = "contested";
+      return {
+        id: z.id, name: z.name, shape: nz ? nz.shape : null, controller,
+        rfUnits: rfIn, zsuUnits: zsuIn, rfControls: rfIn > 0 && zsuIn === 0,
+        attackerUnits: atkIn, defenderUnits: defIn, attackerControls: atkIn > 0 && defIn === 0,
+      };
     });
     const zsuInAny = zonesKt.reduce((n, z) => n + z.zsuUnits, 0);
     const rfControlsAll = zonesKt.every((z) => z.rfControls);
+    const defenderInAny = zonesKt.reduce((n, z) => n + z.defenderUnits, 0);
+    const attackerControlsAll = zonesKt.every((z) => z.attackerControls);
     keyTerrain = {
       zones: zonesKt,
       rfControlledCount: zonesKt.filter((z) => z.rfControls).length,
@@ -1166,11 +1194,21 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       zsuCapableInKeyTerrain: zsuInAny,
       zsuDeniesLanding: zsuInAny > 0,
       il76LandingCleared: rfControlsAll && zsuInAny === 0,
+      attackerSide: roles.atk,
+      defenderSide: roles.def,
+      attackerControlsAll,
+      defenderCapableInKeyTerrain: defenderInAny,
+      defenderDenies: defenderInAny > 0,
+      attackerFullControl: attackerControlsAll && defenderInAny === 0,
       ruleRu: cfg.keyTerrainRuleRu || null,
     };
-    if (zsuInAny > 0 && resolvedTurns > 0) {
-      ktBlockPoints = 10 * zonesKt.filter((z) => z.zsuUnits > 0).length;
-      score.zsu = Math.round((score.zsu || 0) + ktBlockPoints);
+    const blockRole = ENGINE_AREA_DEFAULTS.aoProfiles?.[cfg.aoProfile]?.keyTerrainBlockRole
+      || ENGINE_AREA_DEFAULTS.aoProfiles?.[ENGINE_AREA_DEFAULTS.defaultAoProfileId]?.keyTerrainBlockRole
+      || "defender";
+    const blockSide = blockRole === "attacker" ? roles.atk : roles.def;
+    if (defenderInAny > 0 && resolvedTurns > 0) {
+      ktBlockPoints = 10 * zonesKt.filter((z) => z.defenderUnits > 0).length;
+      score[blockSide] = Math.round((score[blockSide] || 0) + ktBlockPoints);
       keyTerrain.zsuBlockPoints = ktBlockPoints;
     } else {
       keyTerrain.zsuBlockPoints = 0;
@@ -1231,8 +1269,12 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       || ENGINE_AREA_DEFAULTS.aoProfiles?.[cfg.aoProfile]?.keyTerrainOutcomes
       || ENGINE_AREA_DEFAULTS.aoProfiles?.[ENGINE_AREA_DEFAULTS.defaultAoProfileId]?.keyTerrainOutcomes
       || {};
-    const picked = keyTerrain.il76LandingCleared ? outcomes.fullControl : (keyTerrain.zsuDeniesLanding ? outcomes.denied : outcomes.incomplete);
-    if (picked) result = { winner: picked.winner, code: picked.code, reason: picked.reason };
+    const picked = keyTerrain.attackerFullControl ? outcomes.fullControl : (keyTerrain.defenderDenies ? outcomes.denied : outcomes.incomplete);
+    if (picked) {
+      const role = picked.winnerRole || (picked.winner === "rf" ? "attacker" : picked.winner === "zsu" ? "defender" : null);
+      const winner = role === "attacker" ? keyTerrain.attackerSide : role === "defender" ? keyTerrain.defenderSide : picked.winner;
+      result = { winner, code: picked.code, reason: picked.reason };
+    }
   } else if (turn >= maxTurns) {
     const diff = score[atk] - score[def];
     if (Math.abs(diff) <= 8) {
@@ -1262,7 +1304,7 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       lossPoints: defLossPoints,
       delayPoints: delayPointsDef,
       pursuitBonus: pursuitDefBonus,
-      keyTerrainBlockPoints: def === "zsu" ? ktBlockPoints : 0,
+      keyTerrainBlockPoints: ktBlockPoints,
       zones: zoneItems[def],
     },
   };
@@ -1277,7 +1319,7 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       b.items.push({ id: "delayPoints", labelRu: "Выигрыш времени до срока", points: b.delayPoints });
       b.items.push({ id: "pursuitBonus", labelRu: "Выход отходящих сил к рубежу", points: b.pursuitBonus });
     }
-    if (s === "zsu" && keyTerrain) b.items.push({ id: "keyTerrainBlockPoints", labelRu: "Блокирование ключевой местности", points: b.keyTerrainBlockPoints });
+    if (keyTerrain && s === (keyTerrain.defenderSide ?? def)) b.items.push({ id: "keyTerrainBlockPoints", labelRu: "Блокирование ключевой местности", points: b.keyTerrainBlockPoints });
     b.total = b.items.reduce((n, it) => n + it.points, 0);
     b.hiddenBonuses = false;
   }
