@@ -1,50 +1,67 @@
 # FragO HUD Next
 
-Status: prototype implementation on branch `Newhud`. Not production-verified.
+Status: active parallel implementation on branch `Newhud`. The current interface shell is implemented; visual, interaction and device validation remain in progress. Not production-verified.
 
-## Product direction
+## Product standard
 
-**Professional power. Intuitive control.** FragO is a dense operational command environment, not a conventional strategy-game HUD. Simplify access to capabilities, never the simulation mechanics.
+**Professional power. Intuitive control.**
 
-## Architecture
+FragO is a professional operational command environment, not a conventional strategy-game HUD. Simplify access to capabilities, never the simulation mechanics.
+
+## Architecture and invariants
 
 - HUD Next is a presentation layer mounted by `ui/mgrs_app.js`.
-- It receives the existing application API and reads the same live `state` object.
-- Unit selection is delegated to `app.selectUnit`; refreshes use `app.renderAll`.
-- The legacy HUD and simulation engine remain in place. The legacy interface can be restored with the HUD Next header control.
-- No duplicate simulation state, order resolver, combat logic, or fog-of-war model is introduced.
+- It reads the existing live `state` object and delegates selection, commands, map actions and drawers to the existing application API.
+- The legacy HUD and simulation engine remain intact. The header provides a return path to the legacy HUD.
+- No duplicate simulation state, order resolver, combat logic, intelligence model or fog-of-war model is introduced.
+- The MGRS map remains the central operational workspace.
+- Intelligence is rendered only from the current side-scoped `getIntelView()`; actual enemy state must never be used as a substitute.
+
+## Workspace areas
+
+- OPS — common operational picture and selected-element context.
+- FORCE — player-controllable order of battle and search.
+- INTEL — known contacts from the side-specific intelligence projection.
+- COMMAND — contextual access to existing command workflows.
+- COMMS — available network and EW status.
+- LOGISTICS — existing sustainment and CASEVAC workflows.
+- ANALYTICS — turn summary, event activity and AAR.
+- SYSTEM — presentation-level settings and legacy HUD return.
 
 ## Interaction model
 
-- Map remains the primary operational workspace.
-- OPS: shared operational overview and selected-element context.
-- FORCE: player-controllable order of battle; selecting a row delegates to the existing unit-selection API.
-- INTEL: displays only data returned by the existing side-specific intelligence view. It must not infer or promote unconfirmed contacts.
-- LOG: recent events when exposed by the live state.
-- HQ and LAYERS controls delegate to existing application drawer controls.
+- Selecting an element in FORCE delegates to `app.selectUnit` and `app.renderAll`, keeping map and legacy selection state synchronized.
+- Contextual command actions route through the existing radial menu and command handlers.
+- HQ, layers, AAR, journal and CASEVAC actions reuse existing controls and APIs.
+- The mobile panel is a dismissible bottom workspace; the command dock remains compact and map controls are not permanently obscured.
+- Desktop uses a persistent left workspace with a separate command dock.
+- The workspace is progressively disclosed; panel visibility is independent from simulation state.
 
 ## Visual system
 
 - Graphite/navy surfaces, restrained cyan functional accent, fine structural dividers.
 - Compact engineering typography and tabular status values.
-- No decorative tactical effects, oversized game buttons, or ornamental cards.
-- Mobile portrait-first, with a wider persistent command rail on desktop.
+- Strict geometry, minimal ornament, no game-like cards or decorative tactical effects.
+- Responsive portrait-first mobile layout with landscape/tablet/desktop adaptation.
+- Reduced-motion preference is respected.
 
-## Current prototype scope
+## Current implementation
 
-- New files: `ui/hud_next.js`, `ui/hud_next.css`.
-- Existing entry points: `index.html`, `ui/mgrs_app.js`.
-- The prototype currently provides a compact command shell, section navigation, friendly-force list, intelligence/log summaries, and legacy-HUD return control.
+- `ui/hud_next.js`: operational workspace, eight navigation areas, selected-element summary, friendly force search, side-scoped intelligence list, contextual command routing, system controls.
+- `ui/hud_next.css`: responsive desktop workspace, mobile bottom sheet, compact command dock, typography and visual tokens.
+- `index.html`: HUD Next stylesheet and application cache versions updated.
+- `ui/mgrs_app.js`: existing mount point retained; no simulation logic changed.
 
-## Required follow-up validation
+## Validation still required
 
-1. Open the `Newhud` branch build and verify the HUD Next shell mounts after the game initializes.
-2. Verify selection from FORCE synchronizes the map and existing unit sheet.
-3. Verify HQ and LAYERS drawer actions against the current `setDrawer` contract.
-4. Confirm the intelligence view is side-scoped and contains no actual-state leakage.
-5. Check iPhone portrait, landscape, tablet, and desktop layouts.
-6. Run the repository's essential batched test suite and browser smoke test.
-7. Do not call this production-ready until those checks pass.
+1. Run the repository's essential batched test suite.
+2. Open the `Newhud` branch build and verify the HUD Next shell mounts after game initialization.
+3. Verify FORCE selection synchronizes the map and existing unit sheet.
+4. Verify command, route, fire, HQ, layers, logistics, CASEVAC, AAR and journal entry points against the live API.
+5. Confirm the intelligence view is side-scoped and contains no actual-state leakage.
+6. Check iPhone portrait, landscape, tablet and desktop layouts, including safe areas and map obstruction.
+7. Confirm the legacy HUD can be restored and still works.
+8. Do not call this production-ready until those checks pass.
 
 ## Acceptance guardrails
 
