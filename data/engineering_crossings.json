@@ -1,0 +1,484 @@
+{
+  "schema": "frago-mgrs-engineering-crossings-v1",
+  "noteRu": "Правила и нормативы оборудования, содержания, повреждения и разборки инженерных переправ. Открытые справочные ТТХ указаны в поле source; остальные параметры помечены tag: «допущение».",
+  "unitTypeLabelsRu": {
+    "engineer": "инженерно-сапёрное подразделение",
+    "sapper": "сапёрное подразделение",
+    "pontoon": "понтонно-мостовое подразделение",
+    "bridge_layer": "подразделение механизированных мостов",
+    "bridge_repair": "мостовосстановительное подразделение",
+    "assault_engineer": "инженерно-штурмовое подразделение"
+  },
+  "equipmentLabelsRu": {
+    "earthmoving_tools": "землеройный инструмент / оборудование подготовки брода",
+    "assault_boats": "комплект десантных (надувных) лодок",
+    "ferry_unit": "паромно-переправочный комплект",
+    "pontoon_park": "понтонно-мостовой парк (типа ПМП)",
+    "mechanized_bridge_layer": "комплект механизированного моста (МТУ/ТММ)",
+    "western_bridge_layer": "танковый мостоукладчик западного образца",
+    "bridge_repair_kit": "комплект восстановления мостов"
+  },
+  "vehicleLabelsRu": {
+    "engineer_vehicle": "инженерная машина / бульдозер",
+    "boat_carrier": "автомобиль перевозки лодок",
+    "ferry_carrier": "самоходный паром или паромный транспортёр с катером",
+    "pontoon_carrier": "автомобиль понтонного парка с буксирно-моторным катером",
+    "bridge_layer_vehicle": "шасси механизированного мостоукладчика",
+    "armored_bridge_layer": "бронированный мостоукладчик западного образца",
+    "repair_crane": "автокран или инженерная машина восстановления"
+  },
+  "stockLabelsRu": {
+    "fordKit": "комплекты оборудования брода",
+    "assaultBoats": "десантные лодки",
+    "pontoonSections": "понтонные звенья парка",
+    "mechBridgeSpans": "пролёты механизированного моста",
+    "westernBridgeSpans": "пролёты танкового мостоукладчика западного образца",
+    "bridgeRepairSets": "комплекты восстановления мостов"
+  },
+  "types": {
+    "ford_prep": {
+      "id": "ford_prep",
+      "labelRu": "Оборудованный брод (срезка берегов, укрепление дна)",
+      "waterCrossingType": "ford",
+      "sides": [
+        "zsu",
+        "rf"
+      ],
+      "requiredUnitTypes": [
+        "engineer",
+        "sapper",
+        "assault_engineer",
+        "pontoon"
+      ],
+      "requiredEquipment": [
+        "earthmoving_tools"
+      ],
+      "requiredVehicles": [
+        "engineer_vehicle"
+      ],
+      "maxGapWidthM": 60,
+      "maxCurrentMps": 1.5,
+      "maxBankSlopeDeg": 35,
+      "maxDepthM": 1.2,
+      "minDepthM": 0,
+      "sitePrepMin": 10,
+      "buildTimePerMeterMin": 0.6,
+      "allowedClasses": [
+        "foot",
+        "wheeled",
+        "tracked"
+      ],
+      "capacityT": 60,
+      "throughputVehPerH": 30,
+      "stockKey": "fordKit",
+      "stockBase": 1,
+      "stockPerSpanM": 0,
+      "spanM": 0,
+      "recoverableStockFraction": 0.5,
+      "recoveryTimeMin": 5,
+      "hp": 120,
+      "source": "открытые данные: предельный брод гусеничной техники без ОПВТ ~1.2 м",
+      "tag": "допущение",
+      "assumptions": [
+        "maxGapWidthM",
+        "maxCurrentMps",
+        "maxBankSlopeDeg",
+        "sitePrepMin",
+        "buildTimePerMeterMin",
+        "capacityT",
+        "throughputVehPerH",
+        "stockBase",
+        "recoverableStockFraction",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    },
+    "assault_boats": {
+      "id": "assault_boats",
+      "labelRu": "Десантная переправа (лодки)",
+      "waterCrossingType": "ferry",
+      "sides": [
+        "zsu",
+        "rf"
+      ],
+      "requiredUnitTypes": [
+        "engineer",
+        "sapper",
+        "pontoon",
+        "assault_engineer"
+      ],
+      "requiredEquipment": [
+        "assault_boats"
+      ],
+      "requiredVehicles": [
+        "boat_carrier"
+      ],
+      "maxGapWidthM": 300,
+      "maxCurrentMps": 2,
+      "maxBankSlopeDeg": 30,
+      "maxDepthM": null,
+      "minDepthM": 0.5,
+      "sitePrepMin": 5,
+      "buildTimePerMeterMin": 0.05,
+      "allowedClasses": [
+        "foot"
+      ],
+      "capacityT": 1.5,
+      "throughputVehPerH": 24,
+      "stockKey": "assaultBoats",
+      "stockBase": 4,
+      "stockPerSpanM": 0,
+      "spanM": 0,
+      "recoverableStockFraction": 1,
+      "recoveryTimeMin": 8,
+      "hp": 40,
+      "tag": "допущение",
+      "assumptions": [
+        "maxGapWidthM",
+        "maxCurrentMps",
+        "maxBankSlopeDeg",
+        "minDepthM",
+        "sitePrepMin",
+        "buildTimePerMeterMin",
+        "capacityT",
+        "throughputVehPerH",
+        "stockBase",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    },
+    "ferry": {
+      "id": "ferry",
+      "labelRu": "Паромная переправа (самоходные и понтонные паромы)",
+      "waterCrossingType": "ferry",
+      "sides": [
+        "zsu",
+        "rf"
+      ],
+      "requiredUnitTypes": [
+        "pontoon",
+        "engineer"
+      ],
+      "requiredEquipment": [
+        "ferry_unit"
+      ],
+      "requiredVehicles": [
+        "ferry_carrier"
+      ],
+      "maxGapWidthM": 400,
+      "maxCurrentMps": 2.5,
+      "maxBankSlopeDeg": 18,
+      "maxDepthM": null,
+      "minDepthM": 0.8,
+      "sitePrepMin": 10,
+      "buildTimePerMeterMin": 0.08,
+      "allowedClasses": [
+        "foot",
+        "wheeled",
+        "tracked"
+      ],
+      "capacityT": 60,
+      "throughputVehPerH": 12,
+      "stockKey": "pontoonSections",
+      "stockBase": 4,
+      "stockPerSpanM": 0,
+      "spanM": 0,
+      "recoverableStockFraction": 1,
+      "recoveryTimeMin": 12,
+      "hp": 80,
+      "source": "открытые ТТХ паромно-мостовых средств типа ПМП (паром г/п 60 т, течение до 2.5 м/с)",
+      "tag": "допущение",
+      "assumptions": [
+        "maxGapWidthM",
+        "maxBankSlopeDeg",
+        "minDepthM",
+        "sitePrepMin",
+        "buildTimePerMeterMin",
+        "throughputVehPerH",
+        "stockBase",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    },
+    "pontoon_bridge": {
+      "id": "pontoon_bridge",
+      "labelRu": "Понтонный (наплавной) мост типа ПМП",
+      "waterCrossingType": "pontoon",
+      "sides": [
+        "zsu",
+        "rf"
+      ],
+      "requiredUnitTypes": [
+        "pontoon",
+        "engineer"
+      ],
+      "requiredEquipment": [
+        "pontoon_park"
+      ],
+      "requiredVehicles": [
+        "pontoon_carrier"
+      ],
+      "maxGapWidthM": 227,
+      "maxCurrentMps": 2.5,
+      "maxBankSlopeDeg": 15,
+      "maxDepthM": null,
+      "minDepthM": 0.7,
+      "sitePrepMin": 15,
+      "buildTimePerMeterMin": 0.22,
+      "allowedClasses": [
+        "foot",
+        "wheeled",
+        "tracked"
+      ],
+      "capacityT": 60,
+      "throughputVehPerH": 120,
+      "stockKey": "pontoonSections",
+      "stockBase": 2,
+      "stockPerSpanM": 1,
+      "spanM": 6.75,
+      "recoverableStockFraction": 1,
+      "recoveryTimeMin": 25,
+      "hp": 100,
+      "source": "открытые ТТХ ПМП (мост г/п 60 т до 227 м, длина речного звена 6.75 м, течение до 2.5 м/с, наведение ~30–50 мин)",
+      "tag": "допущение",
+      "assumptions": [
+        "maxBankSlopeDeg",
+        "minDepthM",
+        "sitePrepMin",
+        "throughputVehPerH",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    },
+    "mechanized_bridge": {
+      "id": "mechanized_bridge",
+      "labelRu": "Механизированный мост (МТУ/ТММ)",
+      "waterCrossingType": "avlb",
+      "sides": [
+        "zsu",
+        "rf"
+      ],
+      "requiredUnitTypes": [
+        "engineer",
+        "bridge_layer",
+        "pontoon"
+      ],
+      "requiredEquipment": [
+        "mechanized_bridge_layer"
+      ],
+      "requiredVehicles": [
+        "bridge_layer_vehicle"
+      ],
+      "maxGapWidthM": 40,
+      "maxCurrentMps": 2,
+      "maxBankSlopeDeg": 20,
+      "maxDepthM": 3,
+      "minDepthM": 0,
+      "sitePrepMin": 5,
+      "buildTimePerMeterMin": 1.1,
+      "allowedClasses": [
+        "foot",
+        "wheeled",
+        "tracked"
+      ],
+      "capacityT": 60,
+      "throughputVehPerH": 90,
+      "stockKey": "mechBridgeSpans",
+      "stockBase": 0,
+      "stockPerSpanM": 1,
+      "spanM": 10.5,
+      "recoverableStockFraction": 1,
+      "recoveryTimeMin": 20,
+      "hp": 140,
+      "source": "открытые ТТХ комплекта ТММ-3 (4 пролёта по 10.5 м до 40 м, г/п 60 т, глубина до 3 м, сборка ~45–60 мин)",
+      "tag": "допущение",
+      "assumptions": [
+        "maxCurrentMps",
+        "maxBankSlopeDeg",
+        "sitePrepMin",
+        "throughputVehPerH",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    },
+    "western_bridge_layer": {
+      "id": "western_bridge_layer",
+      "labelRu": "Танковый мостоукладчик западного образца",
+      "waterCrossingType": "avlb",
+      "sides": [
+        "zsu"
+      ],
+      "requiredUnitTypes": [
+        "engineer",
+        "bridge_layer"
+      ],
+      "requiredEquipment": [
+        "western_bridge_layer"
+      ],
+      "requiredVehicles": [
+        "armored_bridge_layer"
+      ],
+      "maxGapWidthM": 24,
+      "maxCurrentMps": 3,
+      "maxBankSlopeDeg": 22,
+      "maxDepthM": null,
+      "minDepthM": 0,
+      "sitePrepMin": 2,
+      "buildTimePerMeterMin": 0.2,
+      "allowedClasses": [
+        "foot",
+        "wheeled",
+        "tracked"
+      ],
+      "capacityT": 70,
+      "throughputVehPerH": 100,
+      "stockKey": "westernBridgeSpans",
+      "stockBase": 1,
+      "stockPerSpanM": 0,
+      "spanM": 24,
+      "recoverableStockFraction": 1,
+      "recoveryTimeMin": 8,
+      "hp": 160,
+      "source": "открытые ТТХ танковых мостоукладчиков стандарта НАТО (пролёт ~20–26 м, класс нагрузки MLC 70, укладка ~3–7 мин)",
+      "tag": "допущение",
+      "assumptions": [
+        "maxCurrentMps",
+        "maxBankSlopeDeg",
+        "sitePrepMin",
+        "throughputVehPerH",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    },
+    "bridge_repair": {
+      "id": "bridge_repair",
+      "labelRu": "Восстановление повреждённого моста",
+      "waterCrossingType": "bridge",
+      "sides": [
+        "zsu",
+        "rf"
+      ],
+      "requiredUnitTypes": [
+        "engineer",
+        "pontoon",
+        "bridge_repair"
+      ],
+      "requiredEquipment": [
+        "bridge_repair_kit"
+      ],
+      "requiredVehicles": [
+        "repair_crane"
+      ],
+      "maxGapWidthM": 60,
+      "maxCurrentMps": 3,
+      "maxBankSlopeDeg": 35,
+      "maxDepthM": null,
+      "minDepthM": 0,
+      "sitePrepMin": 15,
+      "buildTimePerMeterMin": 1.5,
+      "allowedClasses": [
+        "foot",
+        "wheeled",
+        "tracked"
+      ],
+      "capacityT": 50,
+      "throughputVehPerH": 150,
+      "stockKey": "bridgeRepairSets",
+      "stockBase": 1,
+      "stockPerSpanM": 1,
+      "spanM": 20,
+      "recoverableStockFraction": 0.5,
+      "recoveryTimeMin": 15,
+      "hp": 180,
+      "tag": "допущение",
+      "assumptions": [
+        "maxGapWidthM",
+        "maxCurrentMps",
+        "maxBankSlopeDeg",
+        "sitePrepMin",
+        "buildTimePerMeterMin",
+        "capacityT",
+        "throughputVehPerH",
+        "stockBase",
+        "stockPerSpanM",
+        "spanM",
+        "recoverableStockFraction",
+        "recoveryTimeMin",
+        "hp"
+      ]
+    }
+  },
+  "defaultBridgeParkStock": {
+    "tag": "допущение",
+    "engineer": {
+      "fordKit": 4,
+      "assaultBoats": 8,
+      "pontoonSections": 0,
+      "mechBridgeSpans": 4,
+      "westernBridgeSpans": 1,
+      "bridgeRepairSets": 3
+    },
+    "sapper": {
+      "fordKit": 3,
+      "assaultBoats": 8,
+      "pontoonSections": 0,
+      "mechBridgeSpans": 0,
+      "westernBridgeSpans": 0,
+      "bridgeRepairSets": 1
+    },
+    "assault_engineer": {
+      "fordKit": 3,
+      "assaultBoats": 12,
+      "pontoonSections": 0,
+      "mechBridgeSpans": 2,
+      "westernBridgeSpans": 0,
+      "bridgeRepairSets": 1
+    },
+    "pontoon": {
+      "fordKit": 2,
+      "assaultBoats": 12,
+      "pontoonSections": 36,
+      "mechBridgeSpans": 4,
+      "westernBridgeSpans": 0,
+      "bridgeRepairSets": 2
+    },
+    "bridge_layer": {
+      "fordKit": 1,
+      "assaultBoats": 0,
+      "pontoonSections": 0,
+      "mechBridgeSpans": 4,
+      "westernBridgeSpans": 2,
+      "bridgeRepairSets": 1
+    },
+    "bridge_repair": {
+      "fordKit": 2,
+      "assaultBoats": 4,
+      "pontoonSections": 0,
+      "mechBridgeSpans": 2,
+      "westernBridgeSpans": 0,
+      "bridgeRepairSets": 6
+    }
+  },
+  "suppressionRules": {
+    "tag": "допущение",
+    "haltThreshold": 75,
+    "underFireSpeedMult": 0.5,
+    "minSuppressionSpeedMult": 0.25
+  },
+  "smokeRules": {
+    "tag": "допущение",
+    "minEffectiveDensity": 0.15,
+    "maxSuppressionMitigation": 0.6,
+    "maxFireDamageMitigation": 0.45
+  },
+  "damageRules": {
+    "tag": "допущение",
+    "directHitRadiusM": 15,
+    "blastRadiusM": 45,
+    "baseArtilleryDamage": 38,
+    "baseAirDamage": 75,
+    "collapseSoldierLossChance": 0.45,
+    "collapseVehicleDamageChance": 0.6,
+    "collapseSuppressionAdd": 35
+  }
+}
