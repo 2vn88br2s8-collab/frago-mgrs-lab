@@ -8,7 +8,22 @@
 
 ## Запуск
 
+Быстрый пакет проверок:
+
 ```
+npm test
+```
+
+Полный браузерный E2E-пакет (требует установленный `google-chrome`):
+
+```
+FRAGO_E2E=1 npm test
+```
+
+В Windows PowerShell:
+
+```powershell
+$env:FRAGO_E2E = "1"
 npm test
 ```
 
@@ -20,7 +35,7 @@ npm test
 - `src/soldier_model.js` — боец, взвод, ранения, TCCC-помощь, знак оружия.
 - `data/` — `physical_profiles.json`, `nato_weapon_symbols.json`, `ranks_roles.json`, `names_ua_rf.json`, `medical_gear.json`.
 - `docs/SOLDIER_CARD_SPEC.md` — спецификация карточки бойца.
-- `tests/` — `run_all.mjs`.
+- `tests/` — быстрые проверки, специализированные интеграционные проверки и отдельный браузерный E2E-пакет.
 
 ## Координаты Гостомеля
 
