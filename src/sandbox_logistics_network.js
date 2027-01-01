@@ -8,6 +8,7 @@ import { CARRIER_TYPES, DEFAULT_REORDER_THRESHOLD } from "./logistics_economy.js
 import { CASEVAC_SHUTTLE_DEFAULTS } from "./casevac_shuttle.js";
 import { classifyVehicleState, transferCargoFromImmobilized } from "./vehicle_recovery.js";
 import { deploymentFrame, deploymentLatLon, toLocal } from "./sandbox_deployment.js";
+import { isPlayerControlledSide } from "./logistics_task_queue.js";
 
 const SIDES = ["zsu", "rf"];
 const CARGO = LOGISTICS_DATA.cargo;
@@ -1132,8 +1133,11 @@ export function initializeBattleLogistics(state, scenario) {
     getLogisticsNetwork(ctx, side, { phase: "battle" });
     const network = ctx.logisticsBySide[side];
     if (!network.battleInitialized) {
-      const medical = network.carriers.filter((c) => c.kind === "battalion_medical" && carrierState(ctx, c) !== "destroyed");
-      if (!medical.length) {
+      // Автовыделение санитарного транспорта — только для сторон под управлением ИИ (правило: никакой автоматической логистики для игрока).
+      const aiSide = !isPlayerControlledSide(state, side);
+      const medical = aiSide ? network.carriers.filter((c) => c.kind === "battalion_medical" && carrierState(ctx, c) !== "destroyed") : [];
+      const medicalPresent = network.carriers.some((c) => c.kind === "battalion_medical" && carrierState(ctx, c) !== "destroyed");
+      if (!medicalPresent) {
         const warningRu = "В батальоне нет санитарного транспорта: машины для эвакуации между медицинским пунктом батальона и медицинскими постами рот автоматически не выделены.";
         network.warningRu = warningRu;
         if (!(network.warnings || []).includes(warningRu)) network.warnings = [...(network.warnings || []), warningRu];
@@ -1160,7 +1164,7 @@ export function initializeBattleLogistics(state, scenario) {
           }
         }
       }
-      if (companyCount > 0) autoDetachCompanyCarriers(ctx, side, network, companyCount);
+      if (companyCount > 0 && !isPlayerControlledSide(state, side)) autoDetachCompanyCarriers(ctx, side, network, companyCount);
       network.battleInitialized = true;
     }
     writeStore(ctx, side, network);
