@@ -359,7 +359,8 @@ export function fmtDistM(v) {
 
 export function buildOobViewModel(state = {}, opts = {}) {
   const input = buildOobInput(state);
-  const view = buildOobHotspotView({}, { friendlyUnits: input.friendlyUnits, contacts: input.contacts, friendlySide: "blue", ...opts });
+  const battleFrame = contextBattleFrame(opts, state);
+  const view = buildOobHotspotView(battleFrame ? { frame: battleFrame } : {}, { friendlyUnits: input.friendlyUnits, contacts: input.contacts, friendlySide: "blue", ...opts });
   return view;
 }
 
@@ -427,7 +428,7 @@ export function ensureHigherHqState(state) {
   const reserves = Array.isArray(state.battalionReserveUnits) && state.battalionReserveUnits.length
     ? state.battalionReserveUnits
     : DEFAULT_BATTALION_RESERVES.map((r) => ({ ...r }));
-  state.higherHqState = createHigherHqState({ side: "zsu", reserves, turn: Number.isFinite(state.turn) ? state.turn : 0, seed: state.seed ?? 10601 });
+  state.higherHqState = createHigherHqState({ ...battleFrameOption(state), side: "zsu", reserves, turn: Number.isFinite(state.turn) ? state.turn : 0, seed: state.seed ?? 10601 });
   return state.higherHqState;
 }
 
@@ -724,10 +725,10 @@ export function mountTacticalPanels(deps) {
 
   // импорты вычислений — лениво через уже импортированный модуль
   function awaitlessElevation(b) {
-    return overlaysMod.computeElevationColorGrid(b, { stepM: stepForBounds(b, 48) });
+    return overlaysMod.computeElevationColorGrid(b, { stepM: stepForBounds(b, 48), state });
   }
   function computeLos(o) {
-    return overlaysMod.computeLosField(o, { radiusM: 1200, stepM: 60, targetHeightPreset: losPreset });
+    return overlaysMod.computeLosField(o, { radiusM: 1200, stepM: 60, targetHeightPreset: losPreset, state });
   }
 
   function setLayer(key, on) {
@@ -1331,7 +1332,7 @@ export function mountTacticalPanels(deps) {
 
   function commitReserve(unitId, point) {
     const hq = ensureHigherHqState(state);
-    const res = commitBattalionReserve(hq, unitId, { entryPoint: point || defaultTargetPoint(), turn: state.turn ?? 0 });
+    const res = commitBattalionReserve(hq, unitId, { ...battleFrameOption(state), entryPoint: point || defaultTargetPoint(), turn: state.turn ?? 0 });
     const last = hq.logRu[hq.logRu.length - 1];
     hqLog(last?.messageRu || (res.ok ? "Резерв введён" : res.reasonRu));
     showFlash(res.ok ? `Резерв «${res.nameRu}»: ${RESERVE_STATUS_RU[res.status] || res.status}` : res.reasonRu);
@@ -1346,14 +1347,17 @@ export function mountTacticalPanels(deps) {
     let ll = null;
     if (isNum(u.position?.lat)) ll = u.position;
     else if (typeof u.mgrs === "string") { try { ll = mgrsToLatLon(u.mgrs); } catch { ll = null; } }
-    if (!ll && isNum(u.position?.eastingM)) { try { ll = utmToLatLon(36, "N", u.position.eastingM, u.position.northingM); } catch { ll = null; } }
+    if (!ll && isNum(u.position?.eastingM)) {
+      const f = asBattleFrame(u.position) ?? contextBattleFrame({ frame: state.higherHqState?.frame }, state);
+      if (f) { try { ll = utmToLatLon(f.zone, f.hemisphere, u.position.eastingM, u.position.northingM); } catch { ll = null; } }
+    }
     if (!ll) return;
     state.units.push({ ...u, side: "zsu", position: { lat: ll.lat, lon: ll.lon }, soldiers: Array.isArray(u.soldiers) ? u.soldiers : [], suppression: 0, ammoPct: 100, color: "#93c5fd" });
   }
 
   function requestHq(type, point, assetId) {
     const hq = ensureHigherHqState(state);
-    const res = requestHigherHqSupport(hq, { type, target: point || defaultTargetPoint(), assetId, turn: state.turn ?? 0 });
+    const res = requestHigherHqSupport(hq, { ...battleFrameOption(state), type, target: point || defaultTargetPoint(), assetId, turn: state.turn ?? 0 });
     const last = hq.logRu[hq.logRu.length - 1];
     hqLog(last?.messageRu || (res.ok ? "Запрос утверждён" : res.reasonRu));
     showFlash(res.ok ? `${res.request.labelRu}: утверждён (${res.request.target?.mgrs || ""})` : res.reasonRu);
@@ -1487,3 +1491,4 @@ export function mountTacticalPanels(deps) {
 
 import * as overlaysMod from "../src/tactical_overlays.js";
 import { HYPSOMETRY_LEGEND_STOPS, sampleElevationField } from "../src/hypsometry_relief.js";
+import { asBattleFrame, contextBattleFrame, battleFrameOption } from "../src/battle_grid_frame.js";

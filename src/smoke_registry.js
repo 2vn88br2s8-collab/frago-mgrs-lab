@@ -5,6 +5,7 @@
 
 import { latLonToUtm, mgrsToUtm, utmToLatLon, utmToMgrs, latitudeBand } from "./mgrs.js";
 import { getActiveAoGridFrame } from "./terrain_dem.js";
+import { asBattleFrame, scopedBattleFrame, contextBattleFrame, frameOfPoint, unitsBattleFrame, missingBattleFrame } from "./battle_grid_frame.js";
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -26,9 +27,12 @@ function r3(v) {
   return Math.round(v * 1000) / 1000;
 }
 
+let scopedMissingIsError = false;
+
 function frameZoneOf(frame) {
-  if (frame && Number.isInteger(frame.zone)) return { zone: frame.zone, hemisphere: frame.hemisphere === "S" ? "S" : null };
-  const f = getActiveAoGridFrame();
+  const explicit = asBattleFrame(frame);
+  if (explicit) return { zone: explicit.zone, hemisphere: explicit.hemisphere };
+  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
   if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
   return { zone: null, hemisphere: null };
 }
@@ -80,10 +84,18 @@ function normalizeCenter(raw, fallback = null) {
     else if (Number.isInteger(fb.zone) && n >= 100000) out.zone = fb.zone;
     if (raw.hemisphere === "S" || raw.hemisphere === "N") out.hemisphere = raw.hemisphere;
     else if (isNum(raw.lat)) out.hemisphere = raw.lat < 0 ? "S" : "N";
+    else if (typeof raw.mgrs === "string" && frameOfPoint(raw.mgrs)) out.hemisphere = frameOfPoint(raw.mgrs).hemisphere;
     else if (fb.hemisphere) out.hemisphere = fb.hemisphere;
+    if (!out.mgrs && out.zone === undefined && !Number.isFinite(out.lat) && n >= 100000 && e >= 100000 && e <= 900000 && scopedMissingIsError) {
+      missingBattleFrame("smoke_registry");
+    }
     if (!out.mgrs && out.zone !== undefined && n >= 100000 && e >= 100000 && e <= 900000) {
+      if (!out.hemisphere) {
+        if (scopedMissingIsError) missingBattleFrame("smoke_registry");
+      }
       try {
-        const hemi = out.hemisphere ?? "N";
+        if (!out.hemisphere) return out;
+        const hemi = out.hemisphere;
         const ll = utmToLatLon(out.zone, hemi, e, n);
         out.lat = out.lat ?? ll.lat;
         out.lon = out.lon ?? ll.lon;
@@ -117,6 +129,7 @@ function normalizeCenter(raw, fallback = null) {
       lat: raw.lat,
       lon: raw.lon,
       zone: u.zone,
+      hemisphere: u.hemisphere,
     };
   }
   return { easting: 0, northing: 0 };
@@ -129,7 +142,16 @@ function resolveBlocksThermal(s) {
   return false;
 }
 
-function normalizeSmokeScreen(s, idx = 0) {
+function listSmokeFrame(list) {
+  for (const s of list) {
+    if (!s || typeof s !== "object") continue;
+    const f = frameOfPoint(s.center ?? s.position) ?? frameOfPoint(s.centerMgrs ?? s.mgrs);
+    if (f) return f;
+  }
+  return null;
+}
+
+function normalizeSmokeScreen(s, idx = 0, stateFrame = null) {
   if (!s || typeof s !== "object") return null;
   const rawRemaining = isNum(s.remainingTurns) ? s.remainingTurns
     : isNum(s.turnsRemaining) ? s.turnsRemaining
@@ -139,7 +161,8 @@ function normalizeSmokeScreen(s, idx = 0) {
   if (!(rawRemaining > 0) || !(density >= 0.05)) return null;
 
   const rawCenter = s.center ?? s.position ?? (s.centerMgrs ? { mgrs: s.centerMgrs } : (s.mgrs ? { mgrs: s.mgrs } : null));
-  const center = normalizeCenter(rawCenter, frameZoneOf(null));
+  const ownFrame = Number.isInteger(s.zone) && (s.hemisphere === "N" || s.hemisphere === "S") ? { zone: s.zone, hemisphere: s.hemisphere } : null;
+  const center = normalizeCenter(rawCenter, frameZoneOf(stateFrame ?? contextBattleFrame(s) ?? ownFrame));
   const radiusM = r1(Math.max(1, isNum(s.radiusM) ? s.radiusM : 35));
   const initialDensity = r3(clamp(isNum(s.initialDensity) ? s.initialDensity : density, 0, 1));
   const normDensity = r3(clamp(density, 0, 1));
@@ -188,8 +211,10 @@ export function getActiveSmokeScreens(stateOrFireSupport) {
 
   const out = [];
   const seenIds = new Set();
+  const listFrame = Array.isArray(stateOrFireSupport) ? listSmokeFrame(rawList)
+    : (contextBattleFrame(stateOrFireSupport) ?? getActiveAoGridFrame() ?? listSmokeFrame(rawList) ?? unitsBattleFrame(stateOrFireSupport));
   for (let i = 0; i < rawList.length; i += 1) {
-    const norm = normalizeSmokeScreen(rawList[i], i);
+    const norm = normalizeSmokeScreen(rawList[i], i, listFrame);
     if (!norm) continue;
     if (seenIds.has(norm.id)) continue;
     seenIds.add(norm.id);
@@ -213,7 +238,13 @@ export function spawnLocalSmokeScreen(fireSupportState, opts = {}) {
   if (!Array.isArray(fs.smokeScreens)) fs.smokeScreens = [];
   if (!isNum(fs.nextId)) fs.nextId = fs.smokeScreens.length + 1;
 
-  const center = normalizeCenter(opts.center ?? opts.position, frameZoneOf(fs.frame ?? (Number.isInteger(opts.zone) ? { zone: opts.zone, hemisphere: opts.hemisphere } : null)));
+  const smokeFrame = contextBattleFrame(opts, fs, fireSupportState) ?? getActiveAoGridFrame()
+    ?? frameOfPoint(opts.center ?? opts.position) ?? frameOfPoint(opts.targetUnit) ?? listSmokeFrame(fs.smokeScreens) ?? unitsBattleFrame(fs, fireSupportState);
+  let center;
+  const previousStrict = scopedMissingIsError;
+  scopedMissingIsError = true;
+  try { center = normalizeCenter(opts.center ?? opts.position, frameZoneOf(smokeFrame)); }
+  finally { scopedMissingIsError = previousStrict; }
   const radiusM = r1(Math.max(1, isNum(opts.radiusM) ? opts.radiusM : 35));
   const density = r3(clamp(isNum(opts.density) ? opts.density : 0.85, 0.05, 1));
   const remainingTurns = Math.max(1, Math.floor(isNum(opts.durationTurns) ? opts.durationTurns : (isNum(opts.remainingTurns) ? opts.remainingTurns : 2)));

@@ -13,7 +13,7 @@ import { toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters, latL
 import { computeLineOfSight } from "./physical_los.js";
 import { createRng, hashSeed } from "./rng.js";
 import { getActiveAoGridFrame } from "./terrain_dem.js";
-import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
+import { withBattleFrame, scopedBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame } from "./battle_grid_frame.js";
 
 export const SENSOR_FUSION_VERSION = "1.0.0";
 export const RENDER_STYLE_UNCERTAIN = "pale_red_dashed";
@@ -31,24 +31,16 @@ export const SENSOR_FUSION_TRACKER_LIMITS = Object.freeze({
 
 const DEG = Math.PI / 180;
 // Сетка боя: явно заданная боем сетка AO, иначе сетка, выведенная из геопривязанных точек вызова.
-const LOCAL_GRID = (() => {
-  const g = defaultLocalTerrainDataset()?.grid;
-  return g && Number.isInteger(g.zone) ? { zone: g.zone, hemisphere: g.hemisphere === "S" ? "S" : "N" } : null;
-})();
 let INFERRED_FRAME = null;
 
 function battleFrame() {
-  const f = getActiveAoGridFrame();
+  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
   if (!f || !Number.isInteger(f.zone)) return null;
-  const h = f.hemisphere === "S" ? "S" : "N";
-  // Активная сетка, совпадающая с сеткой встроенного локального набора, считается незаданной:
-  // тогда сетка выводится из самих точек.
-  if (LOCAL_GRID && f.zone === LOCAL_GRID.zone && h === LOCAL_GRID.hemisphere) return null;
-  return { zone: f.zone, hemisphere: h };
+  return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
 }
 
 function currentFrame() {
-  return battleFrame() ?? INFERRED_FRAME ?? LOCAL_GRID ?? { zone: 1, hemisphere: "N" };
+  return battleFrame() ?? INFERRED_FRAME ?? missingBattleFrame("sensor_fusion");
 }
 
 function adoptFrame(u) {
@@ -356,6 +348,10 @@ function buildTrajectory(L, I, kind, apexM, gL, gI, samples = 24) {
  * options: { env?, seed?, radar? }.
  */
 export function trackArtilleryShot(radar, shot, options = {}) {
+  return withBattleFrame({ contexts: [options, radar, shot], active: getActiveAoGridFrame(), sources: [radar, options?.radar, shot?.launchPos, shot?.origin, shot?.from, shot?.firingPos, shot?.launch, shot?.impactPos, shot?.target, shot?.to, shot?.impact] }, () => trackArtilleryShotWithBattleFrame(radar, shot, options));
+}
+
+function trackArtilleryShotWithBattleFrame(radar, shot, options = {}) {
   INFERRED_FRAME = null;
   const R = resolveRadar(radar ?? options.radar);
   const s = shot ?? {};
@@ -506,6 +502,10 @@ function normalizeObserver(src) {
  * Точка прилёта фиксируется точно, обратная баллистическая траектория и зона вылета сужаются.
  */
 export function refineCbrTrackWithVisualConfirmation(track, visualImpactPos, observerSource = "ground_observer") {
+  return withBattleFrame({ contexts: [track], active: getActiveAoGridFrame(), sources: [track?.launchZone?.center, visualImpactPos, track] }, () => refineCbrTrackWithVisualConfirmationWithBattleFrame(track, visualImpactPos, observerSource));
+}
+
+function refineCbrTrackWithVisualConfirmationWithBattleFrame(track, visualImpactPos, observerSource = "ground_observer") {
   INFERRED_FRAME = null;
   if (!track || track.detected === false) {
     return { ...(track ?? {}), refined: false, reason: "Нет трека КБР для уточнения", logEntries: [...(track?.logEntries ?? []), "Уточнение КБР невозможно: трек отсутствует или выстрел не был засечён."] };
@@ -679,6 +679,10 @@ export function resolveGmtiRadar(radar) {
  * РЛС и постов РТР (observerHeightM / mountType), радиогоризонт и складки рельефа.
  */
 export function detectActiveGmtiRadarBySigint(stations, radar, options = {}) {
+  return withBattleFrame({ contexts: [options, radar], active: getActiveAoGridFrame(), sources: [stations, radar] }, () => detectActiveGmtiRadarBySigintWithBattleFrame(stations, radar, options));
+}
+
+function detectActiveGmtiRadarBySigintWithBattleFrame(stations, radar, options = {}) {
   INFERRED_FRAME = null;
   const spec = resolveGmtiRadar(radar);
   const rd = typeof radar === "object" && radar ? radar : {};
@@ -786,6 +790,10 @@ function dbmToW(dbm) { return Math.pow(10, (dbm - 30) / 10); }
  * options: { env?, seed? }.
  */
 export function locateSigintEmitter(stations, emitter, options = {}) {
+  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [emitter, stations] }, () => locateSigintEmitterWithBattleFrame(stations, emitter, options));
+}
+
+function locateSigintEmitterWithBattleFrame(stations, emitter, options = {}) {
   INFERRED_FRAME = null;
   const list = (Array.isArray(stations) ? stations : [stations]).map(resolveSigintStation);
   const em = emitter ?? {};
@@ -1198,11 +1206,19 @@ function fuseSensorContactsCore(contacts, options = {}) {
 }
 
 export function createSensorFusionState(options = {}) {
+  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [] }, () => createSensorFusionStateWithBattleFrame(options));
+}
+
+function createSensorFusionStateWithBattleFrame(options = {}) {
   INFERRED_FRAME = null;
-  return { version: SENSOR_FUSION_VERSION, correlationRadiusM: options.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M, contacts: [], cbrTracks: [], sigintFixes: [], fusedTracks: [], logEntries: [] };
+  return { ...(contextBattleFrame(options) ? { frame: plainBattleFrame(contextBattleFrame(options)) } : {}), version: SENSOR_FUSION_VERSION, correlationRadiusM: options.correlationRadiusM ?? DEFAULT_CORRELATION_RADIUS_M, contacts: [], cbrTracks: [], sigintFixes: [], fusedTracks: [], logEntries: [] };
 }
 
 export function addSensorContact(state, contact) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, contact] }, () => addSensorContactWithBattleFrame(state, contact));
+}
+
+function addSensorContactWithBattleFrame(state, contact) {
   INFERRED_FRAME = null;
   const contacts = [...(state.contacts ?? []), JSON.parse(JSON.stringify(contact))];
   const fused = fuseSensorContacts(contacts, { correlationRadiusM: state.correlationRadiusM });
@@ -1914,9 +1930,15 @@ function sameExactIdentity(ghost, c) {
 }
 
 export function createContactTracker(options = {}) {
+  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [] }, () => createContactTrackerWithBattleFrame(options));
+}
+
+function createContactTrackerWithBattleFrame(options = {}) {
   INFERRED_FRAME = null;
   const st = createContactTrackerCore(options);
   st.observerHistories = {};
+  const initialFrame = contextBattleFrame(options);
+  if (initialFrame) st.frame = plainBattleFrame(initialFrame);
   return st;
 }
 
@@ -1926,6 +1948,10 @@ export function createContactTracker(options = {}) {
  * метка «была тут», расширение зоны неопределённости и её схлопывание только для exact_id.
  */
 export function trackContacts(state, observations, turn, options = {}) {
+  return withBattleFrame({ contexts: [options, state], active: getActiveAoGridFrame(), sources: [state, observations] }, () => trackContactsWithBattleFrame(state, observations, turn, options));
+}
+
+function trackContactsWithBattleFrame(state, observations, turn, options = {}) {
   INFERRED_FRAME = null;
   const prev = cloneTrackerState(state, options);
   if (!prev.observerHistories) prev.observerHistories = {};
@@ -2196,6 +2222,10 @@ function pushHistoryFor(hist, list, t, tr, maxHist) {
 
 /** Слияние контактов с добавлением ступени опознания Блока 8 (существующие поля не меняются). */
 export function fuseSensorContacts(contacts, options = {}) {
+  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [contacts] }, () => fuseSensorContactsWithBattleFrame(contacts, options));
+}
+
+function fuseSensorContactsWithBattleFrame(contacts, options = {}) {
   INFERRED_FRAME = null;
   const out = fuseSensorContactsCore(contacts, options);
   const trackMembers = out._trackMembers ?? [];

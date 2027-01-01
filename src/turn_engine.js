@@ -143,6 +143,7 @@ import {
   createCausalityLog,
   recordCausalEvent,
 } from "./aar_causality.js";
+import { battleFrameOption } from "./battle_grid_frame.js";
 
 export const TURN_ENGINE_VERSION = "1.0.0";
 
@@ -4673,7 +4674,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
     weather: weatherForState(state) ?? null,
     onSpawnSmoke: (smokeOpts) => {
       if (!state.fireSupport) state.fireSupport = createFireSupportState({ seed: state.seed, turn: state.turn, turnMinutes: state.turnDurationMin });
-      try { spawnLocalSmokeScreen(state.fireSupport, smokeOpts); } catch { /* ignore */ }
+      try { spawnLocalSmokeScreen(state.fireSupport, { ...battleFrameOption(state), ...smokeOpts }); } catch { /* ignore */ }
     },
     // Known каждой стороны (обнаруженные/опознанные контакты, расчётная позиция) — для ориентации
     // неподвижной техники лбом к ближайшей известной угрозе. Actual-позиции противника не передаются.
@@ -6573,6 +6574,7 @@ function executeSopAction(state, u, sopDec, sink) {
           try {
             const isVeh = Boolean(vehicleProfileOf(u));
             const cloud = spawnLocalSmokeScreen(state.fireSupport, {
+              ...battleFrameOption(state),
               position: u.position,
               side: u.side,
               source: isVeh ? "vehicle_launcher" : "hand_grenade",

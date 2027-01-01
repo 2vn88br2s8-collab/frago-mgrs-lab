@@ -15,12 +15,13 @@ import {
   latitudeBand,
 } from "./mgrs.js";
 import { getActiveAoGridFrame } from "./terrain_dem.js";
+import { withBattleFrame, scopedBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint } from "./battle_grid_frame.js";
 
 export const CONCENTRATED_FIRE_SCHEMA = "frago-mgrs-concentrated-fire-v1";
 export const CONCENTRATED_FIRE_VERSION = "1.0.0";
 export const DEFAULT_TURN_DURATION_SEC = 300;
 function localMetricAnchorNorthing(f) {
-  const af = getActiveAoGridFrame();
+  const af = Number.isFinite(f.centerLat) ? f : (scopedBattleFrame() ?? getActiveAoGridFrame());
   if (af && af.zone === f.zone && Number.isFinite(af.centerLat) && Number.isFinite(af.centerLon)) {
     return latLonToUtm(af.centerLat, af.centerLon, { zone: f.zone }).northingM;
   }
@@ -28,9 +29,9 @@ function localMetricAnchorNorthing(f) {
 }
 
 function defaultFrame() {
-  const f = getActiveAoGridFrame();
+  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
   if (f && Number.isInteger(f.zone)) return { kind: "utm", zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
-  return { kind: "utm", zone: 1, hemisphere: "N" };
+  return missingBattleFrame("concentrated_fire");
 }
 
 function clone(v) {
@@ -442,6 +443,10 @@ export function computePolygonAreaM2(vertices) {
  * Вычисляет геометрический центроид полигона.
  */
 export function computePolygonCentroid(vertices, frame = null) {
+  return withBattleFrame({ contexts: [frame], active: getActiveAoGridFrame(), sources: [vertices, frame] }, () => computePolygonCentroidWithBattleFrame(vertices, frame));
+}
+
+function computePolygonCentroidWithBattleFrame(vertices, frame = null) {
   if (!Array.isArray(vertices) || vertices.length === 0) {
     throw new RangeError("computePolygonCentroid: пустой список вершин");
   }
@@ -518,6 +523,10 @@ function pointToSegmentDist(px, py, ax, ay, bx, by) {
  * Проверяет принадлежность точки полигону (ray-casting + допуск на границе).
  */
 export function isPointInPolygon(point, vertices, opts = {}) {
+  return withBattleFrame({ contexts: [opts], active: getActiveAoGridFrame(), sources: [point, vertices, opts] }, () => isPointInPolygonWithBattleFrame(point, vertices, opts));
+}
+
+function isPointInPolygonWithBattleFrame(point, vertices, opts = {}) {
   if (!Array.isArray(vertices) || vertices.length < 3 || !point) return false;
   const eps = isNum(opts.boundaryEpsM) ? opts.boundaryEpsM : 0.5;
   const frame =
@@ -570,6 +579,7 @@ function normalizePolygon(rawVertices, frame = null) {
       }
     }
   }
+  if (!resolvedFrame) resolvedFrame = contextBattleFrame(...rawVertices);
   const f = resolvedFrame || defaultFrame();
   const list = rawVertices.map((v) => normalizeCoordinate(v, f));
 
@@ -607,8 +617,9 @@ function extractPosition(entity) {
 }
 
 function distanceBetween(posA, posB, frame = null) {
-  const a = normalizeCoordinate(posA, frame);
-  const b = normalizeCoordinate(posB, frame);
+  const common = frame || scopedBattleFrame() || plainBattleFrame(getActiveAoGridFrame()) || frameOfPoint(posA) || frameOfPoint(posB);
+  const a = normalizeCoordinate(posA, common);
+  const b = normalizeCoordinate(posB, common);
   return r2(Math.hypot(b.x - a.x, b.y - a.y));
 }
 
@@ -651,6 +662,10 @@ function resolveBallisticSpec(unit) {
  * Рассчитывает подлётное время снаряда (секунды) от батареи к центру зоны.
  */
 export function computeFlightTimeSec(unit, targetCentroid, opts = {}) {
+  return withBattleFrame({ contexts: [opts], active: getActiveAoGridFrame(), sources: [unit, targetCentroid, opts] }, () => computeFlightTimeSecWithBattleFrame(unit, targetCentroid, opts));
+}
+
+function computeFlightTimeSecWithBattleFrame(unit, targetCentroid, opts = {}) {
   if (unit && isNum(unit.flightTimeSec) && unit.flightTimeSec > 0) {
     return r2(unit.flightTimeSec);
   }
@@ -677,6 +692,10 @@ export function computeFlightTimeSec(unit, targetCentroid, opts = {}) {
  * пришли в цель одновременно в момент totSec.
  */
 export function computeTotSchedule(batteries, targetCentroid, totSec, opts = {}) {
+  return withBattleFrame({ contexts: [opts], active: getActiveAoGridFrame(), sources: [batteries, targetCentroid, totSec, opts] }, () => computeTotScheduleWithBattleFrame(batteries, targetCentroid, totSec, opts));
+}
+
+function computeTotScheduleWithBattleFrame(batteries, targetCentroid, totSec, opts = {}) {
   if (!Array.isArray(batteries) || batteries.length === 0) {
     throw new RangeError("computeTotSchedule: требуется минимум одна батарея/подразделение");
   }
@@ -759,6 +778,10 @@ function appendLog(state, entry) {
  * Создаёт полигональную зону огня (ЗСО / НЗО / ПЗО) и регистрирует её в состоянии.
  */
 export function createFireZone(state, config) {
+  return withBattleFrame({ contexts: [state, config], active: getActiveAoGridFrame(), sources: [state, config] }, () => createFireZoneWithBattleFrame(state, config));
+}
+
+function createFireZoneWithBattleFrame(state, config) {
   if (!state || typeof state !== "object" || !state.zones) {
     throw new TypeError("createFireZone: некорректное состояние зон огня");
   }
@@ -948,6 +971,10 @@ function refreshAssignedUnitMetrics(assigned, centroid, frame, liveUnit = null) 
  * отделения) в зону огня с расчётом дальности, подлётного времени и готовности.
  */
 export function assignUnitsToFireZone(state, zoneId, unitItems, opts = {}) {
+  return withBattleFrame({ contexts: [opts, state], active: getActiveAoGridFrame(), sources: [state, zoneId, unitItems, opts] }, () => assignUnitsToFireZoneWithBattleFrame(state, zoneId, unitItems, opts));
+}
+
+function assignUnitsToFireZoneWithBattleFrame(state, zoneId, unitItems, opts = {}) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`assignUnitsToFireZone: зона "${zoneId}" не найдена`);
   if (!Array.isArray(unitItems) || unitItems.length === 0) {
@@ -1022,6 +1049,10 @@ export function unassignUnitFromFireZone(state, zoneId, unitId) {
  * Переносит рубеж подвижного заградительного огня (ПЗО) на следующую линию.
  */
 export function advancePzoLine(state, zoneId, opts = {}) {
+  return withBattleFrame({ contexts: [opts, state], active: getActiveAoGridFrame(), sources: [state, zoneId, opts] }, () => advancePzoLineWithBattleFrame(state, zoneId, opts));
+}
+
+function advancePzoLineWithBattleFrame(state, zoneId, opts = {}) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`advancePzoLine: зона "${zoneId}" не найдена`);
   if (zone.type !== "pzo") {
@@ -1083,6 +1114,10 @@ export function advancePzoLine(state, zoneId, opts = {}) {
  * Подаёт команду старшего начальника на открытие огня в зоне (для manual / armed).
  */
 export function triggerFireZoneManual(state, zoneId, turn = null) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, zoneId, turn] }, () => triggerFireZoneManualWithBattleFrame(state, zoneId, turn));
+}
+
+function triggerFireZoneManualWithBattleFrame(state, zoneId, turn = null) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`triggerFireZoneManual: зона "${zoneId}" не найдена`);
   if (zone.status === "completed" || zone.status === "cancelled") {
@@ -1114,6 +1149,10 @@ export function triggerFireZoneManual(state, zoneId, turn = null) {
  * интенсивности, нормы расхода БК, длительности и периодичности.
  */
 export function planArtilleryFireMission(state, zoneId, config = {}) {
+  return withBattleFrame({ contexts: [state, config], active: getActiveAoGridFrame(), sources: [state, zoneId, config] }, () => planArtilleryFireMissionWithBattleFrame(state, zoneId, config));
+}
+
+function planArtilleryFireMissionWithBattleFrame(state, zoneId, config = {}) {
   const zone = state && state.zones ? state.zones[zoneId] : null;
   if (!zone) throw new RangeError(`planArtilleryFireMission: зона "${zoneId}" не найдена`);
 
@@ -1253,6 +1292,10 @@ function targetPriorityScore(target) {
  * длительность, рассчитывает покрытие площади, подавление и готовность батарей.
  */
 export function stepFireZonesTurn(state, context = {}) {
+  return withBattleFrame({ contexts: [context, state], active: getActiveAoGridFrame(), sources: [state, context] }, () => stepFireZonesTurnWithBattleFrame(state, context));
+}
+
+function stepFireZonesTurnWithBattleFrame(state, context = {}) {
   if (!state || typeof state !== "object" || !state.zones) {
     throw new TypeError("stepFireZonesTurn: некорректное состояние зон огня");
   }

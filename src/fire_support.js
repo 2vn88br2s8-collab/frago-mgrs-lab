@@ -24,6 +24,7 @@ import { getFortificationCoverAt } from "./engineering.js";
 import { evaluateGnssJamming } from "./comms_ew.js";
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import { vehicleProfileOf } from "./squad_combat.js";
+import { asBattleFrame, contextBattleFrame, frameOfPoint, plainBattleFrame, missingBattleFrame } from "./battle_grid_frame.js";
 
 export const FIRE_SUPPORT_CONTRACT_VERSION = "1.0.0";
 export const DEFAULT_TURN_MINUTES = 5;
@@ -40,7 +41,9 @@ function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 // ---------------------------------------------------------------------------
 
 function utmPoint(u) {
-  return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? (typeof u.lat === "number" && u.lat < 0 ? "S" : "N"), e: u.eastingM, n: u.northingM };
+  const hemisphere = u.hemisphere ?? (typeof u.lat === "number" ? (u.lat < 0 ? "S" : "N") : null);
+  if (!hemisphere) missingBattleFrame("fire_support: hemisphere");
+  return { kind: "utm", zone: u.zone, hemisphere, e: u.eastingM, n: u.northingM };
 }
 
 /** Привести позицию к внутренней метрической точке (как в src/victory.js). */
@@ -63,7 +66,9 @@ export function toMetricPoint(pos) {
 }
 
 function frameOf(state) {
-  return state && state.frame && state.frame.kind === "utm" ? state.frame : null;
+  if (state && state.frame && state.frame.kind === "utm") return state.frame;
+  if (state && state.frame && typeof state.frame.toGrid === "function") return plainBattleFrame(asBattleFrame(state.frame));
+  return null;
 }
 
 function gridOf(p, frame) {
@@ -309,7 +314,11 @@ export function createFireSupportState(opts = {}) {
     nextId: 1,
     logEntries: [],
   };
-  if (opts.frame) adoptFrame(state, opts.frame);
+  const initialFrame = opts.frame && opts.frame.kind !== "metric"
+    ? (asBattleFrame(opts.frame) && !frameOfPoint(opts.frame) ? asBattleFrame(opts.frame) : null)
+    : (!opts.frame ? contextBattleFrame(opts) : null);
+  if (opts.frame && !initialFrame) adoptFrame(state, opts.frame);
+  if (initialFrame) state.frame = plainBattleFrame(initialFrame);
   for (const b of opts.batteries || []) addBattery(state, b);
   return state;
 }
@@ -777,7 +786,8 @@ function fortAt(engineering, state, unit, g) {
  * Порядок расхода ГПСЧ совпадает с прежним resolveHeSalvo.
  */
 export function applyIndirectFireImpacts(units, impacts, spec = {}, rng, opts = {}) {
-  const state = opts.gridState ?? { frame: opts.frame ?? null };
+  const contextFrame = !opts.gridState && !opts.frame ? contextBattleFrame(opts) : null;
+  const state = opts.gridState ?? { frame: opts.frame ?? plainBattleFrame(contextFrame) ?? null };
   const def = {
     lethality: isNum(spec.lethality) ? spec.lethality : 1,
     suppressionPower: isNum(spec.suppressionPower) ? spec.suppressionPower : 1,

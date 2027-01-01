@@ -13,6 +13,7 @@ import {
   evaluateDetection, createIstarZone, isPointInIstarZone, normalizeSide, otherSide,
 } from "./fow_istar.js";
 import { jammingOnLink, evaluateGnssJamming } from "./comms_ew.js";
+import { withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint } from "./battle_grid_frame.js";
 
 export const ISTAR_TASKS_CONTRACT_VERSION = "1.0.0";
 export const ISTAR_TASKS_SCHEMA = "frago-mgrs-istar-tasks-v1";
@@ -88,27 +89,51 @@ export function getSigintSpec(typeId) {
 // ------------------------------------------------------------------ позиции и геометрия
 
 function activeGridZone() {
-  const f = getActiveAoGridFrame();
+  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
   return f && Number.isInteger(f.zone) ? f.zone : undefined;
 }
 function activeGridHemisphere() {
-  const f = getActiveAoGridFrame();
-  return f && f.hemisphere === "S" ? "S" : "N";
+  const f = scopedBattleFrame() ?? getActiveAoGridFrame();
+  if (!f) return missingBattleFrame("istar_tasks");
+  return f.hemisphere === "S" ? "S" : "N";
 }
 
-export function worldPos(pos) {
+export function worldPos(pos, context = null) {
+  if (context) return withBattleFrame({ contexts: [asBattleFrame(context) ? { frame: asBattleFrame(context) } : context], active: getActiveAoGridFrame(), sources: [pos] }, () => worldPos(pos));
   let p = pos;
   if (p && typeof p === "object" && !p.utm && !p.pose && typeof p.mgrs !== "string" && typeof p.lat !== "number"
       && typeof p.eastingM !== "number" && typeof p.easting !== "number" && p.position) p = p.position;
   if (p && typeof p === "object" && typeof p.easting === "number" && p.eastingM === undefined) {
-    p = { zone: p.zone ?? activeGridZone(), hemisphere: p.hemisphere ?? activeGridHemisphere(), eastingM: p.easting, northingM: p.northing };
+    const zone = p.zone ?? activeGridZone();
+    if (zone === undefined) missingBattleFrame("istar_tasks");
+    const hemisphere = p.hemisphere ?? (Number.isFinite(p.lat) ? null : activeGridHemisphere());
+    p = { zone, hemisphere, eastingM: p.easting, northingM: p.northing };
+  }
+  if (p && typeof p === "object" && !Array.isArray(p) && !p.utm && !p.pose && typeof p.mgrs !== "string"
+      && !(typeof p.lat === "number" && typeof p.lon === "number")) {
+    const e = p.eastingM ?? p.x;
+    const n = p.northingM ?? p.y;
+    if (typeof e === "number" && typeof n === "number" && p.zone === undefined) {
+      const f = scopedBattleFrame() ?? getActiveAoGridFrame();
+      if (!f) missingBattleFrame("istar_tasks");
+      p = { zone: f.zone, hemisphere: f.hemisphere, eastingM: e, northingM: n };
+    } else if (typeof p.eastingM === "number" && typeof p.northingM === "number" && p.zone !== undefined && !p.hemisphere) {
+      p = { ...p, hemisphere: activeGridHemisphere() };
+    }
   }
   const d = describePosition(p);
   return { lat: d.lat, lon: d.lon, utm: { ...d.utm }, mgrs: d.mgrs };
 }
 
 function en(pos) {
-  const u = toUtm(pos && pos.utm ? pos.utm : pos);
+  const q = pos && pos.utm ? pos.utm : pos;
+  let u;
+  try { u = toUtm(q); }
+  catch (e) {
+    if (!q || typeof q !== "object") throw e;
+    if (typeof q.x === "number" || typeof q.eastingM === "number" || typeof q.easting === "number") u = worldPos(q).utm;
+    else throw e;
+  }
   return { e: u.eastingM, n: u.northingM };
 }
 
@@ -134,7 +159,8 @@ function zoneCenter(zone) {
   const vs = (zone.vertices ?? zone.verticesMgrs).map(en);
   const e = vs.reduce((s, v) => s + v.e, 0) / vs.length;
   const n = vs.reduce((s, v) => s + v.n, 0) / vs.length;
-  const ref = toUtm(zone.vertices[0].utm ?? zone.vertices[0]);
+  const first = zone.vertices[0].utm ?? zone.vertices[0];
+  const ref = frameOfPoint(first) ? toUtm(first) : worldPos(first).utm;
   return worldPos({ zone: ref.zone, hemisphere: ref.hemisphere ?? activeGridHemisphere(), eastingM: e, northingM: n });
 }
 
@@ -146,6 +172,10 @@ function zoneExtentM(zone) {
 
 /** Маршрут патрулирования над зоной: орбита вокруг центра круга или обход вершин полигона. */
 export function buildPatrolWaypoints(zone, airframe = "fixed_wing") {
+  return withBattleFrame({ contexts: [zone], active: getActiveAoGridFrame(), sources: [zone, airframe] }, () => buildPatrolWaypointsWithBattleFrame(zone, airframe));
+}
+
+function buildPatrolWaypointsWithBattleFrame(zone, airframe = "fixed_wing") {
   const z = normalizeZone(zone);
   if (z.shape === "polygon") {
     return z.vertices.map((v) => worldPos(v));
@@ -203,7 +233,9 @@ function weatherSensorFactor(env) {
 
 export function createIstarTasksState(opts = {}) {
   const seed = opts.seed ?? 1;
+  const initialFrame = contextBattleFrame(opts);
   return {
+    ...(initialFrame ? { frame: plainBattleFrame(initialFrame) } : {}),
     schema: ISTAR_TASKS_SCHEMA,
     contractVersion: ISTAR_TASKS_CONTRACT_VERSION,
     seed,
@@ -256,6 +288,10 @@ function findZone(state, zoneOrId, env = {}) {
 
 /** Зарегистрировать зону NAI/TAI в состоянии задач ISTAR. */
 export function registerIstarZone(state, spec) {
+  return withBattleFrame({ contexts: [spec, state], active: getActiveAoGridFrame(), sources: [state, spec, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => registerIstarZoneWithBattleFrame(state, spec));
+}
+
+function registerIstarZoneWithBattleFrame(state, spec) {
   const z = normalizeZone(spec);
   const i = state.zones.findIndex((q) => q.id === z.id);
   if (i >= 0) state.zones[i] = z; else state.zones.push(z);
@@ -269,6 +305,10 @@ export function registerIstarZone(state, spec) {
  * spec: { id?, typeId, side, base | baseMgrs | position, altitudeM? }
  */
 export function addUav(state, spec = {}) {
+  return withBattleFrame({ contexts: [spec, state], active: getActiveAoGridFrame(), sources: [state, spec, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => addUavWithBattleFrame(state, spec));
+}
+
+function addUavWithBattleFrame(state, spec = {}) {
   const cat = getTacticalUavSpec(spec.typeId);
   const side = normalizeSide(spec.side ?? (cat.side !== "both" ? cat.side : "zsu"));
   const baseRaw = spec.base ?? spec.baseMgrs ?? spec.position;
@@ -329,6 +369,10 @@ function uavById(state, id) {
  * spec: { uavId | typeId (+side, base), zone | zoneId, patrolDurationMin?, altitudeM?, turn? }
  */
 export function assignUavMission(state, spec = {}, env = {}) {
+  return withBattleFrame({ contexts: [env, spec, state], active: getActiveAoGridFrame(), sources: [state, spec, env, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => assignUavMissionWithBattleFrame(state, spec, env));
+}
+
+function assignUavMissionWithBattleFrame(state, spec = {}, env = {}) {
   let uav;
   if (spec.uavId) uav = uavById(state, spec.uavId);
   else { const uid = addUav(state, spec).id; uav = state.uavs.find((u) => u.id === uid); }
@@ -380,6 +424,10 @@ export function assignUavMission(state, spec = {}, env = {}) {
 
 /** Отозвать БпЛА на площадку запуска. */
 export function recallUavToBase(state, uavId, reason = "приказ на возврат") {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, uavId, reason] }, () => recallUavToBaseWithBattleFrame(state, uavId, reason));
+}
+
+function recallUavToBaseWithBattleFrame(state, uavId, reason = "приказ на возврат") {
   const uav = uavById(state, uavId);
   if (["ready", "recharging"].includes(uav.status)) return { ok: false, reason: "already_at_base", uav: clone(uav) };
   if (uav.status === "grounded") {
@@ -529,6 +577,10 @@ function observeFromUav(state, uav, mission, env, rng) {
 
 /** Наблюдатели-БпЛА на дежурстве — для передачи в src/fow_istar.js (stepIntelForSide / evaluateIstarZones). */
 export function getUavObservers(state, side = null) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, side] }, () => getUavObserversWithBattleFrame(state, side));
+}
+
+function getUavObserversWithBattleFrame(state, side = null) {
   const s = side ? normalizeSide(side) : null;
   return state.uavs
     .filter((u) => ["transit", "on_station", "returning"].includes(u.status) && (!s || u.side === s))
@@ -546,6 +598,10 @@ export function getUavObservers(state, side = null) {
  * env: { weather, windMps, temperatureC, jammers, units | enemyUnits, zones, turn, light, smokeClouds, elevationAt ... }
  */
 export function stepIstarTasks(state, dtMinutes, env = {}) {
+  return withBattleFrame({ contexts: [env, state], active: getActiveAoGridFrame(), sources: [state, dtMinutes, env] }, () => stepIstarTasksWithBattleFrame(state, dtMinutes, env));
+}
+
+function stepIstarTasksWithBattleFrame(state, dtMinutes, env = {}) {
   if (!(dtMinutes >= 0)) throw new RangeError("dtMinutes must be >= 0");
   const rng = rngOf(state);
   if (typeof env.turn === "number") state.turn = env.turn;
@@ -741,6 +797,10 @@ function stepUav(state, uav, h, env, rng, events) {
  * spec: { id?, typeId, side, position }
  */
 export function addSigintStation(state, spec = {}) {
+  return withBattleFrame({ contexts: [spec, state], active: getActiveAoGridFrame(), sources: [state, spec, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => addSigintStationWithBattleFrame(state, spec));
+}
+
+function addSigintStationWithBattleFrame(state, spec = {}) {
   const cat = getSigintSpec(spec.typeId);
   const st = {
     id: spec.id ? String(spec.id) : nextId(state, "sigint"),
@@ -762,6 +822,10 @@ export function addSigintStation(state, spec = {}) {
  * spec: { stationId | typeId (+position, side), zone? | zoneId?, dueTurn?, indicator? }
  */
 export function assignSigintTask(state, spec = {}, env = {}) {
+  return withBattleFrame({ contexts: [env, spec, state], active: getActiveAoGridFrame(), sources: [state, spec, env, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => assignSigintTaskWithBattleFrame(state, spec, env));
+}
+
+function assignSigintTaskWithBattleFrame(state, spec = {}, env = {}) {
   let st = spec.stationId ? state.sigintStations.find((s) => s.id === String(spec.stationId)) : null;
   if (!st) { const sid = addSigintStation(state, spec).id; st = state.sigintStations.find((s) => s.id === sid); }
   const zone = spec.zone || spec.zoneId ? findZone(state, spec.zone ?? spec.zoneId, env) : null;
@@ -808,6 +872,10 @@ function isEmitting(em) {
  * Оценка позиции — с ошибкой пеленгации (dfAccuracyDeg) в метрах, детерминированно через rng.
  */
 export function evaluateSigintTasks(state, env = {}, rng = null) {
+  return withBattleFrame({ contexts: [env, state], active: getActiveAoGridFrame(), sources: [state, env, rng] }, () => evaluateSigintTasksWithBattleFrame(state, env, rng));
+}
+
+function evaluateSigintTasksWithBattleFrame(state, env = {}, rng = null) {
   const r = rng ?? rngOf(state);
   const emitters = env.emitters ?? [];
   const results = [];
@@ -857,6 +925,10 @@ export function evaluateSigintTasks(state, env = {}, rng = null) {
  * spec: { zone | zoneId, indicator, dueTurn?, assigneeId?, id? }
  */
 export function addReconTask(state, spec = {}, env = {}) {
+  return withBattleFrame({ contexts: [env, spec, state], active: getActiveAoGridFrame(), sources: [state, spec, env, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => addReconTaskWithBattleFrame(state, spec, env));
+}
+
+function addReconTaskWithBattleFrame(state, spec = {}, env = {}) {
   const zone = findZone(state, spec.zone ?? spec.zoneId, env);
   if (!zone) return { ok: false, error: "zone_not_found" };
   const task = {
@@ -903,6 +975,10 @@ function evaluateReconTasks(state, env) {
 }
 
 export function completeReconTask(state, taskId) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, taskId] }, () => completeReconTaskWithBattleFrame(state, taskId));
+}
+
+function completeReconTaskWithBattleFrame(state, taskId) {
   const t = (state.reconTasks ?? []).find((x) => x.id === taskId);
   if (!t) return false;
   t.status = TASK_STATUSES.COMPLETED;
@@ -960,6 +1036,10 @@ function bufferUavIntel(uav, rec) {
 
 /** Слить бортовой буфер разведданных БпЛА в state.detections (при восстановлении связи или посадке). */
 export function flushUavIntelBuffer(state, uavId) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, uavId] }, () => flushUavIntelBufferWithBattleFrame(state, uavId));
+}
+
+function flushUavIntelBufferWithBattleFrame(state, uavId) {
   const uav = uavById(state, uavId);
   const buf = Array.isArray(uav.intelBuffer) ? uav.intelBuffer : [];
   const order = ["none", "suspected", "detected", "identified"];
@@ -983,6 +1063,10 @@ export function flushUavIntelBuffer(state, uavId) {
 
 /** Буфер бортовых разведданных БпЛА (копия). */
 export function getUavIntelBuffer(state, uavId) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, uavId] }, () => getUavIntelBufferWithBattleFrame(state, uavId));
+}
+
+function getUavIntelBufferWithBattleFrame(state, uavId) {
   const uav = uavById(state, uavId);
   return clone(uav.intelBuffer ?? []);
 }
@@ -1051,6 +1135,10 @@ const DECOY_CLASS_RU = Object.freeze({ tank: "танк", artillery: "артил�
  * spec: { id?, decoyKind | type | kind: "tank"|"artillery"|"radar", side, position, thermalImitation?, rfImitation?, name? }
  */
 export function createDecoy(state, spec = {}) {
+  return withBattleFrame({ contexts: [spec, state], active: getActiveAoGridFrame(), sources: [state, spec, spec?.waypoints, spec?.target, spec?.launchPos, spec?.home, spec?.base, spec?.verticesMgrs] }, () => createDecoyWithBattleFrame(state, spec));
+}
+
+function createDecoyWithBattleFrame(state, spec = {}) {
   const kindRaw = String(spec.decoyKind ?? spec.type ?? spec.kind ?? "tank").trim().toLowerCase();
   const decoyKind = DECOY_KIND_ALIASES[kindRaw];
   if (!decoyKind) throw new RangeError("Неизвестный тип макета: " + kindRaw);
@@ -1082,6 +1170,10 @@ export function createDecoy(state, spec = {}) {
 
 /** Зарегистрировать заранее созданный макет в состоянии. */
 export function registerDecoy(state, decoy) {
+  return withBattleFrame({ contexts: [state], active: getActiveAoGridFrame(), sources: [state, decoy] }, () => registerDecoyWithBattleFrame(state, decoy));
+}
+
+function registerDecoyWithBattleFrame(state, decoy) {
   if (!Array.isArray(state.decoys)) state.decoys = [];
   const d = decoy.isDecoy === true && decoy.decoyKind ? clone(decoy) : createDecoy(null, decoy);
   const i = state.decoys.findIndex((x) => x.id === d.id);
@@ -1105,6 +1197,10 @@ function observerSensor(observer, options) {
  * Разоблачение — только при ближнем наземном досмотре или явной верификации (verify / inspect).
  */
 export function evaluateDecoyObservation(decoy, observer = {}, options = {}) {
+  return withBattleFrame({ contexts: [options], active: getActiveAoGridFrame(), sources: [decoy, observer, options] }, () => evaluateDecoyObservationWithBattleFrame(decoy, observer, options));
+}
+
+function evaluateDecoyObservationWithBattleFrame(decoy, observer = {}, options = {}) {
   const dp = worldPos(decoy.position ?? decoy.mgrs);
   let distanceM = null;
   const op = observer?.position ?? observer?.mgrs ?? (observer && (observer.utm || typeof observer.x === "number") ? observer : null);
@@ -1153,6 +1249,10 @@ export function evaluateDecoyObservation(decoy, observer = {}, options = {}) {
 
 /** Осмотреть все макеты состояния одним наблюдателем. options.includeUndetected — вернуть и невидимые. */
 export function observeDecoys(state, observer = {}, options = {}) {
+  return withBattleFrame({ contexts: [options, state], active: getActiveAoGridFrame(), sources: [state, observer, options] }, () => observeDecoysWithBattleFrame(state, observer, options));
+}
+
+function observeDecoysWithBattleFrame(state, observer = {}, options = {}) {
   const out = [];
   for (const d of state.decoys ?? []) {
     if (observer?.side && normalizeSideSafe(observer.side) === d.side && !options.includeFriendly) continue;
@@ -1169,6 +1269,10 @@ export function observeDecoys(state, observer = {}, options = {}) {
 
 /** Явная верификация объекта: возвращает разоблачённый вид, если это макет. */
 export function inspectDecoy(state, decoyId, inspector = {}, options = {}) {
+  return withBattleFrame({ contexts: [options, state], active: getActiveAoGridFrame(), sources: [state, decoyId, inspector, options] }, () => inspectDecoyWithBattleFrame(state, decoyId, inspector, options));
+}
+
+function inspectDecoyWithBattleFrame(state, decoyId, inspector = {}, options = {}) {
   const d = (state.decoys ?? []).find((x) => x.id === String(decoyId));
   if (!d) return { found: false, isDecoy: false };
   const v = evaluateDecoyObservation(d, inspector, { ...options, verify: true });
