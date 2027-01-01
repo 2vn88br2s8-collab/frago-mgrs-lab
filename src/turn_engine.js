@@ -11,6 +11,7 @@
 //   6. tccc       — медицина TCCC (1× за ход), мораль, снабжение, 5 шкал Unit Entity, Победа, AAR
 
 import { createRng } from "./rng.js";
+import { sanitizeHigherHqState } from "./higher_hq_reserves.js";
 import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_terrain_online.js";
 import { serializeBattleWeatherRequest, battleWeatherHour, battleWeatherEnvironment } from "./environment_weather.js";
 import soilTrafficabilityParams from "../data/soil_trafficability_params.json" with { type: "json" };
@@ -7552,6 +7553,7 @@ function compactSideIntel(state) {
 /** Снимок состояния без ссылок на функции — пригоден для сохранения. */
 export function serializeGameState(state) {
   const snap = deepClone(state);
+  sanitizeHigherHqState(snap);
   if (snap && typeof snap === "object") {
     delete snap._battleTerrainEnv;
     if (snap.terrainRequest) {

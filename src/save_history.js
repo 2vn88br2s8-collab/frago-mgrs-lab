@@ -21,6 +21,8 @@ import {
   createAutosaveScheduler,
 } from "./save_compact.js";
 
+import { sanitizeHigherHqState } from "./higher_hq_reserves.js";
+
 export { createAutosaveScheduler };
 
 export const SAVE_HISTORY_SCHEMA_VERSION = "frago-mgrs-save/v1";
@@ -288,7 +290,7 @@ export function createHistoryStore(initialState, meta = {}) {
   const m = isObjectLike(meta) ? meta : {};
   const createdAt = typeof m.createdAt === "string" && m.createdAt ? m.createdAt : nowIso();
   const turn = normalizeTurn(initialState.turn) ?? 0;
-  const state = deepClone(initialState);
+  const state = sanitizeHigherHqState(deepClone(initialState));
   const snap = makeFullSnapshot(turn, state, m.summary ?? "", createdAt);
   const seed = m.seed !== undefined ? m.seed : (initialState.seed !== undefined ? initialState.seed : null);
   const store = {
@@ -340,7 +342,7 @@ export function recordTurnSnapshot(store, state, summary = "") {
     store.snapshots = store.snapshots.filter((s) => s.turn <= cursor);
   }
 
-  const cloned = deepClone(state);
+  const cloned = sanitizeHigherHqState(deepClone(state));
   if (cloned.turn === undefined || cloned.turn === null) cloned.turn = turn;
   const recordedAt = nowIso();
 
@@ -413,10 +415,44 @@ export function rewindToTurn(store, turnNumber, { truncateFuture = false } = {})
     store.snapshots = store.snapshots.filter((s) => s.turn <= turn);
   }
   store.currentTurn = turn;
-  return reconstructStateAt(store, idx);
+  return sanitizeHigherHqState(reconstructStateAt(store, idx));
+}
+
+const HIGHER_HQ_SAVE_MARKERS = /"(?:brigadeEngineerSupport|higherHqTemplateId|higherHqSupport|engineeringSupport|higher_fire_salvo|higher_recon|higher_engineering)"/;
+const higherHqSaveText = (v) => JSON.stringify(v, (k, x) => typeof x === "bigint" ? String(x) : x);
+
+/** Перестраивает историю только тогда, когда в ней остались средства старшего начальника. */
+function cleanHigherHqHistory(store) {
+  const markers = store.snapshots.some((snap) =>
+    HIGHER_HQ_SAVE_MARKERS.test(higherHqSaveText(snap.state ?? snap._materialized ?? snap.delta ?? snap._delta ?? {}) ?? ""));
+  if (!markers) return store;
+  const original = [];
+  let changed = false;
+  for (let i = 0; i < store.snapshots.length; i++) {
+    const st = reconstructStateAt(store, i);
+    const before = higherHqSaveText(st);
+    sanitizeHigherHqState(st);
+    if (before !== higherHqSaveText(st)) changed = true;
+    original.push(st);
+  }
+  if (!changed) return store;
+  let previous = null;
+  const snapshots = store.snapshots.map((snap, i) => {
+    const st = original[i];
+    const next = i === 0
+      ? makeFullSnapshot(snap.turn, st, snap.summary ?? "", snap.recordedAt)
+      : makeDeltaSnapshot(store, snap.turn, st, computeDelta(previous, st), snap.summary ?? "", snap.recordedAt);
+    previous = st;
+    return next;
+  });
+  store.snapshots = snapshots;
+  const last = snapshots.length - 1;
+  tailStateCache.set(store, { idx: last, turn: snapshots[last].turn, state: original[last] });
+  return store;
 }
 
 function buildCompactExportPayload(store) {
+  cleanHigherHqHistory(store);
   const snaps = store.snapshots;
   const outSnaps = new Array(snaps.length);
   const baseSnap = snaps[0];
@@ -605,7 +641,7 @@ export function importSaveJson(jsonText) {
     turn: store.snapshots[store.snapshots.length - 1].turn,
     state: runningState,
   });
-  return store;
+  return cleanHigherHqHistory(store);
 }
 
 function isQuotaError(err) {

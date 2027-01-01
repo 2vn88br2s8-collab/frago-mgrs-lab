@@ -20,7 +20,7 @@ import {
   createReplayController,
   REPLAY_PLAYBACK_SPEEDS,
 } from "../src/battle_replay.js";
-import {
+import { higherHqRefusalReason,
   createHigherHqState,
   commitBattalionReserve,
   requestHigherHqSupport,
@@ -1372,7 +1372,7 @@ export function mountTacticalPanels(deps) {
     const choices = type === "higher_fire_salvo" ? allowed.salvoPresets : allowed.reconPresets;
     const selected = assetId ? choices.find((p) => p.id === assetId) : choices[0];
     if (!selected) {
-      const reasonRu = "Сценарий не выделил это средство старшего начальника";
+      const reasonRu = higherHqRefusalReason(type === "higher_fire_salvo" ? "fire" : "recon", state?.playerSide || hq.side || "zsu", assetId ?? null);
       showFlash(reasonRu);
       return { ok: false, reasonCode: "not_granted", reasonRu };
     }

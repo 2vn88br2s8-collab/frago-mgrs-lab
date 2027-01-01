@@ -6,7 +6,9 @@ import * as C from "../src/engineering_crossings.js";
 import { listCrossings } from "../src/battle_terrain_water.js";
 import { createRng } from "../src/rng.js";
 import data from "../data/sandbox_structures.json" with { type: "json" };
+// requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
 import catalog from "../data/orbat_catalog.json" with { type: "json" };
+import archive from "../data/higher_hq_catalog_archive.json" with { type: "json" };
 
 let passed = 0;
 let failed = 0;
@@ -98,9 +100,44 @@ test("Ранее поддерживавшиеся формы сохраняют 
     brigade_mechanized_bridge_company: "bridge_layer",
     brigade_western_bridge_layer_platoon: "bridge_layer",
   };
-  for (const t of catalog.brigadeEngineerSupport.units) {
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  const archived = archive.entries.filter((e) => e.category === "engineering");
+  assert.deepEqual(archived.map((e) => e.id).sort(), Object.keys(expected).sort());
+  for (const e of archived) {
+    const t = e.preservedTemplate;
+    assert.equal(e.active, false, e.id);
     assert.equal(C.resolveEngineerUnitType(t.root), expected[t.id]);
     assert.equal(C.resolveEngineerUnitType(M.createNode(structuredClone(t.root))), expected[t.id]);
+  }
+
+  // requirement change 2027-01-01 06:23: brigade bridge templates are inactive archived data; only battalion assets are available
+  const setup = Q.createDefaultSandboxSetup();
+  const ids = Object.keys(expected);
+  assert.equal(catalog.brigadeEngineerSupport, undefined);
+  const scenarioSetup = structuredClone(setup);
+  scenarioSetup.higherHqSupport = { zsu: { engineering: ids }, rf: { engineering: ids } };
+  const scenario = Q.buildSandboxScenario(scenarioSetup);
+  const { higherHqSupportWarnings, ...playable } = scenario;
+  assert.equal(higherHqSupportWarnings.length, 6);
+  for (const value of [catalog, Q.listSandboxStructures(), setup, playable, Q.deserializeSandboxSetup(scenarioSetup)]) {
+    for (const id of ids) assert.equal(JSON.stringify(value).includes(id), false, id);
+  }
+  for (const side of ["zsu", "rf"]) {
+    const engineers = scenario.units.filter((u) => u.side === side && u.structureRole === "engineer");
+    assert.ok(engineers.length > 0, side);
+    for (const unit of engineers) {
+      assert.equal(C.resolveEngineerUnitType(unit), "engineer");
+      assert.deepEqual(C.getBridgeParkStock(unit), { fordKit: 1, assaultBoats: 4 });
+      for (const spec of [
+        boats,
+        { type: "ford_prep", position, widthM: 20, currentMps: 0.5, bankSlopeDeg: 10, depthM: 0.8 },
+      ]) {
+        const local = { ...structuredClone(unit) };
+        const localState = { turn: 1, units: [local] };
+        const result = C.startCrossingBuild(localState, local.id, spec);
+        assert.equal(result.ok, true, side + " " + spec.type + ": " + (result.reasonRu || result.reason || ""));
+      }
+    }
   }
 });
 

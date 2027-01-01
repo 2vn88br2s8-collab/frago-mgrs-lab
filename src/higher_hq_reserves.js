@@ -58,60 +58,51 @@ export const HIGHER_HQ_REQUEST_TYPES = Object.freeze({
 
 export const HIGHER_HQ_REQUEST_TYPE_LIST = Object.freeze(Object.keys(HIGHER_HQ_REQUEST_TYPES));
 
-export const HIGHER_FIRE_SALVO_PRESETS = Object.freeze({
-  brigade_155_battery: Object.freeze({
-    id: "brigade_155_battery",
-    labelRu: "Бригадная гаубичная батарея (155/152 мм)",
-    roundsPerSalvo: 18,
-    radiusM: 160,
-    cepM: 32,
-    suppressionPower: 55,
-    leadTimeTurns: 2,
-  }),
-  brigade_mlrs_section: Object.freeze({
-    id: "brigade_mlrs_section",
-    labelRu: "Реактивный взвод РСЗО бригады",
-    roundsPerSalvo: 40,
-    radiusM: 280,
-    cepM: 58,
-    suppressionPower: 78,
-    leadTimeTurns: 2,
-  }),
-});
+const HQ_STRUCTURE = ORBAT_CATALOG.higherHqSupport ?? { categories: {} };
+const HQ_REFUSAL = HQ_STRUCTURE.refusalReasonsRu ?? {};
 
-export const HIGHER_RECON_ASSET_PRESETS = Object.freeze({
-  brigade_uav: Object.freeze({
-    id: "brigade_uav",
-    labelRu: "Бригадный тактический БпЛА разведки",
-    radiusM: 1500,
-    baseDetectProb: 0.78,
-    identifyProb: 0.6,
-    leadTimeTurns: 1,
-    durationTurns: 2,
-  }),
-  brigade_rtr: Object.freeze({
-    id: "brigade_rtr",
-    labelRu: "Комплекс РТР старшего начальника",
-    radiusM: 2500,
-    baseDetectProb: 0.68,
-    identifyProb: 0.4,
-    leadTimeTurns: 1,
-    durationTurns: 2,
-  }),
-  brigade_kbr: Object.freeze({
-    id: "brigade_kbr",
-    labelRu: "РЛС КБР старшего начальника",
-    radiusM: 3000,
-    baseDetectProb: 0.72,
-    identifyProb: 0.55,
-    leadTimeTurns: 1,
-    durationTurns: 2,
-  }),
-});
+function hqStructureUnits(category) {
+  // Доступны только средства штата выбранного батальона; выделения старшего начальника отключены.
+  return [];
+}
 
+function hqSupportPresets(category) {
+  return Object.freeze(Object.fromEntries(hqStructureUnits(category).map((u) => [u.id, Object.freeze({
+    ...(u.support ?? {}),
+    id: u.id,
+    labelRu: u.labelRu ?? u.name,
+    allowedSides: u.allowedSides,
+  })])));
+}
+
+export const HIGHER_FIRE_SALVO_PRESETS = hqSupportPresets("fire");
+export const HIGHER_RECON_ASSET_PRESETS = hqSupportPresets("recon");
 export const HIGHER_ENGINEERING_ASSET_PRESETS = Object.freeze(Object.fromEntries(
-  (ORBAT_CATALOG.brigadeEngineerSupport?.units ?? []).map((u) => [u.id, u]),
+  hqStructureUnits("engineering").map((u) => [u.id, u]),
 ));
+
+function hqPresetsForSide(category, side) {
+  const presets = category === "fire" ? HIGHER_FIRE_SALVO_PRESETS
+    : category === "recon" ? HIGHER_RECON_ASSET_PRESETS
+    : category === "engineering" ? HIGHER_ENGINEERING_ASSET_PRESETS : {};
+  return Object.fromEntries(Object.entries(presets).filter(([, item]) =>
+    Array.isArray(item.allowedSides) && item.allowedSides.includes(side)));
+}
+
+/** Средство запроса: только выделенное сценарием и присутствующее в штате. */
+export function resolveGrantedHigherHqAsset(state, side, category, assetId) {
+  const choices = resolveHigherHqGrants(state, side)[category] ?? [];
+  const asset = assetId != null ? choices.find((x) => x.id === assetId) : choices[0];
+  if (asset) return { ok: true, asset };
+  const structural = hqPresetsForSide(category, grantSide(side));
+  const outside = assetId == null || !Object.prototype.hasOwnProperty.call(structural, String(assetId));
+  return { ok: false, reasonCode: outside ? "not_in_structure" : "not_granted", reasonRu: higherHqRefusalReason(category, side, assetId ?? null) };
+}
+
+/** Текст отказа; хранится в каталоге ОШС. */
+export function higherHqRefusalReason(category, side, assetId = null) {
+  return HQ_REFUSAL[category] ?? HQ_REFUSAL.notInStructure;
+}
 
 function grantSide(side) {
   const s = String(side ?? "").trim().toLowerCase();
@@ -135,8 +126,7 @@ function chooseGranted(value, presets) {
   return Object.values(presets).filter((item) => ids.has(item.id));
 }
 
-/** Каждая категория выделяет только перечисленные в ней идентификаторы. */
-export function resolveHigherHqGrants(state, side) {
+function findHqGrant(state, side) {
   const s = grantSide(side);
   const grants = [
     state?.higherHqSupport,
@@ -147,26 +137,73 @@ export function resolveHigherHqGrants(state, side) {
     state?.higherHqState?.higherHqSupport,
     state?.higherHqState?.granted === true ? state.higherHqState : null,
   ];
-  const result = { fire: [], recon: [], engineering: [] };
-  let g = null;
   for (const raw of grants) {
-    g = grantForSide(raw, s);
-    if (g) break;
+    const g = grantForSide(raw, s);
+    if (g) return g;
   }
-  if (!g) return result;
-  result.fire = chooseGranted(g.fire ?? g.fireAssets ?? g.salvoAssets ?? [], HIGHER_FIRE_SALVO_PRESETS);
-  result.recon = chooseGranted(g.recon ?? g.reconAssets ?? [], HIGHER_RECON_ASSET_PRESETS);
-  const engineering = {};
-  for (const [id, item] of Object.entries(HIGHER_ENGINEERING_ASSET_PRESETS)) {
-    if (!Array.isArray(item.allowedSides) || item.allowedSides.includes(s)) engineering[id] = item;
+  return null;
+}
+
+function grantCategoryValues(g) {
+  const common = g.assets ?? g.assetIds;
+  return {
+    fire: g.fire ?? g.fireAssets ?? g.salvoAssets ?? common ?? [],
+    recon: g.recon ?? g.reconAssets ?? common ?? [],
+    engineering: g.engineering ?? common ?? [],
+  };
+}
+
+function grantId(x) {
+  return x && typeof x === "object" ? (x.id ?? x.assetId ?? x.templateId ?? null) : x;
+}
+
+/** Отказы по выделенным сценарием средствам, которых нет в штате старшего начальника. */
+export function listHigherHqGrantRefusals(state, side) {
+  const s = grantSide(side);
+  const g = findHqGrant(state, s);
+  if (!g) return [];
+  const refusals = [];
+  for (const [category, value] of Object.entries(grantCategoryValues(g))) {
+    if (value === false || value == null || (Array.isArray(value) && value.length === 0)) continue;
+    const available = hqPresetsForSide(category, s);
+    if (!Object.keys(available).length) {
+      refusals.push({ side: s, category, assetId: null, reasonCode: "not_in_structure", reasonRu: HQ_REFUSAL[category] });
+      continue;
+    }
+    if (!Array.isArray(value)) {
+      // Общий старый список уже проверен в каждой категории.
+      refusals.push({ side: s, category, assetId: null, reasonCode: "not_in_structure", reasonRu: HQ_REFUSAL.notInStructure });
+      continue;
+    }
+    const common = g.assets ?? g.assetIds;
+    if (value === common) continue;
+    for (const raw of value) {
+      const id = grantId(raw);
+      if (typeof id !== "string" || !Object.prototype.hasOwnProperty.call(available, id)) {
+        refusals.push({ side: s, category, assetId: typeof id === "string" ? id : null, reasonCode: "not_in_structure", reasonRu: HQ_REFUSAL.notInStructure });
+      }
+    }
   }
-  result.engineering = chooseGranted(g.engineering ?? [], engineering);
-  // Старый явный общий список: только перечисленные идентификаторы, по соответствующей категории.
   const common = g.assets ?? g.assetIds;
   if (Array.isArray(common)) {
-    if (g.fire === undefined && g.fireAssets === undefined && g.salvoAssets === undefined) result.fire = chooseGranted(common, HIGHER_FIRE_SALVO_PRESETS);
-    if (g.recon === undefined && g.reconAssets === undefined) result.recon = chooseGranted(common, HIGHER_RECON_ASSET_PRESETS);
-    if (g.engineering === undefined) result.engineering = chooseGranted(common, engineering);
+    for (const raw of common) {
+      const id = grantId(raw);
+      const found = ["fire", "recon", "engineering"].some((c) => typeof id === "string" && Object.prototype.hasOwnProperty.call(hqPresetsForSide(c, s), id));
+      if (!found) refusals.push({ side: s, category: null, assetId: typeof id === "string" ? id : null, reasonCode: "not_in_structure", reasonRu: HQ_REFUSAL.notInStructure });
+    }
+  }
+  return refusals;
+}
+
+/** Каждая категория выделяет только перечисленные в ней идентификаторы из штата. */
+export function resolveHigherHqGrants(state, side) {
+  const s = grantSide(side);
+  const result = { fire: [], recon: [], engineering: [] };
+  const g = findHqGrant(state, s);
+  if (!g) return result;
+  const values = grantCategoryValues(g);
+  for (const category of Object.keys(result)) {
+    result[category] = chooseGranted(values[category], hqPresetsForSide(category, s));
   }
   return result;
 }
@@ -196,7 +233,7 @@ export function getHigherHqEngineeringTemplate(state, assetId, side = state?.sid
     return {
       ok: false,
       reasonCode: "not_granted",
-      reasonRu: "Сценарий не выделил это инженерное средство старшего начальника",
+      reasonRu: higherHqRefusalReason("engineering", side, assetId),
     };
   }
   return { ok: true, template: clone(item) };
@@ -636,14 +673,17 @@ function requestHigherHqSupportWithBattleFrame(state, req = {}) {
   const turn = Number.isFinite(req.turn) ? Math.floor(req.turn) : state.turn;
   const type = String(req.type ?? "").trim();
 
-  if (state.higherHqSupport !== undefined && (type === "higher_fire_salvo" || type === "higher_recon")) {
+  if (type === "higher_fire_salvo" || type === "higher_recon" || type === "engineering" || type === "higher_engineering") {
+    const category = type === "higher_fire_salvo" ? "fire" : type === "higher_recon" ? "recon" : "engineering";
     const granted = resolveHigherHqGrants(state, state.side);
-    const choices = type === "higher_fire_salvo" ? granted.fire : granted.recon;
+    const choices = granted[category];
     const selected = req.assetId != null ? choices.find((x) => x.id === req.assetId) : choices[0];
     if (!selected) {
-      const reasonRu = "Сценарий не выделил это средство старшего начальника";
-      appendLog(state.logRu, turn, "hq_request_denied", type, "Ход " + turn + ": Отказ (" + reasonRu + ").");
-      return { ok: false, reasonCode: "not_granted", reasonRu };
+      const structural = hqPresetsForSide(category, grantSide(state.side));
+      const outside = !Object.keys(structural).length || (req.assetId != null && !Object.prototype.hasOwnProperty.call(structural, String(req.assetId)));
+      const reasonRu = higherHqRefusalReason(category, state.side, req.assetId ?? null);
+      appendLog(state.logRu, turn, "hq_request_denied", type, "Ход " + turn + ": " + reasonRu);
+      return { ok: false, reasonCode: outside ? "not_in_structure" : "not_granted", reasonRu };
     }
     req = { ...req, assetId: selected.id };
   }
@@ -758,13 +798,13 @@ function requestHigherHqSupportWithBattleFrame(state, req = {}) {
   let radiusM;
 
   if (type === "higher_fire_salvo") {
-    asset = HIGHER_FIRE_SALVO_PRESETS[req.assetId] || HIGHER_FIRE_SALVO_PRESETS.brigade_155_battery;
+    asset = hqPresetsForSide("fire", grantSide(state.side))[req.assetId];
     leadTimeTurns = Math.max(0, Math.floor(req.leadTimeTurns ?? hq.defaultFireLeadTimeTurns ?? asset.leadTimeTurns));
     durationTurns = 1;
     radiusM = Number.isFinite(req.radiusM) && req.radiusM > 0 ? Number(req.radiusM) : asset.radiusM;
     hq.salvosRemaining -= 1;
   } else {
-    asset = HIGHER_RECON_ASSET_PRESETS[req.assetId] || HIGHER_RECON_ASSET_PRESETS.brigade_uav;
+    asset = hqPresetsForSide("recon", grantSide(state.side))[req.assetId];
     leadTimeTurns = Math.max(0, Math.floor(req.leadTimeTurns ?? hq.defaultReconLeadTimeTurns ?? asset.leadTimeTurns));
     durationTurns = Math.max(1, Math.floor(req.durationTurns ?? hq.defaultReconDurationTurns ?? asset.durationTurns));
     radiusM = Number.isFinite(req.radiusM) && req.radiusM > 0 ? Number(req.radiusM) : asset.radiusM;
@@ -827,7 +867,7 @@ function resolveEnemyPosition(unit, frame) {
 }
 
 function executeFireSalvo(state, req, turn, enemyUnits, rng) {
-  const preset = HIGHER_FIRE_SALVO_PRESETS[req.assetId] || HIGHER_FIRE_SALVO_PRESETS.brigade_155_battery;
+  const preset = hqPresetsForSide("fire", grantSide(state.side))[req.assetId];
   const scatterAngle = rng.nextFloat(0, Math.PI * 2);
   const scatterDistM = r1(rng.nextFloat(0, preset.cepM));
   const impactCenter = normalizePoint(
@@ -918,7 +958,7 @@ function executeFireSalvo(state, req, turn, enemyUnits, rng) {
 }
 
 function executeReconStep(state, req, turn, enemyUnits, rng, env = {}) {
-  const preset = HIGHER_RECON_ASSET_PRESETS[req.assetId] || HIGHER_RECON_ASSET_PRESETS.brigade_uav;
+  const preset = hqPresetsForSide("recon", grantSide(state.side))[req.assetId];
   const weatherMod = Number.isFinite(env.visibilityMult) ? clamp(env.visibilityMult, 0.25, 1.1) : 1.0;
   const detectedContacts = [];
 
@@ -1055,6 +1095,16 @@ function stepHigherHqTurnWithBattleFrame(state, context = {}) {
       continue;
     }
 
+    if (req.status === HIGHER_HQ_REQUEST_STATUSES.APPROVED || req.status === HIGHER_HQ_REQUEST_STATUSES.EXECUTING) {
+      const category = req.type === "higher_fire_salvo" ? "fire" : req.type === "higher_recon" ? "recon" : req.type === "engineering" || req.type === "higher_engineering" ? "engineering" : null;
+      if (category && !Object.prototype.hasOwnProperty.call(hqPresetsForSide(category, grantSide(state.side)), String(req.assetId))) {
+        req.status = HIGHER_HQ_REQUEST_STATUSES.DENIED;
+        req.reasonCode = "not_in_structure";
+        req.reasonRu = higherHqRefusalReason(category, state.side, req.assetId ?? null);
+        continue;
+      }
+    }
+
     if (req.status === HIGHER_HQ_REQUEST_STATUSES.APPROVED) {
       req.leadRemainingTurns = Math.max(0, req.leadRemainingTurns - 1);
       if (req.leadRemainingTurns <= 0) {
@@ -1098,11 +1148,137 @@ function stepHigherHqTurnWithBattleFrame(state, context = {}) {
 // 3. Сериализация и восстановление состояния
 // ---------------------------------------------------------------------------
 
+function isHigherHqUnit(u) {
+  return Boolean(u && typeof u === "object" && (u.brigadeEngineerSupport === true || u.higherHqTemplateId != null));
+}
+
+function emptyHqGrant() {
+  return { zsu: { fire: [], recon: [], engineering: [] }, rf: { fire: [], recon: [], engineering: [] } };
+}
+
+/** Удаляет средства старшего начальника и отклоняет незавершённые запросы к нему. */
+export function sanitizeHigherHqState(state) {
+  if (!state || typeof state !== "object") return state;
+  const reason = HQ_REFUSAL.notInStructure;
+  const clearGrant = (o) => {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return;
+    if (o.higherHqSupport !== undefined) {
+      const current = o.higherHqSupport;
+      const alreadyEmpty = current && typeof current === "object" && !Array.isArray(current) &&
+        Object.values(current).every((g) => g && typeof g === "object" && !Array.isArray(g) &&
+          Object.entries(g).every(([k, v]) => ["fire", "recon", "engineering"].includes(k) && Array.isArray(v) && v.length === 0));
+      if (!alreadyEmpty) o.higherHqSupport = emptyHqGrant();
+    }
+    if (o.engineeringSupport !== undefined && (!Array.isArray(o.engineeringSupport) || o.engineeringSupport.length)) {
+      o.engineeringSupport = [];
+    }
+  };
+  const containers = [state, state.scenario, state.setup, state.sandboxSetup, state.higherHqState];
+  for (const owner of [state, state.scenario]) {
+    if (!owner || typeof owner !== "object") continue;
+    for (const key of ["sideTasks", "sideProfiles"]) {
+      if (owner[key] && typeof owner[key] === "object") containers.push(...Object.values(owner[key]));
+    }
+  }
+  for (const o of containers) clearGrant(o);
+
+  for (const owner of [state, state.higherHqState]) {
+    if (!owner || typeof owner !== "object") continue;
+    const hq = owner.higherHq;
+    if (!hq || typeof hq !== "object") continue;
+    if (owner.granted === true) owner.granted = false;
+    if (Array.isArray(hq.assets) && hq.assets.length) hq.assets = [];
+    if (Array.isArray(hq.units) && hq.units.length) hq.units = [];
+    for (const req of Array.isArray(hq.requests) ? hq.requests : []) {
+      if (!req || req.status === HIGHER_HQ_REQUEST_STATUSES.COMPLETED || req.status === HIGHER_HQ_REQUEST_STATUSES.DENIED) continue;
+      const category = req.type === "higher_fire_salvo" ? "fire" : req.type === "higher_recon" ? "recon" : "engineering";
+      req.status = HIGHER_HQ_REQUEST_STATUSES.DENIED;
+      req.reasonCode = "not_in_structure";
+      req.reasonRu = higherHqRefusalReason(category, owner.side, req.assetId ?? null) ?? reason;
+    }
+  }
+
+  const removed = new Set();
+  for (const key of ["units", "initialUnits", "initialUnitsSnapshot", "committedUnits"]) {
+    if (!Array.isArray(state[key])) continue;
+    for (const u of state[key]) if (isHigherHqUnit(u)) removed.add(u.id);
+  }
+  for (const f of Object.values(state.forces && typeof state.forces === "object" ? state.forces : {})) {
+    if (Array.isArray(f?.units)) for (const u of f.units) if (isHigherHqUnit(u)) removed.add(u.id);
+  }
+  if (!removed.size) return state;
+
+  for (const key of ["units", "initialUnits", "initialUnitsSnapshot", "committedUnits"]) {
+    if (Array.isArray(state[key])) state[key] = state[key].filter((u) => !isHigherHqUnit(u));
+  }
+  for (const f of Object.values(state.forces && typeof state.forces === "object" ? state.forces : {})) {
+    if (Array.isArray(f?.units) && f.units.some(isHigherHqUnit)) {
+      f.units = f.units.filter((u) => !isHigherHqUnit(u));
+      if (Number.isFinite(f.personnel)) f.personnel = f.units.reduce((n, u) => n + (Number(u?.personnelCount) || 0), 0);
+    }
+  }
+  const deployment = state.deployment?.sides;
+  if (deployment && typeof deployment === "object") {
+    for (const d of Object.values(deployment)) {
+      if (d?.echelonByUnit && typeof d.echelonByUnit === "object") {
+        for (const id of removed) delete d.echelonByUnit[id];
+      }
+    }
+  }
+  const dropOrder = (o) => {
+    if (!o || typeof o !== "object") return false;
+    const pl = o.order ?? o.payload ?? o;
+    return removed.has(o.unitId) || removed.has(o.sourceUnitId) || removed.has(o.engineerUnitId) ||
+      removed.has(pl?.unitId) || removed.has(pl?.sourceUnitId) || removed.has(pl?.engineerUnitId) ||
+      removed.has(o.batteryId) || removed.has(pl?.batteryId);
+  };
+  const batteryIds = new Set();
+  for (const list of [state.batteries, state.sandboxBatteries, state.fireSupport?.batteries]) {
+    if (Array.isArray(list)) for (const b of list) {
+      if (b && (removed.has(b.sourceUnitId) || removed.has(b.unitId))) batteryIds.add(b.id);
+    }
+  }
+  const dropBattery = (list) => Array.isArray(list)
+    ? list.filter((b) => !b || !(removed.has(b.sourceUnitId) || removed.has(b.unitId))) : list;
+  if (Array.isArray(state.batteries)) state.batteries = dropBattery(state.batteries);
+  if (Array.isArray(state.sandboxBatteries)) state.sandboxBatteries = dropBattery(state.sandboxBatteries);
+  if (Array.isArray(state.fireSupport?.batteries)) state.fireSupport.batteries = dropBattery(state.fireSupport.batteries);
+
+  const missions = state.fireSupport?.missions;
+  if (Array.isArray(missions)) {
+    for (const m of missions) {
+      if (!m || !(batteryIds.has(m.batteryId) || dropOrder(m))) continue;
+      if (["completed", "denied", "cancelled", "canceled"].includes(m.status)) continue;
+      m.status = "denied";
+      m.reasonCode = "not_in_structure";
+      m.reasonRu = reason;
+    }
+  }
+  const cancel = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const o of list) {
+      if (!dropOrder(o)) continue;
+      if (["completed", "done", "denied", "cancelled", "canceled", "failed"].includes(o.status)) continue;
+      o.status = "denied";
+      o.reasonCode = "not_in_structure";
+      o.reasonRu = reason;
+    }
+  };
+  cancel(state.orderQueue?.orders);
+  cancel(Array.isArray(state.orderQueue) ? state.orderQueue : null);
+  cancel(state.engineering?.orders);
+  cancel(state.engineering?.tasks);
+  if (removed.has(state.selectedUnitId)) state.selectedUnitId = null;
+  return state;
+}
+
 export function serializeHigherHqState(state) {
   if (!state || state.schema !== HIGHER_HQ_SCHEMA) {
     throw new TypeError("serializeHigherHqState: некорректный объект состояния");
   }
-  return JSON.stringify(state);
+  const snap = clone(state);
+  sanitizeHigherHqState(snap);
+  return JSON.stringify(snap);
 }
 
 export function deserializeHigherHqState(json) {
@@ -1119,5 +1295,6 @@ export function deserializeHigherHqState(json) {
   if (!parsed.rngState || typeof parsed.rngState.state !== "number") {
     throw new TypeError("deserializeHigherHqState: отсутствует rngState");
   }
-  return parsed;
+  // Сохранения оставляют только средства штата выбранного батальона.
+  return sanitizeHigherHqState(parsed);
 }
