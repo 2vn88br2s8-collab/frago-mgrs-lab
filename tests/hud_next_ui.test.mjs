@@ -9,6 +9,7 @@ const routePicker = read("../ui/route_picker_ui.js");
 const checks = [
   ["eight workspaces", ["overview", "force", "intel", "command", "comms", "logistics", "analytics", "settings"].every((id) => hud.includes(`["${id}",`))],
   ["side-scoped intelligence", hud.includes("app.getIntelView?.(playerSide())") && !hud.includes("state().actualUnits")],
+  ["COMMS reads live network and unit communication state", hud.includes("const network = s.commsNetwork || {}") && hud.includes("u.comms?.status") && hud.includes("u.comms?.jammed")],
   ["selected-unit summaries exclude non-controllable state", hud.includes("return unit && app.isPlayerControllable?.(unit) ? unit : null;")],
   ["controllability-filtered force list", hud.includes("app.isPlayerControllable?.(u)")],
   ["native fire target-selection flow", hud.includes('case "open-fire"') && hud.includes("app.beginFireTargetSelection?.(u.id)") && app.includes("beginFireTargetSelection,")],
