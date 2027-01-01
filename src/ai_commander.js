@@ -597,7 +597,7 @@ function collectObjectives(state, options) {
     add(state.scenario.keyTerrain);
   }
   // Публичная геометрия сценария: если цели не заданы явно, берём ключевую местность
-  // профиля Гостомеля (или цели доктрины по умолчанию) из src/victory.js.
+  // профиля района операции по умолчанию (или цели доктрины по умолчанию) из src/victory.js.
   const poligon = state?.mode === "poligon" || Boolean(state?.sideTasks) || Boolean(state?.sandboxSetup);
   if (!cands.length && !poligon && options?.useDefaultObjectives !== false) {
     try {

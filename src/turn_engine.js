@@ -15,7 +15,7 @@ import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_
 import { serializeBattleWeatherRequest, battleWeatherHour, battleWeatherEnvironment } from "./environment_weather.js";
 import soilTrafficabilityParams from "../data/soil_trafficability_params.json" with { type: "json" };
 import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
-import { describePosition, distanceMeters, offsetMeters, toUtm, azimuthDeg } from "./mgrs.js";
+import { describePosition, distanceMeters, offsetMeters, toUtm, azimuthDeg, resolveHemisphere } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
   planManeuverRoute,
@@ -136,7 +136,18 @@ import {
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
-import { generateLogisticsRequests, isPlayerControlledSide } from "./logistics_task_queue.js";
+import { generateLogisticsRequests, isPlayerControlledSide, stepLogisticsRequestsTurn } from "./logistics_task_queue.js";
+import {
+  validateCrossingBuild,
+  startCrossingBuild,
+  startCrossingDismantle,
+  stepCrossingsTurn,
+  enqueueUnitAtCrossing,
+  getCrossingQueueEstimate,
+  applyIndirectFireToCrossings,
+  resolveEngineerUnitType,
+  resolveCrossingPoint,
+} from "./engineering_crossings.js";
 import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, consumePendingEvacLog, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
@@ -396,7 +407,7 @@ function posOf(p, frame = null) {
 
 function utmOf(p, frame = null) {
   const u = toUtmInFrame(p, frame);
-  return { e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: u.hemisphere ?? "N" };
+  return { e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: resolveHemisphere(u) };
 }
 
 function fromUtm(e, n, zone, hemisphere) {
@@ -1758,7 +1769,7 @@ export function casevacTerrain(state) {
     frame = statusAoFrame(state, ref);
   }
   if (!frame || !Number.isInteger(frame.zone)) return t;
-  const hemisphere = frame.hemisphere ?? "N";
+  const hemisphere = resolveHemisphere(frame);
   const centralLon = (frame.zone - 1) * 6 - 180 + 3;
   const sameHemisphereLat = hemisphere === "S"
     ? (typeof ref?.lat === "number" && ref.lat < 0 ? ref.lat : -1)
@@ -1771,7 +1782,7 @@ export function casevacTerrain(state) {
   for (const c of candidates) {
     if (!c) continue;
     const u = toUtm({ lat: c.lat, lon: c.lon });
-    if (u.zone !== frame.zone || (u.hemisphere ?? "N") !== hemisphere) continue;
+    if (u.zone !== frame.zone || resolveHemisphere(u) !== hemisphere) continue;
     t.georef = {
       origin: { lat: c.lat, lon: c.lon },
       originLocal: { x: u.eastingM, y: u.northingM },
@@ -2580,7 +2591,7 @@ function makeUnitRouteObject(state, unit, wps, mr, modeOverride = null, marchCon
 const CHAIN_FORBIDDEN_ORDER_RE = /deploy|teleport|reposition|placement|spawn|warp|расстанов|телепорт|перестанов/i;
 const CHAIN_TACTICAL_ORDER_TYPES = Object.freeze(new Set([
   "move", "fire", "dig_in", "defend", "ambush", "hold", "recon", "withdraw",
-  "attack", "observe", "smoke", "fire_support", "engineering",
+  "attack", "observe", "smoke", "fire_support", "engineering", "crossing",
   ...TACTICAL_ACTIONS,
 ]));
 
@@ -2762,7 +2773,7 @@ export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
   if (payload.fireIntensity !== undefined) cleanPayload.fireIntensity = payload.fireIntensity;
   if (payload.digIn !== undefined) cleanPayload.digIn = Boolean(payload.digIn);
   if (payload.engineering !== undefined) cleanPayload.engineering = deepClone(payload.engineering);
-  for (const k of ["target", "batteryId", "ammoType", "fireMode", "task", "taiId", "zoneId", "sector", "minefieldId", "clearance", "salvos", "roundsPerSalvo", "delayTurns"]) {
+  for (const k of ["target", "batteryId", "ammoType", "fireMode", "task", "taiId", "zoneId", "sector", "minefieldId", "clearance", "salvos", "roundsPerSalvo", "delayTurns", "action", "crossing", "crossingType", "crossingId", "position", "polyline", "widthM", "waterSegmentId", "waterSegment", "currentMps", "bankSlopeDeg", "depthM", "labelRu"]) {
     if (payload[k] !== undefined) cleanPayload[k] = deepClone(payload[k]);
   }
   if (payload.dangerCloseApproved === true) {
@@ -4065,6 +4076,388 @@ function nearestDetectedEnemy(state, unit) {
   return best;
 }
 
+
+// ------------------------------------------------------------------ Переправы (src/engineering_crossings.js)
+
+const CROSSING_ORDER_TYPE = "crossing";
+const CROSSING_APPROACH_M = 40;
+
+function crossingList(state) {
+  const list = state?.engineering?.crossings;
+  return Array.isArray(list) ? list.filter(Boolean) : [];
+}
+
+function crossingAnchorLatLon(crossing, state) {
+  const p = crossing?.position ?? (Array.isArray(crossing?.polyline) && crossing.polyline.length ? crossing.polyline[Math.floor(crossing.polyline.length / 2)] : null);
+  if (!p) return null;
+  const d = posOf(p);
+  if (d) return d;
+  try {
+    const r = resolveCrossingPoint(p, state);
+    if (r && typeof r.lat === "number") return r;
+    if (r && Number.isInteger(r.zone)) {
+      const ll = describePosition({ zone: r.zone, hemisphere: r.hemisphere, eastingM: r.eastingM, northingM: r.northingM });
+      return { lat: ll.lat, lon: ll.lon };
+    }
+  } catch { /* нет координат */ }
+  return null;
+}
+
+function routePointsOf(unit) {
+  const mr = unit?.route?.maneuverRoute;
+  const pts = Array.isArray(mr?.points) ? mr.points : (Array.isArray(unit?.route?.points) ? unit.route.points : []);
+  return pts;
+}
+
+function pointNearCrossing(point, anchor, radiusM) {
+  if (!point || !anchor) return false;
+  try { return distanceMeters(point, anchor) <= radiusM; } catch { return false; }
+}
+
+function distPointToSegmentM(p, a, b) {
+  const pa = posOf(p), aa = posOf(a), bb = posOf(b);
+  if (!pa || !aa || !bb) return Infinity;
+  const lat0 = pa.lat * Math.PI / 180;
+  const mx = 111320 * Math.cos(lat0);
+  const my = 110540;
+  const ax = (aa.lon - pa.lon) * mx, ay = (aa.lat - pa.lat) * my;
+  const bx = (bb.lon - pa.lon) * mx, by = (bb.lat - pa.lat) * my;
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+  return Math.hypot(ax + t * dx, ay + t * dy);
+}
+
+function routeUsesCrossing(unit, crossing, state) {
+  const anchor = crossingAnchorLatLon(crossing, state);
+  if (!anchor) return false;
+  const radius = Math.max(CROSSING_APPROACH_M, (crossing.widthM ?? 20) * 0.75);
+  const used = unit?.route?.maneuverRoute?.usedCrossings;
+  if (Array.isArray(used) && used.some((c) => c && c.id === crossing.id)) return true;
+  const pts = [unit?.position, ...routePointsOf(unit)].filter(Boolean);
+  if (pts.some((p) => pointNearCrossing(p, anchor, radius))) return true;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    if (distPointToSegmentM(anchor, pts[i], pts[i + 1]) <= radius) return true;
+  }
+  return false;
+}
+
+function crossingReachM(state, unit) {
+  const mr = unit?.route?.maneuverRoute;
+  const speed = Number(mr?.effectiveSpeedMps) || (mr?.etaSec > 0 ? mr.distanceM / mr.etaSec : 0);
+  const minutes = Number(state?.turnDurationMin) || 10;
+  const travel = speed > 0 ? speed * minutes * 60 : 400;
+  return Math.max(CROSSING_APPROACH_M, travel);
+}
+
+function unitReachesCrossingThisTurn(state, unit, crossing) {
+  const anchor = crossingAnchorLatLon(crossing, state);
+  if (!anchor || !unit?.position) return false;
+  const radius = Math.max(CROSSING_APPROACH_M, (crossing.widthM ?? 20) * 0.75);
+  if (pointNearCrossing(unit.position, anchor, radius)) return true;
+  let dist;
+  try { dist = distanceMeters(unit.position, anchor); } catch { return false; }
+  if (dist > crossingReachM(state, unit) + radius) return false;
+  const pts = [unit.position, ...routePointsOf(unit)].filter(Boolean);
+  for (let i = 0; i + 1 < pts.length; i++) {
+    if (distPointToSegmentM(anchor, pts[i], pts[i + 1]) <= radius) return true;
+  }
+  return false;
+}
+
+function crossingMoverClass(unit) {
+  const cls = moverClass(unit);
+  if (cls === "infantry") return "foot";
+  return cls;
+}
+
+function holdUnitAtCrossing(state, unit, crossing, sink) {
+  const est = getCrossingQueueEstimate(state, crossing.id, unit.id);
+  unit.crossingTransit = { crossingId: crossing.id, phase: "waiting", queuedTurn: state.turn };
+  addLog(state, "movement", {
+    unitId: unit.id,
+    side: unit.side,
+    category: "переправа",
+    text: (unit.name ?? unit.id) + ": ожидание переправы «" + (crossing.labelRu ?? crossing.id) + "»"
+      + (est?.ok ? ", очередь " + est.positionInQueue + ", ожидание около " + Math.round(est.estimatedWaitS) + " с" : ""),
+    details: { crossingId: crossing.id, estimate: est?.ok ? est : null },
+  }, sink);
+}
+
+function releaseCrossingWaits(state, stepResult) {
+  for (const q of stepResult?.queueAdvanced || []) {
+    for (const id of q.crossedUnitIds || []) {
+      const u = findUnit(state, id);
+      if (!u) continue;
+      u.crossingTransit = { crossingId: q.crossingId, phase: "released", queuedTurn: u.crossingTransit?.queuedTurn ?? state.turn, fromPos: u.position ? { lat: u.position.lat, lon: u.position.lon } : null };
+    }
+  }
+}
+
+function syncUnitsOnCrossings(state) {
+  for (const c of crossingList(state)) {
+    if (c.status !== "ready") {
+      if (Array.isArray(c.unitsOnCrossing) && c.unitsOnCrossing.length) c.unitsOnCrossing = [];
+      continue;
+    }
+    const anchor = crossingAnchorLatLon(c, state);
+    const radius = Math.max(15, (c.widthM ?? 20) * 0.5);
+    for (const u of state.units || []) {
+      const t = u?.crossingTransit;
+      if (!t || t.crossingId !== c.id || (t.phase !== "on" && t.phase !== "released" && t.phase !== "crossed")) continue;
+      const near = anchor && u.position && pointNearCrossing(u.position, anchor, radius);
+      let movedM = 0;
+      try { if (t.fromPos && u.position) movedM = distanceMeters(t.fromPos, u.position); } catch { movedM = 0; }
+      const traversed = (t.phase === "released" || t.phase === "on") && movedM > 1 && t.fromPos && u.position && anchor
+        && distPointToSegmentM(anchor, t.fromPos, u.position) <= Math.max(CROSSING_APPROACH_M, (c.widthM ?? 20) * 0.75);
+      if (near) u.crossingTransit = { ...t, phase: "on" };
+      else if (traversed) u.crossingTransit = { ...t, phase: "crossed", crossedTurn: state.turn };
+      else if (t.phase === "crossed" && t.crossedTurn !== state.turn) u.crossingTransit = null;
+      else if (!u.route || t.phase === "on") u.crossingTransit = null;
+    }
+    const ids = [];
+    for (const u of state.units || []) {
+      if (!u || !unitAlive(u)) continue;
+      const on = u.crossingTransit && u.crossingTransit.crossingId === c.id && (u.crossingTransit.phase === "on" || (u.crossingTransit.phase === "crossed" && u.crossingTransit.crossedTurn === state.turn));
+      const released = u.crossingTransit && u.crossingTransit.crossingId === c.id && (u.crossingTransit.phase === "released" || u.crossingTransit.phase === "on");
+      const near = released && anchor && u.position && pointNearCrossing(u.position, anchor, radius);
+      if (on || near) ids.push(u.id);
+    }
+    c.unitsOnCrossing = ids;
+  }
+}
+
+function applyCrossingMovementGate(state, unit, sink) {
+  const crossings = crossingList(state).filter((c) => c.status === "ready" || c.status === "building");
+  if (!crossings.length || !unit?.route) return false;
+  const transit = unit.crossingTransit;
+  if (transit?.phase === "waiting") {
+    const c = crossings.find((x) => x.id === transit.crossingId);
+    if (c && c.status === "ready" && Array.isArray(c.queue) && c.queue.includes(unit.id)) return true;
+    if (c && c.status === "building") return true;
+    unit.crossingTransit = null;
+  }
+  if (transit?.phase === "crossed") {
+    unit.crossingTransit = null;
+  } else if (transit?.phase === "released" || transit?.phase === "on") {
+    const c = crossingList(state).find((x) => x.id === transit.crossingId);
+    const anchor = c ? crossingAnchorLatLon(c, state) : null;
+    const radius = Math.max(CROSSING_APPROACH_M, ((c?.widthM ?? 20) * 0.75));
+    if (c && anchor && unit.position && pointNearCrossing(unit.position, anchor, radius)) {
+      unit.crossingTransit = { ...transit, phase: "on" };
+    } else if (transit.phase === "on" || (anchor && unit.position && !pointNearCrossing(unit.position, anchor, radius * 1.5))) {
+      unit.crossingTransit = null;
+    }
+    return false;
+  }
+  for (const c of crossings) {
+    if (!routeUsesCrossing(unit, c, state)) continue;
+    const anchor = crossingAnchorLatLon(c, state);
+    const radius = Math.max(CROSSING_APPROACH_M, (c.widthM ?? 20) * 0.75);
+    if (!unitReachesCrossingThisTurn(state, unit, c)) continue;
+    if (c.status !== "ready") {
+      unit.crossingTransit = { crossingId: c.id, phase: "waiting", queuedTurn: state.turn };
+      return true;
+    }
+    const enq = enqueueUnitAtCrossing(state, c.id, unit.id, { moverClass: crossingMoverClass(unit) });
+    if (!enq.ok) {
+      addLog(state, "movement", {
+        unitId: unit.id, side: unit.side, category: "переправа",
+        text: (unit.name ?? unit.id) + ": переправа отклонена — " + (enq.reasonRu || enq.reason),
+        details: { crossingId: c.id, reason: enq.reason ?? null },
+      }, sink);
+      unit.crossingTransit = { crossingId: c.id, phase: "refused", queuedTurn: state.turn };
+      return false;
+    }
+    holdUnitAtCrossing(state, unit, c, sink);
+    return true;
+  }
+  return false;
+}
+
+function crossingSpecFromPayload(payload) {
+  const src = payload.crossing && typeof payload.crossing === "object" ? payload.crossing : payload;
+  const action = src.action ?? payload.action ?? "build";
+  return { src, action };
+}
+
+function applyCrossingOrder(state, unit, payload, entry, sink) {
+  const { src, action } = crossingSpecFromPayload(payload);
+  const label = unit.name ?? unit.id;
+  const refuse = (reasonRu, reason) => {
+    addLog(state, "orders", {
+      unitId: unit.id, side: unit.side, category: "переправа",
+      text: label + ": приказ «Переправа» отклонён — " + reasonRu,
+      details: { chainOrderId: entry?.id ?? null, ok: false, reason: reason ?? null, reasonRu },
+    }, sink);
+    return { ok: false, dropped: true, reason: reasonRu };
+  };
+  if (!resolveEngineerUnitType(unit)) {
+    return refuse("приказ «Переправа» доступен только инженерному подразделению.", "not_engineer_unit");
+  }
+  if (action === "dismantle") {
+    const crossingId = src.crossingId ?? payload.crossingId;
+    const res = startCrossingDismantle(state, unit.id, crossingId);
+    if (!res.ok) return refuse(res.reasonRu || "разборка переправы отклонена.", res.reason);
+    unit.activeEngineeringWork = { orderId: entry?.id ?? null, objectIds: [res.crossing.id], kind: "crossing_dismantle", startedTurn: state.turn };
+    addLog(state, "orders", {
+      unitId: unit.id, side: unit.side, category: "переправа",
+      text: label + ": начата разборка переправы «" + (res.crossing.labelRu ?? res.crossing.id) + "».",
+      details: { chainOrderId: entry?.id ?? null, ok: true, crossingId: res.crossing.id },
+    }, sink);
+    return { ok: true };
+  }
+  const spec = {
+    type: src.crossingType ?? src.type ?? payload.crossingType,
+    position: src.position ?? payload.position,
+    polyline: src.polyline ?? payload.polyline,
+    widthM: src.widthM ?? payload.widthM,
+    waterSegmentId: src.waterSegmentId ?? payload.waterSegmentId,
+    waterSegment: src.waterSegment ?? payload.waterSegment,
+    currentMps: src.currentMps ?? payload.currentMps,
+    bankSlopeDeg: src.bankSlopeDeg ?? payload.bankSlopeDeg,
+    depthM: src.depthM ?? payload.depthM,
+    id: src.id ?? payload.crossingId,
+    labelRu: src.labelRu ?? payload.labelRu,
+  };
+  const check = validateCrossingBuild(state, unit.id, spec);
+  if (!check.ok) return refuse(check.reasonRu || "оборудование переправы отклонено.", check.reason);
+  const started = startCrossingBuild(state, unit.id, spec);
+  if (!started.ok) return refuse(started.reasonRu || "оборудование переправы отклонено.", started.reason);
+  unit.activeEngineeringWork = { orderId: entry?.id ?? null, objectIds: [started.crossing.id], kind: "crossing_build", startedTurn: state.turn };
+  addLog(state, "orders", {
+    unitId: unit.id, side: unit.side, category: "переправа",
+    text: label + ": начато оборудование переправы «" + (started.crossing.labelRu ?? started.crossing.id) + "».",
+    details: { chainOrderId: entry?.id ?? null, ok: true, crossingId: started.crossing.id },
+  }, sink);
+  return { ok: true };
+}
+
+function collectIndirectImpactsForCrossings(state, combat) {
+  const impacts = [];
+  const turn = state.turn;
+  for (const m of state.fireSupport?.missions || []) {
+    for (const salvo of m?.impacts || []) {
+      if (salvo && Number.isFinite(salvo.turn) && salvo.turn !== turn) continue;
+      for (const ip of salvo?.impacts || []) impacts.push(ip);
+    }
+  }
+  for (const a of state.fireZones?.appliedLog || []) {
+    if (a && Number.isFinite(a.turn) && a.turn !== turn) continue;
+    for (const ip of a?.impacts || []) impacts.push(ip);
+  }
+  void combat;
+  return impacts;
+}
+
+function stepCrossingsForTurn(state, sink, combat) {
+  const impacts = collectIndirectImpactsForCrossings(state, combat);
+  if (impacts.length && crossingList(state).length) {
+    try { applyIndirectFireToCrossings(state, impacts, { source: "artillery" }); } catch { /* переправы не обязательны */ }
+  }
+  if (!crossingList(state).length) return null;
+  const suppressionByUnit = {};
+  const underFireByUnit = {};
+  for (const u of state.units || []) {
+    if (!u) continue;
+    suppressionByUnit[u.id] = unitSuppression(u);
+    underFireByUnit[u.id] = Boolean(u.underFireThisTurn || u.underFire || u.underArtilleryThisTurn);
+  }
+  let res = null;
+  try {
+    res = stepCrossingsTurn(state, {
+      turn: state.turn,
+      turnDurationMin: state.turnDurationMin,
+      suppressionByUnit,
+      underFireByUnit,
+    });
+  } catch { return null; }
+  releaseCrossingWaits(state, res);
+  syncUnitsOnCrossings(state);
+  for (const e of res?.logEntries || []) {
+    addLog(state, "combat", { category: "переправа", text: typeof e === "string" ? e : (e.event ?? "переправа"), details: e }, sink);
+  }
+  return res;
+}
+
+function segmentsIntersect(a, b, c, d) {
+  const orient = (p, q, r) => (q.lon - p.lon) * (r.lat - p.lat) - (q.lat - p.lat) * (r.lon - p.lon);
+  const o1 = orient(a, b, c);
+  const o2 = orient(a, b, d);
+  const o3 = orient(c, d, a);
+  const o4 = orient(c, d, b);
+  return o1 * o2 < 0 && o3 * o4 < 0;
+}
+
+function waterSegmentsOf(state) {
+  const battle = battleTerrainEnvFor(state);
+  const lists = [state.waterSegments, state.terrainEnv?.waterSegments, battle?.waterSegments, state.scene?.waterSegments];
+  for (const list of lists) if (Array.isArray(list) && list.length) return list;
+  return [];
+}
+
+function routeWaterHit(unit, segments) {
+  const pts = [unit.position, ...routePointsOf(unit)].map((p) => posOf(p)).filter(Boolean);
+  for (const seg of segments) {
+    const line = Array.isArray(seg.points) ? seg.points : (Array.isArray(seg.polyline) ? seg.polyline : []);
+    const water = line.map((p) => posOf(p)).filter(Boolean);
+    for (let i = 0; i + 1 < pts.length; i++) {
+      for (let j = 0; j + 1 < water.length; j++) {
+        if (segmentsIntersect(pts[i], pts[i + 1], water[j], water[j + 1])) {
+          return { segment: seg, position: { lat: (pts[i].lat + pts[i + 1].lat) / 2, lon: (pts[i].lon + pts[i + 1].lon) / 2 } };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function sidePosture(state, side) {
+  return state.sideTasks?.[side]?.type ?? state.sideTasks?.[side]?.posture ?? null;
+}
+
+function planAiCrossings(state, sink) {
+  const aiSides = aiSidesForState(state);
+  if (!aiSides.length) return;
+  const waters = waterSegmentsOf(state);
+  for (const side of aiSides) {
+    const engineers = (state.units || []).filter((u) => u && unitAlive(u) && sideGroup(u.side) === side && resolveEngineerUnitType(u));
+    if (!engineers.length) continue;
+    const posture = sidePosture(state, side);
+    const withdrawing = posture === "withdraw" || posture === "retreat" || engineers.some((u) => u.tacticalAction === "withdraw");
+    if (withdrawing) {
+      for (const eng of engineers) {
+        const own = crossingList(state).find((c) => c.side === side && (c.status === "ready" || c.status === "building") && c.builderUnitId === eng.id);
+        if (!own) continue;
+        const busy = (state.units || []).some((u) => u && sideGroup(u.side) === side && u.route && routeUsesCrossing(u, own, state));
+        if (busy) continue;
+        applyCrossingOrder(state, eng, { type: "crossing", action: "dismantle", crossingId: own.id }, null, sink);
+      }
+      continue;
+    }
+    if (!waters.length) continue;
+    const friends = (state.units || []).filter((u) => u && unitAlive(u) && sideGroup(u.side) === side && u.route);
+    for (const mover of friends) {
+      const hit = routeWaterHit(mover, waters);
+      if (!hit) continue;
+      const covered = crossingList(state).some((c) => c.side === side && (c.status === "ready" || c.status === "building") && pointNearCrossing(hit.position, crossingAnchorLatLon(c, state), 80));
+      if (covered) continue;
+      const eng = engineers.find((u) => !u.activeEngineeringWork) ?? engineers[0];
+      if (!eng) continue;
+      const types = ["mechanized_bridge", "pontoon_bridge", "ford_prep", "ferry"];
+      for (const type of types) {
+        const spec = { type, position: hit.position, widthM: hit.segment.widthM, waterSegmentId: hit.segment.id, waterSegment: hit.segment };
+        const check = validateCrossingBuild(state, eng.id, spec);
+        if (!check.ok) continue;
+        applyCrossingOrder(state, eng, { type: "crossing", action: "build", ...spec, crossingType: type }, null, sink);
+        addLog(state, "orders", { unitId: eng.id, side, category: "переправа", text: (eng.name ?? eng.id) + ": ИИ начал оборудование переправы для маршрута «" + (mover.name ?? mover.id) + "»." }, sink);
+        break;
+      }
+      break;
+    }
+  }
+}
+
 // ------------------------------------------------------------------ Фаза 2: Приказы, ИИ, Очередь, SOP
 
 function applyQueuedPayload(state, entry, sink) {
@@ -4127,6 +4520,10 @@ function applyQueuedPayload(state, entry, sink) {
   }
   if (payload.digIn === true || payload.action === "dig_in" || payload.type === "dig_in") {
     try { startDigging(state.engineering, { unitId: unit.id, position: unit.position, season: soilSeasonFor(state.season) }, unit); } catch { /* ignore */ }
+  }
+  if (payload.type === "crossing") {
+    const crossingRes = applyCrossingOrder(state, unit, payload, entry, sink);
+    if (!crossingRes.ok) return crossingRes;
   }
   if (payload.type === "engineering") {
     const req = payload.engineering ?? payload;
@@ -4231,7 +4628,10 @@ function reconcileUnitEngineeringWork(state, u) {
   }
   const mfById = new Map((eng.minefields || []).map((m) => [m.id, m]));
   const obById = new Map((eng.obstacles || []).map((o) => [o.id, o]));
+  const crById = new Map((eng.crossings || []).map((c) => [c.id, c]));
   const stillActive = u.activeEngineeringWork.objectIds.filter((id) => {
+    const crossing = crById.get(id);
+    if (crossing) return crossing.status === "building" || crossing.status === "dismantling";
     const item = mfById.get(id) ?? obById.get(id) ?? null;
     return Boolean(item && item.active !== false && item.ready !== true);
   });
@@ -4332,6 +4732,8 @@ function phaseOrders(state, sink, options = {}) {
       }
     }
   }
+
+  planAiCrossings(state, sink);
 
   // 2c. Оценка SOP (src/sop_engine.js)
   let sopTurn = null;
@@ -4613,6 +5015,10 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
     if (u.haltedBySop) {
       recomputeEta(state, u);
       out.push({ unitId: u.id, movedM: 0, halted: u.haltedBySop });
+      continue;
+    }
+    if (applyCrossingMovementGate(state, u, sink)) {
+      out.push({ unitId: u.id, movedM: 0, halted: "ожидание переправы" });
       continue;
     }
     const vehMoveMod = !vehicleUnusable && (u.damageState || u.vehicle?.damageState) ? getVehicleComponentModifiers(u) : null;
@@ -6081,11 +6487,6 @@ function recrewFromLogisticsDonor(state, vehicle, donor, options) {
 
 function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
   const results = [];
-  // Стороны ИИ: заявки и назначение по замыслу выполняет модуль очереди.
-  for (const side of ["zsu", "rf"]) {
-    if (isPlayerControlledSide(state, side)) continue;
-    try { generateLogisticsRequests(state, side); } catch { /* очередь не обязательна */ }
-  }
   const store = state.logisticsTasksBySide;
   if (!store || typeof store !== "object") return results;
   const log = (u, text, details) => addLog(state, "tccc", { unitId: u?.id ?? null, side: u?.side ?? null, category: "логистика", text, details }, sink);
@@ -6306,6 +6707,7 @@ function stepVehicleRecoveryTurn(state, sink, options = {}) {
 
   // 3a. Исполнение очереди задач логистики. Автоматический выезд ремонтников отключён:
   // requirement change 2027-01-01: repair only on player order per user.
+  try { stepLogisticsRequestsTurn(state, { turn: state.turn }); } catch { /* заявки не обязательны */ }
   const logisticsTasks = stepLogisticsTaskQueueTurn(state, sink, options);
 
   // 3. Ремонт обездвиженных машин.
@@ -6596,7 +6998,7 @@ function sevRu(s) { return s === "severe" ? "тяжёлое" : s === "moderate" 
  * options (не сохраняются в состоянии):
  *   fireSupportHook(state, { turn, queue, rng, log }) — дополнительный обработчик очереди ОВгП;
  *   moraleHook(state, { turn, rng }) — дополнительный расчёт морали в фазе 6;
- *   terrainEnv — пользовательский DEM-рельеф (по умолчанию Hostomel DEM);
+ *   terrainEnv — пользовательский DEM-рельеф (по умолчанию встроенный локальный набор данных района);
  *   runAi — принудительно включить/отключить ИИ на этот ход (по умолчанию state.aiEnabled !== false).
  */
 export function resolveTurn(state, options = {}) {
@@ -6643,6 +7045,8 @@ export function resolveTurn(state, options = {}) {
   phases.push({ id: "detection", order: 4, labelRu: "Обнаружение", results: detection });
   const combat = phaseCombat(state, logEntries, options, terrainEnv);
   phases.push({ id: "combat", order: 5, labelRu: "Огонь", results: combat });
+  // Разрывы непрямого огня считаются в fire_support.js; здесь они передаются переправам после фазы огня.
+  stepCrossingsForTurn(state, logEntries, combat);
   const tccc = phaseTccc(state, logEntries, options);
   phases.push({ id: "tccc", order: 6, labelRu: "Медицина TCCC, мораль и снабжение", results: tccc });
 
