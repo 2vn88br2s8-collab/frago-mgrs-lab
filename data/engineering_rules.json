@@ -87,5 +87,29 @@
     },
     "minSpeedMult": 0.2,
     "tag": "допущение"
+  },
+  "soilDigRates": {
+    "noteRu": "Множители скорости отрывки по классам грунта из данных о местности.",
+    "classes": {
+      "oleshky_sand": 1.3,
+      "polissia_sandy_peat": 1.15,
+      "steppe_chestnut_loam": 1.05,
+      "gray_forest_loam": 1,
+      "chernozem_clay_loam": 0.8,
+      "river_floodplain_alluvial": 0.7,
+      "sivash_saline_marsh": 0.55,
+      "crimean_mountain_rocky": 0.4,
+      "urban_concrete": 0.3,
+      "urban": 0.3,
+      "concrete": 0.3,
+      "rocky": 0.4,
+      "sand": 1.3,
+      "sandy": 1.3,
+      "loam": 1,
+      "clay": 0.75,
+      "frozen": 0.45
+    },
+    "defaultSoilClass": "gray_forest_loam",
+    "tag": "допущение"
   }
 }
