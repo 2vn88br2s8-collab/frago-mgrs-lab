@@ -3,7 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
-import { mountHudNext } from "./hud_next.js?v=20270101-r9";
+import { mountHudNext } from "./hud_next.js?v=20270101-r10";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
