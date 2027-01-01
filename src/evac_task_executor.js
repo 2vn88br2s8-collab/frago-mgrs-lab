@@ -340,15 +340,51 @@ function ensureToeShuttleVehicle(state, side, task, assetUnit, carrier, homeStab
   } else {
     if (!v.sourceUnitId && assetUnit?.id) v.sourceUnitId = String(assetUnit.id);
     if (!v.homeStabPointId && homeStabPointId) v.homeStabPointId = homeStabPointId;
-    if (v.stage === "idle_at_stab" && posOf(assetUnit)) {
-      const n = normalizeShuttlePosition(posOf(assetUnit));
-      if (n) {
-        v.pos = n.kind === "geo" ? { lat: n.lat, lon: n.lon } : { x: n.x, y: n.y };
-        try { v.mgrs = describePosition(v.pos).mgrs; } catch { /* ok */ }
+    const assetPos = posOf(assetUnit);
+    const existing = safeShuttleNorm(v.pos);
+    // Размещение через setCasevacStaging меняет только позицию челночной машины,
+    // поэтому её действующую позицию сохраняем, если само подразделение не перемещалось.
+    const assetMoved = Boolean(assetPos && validLatLon(v.assetSyncPos)
+      && (v.assetSyncPos.lat !== assetPos.lat || v.assetSyncPos.lon !== assetPos.lon));
+    if (assetPos && (!existing || (v.stage === "idle_at_stab" && assetMoved))) {
+      const n = safeShuttleNorm(assetPos);
+      let next = null;
+      if (n?.frame === "utm") {
+        next = { lat: assetPos.lat, lon: assetPos.lon };
+        try {
+          const d = describePosition(assetPos);
+          next.mgrs = d.mgrs;
+          next.utm = d.utm;
+        } catch { /* достаточно lat/lon */ }
+      } else if (n?.frame === "local") {
+        next = { x: n.x, y: n.y };
+      }
+      if (next && safeShuttleNorm(next)) {
+        v.pos = next;
+        v.frame = n.frame;
+        v.mgrs = next.mgrs ?? null;
+      }
+    }
+    if (!safeShuttleNorm(v.pos)) return null;
+    if (v.stage === "idle_at_stab") {
+      const owner = v.logisticsTaskId ? findTaskById(state, v.logisticsTaskId) : null;
+      if (!owner || !OPEN_STATUSES.has(owner.status)) {
+        if (Array.isArray(v.loadingPlan) && v.loadingPlan.length) releaseShuttleLoadingPlan(cv, v, "aborted");
       }
     }
   }
   return v;
+}
+
+/** Нормализованная позиция челнока ({ frame: "utm" | "local" }) или null, если позиция недействительна. */
+function safeShuttleNorm(pos) {
+  if (!pos || typeof pos !== "object") return null;
+  try {
+    const n = normalizeShuttlePosition(pos);
+    if (n?.frame === "utm" && Number.isFinite(n.eastingM) && Number.isFinite(n.northingM)) return n;
+    if (n?.frame === "local" && Number.isFinite(n.x) && Number.isFinite(n.y)) return n;
+  } catch { /* недействительная позиция */ }
+  return null;
 }
 
 function buildEnemyFireZones(state, side) {
@@ -375,6 +411,9 @@ function taskRng(state, task, turnNumber) {
 function recordTaskEvents(state, events, fallbackSide) {
   if (!Array.isArray(events) || !events.length) return;
   if (!Array.isArray(state.events)) state.events = [];
+  const pending = PENDING_LOG_BY_STATE.get(state) ?? [];
+  for (const ev of events) pending.push({ ...ev, side: ev.side ?? fallbackSide ?? null });
+  PENDING_LOG_BY_STATE.set(state, pending);
   for (const e of events) {
     state.events.push({
       turn: state.turn ?? 0,
@@ -388,6 +427,15 @@ function recordTaskEvents(state, events, fallbackSide) {
       soldierId: e.soldierId ?? null,
     });
   }
+}
+
+const PENDING_LOG_BY_STATE = new WeakMap();
+
+/** События обработчика, которые движок ещё должен записать в журнал боя. */
+export function consumePendingEvacLog(state) {
+  const pending = PENDING_LOG_BY_STATE.get(state) ?? [];
+  PENDING_LOG_BY_STATE.delete(state);
+  return pending;
 }
 
 function updateDeliveredSoldiers(state, delivered) {
@@ -708,7 +756,7 @@ function handleVehicleCasevacTask(state, task, side, assetUnit, carrier, unitId,
  * Основной обработчик задач evac_casualties для registerLogisticsEvacHandler (OPORD).
  * Вызывается один раз на средство за ход для текущей задачи этого средства.
  */
-export function handleEvacCasualtiesTask(state, task, { turnNumber = null, turnMinutes = null, assetUnit = null } = {}) {
+function executeEvacCasualtiesTask(state, task, { turnNumber = null, turnMinutes = null, assetUnit = null } = {}) {
   try {
     if (!state || !task) return;
     const tn = turnNumber ?? state.turn ?? 0;
@@ -853,5 +901,82 @@ export function handleEvacCasualtiesTask(state, task, { turnNumber = null, turnM
     if (task && typeof task === "object") {
       setTask(task, "failed", "Ошибка выполнения задачи эвакуации: " + String(err?.message ?? err));
     }
+  }
+}
+
+/** Обработчик evac_casualties: после провала возвращает непогруженных и бортовых раненых в ожидание. */
+export function handleEvacCasualtiesTask(state, task, options = {}) {
+  if (!state || !task) return executeEvacCasualtiesTask(state, task, options ?? {});
+  const opts = options ?? {};
+  const wasOpen = OPEN_STATUSES.has(task.status);
+  const cvBefore = state.casevac;
+  const assetUnit = opts.assetUnit ?? null;
+  const side = normSide(assetUnit?.side ?? String(task.id ?? "").split("_lt_")[0]);
+
+  executeEvacCasualtiesTask(state, task, opts);
+  if (!wasOpen) return;
+
+  try {
+    const cv = state.casevac ?? cvBefore;
+    if (!cv || !Array.isArray(cv.vehicles)) return;
+    for (const v of cv.vehicles) {
+      if (!v) continue;
+      const byTask = v.logisticsTaskId === task.id || v.assignment?.taskId === task.id;
+      const byAsset = (task.assignedAssetId != null && String(v.id) === String(task.assignedAssetId))
+        || (assetUnit?.id != null && v.sourceUnitId != null && String(v.sourceUnitId) === String(assetUnit.id));
+      if (!byTask && !byAsset) continue;
+      if (!byTask && v.logisticsTaskId) {
+        const other = findTaskById(state, v.logisticsTaskId);
+        if (other && other.id !== task.id && OPEN_STATUSES.has(other.status)) continue;
+      }
+      if (normSide(v.side ?? side) !== side) continue;
+
+      if (task.status === "done") {
+        if (byAsset && Array.isArray(v.loadingPlan) && v.loadingPlan.length) releaseShuttleLoadingPlan(cv, v, "partial");
+      } else if (task.status === "failed") {
+        if (v.evacMode === "vehicle_casevac") {
+          releaseVehicleCasevacLoad(state, v);
+        } else {
+          if (Array.isArray(v.loadingPlan) && v.loadingPlan.length) releaseShuttleLoadingPlan(cv, v, "failed");
+          if (Array.isArray(v.onboard) && v.onboard.length) {
+            const pickup = safeShuttleNorm(v.pos) ? clone(v.pos)
+              : (safeShuttleNorm(v.assignment?.pickupPos) ? clone(v.assignment.pickupPos) : posOf(assetUnit));
+            const byUnit = new Map();
+            for (const c of v.onboard) {
+              const uid = String(c.unitId ?? "unknown");
+              if (!byUnit.has(uid)) byUnit.set(uid, []);
+              const { requestId, ...rest } = c;
+              void requestId;
+              byUnit.get(uid).push({ ...rest, status: "queued" });
+            }
+            for (const [uid, list] of byUnit.entries()) {
+              cv.queue.push({
+                requestId: "ret_" + v.id + "_" + (cv.nextRequestSeq = (cv.nextRequestSeq ?? 1) + 1),
+                unitId: uid,
+                side: v.side ?? side,
+                pickupPos: clone(pickup),
+                priority: 1,
+                requestedTurn: state.turn ?? 0,
+                seq: cv.nextRequestSeq,
+                status: "queued",
+                casualties: list,
+              });
+            }
+            v.onboard = [];
+          }
+        }
+        if (v.stage !== "destroyed" && v.stage !== "immobilized") v.stage = "idle_at_stab";
+        v.assignment = null;
+        v.route = null;
+        v.stageRemainingMin = 0;
+        v.stageTotalMin = 0;
+        v.logisticsTaskId = null;
+      }
+
+      const ap = posOf(assetUnit);
+      if (ap) v.assetSyncPos = { lat: ap.lat, lon: ap.lon };
+    }
+  } catch {
+    // Исходная причина провала задачи сохраняется.
   }
 }

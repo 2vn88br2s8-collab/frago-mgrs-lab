@@ -137,7 +137,7 @@ import {
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
 import { generateLogisticsRequests, isPlayerControlledSide } from "./logistics_task_queue.js";
-import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
+import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, consumePendingEvacLog, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
   createDoctrineState,
@@ -1788,6 +1788,21 @@ function stepCasevacForTurn(state, sink) {
   const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("casevac_shuttle:turn:" + state.turn) : state.rng;
   reconcileCancelledEvacTasks(state);
   const skipVehicleIds = consumeSteppedEvacVehicleIds(state);
+  for (const e of consumePendingEvacLog(state)) {
+    addLog(state, "tccc", { unitId: e.unitId ?? null, side: e.side ?? null, category: "эвакуация", text: e.text,
+      details: { type: e.type, vehicleId: e.vehicleId ?? null, soldierId: e.soldierId ?? null, shuttleTurn: e.turnNumber } }, sink);
+    if (e.type === "casualty_delivered" || e.type === "casualty_delivered_died" || e.type === "casualty_died_waiting") {
+      const u = e.unitId ? findUnit(state, e.unitId) : null;
+      recordAar(state, {
+        type: e.type === "casualty_died_waiting" ? "casualty" : "casevac_delivered",
+        side: u?.side ?? null,
+        unitId: e.unitId ?? null,
+        soldierId: e.soldierId ?? null,
+        position: u?.position ?? null,
+        effect: e.text,
+      });
+    }
+  }
   let res;
   try {
     res = stepCasevacShuttleTurn(cv, {
