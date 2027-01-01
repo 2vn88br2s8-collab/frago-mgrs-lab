@@ -41,6 +41,12 @@ export const BATTLE_TERRAIN_FALLBACK_LABEL_RU = "Использованы лок
 
 export const DEFAULT_DEM_BYTE_CAP = 2 * 1024 * 1024;
 export const DEFAULT_ROADS_BYTE_CAP = 4 * 1024 * 1024;
+/** Лимит одного запроса участка дорог: крупнейший участок 2×2 района ~37×24 км — около 1,7 МБ, запас больше чем вдвое. */
+export const DEFAULT_ROADS_REQUEST_BYTE_CAP = 4 * 1024 * 1024;
+/** Общий лимит дорог на весь район боя. */
+export const DEFAULT_ROADS_TOTAL_BYTE_CAP = 20 * 1024 * 1024;
+/** Предельная глубина деления: 2×2 → 4×4 → 8×8. */
+export const ROADS_TILE_MAX_DEPTH = 2;
 export const DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter";
 export const DEFAULT_ROAD_TAGS = Object.freeze(["highway", "surface", "bridge", "lanes", "smoothness", "tracktype"]);
 export const DEFAULT_AREAS_BYTE_CAP = AREAS.DEFAULT_AREAS_BYTE_CAP;
@@ -57,6 +63,7 @@ export const BATTLE_TERRAIN_LABELS_RU = Object.freeze({
   roads: Object.freeze({
     online_network: "дорожная сеть (онлайн)",
     empty_roads: "без дорожной сети",
+    partial: (kept, total) => `дорожная сеть (онлайн, частично: ${kept} из ${total} участков)`,
   }),
 });
 
@@ -464,13 +471,40 @@ export function buildDemCropUrl(endpoint, request) {
   return endpoint + sep + params;
 }
 
+/** Классы дорог, пригодные для движения техники. Пешеходные и жилые улицы без проезда не запрашиваются. */
+export const VEHICLE_ROAD_HIGHWAYS = Object.freeze([
+  "motorway", "motorway_link", "trunk", "trunk_link",
+  "primary", "primary_link", "secondary", "secondary_link",
+  "tertiary", "tertiary_link", "unclassified", "residential", "track", "service",
+]);
+const VEHICLE_ROAD_SET = new Set(VEHICLE_ROAD_HIGHWAYS);
+
+/** Делит bbox на n×n участков в порядке юг→север, запад→восток. Границы считаются одинаково при повторе. */
+export function splitBboxTiles(bbox, n) {
+  const b = normalizeBbox(bbox);
+  const count = Math.max(1, Math.floor(n));
+  const tiles = [];
+  const edge = (lo, hi, i) => (i <= 0 ? lo : i >= count ? hi : round6(lo + (hi - lo) * i / count));
+  for (let r = 0; r < count; r++) {
+    for (let c = 0; c < count; c++) {
+      tiles.push({
+        latMin: edge(b.latMin, b.latMax, r),
+        latMax: edge(b.latMin, b.latMax, r + 1),
+        lonMin: edge(b.lonMin, b.lonMax, c),
+        lonMax: edge(b.lonMin, b.lonMax, c + 1),
+      });
+    }
+  }
+  return tiles;
+}
+
 export function buildOverpassRoadQuery(request) {
-  const b = normalizeBbox(request.bbox);
+  const b = normalizeBbox(request.queryBbox || request.bbox);
   const rawHw = Array.isArray(request.roads?.highways) && request.roads.highways.length
     ? request.roads.highways
-    : ["motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "track", "service"];
-  const safeHw = rawHw.filter((h) => /^[a-z0-9_]+$/i.test(String(h)));
-  const hwPattern = safeHw.join("|");
+    : [...VEHICLE_ROAD_HIGHWAYS];
+  const safeHw = rawHw.filter((h) => /^[a-z0-9_]+$/i.test(String(h)) && VEHICLE_ROAD_SET.has(String(h)));
+  const hwPattern = (safeHw.length ? safeHw : [...VEHICLE_ROAD_HIGHWAYS]).join("|");
   const bboxStr = `${fmt6(b.latMin)},${fmt6(b.lonMin)},${fmt6(b.latMax)},${fmt6(b.lonMax)}`;
   return `[out:json][timeout:25];way["highway"~"^(${hwPattern})$"](${bboxStr});out geom qt;`;
 }
@@ -513,8 +547,106 @@ export function stripOsmRoadPayloadTags(payload, allowedTags = DEFAULT_ROAD_TAGS
   return { elements };
 }
 
+
+function roadWayId(el) {
+  if (!el || el.id === undefined || el.id === null) return null;
+  return String(el.type || "way") + ":" + String(el.id);
+}
+
+/**
+ * Если один ответ дорог превышает лимит, делит bbox на 2×2, затем неудачные участки на 4×4.
+ * Сохраняет участки, которые уложились в лимит, и убирает повторы путей по id.
+ */
+class RoadsTotalCapError extends Error {
+  constructor(limitBytes, receivedBytes) {
+    super(`Превышен общий лимит объёма дорог: ${receivedBytes} > ${limitBytes} байт`);
+    this.name = "RoadsTotalCapError";
+    this.code = "ROADS_TOTAL_CAP_EXCEEDED";
+    this.limitBytes = limitBytes;
+    this.receivedBytes = receivedBytes;
+  }
+}
+
+/**
+ * Дороги всегда загружаются участками сетки 2×2, все участки обязательны.
+ * Превышение лимита одного запроса делит участок дальше (до 8×8), а не отбрасывает его.
+ * На предельной глубине лимит запроса поднимается до остатка общего лимита.
+ * Сетевая ошибка участка повторяется один раз; если участок так и не загружен, покрытие частичное.
+ */
+async function fetchRoadTiles(normReq, callFetcher, requestCap, totalCap, isCap) {
+  const elements = [];
+  const seen = new Set();
+  let bytesFetched = 0;
+  let kept = 0;
+  let total = 0;
+  let networkFailures = 0;
+  const addElements = (payload) => {
+    const list = Array.isArray(payload) ? payload : Array.isArray(payload?.elements) ? payload.elements : [];
+    for (const el of list) {
+      if (!el || typeof el !== "object") continue;
+      const id = roadWayId(el);
+      if (id !== null) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+      }
+      elements.push(el);
+    }
+  };
+  const requestOnce = async (tile, cap) => {
+    const got = await callFetcher(normReq, { byteCap: cap, includeAreas: false, queryBbox: tile });
+    const payload = got && typeof got === "object" && "payload" in got ? got.payload : got;
+    const bytes = Number(got?.bytesFetched) || 0;
+    bytesFetched += bytes;
+    if (bytesFetched > totalCap) throw new RoadsTotalCapError(totalCap, bytesFetched);
+    return payload;
+  };
+  const loadLeaf = async (tile, depth) => {
+    total += 1;
+    const remaining = Math.max(1, totalCap - bytesFetched);
+    const cap = depth >= ROADS_TILE_MAX_DEPTH ? remaining : Math.min(requestCap, remaining);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const payload = await requestOnce(tile, cap);
+        kept += 1;
+        addElements(payload);
+        return;
+      } catch (err) {
+        if (err instanceof RoadsTotalCapError) throw err;
+        if (isCap(err)) {
+          bytesFetched += Number(err.receivedBytes) || 0;
+          if (bytesFetched > totalCap) throw new RoadsTotalCapError(totalCap, bytesFetched);
+          if (depth < ROADS_TILE_MAX_DEPTH) {
+            total -= 1;
+            for (const sub of splitBboxTiles(tile, 2)) await loadTile(sub, depth + 1);
+            return;
+          }
+          // Предельная глубина уже использует остаток общего лимита: повтор не поможет.
+          throw new RoadsTotalCapError(totalCap, bytesFetched);
+        }
+        lastErr = err;
+        if (err?.name === "AbortError") break;
+      }
+    }
+    networkFailures += 1;
+    if (lastErr && networkFailures > 0 && kept === 0 && total > 0) {
+      // решение об откате принимается после обхода всех участков
+    }
+  };
+  async function loadTile(tile, depth) {
+    await loadLeaf(tile, depth);
+  }
+  for (const tile of splitBboxTiles(normReq.bbox, 2)) await loadTile(tile, 0);
+  if (kept === 0) {
+    const err = new Error("Дорожная сеть не загружена: сетевые ошибки всех участков");
+    err.name = "RoadsNetworkError";
+    throw err;
+  }
+  return { payload: { elements }, bytesFetched, kept, total, networkFailures };
+}
+
 async function defaultOverpassRoadFetcher(request, ctx) {
-  const query = ctx.includeAreas ? buildOverpassBattleQuery(request, true) : buildOverpassRoadQuery(request);
+  const query = ctx.includeAreas ? buildOverpassBattleQuery(request, true) : buildOverpassRoadQuery(ctx.queryBbox ? { ...request, queryBbox: ctx.queryBbox } : request);
   const url = ctx.overpassUrl || DEFAULT_OVERPASS_URL;
   const { bytes, byteLength } = await fetchWithByteCap(
     url,
@@ -664,6 +796,16 @@ export async function restoreBattleTerrain(requestObj, opts = {}) {
 
 // ------------------------------------------------------------------ основной загрузчик loadBattleTerrain
 
+function resolveRoadsCaps(byteCap) {
+  let explicit = null;
+  if (typeof byteCap === "number" && Number.isFinite(byteCap) && byteCap > 0) explicit = Math.floor(byteCap);
+  else if (byteCap && typeof byteCap === "object" && Number.isFinite(byteCap.roads) && byteCap.roads > 0) explicit = Math.floor(byteCap.roads);
+  // Явно заданный лимит дорог остаётся общим лимитом (совместимость с проверками лимита).
+  const total = explicit ?? DEFAULT_ROADS_TOTAL_BYTE_CAP;
+  const request = Math.min(DEFAULT_ROADS_REQUEST_BYTE_CAP, total);
+  return { request, total };
+}
+
 function resolveByteCaps(byteCap) {
   if (typeof byteCap === "number" && Number.isFinite(byteCap) && byteCap > 0) {
     return { dem: Math.floor(byteCap), roads: Math.floor(byteCap) };
@@ -730,6 +872,9 @@ export async function loadBattleTerrain(request, options = {}) {
   const demProviderVersion = demProviderVersionOpt || defaultTilesVersion || (customDemProviderMeta ? customDemProviderMeta.providerVersion : undefined);
 
   const caps = resolveByteCaps(byteCap);
+  const roadsCaps = resolveRoadsCaps(byteCap);
+  const roadsRequestCap = roadsCaps.request;
+  const roadsTotalCap = roadsCaps.total;
 
   // ---------- 1. Слой рельефа (DEM) ----------
   let reliefResult = null;
@@ -839,22 +984,37 @@ export async function loadBattleTerrain(request, options = {}) {
   } else {
     try {
       const fetcher = typeof roadAreaFetcher === "function" ? roadAreaFetcher : defaultOverpassRoadFetcher;
-      // Полигоны областей добавляются в тот же POST, только если основной растровый источник отключён.
-      const includeAreas = Boolean(areasEnabled) && landCoverFetcher === false && typeof areaFetcher !== "function";
-      const fetched = await fetcher(normReq, {
+      const callFetcher = (req, extra) => fetcher(req, {
         fetchImpl,
         signal,
-        byteCap: includeAreas ? caps.roads + caps.areas : caps.roads,
+        byteCap: extra.byteCap,
         overpassUrl,
-        includeAreas,
+        includeAreas: false,
+        queryBbox: extra.queryBbox,
         fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, {
-          fetchImpl, byteCap: includeAreas ? caps.roads + caps.areas : caps.roads, signal, layer: "roads",
+          fetchImpl, byteCap: extra.byteCap, signal, layer: "roads",
         }),
       });
-      const rawPayload = fetched && typeof fetched === "object" && "payload" in fetched ? fetched.payload : fetched;
-      const bytesFetched = Number(fetched?.bytesFetched) || 0;
+      const isCap = (err) => err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED";
+      let rawPayload;
+      let bytesFetched = 0;
+      let partialTiles = null;
+      const usedIncludeAreas = false;
+      if (typeof roadAreaFetcher === "function") {
+        const fetched = await fetcher(normReq, {
+          fetchImpl, signal, byteCap: roadsTotalCap, overpassUrl, includeAreas: false,
+          fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: roadsTotalCap, signal, layer: "roads" }),
+        });
+        rawPayload = fetched && typeof fetched === "object" && "payload" in fetched ? fetched.payload : fetched;
+        bytesFetched = Number(fetched?.bytesFetched) || 0;
+      } else {
+        // Дороги всегда запрашиваются участками и без полигонов областей.
+        partialTiles = await fetchRoadTiles(normReq, callFetcher, roadsRequestCap, roadsTotalCap, isCap);
+        rawPayload = partialTiles.payload;
+        bytesFetched = partialTiles.bytesFetched;
+      }
       overpassPayload = rawPayload;
-      overpassIncludedAreas = includeAreas || typeof areaFetcher !== "function" && payloadHasAreas(rawPayload);
+      overpassIncludedAreas = usedIncludeAreas || typeof areaFetcher !== "function" && payloadHasAreas(rawPayload);
       const stripped = stripOsmRoadPayloadTags(rawPayload, [...new Set([...roadTags, ...AREAS.ROAD_EXTRA_TAGS])]);
       const surfaced = AREAS.applyRoadSurfaceTags(stripped);
       const converted = buildSandboxRoadSegments(surfaced.payload, normReq);
@@ -863,23 +1023,28 @@ export async function loadBattleTerrain(request, options = {}) {
         source: "online_network",
         providerId: "osm",
         providerVersion: "overpass",
-        labelRu: BATTLE_TERRAIN_LABELS_RU.roads.online_network,
+        labelRu: partialTiles && partialTiles.kept < partialTiles.total
+          ? BATTLE_TERRAIN_LABELS_RU.roads.partial(partialTiles.kept, partialTiles.total)
+          : BATTLE_TERRAIN_LABELS_RU.roads.online_network,
         fallbackReason: null,
         aborted: false,
         bytesFetched,
+        partial: Boolean(partialTiles && partialTiles.kept < partialTiles.total),
+        tilesKept: partialTiles ? partialTiles.kept : null,
+        tilesTotal: partialTiles ? partialTiles.total : null,
         roadSegments,
       };
     } catch (err) {
-      if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
+      if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED" || err instanceof RoadsTotalCapError)) throw err;
       roadsResult = {
         source: "empty_roads",
         providerId: "none",
         providerVersion: "0",
         labelRu: BATTLE_TERRAIN_LABELS_RU.roads.empty_roads,
-        fallbackReason: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"),
+        fallbackReason: (err instanceof RoadsTotalCapError || err?.code === "ROADS_TOTAL_CAP_EXCEEDED" || err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"),
         errorMessage: err?.message || String(err),
-        aborted: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") || err?.name === "AbortError",
-        bytesFetched: (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? err.receivedBytes : 0,
+        aborted: (err instanceof RoadsTotalCapError) || (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") || err?.name === "AbortError",
+        bytesFetched: (err instanceof RoadsTotalCapError || err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? (err.receivedBytes || 0) : 0,
         roadSegments: [],
       };
     }
