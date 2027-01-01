@@ -8,6 +8,7 @@ import { listCrossings } from "../src/battle_terrain_water.js";
 import { spawnLocalSmokeScreen } from "../src/smoke_registry.js";
 import { createRng } from "../src/rng.js";
 import { latLonToUtm, utmToLatLon } from "../src/mgrs.js";
+import { toMetricPoint } from "../src/engineering.js";
 
 let passed = 0;
 let failed = 0;
@@ -528,6 +529,15 @@ test("Универсальность по району: зоны 18N, 56S и 36S
     const dmg = C.applyCrossingDamage(state, start.crossing.id, { source: "air", damage: 300 });
     assert.equal(dmg.destroyed, true, z.name);
     assert.equal(listCrossings(state).length, 0, z.name);
+  }
+});
+
+test("UTM hemisphere: only explicit N or S is accepted", () => {
+  const base = { zone: 18, eastingM: 500000, northingM: 4500000 };
+  assert.equal(toMetricPoint({ ...base, hemisphere: "N" }).hemisphere, "N");
+  assert.equal(toMetricPoint({ ...base, hemisphere: "S" }).hemisphere, "S");
+  for (const bad of ["n", "s", "north", "X", ""]) {
+    assert.throws(() => toMetricPoint({ ...base, hemisphere: bad }), /полушарие/, String(bad));
   }
 });
 
