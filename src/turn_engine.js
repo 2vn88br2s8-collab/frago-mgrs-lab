@@ -75,7 +75,7 @@ import {
   ROE_MODES,
 } from "./doctrine_roe_wra.js";
 import { stepVehicleFireTurn } from "./vehicle_damage_ballistics.js";
-import { classifyVehicleState, transferCargoFromImmobilized, requestRepair, advanceRepair, recrewVehicle } from "./vehicle_recovery.js";
+import { classifyVehicleState, transferCargoFromImmobilized, requestRepair, advanceRepair, recrewVehicle, crewLost, recrewCountFor } from "./vehicle_recovery.js";
 import { syncLogisticsCarrierLosses, pickupImmobilizedCargo } from "./sandbox_logistics_network.js";
 import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./combat_ballistics_bridge.js";
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
@@ -135,7 +135,9 @@ import {
   advanceFireSupportTurn,
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
-import { createLogisticsState, stepSupplyRuns } from "./logistics_economy.js";
+import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
+import { generateLogisticsRequests, isPlayerControlledSide } from "./logistics_task_queue.js";
+import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
   createDoctrineState,
@@ -1100,7 +1102,7 @@ export function createGameState(options = {}) {
   state.initialUnits = deepClone(state.units);
   compactInitialUnits(state);
   state.events = [];
-  state.casevac = createDefaultCasevac(state);
+  state.casevac = createEmptyCasevac(state);
   linkCasevacUnits(state);
   addLog(state, "init", {
     category: "система",
@@ -1112,12 +1114,11 @@ export function createGameState(options = {}) {
 
 // ------------------------------------------------------------------ челночный CASEVAC (src/casevac_shuttle.js)
 //
-// Кнопка CASEVAC — заявка на подъезд реальной медмашины старшего начальника от
-// тылового стабпункта. Заявка не эвакуирует и не лечит: золотой час тикает, пока
+// Кнопка CASEVAC — заявка на подъезд штатной эвакуационной машины к штатному
+// медицинскому пункту. Заявка не эвакуирует и не лечит: золотой час тикает, пока
 // раненый не выгружен на стабпункте. Таймлайн раненых под управлением челнока
 // продвигает stepCasevacShuttleTurn; мост tccc_turn_bridge их пропускает (1× за ход).
 
-const CASEVAC_STAB_REAR_OFFSET_M = 1500;
 const CASEVAC_ENEMY_FIRE_RADIUS_M = 250;
 
 function casevacUnitsArray(state) {
@@ -1173,7 +1174,11 @@ export function compactInitialUnits(state) {
 function relinkLoadedState(state) {
   ensureLogisticsBySide(state);
   if (!state || typeof state !== "object") return;
-  if (state.casevac && typeof state.casevac === "object") linkCasevacUnits(state);
+  dropLegacyRepairDispatch(state);
+  if (state.casevac && typeof state.casevac === "object") {
+    dropLegacyDefaultCasevac(state);
+    linkCasevacUnits(state);
+  }
   compactInitialUnits(state);
   for (const u of state.units || []) {
     if (!u || typeof u !== "object") continue;
@@ -1198,56 +1203,163 @@ function crewRecordsForDamage(unit, ds) {
   return crew.map((id) => byId.get(id)).filter(Boolean);
 }
 
-function defaultStabAnchor(state) {
-  const player = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
-  const units = casevacUnitsArray(state);
-  const friendly = units.filter((u) => u && sideGroup(u.side) === player && posOf(u.position ?? u.mgrs));
-  const pool = friendly.length ? friendly : units.filter((u) => u && posOf(u.position ?? u.mgrs));
-  let rear = null;
-  for (const u of pool) {
-    const p = posOf(u.position ?? u.mgrs);
-    if (!rear || p.northingM < rear.northingM) rear = p;
-  }
-  const base = rear ?? posOf(ENGINE_AREA_DEFAULTS.casevacFallbackAnchor);
-  return offsetMeters({ eastingM: base.eastingM, northingM: base.northingM, zone: base.zone, hemisphere: base.hemisphere }, 0, -CASEVAC_STAB_REAR_OFFSET_M);
+const TOE_MEDICAL_KINDS = new Set(["medical", "medical_unit", "medical_point", "company_medical_post", "battalion_medical", "battalion_medical_point"]);
+const TOE_EVAC_ROLES = new Set(["evac", "both"]);
+
+function isLegacyDefaultCasevacItem(item) {
+  if (!item || typeof item !== "object") return false;
+  return /^(stab_rear_|medevac_hq_)/.test(String(item.id ?? "")) || item.isDefault === true || item.placeholder === true;
 }
 
-function createDefaultCasevac(state) {
-  const side = sideGroup(state.playerSide ?? "zsu") ?? "zsu";
-  const anchor = defaultStabAnchor(state);
-  const pos = { lat: anchor.lat, lon: anchor.lon };
-  const sp = createStabilizationPoint({
-    id: "stab_rear_" + side,
-    side,
-    name: "Тыловой стабилизационный пункт (" + sideRu(side, state) + ")",
-    pos,
-    mgrs: anchor.mgrs,
-  });
-  const v = createMedevacVehicle({
-    id: "medevac_hq_" + side,
-    side,
-    name: "Медэвакуационная машина старшего начальника",
-    model: "санитарный автомобиль",
-    pos,
-    mgrs: anchor.mgrs,
-    homeStabPointId: sp.id,
-    litterCapacity: 2,
-    ambulatoryCapacity: 4,
-    mobilityClass: "wheeled",
-    maxSpeedKmh: 50,
-    armorLevel: 1,
-  });
-  const cv = createCasevacShuttleState({ stabPoints: [sp], vehicles: [v], units: casevacUnitsArray(state), turnNumber: 0 });
-  cv.staging = { defaultPlacement: true, placedTurn: null };
-  return cv;
+function createEmptyCasevac(state) {
+  return createCasevacShuttleState({ stabPoints: [], vehicles: [], units: casevacUnitsArray(state), turnNumber: 0 });
+}
+
+function casevacPairAvailable(cv, side) {
+  const match = (x) => x && (!x.side || !side || sideGroup(x.side) === sideGroup(side));
+  const points = (cv.stabPoints || []).filter((p) => match(p) && !isLegacyDefaultCasevacItem(p));
+  const vehicles = (cv.vehicles || []).filter((v) => match(v) && !isLegacyDefaultCasevacItem(v)
+    && v.stage !== "destroyed" && v.stage !== "immobilized");
+  return points.some((p) => vehicles.some((v) => (!v.side || !p.side || sideGroup(v.side) === sideGroup(p.side))));
+}
+
+/** Старые сохранения: удалить нештатный тыл и вернуть недоставленных раненых обычному TCCC. */
+function dropLegacyDefaultCasevac(state) {
+  const cv = state?.casevac;
+  if (!cv || typeof cv !== "object") return;
+  const points = Array.isArray(cv.stabPoints) ? cv.stabPoints : [];
+  const vehicles = Array.isArray(cv.vehicles) ? cv.vehicles : [];
+  const wholeDefault = cv.staging?.defaultPlacement === true;
+  const removedPoints = new Set(points.filter((p) => p && (wholeDefault || isLegacyDefaultCasevacItem(p))).map((p) => p.id));
+  const removedVehicles = vehicles.filter((v) => v && (wholeDefault || isLegacyDefaultCasevacItem(v)));
+  if (!wholeDefault && !removedPoints.size && !removedVehicles.length) return;
+
+  cv.stabPoints = points.filter((p) => p && !wholeDefault && !isLegacyDefaultCasevacItem(p));
+  for (const v of vehicles) {
+    if (!v || removedVehicles.includes(v)) continue;
+    if (removedPoints.has(v.homeStabPointId) || removedPoints.has(v.targetStabPointId)) {
+      removedVehicles.push(v);
+    }
+  }
+  const removedVehicleIds = new Set(removedVehicles.map((v) => v.id));
+  cv.vehicles = vehicles.filter((v) => v && !removedVehicles.includes(v));
+  if (wholeDefault) delete cv.staging;
+
+  const released = new Map();
+  const keyOf = (c, unitId = null) => String(c.unitId ?? unitId) + "/" + String(c.soldierId);
+  const release = (c, unitId = null) => {
+    if (c && c.soldierId !== undefined && c.soldierId !== null) released.set(keyOf(c, unitId), { unitId: c.unitId ?? unitId, soldierId: c.soldierId });
+  };
+
+  for (const field of ["queue", "inProgress"]) {
+    if (!Array.isArray(cv[field])) { cv[field] = []; continue; }
+    const kept = [];
+    for (const q of cv[field]) {
+      if (!q) continue;
+      const unit = casevacUnitsArray(state).find((u) => u && (u.id === q.unitId || u.unitId === q.unitId));
+      const side = q.side ?? unit?.side ?? state.playerSide ?? "zsu";
+      const assignedRemoved = removedVehicleIds.has(q.assignedVehicleId)
+        || removedVehicles.some((v) => (v.assignment?.requestIds || []).includes(q.requestId));
+      if (assignedRemoved || removedPoints.has(q.stabPointId) || removedPoints.has(q.targetStabPointId) || !casevacPairAvailable(cv, side)) {
+        for (const c of q.casualties || []) release(c, q.unitId);
+      } else kept.push(q);
+    }
+    cv[field] = kept;
+  }
+  for (const v of removedVehicles) {
+    for (const c of [...(v.onboard || []), ...(v.loadingPlan || [])]) {
+      release(c, v.assignment?.unitId ?? null);
+      for (const field of ["queue", "inProgress"]) {
+        cv[field] = cv[field].filter((q) => {
+          q.casualties = (q.casualties || []).filter((x) => keyOf(x, q.unitId) !== keyOf(c, v.assignment?.unitId ?? null));
+          return q.casualties.length > 0;
+        });
+      }
+    }
+  }
+  const delivered = new Set((cv.delivered || []).filter(Boolean).map((d) => keyOf(d)));
+  for (const [key, ref] of released) {
+    if (delivered.has(key)) continue;
+    const u = casevacUnitsArray(state).find((x) => x && String(x.id ?? x.unitId) === String(ref.unitId));
+    const sol = (u?.soldiers || u?.roster || []).find((x) => x && String(x.id) === String(ref.soldierId));
+    if (!sol || sol.evacuated) continue;
+    if (sol.casevacShuttle?.source === "vehicle_casevac") continue;
+    delete sol.casevacShuttle;
+    sol.casevacRequested = false;
+    if (sol.tccc?.casevac?.shuttle) sol.tccc.casevac = null;
+  }
+  for (const field of ["routes", "pickupPoints"]) {
+    if (Array.isArray(cv[field])) {
+      cv[field] = cv[field].filter((x) => x && !removedVehicleIds.has(x.vehicleId) && !removedPoints.has(x.stabPointId));
+    }
+  }
+  if ("casevacStaging" in state) {
+    state.casevacStaging = cv.stabPoints.length || cv.vehicles.length ? state.casevacStaging : null;
+  }
+}
+
+function toeCasevacAssets(state) {
+  const points = [];
+  const vehicles = [];
+  const units = casevacUnitsArray(state).filter(Boolean);
+  const uid = (u) => u?.id ?? u?.unitId;
+  const find = (id) => units.find((u) => uid(u) === id) ?? null;
+  const medicalUnit = (u) => [u.structureRole, u.role, u.kind, u.unitType, u.type, u.unitClass].some((x) => TOE_MEDICAL_KINDS.has(x));
+  const position = (u) => u?.position ?? u?.pos ?? u?.mgrs ?? null;
+  const legacy = (id) => /^(stab_rear_|medevac_hq_)/.test(String(id ?? ""));
+  const usable = (u) => u && (u.destroyed !== true) && u.alive !== false;
+  const vehicleUsable = (u) => usable(u) && u.vehicleLost !== true && classifyVehicleState(u) === "operational";
+  const hasVehicle = (u) => Boolean(u.vehicle && (typeof u.vehicle === "object"))
+    || (Array.isArray(u.vehicles) && u.vehicles.some(Boolean))
+    || (Array.isArray(u.equipment) && u.equipment.some((e) => e && Number(e.current) > 0 && ["truck", "ambulance", "apc", "apc_tracked", "apc_wheeled", "ifv", "car", "jeep", "btr", "vehicle"].includes(e.category)));
+
+  const stores = [state.logisticsBySide, state.setup?.logisticsBySide, state.sandboxSetup?.logisticsBySide];
+  const store = stores.find((x) => x && typeof x === "object") ?? {};
+  for (const [side, net] of Object.entries(store)) {
+    if (!net || typeof net !== "object") continue;
+    for (const n of Array.isArray(net.nodes) ? net.nodes : []) {
+      if (!n || n.id == null || legacy(n.id) || !TOE_MEDICAL_KINDS.has(n.kind) || n.destroyed === true) continue;
+      if (n.hostUnitId != null) {
+        const host = find(n.hostUnitId);
+        if (!usable(host)) continue;
+      }
+      points.push({ id: n.id, side: sideGroup(n.side ?? side), name: n.labelRu ?? n.name ?? null, pos: position(n), capacity: n.capacity });
+    }
+    for (const c of Array.isArray(net.carriers) ? net.carriers : []) {
+      if (!c || c.id == null || legacy(c.id) || c.lost === true || c.destroyed === true) continue;
+      const u = find(c.unitId);
+      if (!vehicleUsable(u)) continue;
+      const detachedEvac = c.detached === true && TOE_EVAC_ROLES.has(c.detachRole);
+      if (!detachedEvac && c.kind !== "battalion_medical") continue;
+      vehicles.push({ id: c.id, unitId: uid(u), side: sideGroup(c.side ?? u.side ?? side), name: c.name ?? u.name ?? null,
+        pos: c.position ?? c.pos ?? position(u), src: c, unit: u });
+    }
+  }
+  for (const u of units) {
+    const id = uid(u);
+    if (id == null || legacy(id) || !usable(u)) continue;
+    const medical = medicalUnit(u);
+    if (medical && !points.some((p) => p.id === id) && !Array.from(Object.values(store)).some((net) =>
+      Array.isArray(net?.nodes) && net.nodes.some((n) => n && n.hostUnitId === id && TOE_MEDICAL_KINDS.has(n.kind)))) {
+      points.push({ id, side: sideGroup(u.side), name: u.name ?? null, pos: position(u), capacity: u.capacity });
+    }
+    if (!vehicleUsable(u)) continue;
+    const detachedEvac = TOE_EVAC_ROLES.has(u.detachRole) && u.detached !== false;
+    if (!(detachedEvac || (medical && hasVehicle(u)))) continue;
+    if (vehicles.some((v) => v.id === id || v.unitId === id)) continue;
+    if (!detachedEvac && !hasVehicle(u)) continue;
+    vehicles.push({ id, unitId: id, side: sideGroup(u.side), name: u.name ?? null, pos: position(u), src: u, unit: u });
+  }
+  return { points, vehicles };
 }
 
 /** Создаёт world.casevac при отсутствии (новая партия или старое сохранение). */
 export function ensureCasevacState(state) {
   if (!state || typeof state !== "object") return null;
   if (!state.casevac || typeof state.casevac !== "object" || !Array.isArray(state.casevac.vehicles) || !Array.isArray(state.casevac.stabPoints)) {
-    state.casevac = createDefaultCasevac(state);
+    state.casevac = createEmptyCasevac(state);
   }
+  dropLegacyDefaultCasevac(state);
   if (!Array.isArray(state.casevac.queue)) state.casevac.queue = [];
   if (!Array.isArray(state.casevac.inProgress)) state.casevac.inProgress = [];
   if (!Array.isArray(state.casevac.delivered)) state.casevac.delivered = [];
@@ -1355,7 +1467,13 @@ function placeLabel(o) {
 export function setCasevacStaging(state, { stabilizationPoint = null, medevacVehicle = null } = {}) {
   if (!state || typeof state !== "object") return { ok: false, reason: "invalid_state" };
   const cv = ensureCasevacState(state);
-  const fail = (reason) => ({ ok: false, reason, stabilizationPoint: deepClone(cv.stabPoints[0] ?? null), medevacVehicle: deepClone(cv.vehicles[0] ?? null), casevac: cv });
+  const messages = {
+    stabilization_point_not_toe: "Нет штатного медицинского пункта для размещения.",
+    medevac_vehicle_not_toe: "Нет штатной эвакуационной машины для размещения.",
+    casevac_side_mismatch: "Медицинский пункт и эвакуационная машина должны принадлежать одной стороне.",
+  };
+  const fail = (reason) => ({ ok: false, reason, ...(messages[reason] ? { reasonRu: messages[reason] } : {}),
+    stabilizationPoint: deepClone(cv.stabPoints[0] ?? null), medevacVehicle: deepClone(cv.vehicles[0] ?? null), casevac: cv });
   if (!isPlanningPhase(state)) return fail("not_planning_phase");
   if (!stabilizationPoint && !medevacVehicle) return fail("nothing_to_place");
   if (stabilizationPoint !== null && typeof stabilizationPoint !== "object") return fail("invalid_stabilization_point");
@@ -1369,20 +1487,84 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
   if (spParse.norm && !withinAoBounds(state, spParse.norm)) return fail("stabilization_point_outside_ao");
   if (vParse.norm && !withinAoBounds(state, vParse.norm)) return fail("medevac_vehicle_outside_ao");
 
-  const spId = stabilizationPoint?.id ?? cv.stabPoints[0]?.id ?? null;
-  let sp = cv.stabPoints.find((p) => p.id === spId) ?? null;
-  const vId = medevacVehicle?.id ?? cv.vehicles[0]?.id ?? null;
-  let v = cv.vehicles.find((x) => x.id === vId) ?? null;
+  const assets = toeCasevacAssets(state);
+  const explicitId = (spec) => spec?.id ?? spec?.unitId ?? spec?.carrierId ?? null;
+  const player = sideGroup(state.playerSide ?? "zsu");
+  const matches = (x, id) => x && (x.id === id || (x.unitId !== undefined && x.unitId === id));
+  const own = (x) => !x.side || sideGroup(x.side) === (player ?? "zsu");
+
+  let sp = null;
+  let spAsset = null;
+  if (stabilizationPoint) {
+    const id = explicitId(stabilizationPoint);
+    if (id !== null) {
+      sp = cv.stabPoints.find((p) => p.id === id) ?? null;
+      spAsset = assets.points.find((p) => p.id === id) ?? null;
+    } else {
+      sp = cv.stabPoints[0] ?? null;
+      if (!sp) spAsset = assets.points.find(own) ?? null;
+    }
+    if (!sp && !spAsset) return fail("stabilization_point_not_toe");
+    const source = sp ?? spAsset;
+    if (stabilizationPoint.side !== undefined && sideGroup(stabilizationPoint.side) !== sideGroup(source.side)) return fail("casevac_side_mismatch");
+    if (!sp && !spParse.norm && !spAsset.pos) return fail("stabilization_point_coordinates_required");
+  } else if (cv.stabPoints.length) {
+    sp = null;
+  }
+
+  let v = null;
+  let vAsset = null;
+  if (medevacVehicle) {
+    const id = explicitId(medevacVehicle);
+    if (id !== null) {
+      v = cv.vehicles.find((x) => x.id === id) ?? cv.vehicles.find((x) => x.sourceUnitId === id) ?? null;
+      vAsset = assets.vehicles.find((x) => x.id === id) ?? assets.vehicles.find((x) => matches(x, id)) ?? null;
+    } else {
+      v = cv.vehicles[0] ?? null;
+      if (!v) vAsset = assets.vehicles.find(own) ?? null;
+    }
+    if (!v && !vAsset) return fail("medevac_vehicle_not_toe");
+    const source = v ?? vAsset;
+    if (medevacVehicle.side !== undefined && sideGroup(medevacVehicle.side) !== sideGroup(source.side)) return fail("casevac_side_mismatch");
+  } else if (sp && spParse.norm) {
+    v = cv.vehicles.find((x) => x.homeStabPointId === sp.id) ?? null;
+  }
+
   if (v && v.stage !== "idle_at_stab" && (vParse.norm || spParse.norm)) return fail("medevac_vehicle_busy");
+
+  const targetPoint = sp ?? spAsset ?? cv.stabPoints.find((p) => {
+    const vehicle = v ?? vAsset;
+    return p && (!vehicle?.side || !p.side || sideGroup(p.side) === sideGroup(vehicle.side));
+  }) ?? null;
+  if (medevacVehicle && typeof medevacVehicle.homeStabPointId === "string") {
+    const home = cv.stabPoints.find((p) => p.id === medevacVehicle.homeStabPointId)
+      ?? (spAsset && spAsset.id === medevacVehicle.homeStabPointId ? spAsset : null);
+    const vehicle = v ?? vAsset;
+    if (home && home.side && vehicle?.side && sideGroup(home.side) !== sideGroup(vehicle.side)) return fail("casevac_side_mismatch");
+  }
+  if (vAsset && !v) {
+    const vehicleSide = vAsset.side;
+    if (stabilizationPoint && targetPoint?.side && vehicleSide && sideGroup(targetPoint.side) !== sideGroup(vehicleSide)) return fail("casevac_side_mismatch");
+    if (!vParse.norm && !vAsset.pos && !targetPoint) return fail("medevac_vehicle_coordinates_required");
+  }
+
+  let newSp = null;
+  try {
+    if (spAsset && !sp) {
+      newSp = createStabilizationPoint({ id: spAsset.id, side: spAsset.side, name: typeof stabilizationPoint.name === "string" ? stabilizationPoint.name : spAsset.name,
+        pos: spParse.norm ? posFromNorm(spParse.norm) : spAsset.pos, ...(finiteNum(spAsset.capacity) ? { capacity: spAsset.capacity } : {}) });
+      newSp.sourceUnitId = spAsset.id;
+    }
+  } catch {
+    return fail("invalid_stabilization_point_coordinates");
+  }
 
   const changes = [];
   if (stabilizationPoint) {
     if (!sp) {
-      if (!spParse.norm) return fail("stabilization_point_coordinates_required");
-      sp = createStabilizationPoint({ id: spId ?? ("stab_" + (cv.stabPoints.length + 1)), side: stabilizationPoint.side ?? state.playerSide ?? "zsu",
-        name: stabilizationPoint.name ?? null, pos: posFromNorm(spParse.norm), capacity: stabilizationPoint.capacity });
+      sp = newSp;
       cv.stabPoints.push(sp);
-      changes.push("создан " + sp.name);
+      changes.push("размещён " + sp.name);
     } else {
       if (spParse.norm) {
         const fresh = createStabilizationPoint({ id: sp.id, pos: posFromNorm(spParse.norm) });
@@ -1392,21 +1574,36 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
       }
       if (typeof stabilizationPoint.name === "string") sp.name = stabilizationPoint.name;
       if (finiteNum(stabilizationPoint.capacity)) sp.capacity = Math.max(0, Math.floor(stabilizationPoint.capacity));
-      if (stabilizationPoint.side !== undefined) sp.side = stabilizationPoint.side;
       changes.push("стабпункт «" + sp.name + "» — " + placeLabel(sp));
     }
   }
   if (medevacVehicle && !v) {
-    const home = medevacVehicle.homeStabPointId ?? sp?.id ?? cv.stabPoints[0]?.id ?? null;
-    const homeSp = cv.stabPoints.find((p) => p.id === home) ?? null;
-    const at = vParse.norm ? posFromNorm(vParse.norm) : homeSp ? homeSp.pos : null;
-    if (!at) return fail("medevac_vehicle_coordinates_required");
-    v = createMedevacVehicle({ ...medevacVehicle, id: vId ?? ("medevac_" + (cv.vehicles.length + 1)), pos: at, mgrs: null, homeStabPointId: home });
+    const requestedHome = medevacVehicle.homeStabPointId;
+    const homeSp = (requestedHome != null ? cv.stabPoints.find((p) => p.id === requestedHome && (!p.side || !vAsset.side || sideGroup(p.side) === sideGroup(vAsset.side))) : null)
+      ?? (sp && (!sp.side || !vAsset.side || sideGroup(sp.side) === sideGroup(vAsset.side)) ? sp : null)
+      ?? cv.stabPoints.find((p) => !p.side || !vAsset.side || sideGroup(p.side) === sideGroup(vAsset.side)) ?? null;
+    const at = vParse.norm ? posFromNorm(vParse.norm) : (vAsset.pos ?? homeSp?.pos ?? null);
+    const src = vAsset.src ?? {};
+    const u = vAsset.unit ?? {};
+    const props = {};
+    for (const k of ["litterCapacity", "ambulatoryCapacity", "mobilityClass", "maxSpeedKmh", "armorLevel", "model"]) {
+      const value = src[k] ?? u[k] ?? u.vehicle?.[k];
+      if (value !== undefined && value !== null) props[k] = value;
+    }
+    // Числовые ограничения переносятся только из существующего штатного средства;
+    // явная настройка параметров уже зарегистрированной машины остаётся ниже.
+    for (const k of ["litterCapacity", "ambulatoryCapacity", "maxSpeedKmh", "armorLevel"]) {
+      if (finiteNum(medevacVehicle[k])) props[k] = medevacVehicle[k];
+      else if (k in props && !finiteNum(props[k])) delete props[k];
+    }
+    v = createMedevacVehicle({ ...props, id: vAsset.id, side: vAsset.side, name: vAsset.name,
+      pos: at, mgrs: null, homeStabPointId: homeSp?.id ?? null });
+    v.sourceUnitId = vAsset.unitId;
     cv.vehicles.push(v);
     changes.push("добавлена " + v.name);
   } else if (v) {
     const spec = medevacVehicle ?? {};
-    if (typeof spec.homeStabPointId === "string" && cv.stabPoints.some((p) => p.id === spec.homeStabPointId)) v.homeStabPointId = spec.homeStabPointId;
+    if (typeof spec.homeStabPointId === "string" && cv.stabPoints.some((p) => p.id === spec.homeStabPointId && (!p.side || !v.side || sideGroup(p.side) === sideGroup(v.side)))) v.homeStabPointId = spec.homeStabPointId;
     if (vParse.norm) {
       const fresh = createMedevacVehicle({ id: v.id, pos: posFromNorm(vParse.norm) });
       v.pos = fresh.pos;
@@ -1422,10 +1619,15 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
     if (finiteNum(spec.litterCapacity)) v.litterCapacity = Math.max(0, Math.floor(spec.litterCapacity));
     if (finiteNum(spec.ambulatoryCapacity)) v.ambulatoryCapacity = Math.max(0, Math.floor(spec.ambulatoryCapacity));
     if (typeof spec.mobilityClass === "string") v.mobilityClass = spec.mobilityClass.toLowerCase() === "tracked" ? "tracked" : "wheeled";
-    if (finiteNum(spec.maxSpeedKmh) && spec.maxSpeedKmh > 0) v.maxSpeedKmh = spec.maxSpeedKmh;
+    if (finiteNum(spec.maxSpeedKmh)) v.maxSpeedKmh = spec.maxSpeedKmh;
     if (finiteNum(spec.armorLevel)) v.armorLevel = Math.max(0, spec.armorLevel);
-    if (spec.side !== undefined) v.side = spec.side;
     if (medevacVehicle || spParse.norm) changes.push("медмашина «" + v.name + "» — " + placeLabel(v));
+  }
+  // Если машина была размещена раньше медицинского пункта, связываем её с размещённым пунктом той же стороны.
+  if (stabilizationPoint && sp) {
+    for (const existing of cv.vehicles) {
+      if (existing && !existing.homeStabPointId && (!existing.side || !sp.side || sideGroup(existing.side) === sideGroup(sp.side))) existing.homeStabPointId = sp.id;
+    }
   }
   cv.staging = { defaultPlacement: false, placedTurn: state.turn ?? null };
   linkCasevacUnits(state);
@@ -1482,6 +1684,11 @@ export function submitCasevacRequest(state, { unitId, soldierIds = null, priorit
     return { ok: false, request: null, queueLength: qLen(), reason: missing.length ? "soldier_not_found" : unwounded.length ? "soldier_not_wounded" : "no_soldiers",
       rejected: [...missing.map((id) => ({ soldierId: id, reason: "soldier_not_found" })), ...unwounded.map((id) => ({ soldierId: id, reason: "soldier_not_wounded" }))] };
   }
+  if (!casevacPairAvailable(cv, sideGroup(unit.side)) && !hasToeLogisticsMedicalAssets(state, sideGroup(unit.side))) {
+    const reasonRu = "Нет штатного медицинского пункта или штатной эвакуационной машины. Раненые остаются на месте под обычным учётом TCCC.";
+    return { ok: false, request: null, queueLength: qLen(), reason: "no_toe_casevac_assets", reasonRu,
+      rejected: ids.map((id) => ({ soldierId: id, reason: "no_toe_casevac_assets", reasonRu })) };
+  }
   const pr = typeof priority === "string"
     ? ({ urgent: 3, priority: 2, routine: 1 }[priority.toLowerCase()] ?? 0)
     : (finiteNum(priority) ? priority : 0);
@@ -1492,7 +1699,15 @@ export function submitCasevacRequest(state, { unitId, soldierIds = null, priorit
   for (const e of res.events || []) {
     casevacLog(state, e.text, { type: e.type, requestId: res.requestId, soldierIds: e.soldierIds ?? ids }, unit.id, unit.side);
   }
-  return { ok: true, request: res.request, requestId: res.requestId, queueLength: qLen(), reason: null, rejected };
+  let createdTask = null;
+  const side = sideGroup(unit.side);
+  if (isPlayerControlledSide(state, side)) {
+    try {
+      const g = generateLogisticsRequests(state, side);
+      createdTask = (g?.created || []).find((t) => t.kind === "evac_casualties" && String(t.pointId) === String(unit.id ?? unit.unitId)) ?? null;
+    } catch { /* очередь не обязательна */ }
+  }
+  return { ok: true, request: res.request, requestId: res.requestId, task: createdTask, queueLength: qLen(), reason: null, rejected };
 }
 
 /** Раненые под управлением челнока: составной ключ «unitId/soldierId». */
@@ -1571,6 +1786,8 @@ function stepCasevacForTurn(state, sink) {
   const cv = ensureCasevacState(state);
   const dt = state.turnDurationMin;
   const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("casevac_shuttle:turn:" + state.turn) : state.rng;
+  reconcileCancelledEvacTasks(state);
+  const skipVehicleIds = consumeSteppedEvacVehicleIds(state);
   let res;
   try {
     res = stepCasevacShuttleTurn(cv, {
@@ -1579,6 +1796,8 @@ function stepCasevacForTurn(state, sink) {
       terrain: casevacTerrain(state),
       enemyFireZones: deriveCasevacFireZones(state),
       rng,
+          canAutoDispatch: (v) => !isPlayerControlledSide(state, v?.side),
+      skipVehicleIds,
     });
   } catch (e) {
     addLog(state, "tccc", { category: "эвакуация", text: "Ошибка челночной эвакуации CASEVAC: " + (e?.message ?? e) }, sink);
@@ -5631,17 +5850,12 @@ function resolveDestroyedVehicleOccupants(state, u, sink) {
 
 
 // ---------------------------------------------------------------------------
-// Выезд ремонтников к обездвиженной машине.
-// Если requestRepair отказал из-за дальности (> 200 м), ближайшее свободное ремонтное
-// подразделение своей стороны получает маршрут к машине. Приоритет: узлы rmtz_vtz
-// (structureNodeId / id содержит rmtz_vtz), затем прочие maintenance / repair_base;
-// внутри группы — ближайшее, при равенстве — по id.
-// Обход известного противника: если на отрезке «ремонтник → машина» есть контакт Known
+// Маршрут к цели задачи логистики.
+// Обход известного противника: если на отрезке «средство → цель» есть контакт Known
 // (detected/identified) ближе REPAIR_THREAT_CLEARANCE_M, добавляется промежуточная точка
-// в сторону от контакта. Точка остановки — в 150 м от машины со стороны ремонтника,
+// в сторону от контакта. Точка остановки — в 150 м от цели со стороны средства,
 // то есть на своей стороне; если рядом с ней известный противник, выбирается точка
-// в 150 м от машины в сторону от противника.
-// Учёт: state.repairDispatch[vehicleId] = { repairUnitId, startedTurn, ... }.
+// в 150 м от цели в сторону от противника.
 // ---------------------------------------------------------------------------
 
 const REPAIR_RANGE_M = 200;
@@ -5655,23 +5869,6 @@ function ensureLogisticsBySide(state) {
   const fromSetup = [state.setup?.logisticsBySide, state.sandboxSetup?.logisticsBySide]
     .find((x) => x && typeof x === "object" && Object.keys(x).length > 0);
   if (fromSetup) state.logisticsBySide = fromSetup;
-}
-
-function isRmtzVtz(m) {
-  return [m?.structureNodeId, m?.id, m?.unitType, m?.type].some((x) => typeof x === "string" && x.includes("rmtz_vtz"));
-}
-
-function repairUnitAvailable(m) {
-  if (!m || !unitAlive(m)) return false;
-  if (m.vehicleLost === true) return false;
-  if (classifyVehicleState(m) === "destroyed" || classifyVehicleState(m) === "immobilized") return false;
-  return true;
-}
-
-function distOrInf(a, b) {
-  if (!a?.position || !b?.position) return Infinity;
-  const d = distanceMeters(a.position, b.position);
-  return Number.isFinite(d) ? d : Infinity;
 }
 
 function pointSegmentDistanceM(p, a, b) {
@@ -5739,112 +5936,280 @@ function assignRepairRoute(state, repair, waypoints) {
   return { ok: true };
 }
 
-function stepRepairDispatch(state, units, classes, log) {
-  ensureLogisticsBySide(state);
-  // Локальный учёт; в state сохраняется только при наличии выездов ремонтников.
-  const dispatch = state.repairDispatch && typeof state.repairDispatch === "object" ? state.repairDispatch : {};
-  const byId = new Map((state.units || []).filter(Boolean).map((u) => [String(u.id), u]));
-  const label = (u) => "«" + (u?.name ?? u?.id) + "»";
+/** Миграция старых сохранений: отменяет автоматические выезды ремонтников прежнего движка. */
+export function dropLegacyRepairDispatch(state) {
+  if (!state || typeof state !== "object" || !Object.prototype.hasOwnProperty.call(state, "repairDispatch")) return false;
+  delete state.repairDispatch;
+  for (const u of state.units || []) {
+    if (u && u.route && typeof u.route === "object" && Object.prototype.hasOwnProperty.call(u.route, "repairDispatchFor")) {
+      u.route = null;
+      u.etaMin = 0;
+      u.etaTurns = 0;
+    }
+  }
+  addLog(state, "command", {
+    category: "восстановление машин",
+    text: "Автоматические выезды ремонтников из старого сохранения отменены. Ремонт выполняется только по назначенной задаче логистики.",
+  });
+  return true;
+}
 
-  // Сопровождение уже отправленных ремонтников.
-  for (const vehicleId of Object.keys(dispatch).sort()) {
-    const d = dispatch[vehicleId];
-    const v = byId.get(String(vehicleId));
-    const m = byId.get(String(d?.repairUnitId));
-    const vState = v ? classifyVehicleState(v) : "destroyed";
-    if (!v || vState !== "immobilized" || (v.repair && v.repair.status === "in_progress" && v.repair.maintenanceUnitId !== d.repairUnitId)) {
-      if (v && v.repair && v.repair.status === "completed" && d.arrivedTurn != null) {
-        log(v, label(v) + ": ремонт завершён, выезд ремонтников " + label(m) + " закрыт.");
+
+// ---------------------------------------------------------------------------
+// Исполнение очереди задач логистики (контракт logistics_task_queue_contract.md).
+// Правило: автоматической логистики нет; ремонтные подразделения выезжают только
+// по назначенной задаче. Назначение выполняет игрок, а для сторон ИИ —
+// generateLogisticsRequests (назначение по замыслу стороны, SANDBOX).
+// На каждое средство — одна задача за раз: по приоритету, затем по порядку очереди.
+// Статусы: assigned → en_route → executing → done / failed.
+// ---------------------------------------------------------------------------
+
+let logisticsEvacHandler = null;
+
+/** Обработчик задач evac_casualties (MEDMODEL). Без обработчика задача остаётся assigned. */
+export function registerLogisticsEvacHandler(handler) {
+  logisticsEvacHandler = typeof handler === "function" ? handler : null;
+  return logisticsEvacHandler;
+}
+registerLogisticsEvacHandler(handleEvacCasualtiesTask);
+
+const LOGISTICS_TASK_PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
+const LOGISTICS_TASK_OPEN = new Set(["assigned", "en_route", "executing"]);
+
+function logisticsAssetUnit(state, side, assetId) {
+  const units = state.units || [];
+  const direct = units.find((u) => u && String(u.id) === String(assetId));
+  if (direct) return direct;
+  for (const net of [state.logisticsBySide?.[side], state.sandboxSetup?.logisticsBySide?.[side], state.setup?.logisticsBySide?.[side]]) {
+    const c = net?.carriers?.find((x) => x && String(x.id) === String(assetId));
+    if (c) return units.find((u) => u && String(u.id) === String(c.unitId)) ?? null;
+  }
+  return null;
+}
+
+function logisticsTarget(state, task) {
+  if (task.targetUnitId != null) {
+    const u = (state.units || []).find((x) => x && String(x.id) === String(task.targetUnitId));
+    return u ? { unit: u, position: u.position } : null;
+  }
+  if (task.pointId != null) {
+    const id = String(task.pointId);
+    const u = (state.units || []).find((x) => x && (String(x.id) === id || String(x.id) === id.split(":")[0]));
+    if (u) return { unit: u, position: u.position };
+    const pools = [state.logisticsPoints, state.points];
+    for (const p of pools) {
+      const hit = Array.isArray(p) ? p.find((x) => x && String(x.id ?? x.pointId) === id) : null;
+      if (hit?.position) return { unit: null, position: hit.position };
+    }
+  }
+  return null;
+}
+
+function setLogisticsTaskStatus(task, status, reasonRu) {
+  task.status = status;
+  if (reasonRu !== undefined) task.reasonRu = reasonRu;
+}
+
+function deliverLogisticsSupply(task, target) {
+  const cargo = task.cargo && typeof task.cargo === "object" ? task.cargo : {};
+  if (task.kind === "supply_water_rations") {
+    const e = target.endurance && typeof target.endurance === "object" ? target.endurance : null;
+    const add = (key, alt, amount) => {
+      if (!(amount > 0)) return 0;
+      if (e && typeof e[key] === "number") { e[key] += amount; return amount; }
+      if (typeof target[alt] === "number") { target[alt] += amount; return amount; }
+      if (e) { e[key] = amount; return amount; }
+      target[alt] = amount;
+      return amount;
+    };
+    const w = add("waterL", "waterL", Number(cargo.waterL) || 0);
+    const r = add("rations", "rations", Number(cargo.rations) || 0);
+    return { ok: true, waterL: w, rations: r };
+  }
+  const delivery = task.kind === "supply_fuel"
+    ? { fuelLiters: Number(cargo.fuelLiters) || 0 }
+    : { ammo: cargo.ammoByType && typeof cargo.ammoByType === "object" ? { ...cargo.ammoByType } : (cargo.ammo ?? {}) };
+  const res = executeResupply(target, delivery);
+  return { ok: res.ok !== false, report: res.report };
+}
+
+// Солдаты резерва под эвакуацией из машин не становятся заменой экипажа.
+function availableRecrewDonors(state, donor, options) {
+  const api = vehicleCasevacApiFor(options);
+  const soldiers = Array.isArray(donor.soldiers) ? donor.soldiers : [];
+  if (soldiers.length) {
+    return soldiers.filter((s) => s && !soldierDead(s) && !inVehicleCasevac(api, state, s.id)).length;
+  }
+  return Number(donor.personnelCount) || 0;
+}
+
+function recrewFromLogisticsDonor(state, vehicle, donor, options) {
+  const api = vehicleCasevacApiFor(options);
+  const held = [];
+  if (Array.isArray(donor.soldiers) && api) {
+    donor.soldiers = donor.soldiers.filter((s, i) => {
+      if (s && inVehicleCasevac(api, state, s.id)) { held.push({ i, s }); return false; }
+      return true;
+    });
+  }
+  try {
+    if (held.length && donor.soldiers.length === 0) {
+      return { ok: false, reasonRu: "В резерве недостаточно живых солдат вне эвакуации: нужно " + recrewCountFor(vehicle) + ", есть 0." };
+    }
+    return recrewVehicle(vehicle, donor, state);
+  } finally {
+    for (const h of held.reverse()) donor.soldiers.splice(Math.min(h.i, donor.soldiers.length), 0, h.s);
+  }
+}
+
+function stepLogisticsTaskQueueTurn(state, sink, options = {}) {
+  const results = [];
+  // Стороны ИИ: заявки и назначение по замыслу выполняет модуль очереди.
+  for (const side of ["zsu", "rf"]) {
+    if (isPlayerControlledSide(state, side)) continue;
+    try { generateLogisticsRequests(state, side); } catch { /* очередь не обязательна */ }
+  }
+  const store = state.logisticsTasksBySide;
+  if (!store || typeof store !== "object") return results;
+  const log = (u, text, details) => addLog(state, "tccc", { unitId: u?.id ?? null, side: u?.side ?? null, category: "логистика", text, details }, sink);
+  const label = (u) => "«" + (u?.name ?? u?.id ?? "?") + "»";
+  const evac = options?.logisticsEvacHandler === null ? null : (options?.logisticsEvacHandler ?? logisticsEvacHandler);
+
+  for (const side of Object.keys(store).sort()) {
+    const q = store[side];
+    if (!q || !Array.isArray(q.tasks)) continue;
+    const byAsset = new Map();
+    for (const t of q.tasks) {
+      if (!t || !LOGISTICS_TASK_OPEN.has(t.status) || t.assignedAssetId == null) continue;
+      const k = String(t.assignedAssetId);
+      if (!byAsset.has(k)) byAsset.set(k, []);
+      byAsset.get(k).push(t);
+    }
+    for (const assetId of [...byAsset.keys()].sort()) {
+      const queue = byAsset.get(assetId).sort((a, b) =>
+        ((LOGISTICS_TASK_PRIORITY_RANK[a.priority] ?? 1) - (LOGISTICS_TASK_PRIORITY_RANK[b.priority] ?? 1)) || ((a.order ?? 0) - (b.order ?? 0)) || String(a.id).localeCompare(String(b.id)));
+      // Одна задача за раз: сначала уже начатая, иначе первая по приоритету и порядку.
+      const task = queue.find((t) => t.status === "en_route" || t.status === "executing") ?? queue[0];
+      const asset = logisticsAssetUnit(state, side, assetId);
+      const failTask = (reasonRu) => {
+        setLogisticsTaskStatus(task, "failed", reasonRu);
+        if (asset?.route && asset.route.logisticsTaskFor === task.id) asset.route = null;
+        log(asset, label(asset) + ": задача " + task.id + " не выполнена — " + reasonRu, { taskId: task.id, status: "failed" });
+        results.push({ taskId: task.id, status: "failed", reasonRu });
+      };
+      if (task.kind === "evac_casualties") {
+        if (typeof evac === "function") {
+          try { evac(state, task, { turnNumber: state.turn, turnMinutes: state.turnDurationMin, assetUnit: asset }); } catch (e) { /* обработчик отвечает за статус */ }
+        }
+        results.push({ taskId: task.id, status: task.status, evac: typeof evac === "function" });
+        continue;
+      }
+      const isRecrew = task.kind === "recrew_vehicle";
+      if (!asset) { failTask(isRecrew ? "Резервное подразделение не найдено." : "Назначенное средство не найдено."); continue; }
+      if (isRecrew) {
+        // Резерв может быть пешим подразделением: состояние машины донора не проверяем.
+        const donorSoldiers = Array.isArray(asset.soldiers) ? asset.soldiers.filter(Boolean) : [];
+        const living = donorSoldiers.length ? donorSoldiers.filter((s) => !soldierDead(s)).length : (Number(asset.personnelCount) || 0);
+        if (living <= 0) {
+          failTask("Резервное подразделение " + label(asset) + " погибло: живых солдат нет.");
+          continue;
+        }
       } else {
-        log(v ?? { id: vehicleId }, label(v ?? { id: vehicleId }) + ": выезд ремонтников отменён — машина потеряна, отремонтирована или больше не обездвижена.");
-      }
-      if (m && m.route && m.route.repairDispatchFor === String(vehicleId)) m.route = null;
-      delete dispatch[vehicleId];
-      continue;
-    }
-    if (!m || !repairUnitAvailable(m)) {
-      log(v, label(v) + ": выезд ремонтников отменён — ремонтное подразделение " + label(m ?? { id: d.repairUnitId }) + " потеряно.");
-      delete dispatch[vehicleId];
-      continue;
-    }
-    const dist = distOrInf(v, m);
-    if (dist <= REPAIR_RANGE_M) {
-      if (d.arrivedTurn == null) {
-        d.arrivedTurn = state.turn;
-        log(v, label(m) + ": прибыли к " + label(v) + " (" + Math.round(dist) + " м).");
-      }
-      if (!(v.repair && v.repair.status === "in_progress")) {
-        const r = requestRepair(v, m);
-        if (r.ok) {
-          d.repairStartedTurn = state.turn;
-          if (m.route && m.route.repairDispatchFor === String(vehicleId)) m.route = null;
-          log(v, label(v) + ": ремонт начат силами " + label(m) + ". " + r.reasonRu);
-        } else {
-          log(v, label(v) + ": ремонт не начат — " + r.reasonRu);
+        const assetState = classifyVehicleState(asset);
+        if (!unitAlive(asset) || assetState === "destroyed" || assetState === "crew_lost" || asset.vehicleLost === true) {
+          failTask("Средство " + label(asset) + " потеряно или без экипажа.");
+          continue;
         }
       }
-      if (v.repair && v.repair.status === "completed") {
-        log(v, label(v) + ": ремонт завершён, выезд ремонтников " + label(m) + " закрыт.");
-        delete dispatch[vehicleId];
+      const tgt = logisticsTarget(state, task);
+      if (!tgt || !tgt.position) { failTask("Цель задачи отсутствует."); continue; }
+      if (tgt.unit && (!unitAlive(tgt.unit) && classifyVehicleState(tgt.unit) !== "immobilized" && classifyVehicleState(tgt.unit) !== "crew_lost")) {
+        // цель без живых бойцов, но машина может быть обездвижена — проверяем ниже
       }
-      continue;
-    }
-    // Ещё в пути: если маршрут снят или закончился, а до машины дальше 200 м, задать маршрут снова.
-    const onRoute = m.route && m.route.repairDispatchFor === String(vehicleId);
-    if (!onRoute && d.arrivedTurn == null) {
-      const plan = planRepairDispatchRoute(state, m, v);
-      const a = assignRepairRoute(state, m, plan.waypoints);
-      if (a.ok) {
-        m.route.repairDispatchFor = String(vehicleId);
-        log(v, label(m) + ": маршрут к " + label(v) + " задан повторно (" + Math.round(dist) + " м).");
+      if (tgt.unit && classifyVehicleState(tgt.unit) === "destroyed") { failTask("Целевая машина уничтожена."); continue; }
+      if (isRecrew) {
+        if (!tgt.unit) { failTask("Цель замены экипажа не является машиной."); continue; }
+        if (!crewLost(tgt.unit)) { failTask("Замена экипажа нужна, когда экипаж погиб."); continue; }
+        const need = recrewCountFor(tgt.unit);
+        const have = availableRecrewDonors(state, asset, options);
+        if (have < need) {
+          failTask("В резерве " + label(asset) + " недостаточно живых солдат: нужно " + need + ", есть " + have + ".");
+          continue;
+        }
       }
-    }
-  }
+      const isVehicleJob = task.kind === "repair" || task.kind === "recover_vehicle";
+      if (isVehicleJob && tgt.unit) {
+        const ts = classifyVehicleState(tgt.unit);
+        if (task.status !== "executing" && ts !== "immobilized" && ts !== "crew_lost") {
+          if (tgt.unit.repair?.status === "completed" || ts === "operational") { failTask("Целевая машина больше не требует ремонта или эвакуации."); continue; }
+        }
+      }
+      const dist = asset.position && tgt.position ? distanceMeters(asset.position, tgt.position) : Infinity;
+      const arrived = dist <= REPAIR_RANGE_M;
 
-  // Новые заявки.
-  const assigned = new Set(Object.values(dispatch).map((d) => String(d?.repairUnitId)));
-  for (const u of units) {
-    if (classes.get(u) !== "immobilized") continue;
-    if (u.repair && u.repair.status === "in_progress") continue;
-    if (dispatch[String(u.id)]) continue;
-    const maint = (state.units || [])
-      .filter((m) => m && m !== u && m.side === u.side && ["maintenance", "repair_base"].includes(m.structureRole || m.role))
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    if (!maint.length) {
-      log(u, label(u) + ": ремонт невозможен — на стороне нет ремонтных подразделений.");
-      continue;
+      if (task.status === "assigned" || (task.status === "en_route" && !arrived)) {
+        if (!arrived) {
+          const onRoute = asset.route && asset.route.logisticsTaskFor === task.id;
+          if (!onRoute) {
+            const plan = planRepairDispatchRoute(state, asset, { position: tgt.position });
+            const a = assignRepairRoute(state, asset, plan.waypoints);
+            if (!a.ok) { failTask("Маршрут к цели невозможен: " + a.reason + "."); continue; }
+            asset.route.logisticsTaskFor = task.id;
+            log(asset, label(asset) + ": выдвигается к цели задачи " + task.id + " (" + Math.round(dist) + " м)" + (plan.avoided ? ", маршрут в обход известного противника" : "") + ".", { taskId: task.id });
+          }
+          if (task.status === "assigned") setLogisticsTaskStatus(task, "en_route", "Средство выдвигается к цели.");
+          results.push({ taskId: task.id, status: task.status });
+          continue;
+        }
+      }
+
+      if (task.status !== "executing") {
+        if (asset.route && asset.route.logisticsTaskFor === task.id) asset.route = null;
+        setLogisticsTaskStatus(task, "executing", "Средство прибыло, работа начата.");
+        log(asset, label(asset) + ": прибыло к цели задачи " + task.id + " (" + Math.round(dist) + " м), работа начата.", { taskId: task.id });
+      }
+
+      if (isRecrew) {
+        const r = recrewFromLogisticsDonor(state, tgt.unit, asset, options);
+        if (!r || !r.ok) {
+          failTask(r?.reasonRu || "Экипаж не заменён.");
+          continue;
+        }
+        setLogisticsTaskStatus(task, "done", r.reasonRu);
+        log(tgt.unit, label(tgt.unit) + ": задача " + task.id + " выполнена — " + r.reasonRu, { taskId: task.id, status: "done" });
+        results.push({ taskId: task.id, status: "done" });
+        continue;
+      }
+
+      if (isVehicleJob) {
+        const v = tgt.unit;
+        if (!v) { failTask("Цель ремонта или эвакуации не является машиной."); continue; }
+        if (!(v.repair && v.repair.status === "in_progress" && v.repair.maintenanceUnitId === asset.id) && !(v.repair && v.repair.status === "completed")) {
+          const r = requestRepair(v, asset);
+          if (!r.ok) {
+            if (v.repair && v.repair.status === "in_progress") { results.push({ taskId: task.id, status: task.status }); continue; }
+            failTask(r.reasonRu);
+            continue;
+          }
+          log(v, label(v) + ": " + r.reasonRu + " Работу выполняет " + label(asset) + " по задаче " + task.id + ".");
+        }
+        if (v.repair && v.repair.status === "completed") {
+          setLogisticsTaskStatus(task, "done", task.kind === "recover_vehicle" ? "Машина восстановлена." : "Ремонт завершён.");
+          log(v, label(v) + ": задача " + task.id + " выполнена — " + task.reasonRu, { taskId: task.id, status: "done" });
+        }
+        results.push({ taskId: task.id, status: task.status });
+        continue;
+      }
+
+      if (!tgt.unit) { failTask("Цель снабжения не является подразделением."); continue; }
+      const d = deliverLogisticsSupply(task, tgt.unit);
+      if (!d.ok) { failTask("Снабжение не доставлено."); continue; }
+      setLogisticsTaskStatus(task, "done", "Снабжение доставлено.");
+      log(tgt.unit, label(tgt.unit) + ": задача " + task.id + " выполнена — снабжение доставлено силами " + label(asset) + ".", { taskId: task.id, status: "done" });
+      results.push({ taskId: task.id, status: "done" });
     }
-    let started = false;
-    let distanceRejected = false;
-    for (const m of maint) {
-      const r = requestRepair(u, m);
-      if (r.ok) { log(u, label(u) + ": " + r.reasonRu + " Ремонт выполняет " + label(m) + "."); started = true; break; }
-      log(u, label(u) + ": ремонт силами " + label(m) + " отклонён — " + r.reasonRu);
-      if (/дальше/.test(String(r.reasonRu))) distanceRejected = true;
-    }
-    if (started || !distanceRejected) continue;
-    const candidates = maint
-      .filter((m) => repairUnitAvailable(m) && !assigned.has(String(m.id)) && distOrInf(u, m) > REPAIR_RANGE_M)
-      .map((m) => ({ m, pref: isRmtzVtz(m) ? 0 : 1, d: distOrInf(u, m) }))
-      .sort((a, b) => a.pref - b.pref || a.d - b.d || String(a.m.id).localeCompare(String(b.m.id)));
-    if (!candidates.length) {
-      log(u, label(u) + ": свободных ремонтных подразделений для выезда нет.");
-      continue;
-    }
-    const pick = candidates[0].m;
-    const plan = planRepairDispatchRoute(state, pick, u);
-    const a = assignRepairRoute(state, pick, plan.waypoints);
-    if (!a.ok) {
-      log(u, label(pick) + ": выезд к " + label(u) + " невозможен — " + a.reason + ".");
-      continue;
-    }
-    pick.route.repairDispatchFor = String(u.id);
-    dispatch[String(u.id)] = { repairUnitId: pick.id ?? null, startedTurn: state.turn, arrivedTurn: null, repairStartedTurn: null };
-    state.repairDispatch = dispatch;
-    assigned.add(String(pick.id));
-    log(u, label(pick) + ": направлен к обездвиженной машине " + label(u) + " (" + Math.round(candidates[0].d) + " м)" + (plan.avoided ? ", маршрут в обход известного противника" : "") + ".");
   }
-  if (Object.keys(dispatch).length === 0 && "repairDispatch" in state) delete state.repairDispatch;
+  return results;
 }
 
 function stepVehicleRecoveryTurn(state, sink, options = {}) {
@@ -5922,8 +6287,9 @@ function stepVehicleRecoveryTurn(state, sink, options = {}) {
     }
   }
 
-  // 3a. Ремонт рядом стоящими ремонтниками, выезд дальних ремонтников и начало ремонта по прибытии.
-  stepRepairDispatch(state, units, classes, log);
+  // 3a. Исполнение очереди задач логистики. Автоматический выезд ремонтников отключён:
+  // requirement change 2027-01-01: repair only on player order per user.
+  const logisticsTasks = stepLogisticsTaskQueueTurn(state, sink, options);
 
   // 3. Ремонт обездвиженных машин.
   for (const u of units) {
@@ -5944,32 +6310,9 @@ function stepVehicleRecoveryTurn(state, sink, options = {}) {
     }
   }
 
-  // 4. Замена экипажа из резерва. Солдаты под эвакуацией из машин не доноры.
-  for (const u of units) {
-    if (classifyVehicleState(u) !== "crew_lost") continue;
-    const row = rowOf(u);
-    const donors = (state.units || [])
-      .filter((d) => d && d !== u && d.side === u.side)
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    for (const d of donors) {
-      const held = [];
-      if (Array.isArray(d.soldiers) && api) {
-        d.soldiers = d.soldiers.filter((s, i) => {
-          if (s && inVehicleCasevac(api, state, s.id)) { held.push({ i, s }); return false; }
-          return true;
-        });
-      }
-      let r;
-      try { r = recrewVehicle(u, d, state); } finally {
-        for (const h of held.reverse()) d.soldiers.splice(Math.min(h.i, d.soldiers.length), 0, h.s);
-      }
-      if (r.ok) {
-        row.recrew = { donorId: d.id ?? null, moved: r.moved ?? 0 };
-        log(u, label(u) + ": " + r.reasonRu);
-        break;
-      }
-    }
-  }
+  // 4. Замена экипажа выполняется только задачами recrew_vehicle из очереди логистики.
+  // requirement change 2027-01-01: recrew only on player order per user.
+  // ИИ назначает такие задачи через очередь по своему замыслу.
   for (const r of results) delete r.unit;
   return results;
 }
@@ -5979,7 +6322,13 @@ function stepVehicleCasevacForTurn(state, sink, options = {}) {
   if (!api || typeof api.stepVehicleCasevacTurn !== "function") return null;
   const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("vehicle_casevac") : state.rng;
   try {
-    const res = api.stepVehicleCasevacTurn(state, { turnMinutes: state.turnDurationMin, turnNumber: state.turn, rng });
+    const res = api.stepVehicleCasevacTurn(state, {
+      turnMinutes: state.turnDurationMin,
+      turnNumber: state.turn,
+      rng,
+      canAutoDispatch: (side) => !isPlayerControlledSide(state, side),
+      skipTransportIds: getOpenEvacTaskAssetIds(state),
+    });
     for (const ev of res?.events || []) {
       const text = typeof ev === "string" ? ev : ev?.text ?? ev?.textRu ?? null;
       if (text) addLog(state, "tccc", { category: "эвакуация из машин", text }, sink);

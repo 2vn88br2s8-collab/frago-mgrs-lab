@@ -854,13 +854,242 @@ function chooseStab(state, vehicle) {
   return best ?? home ?? state.stabPoints[0] ?? null;
 }
 
+// ------------------------------------------------------------------ ручное управление машиной (очередь задач)
+
+/** Возвращает план погрузки машины обратно в очередь (при отмене задачи или потере машины). */
+export function releaseShuttleLoadingPlan(state, vehicle, reason = "cancelled") {
+  releaseLoadingPlan(state, vehicle, reason);
+}
+
+/**
+ * Назначает конкретную медмашину на конкретную точку погрузки (pointId = unitId или requestId)
+ * без автоматического захвата чужих заявок. Используется обработчиком evac_casualties.
+ */
+export function dispatchShuttleVehicleForPoint(state, v, { pointId, stabPointId = null, taskId = null } = {}) {
+  if (!state || !v || pointId == null) return { ok: false, reason: "invalid_args", taken: 0, remainingAtPoint: 0, events: [] };
+  sortQueue(state);
+  const events = [];
+  const pid = String(pointId);
+  const matches = state.queue.filter((q) => q && sideOk(v, q) && q.casualties.length > 0 && (String(q.unitId) === pid || String(q.requestId) === pid));
+  if (!matches.length) return { ok: false, reason: "no_casualties", taken: 0, remainingAtPoint: 0, events };
+  const free = freeCapacity(v);
+  const primary = matches[0];
+  const anchor = requestPickupNorm(primary);
+  const taken = [];
+  const takenIds = new Set();
+  const requestIds = [];
+  const unitIds = [];
+  for (const q of matches) {
+    const pNorm = requestPickupNorm(q);
+    if (anchor && pNorm && !samePickup(anchor, pNorm)) continue;
+    const stay = [];
+    for (const c of q.casualties) {
+      if (fits(free, c)) {
+        if (isLitter(c.severity)) free.litter--; else free.amb--;
+        taken.push({ ...c, requestId: q.requestId, status: "assigned" });
+        takenIds.add(c.soldierId);
+        if (!requestIds.includes(q.requestId)) requestIds.push(q.requestId);
+        if (!unitIds.includes(q.unitId)) unitIds.push(q.unitId);
+      } else {
+        stay.push(c);
+      }
+    }
+    q.casualties = stay;
+  }
+  state.queue = state.queue.filter((q) => q.casualties.length > 0);
+  if (!taken.length) return { ok: false, reason: "no_capacity", taken: 0, remainingAtPoint: matches.reduce((n, q) => n + q.casualties.length, 0), events };
+  const remainingAtPoint = state.queue
+    .filter((q) => q && sideOk(v, q) && (String(q.unitId) === pid || String(q.requestId) === pid))
+    .reduce((n, q) => n + q.casualties.length, 0);
+  const pickupPos = clone(primary.pickupPos);
+  v.loadingPlan = taken;
+  v.assignment = { requestIds, unitIds, pickupPos, pointId: pid, taskId: taskId ?? null };
+  v.targetStabPointId = stabPointId ?? chooseStab(state, v)?.id ?? v.homeStabPointId;
+  v.route = { from: clone(v.pos), to: clone(pickupPos), kind: "to_pickup" };
+  v.stage = "en_route_to_pickup";
+  v.stageRemainingMin = 0;
+  v.stageTotalMin = 0;
+  const distM = anchor && vehicleNorm(v) ? r2(distanceBetween(vehicleNorm(v), anchor)) : 0;
+  logEvent(state, events, { type: "vehicle_dispatched", vehicleId: v.id, requestIds, count: taken.length, distanceM: distM, auto: false, taskId: taskId ?? null },
+    "Выезд медмашины по задаче: " + v.name + " выдвинулась к точке погрузки за " + taken.length + " ранеными (дистанция " + Math.round(distM) + " м).");
+  return { ok: true, taken: taken.length, remainingAtPoint, pickupPos, events };
+}
+
+/**
+ * Продвигает одну конкретную медмашину на turnMinutes.
+ * При allowAutoDispatch: false машина не берёт сама заявки из очереди в idle_at_stab.
+ * При tickOnDeliver: true тикает TCCC перед deliverCasualty (если выгрузка завершилась до общего тика хода).
+ */
+export function stepSingleShuttleVehicle(state, v, {
+  turnMinutes = CASEVAC_SHUTTLE_DEFAULTS.turnMinutes,
+  weather = null,
+  terrain = null,
+  enemyFireZones = [],
+  rng = null,
+  turnNumber = null,
+  allowAutoDispatch = true,
+  tickOnDeliver = false,
+} = {}) {
+  if (!state || !v) return { events: [], delivered: [], kia: [], stage: v?.stage ?? null };
+  if (rng !== undefined && rng !== null && !isRng(rng)) throw new TypeError("stepSingleShuttleVehicle requires a deterministic rng (DeterministicRng)");
+  const minutes = Math.max(0, num(turnMinutes, CASEVAC_SHUTTLE_DEFAULTS.turnMinutes));
+  const tn = turnNumber ?? (state.turnNumber ?? 0);
+  const events = [];
+  const deliveredNow = [];
+  const kia = [];
+
+  v.underFire = false;
+  if (v.suppressionRemainingMin > 0) {
+    v.suppressionRemainingMin = Math.max(0, r3(v.suppressionRemainingMin - minutes));
+    if (v.suppressionRemainingMin <= 0) v.suppressed = false;
+  }
+  if (v.stage === "destroyed" || v.stage === "immobilized") {
+    return { events, delivered: deliveredNow, kia, stage: v.stage };
+  }
+
+  let remaining = minutes;
+  let guard = 0;
+  let autoNext = v.completedSorties > 0;
+  while (guard++ < 64) {
+    if (v.stage === "destroyed" || v.stage === "immobilized") break;
+    if (v.stage === "idle_at_stab") {
+      if (!allowAutoDispatch) break;
+      const dispatched = assignRequests(state, v, events, autoNext);
+      autoNext = false;
+      if (!dispatched) break;
+      continue;
+    }
+    if (remaining <= EPS) break;
+
+    if (v.stage === "en_route_to_pickup" || v.stage === "en_route_to_stab") {
+      const toPickup = v.stage === "en_route_to_pickup";
+      let destNorm = null;
+      if (toPickup) destNorm = v.assignment && v.assignment.pickupPos ? normalizeShuttlePosition(v.assignment.pickupPos) : null;
+      else {
+        const sp = stabOf(state, v.targetStabPointId) ?? chooseStab(state, v);
+        if (sp) { v.targetStabPointId = sp.id; destNorm = normalizeShuttlePosition(sp.pos); }
+      }
+      const cur = vehicleNorm(v);
+      if (!destNorm || !cur) { break; }
+      const dist = distanceBetween(cur, destNorm);
+      const sp = effectiveVehicleSpeedKmh(v, { weather, terrain, atPos: v.pos });
+      v.lastSpeedKmh = r2(sp.kmh);
+      v.lastSpeedFactor = r3(sp.soilFactor);
+      const mPerMin = sp.kmh * 1000 / 60;
+      const needMin = dist / mPerMin;
+      const travel = Math.min(remaining, needMin);
+      const next = needMin <= remaining + EPS ? destNorm : pointAlong(cur, destNorm, mPerMin * remaining);
+      if (enemyFireZones && enemyFireZones.length) resolveFire(state, v, cur, next, enemyFireZones, rng, travel, events, tn);
+      setVehiclePos(v, next);
+      v.distanceTravelledM = r2(v.distanceTravelledM + Math.min(dist, mPerMin * travel));
+      remaining -= travel;
+      if (v.stage === "destroyed" || v.stage === "immobilized") {
+        if (toPickup) releaseLoadingPlan(state, v, v.stage);
+        break;
+      }
+      if (needMin <= travel + EPS) {
+        if (toPickup) {
+          v.stage = "loading";
+          const litter = v.loadingPlan.filter((c) => isLitter(c.severity)).length;
+          const amb = v.loadingPlan.length - litter;
+          const D = CASEVAC_SHUTTLE_DEFAULTS;
+          v.stageTotalMin = v.loadingPlan.length ? D.loadBaseMin + D.loadLitterMin * litter + D.loadAmbulatoryMin * amb : 0;
+          v.stageRemainingMin = v.stageTotalMin;
+          logEvent(state, events, { type: "vehicle_arrived_pickup", vehicleId: v.id, litter, ambulatory: amb, loadingMin: r2(v.stageTotalMin) },
+            "Прибытие к точке погрузки: " + v.name + " на месте, начинается погрузка — лежачих " + litter + ", сидячих " + amb
+              + " (расчётное время погрузки " + r2(v.stageTotalMin) + " мин).");
+        } else {
+          v.stage = "unloading";
+          const litter = v.onboard.filter((c) => isLitter(c.severity)).length;
+          const amb = v.onboard.length - litter;
+          const D = CASEVAC_SHUTTLE_DEFAULTS;
+          v.stageTotalMin = v.onboard.length ? D.unloadBaseMin + D.unloadLitterMin * litter + D.unloadAmbulatoryMin * amb : 0;
+          v.stageRemainingMin = v.stageTotalMin;
+          const sp2 = stabOf(state, v.targetStabPointId);
+          logEvent(state, events, { type: "vehicle_arrived_stab", vehicleId: v.id, stabPointId: v.targetStabPointId, unloadingMin: r2(v.stageTotalMin) },
+            "Прибытие на стабпункт: " + v.name + " прибыла на " + (sp2 ? sp2.name : "стабпункт") + ", начинается выгрузка раненых ("
+              + r2(v.stageTotalMin) + " мин).");
+        }
+        continue;
+      }
+      break;
+    }
+
+    if (v.stage === "loading") {
+      if (enemyFireZones && enemyFireZones.length) {
+        const cur = vehicleNorm(v);
+        resolveFire(state, v, cur, cur, enemyFireZones, rng, Math.min(remaining, v.stageRemainingMin), events, tn);
+        if (v.stage === "destroyed" || v.stage === "immobilized") { releaseLoadingPlan(state, v, v.stage); break; }
+      }
+      const use = Math.min(remaining, v.stageRemainingMin);
+      v.stageRemainingMin = r3(v.stageRemainingMin - use);
+      remaining -= use;
+      if (v.stageRemainingMin > EPS) break;
+      for (const c of v.loadingPlan) v.onboard.push({ ...c, status: "onboard", loadedTurn: tn });
+      const loaded = v.loadingPlan.length;
+      v.loadingPlan = [];
+      const left = state.queue.reduce((n, q) => n + q.casualties.length, 0);
+      logEvent(state, events, { type: "loading_completed", vehicleId: v.id, loaded, onboard: v.onboard.length, remainingInQueue: left },
+        "Погрузка завершена: " + v.name + " приняла на борт " + loaded + " раненых"
+          + (left ? "; в очереди остаются " + left + " (в т. ч. не поместившиеся по вместимости) — следующий рейс" : "") + ".");
+      const sp = chooseStab(state, v);
+      v.targetStabPointId = sp ? sp.id : v.homeStabPointId;
+      v.route = { from: clone(v.pos), to: sp ? clone(sp.pos) : null, kind: "to_stab" };
+      v.stage = "en_route_to_stab";
+      logEvent(state, events, { type: "vehicle_en_route_to_stab", vehicleId: v.id, stabPointId: v.targetStabPointId },
+        "Движение на стабпункт: " + v.name + " везёт " + v.onboard.length + " раненых на " + (sp ? sp.name : "стабпункт") + ".");
+      continue;
+    }
+
+    if (v.stage === "unloading") {
+      const use = Math.min(remaining, v.stageRemainingMin);
+      v.stageRemainingMin = r3(v.stageRemainingMin - use);
+      remaining -= use;
+      if (v.stageRemainingMin > EPS) break;
+      const sp = stabOf(state, v.targetStabPointId) ?? stabOf(state, v.homeStabPointId) ?? state.stabPoints[0];
+      for (const c of v.onboard) {
+        if (tickOnDeliver) {
+          const tickRes = tickCasualty(state, c, minutes, rng, tn, events);
+          if (tickRes === "dead") {
+            dropCasualty(state, c, "died_waiting");
+            kia.push(c.soldierId);
+            continue;
+          }
+        }
+        deliveredNow.push(deliverCasualty(state, v, sp, c, rng, tn, events));
+      }
+      v.onboard = [];
+      v.completedSorties += 1;
+      v.assignment = null;
+      v.route = null;
+      v.stage = "idle_at_stab";
+      autoNext = true;
+      logEvent(state, events, { type: "unloading_completed", vehicleId: v.id, stabPointId: sp ? sp.id : null, sortie: v.completedSorties },
+        "Выгрузка завершена: " + v.name + " на " + (sp ? sp.name : "стабпункте") + ", рейс №" + v.completedSorties + " завершён.");
+      if (!allowAutoDispatch) break;
+      continue;
+    }
+    break;
+  }
+  sortQueue(state);
+  return { events, delivered: deliveredNow, kia, stage: v.stage };
+}
+
 // ------------------------------------------------------------------ шаг хода
 
 /**
- * stepCasevacShuttleTurn(state, { turnMinutes = 5, weather, terrain, enemyFireZones = [], rng })
+ * stepCasevacShuttleTurn(state, { turnMinutes = 5, weather, terrain, enemyFireZones = [], rng, canAutoDispatch, skipVehicleIds })
  * Продвигает челночную эвакуацию на длительность хода. Мутирует и возвращает сводку.
  */
-export function stepCasevacShuttleTurn(state, { turnMinutes = CASEVAC_SHUTTLE_DEFAULTS.turnMinutes, weather = null, terrain = null, enemyFireZones = [], rng = null } = {}) {
+export function stepCasevacShuttleTurn(state, {
+  turnMinutes = CASEVAC_SHUTTLE_DEFAULTS.turnMinutes,
+  weather = null,
+  terrain = null,
+  enemyFireZones = [],
+  rng = null,
+  canAutoDispatch = null,
+  skipVehicleIds = null,
+} = {}) {
   if (!state || typeof state !== "object") throw new TypeError("stepCasevacShuttleTurn: state required");
   if (rng !== undefined && rng !== null && !isRng(rng)) throw new TypeError("stepCasevacShuttleTurn requires a deterministic rng (DeterministicRng)");
   const minutes = Math.max(0, num(turnMinutes, CASEVAC_SHUTTLE_DEFAULTS.turnMinutes));
@@ -901,127 +1130,28 @@ export function stepCasevacShuttleTurn(state, { turnMinutes = CASEVAC_SHUTTLE_DE
 
   // 2. Машины.
   const vehicles = [...state.vehicles].sort((a, b) => (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
+  const shouldSkip = (id) => {
+    if (!skipVehicleIds) return false;
+    if (typeof skipVehicleIds.has === "function") return skipVehicleIds.has(id);
+    if (Array.isArray(skipVehicleIds)) return skipVehicleIds.includes(id);
+    return false;
+  };
   for (const v of vehicles) {
-    v.underFire = false;
-    if (v.suppressionRemainingMin > 0) {
-      v.suppressionRemainingMin = Math.max(0, r3(v.suppressionRemainingMin - minutes));
-      if (v.suppressionRemainingMin <= 0) v.suppressed = false;
-    }
-    if (v.stage === "destroyed" || v.stage === "immobilized") continue;
-    let remaining = minutes;
-    let guard = 0;
-    let autoNext = v.completedSorties > 0;
-    while (guard++ < 64) {
-      if (v.stage === "destroyed" || v.stage === "immobilized") break;
-      if (v.stage === "idle_at_stab") {
-        const dispatched = assignRequests(state, v, events, autoNext);
-        autoNext = false;
-        if (!dispatched) break;
-        continue;
-      }
-      if (remaining <= EPS) break;
-
-      if (v.stage === "en_route_to_pickup" || v.stage === "en_route_to_stab") {
-        const toPickup = v.stage === "en_route_to_pickup";
-        let destNorm = null;
-        if (toPickup) destNorm = v.assignment && v.assignment.pickupPos ? normalizeShuttlePosition(v.assignment.pickupPos) : null;
-        else {
-          const sp = stabOf(state, v.targetStabPointId) ?? chooseStab(state, v);
-          if (sp) { v.targetStabPointId = sp.id; destNorm = normalizeShuttlePosition(sp.pos); }
-        }
-        const cur = vehicleNorm(v);
-        if (!destNorm || !cur) { break; }
-        const dist = distanceBetween(cur, destNorm);
-        const sp = effectiveVehicleSpeedKmh(v, { weather, terrain, atPos: v.pos });
-        v.lastSpeedKmh = r2(sp.kmh);
-        v.lastSpeedFactor = r3(sp.soilFactor);
-        const mPerMin = sp.kmh * 1000 / 60;
-        const needMin = dist / mPerMin;
-        const travel = Math.min(remaining, needMin);
-        const next = needMin <= remaining + EPS ? destNorm : pointAlong(cur, destNorm, mPerMin * remaining);
-        // огонь по пройденному за шаг отрезку
-        if (enemyFireZones && enemyFireZones.length) resolveFire(state, v, cur, next, enemyFireZones, rng, travel, events, turnNumber);
-        setVehiclePos(v, next);
-        v.distanceTravelledM = r2(v.distanceTravelledM + Math.min(dist, mPerMin * travel));
-        remaining -= travel;
-        if (v.stage === "destroyed" || v.stage === "immobilized") {
-          if (toPickup) releaseLoadingPlan(state, v, v.stage);
-          break;
-        }
-        if (needMin <= travel + EPS) {
-          if (toPickup) {
-            v.stage = "loading";
-            const litter = v.loadingPlan.filter((c) => isLitter(c.severity)).length;
-            const amb = v.loadingPlan.length - litter;
-            const D = CASEVAC_SHUTTLE_DEFAULTS;
-            v.stageTotalMin = v.loadingPlan.length ? D.loadBaseMin + D.loadLitterMin * litter + D.loadAmbulatoryMin * amb : 0;
-            v.stageRemainingMin = v.stageTotalMin;
-            logEvent(state, events, { type: "vehicle_arrived_pickup", vehicleId: v.id, litter, ambulatory: amb, loadingMin: r2(v.stageTotalMin) },
-              "Прибытие к точке погрузки: " + v.name + " на месте, начинается погрузка — лежачих " + litter + ", сидячих " + amb
-                + " (расчётное время погрузки " + r2(v.stageTotalMin) + " мин).");
-          } else {
-            v.stage = "unloading";
-            const litter = v.onboard.filter((c) => isLitter(c.severity)).length;
-            const amb = v.onboard.length - litter;
-            const D = CASEVAC_SHUTTLE_DEFAULTS;
-            v.stageTotalMin = v.onboard.length ? D.unloadBaseMin + D.unloadLitterMin * litter + D.unloadAmbulatoryMin * amb : 0;
-            v.stageRemainingMin = v.stageTotalMin;
-            const sp2 = stabOf(state, v.targetStabPointId);
-            logEvent(state, events, { type: "vehicle_arrived_stab", vehicleId: v.id, stabPointId: v.targetStabPointId, unloadingMin: r2(v.stageTotalMin) },
-              "Прибытие на стабпункт: " + v.name + " прибыла на " + (sp2 ? sp2.name : "стабпункт") + ", начинается выгрузка раненых ("
-                + r2(v.stageTotalMin) + " мин).");
-          }
-          continue;
-        }
-        break;
-      }
-
-      if (v.stage === "loading") {
-        if (enemyFireZones && enemyFireZones.length) {
-          const cur = vehicleNorm(v);
-          resolveFire(state, v, cur, cur, enemyFireZones, rng, Math.min(remaining, v.stageRemainingMin), events, turnNumber);
-          if (v.stage === "destroyed" || v.stage === "immobilized") { releaseLoadingPlan(state, v, v.stage); break; }
-        }
-        const use = Math.min(remaining, v.stageRemainingMin);
-        v.stageRemainingMin = r3(v.stageRemainingMin - use);
-        remaining -= use;
-        if (v.stageRemainingMin > EPS) break;
-        // Погрузка завершена: план переходит на борт.
-        for (const c of v.loadingPlan) v.onboard.push({ ...c, status: "onboard", loadedTurn: turnNumber });
-        const loaded = v.loadingPlan.length;
-        v.loadingPlan = [];
-        const left = state.queue.reduce((n, q) => n + q.casualties.length, 0);
-        logEvent(state, events, { type: "loading_completed", vehicleId: v.id, loaded, onboard: v.onboard.length, remainingInQueue: left },
-          "Погрузка завершена: " + v.name + " приняла на борт " + loaded + " раненых"
-            + (left ? "; в очереди остаются " + left + " (в т. ч. не поместившиеся по вместимости) — следующий рейс" : "") + ".");
-        const sp = chooseStab(state, v);
-        v.targetStabPointId = sp ? sp.id : v.homeStabPointId;
-        v.route = { from: clone(v.pos), to: sp ? clone(sp.pos) : null, kind: "to_stab" };
-        v.stage = "en_route_to_stab";
-        logEvent(state, events, { type: "vehicle_en_route_to_stab", vehicleId: v.id, stabPointId: v.targetStabPointId },
-          "Движение на стабпункт: " + v.name + " везёт " + v.onboard.length + " раненых на " + (sp ? sp.name : "стабпункт") + ".");
-        continue;
-      }
-
-      if (v.stage === "unloading") {
-        const use = Math.min(remaining, v.stageRemainingMin);
-        v.stageRemainingMin = r3(v.stageRemainingMin - use);
-        remaining -= use;
-        if (v.stageRemainingMin > EPS) break;
-        const sp = stabOf(state, v.targetStabPointId) ?? stabOf(state, v.homeStabPointId) ?? state.stabPoints[0];
-        for (const c of v.onboard) deliveredNow.push(deliverCasualty(state, v, sp, c, rng, turnNumber, events));
-        v.onboard = [];
-        v.completedSorties += 1;
-        v.assignment = null;
-        v.route = null;
-        v.stage = "idle_at_stab";
-        autoNext = true;
-        logEvent(state, events, { type: "unloading_completed", vehicleId: v.id, stabPointId: sp ? sp.id : null, sortie: v.completedSorties },
-          "Выгрузка завершена: " + v.name + " на " + (sp ? sp.name : "стабпункте") + ", рейс №" + v.completedSorties + " завершён.");
-        continue;
-      }
-      break;
-    }
+    if (shouldSkip(v.id)) continue;
+    const allowAuto = typeof canAutoDispatch === "function" ? Boolean(canAutoDispatch(v)) : true;
+    const r = stepSingleShuttleVehicle(state, v, {
+      turnMinutes: minutes,
+      weather,
+      terrain,
+      enemyFireZones,
+      rng,
+      turnNumber,
+      allowAutoDispatch: allowAuto,
+      tickOnDeliver: false,
+    });
+    for (const e of r.events) events.push(e);
+    for (const d of r.delivered) deliveredNow.push(d);
+    for (const k of r.kia) kia.push(k);
   }
   sortQueue(state);
   return {

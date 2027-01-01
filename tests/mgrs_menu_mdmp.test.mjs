@@ -300,15 +300,19 @@ test("7. CASEVAC: предпросмотр MGRS, выбор на карте, с�
   eq(m.calls.at(-1).name, "onSetCasevacStaging");
   eq(m.calls.at(-1).args.length, 1);
   eq(m.calls.at(-1).args[0], null, "сброс передаёт null");
-  eq(m.q("[data-casevac-stab]").textContent, "Тыл по умолчанию");
-  eq(m.q("[data-casevac-medevac]").textContent, "Тыл по умолчанию");
+  // requirement change 2027-01-01: no non-TOE units per user
+  eq(m.q("[data-casevac-stab]").textContent, "Не размещено");
+  // requirement change 2027-01-01: no non-TOE units per user
+  eq(m.q("[data-casevac-medevac]").textContent, "Не размещено");
   m.ctl.setCasevacPreview(null);
-  eq(m.q("[data-casevac-stab]").textContent, "Тыл по умолчанию", "null → тыл по умолчанию");
+  // requirement change 2027-01-01: no non-TOE units per user
+  eq(m.q("[data-casevac-stab]").textContent, "Не размещено", "null → тыл по умолчанию");
 
   // без мира и без предпросмотра — тыл по умолчанию
   const m2 = mount();
   m2.ctl.open("mdmp");
-  eq(m2.q("[data-casevac-stab]").textContent, "Тыл по умолчанию");
+  // requirement change 2027-01-01: no non-TOE units per user
+  eq(m2.q("[data-casevac-stab]").textContent, "Не размещено");
 });
 
 test("8. Кампания: этапы из src/mdmp_campaign.js, сводка комбата, запуск выбранного этапа", () => {
