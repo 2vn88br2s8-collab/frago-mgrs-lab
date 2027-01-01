@@ -198,6 +198,25 @@ export function resolveEngineerUnitType(unit) {
     if (tok && ENGINEER_UNIT_TYPES.has(tok)) return tok;
   }
   if (unit.isEngineer === true) return "engineer";
+
+  // Сначала проверяются прежние формы, чтобы не менять результат для ранее распознававшихся подразделений.
+  const rules = CROSSING_RULES.unitTypeAliases;
+  if (rules && Array.isArray(rules.fields) && rules.aliases) {
+    for (const field of rules.fields) {
+      const value = unit[field];
+      const values = field === "tags" ? (Array.isArray(value) ? value : []) : [value];
+      for (const c of values) {
+        const tok = normalizeToken(c);
+        if (!tok) continue;
+        if (Object.prototype.hasOwnProperty.call(rules.aliases, tok)) {
+          const mapped = rules.aliases[tok];
+          if (ENGINEER_UNIT_TYPES.has(mapped)) return mapped;
+        } else if (ENGINEER_UNIT_TYPES.has(tok)) {
+          return tok;
+        }
+      }
+    }
+  }
   return null;
 }
 
