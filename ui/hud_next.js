@@ -254,7 +254,7 @@ export function mountHudNext(app) {
     if (el && typeof el.click === "function") el.click();
   }
   function dismissPanelForMapAction() {
-    if (!window.matchMedia("(max-width: 979px)").matches) return;
+    if (!mobileViewport.matches) return;
     panelOpen = false;
     render();
   }
@@ -324,7 +324,7 @@ export function mountHudNext(app) {
   });
 
   root.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || !panelOpen || !window.matchMedia("(max-width: 979px)").matches) return;
+    if (ev.key !== "Escape" || !panelOpen || !mobileViewport.matches) return;
     panelOpen = false;
     render();
     root.querySelector('[data-hn="toggle-panel"]').focus();
