@@ -33,6 +33,7 @@ FragO is a professional operational command environment, not a conventional stra
 - Selecting an element in FORCE delegates to `app.selectUnit` and `app.renderAll`, keeping map and legacy selection state synchronized.
 - HUD Next renders detailed selected-element summaries only for units accepted by `app.isPlayerControllable`; selecting a non-controllable unit does not expose its actual state in these panels.
 - Contextual maneuver/route actions route through the existing radial menu; fire targeting and CASEVAC enter native map-pick flows. The command dock opens the existing pre-turn summary for the next-turn action and respects the native terrain-loading gate. On mobile, the workspace dismisses before map-bound actions so it does not obstruct the interaction.
+- When terrain loading blocks the next-turn action, its disabled state and accessible name both explain that the terrain is still loading.
 - HQ, layers, AAR, journal, unit-sheet, logistics and CASEVAC actions reuse existing controls and APIs.
 - On mobile, native map controls, unit-sheet transitions and overlay workflows dismiss the workspace before handing control to the existing interface; desktop keeps its persistent workspace.
 - HUD Next hides only Legacy shell chrome. Native drawers, the unit sheet and AAR remain mounted and interactive above the new workspace.

@@ -269,7 +269,11 @@ export function mountHudNext(app) {
     const nativeEndTurnButton = document.querySelector('[data-tt="endBtn"]');
     if (nextTurnButton) {
       nextTurnButton.disabled = nativeEndTurnButton?.disabled === true;
-      nextTurnButton.title = nextTurnButton.disabled ? "Ход недоступен: ждём местность" : "Подготовить следующий ход";
+      const nextTurnLabel = nextTurnButton.disabled
+        ? "Следующий ход недоступен: ожидается загрузка местности"
+        : "Подготовить следующий ход";
+      nextTurnButton.setAttribute("aria-label", nextTurnLabel);
+      nextTurnButton.title = nextTurnButton.disabled ? "Ход недоступен: ждём местность" : nextTurnLabel;
     }
     root.querySelector('[data-hn="selection"]').textContent = u ? `SELECTED / ${unitName(u)}` : "NO ACTIVE SELECTION";
     root.querySelectorAll("[data-hn-tab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.hnTab === active)));
