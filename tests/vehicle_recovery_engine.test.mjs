@@ -274,7 +274,13 @@ test("old save without logisticsBySide works", () => {
   const saved = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
   delete saved.logisticsBySide;
   TE.resolveTurn(saved);
-  assert.ok(saved.logisticsBySide && typeof saved.logisticsBySide === "object");
+  assert.equal(Object.hasOwn(saved, "logisticsBySide"), false, "no empty logistics field is created");
+  const withData = JSON.parse(JSON.stringify(TE.serializeGameState(saved)));
+  const network = { nodes: [], routes: [], carriers: [], reserves: [], detached: [] };
+  withData.logisticsBySide = { zsu: network };
+  TE.resolveTurn(withData);
+  assert.deepEqual(withData.logisticsBySide.zsu.reserves, []);
+  assert.ok(withData.logisticsBySide.zsu, "existing logistics data is kept");
   assert.equal(saved.repairDispatch?.z1?.repairUnitId, "m_far");
 });
 
