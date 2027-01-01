@@ -79,3 +79,8 @@ FragO is a professional operational command environment, not a conventional stra
 ## Responsive transition focus policy
 
 When the viewport crosses from desktop to the mobile breakpoint, HUD Next closes the mobile workspace instead of carrying an open desktop panel into the map workspace. If keyboard focus was inside the workspace, focus moves to the panel toggle after the workspace becomes inert and hidden. Returning to desktop keeps the workspace available without forcing focus changes. The viewport listener is removed during HUD teardown.
+
+
+## Periodic refresh focus continuity
+
+The 1.8-second state refresh preserves keyboard focus for an action inside the workspace by matching its action key and occurrence after rerender. The unit search remains exempt from periodic rerendering while focused, preserving its query and caret. This keeps live status updates from interrupting keyboard operation.
