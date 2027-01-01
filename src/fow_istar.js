@@ -633,6 +633,7 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
       targetStance: stance,
       terrain,
       obstacles: env.obstacles,
+      landCoverRaster: env.landCoverRaster ?? null,
       earthCurvature: env.earthCurvature ?? distanceM > 3000,
       refractionK: env.refractionK,
       sampleStepM: env.sampleStepM ?? env.losSampleStepM,
@@ -664,7 +665,7 @@ export function evaluateDetection(observer, target, env = {}, rng = null) {
   const dugIn = stance === "dug_in" || target.dugIn === true;
   const camouflaged = target.camouflaged === true;
   const man = maneuverFactor(target);
-  const inForest = (los.forestPathM ?? 0) > 0 || target.inForest === true;
+  const inForest = (los.forestPathM ?? 0) > 0 || target.inForest === true || Boolean(env.landCoverRaster?.isForestAt?.(tPos));
   const az = azimuthDeg(oPos, tPos);
   const sector = sectorFactor(observer, az);
   const suppressed = observer.suppressed === true || observer.moraleState === "suppressed";
@@ -1881,7 +1882,7 @@ export function evaluateGmtiRadarDetection(radar, target, env = {}) {
         observerEyeHeightM: hObs,
         targetProfileId: targetProfileId(target, classifyTargetSize(target)),
         targetStance: stance,
-        terrain, obstacles: env.obstacles,
+        terrain, obstacles: env.obstacles, landCoverRaster: env.landCoverRaster ?? null,
         // Кривизна Земли для радиолуча учитывается отдельно радиогоризонтом (с радиорефракцией),
         // иначе оптическая кривизна дважды срезала бы дальность.
         earthCurvature: env.earthCurvature ?? false,
@@ -2009,7 +2010,8 @@ export function normalizeBackground(b) {
 /** Штраф взгляда БпЛА сверху по сложному фону (лес, руины, плотная застройка). */
 export function uavLookDownClutter(target = {}, env = {}) {
   const bg = normalizeBackground(target.background ?? target.backgroundTerrain ?? target.terrainType ?? env.targetBackground ?? env.background)
-    ?? (target.inForest === true ? "forest" : "open");
+    ?? (target.inForest === true || env?.landCoverRaster?.isForestAt?.(target?.position ?? target) ? "forest"
+      : env?.landCoverRaster?.isBuiltupAt?.(target?.position ?? target) ? "dense_urban" : "open");
   return { background: bg, factor: UAV_CLUTTER_FACTORS[bg] ?? 1, complex: bg !== "open" };
 }
 

@@ -683,7 +683,7 @@ function buildCoverAreaIndex(coverAreas, zone, hemisphere) {
   }
   const spanX = Math.max(1, allMaxX - allMinX);
   const spanY = Math.max(1, allMaxY - allMinY);
-  let gridM = Math.max(16, Math.ceil(Math.max(spanX, spanY) / 256));
+  let gridM = Math.max(10, Math.ceil(Math.max(spanX, spanY) / 512));
   let gridW = Math.floor(spanX / gridM) + 2;
   let gridH = Math.floor(spanY / gridM) + 2;
   while (gridW * gridH > 65536) {
@@ -982,6 +982,7 @@ function findPathUnchecked(req) {
   const coverIdx = Array.isArray(req.coverAreas) && req.coverAreas.length > 0
     ? getCoverAreaIndex(req.coverAreas, origin.zone, origin.hemisphere)
     : null;
+  const landCoverRaster = req.landCoverRaster ?? req.env?.landCoverRaster ?? null;
   const coverAreas = coverIdx ? coverIdx.polys : EMPTY_ARR;
   const coverLines = (req.coverLines ?? []).map((c, i) => {
     const line = asLine(c, toLocal);
@@ -996,7 +997,7 @@ function findPathUnchecked(req) {
   const hasRivers = rivers.length > 0;
   const hasCrossings = crossings.length > 0;
   const hasRailways = railways.length > 0;
-  const hasCover = coverAreas.length > 0 || coverLines.length > 0 || hasBuildings;
+  const hasCover = coverAreas.length > 0 || coverLines.length > 0 || hasBuildings || Boolean(landCoverRaster);
 
   const elevationAt = typeof req.elevationAt === "function" ? req.elevationAt : null;
   const oe = origin.eastingM;
@@ -1288,7 +1289,13 @@ function findPathUnchecked(req) {
     let exposed = 0;
     let touchedWater = false;
     let n = 0;
-    if (coverOnlyRaster) {
+    if (needCover && landCoverRaster && !checkWater && !coverOnlyRaster) {
+      const llA = utmToLatLon(origin.zone, origin.hemisphere, oe + a.x, on + a.y);
+      const llB = utmToLatLon(origin.zone, origin.hemisphere, oe + b.x, on + b.y);
+      const seg = landCoverRaster.sampleSegment(llA, llB);
+      const covF = Math.min(1, seg.forestFraction + seg.builtupFraction);
+      exposed = Math.max(0, (1 - covF) * len);
+    } else if (coverOnlyRaster) {
       const uax = oe + a.x, uay = on + a.y;
       const ubx = oe + b.x, uby = on + b.y;
       const { originX, originY, gridM, invGridM, gridW, gridH, state, buckets, polys } = coverIdx;
