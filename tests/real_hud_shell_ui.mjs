@@ -2966,6 +2966,14 @@ async function verifyViewport(label, width, height) {
     }
 
 
+    await evalJs(`(() => {
+      // requirement change 2027-01-01: higher-HQ support only when the scenario grants it
+      const hqGame = window.__MGRS_APP__.state;
+      hqGame.scenario = {
+        ...(hqGame.scenario || {}),
+        higherHqSupport: { zsu: { fire: ['brigade_155_battery', 'brigade_mlrs_section'], recon: ['brigade_uav', 'brigade_rtr', 'brigade_kbr'] } },
+      };
+    })()`);
     if (width === 390) {
       // HQ → ISTAR: выбор в <select> «Наблюдатель / БпЛА» не закрывает шторку.
       const selCheck = await evalJs(`(async () => {
