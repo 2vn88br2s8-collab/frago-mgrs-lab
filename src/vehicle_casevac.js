@@ -27,6 +27,7 @@ import { sideGroup } from "./comms_ew.js";
 import { describePosition, offsetMeters } from "./mgrs.js";
 import {
   CASEVAC_SHUTTLE_DEFAULTS,
+  requestCasevac as shuttleRequestCasevac,
   normalizeShuttlePosition,
   effectiveVehicleSpeedKmh,
 } from "./casevac_shuttle.js";
@@ -38,6 +39,7 @@ import {
   casevac as timelineCasevac,
   snapshotCasualty,
   worstSeverity,
+  addWound,
 } from "./tccc_timeline.js";
 
 export const VEHICLE_CASEVAC_STAGES = Object.freeze(["platoon", "company", "battalion"]);
@@ -368,6 +370,57 @@ function ensureTimeline(s) {
   return s.tccc.casualty;
 }
 
+/**
+ * Перенос помощи и новых ранений, записанных вне таймлайна (soldier_model / бой),
+ * так же, как это делает мост tccc_turn_bridge перед своим тиком.
+ */
+function adoptExternal(s, c) {
+  const sw = soldierWounds(s);
+  sw.forEach((w, i) => {
+    const id = w.id ?? (s.id + "_w" + (i + 1));
+    if (c.wounds.some((x) => x.id === id)) return;
+    if (!c.alive || c.evacuated) return;
+    addWound(c, { id, severity: normSev(w.severity ?? w.woundLevel) ?? "light", location: w.location ?? "leg" });
+  });
+  for (const w of sw) {
+    const tw = c.wounds.find((x) => x.id === w.id);
+    if (!tw) continue;
+    if (w.ifakApplied && !tw.ifakApplied) {
+      tw.ifakApplied = true;
+      tw.ifakMode = w.ifakMode ?? (w.aidMode === "self_aid" ? "self_aid" : "buddy_aid");
+      tw.ifakAtMin = tw.ifakAtMin ?? c.minute;
+      tw.aidReceived = true;
+      tw.bleedingControlled = !(tw.ifakMode === "self_aid" && tw.severity !== "light");
+      c.ifakUsesRemaining = Math.max(0, (c.ifakUsesRemaining ?? 1) - 1);
+    }
+    if ((w.clsApplied || w.clsStabilized) && !tw.clsApplied) {
+      tw.clsApplied = true;
+      tw.clsAtMin = tw.clsAtMin ?? c.minute;
+      tw.aidReceived = true;
+      tw.bleedingControlled = true;
+      c.fluidStabilized = true;
+    }
+  }
+  const a = c.partialAssist;
+  if (worstSeverity(c) === "light" && !(a.granted && !a.expired)) {
+    const assisted = sw.find((w) => w.outcome === "assist" && (normSev(w.severity ?? w.woundLevel) ?? "light") === "light");
+    if (assisted) {
+      const m = med(s);
+      const dur = Number(assisted.assistDurationMin ?? m?.assistDurationMin ?? 0);
+      if (dur > 0) {
+        a.granted = true;
+        a.rolled = true;
+        a.expired = false;
+        a.effectiveness = Math.min(Number(assisted.assistEffectiveness ?? 0.35), 0.6);
+        a.durationMin = dur;
+        a.startMin = c.minute;
+        a.endMin = c.minute + dur;
+        a.source = "soldier_model";
+      }
+    }
+  }
+}
+
 function restoreTimeline(s) {
   const saved = ensureTimeline(s);
   const c = createCasualty({ id: saved.id ?? s.id, severity: "light" });
@@ -376,6 +429,12 @@ function restoreTimeline(s) {
   c.timeline = [];
   c.partialAssist = { granted: false, rolled: false, probability: 0, effectiveness: 0, startMin: null, endMin: null, expired: false, ...(saved.partialAssist || {}) };
   c.aidEvents = Array.isArray(c.aidEvents) ? c.aidEvents : [];
+  adoptExternal(s, c);
+  if ((!c.alive || soldierDead(s)) && c.alive) {
+    c.alive = false;
+    c.diedAtMin = c.diedAtMin ?? c.minute;
+    c.deathCause = c.deathCause ?? "died_before_timeline";
+  }
   return c;
 }
 
@@ -418,6 +477,78 @@ function syncBack(s, c) {
 function soldierRng(rng, turnNumber, soldierId, salt) {
   const base = isRng(rng) ? rng : createRng("vehicle_casevac:" + turnNumber);
   return typeof base.fork === "function" ? base.fork("vehicle_casevac:" + turnNumber + ":" + salt + ":" + soldierId) : base;
+}
+
+// ------------------------------------------------------------------ запасной путь без выделенных эвакомашин
+
+/**
+ * Есть ли у стороны челночная CASEVAC-система (state.casevac со списком машин).
+ * В живой партии её создаёт turn_engine; изолированные вызовы модуля без неё
+ * сохраняют прежнее поведение цепочки.
+ */
+function shuttleSystemPresent(state) {
+  return Boolean(state?.casevac && typeof state.casevac === "object" && Array.isArray(state.casevac.vehicles));
+}
+
+/** Исправные санитарные машины челночного CASEVAC своей стороны. */
+function shuttleAmbulances(state, side) {
+  if (!shuttleSystemPresent(state)) return [];
+  return state.casevac.vehicles.filter((v) => v && (!v.side || sideOf(v.side) === side)
+    && v.stage !== "destroyed" && v.stage !== "immobilized");
+}
+
+/**
+ * Режим эвакуации стороны:
+ *  - "chain": есть выделенная машина evac/both — трёхэтапная цепочка;
+ *  - "shuttle": выделенных нет, но есть санитарная машина челночного CASEVAC — заявка в челнок;
+ *  - "none": нет ни выделенных, ни челночных машин — боец не берётся под управление;
+ *  - "legacy": челночной системы в состоянии нет (изолированный вызов) — прежнее поведение.
+ */
+function evacuationMode(state, vc, side) {
+  if (evacTransports(state, vc, side).length) return "chain";
+  if (!shuttleSystemPresent(state)) return "legacy";
+  if (shuttleAmbulances(state, side).length) return "shuttle";
+  return "none";
+}
+
+function linkShuttleUnits(state) {
+  const cv = state.casevac;
+  if (!Array.isArray(cv.units) && Array.isArray(state.units)) {
+    Object.defineProperty(cv, "units", { value: state.units, writable: true, enumerable: false, configurable: true });
+  }
+  return cv;
+}
+
+/** Заявка в челночный CASEVAC от имени цепочки (временная метка vehicle_casevac снимается на время заявки). */
+function handToShuttle(state, rec, s, turn, events, vc) {
+  const cv = linkShuttleUnits(state);
+  const saved = s ? s.casevacShuttle : null;
+  if (s && saved && saved.source === "vehicle_casevac") delete s.casevacShuttle;
+  const pickup = rec.points?.platoon ?? rec.pos ?? null;
+  let res;
+  try {
+    res = shuttleRequestCasevac(cv, { unitId: rec.unitId ?? rec.vehicleUnitId, soldierIds: [rec.soldierId],
+      pickupPos: pickup ? describeNorm(pickup) : null, priority: 0, requestedTurn: turn, side: rec.side });
+  } catch (e) {
+    res = { ok: false, reason: String(e?.message ?? e), rejected: [] };
+  }
+  const accepted = Boolean(res && res.ok) && !(res.rejected || []).some((x) => x.soldierId === rec.soldierId);
+  if (!accepted) {
+    if (s && saved && !s.casevacShuttle) s.casevacShuttle = saved;
+    return { ok: false, reason: res?.reason ?? (res?.rejected || [])[0]?.reason ?? "rejected" };
+  }
+  if (s) {
+    s.casevacRequested = true;
+    s.casevacShuttle = { ...(s.casevacShuttle || {}), status: s.casevacShuttle?.status ?? "queued", source: "casevac_shuttle", via: "vehicle_casevac_fallback" };
+  }
+  logEvent(vc, events, { type: "fallback_shuttle_requested", turnNumber: turn, side: rec.side, vehicleUnitId: rec.vehicleUnitId, soldierId: rec.soldierId, requestId: res.requestId ?? null },
+    "Запасная эвакуация: выделенных эвакомашин нет, " + rec.label + " передан в заявку челночного CASEVAC"
+      + (res.requestId ? " " + res.requestId : "") + " на санитарную машину; золотой час продолжает идти.");
+  return { ok: true, requestId: res.requestId ?? null };
+}
+
+function releaseSoldier(s) {
+  if (s && s.casevacShuttle && s.casevacShuttle.source === "vehicle_casevac") delete s.casevacShuttle;
 }
 
 // ------------------------------------------------------------------ сбор раненых
@@ -513,7 +644,8 @@ export function collectVehicleCasualties(state, unit, { turnNumber = null, vehic
   const stateRu = vs === "destroyed" ? "уничтожена" : "обездвижена";
   // Ранее собранные или спешенные бойцы этой машины уже спешены (dismounted), поэтому
   // при повторном вызове они не попадают в кандидаты: учитываем их по записям состояния.
-  for (const rec0 of [...vc.casualties, ...vc.delivered, ...vc.lost, ...vc.dismounted]) {
+  for (const rec0 of [...vc.casualties, ...vc.delivered, ...vc.lost, ...vc.dismounted,
+    ...(Array.isArray(vc.fallbackHanded) ? vc.fallbackHanded : []), ...(Array.isArray(vc.fallbackUnmanaged) ? vc.fallbackUnmanaged : [])]) {
     if (rec0.vehicleUnitId !== vid || rec0.soldierId == null || seen.has(rec0.soldierId)) continue;
     const s0 = findSoldier(state, rec0.unitId, rec0.soldierId);
     if (s0) push(s0, rec0.role ?? "passenger", findUnit(state, rec0.unitId) ?? unit);
@@ -522,7 +654,9 @@ export function collectVehicleCasualties(state, unit, { turnNumber = null, vehic
     const sid = s.id ?? null;
     const prev = vc.casualties.find((c) => c.vehicleUnitId === vid && c.soldierId === sid)
       ?? vc.delivered.find((c) => c.vehicleUnitId === vid && c.soldierId === sid)
-      ?? vc.lost.find((c) => c.vehicleUnitId === vid && c.soldierId === sid);
+      ?? vc.lost.find((c) => c.vehicleUnitId === vid && c.soldierId === sid)
+      ?? (vc.fallbackHanded || []).find((c) => c.vehicleUnitId === vid && c.soldierId === sid)
+      ?? (vc.fallbackUnmanaged || []).find((c) => c.vehicleUnitId === vid && c.soldierId === sid);
     const roleRu = role === "crew" ? "член экипажа" : "пассажир";
     if (soldierDead(s)) {
       dead.push({ soldierId: sid, role });
@@ -566,13 +700,29 @@ export function collectVehicleCasualties(state, unit, { turnNumber = null, vehic
       stageTurns: { platoon: turn, company: null, battalion: null },
       label: soldierLabel(s, sid),
     };
-    vc.casualties.push(rec);
+    stagePoint(state, vc, rec, "company");
+    stagePoint(state, vc, rec, "battalion");
     s.dismounted = true;
     s.mounted = false;
     s.inVehicle = false;
     s.combatCapable = false;
-    markSoldier(s, "waiting_platoon", { stage: "platoon", vehicleUnitId: vid });
-    collected.push({ soldierId: sid, role, severity: sev, goldenHourElapsedMin: rec.goldenHourElapsedMin });
+    const mode = evacuationMode(state, vc, side);
+    let route = "chain";
+    if (mode === "chain" || mode === "legacy") {
+      vc.casualties.push(rec);
+      markSoldier(s, "waiting_platoon", { stage: "platoon", vehicleUnitId: vid });
+    } else if (mode === "shuttle" && handToShuttle(state, rec, s, turn, events, vc).ok) {
+      route = "shuttle";
+      vc.fallbackHanded = Array.isArray(vc.fallbackHanded) ? vc.fallbackHanded : [];
+      vc.fallbackHanded.push({ soldierId: sid, unitId: rec.unitId, vehicleUnitId: vid, side, role, turnNumber: turn });
+    } else {
+      route = "unmanaged";
+      vc.fallbackUnmanaged = Array.isArray(vc.fallbackUnmanaged) ? vc.fallbackUnmanaged : [];
+      vc.fallbackUnmanaged.push({ soldierId: sid, unitId: rec.unitId, vehicleUnitId: vid, side, role, turnNumber: turn });
+      logEvent(vc, events, { type: "fallback_unmanaged", turnNumber: turn, side, vehicleUnitId: vid, soldierId: sid },
+        "Эвакуация из машины: " + rec.label + " (" + roleRu + ", " + SEV_RU[sev] + " ранение) — выделенных и санитарных машин нет, боец остаётся под обычным учётом TCCC.");
+    }
+    collected.push({ soldierId: sid, role, severity: sev, goldenHourElapsedMin: rec.goldenHourElapsedMin, route });
     logEvent(vc, events, { type: "casualty_collected", turnNumber: turn, side, vehicleUnitId: vid, soldierId: sid, role, severity: sev, goldenHourElapsedMin: rec.goldenHourElapsedMin },
       "Сбор раненых: " + rec.label + " (" + roleRu + ", " + SEV_RU[sev] + " ранение, «" + label + "», машина " + stateRu
         + ") перенесён на место сбора раненых взвода; ЗЧ " + rec.goldenHourElapsedMin + " мин, отсчёт продолжается.");
@@ -906,6 +1056,32 @@ export function stepVehicleCasevacTurn(state, options = {}) {
         "«Золотой час» истёк: " + rec.label + " ещё не доставлен на медицинский пункт батальона (" + c.minute + " мин с момента ранения).");
     }
   }
+  // Запасной путь: если у стороны больше нет выделенных эвакомашин, ожидающие
+  // (не на борту) передаются челночному CASEVAC или снимаются с управления.
+  // Тик этого хода уже сделан выше ровно один раз.
+  {
+    const modes = new Map();
+    for (const rec of [...vc.casualties]) {
+      if (rec.transportId !== null && rec.transportId !== undefined) continue;
+      if (!modes.has(rec.side)) modes.set(rec.side, evacuationMode(state, vc, rec.side));
+      const mode = modes.get(rec.side);
+      if (mode === "chain" || mode === "legacy") continue;
+      const s = findSoldier(state, rec.unitId, rec.soldierId);
+      vc.casualties = vc.casualties.filter((x) => x !== rec);
+      if (mode === "shuttle" && handToShuttle(state, rec, s, turnNumber, events, vc).ok) {
+        vc.fallbackHanded = Array.isArray(vc.fallbackHanded) ? vc.fallbackHanded : [];
+        vc.fallbackHanded.push({ soldierId: rec.soldierId, unitId: rec.unitId, vehicleUnitId: rec.vehicleUnitId, side: rec.side, role: rec.role, turnNumber });
+        moved.push({ soldierId: rec.soldierId, from: rec.stage, to: "shuttle", mode: "fallback_shuttle" });
+        continue;
+      }
+      releaseSoldier(s);
+      vc.fallbackUnmanaged = Array.isArray(vc.fallbackUnmanaged) ? vc.fallbackUnmanaged : [];
+      vc.fallbackUnmanaged.push({ soldierId: rec.soldierId, unitId: rec.unitId, vehicleUnitId: rec.vehicleUnitId, side: rec.side, role: rec.role, turnNumber });
+      logEvent(vc, events, { type: "fallback_released", turnNumber, side: rec.side, soldierId: rec.soldierId },
+        "Эвакуация из машины: " + rec.label + " снят с управления цепочкой — эвакомашин нет, дальше его ведёт обычный учёт TCCC.");
+    }
+  }
+
   // Погибшие в пути снимаются с борта.
   for (const t of Object.values(vc.transports)) {
     t.onboard = t.onboard.filter((sid) => vc.casualties.some((c) => c.soldierId === sid && c.transportId === t.id));
@@ -1164,7 +1340,8 @@ export function isInVehicleCasevac(state, soldierId) {
   const vc = state?.vehicleCasevac;
   if (!vc || soldierId === undefined || soldierId === null) return false;
   const has = (arr) => Array.isArray(arr) && arr.some((c) => c && c.soldierId === soldierId);
-  return has(vc.casualties) || has(vc.delivered) || has(vc.lost);
+  // Переданные в челночный CASEVAC тоже исключаются из замены экипажа; оставленные без управления — нет.
+  return has(vc.casualties) || has(vc.delivered) || has(vc.lost) || has(vc.fallbackHanded);
 }
 
 /** Готовый объект для registerVehicleCasevacApi(api) в src/turn_engine.js (OPORD). */

@@ -385,6 +385,12 @@ export function requestCasevac(state, { unitId, soldierIds, pickupPos = null, pr
     if (busy.has(key)) { rejected.push({ soldierId: sid, reason: "already_requested" }); continue; }
     if (deliveredIds.has(key) || soldierEvacuated(s)) { rejected.push({ soldierId: sid, reason: "already_evacuated" }); continue; }
     if (soldierDead(s)) { rejected.push({ soldierId: sid, reason: "soldier_dead" }); continue; }
+    // Боец уже в цепочке эвакуации из машин (src/vehicle_casevac.js): не перехватывать.
+    if (s && s.casevacShuttle && s.casevacShuttle.source === "vehicle_casevac" && s.casevacShuttle.managed === true) {
+      rejected.push({ soldierId: sid, reason: "already_in_vehicle_casevac",
+        reasonRu: soldierLabel(s, sid) + ": уже в цепочке эвакуации из машин, отдельная заявка CASEVAC не принимается." });
+      continue;
+    }
     const entry = {
       soldierId: sid,
       unitId,
