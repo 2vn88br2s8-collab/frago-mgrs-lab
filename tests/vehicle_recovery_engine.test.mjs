@@ -208,3 +208,83 @@ test("recrew skips donors that are in vehicle casevac", () => {
     TE.registerVehicleCasevacApi(null);
   }
 });
+
+// ---- Выезд ремонтников (r17) ----
+
+function repairUnit(id, pos, extra = {}) {
+  return { id, name: id, side: "zsu", position: { lat: pos.lat, lon: pos.lon }, structureRole: "maintenance", soldiers: [], ...extra };
+}
+
+function repairLogs(st) {
+  return (st.log || []).filter((l) => l.category === "восстановление машин").map((l) => l.text);
+}
+
+test("far repair unit is dispatched, moves, arrives, starts the repair, and the repair completes", () => {
+  const far = offsetMeters(ANCHOR, 0, -3000);
+  const st = baseState(5, [repairUnit("m_far", far)]);
+  const u = st.units.find((x) => x.id === "z1");
+  immobilize(u);
+  TE.resolveTurn(st);
+  const m = st.units.find((x) => x.id === "m_far");
+  assert.equal(st.repairDispatch?.z1?.repairUnitId, "m_far");
+  assert.ok(m.route, "repair unit got a route");
+  const d0 = Math.hypot(0, 0) + 0;
+  const logs1 = repairLogs(st);
+  assert.ok(logs1.some((x) => /отклонён — Ремонтники дальше/.test(x)), logs1.join("\n"));
+  assert.ok(logs1.some((x) => /направлен к обездвиженной машине/.test(x)), logs1.join("\n"));
+  let moved = false;
+  let arrived = false;
+  let completed = false;
+  const start = { ...m.position };
+  for (let i = 0; i < 60; i++) {
+    TE.resolveTurn(st);
+    if (Math.abs(m.position.lat - start.lat) > 1e-6 || Math.abs(m.position.lon - start.lon) > 1e-6) moved = true;
+    if (st.repairDispatch?.z1?.arrivedTurn != null || u.repair) arrived = true;
+    if (classifyVehicleState(u) === "operational") { completed = true; break; }
+  }
+  assert.ok(moved, "repair unit moved");
+  assert.ok(arrived, "repair started on arrival");
+  assert.ok(completed, "repair completed");
+  const logs = repairLogs(st);
+  assert.ok(logs.some((x) => /прибыли к/.test(x)), logs.join("\n"));
+  assert.ok(logs.some((x) => /ремонт начат/.test(x)), logs.join("\n"));
+  TE.resolveTurn(st);
+  assert.equal(st.repairDispatch?.z1, undefined, "dispatch cleared after completion");
+});
+
+test("rmtz_vtz is preferred over a nearer generic repair unit; one repair unit is not dispatched twice", () => {
+  const near = offsetMeters(ANCHOR, 0, -1500);
+  const far = offsetMeters(ANCHOR, 0, -4000);
+  const st = baseState(5, [repairUnit("a_generic", near), repairUnit("z_vtz", far, { structureNodeId: "rmtz_vtz" })]);
+  const u = st.units.find((x) => x.id === "z1");
+  immobilize(u);
+  TE.resolveTurn(st);
+  assert.equal(st.repairDispatch?.z1?.repairUnitId, "z_vtz");
+  TE.resolveTurn(st);
+  assert.equal(st.repairDispatch?.z1?.repairUnitId, "z_vtz");
+  const assigned = Object.values(st.repairDispatch).map((d) => d.repairUnitId);
+  assert.equal(new Set(assigned).size, assigned.length);
+});
+
+test("old save without logisticsBySide works", () => {
+  const far = offsetMeters(ANCHOR, 0, -2500);
+  const st = baseState(5, [repairUnit("m_far", far)]);
+  const u = st.units.find((x) => x.id === "z1");
+  immobilize(u);
+  const saved = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  delete saved.logisticsBySide;
+  TE.resolveTurn(saved);
+  assert.ok(saved.logisticsBySide && typeof saved.logisticsBySide === "object");
+  assert.equal(saved.repairDispatch?.z1?.repairUnitId, "m_far");
+});
+
+test("repair dispatch is deterministic", () => {
+  const run = () => {
+    const far = offsetMeters(ANCHOR, 0, -3000);
+    const st = baseState(8, [repairUnit("m_far", far)]);
+    immobilize(st.units.find((x) => x.id === "z1"));
+    for (let i = 0; i < 8; i++) TE.resolveTurn(st);
+    return JSON.stringify(TE.serializeGameState(st));
+  };
+  assert.equal(run(), run());
+});
