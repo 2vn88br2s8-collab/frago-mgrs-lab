@@ -967,3 +967,262 @@ export function pointToUtmSafe(p, zone, hemisphere = null) {
   const proj = latLonToUtm(ll.lat, ll.lon, zone);
   return { e: proj.eastingM, n: proj.northingM };
 }
+
+// ------------------------------------------------------------------ известные стороне переправы и проверка маршрута по фактическому состоянию
+
+export const CROSSING_DESTROYED_REASON_RU = "переправа разрушена";
+
+const IMPASSABLE_CROSSING_STATUSES = new Set(["destroyed", "removed", "dismantled"]);
+
+/** Переправа непроходима: разрушена, удалена или разобрана. Повреждённая и восстановленная — проходимы. */
+export function isCrossingImpassable(c) {
+  if (!c || typeof c !== "object") return false;
+  if (c.destroyed === true || c.removed === true) return true;
+  return typeof c.status === "string" && IMPASSABLE_CROSSING_STATUSES.has(c.status);
+}
+
+function crossingListFrom(value) {
+  if (Array.isArray(value)) return value.filter((c) => c && typeof c === "object");
+  if (!value || typeof value !== "object") return [];
+  if (Array.isArray(value.crossings)) return value.crossings.filter((c) => c && typeof c === "object");
+  if (value.engineering && value.engineering.mapCrossings && typeof value.engineering.mapCrossings === "object") {
+    return Object.values(value.engineering.mapCrossings).filter((c) => c && typeof c === "object");
+  }
+  if (value.mapCrossings && typeof value.mapCrossings === "object") {
+    return Object.values(value.mapCrossings).filter((c) => c && typeof c === "object");
+  }
+  const vals = Object.values(value).filter((c) => c && typeof c === "object" && c.id !== undefined);
+  return vals;
+}
+
+/**
+ * Known-представление переправ для планировщика.
+ * crossingView: массив переправ, { crossings } или функция (side, state).
+ * side + state: сохранённые известные сведения стороны (state.engineering.knownMapCrossings[side])
+ * и инженерные переправы, известные стороне. Фактическое состояние (mapCrossings) не читается.
+ * Если опции нет — null: планировщик сохраняет прежнее поведение.
+ */
+export function resolvePlannerCrossingView(req = {}) {
+  if (!req || typeof req !== "object") return null;
+  const view = req.crossingView;
+  if (typeof view === "function") {
+    const got = view(req.side ?? null, req.state ?? null);
+    return crossingListFrom(got);
+  }
+  if (Array.isArray(view) || (view && typeof view === "object" && Array.isArray(view.crossings))) {
+    return crossingListFrom(view);
+  }
+  if (req.side != null && req.state && typeof req.state === "object") {
+    if (typeof req.knownCrossingsProvider === "function") {
+      return crossingListFrom(req.knownCrossingsProvider(req.state, req.side));
+    }
+    return knownCrossingsFromState(req.state, req.side);
+  }
+  return null;
+}
+
+function knownCrossingsFromState(state, side) {
+  const eng = state.engineering;
+  const key = String(side);
+  const out = [];
+  const known = eng?.knownMapCrossings?.[key];
+  if (known && typeof known === "object") {
+    for (const c of Object.values(known)) if (c && typeof c === "object") out.push(c);
+  } else if (eng?.mapCrossingBaseline && typeof eng.mapCrossingBaseline === "object") {
+    // Исходная карта общеизвестна; фактические повреждения сюда не попадают.
+    for (const c of Object.values(eng.mapCrossingBaseline)) if (c && typeof c === "object") out.push(c);
+  }
+  if (Array.isArray(eng?.crossings)) {
+    for (const c of eng.crossings) {
+      if (!c || typeof c !== "object") continue;
+      if (c.side === key || c.detectedBy?.[key]) out.push(c);
+    }
+  }
+  return out;
+}
+
+/** Накладывает Known-представление на список переправ планировщика. */
+export function applyKnownCrossingView(collected, view) {
+  if (!Array.isArray(view)) return collected;
+  const byId = new Map();
+  for (const c of view) {
+    if (c && c.id !== undefined && c.id !== null) byId.set(String(c.id), c);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const c of collected) {
+    const id = String(c.id);
+    seen.add(id);
+    const known = byId.get(id);
+    if (known && isCrossingImpassable(known)) continue;
+    out.push(c);
+  }
+  for (const known of view) {
+    if (!known || known.id === undefined || known.id === null) continue;
+    const id = String(known.id);
+    if (seen.has(id) || isCrossingImpassable(known)) continue;
+    if (known.status === "building" || known.status === "dismantling") continue;
+    out.push({ ...known, id });
+  }
+  return out;
+}
+
+function pointEN(p, zone, hemisphere) {
+  if (!p || typeof p !== "object") return null;
+  if (typeof p.eastingM === "number" && typeof p.northingM === "number" && (p.zone === undefined || zone == null || p.zone === zone)) {
+    return { e: p.eastingM, n: p.northingM };
+  }
+  if (typeof p.e === "number" && typeof p.n === "number") return { e: p.e, n: p.n };
+  try {
+    return pointToUtmSafe(p, zone, hemisphere);
+  } catch {
+    return null;
+  }
+}
+
+function crossingGeometry(c, zone, hemisphere) {
+  const line = [];
+  const src = Array.isArray(c.polyline) && c.polyline.length ? c.polyline
+    : Array.isArray(c.points) && c.points.length ? c.points
+    : Array.isArray(c.centerline) && c.centerline.length ? c.centerline
+    : null;
+  if (src) {
+    for (const p of src) {
+      const u = pointEN(p, zone, hemisphere);
+      if (u) line.push(u);
+    }
+  }
+  if (!line.length && c.position) {
+    const u = pointEN(c.position, zone, hemisphere);
+    if (u) line.push(u);
+  }
+  return line;
+}
+
+function distPointSeg(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay;
+  const L2 = dx * dx + dy * dy;
+  let t = L2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / L2 : 0;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+function segmentsNear(a0, a1, b0, b1, tol) {
+  return distPointSeg(a0.e, a0.n, b0.e, b0.n, b1.e, b1.n) <= tol
+    || distPointSeg(a1.e, a1.n, b0.e, b0.n, b1.e, b1.n) <= tol
+    || distPointSeg(b0.e, b0.n, a0.e, a0.n, a1.e, a1.n) <= tol
+    || distPointSeg(b1.e, b1.n, a0.e, a0.n, a1.e, a1.n) <= tol
+    || distPointSeg((a0.e + a1.e) / 2, (a0.n + a1.n) / 2, b0.e, b0.n, b1.e, b1.n) <= tol;
+}
+
+function crossingMatchTolerance(c) {
+  const w = Number(c?.widthM);
+  return Math.max(18, (Number.isFinite(w) && w > 0 ? w : 12) + 8);
+}
+
+/** Совпадает ли отрезок дороги/маршрута с переправой: по id или по геометрии. */
+export function routeSegmentMatchesCrossing(segA, segB, crossing, zone = null, hemisphere = null) {
+  if (!crossing) return false;
+  const geom = crossingGeometry(crossing, zone, hemisphere);
+  if (!geom.length || !segA || !segB) return false;
+  const tol = crossingMatchTolerance(crossing);
+  const mx = (segA.e + segB.e) / 2;
+  const my = (segA.n + segB.n) / 2;
+  if (geom.length === 1) {
+    return Math.hypot(mx - geom[0].e, my - geom[0].n) <= tol;
+  }
+  for (let i = 0; i + 1 < geom.length; i++) {
+    if (distPointSeg(mx, my, geom[i].e, geom[i].n, geom[i + 1].e, geom[i + 1].n) <= tol) return true;
+  }
+  return false;
+}
+
+/**
+ * Дорожное ребро моста/брода закрыто, если Known-представление считает совпавшую переправу непроходимой.
+ * view === null — без изменений.
+ */
+export function knownViewBlocksRoadCrossing(view, a, b, zone = null, hemisphere = null) {
+  if (!Array.isArray(view)) return false;
+  for (const c of view) {
+    if (!isCrossingImpassable(c)) continue;
+    if (routeSegmentMatchesCrossing(a, b, c, zone, hemisphere)) return true;
+  }
+  return false;
+}
+
+function routeSegmentsOf(route) {
+  if (Array.isArray(route)) {
+    if (route.length && route[0] && (route[0].points || route[0].from || route[0].to)) return route;
+    const segs = [];
+    for (let i = 0; i + 1 < route.length; i++) segs.push({ from: route[i], to: route[i + 1], points: [route[i], route[i + 1]] });
+    return segs;
+  }
+  if (route && Array.isArray(route.segments) && route.segments.length) return route.segments;
+  const pts = route?.waypoints ?? route?.points;
+  if (Array.isArray(pts)) {
+    const segs = [];
+    for (let i = 0; i + 1 < pts.length; i++) segs.push({ from: pts[i], to: pts[i + 1], points: [pts[i], pts[i + 1]] });
+    return segs;
+  }
+  return [];
+}
+
+function segmentEnds(seg, zone, hemisphere) {
+  const pts = Array.isArray(seg?.points) && seg.points.length >= 2 ? seg.points : null;
+  const a = pts ? pts[0] : (seg?.from ?? seg?.start ?? null);
+  const b = pts ? pts[pts.length - 1] : (seg?.to ?? seg?.end ?? null);
+  return { a, b, aEN: pointEN(a, zone, hemisphere), bEN: pointEN(b, zone, hemisphere) };
+}
+
+function actualCrossingIndex(actualCrossings) {
+  const list = crossingListFrom(actualCrossings);
+  const byId = new Map();
+  for (const c of list) {
+    if (c && c.id !== undefined && c.id !== null) byId.set(String(c.id), c);
+  }
+  return { list, byId };
+}
+
+/**
+ * Первая непроходимая по фактическому состоянию переправа на маршруте.
+ * route — результат планировщика ({ segments } / { waypoints }) или массив точек.
+ * actualCrossings — массив фактических переправ, state.engineering.mapCrossings или state.
+ * Возвращает { crossingId, segmentIndex, stopPoint, reason: "переправа разрушена" } либо null.
+ * stopPoint — начало участка переправы, то есть берег, с которого маршрут на неё выходит.
+ */
+export function findFirstImpassableCrossing(route, actualCrossings) {
+  const { list, byId } = actualCrossingIndex(actualCrossings);
+  if (!list.length) return null;
+  const segs = routeSegmentsOf(route);
+  const zone = segs[0]?.points?.[0]?.zone ?? segs[0]?.from?.zone ?? null;
+  const hemisphere = segs[0]?.points?.[0]?.hemisphere ?? segs[0]?.from?.hemisphere ?? null;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const ends = segmentEnds(seg, zone, hemisphere);
+    let hit = null;
+    const tagged = seg?.crossing;
+    if (tagged && tagged.id !== undefined && tagged.id !== null && byId.has(String(tagged.id))) {
+      const actual = byId.get(String(tagged.id));
+      if (isCrossingImpassable(actual)) hit = actual;
+    }
+    if (!hit && ends.aEN && ends.bEN) {
+      for (const c of list) {
+        if (!isCrossingImpassable(c)) continue;
+        if (routeSegmentMatchesCrossing(ends.aEN, ends.bEN, c, zone, hemisphere)) { hit = c; break; }
+      }
+    }
+    if (!hit && tagged && isCrossingImpassable(tagged) && tagged.id !== undefined) {
+      // Метаданные маршрута сами помечены разрушенными, а фактический список их не содержит.
+      hit = tagged;
+    }
+    if (hit) {
+      return {
+        crossingId: String(hit.id ?? tagged?.id ?? ""),
+        segmentIndex: i,
+        stopPoint: ends.a ?? null,
+        reason: CROSSING_DESTROYED_REASON_RU,
+      };
+    }
+  }
+  return null;
+}
