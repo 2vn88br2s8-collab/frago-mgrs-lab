@@ -14,7 +14,7 @@ import {
   utmToMgrs,
   latitudeBand,
 } from "./mgrs.js";
-import { withBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint, currentBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, withBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const CONCENTRATED_FIRE_SCHEMA = "frago-mgrs-concentrated-fire-v1";
 export const CONCENTRATED_FIRE_VERSION = "1.0.0";
@@ -29,7 +29,7 @@ function localMetricAnchorNorthing(f) {
 
 function defaultFrame() {
   const f = currentBattleFrame();
-  if (f && Number.isInteger(f.zone)) return { kind: "utm", zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  if (f && Number.isInteger(f.zone)) return { kind: "utm", zone: f.zone, hemisphere: battleHemisphere(f, null, "concentrated_fire") };
   return missingBattleFrame("concentrated_fire");
 }
 

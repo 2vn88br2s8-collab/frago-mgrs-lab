@@ -16,7 +16,7 @@ import {
   utmToMgrs,
   distanceMeters,
 } from "./mgrs.js";
-import { withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, frameOfPoint, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, withBattleFrame, scopedBattleFrame, missingBattleFrame, asBattleFrame, frameOfPoint, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const HIGHER_HQ_SCHEMA = "frago-mgrs-higher-hq-v1";
 export const HIGHER_HQ_VERSION = "1.0.0";
@@ -168,7 +168,7 @@ function defaultFrame(frame = null) {
   const af = asBattleFrame(frame) ?? currentBattleFrame();
   if (!af || !Number.isInteger(af.zone)) return null;
   const zone = af.zone;
-  const hemisphere = af.hemisphere === "S" ? "S" : "N";
+  const hemisphere = battleHemisphere(af, null, "higher_hq_reserves");
   let originEastingM = 500000;
   let originNorthingM = 5000000;
   if (Number.isFinite(af.centerLat) && Number.isFinite(af.centerLon)) {

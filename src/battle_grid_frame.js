@@ -1,5 +1,5 @@
 // Определение сетки UTM из окружения или состояния боя. Без запасного места.
-import { toUtm, describePosition } from "./mgrs.js";
+import { toUtm, describePosition, resolveHemisphere } from "./mgrs.js";
 import { localTerrainDatasetsForBbox, normalizeLatLonBbox } from "./local_terrain_data.js";
 
 export const BATTLE_FRAME_MISSING_RU = "Не задана сетка района боя: для координаты без зоны UTM передайте сетку боя";
@@ -7,13 +7,68 @@ export function missingBattleFrame(where) {
   throw new Error(BATTLE_FRAME_MISSING_RU + (where ? " (" + where + ")" : ""));
 }
 
+const validHemisphere = (h) => h === "N" || h === "S";
+
+function hemisphereData(v, where) {
+  if (v == null) return {};
+  if (typeof v !== "object") {
+    if (validHemisphere(v)) return v;
+    throw new RangeError("Некорректное полушарие UTM: допустимы только N или S (" + where + ")");
+  }
+  const h = v.hemisphere;
+  if (h !== undefined && h !== null && !validHemisphere(h)) {
+    throw new RangeError("Некорректное полушарие UTM: допустимы только N или S (" + where + ")");
+  }
+  const out = { hemisphere: h };
+  for (const k of ["lat", "latitude", "band", "mgrs", "centerLat", "utmHemisphere", "aoGridFrame"]) {
+    if (v[k] !== undefined) out[k] = v[k];
+  }
+  return out;
+}
+
+function intrinsicHemisphere(v, where) {
+  const data = hemisphereData(v, where);
+  if (data === "N" || data === "S") return data;
+  if (validHemisphere(data.hemisphere)) return data.hemisphere;
+  // Два разных контекста позволяют определить, задано ли полушарие самими данными.
+  const a = resolveHemisphere(data, "N");
+  const b = resolveHemisphere(data, "S");
+  return a === b ? a : null;
+}
+
+/** Строгое полушарие: N/S, собственная широта, переданная сетка или сетка боя. */
+export function battleHemisphere(value, context = null, where = "battle_grid_frame") {
+  if (value && typeof value === "object" && validHemisphere(value.hemisphere)) return value.hemisphere;
+  if (validHemisphere(value)) return value;
+  const own = intrinsicHemisphere(value, where);
+  if (own) return own;
+  if (context != null) {
+    const c = intrinsicHemisphere(context, where);
+    if (c) return c;
+  }
+  const current = currentBattleFrame();
+  const c = current && current !== value ? intrinsicHemisphere(current, where) : null;
+  if (c) return resolveHemisphere(null, c);
+  throw new RangeError("Не задано полушарие UTM (hemisphere): укажите N или S, широту, широтную зону MGRS или задайте сетку района боя (" + where + ")");
+}
+
 export function asBattleFrame(candidate) {
   if (!candidate || typeof candidate !== "object" || candidate.kind === "metric") return null;
-  if (typeof candidate.toGrid === "function" && Number.isInteger(candidate.zone)) return candidate;
+  if (typeof candidate.toGrid === "function" && Number.isInteger(candidate.zone)) {
+    if (validHemisphere(candidate.hemisphere)) return candidate;
+    const hemisphere = intrinsicHemisphere(candidate, "battle_grid_frame");
+    if (!hemisphere) return null;
+    return { kind: "utm", zone: candidate.zone, hemisphere,
+      centerLat: Number.isFinite(candidate.centerLat) ? candidate.centerLat : null,
+      centerLon: Number.isFinite(candidate.centerLon) ? candidate.centerLon : null };
+  }
   if (Number.isInteger(candidate.zone) && candidate.zone >= 1 && candidate.zone <= 60) {
-    const hemisphere = candidate.hemisphere === "S" || candidate.hemisphere === "N" ? candidate.hemisphere
-      : Number.isFinite(candidate.centerLat) ? (candidate.centerLat < 0 ? "S" : "N")
-      : Number.isFinite(candidate.lat) ? (candidate.lat < 0 ? "S" : "N") : null;
+    let hemisphere = null;
+    if (validHemisphere(candidate.hemisphere)) hemisphere = candidate.hemisphere;
+    else if (candidate.hemisphere === undefined || candidate.hemisphere === null) {
+      if (Number.isFinite(candidate.centerLat)) hemisphere = resolveHemisphere({ centerLat: candidate.centerLat });
+      else if (Number.isFinite(candidate.lat)) hemisphere = resolveHemisphere({ lat: candidate.lat });
+    }
     if (!hemisphere) return null;
     return {
       kind: "utm", zone: candidate.zone, hemisphere,
@@ -447,7 +502,7 @@ export function withBattleFrame(input, fn) {
 }
 
 export function plainBattleFrame(f) {
-  return f ? { kind: "utm", zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" } : null;
+  return f ? { kind: "utm", zone: f.zone, hemisphere: battleHemisphere(f, null, "battle_grid_frame") } : null;
 }
 
 /** Сериализуемая сетка для передачи из состояния игры. */
