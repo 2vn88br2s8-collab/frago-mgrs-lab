@@ -80,7 +80,7 @@ import { applyIndirectImpactToVehicle, getVehicleComponentModifiers } from "./co
 import { getActiveSmokeScreens, spawnLocalSmokeScreen } from "./smoke_registry.js";
 import { submitFireMission, previewFireMission, resolveFireZonesTurn } from "./fire_mission_api.js";
 import { planAiTurn, applyAiOrders, planAiFireSupport, applyAiFireSupport } from "./ai_commander.js";
-import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders } from "./order_queue.js";
+import { createOrderQueue, enqueueOrder, cancelQueuedOrder, popDueOrders, readRouteModeOptions, clearRouteModeOptions, canonicalLegMode } from "./order_queue.js";
 import { splitUnit, mergeNumericPool } from "./mission_planner.js";
 import unitSplitParams from "../data/unit_split_params.json" with { type: "json" };
 import { evaluateSopTurn, evaluateUnitSop } from "./sop_engine.js";
@@ -1752,6 +1752,37 @@ function applyMergeUnit(state, payload, sink) {
 
 
 export function setUnitOrder(state, unitId, order, options = {}) {
+  if (order && typeof order === "object" && order.routeMode !== undefined) {
+    const g0 = guardPlayer(state, unitId);
+    if (!g0.ok) return { ok: false, unitId, error: g0.error };
+    const rc = playerRouteOptions(state, g0.unit, order);
+    if (!rc.ok) return routeModeRefusal(state, g0.unit, rc);
+    const rest = { ...order };
+    clearRouteModeOptions(rest);
+    const routePoints = order.waypoints !== undefined ? order.waypoints
+      : (g0.unit.route ? remainingWaypoints(g0.unit.route) : null);
+    if (!routePoints || (Array.isArray(routePoints) && !routePoints.length) || order.halt === true) {
+      return routeModeRefusal(state, g0.unit, { code: "INVALID_ROUTE_WAYPOINTS", reason: "Для выбора режима маршрута необходимо указать точки маршрута." });
+    }
+    const routeOpts = { ...rc.options };
+    const mm = order.maneuverMode ?? options?.maneuverMode;
+    if (mm !== undefined && mm !== null) routeOpts.maneuverMode = mm;
+    if (options?.bypassComms === true) routeOpts.bypassComms = true;
+    // Проверка построения до изменения состояния не требуется: setUnitRoute меняет состояние только при успехе.
+    const routed = setUnitRoute(state, unitId, routePoints, routeOpts);
+    if (!routed.ok) return routed;
+    const extra = normalizeOrder(rest);
+    const hasExtra = extra && Object.keys(extra).some((k) => !["type", "waypoints", "maneuverMode"].includes(k));
+    if (hasExtra) {
+      delete rest.waypoints;
+      delete rest.type;
+      const savedOrder = { ...g0.unit.order };
+      const res = setUnitOrder(state, unitId, rest, options);
+      if (!res.ok) return res;
+      Object.assign(g0.unit.order, rc.options, { type: "move", halt: false, waypoints: savedOrder.waypoints });
+    }
+    return { ok: true, unitId, order: { ...g0.unit.order }, route: routed.route };
+  }
   const splitType = splitMergeType(order);
   if (splitType === SPLIT_ORDER) return queueSplitOrder(state, { ...order, unitId: order.unitId ?? unitId });
   if (splitType === MERGE_ORDER) return queueMergeOrder(state, { detachmentId: order.detachmentId ?? unitId, parentId: order.parentId });
@@ -1865,7 +1896,60 @@ function battleLosTerrain(state, from, to) {
  * Строит маршрут через единую модель src/maneuver_modes.js (planManeuverRoute) по цепочке точек.
  * Возвращает объект маршрута модели (points, distanceM, etaSec, fuelLiters, fatigueDelta, soilFactor...).
  */
-function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = null) {
+function routeModeRefusal(state, unit, check, phase = "command", sink = null) {
+  addLog(state, phase, {
+    unitId: unit.id, side: unit.side, category: "маршрут",
+    text: (unit.name ?? unit.id) + ": приказ отклонён — " + check.reason,
+    details: { code: check.code },
+  }, sink);
+  return { ok: false, unitId: unit.id, code: check.code, error: check.reason, reason: check.reason };
+}
+
+function playerRouteOptions(state, unit, src) {
+  const check = readRouteModeOptions(src);
+  if (!check.ok || !check.options) return check;
+  if (!unit || !isSideHuman(state, unit.side)) return { ok: true, options: null };
+  return check;
+}
+
+function storedRouteOptions(state, unit, route) {
+  const check = playerRouteOptions(state, unit, route);
+  return check.ok ? check.options : null;
+}
+
+/** Сохраняет признаки отдельных участков ручного маршрута только для явного режима. */
+function withWaypointLegOptions(rawList, normalized, opts) {
+  if (!opts || opts.routeMode !== "manual") return normalized;
+  const list = (Array.isArray(rawList) ? rawList : [rawList]).filter(Boolean);
+  return normalized.map((p, i) => {
+    const raw = list[i];
+    if (!raw || typeof raw !== "object") return p;
+    const out = { ...p };
+    if (raw.straight === true) out.straight = true;
+    if (raw.straightNext === true) out.straightNext = true;
+    const legMode = canonicalLegMode(raw.mode);
+    if (legMode) out.mode = legMode;
+    return out;
+  });
+}
+
+function attachRouteMode(route, wps, opts) {
+  if (!route || !opts) return route;
+  Object.assign(route, opts);
+  if (opts.routeMode === "manual") {
+    route.waypoints = route.waypoints.map((p, i) => {
+      const raw = wps[i];
+      if (!raw) return p;
+      if (raw.straight === true) p.straight = true;
+      if (raw.straightNext === true) p.straightNext = true;
+      if (typeof raw.mode === "string") p.mode = raw.mode;
+      return p;
+    });
+  }
+  return route;
+}
+
+function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = null, routeOpts = null) {
   const env = maneuverEnv(state);
   if (isBattleTerrainPending(state)) {
     return { found: false, code: "BATTLE_TERRAIN_PENDING", reason: "BATTLE_TERRAIN_PENDING: " + BATTLE_TERRAIN_PENDING_MESSAGE };
@@ -1876,11 +1960,24 @@ function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = nul
   }
   const legs = [];
   let cur = startPos ? (posOf(startPos) ?? unit.position) : unit.position;
-  for (const wp of waypointPositions) {
+  let planEnv = env;
+  let planPoints = waypointPositions;
+  if (routeOpts && routeOpts.routeMode !== undefined) {
+    planEnv = { ...env };
+    planEnv.routeMode = routeOpts.routeMode;
+    if (routeOpts.legMode !== undefined) planEnv.legMode = routeOpts.legMode;
+    if (routeOpts.straightLegs !== undefined) planEnv.straightLegs = routeOpts.straightLegs;
+    if (routeOpts.routeMode === "manual" && waypointPositions.length > 1) {
+      // Ручной маршрут: промежуточные точки передаются планировщику одним списком.
+      planEnv.waypoints = waypointPositions.slice(0, -1).map((p) => ({ ...p }));
+      planPoints = [waypointPositions[waypointPositions.length - 1]];
+    }
+  }
+  for (const wp of planPoints) {
     const foot = vehicleUnusableForMount(unit);
     const plan = foot
-      ? planManeuverRoute({ ...unit, position: cur, mobilityClass: "infantry" }, wp, mode, { ...env, profileId: "soldier", mobilityClass: "infantry" })
-      : planManeuverRoute({ ...unit, position: cur }, wp, mode, env);
+      ? planManeuverRoute({ ...unit, position: cur, mobilityClass: "infantry" }, wp, mode, { ...planEnv, profileId: "soldier", mobilityClass: "infantry" })
+      : planManeuverRoute({ ...unit, position: cur }, wp, mode, planEnv);
     if (foot) plan.footBecauseVehicleUnusable = true;
     if (!plan.found || !plan.points?.length) return { found: false, reason: plan.reason ?? "маршрут не найден" };
     legs.push(plan);
@@ -1922,7 +2019,10 @@ function replanRemaining(state, unit) {
   if (!route) return;
   const rest = remainingWaypoints(route);
   if (!rest.length) return;
-  const built = buildManeuverRoute(state, unit, rest, unit.maneuverMode);
+  const savedOpts = storedRouteOptions(state, unit, route);
+  const built = savedOpts
+    ? buildManeuverRoute(state, unit, rest, unit.maneuverMode, null, savedOpts)
+    : buildManeuverRoute(state, unit, rest, unit.maneuverMode);
   if (!built.found) return;
   route.maneuverRoute = built.route;
   route.points = built.route.points;
@@ -1956,6 +2056,18 @@ function recomputeEta(state, unit) {
 export function setUnitRoute(state, unitId, waypoints, options = {}) {
   const g = guardPlayer(state, unitId);
   if (!g.ok) return { ok: false, unitId, error: g.error };
+  const routeCheck = playerRouteOptions(state, g.unit, options);
+  if (!routeCheck.ok) return routeModeRefusal(state, g.unit, routeCheck);
+  const routeOpts = routeCheck.options;
+  if (routeOpts && options.waypoints !== undefined) {
+    if (!Array.isArray(options.waypoints)) {
+      return routeModeRefusal(state, g.unit, { code: "INVALID_ROUTE_WAYPOINTS", reason: "Некорректные точки маршрута: waypoints должен быть массивом." });
+    }
+    const main = (Array.isArray(waypoints) ? waypoints : [waypoints]).filter(Boolean);
+    // Дополнительные промежуточные точки в options.waypoints предшествуют конечной цели.
+    if (!main.length) waypoints = options.waypoints.slice();
+    else if (options.waypoints.length) waypoints = [...options.waypoints, ...main];
+  }
   const commsBlock = checkOrderComms(state, g.unit, { waypoints, maneuverMode: options?.maneuverMode }, options);
   if (commsBlock) return commsBlock;
   const u = g.unit;
@@ -1974,12 +2086,41 @@ export function setUnitRoute(state, unitId, waypoints, options = {}) {
     return { ok: false, unitId, error: "Некорректная реакция марша на контакт: " + marchRx };
   }
   const planMode = mode ?? u.maneuverMode ?? "contact";
-  const built = buildManeuverRoute(state, u, wps, planMode);
+  const routeWps = routeOpts ? withWaypointLegOptions(list, wps, routeOpts) : wps;
+  const built = routeOpts
+    ? buildManeuverRoute(state, u, routeWps, planMode, null, routeOpts)
+    : buildManeuverRoute(state, u, wps, planMode);
   if (!built.found) return { ok: false, unitId, error: "Маршрут невозможен: " + built.reason, ...(built.code ? { code: built.code } : {}) };
   if (mode) u.maneuverMode = mode;
   if (marchRx) u.marchContactReaction = marchRx;
   const mr = built.route;
-  u.route = makeUnitRouteObject(state, u, wps, mr, null, marchRx);
+  u.route = makeUnitRouteObject(state, u, routeWps, mr, null, marchRx);
+  if (routeOpts) {
+    attachRouteMode(u.route, routeWps, routeOpts);
+    const order = {
+      ...(u.order && typeof u.order === "object" ? u.order : {
+        maneuverMode: u.maneuverMode,
+        tacticalAction: u.tacticalAction ?? null,
+        fireTargetId: u.fireTargetId ?? null,
+      }),
+      maneuverMode: u.maneuverMode,
+      type: "move",
+      halt: false,
+      issuedTurn: state.turn,
+      source: "player",
+    };
+    clearRouteModeOptions(order);
+    Object.assign(order, routeOpts);
+    order.waypoints = u.route.waypoints.map((p) => ({ ...p }));
+    delete order.orderId;
+    u.order = order;
+  } else if (u.order && typeof u.order === "object" && u.order.routeMode !== undefined) {
+    clearRouteModeOptions(u.order);
+    if (u.order.type === "move") {
+      delete u.order.type;
+      delete u.order.waypoints;
+    }
+  }
   recomputeEta(state, u);
   syncMountIntent(u, { type: "march" });
   addLog(state, "command", {
@@ -2098,7 +2239,7 @@ export function getUnitChainEnd(state, unitId) {
  * что и setUnitRoute, не мутируя состояние.
  * Возвращает { found, route, reason }.
  */
-export function planChainedRoute(state, unitId, target, maneuverMode = null) {
+export function planChainedRoute(state, unitId, target, maneuverMode = null, routeOptions = null) {
   const u = findUnit(state, unitId);
   if (!u) return { found: false, route: null, reason: "Подразделение «" + unitId + "» не найдено." };
   const start = getUnitChainEnd(state, unitId);
@@ -2111,11 +2252,17 @@ export function planChainedRoute(state, unitId, target, maneuverMode = null) {
   if (!MANEUVER_MODES[mode]) {
     return { found: false, route: null, reason: "Неизвестный режим манёвра: " + mode };
   }
-  const built = buildManeuverRoute(state, u, norm.waypoints, mode, start);
+  const rc = playerRouteOptions(state, u, routeOptions);
+  if (!rc.ok) return { found: false, route: null, code: rc.code, reason: rc.reason };
+  const ro = rc.options;
+  const pts = ro ? withWaypointLegOptions(target, norm.waypoints, ro) : norm.waypoints;
+  const built = ro
+    ? buildManeuverRoute(state, u, pts, mode, start, ro)
+    : buildManeuverRoute(state, u, norm.waypoints, mode, start);
   if (!built.found) {
     return { found: false, route: null, reason: built.reason ?? "Маршрут не найден." };
   }
-  const route = makeUnitRouteObject(state, u, norm.waypoints, built.route, mode);
+  const route = attachRouteMode(makeUnitRouteObject(state, u, pts, built.route, mode), pts, ro);
   return { found: true, route: deepClone(route), reason: null };
 }
 
@@ -2158,9 +2305,19 @@ export function getUnitChainPlan(state, unitId) {
     if (Array.isArray(pl.waypoints) && pl.waypoints.length > 0 && cursor) {
       const norm = normalizeWaypointsList(pl.waypoints);
       if (norm.ok && norm.waypoints.length > 0) {
-        const built = buildManeuverRoute(state, u, norm.waypoints, curMode, cursor);
+        const rc = playerRouteOptions(state, u, pl);
+        const ro = rc.ok ? rc.options : null;
+        const pts = ro ? withWaypointLegOptions(pl.waypoints, norm.waypoints, ro) : norm.waypoints;
+        if (!rc.ok) {
+          cursor = norm.waypoints[norm.waypoints.length - 1];
+          result.push({ entry: deepClone(e), route: null });
+          continue;
+        }
+        const built = ro
+          ? buildManeuverRoute(state, u, pts, curMode, cursor, ro)
+          : buildManeuverRoute(state, u, norm.waypoints, curMode, cursor);
         if (built.found) {
-          route = deepClone(makeUnitRouteObject(state, u, norm.waypoints, built.route, curMode));
+          route = deepClone(attachRouteMode(makeUnitRouteObject(state, u, pts, built.route, curMode), pts, ro));
         }
         cursor = norm.waypoints[norm.waypoints.length - 1];
       }
@@ -2218,11 +2375,27 @@ export function enqueueChainedOrder(state, unitId, payload, opts = {}) {
     cleanPayload.marchContactReaction = payload.marchContactReaction;
   }
 
+  const routeCheck = playerRouteOptions(state, g.unit, payload);
+  if (!routeCheck.ok) {
+    const refusal = routeModeRefusal(state, g.unit, routeCheck);
+    return { ok: false, entry: null, code: refusal.code, reason: refusal.reason };
+  }
+  if (routeCheck.options) Object.assign(cleanPayload, routeCheck.options);
+
   if (payload.waypoints !== undefined && payload.waypoints !== null) {
     const norm = normalizeWaypointsList(payload.waypoints);
     if (!norm.ok) return { ok: false, entry: null, reason: norm.error };
     if (norm.waypoints.length > 0) {
-      cleanPayload.waypoints = norm.waypoints.map((p) => ({ lat: p.lat, lon: p.lon, mgrs: p.mgrs }));
+      const pts = routeCheck.options ? withWaypointLegOptions(payload.waypoints, norm.waypoints, routeCheck.options) : norm.waypoints;
+      cleanPayload.waypoints = pts.map((p) => {
+        const out = { lat: p.lat, lon: p.lon, mgrs: p.mgrs };
+        if (routeCheck.options) {
+          if (p.straight === true) out.straight = true;
+          if (p.straightNext === true) out.straightNext = true;
+          if (typeof p.mode === "string") out.mode = p.mode;
+        }
+        return out;
+      });
     }
   }
   if (rawType === "move" && (!Array.isArray(cleanPayload.waypoints) || cleanPayload.waypoints.length === 0)) {
@@ -3502,6 +3675,12 @@ function applyQueuedPayload(state, entry, sink) {
   const unit = findUnit(state, entry.unitId);
   if (!unit || !unitAlive(unit)) return { ok: false, reason: "Подразделение отсутствует или небоеспособно." };
   const payload = entry.order ?? entry.payload ?? {};
+  const queuedRouteCheck = playerRouteOptions(state, unit, payload);
+  if (!queuedRouteCheck.ok) {
+    const refusal = routeModeRefusal(state, unit, queuedRouteCheck, "orders", sink);
+    return { ok: false, dropped: true, code: refusal.code, reason: refusal.reason };
+  }
+  const queuedRouteOpts = queuedRouteCheck.options;
   const isPlanned = entry.planned === true || isChainLinkEntry(entry);
   if (!isPlanned && state.commsNetwork) {
     const chk = issueOrderWithCommsCheck(state, unit.id, payload, state.commsNetwork);
@@ -3531,9 +3710,13 @@ function applyQueuedPayload(state, entry, sink) {
   if (Array.isArray(payload.waypoints) && payload.waypoints.length) {
     const norm = normalizeWaypointsList(payload.waypoints);
     if (norm.ok && norm.waypoints.length) {
-      const built = buildManeuverRoute(state, unit, norm.waypoints, unit.maneuverMode ?? "contact");
+      const pts = queuedRouteOpts ? withWaypointLegOptions(payload.waypoints, norm.waypoints, queuedRouteOpts) : norm.waypoints;
+      const built = queuedRouteOpts
+        ? buildManeuverRoute(state, unit, pts, unit.maneuverMode ?? "contact", null, queuedRouteOpts)
+        : buildManeuverRoute(state, unit, norm.waypoints, unit.maneuverMode ?? "contact");
       if (built.found) {
-        unit.route = makeUnitRouteObject(state, unit, norm.waypoints, built.route, null, qMarchRx);
+        unit.route = makeUnitRouteObject(state, unit, pts, built.route, null, qMarchRx);
+        if (queuedRouteOpts) attachRouteMode(unit.route, pts, queuedRouteOpts);
         recomputeEta(state, unit);
       }
     }
@@ -3624,6 +3807,10 @@ function applyQueuedPayload(state, entry, sink) {
     source: "queue",
     orderId: entry.id,
   };
+  if (queuedRouteOpts) {
+    Object.assign(unit.order, queuedRouteOpts);
+    if (Array.isArray(payload.waypoints) && payload.waypoints.length) unit.order.waypoints = deepClone(payload.waypoints);
+  }
   syncMountIntent(unit, payload);
   recordAar(state, {
     type: "order_issued",
@@ -4003,7 +4190,10 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
     if (!u.route.maneuverRoute) {
       const rest = Array.isArray(u.route.waypoints) && u.route.waypoints.length ? u.route.waypoints : null;
       if (!rest) continue;
-      const built = buildManeuverRoute(state, u, rest, u.maneuverMode ?? "contact");
+      const savedOpts = storedRouteOptions(state, u, u.route);
+      const built = savedOpts
+        ? buildManeuverRoute(state, u, rest, u.maneuverMode ?? "contact", null, savedOpts)
+        : buildManeuverRoute(state, u, rest, u.maneuverMode ?? "contact");
       if (!built.found) continue;
       u.route.maneuverRoute = built.route;
       u.route.waypointsReached = 0;
