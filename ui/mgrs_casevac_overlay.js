@@ -463,7 +463,7 @@ function drawMedevacVehicle(ctx, s, v, opts) {
   const status = medevacStatusLabelRu(v.stage ?? v.status ?? v.tripStatus ?? v.statusRu);
   const onboard = Array.isArray(v.onboard) ? v.onboard.length : (isNum(v.onboard) ? v.onboard : 0);
   const text = onboard > 0 ? status + " · " + onboard : status;
-  pill(ctx, text, s.x, y - 12, "#FFFFFF", "600 11px sans-serif");
+  if (opts.hideStatusPill !== true) pill(ctx, text, s.x, y - 12, "#FFFFFF", "600 11px sans-serif");
   return status;
 }
 
@@ -535,6 +535,149 @@ function drawRoute(ctx, pts, etaMin, opts) {
   ctx.restore();
 }
 
+
+// ---------------------------------------------------------------------------
+// Видимость медицинских пунктов на карте (MED-6)
+// Правила включаются, только если вызывающий передал контекст мира (opts.world):
+// 1) до боя (выбор поля боя, развёртывание, подготовка) медицинские пункты не рисуются;
+// 2) в бою рисуются только реальные пункты своей стороны; автосозданный движком
+//    тыл по умолчанию (casevac.staging.defaultPlacement === true) — заглушка;
+// 3) плашки статуса и «Доставлено» — только при раненых/эвакуациях, иначе только
+//    знак медицинского пункта по Наказу №140;
+// 4) пункты противника видны только при выключенном тумане войны или обнаружении.
+// ---------------------------------------------------------------------------
+
+const HOSTILE_TOKENS = new Set(["rf", "hostile", "ru", "rus", "red", "enemy", "opfor"]);
+const FRIENDLY_TOKENS = new Set(["zsu", "friendly", "ua", "ukr", "blue", "friend", "allied"]);
+
+function normSide(side) {
+  if (side === undefined || side === null) return null;
+  const t = String(side).trim().toLowerCase();
+  if (HOSTILE_TOKENS.has(t)) return "rf";
+  if (FRIENDLY_TOKENS.has(t)) return "zsu";
+  return t || null;
+}
+
+/** До боя: выбор поля боя (ось соприкосновения), развёртывание, подготовка. */
+export function isPreBattleWorld(world, opts = {}) {
+  if (opts && opts.deploymentOverlay) return true;
+  if (!world || typeof world !== "object") return false;
+  if (world.deploymentActive === true) return true;
+  const label = String(world.phaseLabel ?? "");
+  if (/Выбор поля боя/i.test(label)) return true;
+  if (/^\s*Разв[её]ртывание/i.test(label)) return true;
+  if (/Планирование|Бой|Ход/i.test(label)) return false;
+  return world.contactAxisActive === true;
+}
+
+/** Автосозданный движком тыловой стабпункт/медмашина по умолчанию (заглушка). */
+export function isDefaultCasevacPlacement(st) {
+  if (!st || typeof st !== "object") return false;
+  const staging = st.staging;
+  if (staging && typeof staging === "object" && typeof staging.defaultPlacement === "boolean") return staging.defaultPlacement;
+  // Старые сохранения без staging: узнаём заглушку по идентификаторам движка.
+  const sps = stabPointsOf(st);
+  const vs = vehiclesOf(st);
+  const all = [...sps, ...vs];
+  return all.length > 0 && all.every((x) => /^(stab_rear_|medevac_hq_)/.test(String(x.id ?? "")));
+}
+
+function detectedIdsOf(world) {
+  const ids = new Set();
+  for (const c of world?.intelView?.enemyContacts || []) {
+    if (!c || c.stale) continue;
+    if (c.contactLevel === "identified" && (c.unitId || c.id)) ids.add(c.unitId || c.id);
+  }
+  if (Array.isArray(world?.intelVisibleEnemyIds)) for (const id of world.intelVisibleEnemyIds) ids.add(id);
+  return ids;
+}
+
+function enemyItemDetected(item, world, viewer, detectedIds) {
+  if (item?.detected === true) return true;
+  const d = item?.detectedBy;
+  if (Array.isArray(d) && d.map(normSide).includes(viewer)) return true;
+  if (d && typeof d === "object" && !Array.isArray(d) && d[viewer]) return true;
+  for (const k of [item?.id, item?.unitId, item?.vehicleUnitId]) {
+    if (k !== undefined && k !== null && detectedIds.has(k)) return true;
+  }
+  return false;
+}
+
+function countCasualties(list) {
+  if (!Array.isArray(list)) return 0;
+  return list.reduce((n, r) => {
+    if (!r || typeof r !== "object") return n;
+    if (r.status === "cancelled") return n;
+    if (Array.isArray(r.casualties)) return n + r.casualties.length;
+    if (Array.isArray(r.soldierIds)) return n + r.soldierIds.length;
+    return n + 1;
+  }, 0);
+}
+
+/** Есть ли у пункта/машины раненые или эвакуации: в очереди, в пути, на борту, доставлено > 0. */
+export function casevacHasActivity(st, item = null) {
+  if (!st || typeof st !== "object") return false;
+  if (countCasualties(st.queue) > 0 || countCasualties(st.inProgress) > 0) return true;
+  if (Array.isArray(st.delivered) && st.delivered.length > 0) return true;
+  if (isNum(st.deliveredCount) && st.deliveredCount > 0) return true;
+  for (const sp of stabPointsOf(st)) {
+    if (deliveredCountFor(st, sp, stabPointsOf(st).length) > 0) return true;
+  }
+  for (const v of vehiclesOf(st)) {
+    const onboard = Array.isArray(v.onboard) ? v.onboard.length : (isNum(v.onboard) ? v.onboard : 0);
+    if (onboard > 0) return true;
+    if (v.assignment) return true;
+    if (vehicleIsActive(v)) return true;
+  }
+  if (item) {
+    const onboard = Array.isArray(item.onboard) ? item.onboard.length : (isNum(item.onboard) ? item.onboard : 0);
+    if (onboard > 0 || item.assignment) return true;
+  }
+  return false;
+}
+
+function drawNakazMedicalPoint(ctx, s, item, opts) {
+  // Наказ №140, 6.10-002 «Медичний пункт»: рамка принадлежности, разделённая
+  // вертикалью и горизонталью на четыре части (см. src/nato_symbol_renderer.js).
+  const side = normSide(item?.side ?? opts?.side ?? "zsu");
+  const hostile = side === "rf";
+  const size = opts.nakazSizePx ?? 40;
+  const k = size / 64;
+  const X = (x) => s.x + (x - 32) * k;
+  const Y = (y) => s.y + (y - 32) * k;
+  setDash(ctx, []);
+  ctx.lineJoin = "round";
+  const frame = () => {
+    ctx.beginPath();
+    if (hostile) {
+      ctx.moveTo(X(32), Y(6)); ctx.lineTo(X(58), Y(32)); ctx.lineTo(X(32), Y(58)); ctx.lineTo(X(6), Y(32)); ctx.closePath();
+    } else {
+      ctx.rect(X(6), Y(15), 52 * k, 34.67 * k);
+    }
+  };
+  frame();
+  ctx.lineWidth = 5 * k + 1.5;
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.9)";
+  ctx.stroke();
+  frame();
+  ctx.fillStyle = hostile ? "rgba(255, 128, 128, 0.95)" : FRIENDLY_FILL;
+  ctx.fill();
+  ctx.lineWidth = Math.max(1.4, 2.2 * k);
+  ctx.strokeStyle = "#000000";
+  ctx.stroke();
+  ctx.beginPath();
+  if (hostile) {
+    ctx.moveTo(X(32), Y(6)); ctx.lineTo(X(32), Y(58));
+    ctx.moveTo(X(6), Y(32)); ctx.lineTo(X(58), Y(32));
+  } else {
+    ctx.moveTo(X(32), Y(14.99)); ctx.lineTo(X(32), Y(49.67));
+    ctx.moveTo(X(6), Y(32.33)); ctx.lineTo(X(58), Y(32.33));
+  }
+  ctx.lineWidth = Math.max(1.2, 2.3 * k);
+  ctx.strokeStyle = "#000000";
+  ctx.stroke();
+}
+
 // ---------------------------------------------------------------------------
 // Публичный API
 // ---------------------------------------------------------------------------
@@ -547,11 +690,45 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
   const result = { stabPoints: 0, vehicles: 0, routes: 0, pickupPoints: 0 };
   if (!ctx || !view || typeof view.worldToScreen !== "function" || !casevacState || typeof casevacState !== "object") return result;
   opts = opts || {};
+  const world = opts.world && typeof opts.world === "object" ? opts.world : null;
+  const rules = Boolean(world) || opts.visibilityRules === true;
+  if (rules) {
+    result.hidden = null;
+    result.pills = 0;
+    result.nakazSigns = 0;
+    if (isPreBattleWorld(world, opts)) {
+      result.hidden = "pre_battle";
+      return result;
+    }
+  }
   try {
     safeCall(ctx, "save");
-    const stabs = stabPointsOf(casevacState);
-    const vehicles = vehiclesOf(casevacState);
-    const pickups = pickupPointsOf(casevacState);
+    let stabs = stabPointsOf(casevacState);
+    let vehicles = vehiclesOf(casevacState);
+    let pickups = pickupPointsOf(casevacState);
+    let showPills = true;
+    if (rules) {
+      if (isDefaultCasevacPlacement(casevacState)) {
+        result.hidden = "default_placement";
+        safeCall(ctx, "restore");
+        return result;
+      }
+      stabs = stabs.filter((sp) => sp.placeholder !== true && sp.isDefault !== true);
+      vehicles = vehicles.filter((v) => v.placeholder !== true && v.isDefault !== true);
+      const viewer = normSide(world?.viewerSide ?? world?.playerSide ?? opts.viewerSide ?? "zsu") ?? "zsu";
+      const fog = world ? (world.fowEnabled !== false && world.fogEnabled !== false) : true;
+      const detectedIds = detectedIdsOf(world);
+      const visibleToViewer = (item) => {
+        const side = normSide(item?.side ?? casevacState.side ?? null);
+        if (side === null || side === viewer) return true;
+        if (!fog) return true;
+        return enemyItemDetected(item, world ?? {}, viewer, detectedIds);
+      };
+      stabs = stabs.filter(visibleToViewer);
+      vehicles = vehicles.filter(visibleToViewer);
+      if (!stabs.length && !vehicles.length) pickups = [];
+      showPills = casevacHasActivity(casevacState);
+    }
 
     // 1. Маршруты — под знаками.
     if (opts.showRoutes !== false) {
@@ -589,7 +766,17 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
     for (const sp of stabs) {
       const s = projectWorld(posOf(sp), view, opts);
       if (!s) continue;
-      drawStabPoint(ctx, s, sp, deliveredCountFor(casevacState, sp, stabs.length), opts);
+      if (rules) {
+        drawNakazMedicalPoint(ctx, s, sp, opts);
+        result.nakazSigns += 1;
+        if (showPills && opts.showDelivered !== false) {
+          const h = (opts.nakazSizePx ?? 40) * 34.67 / 64;
+          pill(ctx, "Доставлено: " + deliveredCountFor(casevacState, sp, stabs.length), s.x, s.y + h / 2 + 11, FRIENDLY_LINE, "600 11px sans-serif");
+          result.pills += 1;
+        }
+      } else {
+        drawStabPoint(ctx, s, sp, deliveredCountFor(casevacState, sp, stabs.length), opts);
+      }
       result.stabPoints += 1;
     }
 
@@ -597,7 +784,9 @@ export function drawCasevacOverlay(ctx, view, casevacState, opts = {}) {
     for (const v of vehicles) {
       const s = projectWorld(posOf(v), view, opts);
       if (!s) continue;
-      drawMedevacVehicle(ctx, s, v, opts);
+      if (rules && !showPills) drawMedevacVehicle(ctx, s, v, { ...opts, hideStatusPill: true });
+      else drawMedevacVehicle(ctx, s, v, opts);
+      if (rules && showPills) result.pills += 1;
       result.vehicles += 1;
     }
     safeCall(ctx, "restore");
