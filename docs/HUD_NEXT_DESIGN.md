@@ -34,6 +34,7 @@ FragO is a professional operational command environment, not a conventional stra
 - Contextual maneuver/route actions route through the existing radial menu; fire targeting and CASEVAC enter native map-pick flows. On mobile, the workspace dismisses before map-bound actions so it does not obstruct the interaction.
 - HQ, layers, AAR, journal, unit-sheet, logistics and CASEVAC actions reuse existing controls and APIs.
 - On mobile, native map controls, unit-sheet transitions and overlay workflows dismiss the workspace before handing control to the existing interface; desktop keeps its persistent workspace.
+- HUD Next hides only Legacy shell chrome. Native drawers, the unit sheet and AAR remain mounted and interactive above the new workspace.
 - The mobile panel is a dismissible bottom workspace; the command dock remains compact and map controls are not permanently obscured.
 - Desktop uses a persistent left workspace with a separate command dock.
 - The workspace is progressively disclosed; panel visibility is independent from simulation state.
@@ -62,7 +63,7 @@ FragO is a professional operational command environment, not a conventional stra
 1. Run the repository's essential batched test suite, including the HUD Next integration-contract checks.
 2. Open the `Newhud` branch build and verify the HUD Next shell mounts after game initialization.
 3. Verify FORCE selection synchronizes the map and existing unit sheet.
-4. Verify command, route, fire, HQ, layers, logistics, CASEVAC, AAR and journal entry points against the live API.
+4. Verify command, route, fire, HQ, layers, logistics, CASEVAC, AAR and journal entry points against the live API, including native overlays while HUD Next is active.
 5. Confirm the intelligence view is side-scoped and contains no actual-state leakage.
 6. Check iPhone portrait, landscape, tablet and desktop layouts, including safe areas and map obstruction.
 7. Confirm the legacy HUD can be restored and still works.
