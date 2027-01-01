@@ -162,6 +162,42 @@
         "combatProfileId": "ural_4320",
         "profileExact": false,
         "noteRu": "НРК: ближайший профиль небронированной машины Урал-4320"
+      },
+      "assault_boat_set": {
+        "combatProfileId": "ural_4320",
+        "profileExact": false,
+        "noteRu": "ближайший профиль небронированного грузового автомобиля",
+        "tag": "допущение"
+      },
+      "ford_kit": {
+        "combatProfileId": "ural_4320",
+        "profileExact": false,
+        "noteRu": "ближайший профиль небронированного грузового автомобиля",
+        "tag": "допущение"
+      },
+      "pmp": {
+        "combatProfileId": "ural_4320",
+        "profileExact": false,
+        "noteRu": "ближайший профиль небронированного грузового автомобиля",
+        "tag": "допущение"
+      },
+      "tmm": {
+        "combatProfileId": "ural_4320",
+        "profileExact": false,
+        "noteRu": "ближайший профиль небронированного грузового автомобиля",
+        "tag": "допущение"
+      },
+      "mtu": {
+        "combatProfileId": "t72b",
+        "profileExact": false,
+        "noteRu": "ближайший профиль танка",
+        "tag": "допущение"
+      },
+      "western_avlb": {
+        "combatProfileId": "t72b",
+        "profileExact": false,
+        "noteRu": "ближайший профиль танка",
+        "tag": "допущение"
       }
     }
   },
@@ -3917,6 +3953,36 @@
                 "combatProfileId": "ural_4320",
                 "profileExact": false,
                 "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320"
+              },
+              {
+                "id": "assault_boat_set",
+                "name": "Комплект десантных лодок",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
+              },
+              {
+                "id": "ford_kit",
+                "name": "Комплект оборудования брода",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
               }
             ],
             "weapons": [
@@ -8518,6 +8584,36 @@
                 "combatProfileId": "ural_4320",
                 "profileExact": false,
                 "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320"
+              },
+              {
+                "id": "assault_boat_set",
+                "name": "Комплект десантных лодок",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
+              },
+              {
+                "id": "ford_kit",
+                "name": "Комплект оборудования брода",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
               }
             ],
             "weapons": [
@@ -13263,6 +13359,36 @@
                 "combatProfileId": "ural_4320",
                 "profileExact": false,
                 "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320"
+              },
+              {
+                "id": "assault_boat_set",
+                "name": "Комплект десантных лодок",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
+              },
+              {
+                "id": "ford_kit",
+                "name": "Комплект оборудования брода",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
               }
             ],
             "weapons": [
@@ -18086,6 +18212,36 @@
                 "combatProfileId": "ural_4320",
                 "profileExact": false,
                 "profileNoteRu": "грузовой автомобиль: ближайший профиль небронированного грузовика Урал-4320"
+              },
+              {
+                "id": "assault_boat_set",
+                "name": "Комплект десантных лодок",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
+              },
+              {
+                "id": "ford_kit",
+                "name": "Комплект оборудования брода",
+                "category": "crossing_equipment",
+                "authorized": 1,
+                "current": 1,
+                "crew": 0,
+                "maxPassengers": 0,
+                "fuelTankL": 0,
+                "maxCargoKg": 0,
+                "tag": "допущение",
+                "combatProfileId": "ural_4320",
+                "profileExact": false,
+                "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
               }
             ],
             "weapons": [

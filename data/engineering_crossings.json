@@ -9,6 +9,59 @@
     "bridge_repair": "мостовосстановительное подразделение",
     "assault_engineer": "инженерно-штурмовое подразделение"
   },
+  "unitTypeAliases": {
+    "tag": "допущение",
+    "noteRu": "Соответствие полей подразделений песочницы и ОШС типам инженерных подразделений. Поля проверяются в указанном порядке после ранее поддерживавшихся форм.",
+    "fields": [
+      "engineerType",
+      "unitType",
+      "branch",
+      "specialty",
+      "structureRole",
+      "role",
+      "type",
+      "kind",
+      "unitTypeRef",
+      "unitClass",
+      "reinforcementType",
+      "tags"
+    ],
+    "aliases": {
+      "engineer": "engineer",
+      "sapper": "sapper",
+      "pontoon": "pontoon",
+      "bridge_layer": "bridge_layer",
+      "bridge_repair": "bridge_repair",
+      "assault_engineer": "assault_engineer",
+      "engineering": "engineer",
+      "engineers": "engineer",
+      "combat_engineer": "engineer",
+      "combat_engineers": "engineer",
+      "engineer_sapper": "engineer",
+      "engineer_platoon": "engineer",
+      "engineer_squad": "engineer",
+      "engineering_platoon": "engineer",
+      "engineering_squad": "engineer",
+      "sappers": "sapper",
+      "sapper_platoon": "sapper",
+      "pontoon_bridge": "pontoon",
+      "pontoon_engineer": "pontoon",
+      "pontoon_engineers": "pontoon",
+      "bridge_laying": "bridge_layer",
+      "bridge_unit": "bridge_layer",
+      "assault_engineers": "assault_engineer",
+      "инженерное": "engineer",
+      "инженерно-сапёрное подразделение": "engineer",
+      "сапёрное подразделение": "sapper",
+      "сапёры": "sapper",
+      "саперы": "sapper",
+      "інженерно-саперний": "engineer",
+      "понтонно-мостовое подразделение": "pontoon",
+      "подразделение механизированных мостов": "bridge_layer",
+      "мостовосстановительное подразделение": "bridge_repair",
+      "инженерно-штурмовое подразделение": "assault_engineer"
+    }
+  },
   "equipmentLabelsRu": {
     "earthmoving_tools": "землеройный инструмент / оборудование подготовки брода",
     "assault_boats": "комплект десантных (надувных) лодок",
@@ -493,5 +546,480 @@
   "aiReuseRadiusM": {
     "tag": "допущение",
     "value": 80
+  },
+  "bridgeParkDerivation": {
+    "tag": "допущение",
+    "noteRu": "Запас мостового парка по штатной технике и имуществу. Учитывается текущее количество (current), затем count, quantity, qty или authorized. Дубли одной и той же техники в разных полях подразделения не суммируются: берётся наибольшее значение по каждому виду запаса. Прежние обобщённые инженерные средства сохраняют штатный запас типа подразделения.",
+    "items": {
+      "earthmoving_tools": {
+        "stockKey": "fordKit",
+        "perItem": 1,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "engineer_vehicle": {
+        "stockKey": "fordKit",
+        "perItem": 1,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "ford_kit": {
+        "stockKey": "fordKit",
+        "perItem": 1,
+        "providesEquipment": [
+          "earthmoving_tools"
+        ],
+        "providesVehicles": [
+          "engineer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "fordkit": {
+        "stockKey": "fordKit",
+        "perItem": 1,
+        "providesEquipment": [
+          "earthmoving_tools"
+        ],
+        "providesVehicles": [
+          "engineer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "bridge_ford_kit": {
+        "stockKey": "fordKit",
+        "perItem": 1,
+        "providesEquipment": [
+          "earthmoving_tools"
+        ],
+        "providesVehicles": [
+          "engineer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "assault_boats": {
+        "stockKey": "assaultBoats",
+        "perItem": 4,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "boat_carrier": {
+        "stockKey": "assaultBoats",
+        "perItem": 4,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "assault_boat_set": {
+        "stockKey": "assaultBoats",
+        "perItem": 4,
+        "providesEquipment": [
+          "assault_boats"
+        ],
+        "providesVehicles": [
+          "boat_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "engineer_boat_set": {
+        "stockKey": "assaultBoats",
+        "perItem": 4,
+        "providesEquipment": [
+          "assault_boats"
+        ],
+        "providesVehicles": [
+          "boat_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pontoon_park": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "pontoon_carrier": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "ferry_unit": {
+        "stockKey": "pontoonSections",
+        "perItem": 4,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "ferry_carrier": {
+        "stockKey": "pontoonSections",
+        "perItem": 4,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "pmp": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pmp_pontoon": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "понтонно-мостовой парк": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pontoon_park_set": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pp_91": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pp-91": {
+        "stockKey": "pontoonSections",
+        "perItem": 36,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pontoon_section": {
+        "stockKey": "pontoonSections",
+        "perItem": 1,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pontoon_link": {
+        "stockKey": "pontoonSections",
+        "perItem": 1,
+        "providesEquipment": [
+          "pontoon_park"
+        ],
+        "providesVehicles": [
+          "pontoon_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "self_propelled_ferry": {
+        "stockKey": "pontoonSections",
+        "perItem": 4,
+        "providesEquipment": [
+          "ferry_unit"
+        ],
+        "providesVehicles": [
+          "ferry_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "pontoon_ferry": {
+        "stockKey": "pontoonSections",
+        "perItem": 4,
+        "providesEquipment": [
+          "ferry_unit"
+        ],
+        "providesVehicles": [
+          "ferry_carrier"
+        ],
+        "tag": "допущение"
+      },
+      "mechanized_bridge_layer": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "bridge_layer_vehicle": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "tmm": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "tmm_3": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "tmm-3": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "тмм": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "тмм-3": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 4,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu_20": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu-20": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu_72": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu-72": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu_90": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "mtu-90": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "мту": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "мту-20": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "мту-72": {
+        "stockKey": "mechBridgeSpans",
+        "perItem": 2,
+        "providesEquipment": [
+          "mechanized_bridge_layer"
+        ],
+        "providesVehicles": [
+          "bridge_layer_vehicle"
+        ],
+        "tag": "допущение"
+      },
+      "western_bridge_layer": {
+        "stockKey": "westernBridgeSpans",
+        "perItem": 1,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "armored_bridge_layer": {
+        "stockKey": "westernBridgeSpans",
+        "perItem": 1,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "avlb": {
+        "stockKey": "westernBridgeSpans",
+        "perItem": 1,
+        "providesEquipment": [
+          "western_bridge_layer"
+        ],
+        "providesVehicles": [
+          "armored_bridge_layer"
+        ],
+        "tag": "допущение"
+      },
+      "armored_bridge_layer_western": {
+        "stockKey": "westernBridgeSpans",
+        "perItem": 1,
+        "providesEquipment": [
+          "western_bridge_layer"
+        ],
+        "providesVehicles": [
+          "armored_bridge_layer"
+        ],
+        "tag": "допущение"
+      },
+      "western_avlb": {
+        "stockKey": "westernBridgeSpans",
+        "perItem": 1,
+        "providesEquipment": [
+          "western_bridge_layer"
+        ],
+        "providesVehicles": [
+          "armored_bridge_layer"
+        ],
+        "tag": "допущение"
+      },
+      "bridge_repair_kit": {
+        "stockKey": "bridgeRepairSets",
+        "perItem": 3,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "repair_crane": {
+        "stockKey": "bridgeRepairSets",
+        "perItem": 3,
+        "useUnitDefault": true,
+        "tag": "допущение"
+      },
+      "bridge_repair_set": {
+        "stockKey": "bridgeRepairSets",
+        "perItem": 3,
+        "providesEquipment": [
+          "bridge_repair_kit"
+        ],
+        "providesVehicles": [
+          "repair_crane"
+        ],
+        "tag": "допущение"
+      },
+      "bridge_repair_vehicle": {
+        "stockKey": "bridgeRepairSets",
+        "perItem": 3,
+        "providesEquipment": [
+          "bridge_repair_kit"
+        ],
+        "providesVehicles": [
+          "repair_crane"
+        ],
+        "tag": "допущение"
+      }
+    }
   }
 }

@@ -198,6 +198,25 @@ export function resolveEngineerUnitType(unit) {
     if (tok && ENGINEER_UNIT_TYPES.has(tok)) return tok;
   }
   if (unit.isEngineer === true) return "engineer";
+
+  // Сначала проверяются прежние формы, чтобы не менять результат для ранее распознававшихся подразделений.
+  const rules = CROSSING_RULES.unitTypeAliases;
+  if (rules && Array.isArray(rules.fields) && rules.aliases) {
+    for (const field of rules.fields) {
+      const value = unit[field];
+      const values = field === "tags" ? (Array.isArray(value) ? value : []) : [value];
+      for (const c of values) {
+        const tok = normalizeToken(c);
+        if (!tok) continue;
+        if (Object.prototype.hasOwnProperty.call(rules.aliases, tok)) {
+          const mapped = rules.aliases[tok];
+          if (ENGINEER_UNIT_TYPES.has(mapped)) return mapped;
+        } else if (ENGINEER_UNIT_TYPES.has(tok)) {
+          return tok;
+        }
+      }
+    }
+  }
   return null;
 }
 
@@ -224,12 +243,107 @@ function collectUnitTokens(unit, fields) {
   return set;
 }
 
+function bridgeItemCount(item) {
+  if (!item || typeof item !== "object") return 1;
+  if (item.destroyed === true || item.alive === false || item.operational === false || item.damageState?.destroyed === true) return 0;
+  for (const k of ["current", "count", "quantity", "qty", "authorized"]) {
+    if (item[k] !== undefined && item[k] !== null) {
+      return isNum(item[k]) ? Math.max(0, Math.floor(item[k])) : 0;
+    }
+  }
+  return 1;
+}
+
+function bridgeItemMapping(item) {
+  const mapping = CROSSING_RULES.bridgeParkDerivation?.items ?? {};
+  const keys = typeof item === "string" ? [item]
+    : (item && typeof item === "object"
+      ? [item.id, item.equipmentId, item.type, item.kind, item.vehicleType, item.category,
+         item.combatProfileId, item.profileId, item.code, item.name, item.labelRu]
+      : []);
+  for (const k of keys) {
+    if (typeof k !== "string") continue;
+    const token = k.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(mapping, token)) return mapping[token];
+  }
+  return null;
+}
+
+function bridgeInventory(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string") return [value];
+  if (!value || typeof value !== "object") return [];
+  // Одиночная машина (например, unit.vehicle) либо словарь «средство -> количество».
+  if (["id", "equipmentId", "type", "kind", "vehicleType", "combatProfileId", "profileId", "code"].some((k) => typeof value[k] === "string")) {
+    return [value];
+  }
+  const out = [];
+  for (const [k, v] of Object.entries(value)) {
+    if (isNum(v)) out.push({ id: k, count: v });
+    else if (v && typeof v === "object" && !Array.isArray(v)) out.push({ id: k, ...v });
+  }
+  return out;
+}
+
+function bridgeInventoryGroups(unit) {
+  const groups = [];
+  const add = (value) => {
+    const list = bridgeInventory(value);
+    if (list.length) groups.push(list);
+  };
+  const sources = [unit];
+  if (unit.toe && typeof unit.toe === "object") {
+    if (Array.isArray(unit.toe)) add(unit.toe);
+    else sources.push(unit.toe);
+  }
+  for (const src of sources) {
+    for (const field of ["engineeringEquipment", "engineeringVehicles", "equipment", "vehicles", "vehicle", "gear", "ovt", "assets",
+      "vehicleType", "profileId", "combatProfileId", "vehicleProfileId"]) {
+      add(src[field]);
+    }
+  }
+  return groups;
+}
+
+function deriveBridgeParkStock(unit) {
+  const engType = resolveEngineerUnitType(unit);
+  const defaults = CROSSING_RULES.defaultBridgeParkStock[engType] ?? CROSSING_RULES.defaultBridgeParkStock.engineer;
+  const totals = {};
+  for (const group of bridgeInventoryGroups(unit)) {
+    const fixed = {};
+    const counted = {};
+    for (const item of group) {
+      const m = bridgeItemMapping(item);
+      if (!m) continue;
+      const count = bridgeItemCount(item);
+      if (count <= 0) continue;
+      const key = m.stockKey;
+      if (m.useUnitDefault) {
+        const legacy = defaults[key];
+        const amount = isNum(legacy) && legacy > 0 ? legacy : m.perItem;
+        fixed[key] = Math.max(fixed[key] ?? 0, amount);
+      } else {
+        counted[key] = (counted[key] ?? 0) + m.perItem * count;
+      }
+    }
+    for (const key of Object.keys(CROSSING_RULES.stockLabelsRu)) {
+      const amount = Math.max(fixed[key] ?? 0, counted[key] ?? 0);
+      if (amount > 0) totals[key] = Math.max(totals[key] ?? 0, amount);
+    }
+  }
+  const out = {};
+  for (const key of Object.keys(CROSSING_RULES.stockLabelsRu)) {
+    if (totals[key] > 0) out[key] = totals[key];
+  }
+  return out;
+}
+
 export function getBridgeParkStock(unit) {
   if (!unit || typeof unit !== "object") return {};
   if (unit.bridgeParkStock && typeof unit.bridgeParkStock === "object") {
     return clone(unit.bridgeParkStock);
   }
-  return {};
+  return deriveBridgeParkStock(unit);
 }
 
 export function ensureBridgeParkStock(unit, opts = {}) {
@@ -239,8 +353,9 @@ export function ensureBridgeParkStock(unit, opts = {}) {
   }
   const engType = resolveEngineerUnitType(unit);
   if (!engType && !opts.force) return {};
-  const defaults = CROSSING_RULES.defaultBridgeParkStock[engType] ?? CROSSING_RULES.defaultBridgeParkStock.engineer;
-  unit.bridgeParkStock = clone(defaults);
+  const derived = deriveBridgeParkStock(unit);
+  if (Object.keys(derived).length === 0) return {};
+  unit.bridgeParkStock = clone(derived);
   return unit.bridgeParkStock;
 }
 
@@ -351,6 +466,15 @@ export function validateCrossingBuild(state, unitId, spec = {}) {
 
   // Проверка наличия имущества и техники
   const equipSet = collectUnitTokens(unit, ["engineeringEquipment", "equipment", "gear", "ovt", "assets"]);
+  const mappedVehicles = new Set();
+  for (const group of bridgeInventoryGroups(unit)) {
+    for (const item of group) {
+      const m = bridgeItemMapping(item);
+      if (!m || bridgeItemCount(item) <= 0) continue;
+      for (const e of m.providesEquipment || []) equipSet.add(e);
+      for (const v of m.providesVehicles || []) mappedVehicles.add(v);
+    }
+  }
   const missingEquip = (typeSpec.requiredEquipment || []).filter((req) => !equipSet.has(req));
   if (missingEquip.length > 0) {
     const names = missingEquip.map((k) => CROSSING_RULES.equipmentLabelsRu[k] ?? k).join(", ");
@@ -362,6 +486,7 @@ export function validateCrossingBuild(state, unitId, spec = {}) {
   }
 
   const vehSet = collectUnitTokens(unit, ["engineeringVehicles", "vehicles", "ovt", "vehicleType", "profileId"]);
+  for (const v of mappedVehicles) vehSet.add(v);
   const missingVeh = (typeSpec.requiredVehicles || []).filter((req) => !vehSet.has(req));
   if (missingVeh.length > 0) {
     const names = missingVeh.map((k) => CROSSING_RULES.vehicleLabelsRu[k] ?? k).join(", ");
@@ -462,9 +587,7 @@ export function validateCrossingBuild(state, unitId, spec = {}) {
 
   // Проверка запаса мостового парка
   const req = calcCrossingRequirements(typeSpec.id, widthM);
-  const stockObj = unit.bridgeParkStock && typeof unit.bridgeParkStock === "object"
-    ? unit.bridgeParkStock
-    : ensureBridgeParkStock(unit);
+  const stockObj = getBridgeParkStock(unit);
   const available = isNum(stockObj[req.stockKey]) ? stockObj[req.stockKey] : 0;
   if (available < req.stockRequired) {
     const stockLabel = CROSSING_RULES.stockLabelsRu[req.stockKey] ?? req.stockKey;
@@ -966,7 +1089,11 @@ export function stepCrossingsTurn(state, opts = {}) {
         let returned = 0;
         if (!c.stockReturned && c.stockKey && c.stockConsumed > 0) {
           returned = Math.round(c.stockConsumed * (c.recoverableStockFraction ?? 1));
-          const stockObj = ensureBridgeParkStock(worker);
+          let stockObj = ensureBridgeParkStock(worker);
+          if (!(worker.bridgeParkStock && typeof worker.bridgeParkStock === "object")) {
+            worker.bridgeParkStock = {};
+            stockObj = worker.bridgeParkStock;
+          }
           stockObj[c.stockKey] = (stockObj[c.stockKey] ?? 0) + returned;
           c.stockReturned = true;
         }

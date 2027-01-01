@@ -109,6 +109,10 @@
       "labelRu": "Батальон"
     },
     {
+      "id": "brigade",
+      "labelRu": "Бригада"
+    },
+    {
       "id": "task_force",
       "labelRu": "Тактическая группа"
     }
@@ -690,6 +694,340 @@
       "profileExact": false,
       "profileNoteRu": "НРК: ближайший профиль небронированной машины Урал-4320",
       "tag": "допущение"
+    },
+    {
+      "id": "assault_boat_set",
+      "name": "Комплект десантных лодок",
+      "category": "crossing_equipment",
+      "massKg": 600,
+      "points": 12,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "profileNoteRu": "ближайший профиль небронированного грузового автомобиля",
+      "tag": "допущение"
+    },
+    {
+      "id": "ford_kit",
+      "name": "Комплект оборудования брода",
+      "category": "crossing_equipment",
+      "massKg": 1500,
+      "points": 10,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "profileNoteRu": "ближайший профиль небронированного грузового автомобиля",
+      "tag": "допущение"
+    },
+    {
+      "id": "pmp",
+      "name": "Понтонно-мостовой парк типа ПМП",
+      "category": "bridge_equipment",
+      "massKg": 250000,
+      "points": 120,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "profileNoteRu": "ближайший профиль небронированного грузового автомобиля",
+      "echelon": "brigade",
+      "availability": "higherHqSupport",
+      "tag": "допущение"
+    },
+    {
+      "id": "tmm",
+      "name": "Комплект тяжёлого механизированного моста типа ТММ",
+      "category": "bridge_equipment",
+      "massKg": 80000,
+      "points": 70,
+      "combatProfileId": "ural_4320",
+      "profileExact": false,
+      "profileNoteRu": "ближайший профиль небронированного грузового автомобиля",
+      "echelon": "brigade",
+      "availability": "higherHqSupport",
+      "tag": "допущение"
+    },
+    {
+      "id": "mtu",
+      "name": "Танковый мостоукладчик типа МТУ",
+      "category": "bridge_equipment",
+      "massKg": 37000,
+      "points": 80,
+      "combatProfileId": "t72b",
+      "profileExact": false,
+      "profileNoteRu": "ближайший профиль танка",
+      "echelon": "brigade",
+      "availability": "higherHqSupport",
+      "tag": "допущение"
+    },
+    {
+      "id": "western_avlb",
+      "name": "Бронированный мостоукладчик западного образца",
+      "category": "bridge_equipment",
+      "massKg": 60000,
+      "points": 100,
+      "combatProfileId": "t72b",
+      "profileExact": false,
+      "profileNoteRu": "ближайший профиль танка",
+      "echelon": "brigade",
+      "availability": "higherHqSupport",
+      "factions": [
+        "zsu"
+      ],
+      "tag": "допущение"
     }
-  ]
+  ],
+  "brigadeEngineerSupport": {
+    "descriptionRu": "Мостовые средства инженерного батальона бригады выделяются только распоряжением старшего начальника в сценарии.",
+    "allocationEchelon": "brigade",
+    "availability": "higherHqSupport",
+    "grant": {
+      "field": "scenario.higherHqSupport",
+      "category": "engineering",
+      "value": "идентификаторы шаблонов подразделений"
+    },
+    "units": [
+      {
+        "id": "brigade_pontoon_bridge_company",
+        "name": "Понтонно-мостовая рота инженерного батальона бригады",
+        "variantLabel": "Средства инженерного батальона бригады",
+        "faction": "zsu",
+        "allocationEchelon": "brigade",
+        "belongsTo": "Инженерный батальон бригады",
+        "availability": "higherHqSupport",
+        "grantKey": "engineering",
+        "allowedSides": [
+          "zsu",
+          "rf"
+        ],
+        "tag": "допущение",
+        "root": {
+          "id": "brigade_pontoon_bridge_company_root",
+          "name": "Понтонно-мостовая рота инженерного батальона бригады",
+          "shortName": "ПМР",
+          "role": "engineer",
+          "engineerType": "pontoon",
+          "echelon": "company",
+          "attachmentStatus": "attached",
+          "deployable": true,
+          "unitTypeRef": "engineer",
+          "mobility": "wheeled",
+          "symbolSpec": {
+            "affiliation": "friendly",
+            "icon": "engineer",
+            "echelon": "company",
+            "fallbackSymbol": "infantry",
+            "label": "ПМР"
+          },
+          "personnel": {
+            "authorized": 60,
+            "current": 60,
+            "roles": [
+              {
+                "title": "Командир роты",
+                "count": 1
+              },
+              {
+                "title": "Понтонёр",
+                "count": 59
+              }
+            ],
+            "tag": "допущение"
+          },
+          "equipment": [
+            {
+              "id": "pmp",
+              "name": "Понтонно-мостовой парк типа ПМП",
+              "category": "bridge_equipment",
+              "authorized": 1,
+              "current": 1,
+              "crew": 0,
+              "maxPassengers": 0,
+              "fuelTankL": 0,
+              "maxCargoKg": 0,
+              "tag": "допущение",
+              "combatProfileId": "ural_4320",
+              "profileExact": false,
+              "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
+            }
+          ],
+          "weapons": [
+            {
+              "id": "ak74",
+              "count": 60,
+              "role": "primary",
+              "tag": "допущение",
+              "combatProfileId": "ak74",
+              "profileExact": true
+            }
+          ],
+          "children": []
+        }
+      },
+      {
+        "id": "brigade_mechanized_bridge_company",
+        "name": "Рота механизированных мостов инженерного батальона бригады",
+        "variantLabel": "Средства инженерного батальона бригады",
+        "faction": "zsu",
+        "allocationEchelon": "brigade",
+        "belongsTo": "Инженерный батальон бригады",
+        "availability": "higherHqSupport",
+        "grantKey": "engineering",
+        "allowedSides": [
+          "zsu",
+          "rf"
+        ],
+        "tag": "допущение",
+        "root": {
+          "id": "brigade_mechanized_bridge_company_root",
+          "name": "Рота механизированных мостов инженерного батальона бригады",
+          "shortName": "РММ",
+          "role": "engineer",
+          "engineerType": "bridge_layer",
+          "echelon": "company",
+          "attachmentStatus": "attached",
+          "deployable": true,
+          "unitTypeRef": "engineer",
+          "mobility": "mixed",
+          "symbolSpec": {
+            "affiliation": "friendly",
+            "icon": "engineer",
+            "echelon": "company",
+            "fallbackSymbol": "infantry",
+            "label": "РММ"
+          },
+          "personnel": {
+            "authorized": 20,
+            "current": 20,
+            "roles": [
+              {
+                "title": "Командир роты",
+                "count": 1
+              },
+              {
+                "title": "Член мостового расчёта",
+                "count": 19
+              }
+            ],
+            "tag": "допущение"
+          },
+          "equipment": [
+            {
+              "id": "tmm",
+              "name": "Комплект тяжёлого механизированного моста типа ТММ",
+              "category": "bridge_equipment",
+              "authorized": 1,
+              "current": 1,
+              "crew": 0,
+              "maxPassengers": 0,
+              "fuelTankL": 0,
+              "maxCargoKg": 0,
+              "tag": "допущение",
+              "combatProfileId": "ural_4320",
+              "profileExact": false,
+              "profileNoteRu": "ближайший профиль небронированного грузового автомобиля"
+            },
+            {
+              "id": "mtu",
+              "name": "Танковый мостоукладчик типа МТУ",
+              "category": "bridge_equipment",
+              "authorized": 2,
+              "current": 2,
+              "crew": 0,
+              "maxPassengers": 0,
+              "fuelTankL": 0,
+              "maxCargoKg": 0,
+              "tag": "допущение",
+              "combatProfileId": "t72b",
+              "profileExact": false,
+              "profileNoteRu": "ближайший профиль танка"
+            }
+          ],
+          "weapons": [
+            {
+              "id": "ak74",
+              "count": 20,
+              "role": "primary",
+              "tag": "допущение",
+              "combatProfileId": "ak74",
+              "profileExact": true
+            }
+          ],
+          "children": []
+        }
+      },
+      {
+        "id": "brigade_western_bridge_layer_platoon",
+        "name": "Взвод бронированных мостоукладчиков западного образца инженерного батальона бригады",
+        "variantLabel": "Средства инженерного батальона бригады",
+        "faction": "zsu",
+        "allocationEchelon": "brigade",
+        "belongsTo": "Инженерный батальон бригады",
+        "availability": "higherHqSupport",
+        "grantKey": "engineering",
+        "allowedSides": [
+          "zsu"
+        ],
+        "tag": "допущение",
+        "root": {
+          "id": "brigade_western_bridge_layer_platoon_root",
+          "name": "Взвод бронированных мостоукладчиков западного образца инженерного батальона бригады",
+          "shortName": "ВБМ",
+          "role": "engineer",
+          "engineerType": "bridge_layer",
+          "echelon": "platoon",
+          "attachmentStatus": "attached",
+          "deployable": true,
+          "unitTypeRef": "engineer",
+          "mobility": "tracked",
+          "symbolSpec": {
+            "affiliation": "friendly",
+            "icon": "engineer",
+            "echelon": "platoon",
+            "fallbackSymbol": "infantry",
+            "label": "ВБМ"
+          },
+          "personnel": {
+            "authorized": 6,
+            "current": 6,
+            "roles": [
+              {
+                "title": "Командир взвода",
+                "count": 1
+              },
+              {
+                "title": "Член экипажа мостоукладчика",
+                "count": 5
+              }
+            ],
+            "tag": "допущение"
+          },
+          "equipment": [
+            {
+              "id": "western_avlb",
+              "name": "Бронированный мостоукладчик западного образца",
+              "category": "bridge_equipment",
+              "authorized": 2,
+              "current": 2,
+              "crew": 0,
+              "maxPassengers": 0,
+              "fuelTankL": 0,
+              "maxCargoKg": 0,
+              "tag": "допущение",
+              "combatProfileId": "t72b",
+              "profileExact": false,
+              "profileNoteRu": "ближайший профиль танка"
+            }
+          ],
+          "weapons": [
+            {
+              "id": "ak74",
+              "count": 6,
+              "role": "primary",
+              "tag": "допущение",
+              "combatProfileId": "ak74",
+              "profileExact": true
+            }
+          ],
+          "children": []
+        }
+      }
+    ]
+  }
 }

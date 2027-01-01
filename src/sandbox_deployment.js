@@ -2373,6 +2373,10 @@ function ancestorRole(nodeId, index, roles) {
 /** Класс размещения отряда по role / unitTypeRef и роли родителя. */
 export function classifySupportUnit(unit, structure) {
   const cfg = SUPPORT_PLACEMENT;
+  // Выделенные старшим начальником бригадные инженерные подразделения двигаются как тыл.
+  if (unit && unit.brigadeEngineerSupport === true) {
+    return { group: "rear", firing: false, rearClass: null };
+  }
   const index = structureIndex(structure);
   const node = index.nodeOf.get(unit.structureNodeId) || unit;
   const role = node.role || unit.structureRole;
@@ -2923,6 +2927,89 @@ function clonePhaseShallow(phase) {
  * Расставить силы обеих сторон по шаблонам и применить ручные перемещения из setup.deployment.
  * scenario изменяется на месте и возвращается. getStructure(id, setup) — поиск штата.
  */
+
+/**
+ * Поставить выделенные бригадные инженерные подразделения в тыл своей стороны,
+ * внутри её AO (трапеции развёртывания), рассредоточенно по данным supportPlacement.brigadeEngineer.
+ * Глубина считается от переднего края стороны. Возвращает записи echelonByUnit.
+ */
+export function placeBrigadeEngineerSupport(scenario, side, units) {
+  const cfg = SUPPORT_PLACEMENT.brigadeEngineer || {};
+  const frame = deploymentFrame(scenario, side);
+  const spacing = Number(cfg.lateralSpacingM) || SUPPORT_PLACEMENT.rear.lateralSpacingM;
+  const depthMin = Number.isFinite(cfg.depthMinM) ? cfg.depthMinM : SUPPORT_PLACEMENT.rear.fieldDepthMinM;
+  const depthMax = Number.isFinite(cfg.depthMaxM) ? cfg.depthMaxM : SUPPORT_PLACEMENT.rear.maxDepthM;
+  const depthPref = Number.isFinite(cfg.depthM) ? cfg.depthM : (depthMin + depthMax) / 2;
+  const others = scenario.units.filter((u) => u.side === side && !units.includes(u));
+  const xs = spreadAcross(units.length, spacing);
+  const records = {};
+  const placedPos = [];
+  units.forEach((u, i) => {
+    const depths = [depthPref];
+    for (let d = depthMin; d <= depthMax + 1e-6; d += 250) depths.push(d);
+    const laterals = [xs[i]];
+    for (let k = 1; k <= 12; k++) {
+      laterals.push(xs[i] + k * spacing);
+      laterals.push(xs[i] - k * spacing);
+    }
+    let chosen = null;
+    outer: for (const depth of depths) {
+      if (depth < depthMin - 1 || depth > depthMax + 1) continue;
+      for (const across of laterals) {
+        const pos = deploymentLatLon(scenario, side, across, frame.distanceFromContactAxisM + depth);
+        if (!insideFrameZone(frame, pos)) continue;
+        const behind = depthBehindFrontM(frame, pos);
+        if (behind < depthMin - 1 || behind > depthMax + 1) continue;
+        const crowded = [...others, ...placedPos.map((p) => ({ position: p }))].some((o) => distanceMeters(o.position, pos) < spacing * 0.75);
+        if (crowded) continue;
+        chosen = { pos, across, depth: behind };
+        break outer;
+      }
+    }
+    if (!chosen) {
+      for (const depth of depths) {
+        for (const across of laterals) {
+          const pos = deploymentLatLon(scenario, side, across, frame.distanceFromContactAxisM + depth);
+          if (!insideFrameZone(frame, pos)) continue;
+          chosen = { pos, across, depth: depthBehindFrontM(frame, pos) };
+          break;
+        }
+        if (chosen) break;
+      }
+    }
+    if (!chosen) {
+      const pos = deploymentLatLon(scenario, side, xs[i], frame.distanceFromContactAxisM + depthPref);
+      chosen = { pos, across: xs[i], depth: depthBehindFrontM(frame, pos) };
+    }
+    moveUnit(u, chosen.pos);
+    placedPos.push({ lat: u.position.lat, lon: u.position.lon });
+    records[u.id] = {
+      supportGroup: "rear",
+      echelon: u.echelon,
+      platoonEchelon: 2,
+      companyEchelon: 2,
+      level: "battalion",
+      kind: "brigade_engineer",
+      companyId: null,
+      platoonId: null,
+    };
+  });
+  return records;
+}
+
+export function applyBrigadeEngineerManualPositions(scenario, side, units) {
+  const manual = scenario.setup?.deployment?.[side]?.positions || {};
+  const rejected = [];
+  for (const u of units) {
+    const pos = manual[u.id];
+    if (!pos) continue;
+    const move = supportMoveCheck(scenario, side, u, pos);
+    if (!move.ok) { rejected.push({ unitId: u.id, reasonRu: move.reasonRu }); continue; }
+    moveUnit(u, pos);
+  }
+  return rejected;
+}
+
 export function applyDeploymentToScenario(scenario, getStructure) {
   const setup = scenario.setup;
   const deployment = { schema: SANDBOX_DEPLOYMENT_SCHEMA, sides: {} };
