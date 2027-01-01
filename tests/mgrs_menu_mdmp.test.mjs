@@ -12,6 +12,7 @@ import {
 import { createCampaignState } from "../src/mdmp_campaign.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
 let passed = 0;
 let failed = 0;
 function test(name, fn) {
@@ -200,7 +201,8 @@ test("3. Главное меню: состав кнопок, «Историче�
   m.q('[data-mmd="historical"]').click();
   eq(m.calls.length, 1);
   eq(m.calls[0].name, "onStartScenario");
-  eq(m.calls[0].args[0], "hostomel");
+  // requirement change 2027-01-01: universal code, place-bound defaults moved to data per user
+  eq(m.calls[0].args[0], UI_DISPLAY_PARAMS.campaignStages[0].id);
   eq(m.ctl.isOpen(), false, "после запуска сценария меню закрыто");
   m.ctl.open("main");
   m.q('[data-mmd="play-map"]').click();

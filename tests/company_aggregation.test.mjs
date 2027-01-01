@@ -1,5 +1,6 @@
 // tests/company_aggregation.test.mjs — агрегация своих рот ниже порога масштаба.
 import fs from "node:fs";
+import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDefaultSandboxSetup } from "../src/quick_battle.js";
@@ -100,9 +101,11 @@ test("6. Заголовок «Полигона» — «Полигон», сце�
   const app = fs.readFileSync(path.join(ROOT, "ui/mgrs_app.js"), "utf8");
   assert(app.includes('state.scenarioName = "Полигон";'), "во время развёртывания заголовок «Полигон»");
   assert(app.includes('gs.scenarioName = "Полигон";'), "после начала боя заголовок «Полигон»");
-  assert(app.includes('scenarioName: "Гостомель · AO (MGRS)"'), "заголовок Гостомеля не изменён");
+  // requirement change 2027-01-01: universal code, place-bound defaults moved to data per user
+  assert(app.includes("scenarioName: UI_DISPLAY_PARAMS.defaultScenarioNameRu"), "заголовок сценария берётся из data/ui_display_params.json: " + UI_DISPLAY_PARAMS.defaultScenarioNameRu);
   const roster = fs.readFileSync(path.join(ROOT, "ui/mgrs_card_roster.js"), "utf8");
-  assert(roster.includes('state.scenarioName || "Гостомель · MGRS"'), "запасной заголовок Гостомеля сохранён");
+  // requirement change 2027-01-01: universal code, place-bound defaults moved to data per user
+  assert(roster.includes('state.scenarioName || "—"'), "запасной заголовок без названия района");
 });
 
 

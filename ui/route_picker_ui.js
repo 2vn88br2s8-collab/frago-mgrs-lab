@@ -1,6 +1,7 @@
 // ui/route_picker_ui.js — выбор режима маршрута для приказа на движение.
 import {
   ROUTE_MODES,
+  ROUTE_LEG_MODES,
   ROUTE_MODE_IDS,
   isKnownRouteMode,
   normalizeRouteMode,
@@ -10,15 +11,14 @@ import {
 import { planManeuverRoute } from "../src/maneuver_modes.js";
 import { attachBottomSheet } from "./bottom_sheet.js";
 
-const LEG_MODE_IDS = Object.freeze(["fastest", "roads_only", "cross_country", "straight"]);
+const LEG_MODE_IDS = Object.freeze(Object.keys(ROUTE_LEG_MODES));
 
 function modeLabel(id) {
-  if (id === "straight") return ROUTE_MODES.manual.label;
-  return ROUTE_MODES[id]?.label || String(id || "");
+  return ROUTE_LEG_MODES[id]?.label || ROUTE_MODES[id]?.label || "";
 }
 
 function isLegMode(id) {
-  return id === "straight" || (isKnownRouteMode(id) && normalizeRouteMode(id) !== "manual");
+  return Object.prototype.hasOwnProperty.call(ROUTE_LEG_MODES, id) && id !== "manual";
 }
 
 export function createRoutePicker(opts) {
@@ -119,8 +119,7 @@ export function createRoutePicker(opts) {
     session.plan = plan;
     const eta = computeRouteEta(plan?.etaSec ?? (plan?.etaMinutes != null ? plan.etaMinutes * 60 : 0), opts.turnDurationMin?.() || 10);
     session.eta = eta;
-    const rawSegs = (plan?.styledSegments && plan.styledSegments.length) ? plan.styledSegments : (plan?.segments || []);
-    const segs = rawSegs.map((s) => ({ ...s, lengthM: s.lengthM ?? s.distanceM ?? 0, timeS: s.timeS ?? ((s.durationMin ?? 0) * 60) }));
+    const segs = (plan?.styledSegments && plan.styledSegments.length) ? plan.styledSegments : (plan?.segments || []);
     const breakdown = plan?.breakdownRu ? { breakdownRu: plan.breakdownRu } : formatRouteBreakdown(segs);
     session.breakdown = breakdown;
     const pts = plan?.points?.length ? plan.points : [unit.position, ...session.points];
@@ -158,7 +157,7 @@ export function createRoutePicker(opts) {
       session.legs.forEach((leg, i) => {
         html += '<li class="rp-leg" data-rp-leg="' + i + '"><span>Участок ' + (i + 1) + '</span><select data-rp-leg-mode="' + i + '" aria-label="Режим участка">';
         for (const id of LEG_MODE_IDS) {
-          const label = id === "straight" ? "straight" : ROUTE_MODES[id].label;
+          const label = ROUTE_LEG_MODES[id].label;
           html += '<option value="' + id + '"' + (leg === id ? " selected" : "") + ">" + label + "</option>";
         }
         html += "</select></li>";

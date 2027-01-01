@@ -5,7 +5,7 @@ import path from "node:path";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { ROUTE_MODES, ROUTE_MODE_IDS } from "../src/mgrs_pathfinding.js";
+import { ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_LEG_MODES } from "../src/mgrs_pathfinding.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SHOTS_DIR = "/workspace/warno-shots";
@@ -146,6 +146,9 @@ await test("3. Вручную: точки и режимы участков по�
     return { n: app.routePicker.session().points.length, legs: app.routePicker.session().legs.slice(), payload: app.routePicker.payload() };
   })()`);
   assert.equal(added.n, 2, JSON.stringify(added));
+  const straightLabel = await evalJs(`[...document.querySelectorAll("#ttRoutePicker [data-rp-leg-mode] option[value=straight]")].map((o) => o.textContent.trim())`);
+  assert(straightLabel.length > 0 && straightLabel.every((t) => t === ROUTE_LEG_MODES.straight.label), "подпись straight: " + JSON.stringify(straightLabel));
+  assert.equal(ROUTE_LEG_MODES.straight.label, ROUTE_MODES.straight.label);
   assert.deepEqual(added.legs, ["cross_country", "straight"]);
   assert.equal(added.payload.routeMode, "manual");
   assert.equal(added.payload.waypoints.length, 2);
