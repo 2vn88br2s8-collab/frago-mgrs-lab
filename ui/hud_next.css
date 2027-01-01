@@ -186,6 +186,37 @@ body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
   .hn-commandbar { left: 50%; right: auto; bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); transform: translateX(-50%); max-width: calc(100vw - 12px); }
   .hn-commandbar button { min-width: 0; flex: 1 1 0; padding: 5px 8px; }
 }
+@media (max-width: 979px) and (orientation: landscape) {
+  .hn-workspace {
+    top: calc(env(safe-area-inset-top, 0px) + 62px);
+    left: 8px;
+    right: auto;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
+    width: min(300px, 31vw);
+    max-height: none;
+    transform: translateX(calc(-100% - 16px));
+  }
+  .hn-panel-open .hn-workspace { transform: translateX(0); }
+  .hn-commandbar {
+    top: calc(env(safe-area-inset-top, 0px) + 62px);
+    right: 8px;
+    bottom: auto;
+    left: auto;
+    width: min(440px, 52vw);
+    max-width: calc(100vw - 16px);
+    transform: none;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .hn-commandbar button { min-height: 38px; }
+  body.hud-next-active .tt-unit-sheet {
+    left: auto;
+    right: 8px;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
+    width: min(380px, 34vw);
+    transform: none;
+  }
+}
 @media (max-width: 420px) {
   .hn-top { gap: 6px; }
   .hn-status { gap: 6px; }
