@@ -135,7 +135,7 @@ try {
         assert.deepEqual(g.c, g.a, g.id + ": возврат к схеме по умолчанию");
         // requirement change 2027-01-01: «Переправа» visible, disabled for non-engineers
         if (g.id === "defense") {
-          assert.deepEqual(g.d.items, [...g.expected, "def_crossing"], g.id + ": обычный отряд в игре");
+          assert.deepEqual(g.d.items, g.expected, g.id + ": обычный отряд в игре");
           assert(g.d.crossing && g.d.crossing.disabled, "def_crossing недоступен обычному отряду");
           assert(typeof g.d.crossing.reason === "string" && g.d.crossing.reason.trim().length > 0 && /[А-Яа-яЁё]/.test(g.d.crossing.reason), "def_crossing: есть причина недоступности на русском");
         } else {

@@ -206,6 +206,8 @@ const specialists = [
   { name: "universal_hemisphere_frago", file: "./universal_hemisphere_frago.test.mjs" },
   { name: "universal_r18", file: "./universal_r18.test.mjs" },
   { name: "universal_ui_cleanup", file: "./universal_ui_cleanup.test.mjs" },
+  { name: "logistics_queue_preconditions", file: "./logistics_queue_preconditions.test.mjs" },
+  { name: "logistics_route_hold", file: "./logistics_route_hold.test.mjs" },
 ];
 
 function parseCounts(text) {
