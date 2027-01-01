@@ -16,6 +16,9 @@ import {
   describePosition,
   distanceMeters,
 } from "./mgrs.js";
+import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
+import { getActiveAoGridFrame } from "./terrain_dem.js";
+
 
 function clone(o) { return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -49,14 +52,82 @@ export function isSymmetricVictoryMode(mode) {
 /** Радиус круга AO по умолчанию, м. */
 export const AO_RADIUS_M = 5000;
 /** Центр AO по умолчанию (район аэродрома «Антонов», Гостомель). */
-export const DEFAULT_AO_CENTER_MGRS = "36UUB0129709498";
-export const HOSTOMEL_AO_PROFILE = "hostomel_5km";
+export const DEFAULT_AO_CENTER_MGRS = ENGINE_AREA_DEFAULTS.defaultAoCenterMgrs;
+export const HOSTOMEL_AO_PROFILE = ENGINE_AREA_DEFAULTS.defaultAoProfileId;
 
 const FRAME_HINT = "Метрическая позиция { easting, northing } / { x, y } без привязки требует опорной точки MGRS (frame / ao.center) либо таких же метрических координат у второй точки.";
 
 function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 
-function utmPoint(u) {
+function hemisphereCode(h) {
+  if (h === "N" || h === "S") return h;
+  if (typeof h === "string") {
+    const code = h.toUpperCase();
+    if (code === "N" || code === "S") return code;
+  }
+  return null;
+}
+
+function hemisphereFromLatitude(p) {
+  const lat = typeof p?.lat === "number" ? p.lat : (typeof p?.latitude === "number" ? p.latitude : null);
+  return lat !== null && Number.isFinite(lat) ? (lat < 0 ? "S" : "N") : null;
+}
+
+// Дополняет UTM-позицию явным полушарием: своя широта, заданная сетка,
+// активная сетка боя или полушарие связанной позиции.
+export function positionWithHemisphere(pos, frame = null, related = [], depth = 0) {
+  if (!pos || typeof pos !== "object" || depth > 10) return pos;
+  const fallback = () => {
+    const h = hemisphereCode(frame?.hemisphere);
+    if (h) return h;
+    const active = getActiveAoGridFrame();
+    if (active) {
+      const a = hemisphereCode(active.hemisphere);
+      if (a) return a;
+    }
+    for (const other of related ?? []) {
+      if (!other || other === pos) continue;
+      try {
+        const u = toUtm(other);
+        const code = hemisphereCode(u.hemisphere);
+        if (code) return code;
+      } catch { /* у связанной позиции нет полушария */ }
+    }
+    return null;
+  };
+  const nested = (key) => {
+    const own = hemisphereCode(pos.hemisphere) ?? hemisphereFromLatitude(pos);
+    const inner = positionWithHemisphere(pos[key], own ? { hemisphere: own } : frame, related, depth + 1);
+    return inner === pos[key] ? pos : { ...pos, [key]: inner };
+  };
+  const u = pos.utm;
+  if (u && typeof u === "object") {
+    if (!u.utm && !u.pose && typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+      if (u.hemisphere !== undefined && u.hemisphere !== null) return pos;
+      const ownLatitude = typeof u.lat === "number" ? u : pos;
+      const h = hemisphereFromLatitude(ownLatitude) ?? hemisphereCode(pos.hemisphere) ?? hemisphereFromLatitude(pos) ?? fallback();
+      return h ? { ...pos, utm: { ...u, hemisphere: h } } : pos;
+    }
+    return nested("utm");
+  }
+  if (pos.pose && typeof pos.pose === "object") return nested("pose");
+  if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && pos.zone !== undefined) {
+    if (pos.hemisphere !== undefined && pos.hemisphere !== null) return pos;
+    const h = hemisphereFromLatitude(pos) ?? fallback();
+    return h ? { ...pos, hemisphere: h } : pos;
+  }
+  return pos;
+}
+
+function utmPoint(u, frame = null) {
+  if (typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+    const converted = toUtm(positionWithHemisphere(
+      { zone: u.zone, hemisphere: u.hemisphere, eastingM: u.eastingM, northingM: u.northingM,
+        ...(typeof u.lat === "number" ? { lat: u.lat } : {}),
+        ...(typeof u.latitude === "number" ? { latitude: u.latitude } : {}) },
+      frame));
+    return { kind: "utm", zone: converted.zone, hemisphere: converted.hemisphere, e: converted.eastingM, n: converted.northingM };
+  }
   return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", e: u.eastingM, n: u.northingM };
 }
 
@@ -67,21 +138,24 @@ function utmPoint(u) {
  * Метрические форматы без привязки: { easting, northing }, { x, y } — трактуются как метры
  * (восток, север) в той же сетке, что и опорная точка.
  */
-export function toMetricPoint(pos) {
-  if (typeof pos === "string") return utmPoint(toUtm(pos));
+export function toMetricPoint(pos, frame = null) {
+  const context = frame && typeof frame === "object" ? frame : null;
+  if (typeof pos === "string") return utmPoint(toUtm(pos), context);
   if (Array.isArray(pos) && pos.length >= 2 && isNum(pos[0]) && isNum(pos[1])) {
     return { kind: "metric", e: pos[0], n: pos[1] };
   }
   if (!pos || typeof pos !== "object") throw new TypeError("Position required");
-  if (typeof pos.mgrs === "string") return utmPoint(toUtm(pos.mgrs));
-  if (pos.utm && typeof pos.utm === "object") return toMetricPoint(pos.utm);
-  if (pos.pose && typeof pos.pose === "object") return toMetricPoint(pos.pose);
-  if (isNum(pos.lat) && isNum(pos.lon)) return utmPoint(latLonToUtm(pos.lat, pos.lon));
-  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return utmPoint(pos);
+  if (typeof pos.mgrs === "string") return utmPoint(toUtm(pos.mgrs), context);
+  const own = hemisphereCode(pos.hemisphere) ?? hemisphereFromLatitude(pos);
+  const inherited = own ? { hemisphere: own } : context;
+  if (pos.utm && typeof pos.utm === "object") return toMetricPoint(pos.utm, inherited);
+  if (pos.pose && typeof pos.pose === "object") return toMetricPoint(pos.pose, inherited);
+  if (isNum(pos.lat) && isNum(pos.lon)) return utmPoint(latLonToUtm(pos.lat, pos.lon), context);
+  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return utmPoint(pos, context);
   if (isNum(pos.easting) && isNum(pos.northing)) return { kind: "metric", e: pos.easting, n: pos.northing };
   if (isNum(pos.eastingM) && isNum(pos.northingM)) return { kind: "metric", e: pos.eastingM, n: pos.northingM };
   if (isNum(pos.x) && isNum(pos.y)) return { kind: "metric", e: pos.x, n: pos.y };
-  if (pos.position && typeof pos.position !== "undefined" && pos.position !== pos) return toMetricPoint(pos.position);
+  if (pos.position && typeof pos.position !== "undefined" && pos.position !== pos) return toMetricPoint(pos.position, inherited);
   throw new TypeError("Unrecognized position format");
 }
 
@@ -112,9 +186,27 @@ function toFrameGrid(p, frame) {
  * frame — опорная геопривязанная точка (нужна, только если обе точки метрические без привязки — тогда не нужна,
  * либо если одна из точек метрическая: она считается заданной в сетке опорной точки).
  */
+function optionalMetricPoint(pos, frame = null) {
+  if (pos == null) return null;
+  try { return pos.kind ? pos : toMetricPoint(pos, frame); } catch { return null; }
+}
+
 export function metricDistance(a, b, frame = null) {
-  const A = a && a.kind ? a : toMetricPoint(a);
-  const B = b && b.kind ? b : toMetricPoint(b);
+  let A, B;
+  const given = frameUtm(frame);
+  try {
+    A = a && a.kind ? a : toMetricPoint(a, given);
+  } catch (err) {
+    const other = optionalMetricPoint(b, given);
+    if (!other || other.kind !== "utm") throw err;
+    A = toMetricPoint(a, other);
+  }
+  try {
+    B = b && b.kind ? b : toMetricPoint(b, given);
+  } catch (err) {
+    if (!A || A.kind !== "utm") throw err;
+    B = toMetricPoint(b, A);
+  }
   if (A.kind === "utm" && B.kind === "utm") {
     return distanceMeters(
       { zone: A.zone, hemisphere: A.hemisphere, eastingM: A.e, northingM: A.n },
@@ -129,8 +221,8 @@ export function metricDistance(a, b, frame = null) {
 
 /** Описание позиции: метрические координаты + MGRS, если позиция геопривязана. */
 export function describeMetricPoint(pos, frame = null) {
-  const p = toMetricPoint(pos);
   const f = frameUtm(frame);
+  const p = toMetricPoint(pos, f);
   if (p.kind === "utm") {
     const d = describePosition({ zone: p.zone, hemisphere: p.hemisphere, eastingM: p.e, northingM: p.n });
     return { easting: p.e, northing: p.n, mgrs: d.mgrs, lat: d.lat, lon: d.lon, georeferenced: true };
@@ -219,7 +311,17 @@ export function normalizeZone(zone, frame = null) {
   const f = frameUtm(frame);
   const verts = polygonVertices(zone);
   if (verts && verts.length >= 3) {
-    const pts = verts.map((v) => toMetricPoint(v));
+    const pts = verts.map((v) => {
+        try { return toMetricPoint(v, f); }
+        catch (err) {
+          for (const other of verts) {
+            if (other === v) continue;
+            const refPoint = optionalMetricPoint(other, f);
+            if (refPoint?.kind === "utm") return toMetricPoint(v, refPoint);
+          }
+          throw err;
+        }
+      });
     const ref = f || pts.find((p) => p.kind === "utm") || null;
     const grid = pts.map((p) => toFrameGrid(p, ref));
     let se = 0, sn = 0;
@@ -229,7 +331,7 @@ export function normalizeZone(zone, frame = null) {
   const center = zone.center !== undefined ? zone.center : (typeof zone.mgrs === "string" ? zone.mgrs : zone);
   const radiusM = isNum(zone.radiusM) ? zone.radiusM : isNum(zone.radius) ? zone.radius : null;
   if (radiusM === null) throw new TypeError("Zone must be a circle (center + radiusM) or a polygon (>= 3 vertices)");
-  const cp = toMetricPoint(center);
+  const cp = toMetricPoint(center, f);
   const ref = f || (cp.kind === "utm" ? cp : null);
   return { shape: "circle", grid: [toFrameGrid(cp, ref)], ref, radiusM, centroid: toFrameGrid(cp, ref), raw: zone };
 }
@@ -658,8 +760,8 @@ export function buildDoctrineBattleConfig(opts = {}) {
     },
     hiddenBonuses: false,
   };
-  if (opts.aoProfile === HOSTOMEL_AO_PROFILE || opts.hostomelMeeting === true) {
-    return applyHostomelAoProfile(cfg);
+  if ((opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile]) || opts.hostomelMeeting === true) {
+    return applyAoProfile(cfg, opts.aoProfile && ENGINE_AREA_DEFAULTS.aoProfiles?.[opts.aoProfile] ? opts.aoProfile : ENGINE_AREA_DEFAULTS.defaultAoProfileId);
   }
   return cfg;
 }
@@ -668,46 +770,58 @@ export function buildDoctrineBattleConfig(opts = {}) {
  * Профиль Гостомеля: общий Район операции — круг радиусом 5 км вокруг ВПП, встречный бой;
  * ключевая местность — 3 зоны у ВПП.
  */
-export function applyHostomelAoProfile(cfg) {
+export function applyAoProfile(cfg, profileId) {
+  const profiles = ENGINE_AREA_DEFAULTS.aoProfiles || {};
+  const profile = profiles[profileId];
+  if (!profile) return clone(cfg) || buildDoctrineBattleConfig({});
   const out = clone(cfg) || buildDoctrineBattleConfig({});
-  const ao = createAoCircle(out.aoCenter ?? DEFAULT_AO_CENTER_MGRS, AO_RADIUS_M);
+  const ao = createAoCircle(out.aoCenter ?? DEFAULT_AO_CENTER_MGRS, profile.aoRadiusM ?? AO_RADIUS_M);
   const C = ao.centerPoint;
-  const meeting = COMBAT_TYPES.meeting;
-  out.combatType = "meeting";
+  const meeting = COMBAT_TYPES[profile.combatType] || COMBAT_TYPES.meeting;
+  out.combatType = profile.combatType || "meeting";
   out.combatTypeRu = meeting.nameRu;
-  out.battleType = "meeting_engagement";
-  out.presetId = "meeting__" + (out.transitionMode || "direct_contact");
-  out.aoProfile = HOSTOMEL_AO_PROFILE;
-  out.titleRu = "Гостомель · Встречный бой за ВПП";
+  out.battleType = profile.battleType || "meeting_engagement";
+  out.presetId = out.combatType + "__" + (out.transitionMode || "direct_contact");
+  out.aoProfile = profile.id || profileId;
+  out.titleRu = profile.titleRu;
   out.ao = ao;
   out.aoCenter = ao.center;
-  out.aoRadiusM = AO_RADIUS_M;
-  out.aoLabel = "Район операции 5 км вокруг ВПП";
+  out.aoRadiusM = ao.radiusM;
+  out.aoLabel = profile.aoLabel;
   out.aoPerimeter = {
     shape: "circle",
     center: ao.center,
-    radiusM: AO_RADIUS_M,
-    labelRu: "Район операции 5 км вокруг ВПП",
-    rationaleRu: "Радиус 5 км вокруг ВПП — зона досягаемости ПЗРК (около 5 км) и 120-мм миномётов (5–7 км). Пока противник держит силы внутри этого периметра, транспортные Ил-76 не могут безопасно сесть и выгрузить основные силы.",
+    radiusM: ao.radiusM,
+    labelRu: profile.perimeterLabelRu,
+    rationaleRu: profile.perimeterRationaleRu,
   };
-  const keyTerrain = [
-    circleZone("kt_runway_tower", "Ключевая местность 1: ВПП и КДП", C, 0, 200, 450, {}),
-    circleZone("kt_hangars_apron", "Ключевая местность 2: ангары / перрон «Антонова»", C, 550, -350, 350, {}),
-    rectZone("kt_south_threshold", "Ключевая местность 3: южный подход / торец глиссады", C, 150, -1300, 1100, -800, {}),
-  ].map((z, i) => ({
-    ...z,
-    pointsPerTurn: 12, captureBonus: 30, stage: "immediate", stageLabelRu: "Ключевая местность", holdTurnsRequired: 2,
-    isKeyTerrain: true, keyTerrainIndex: i + 1,
-  }));
+  const defs = profile.keyTerrainDefaults || {};
+  const keyTerrain = (profile.keyTerrain || []).map((z, i) => {
+    const base = z.shape === "rect"
+      ? rectZone(z.id, z.name, C, z.east0M, z.north0M, z.east1M, z.north1M, {})
+      : circleZone(z.id, z.name, C, z.eastM, z.northM, z.radiusM, {});
+    return {
+      ...base,
+      pointsPerTurn: defs.pointsPerTurn,
+      captureBonus: defs.captureBonus,
+      stage: defs.stage,
+      stageLabelRu: defs.stageLabelRu,
+      holdTurnsRequired: defs.holdTurnsRequired,
+      isKeyTerrain: defs.isKeyTerrain === true,
+      keyTerrainIndex: i + 1,
+    };
+  });
   out.keyTerrainZones = keyTerrain;
-  out.keyTerrainRuleRu = "РФ достигает полной победы (ВПП очищена для посадки Ил-76) только при полном контроле ВСЕХ зон ключевой местности и отсутствии боеспособных отрядов ЗСУ в любой из них. Пока ЗСУ удерживает или оспаривает боеспособными силами хотя бы часть ключевой местности, полная победа РФ блокируется, а посадка Ил-76 не допускается.";
+  out.keyTerrainRuleRu = profile.keyTerrainRuleRu;
+  out.keyTerrainOutcomes = profile.keyTerrainOutcomes ? clone(profile.keyTerrainOutcomes) : null;
   out.objectiveZones = [...keyTerrain];
   out.exitZone = null;
-  out.tasks = {
-    rf: { role: "meeting", taskType: "seize_runway_secure_perimeter", summaryRu: "Высадиться с вертолётов на площадках у ВПП, захватить ВПП и зачистить/удержать периметр 5 км, чтобы транспортные Ил-76 смогли посадить основные силы." },
-    zsu: { role: "meeting", taskType: "retake_runway_deny_airlift", summaryRu: "Развернуть контратакующие силы на точках за пределами периметра 5 км, отбить ВПП и не дать Ил-76 доставить основные силы РФ." },
-  };
+  out.tasks = clone(profile.tasks || {});
   return out;
+}
+
+export function applyHostomelAoProfile(cfg) {
+  return applyAoProfile(cfg, ENGINE_AREA_DEFAULTS.defaultAoProfileId);
 }
 
 // ---------------------------------------------------------------------------
@@ -962,6 +1076,25 @@ export function evaluateZoneControl(zone, units, opts = {}) {
 // Доктринальная оценка победы и очки победы
 // ---------------------------------------------------------------------------
 
+function keyTerrainRoles(state, cfg) {
+  const sides = ["zsu", "rf"];
+  const tasks = state?.sideTasks;
+  if (tasks && typeof tasks === "object") {
+    const attackers = sides.filter((side) => tasks[side]?.type === "attack");
+    const defenders = sides.filter((side) => tasks[side]?.type === "defense");
+    if (attackers.length === 1 && defenders.length === 1) return { atk: attackers[0], def: defenders[0] };
+  }
+  const mission = cfg?.tasks;
+  if (mission && typeof mission === "object") {
+    const attackers = sides.filter((side) => mission[side]?.role === "attacker");
+    const defenders = sides.filter((side) => mission[side]?.role === "defender");
+    if (attackers.length === 1 && defenders.length === 1) return { atk: attackers[0], def: defenders[0] };
+  }
+  const atk = cfg?.attackerSide === "zsu" ? "zsu" : "rf";
+  const def = cfg?.defenderSide === "zsu" || cfg?.defenderSide === "rf" ? cfg.defenderSide : (atk === "rf" ? "zsu" : "rf");
+  return { atk, def };
+}
+
 export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = []) {
   const cfg = cfgOf(doctrineConfig);
   const atk = cfg.attackerSide;
@@ -1130,20 +1263,29 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
   const ktZones = Array.isArray(cfg.keyTerrainZones) ? cfg.keyTerrainZones : [];
   if (ktZones.length) {
     const contesting = (u) => isCapableUnit(u) && !isSuppressedForContest(u);
+    const roles = keyTerrainRoles(state, cfg);
     const zonesKt = ktZones.map((z) => {
       let nz = null;
       try { nz = normalizeZone(z, frame); } catch { nz = null; }
       const inZ = units.filter((u) => unitInZone(u, nz, frame) && contesting(u));
       const rfIn = inZ.filter((u) => u.side === "rf").length;
       const zsuIn = inZ.filter((u) => u.side === "zsu").length;
+      const atkIn = inZ.filter((u) => u.side === roles.atk).length;
+      const defIn = inZ.filter((u) => u.side === roles.def).length;
       let controller = null;
-      if (rfIn > 0 && zsuIn === 0) controller = "rf";
-      else if (zsuIn > 0 && rfIn === 0) controller = "zsu";
-      else if (rfIn > 0 && zsuIn > 0) controller = "contested";
-      return { id: z.id, name: z.name, shape: nz ? nz.shape : null, controller, rfUnits: rfIn, zsuUnits: zsuIn, rfControls: rfIn > 0 && zsuIn === 0 };
+      if (atkIn > 0 && defIn === 0) controller = roles.atk;
+      else if (defIn > 0 && atkIn === 0) controller = roles.def;
+      else if (atkIn > 0 && defIn > 0) controller = "contested";
+      return {
+        id: z.id, name: z.name, shape: nz ? nz.shape : null, controller,
+        rfUnits: rfIn, zsuUnits: zsuIn, rfControls: rfIn > 0 && zsuIn === 0,
+        attackerUnits: atkIn, defenderUnits: defIn, attackerControls: atkIn > 0 && defIn === 0,
+      };
     });
     const zsuInAny = zonesKt.reduce((n, z) => n + z.zsuUnits, 0);
     const rfControlsAll = zonesKt.every((z) => z.rfControls);
+    const defenderInAny = zonesKt.reduce((n, z) => n + z.defenderUnits, 0);
+    const attackerControlsAll = zonesKt.every((z) => z.attackerControls);
     keyTerrain = {
       zones: zonesKt,
       rfControlledCount: zonesKt.filter((z) => z.rfControls).length,
@@ -1152,11 +1294,21 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       zsuCapableInKeyTerrain: zsuInAny,
       zsuDeniesLanding: zsuInAny > 0,
       il76LandingCleared: rfControlsAll && zsuInAny === 0,
+      attackerSide: roles.atk,
+      defenderSide: roles.def,
+      attackerControlsAll,
+      defenderCapableInKeyTerrain: defenderInAny,
+      defenderDenies: defenderInAny > 0,
+      attackerFullControl: attackerControlsAll && defenderInAny === 0,
       ruleRu: cfg.keyTerrainRuleRu || null,
     };
-    if (zsuInAny > 0 && resolvedTurns > 0) {
-      ktBlockPoints = 10 * zonesKt.filter((z) => z.zsuUnits > 0).length;
-      score.zsu = Math.round((score.zsu || 0) + ktBlockPoints);
+    const blockRole = ENGINE_AREA_DEFAULTS.aoProfiles?.[cfg.aoProfile]?.keyTerrainBlockRole
+      || ENGINE_AREA_DEFAULTS.aoProfiles?.[ENGINE_AREA_DEFAULTS.defaultAoProfileId]?.keyTerrainBlockRole
+      || "defender";
+    const blockSide = blockRole === "attacker" ? roles.atk : roles.def;
+    if (defenderInAny > 0 && resolvedTurns > 0) {
+      ktBlockPoints = 10 * zonesKt.filter((z) => z.defenderUnits > 0).length;
+      score[blockSide] = Math.round((score[blockSide] || 0) + ktBlockPoints);
       keyTerrain.zsuBlockPoints = ktBlockPoints;
     } else {
       keyTerrain.zsuBlockPoints = 0;
@@ -1213,12 +1365,15 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       reason: "Оборона (" + sideLabel(def) + ") подавлена на объекте " + names + ": ни один её отряд в зоне AO не способен её оспаривать, наступающий (" + sideLabel(atk) + ") удерживает объект боеспособными отрядами.",
     };
   } else if (turn >= maxTurns && keyTerrain) {
-    if (keyTerrain.il76LandingCleared) {
-      result = { winner: "rf", code: "hostomel_rf_key_terrain_full_control", reason: "РФ полностью контролирует все зоны ключевой местности у ВПП, боеспособных отрядов ЗСУ в них нет: ВПП очищена для посадки Ил-76." };
-    } else if (keyTerrain.zsuDeniesLanding) {
-      result = { winner: "zsu", code: "hostomel_zsu_denies_il76", reason: "ЗСУ удерживает или оспаривает боеспособными силами часть ключевой местности у ВПП: полная победа РФ блокирована, посадка Ил-76 не допущена." };
-    } else {
-      result = { winner: "zsu", code: "hostomel_rf_key_terrain_incomplete", reason: "К сроку РФ не установила полный контроль над всеми зонами ключевой местности у ВПП: условия для посадки Ил-76 не выполнены." };
+    const outcomes = cfg.keyTerrainOutcomes
+      || ENGINE_AREA_DEFAULTS.aoProfiles?.[cfg.aoProfile]?.keyTerrainOutcomes
+      || ENGINE_AREA_DEFAULTS.aoProfiles?.[ENGINE_AREA_DEFAULTS.defaultAoProfileId]?.keyTerrainOutcomes
+      || {};
+    const picked = keyTerrain.attackerFullControl ? outcomes.fullControl : (keyTerrain.defenderDenies ? outcomes.denied : outcomes.incomplete);
+    if (picked) {
+      const role = picked.winnerRole || (picked.winner === "rf" ? "attacker" : picked.winner === "zsu" ? "defender" : null);
+      const winner = role === "attacker" ? keyTerrain.attackerSide : role === "defender" ? keyTerrain.defenderSide : picked.winner;
+      result = { winner, code: picked.code, reason: picked.reason };
     }
   } else if (turn >= maxTurns) {
     const diff = score[atk] - score[def];
@@ -1249,7 +1404,7 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       lossPoints: defLossPoints,
       delayPoints: delayPointsDef,
       pursuitBonus: pursuitDefBonus,
-      keyTerrainBlockPoints: def === "zsu" ? ktBlockPoints : 0,
+      keyTerrainBlockPoints: ktBlockPoints,
       zones: zoneItems[def],
     },
   };
@@ -1264,7 +1419,7 @@ export function evaluateDoctrinalVictory(state, doctrineConfig, initialUnits = [
       b.items.push({ id: "delayPoints", labelRu: "Выигрыш времени до срока", points: b.delayPoints });
       b.items.push({ id: "pursuitBonus", labelRu: "Выход отходящих сил к рубежу", points: b.pursuitBonus });
     }
-    if (s === "zsu" && keyTerrain) b.items.push({ id: "keyTerrainBlockPoints", labelRu: "Блокирование ключевой местности", points: b.keyTerrainBlockPoints });
+    if (keyTerrain && s === (keyTerrain.defenderSide ?? def)) b.items.push({ id: "keyTerrainBlockPoints", labelRu: "Блокирование ключевой местности", points: b.keyTerrainBlockPoints });
     b.total = b.items.reduce((n, it) => n + it.points, 0);
     b.hiddenBonuses = false;
   }

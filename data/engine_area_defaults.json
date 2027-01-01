@@ -1,0 +1,98 @@
+{
+  "defaultAoCenterMgrs": "36UUB0129709498",
+  "defaultAoProfileId": "hostomel_5km",
+  "defaultTerrain": "builtin_area_dem",
+  "defaultLocalTerrainDatasetId": "hostomel",
+  "defaultUnitAnchors": {
+    "zsu": {
+      "lat": 50.6025,
+      "lon": 30.1895
+    },
+    "rf": {
+      "lat": 50.6052,
+      "lon": 30.1948
+    }
+  },
+  "casevacFallbackAnchor": {
+    "lat": 50.6025,
+    "lon": 30.1895
+  },
+  "aoProfiles": {
+    "hostomel_5km": {
+      "id": "hostomel_5km",
+      "combatType": "meeting",
+      "battleType": "meeting_engagement",
+      "titleRu": "Гостомель · Встречный бой за ВПП",
+      "aoRadiusM": 5000,
+      "aoLabel": "Район операции 5 км вокруг ВПП",
+      "perimeterLabelRu": "Район операции 5 км вокруг ВПП",
+      "perimeterRationaleRu": "Радиус 5 км вокруг ВПП — зона досягаемости ПЗРК (около 5 км) и 120-мм миномётов (5–7 км). Пока противник держит силы внутри этого периметра, транспортные Ил-76 не могут безопасно сесть и выгрузить основные силы.",
+      "keyTerrainRuleRu": "РФ достигает полной победы (ВПП очищена для посадки Ил-76) только при полном контроле ВСЕХ зон ключевой местности и отсутствии боеспособных отрядов ЗСУ в любой из них. Пока ЗСУ удерживает или оспаривает боеспособными силами хотя бы часть ключевой местности, полная победа РФ блокируется, а посадка Ил-76 не допускается.",
+      "keyTerrain": [
+        {
+          "shape": "circle",
+          "id": "kt_runway_tower",
+          "name": "Ключевая местность 1: ВПП и КДП",
+          "eastM": 0,
+          "northM": 200,
+          "radiusM": 450
+        },
+        {
+          "shape": "circle",
+          "id": "kt_hangars_apron",
+          "name": "Ключевая местность 2: ангары / перрон «Антонова»",
+          "eastM": 550,
+          "northM": -350,
+          "radiusM": 350
+        },
+        {
+          "shape": "rect",
+          "id": "kt_south_threshold",
+          "name": "Ключевая местность 3: южный подход / торец глиссады",
+          "east0M": 150,
+          "north0M": -1300,
+          "east1M": 1100,
+          "north1M": -800
+        }
+      ],
+      "keyTerrainDefaults": {
+        "pointsPerTurn": 12,
+        "captureBonus": 30,
+        "stage": "immediate",
+        "stageLabelRu": "Ключевая местность",
+        "holdTurnsRequired": 2,
+        "isKeyTerrain": true
+      },
+      "tasks": {
+        "rf": {
+          "role": "meeting",
+          "taskType": "seize_runway_secure_perimeter",
+          "summaryRu": "Высадиться с вертолётов на площадках у ВПП, захватить ВПП и зачистить/удержать периметр 5 км, чтобы транспортные Ил-76 смогли посадить основные силы."
+        },
+        "zsu": {
+          "role": "meeting",
+          "taskType": "retake_runway_deny_airlift",
+          "summaryRu": "Развернуть контратакующие силы на точках за пределами периметра 5 км, отбить ВПП и не дать Ил-76 доставить основные силы РФ."
+        }
+      },
+      "keyTerrainOutcomes": {
+        "fullControl": {
+          "code": "hostomel_rf_key_terrain_full_control",
+          "reason": "РФ полностью контролирует все зоны ключевой местности у ВПП, боеспособных отрядов ЗСУ в них нет: ВПП очищена для посадки Ил-76.",
+          "winnerRole": "attacker"
+        },
+        "denied": {
+          "code": "hostomel_zsu_denies_il76",
+          "reason": "ЗСУ удерживает или оспаривает боеспособными силами часть ключевой местности у ВПП: полная победа РФ блокирована, посадка Ил-76 не допущена.",
+          "winnerRole": "defender"
+        },
+        "incomplete": {
+          "code": "hostomel_rf_key_terrain_incomplete",
+          "reason": "К сроку РФ не установила полный контроль над всеми зонами ключевой местности у ВПП: условия для посадки Ил-76 не выполнены.",
+          "winnerRole": "defender"
+        }
+      },
+      "keyTerrainBlockRole": "defender"
+    }
+  }
+}

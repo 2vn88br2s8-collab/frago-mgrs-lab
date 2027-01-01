@@ -13,7 +13,33 @@
 //   * Чистый ES-модуль без DOM; детерминированный ГПСЧ src/rng.js; вывод JSON-сериализуем.
 
 import { createRng, hashSeed } from "./rng.js";
-import { describePosition, distanceMeters, azimuthDeg, offsetMeters } from "./mgrs.js";
+import {
+  describePosition as describeMgrsPosition,
+  distanceMeters as distanceMgrsMeters,
+  azimuthDeg as azimuthMgrsDeg,
+  offsetMeters as offsetMgrsMeters,
+} from "./mgrs.js";
+import { positionWithHemisphere } from "./victory.js";
+
+function describePosition(p) {
+  return describeMgrsPosition(positionWithHemisphere(p));
+}
+function aiCoordinatePair(a, b) {
+  const A = positionWithHemisphere(a, null, [b]);
+  const B = positionWithHemisphere(b, null, [A]);
+  return [A, B];
+}
+function distanceMeters(a, b) {
+  const [A, B] = aiCoordinatePair(a, b);
+  return distanceMgrsMeters(A, B);
+}
+function azimuthDeg(a, b) {
+  const [A, B] = aiCoordinatePair(a, b);
+  return azimuthMgrsDeg(A, B);
+}
+function offsetMeters(p, eastM, northM) {
+  return offsetMgrsMeters(positionWithHemisphere(p), eastM, northM);
+}
 import { findPath } from "./mgrs_pathfinding.js";
 import {
   sideGroup,
@@ -36,7 +62,7 @@ import {
 } from "./squad_combat.js";
 import {
   buildDoctrineBattleConfig,
-  applyHostomelAoProfile,
+  applyAoProfile,
   isPointInZone,
   distanceToZoneM,
   normalizeZone,
@@ -65,7 +91,7 @@ export const AI_DOCTRINE = Object.freeze({
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const r1 = (v) => Math.round(v * 10) / 10;
 const r2 = (v) => Math.round(v * 100) / 100;
-const HOSTOMEL_PROFILE = "hostomel_5km";
+import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
 
 function deepClone(v) {
   if (v === null || typeof v !== "object") return v;
@@ -577,7 +603,7 @@ function collectObjectives(state, options) {
     try {
       const cfg = state?.doctrine && typeof state.doctrine === "object" && Array.isArray(state.doctrine.objectiveZones)
         ? state.doctrine
-        : applyHostomelAoProfile(buildDoctrineBattleConfig({ aoProfile: HOSTOMEL_PROFILE }));
+        : applyAoProfile(buildDoctrineBattleConfig({ aoProfile: ENGINE_AREA_DEFAULTS.defaultAoProfileId }), ENGINE_AREA_DEFAULTS.defaultAoProfileId);
       if (Array.isArray(cfg.keyTerrainZones) && cfg.keyTerrainZones.length) add(cfg.keyTerrainZones);
       else add(cfg.objectiveZones);
     } catch { /* без целей */ }

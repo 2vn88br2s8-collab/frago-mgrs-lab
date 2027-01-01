@@ -14,7 +14,8 @@ import { createRng } from "./rng.js";
 import { serializeBattleTerrainRequest, createBattleTerrainEnv } from "./battle_terrain_online.js";
 import { serializeBattleWeatherRequest, battleWeatherHour, battleWeatherEnvironment } from "./environment_weather.js";
 import soilTrafficabilityParams from "../data/soil_trafficability_params.json" with { type: "json" };
-import { describePosition, distanceMeters, offsetMeters, toUtm } from "./mgrs.js";
+import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
+import { describePosition, distanceMeters, offsetMeters, toUtm, azimuthDeg } from "./mgrs.js";
 import {
   MANEUVER_MODES as MANEUVER_MODE_MODEL,
   planManeuverRoute,
@@ -98,9 +99,12 @@ import {
   getFortificationCoverAt,
 } from "./engineering.js";
 import {
-  createHostomelTerrainEnv,
+  createLocalTerrainEnv,
+  findLocalDatasetForBbox,
   buildCombatEnvironmentForSquads,
   coverAt,
+  createAoGridFrame,
+  getActiveAoGridFrame,
   toAoGrid,
 } from "./terrain_dem.js";
 import {
@@ -138,6 +142,7 @@ import {
   updateDoctrineState,
   evaluateDoctrinalVictory,
   evaluateSandboxVictory,
+  positionWithHemisphere,
 } from "./victory.js";
 import {
   createCausalityLog,
@@ -372,18 +377,22 @@ export function isPlayerControllable(unit, playerSide = "zsu") {
 
 // ------------------------------------------------------------------ позиции
 
-function posOf(p) {
+function toUtmInFrame(p, frame = null, related = []) {
+  return toUtm(positionWithHemisphere(p, frame, related));
+}
+
+function posOf(p, frame = null) {
   if (!p) return null;
   try {
-    const d = describePosition(p);
+    const d = describePosition(positionWithHemisphere(p, frame));
     return { lat: d.lat, lon: d.lon, mgrs: d.mgrs, eastingM: d.utm.eastingM, northingM: d.utm.northingM, zone: d.utm.zone, hemisphere: d.utm.hemisphere };
   } catch {
     return null;
   }
 }
 
-function utmOf(p) {
-  const u = toUtm(p);
+function utmOf(p, frame = null) {
+  const u = toUtmInFrame(p, frame);
   return { e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: u.hemisphere ?? "N" };
 }
 
@@ -432,10 +441,10 @@ function ensureFormation(unit) {
       }
       continue;
     }
-    const sp = posOf(soldierPos(s, unit)) ?? anchor;
+    const sp = posOf(soldierPos(s, unit), anchor) ?? anchor;
     let de = 0; let dn = 0;
     try {
-      const a = utmOf(anchor); const b = utmOf(sp);
+      const a = utmOf(anchor); const b = utmOf(sp, anchor);
       de = b.e - a.e; dn = b.n - a.n;
     } catch { /* keep zero */ }
     s.formationOffset = { eastM: r2(de), northM: r2(dn) };
@@ -627,8 +636,8 @@ function normalizeSoldierForUnit(s, unit) {
 }
 
 function makeDefaultUnits(seed) {
-  const zsuAnchor = { lat: 50.6025, lon: 30.1895 };
-  const rfAnchor = { lat: 50.6052, lon: 30.1948 };
+  const zsuAnchor = { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu };
+  const rfAnchor = { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.rf };
   const zsu = generatePlatoon({ side: "zsu", templateId: "mechanized_platoon", anchorMgrs: describePosition(zsuAnchor).mgrs, seed: (seed ^ 0x5a5a) >>> 0 });
   const rf = generatePlatoon({ side: "rf", templateId: "mechanized_platoon", anchorMgrs: describePosition(rfAnchor).mgrs, seed: (seed ^ 0xa5a5) >>> 0 });
   const mk = (id, name, shortName, side, anchor, soldiers) => ({
@@ -648,11 +657,51 @@ function makeDefaultUnits(seed) {
   ];
 }
 
-function initUnit(raw, state) {
+function lacksUtmHemisphere(p, depth = 0) {
+  if (!p || typeof p !== "object" || depth > 10) return false;
+  if (p.utm && typeof p.utm === "object") {
+    const u = p.utm;
+    if (!u.utm && !u.pose && typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+      return u.hemisphere == null && typeof u.lat !== "number" && typeof p.lat !== "number" && typeof p.latitude !== "number";
+    }
+    return lacksUtmHemisphere(u, depth + 1);
+  }
+  if (p.pose && typeof p.pose === "object") return lacksUtmHemisphere(p.pose, depth + 1);
+  return typeof p.eastingM === "number" && typeof p.northingM === "number" && p.zone !== undefined
+    && p.hemisphere == null && typeof p.lat !== "number" && typeof p.latitude !== "number";
+}
+
+function initUnit(raw, state, context = null) {
   const u = deepClone(raw);
   u.side = sideGroup(u.side) ?? u.side;
   if (!Array.isArray(u.soldiers)) u.soldiers = Array.isArray(u.crew) ? u.crew : [];
   for (const s of u.soldiers) if (s) normalizeSoldierForUnit(s, u);
+  const candidates = [u.position];
+  for (const s of u.soldiers) {
+    if (s) candidates.push(s.position, s.combatPosition);
+  }
+  if (candidates.some((c) => lacksUtmHemisphere(c))) {
+    let frame = state ? statusAoFrame(state, null) : null;
+    const related = [u.position, u.mgrs];
+    for (const s of u.soldiers) if (s) related.push(s.position, s.combatPosition, s.mgrs);
+    if (context) related.push(...context());
+    for (const c of related) {
+      if (frame) break;
+      if (!c) continue;
+      try {
+        const known = toUtm(c);
+        frame = { zone: known.zone, hemisphere: known.hemisphere };
+      } catch { /* поиск другой опорной позиции */ }
+    }
+    if (frame) {
+      if (lacksUtmHemisphere(u.position)) u.position = positionWithHemisphere(u.position, frame);
+      for (const s of u.soldiers) {
+        if (!s) continue;
+        if (lacksUtmHemisphere(s.position)) s.position = positionWithHemisphere(s.position, frame);
+        if (lacksUtmHemisphere(s.combatPosition)) s.combatPosition = positionWithHemisphere(s.combatPosition, frame);
+      }
+    }
+  }
   if (!u.position && u.mgrs) {
     const p = posOf(u.mgrs);
     if (p) u.position = { lat: p.lat, lon: p.lon };
@@ -686,7 +735,8 @@ function initUnit(raw, state) {
  * Создаёт сериализуемое состояние партии.
  * options: { seed, turn, turnDurationMin, season, startClock, playerSide, units, scene, terrain, hq, scenarioName }
  */
-let _cachedHostomelDem = null;
+const _localDatasetTerrainEnvs = new Map();
+const _flatTerrainEnvs = new WeakMap();
 
 /**
  * Рельеф района боя, загруженный заранее (WARNO вызывает loadBattleTerrain до расстановки).
@@ -828,13 +878,89 @@ export function attachBattleWeather(state, loaded) {
   return { ok: true, attached: online, fallback: !online, labelRu: loaded.labelRu ?? null, pending: false };
 }
 
+function aoReferencePoint(state) {
+  const candidates = [
+    state?.doctrineConfig?.aoCenter,
+    state?.doctrineConfig?.ao?.center,
+    state?.ao?.center,
+    state?.ao,
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    try {
+      const d = describePosition(positionWithHemisphere(c));
+      if (Number.isFinite(d.lat) && Number.isFinite(d.lon)) return { lat: d.lat, lon: d.lon };
+    } catch { /* следующая опора */ }
+  }
+  const units = Array.isArray(state?.initialUnits) && state.initialUnits.length ? state.initialUnits : (state?.units || []);
+  let lat = 0, lon = 0, n = 0;
+  for (const u of units) {
+    const p = u?.position ?? u?.mgrs;
+    if (!p) continue;
+    try {
+      const d = describePosition(positionWithHemisphere(p));
+      lat += d.lat; lon += d.lon; n++;
+    } catch { /* позиция не разобрана */ }
+  }
+  return n ? { lat: lat / n, lon: lon / n } : null;
+}
+
+function localDatasetTerrainEnv(id) {
+  let env = _localDatasetTerrainEnvs.get(id);
+  if (!env) {
+    env = createLocalTerrainEnv(id);
+    _localDatasetTerrainEnvs.set(id, env);
+  }
+  return env;
+}
+
+function terrainAoBbox(state) {
+  const p = aoReferencePoint(state);
+  if (p) return { latMin: p.lat, latMax: p.lat, lonMin: p.lon, lonMax: p.lon };
+  for (const b of [state?.doctrineConfig?.ao?.bbox, state?.ao?.bbox, state?.ao, state?.terrainRequest?.bbox]) {
+    if (b && typeof b === "object"
+        && [b.latMin, b.latMax, b.lonMin, b.lonMax].every((v) => Number.isFinite(v))
+        && b.latMin <= b.latMax && b.lonMin <= b.lonMax) {
+      return { latMin: b.latMin, latMax: b.latMax, lonMin: b.lonMin, lonMax: b.lonMax };
+    }
+  }
+  return null;
+}
+
+function flatTerrainEnv(state, bbox) {
+  const key = [bbox.latMin, bbox.latMax, bbox.lonMin, bbox.lonMax].join(",");
+  const cacheable = Boolean(state && typeof state === "object");
+  if (cacheable) {
+    const hit = _flatTerrainEnvs.get(state);
+    if (hit && hit.key === key) return hit.env;
+  }
+  const env = createLocalTerrainEnv(bbox);
+  if (cacheable) _flatTerrainEnvs.set(state, { key, env });
+  return env;
+}
+
 function getTerrainEnv(state, options = {}) {
   if (options?.terrainEnv && typeof options.terrainEnv.elevationAt === "function") return options.terrainEnv;
   const battle = battleTerrainEnvFor(state);
   if (battle) return battle;
   if (state?.useTerrainDem === false) return null;
-  if (!_cachedHostomelDem) _cachedHostomelDem = createHostomelTerrainEnv();
-  return _cachedHostomelDem;
+  if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return null;
+  const bbox = terrainAoBbox(state);
+  if (!bbox) return localDatasetTerrainEnv(ENGINE_AREA_DEFAULTS.defaultLocalTerrainDatasetId);
+  const dataset = findLocalDatasetForBbox(bbox);
+  if (dataset) {
+    return localDatasetTerrainEnv(dataset.id);
+  }
+  return flatTerrainEnv(state, bbox);
+}
+
+function noteUnloadedTerrain(state, terrainEnv, sink) {
+  const relief = terrainEnv?.reliefStatus;
+  if (!relief || relief.loaded !== false) return;
+  const labelRu = relief.labelRu;
+  if (state.terrainStatus?.loaded === relief.loaded && state.terrainStatus?.labelRu === labelRu) return;
+  state.terrainStatus = { loaded: relief.loaded, labelRu };
+  addLog(state, "turn", { category: "местность", text: labelRu }, sink);
 }
 
 function ensureWaveBCState(state) {
@@ -965,7 +1091,11 @@ export function createGameState(options = {}) {
   else if (options.terrainRequest && typeof options.terrainRequest === "object") state.terrainRequest = deepClone(options.terrainRequest);
   if (options.battleWeather) attachBattleWeather(state, options.battleWeather);
   else if (options.weatherRequest && typeof options.weatherRequest === "object") state.weatherRequest = deepClone(options.weatherRequest);
-  state.units = rawUnits.map((u) => initUnit(u, state));
+  let initialCoordinateContext = null;
+  state.units = rawUnits.map((u) => initUnit(u, state, () => {
+    if (!initialCoordinateContext) initialCoordinateContext = rawUnits.map((x) => x?.position ?? x?.mgrs).filter(Boolean);
+    return initialCoordinateContext;
+  }));
   applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
   compactInitialUnits(state);
@@ -1078,7 +1208,7 @@ function defaultStabAnchor(state) {
     const p = posOf(u.position ?? u.mgrs);
     if (!rear || p.northingM < rear.northingM) rear = p;
   }
-  const base = rear ?? posOf({ lat: 50.6025, lon: 30.1895 });
+  const base = rear ?? posOf(ENGINE_AREA_DEFAULTS.casevacFallbackAnchor);
   return offsetMeters({ eastingM: base.eastingM, northingM: base.northingM, zone: base.zone, hemisphere: base.hemisphere }, 0, -CASEVAC_STAB_REAR_OFFSET_M);
 }
 
@@ -1139,7 +1269,7 @@ function finiteNum(v) {
 }
 
 /** Разбор координат стабпункта/машины: MGRS, lat/lon, UTM, локальные метры { x, y }. */
-function parseCasevacPlacement(spec) {
+function parseCasevacPlacement(spec, frame = null) {
   if (spec === undefined || spec === null) return { ok: true, norm: null };
   let raw = spec;
   if (typeof spec === "object") {
@@ -1161,7 +1291,7 @@ function parseCasevacPlacement(spec) {
   }
   let norm = null;
   try {
-    norm = normalizeShuttlePosition(raw, typeof spec === "object" ? spec.mgrs ?? null : null);
+    norm = normalizeShuttlePosition(positionWithHemisphere(raw, frame), typeof spec === "object" ? spec.mgrs ?? null : null);
   } catch {
     return { ok: false, reason: "invalid_coordinates" };
   }
@@ -1231,9 +1361,10 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
   if (stabilizationPoint !== null && typeof stabilizationPoint !== "object") return fail("invalid_stabilization_point");
   if (medevacVehicle !== null && typeof medevacVehicle !== "object") return fail("invalid_medevac_vehicle");
 
-  const spParse = parseCasevacPlacement(stabilizationPoint);
+  const placementFrame = statusAoFrame(state, aoReferencePoint(state));
+  const spParse = parseCasevacPlacement(stabilizationPoint, placementFrame);
   if (!spParse.ok) return fail("invalid_stabilization_point_coordinates");
-  const vParse = parseCasevacPlacement(medevacVehicle);
+  const vParse = parseCasevacPlacement(medevacVehicle, placementFrame);
   if (!vParse.ok) return fail("invalid_medevac_vehicle_coordinates");
   if (spParse.norm && !withinAoBounds(state, spParse.norm)) return fail("stabilization_point_outside_ao");
   if (vParse.norm && !withinAoBounds(state, vParse.norm)) return fail("medevac_vehicle_outside_ao");
@@ -1395,10 +1526,43 @@ function deriveCasevacFireZones(state) {
   return zones;
 }
 
-function casevacTerrain(state) {
+export function casevacTerrain(state) {
   const t = { season: soilSeasonFor(state.season) };
   if (state.ground !== undefined && state.ground !== null) t.ground = state.ground;
   if (state.groundState !== undefined && state.groundState !== null) t.groundState = state.groundState;
+  // Координаты { x, y } движка — абсолютные UTM востока и севера в сетке района операции.
+  const ref = aoReferencePoint(state);
+  let frame = null;
+  const battle = battleTerrainEnvFor(state);
+  const savedBox = state.terrainRequest?.bbox;
+  if (!battle && savedBox && [savedBox.latMin, savedBox.latMax, savedBox.lonMin, savedBox.lonMax].every((v) => Number.isFinite(v))) {
+    frame = createAoGridFrame({ latMin: savedBox.latMin, latMax: savedBox.latMax, lonMin: savedBox.lonMin, lonMax: savedBox.lonMax });
+  } else {
+    frame = statusAoFrame(state, ref);
+  }
+  if (!frame || !Number.isInteger(frame.zone)) return t;
+  const hemisphere = frame.hemisphere ?? "N";
+  const centralLon = (frame.zone - 1) * 6 - 180 + 3;
+  const sameHemisphereLat = hemisphere === "S"
+    ? (typeof ref?.lat === "number" && ref.lat < 0 ? ref.lat : -1)
+    : (typeof ref?.lat === "number" && ref.lat >= 0 ? ref.lat : 1);
+  const candidates = [
+    ref,
+    Number.isFinite(frame.centerLat) && Number.isFinite(frame.centerLon) ? { lat: frame.centerLat, lon: frame.centerLon } : null,
+    { lat: sameHemisphereLat, lon: centralLon },
+  ];
+  for (const c of candidates) {
+    if (!c) continue;
+    const u = toUtm({ lat: c.lat, lon: c.lon });
+    if (u.zone !== frame.zone || (u.hemisphere ?? "N") !== hemisphere) continue;
+    t.georef = {
+      origin: { lat: c.lat, lon: c.lon },
+      originLocal: { x: u.eastingM, y: u.northingM },
+      xAxisBearingDeg: 90,
+      ySign: 1,
+    };
+    break;
+  }
   return t;
 }
 
@@ -5512,7 +5676,9 @@ function distOrInf(a, b) {
 
 function pointSegmentDistanceM(p, a, b) {
   try {
-    const P = toUtm(p); const A = toUtm(a); const B = toUtm(b);
+    const P = toUtmInFrame(p, null, [a, b]);
+    const A = toUtmInFrame(a, P, [b]);
+    const B = toUtmInFrame(b, A, [P]);
     const dx = B.eastingM - A.eastingM; const dy = B.northingM - A.northingM;
     const len2 = dx * dx + dy * dy;
     let t = len2 > 0 ? ((P.eastingM - A.eastingM) * dx + (P.northingM - A.northingM) * dy) / len2 : 0;
@@ -5522,7 +5688,8 @@ function pointSegmentDistanceM(p, a, b) {
 }
 
 function bearingOffset(from, to) {
-  const F = toUtm(from); const T = toUtm(to);
+  const F = toUtmInFrame(from, null, [to]);
+  const T = toUtmInFrame(to, F);
   return { e: T.eastingM - F.eastingM, n: T.northingM - F.northingM };
 }
 
@@ -6088,6 +6255,7 @@ export function resolveTurn(state, options = {}) {
   for (const u of state.units) ensureFormation(u);
 
   const terrainEnv = getTerrainEnv(state, options);
+  noteUnloadedTerrain(state, terrainEnv, null);
   const resolvingTurn = state.turn;
   // Отладочный журнал боя хранит только текущий ход и ограничен combatDebugLogMaxEntries.
   if (Object.prototype.hasOwnProperty.call(state, "combatDebugLog")) delete state.combatDebugLog;
@@ -6515,7 +6683,7 @@ export function getUnitCombatStatus(state, unitId) {
         const uClone = deepClone(u);
         const targetClone = deepClone(target);
         if (state?.useTerrainDem !== false) {
-          try { ensureStatusSoldierPositions(uClone, targetClone); } catch { /* ignore */ }
+          try { ensureStatusSoldierPositions(uClone, targetClone, state); } catch { /* ignore */ }
         }
         const ctx = {
           turn: state.turn,
@@ -6945,7 +7113,7 @@ export function previewFireOrder(state, unitId, targetId) {
           soldiers: [{ id: "known_contact_proxy", alive: true, position: { ...targetPos }, statuses: { alive: true, stance: "standing" } }],
         };
     if (state?.useTerrainDem !== false) {
-      try { ensureStatusSoldierPositions(uClone, targetForEngage); } catch { /* ignore */ }
+      try { ensureStatusSoldierPositions(uClone, targetForEngage, state); } catch { /* ignore */ }
     }
     const ctx = {
       turn: state.turn,
@@ -7013,9 +7181,54 @@ export function previewFireOrder(state, unitId, targetId) {
   return { ok: true, reason: null, reasonRu: null, targetId, distanceM, chance, factors };
 }
 
-const STATUS_AO_DEG = Math.PI / 180;
-const STATUS_AO_ZONE = 36;
-const STATUS_AO_HEMI = "N";
+// Позиция бойца в её собственной зоне UTM и полушарии, без фиксированной зоны.
+export function statusAoFrame(state, fallback) {
+  const battle = state ? battleTerrainEnvFor(state) : null;
+  if (battle?.aoGridFrame && typeof battle.aoGridFrame.toGrid === "function") return battle.aoGridFrame;
+  const active = getActiveAoGridFrame();
+  const bbox = state ? terrainAoBbox(state) : null;
+  if (bbox) {
+    const dataset = findLocalDatasetForBbox(bbox);
+    if (!dataset) {
+      try { return createAoGridFrame(bbox); } catch { /* сетка района не определена */ }
+    } else {
+      if (active && typeof active.toGrid === "function") return active;
+      const local = localDatasetTerrainEnv(dataset.id).aoGridFrame;
+      if (local && typeof local.toGrid === "function") return local;
+    }
+  }
+  if (fallback) {
+    try {
+      const u = toUtmInFrame(fallback, active);
+      return createAoGridFrame({ zone: u.zone, hemisphere: u.hemisphere });
+    } catch { return null; }
+  }
+  if (active && typeof active.toGrid === "function") return active;
+  return null;
+}
+
+function statusWorldFromPosition(pos, fallback, frame = null) {
+  const src = pos ?? fallback;
+  if (src == null) return null;
+  let u;
+  try { u = toUtmInFrame(src, frame, fallback && fallback !== src ? [fallback] : []); } catch {
+    const local = src && typeof src === "object" ? src : null;
+    const e = local ? (local.eastingM ?? local.easting ?? local.x ?? local.e) : undefined;
+    const n = local ? (local.northingM ?? local.northing ?? local.y ?? local.n) : undefined;
+    if (typeof e !== "number" || typeof n !== "number") return null;
+    let target = frame && Number.isInteger(frame.zone) ? frame : null;
+    if (!target) {
+      if (!fallback) return null;
+      try {
+        const own = toUtmInFrame(fallback);
+        target = createAoGridFrame({ zone: own.zone, hemisphere: own.hemisphere });
+      } catch { return null; }
+    }
+    const g = toAoGrid({ x: e, y: n }, target);
+    u = toUtm({ zone: target.zone, hemisphere: target.hemisphere, eastingM: g.e, northingM: g.n });
+  }
+  return worldPoint(u.zone, u.hemisphere, u.eastingM, u.northingM);
+}
 
 function statusLivingSoldiers(unit) {
   return (unit?.soldiers ?? []).filter((s) => s && isSoldierAlive(s) && s.evacuated !== true);
@@ -7030,14 +7243,14 @@ function statusHasWorldPos(s) {
     || typeof p.eastingM === "number" || typeof p.easting === "number";
 }
 
-function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
+function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation, frame = null) {
   const living = statusLivingSoldiers(unit);
   if (!living.length) return;
   if (living.every(statusHasWorldPos)) {
     for (const s of living) {
       const p = s.combatPosition ?? s.position;
-      const g = toAoGrid(p);
-      const wp = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+      const wp = statusWorldFromPosition(p, unit.position ?? unit, frame);
+      if (!wp) continue;
       if (s.position && typeof s.position === "object") s.position = { ...s.position, ...wp };
       else s.position = { ...wp };
       if (s.combatPosition && typeof s.combatPosition === "object" && !(typeof s.combatPosition.lat === "number")) {
@@ -7049,24 +7262,22 @@ function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
   updateSoldiersWorldPositions(unit, bearingDeg, formation);
   for (const s of living) {
     if (!statusHasWorldPos(s)) {
-      const g = toAoGrid(unit.position ?? unit);
-      s.position = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
+      const unitWp = statusWorldFromPosition(unit.position ?? unit, unit.position ?? unit, frame);
+      if (unitWp) s.position = unitWp;
     } else {
-      const g = toAoGrid(s.combatPosition ?? s.position);
-      const wp = worldPoint(STATUS_AO_ZONE, STATUS_AO_HEMI, g.e, g.n);
-      s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
+      const wp = statusWorldFromPosition(s.combatPosition ?? s.position, unit.position ?? unit, frame);
+      if (wp) s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
     }
   }
 }
 
-function ensureStatusSoldierPositions(attacker, defender) {
+function ensureStatusSoldierPositions(attacker, defender, state = null) {
   const brgAD = (() => {
     try {
-      const a = toAoGrid(attacker.position ?? attacker);
-      const b = toAoGrid(defender.position ?? defender);
-      return (Math.atan2(b.e - a.e, b.n - a.n) / STATUS_AO_DEG + 360) % 360;
+      return azimuthDeg(attacker.position ?? attacker, defender.position ?? defender);
     } catch { return 0; }
   })();
-  ensureUnitWorldPositionsForStatus(attacker, brgAD, attacker?.formation ?? "offense");
-  ensureUnitWorldPositionsForStatus(defender, (brgAD + 180) % 360, defender?.formation ?? "defense");
+  const frame = statusAoFrame(state, attacker?.position ?? defender?.position ?? null);
+  ensureUnitWorldPositionsForStatus(attacker, brgAD, attacker?.formation ?? "offense", frame);
+  ensureUnitWorldPositionsForStatus(defender, (brgAD + 180) % 360, defender?.formation ?? "defense", frame);
 }
