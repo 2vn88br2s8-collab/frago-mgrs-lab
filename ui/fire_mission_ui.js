@@ -14,6 +14,7 @@ import {
 } from "../src/concentrated_fire.js";
 import { FIRE_MODES, FIRE_TASKS, AMMO_TYPES } from "../src/fire_support.js";
 import DANGER_CLOSE_PARAMS from "../data/danger_close_params.json" with { type: "json" };
+import { listBattleFireAssetChoices } from "../src/battle_assets.js";
 
 export const FIRE_MISSION_UI_VERSION = "1.0.0";
 
@@ -295,7 +296,7 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   }
 
   function refreshBatteries() {
-    const list = callSafe(deps.listFireSupportBatteries, stateOf(), side(), st.target ?? undefined);
+    const list = listBattleFireAssetChoices(stateOf(), side(), st.target ?? undefined);
     st.batteries = Array.isArray(list) ? list : [];
     if (!st.draft.batteryId && st.batteries.length) {
       const first = st.batteries.find((b) => (b.reachable ?? b.inRange) !== false) || st.batteries[0];
@@ -435,7 +436,8 @@ export function buildFireZoneSectionModel(input = {}) {
   }));
   const batteries = (Array.isArray(input.batteries) ? input.batteries : []).map((b) => {
     const id = b.batteryId ?? b.id;
-    return { id, labelRu: b.nameRu || id, active: (draft.batteryIds || []).includes(id) };
+    const why = b.available === false && b.reasonRu ? " — " + b.reasonRu : "";
+    return { id, labelRu: (b.nameRu || id) + why, active: (draft.batteryIds || []).includes(id) };
   });
   const plan = input.planResult || null;
   const fscm = classifyFscm(plan?.fscm);
@@ -531,8 +533,8 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
   const side = () => options.side ?? deps.side ?? stateOf()?.playerSide ?? "zsu";
 
   function refreshBatteries() {
-    if (typeof deps.listFireSupportBatteries === "function") {
-      const list = callSafe(deps.listFireSupportBatteries, stateOf(), side());
+    if (stateOf()) {
+      const list = listBattleFireAssetChoices(stateOf(), side());
       st.batteries = Array.isArray(list) ? list : [];
     } else st.batteries = Array.isArray(options.batteries) ? options.batteries : [];
   }

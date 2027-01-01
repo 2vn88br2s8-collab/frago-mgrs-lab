@@ -194,9 +194,14 @@ export function bindIstarObserver(istarState, id, observerId) {
   return { ok: true, zone: clone(z) };
 }
 
-/** Кандидаты в наблюдатели: наблюдатели, БпЛА и свои подразделения из состояния ISTAR. */
+/** Кандидаты в наблюдатели: только средства разведки, фактически присутствующие у своей стороны (если передан список). */
 export function listObserverCandidates(istarState) {
   const s = istarState && typeof istarState === "object" && !Array.isArray(istarState) ? istarState : {};
+  if (Array.isArray(s.reconAssets)) {
+    return s.reconAssets.filter((a) => a && a.id !== undefined && a.id !== null).map((a) => ({
+      id: String(a.id), name: (a.nameRu || a.name || a.id) + (a.available === false && a.reasonRu ? " — " + a.reasonRu : ""), kindRu: a.kindRu || "Разведка",
+    }));
+  }
   const out = [];
   const seen = new Set();
   const add = (x, kindRu) => {
@@ -208,7 +213,17 @@ export function listObserverCandidates(istarState) {
   };
   (Array.isArray(s.observers) ? s.observers : []).forEach((o) => add(o, o && (o.isUav || o.kind === "uav") ? "БпЛА" : "Наблюдатель"));
   (Array.isArray(s.uavs) ? s.uavs : []).forEach((u) => add(u, "БпЛА"));
-  (Array.isArray(s.units) ? s.units : []).forEach((u) => add(u, "Отряд"));
+  (Array.isArray(s.units) ? s.units : []).forEach((u) => {
+    // Без списка средств разведки оставляем только разведывательные подразделения и наблюдателей.
+    if (!u) return;
+    const role = String(u.structureRole ?? u.role ?? "").toLowerCase();
+    const name = String(u.name ?? u.shortName ?? "");
+    const recon = ["recon", "uav", "uav_recon", "observer", "forward_observer"].includes(role) || u.observer === true
+      || /розвід|развед|бпла|спостер|наблюд/i.test(name)
+      || /^(РЗВ|ВУ)$/i.test(String(u.shortName ?? u.name ?? "").trim()) || /_(rzv|vu)$/.test(String(u.id));
+    if (role || name) { if (recon) add(u, role === "uav" || role === "uav_recon" ? "БпЛА" : "Разведка"); return; }
+    add(u, "Отряд");
+  });
   return out;
 }
 
