@@ -65,7 +65,7 @@ export function renderHeaderTelemetry({ root, state, viewport, cursorWorld } = {
   const q = (name) => root.querySelector(`[data-tt="${name}"]`);
 
   const scenEl = q("scenario");
-  if (scenEl) scenEl.textContent = state.scenarioName || "Гостомель · MGRS";
+  if (scenEl) scenEl.textContent = state.scenarioName || "—";
 
   const turnEl = q("turn");
   if (turnEl) turnEl.textContent = `Ход ${state.turn ?? 1}/${state.maxTurns ?? "—"}`;
@@ -99,7 +99,7 @@ export function renderHeaderTelemetry({ root, state, viewport, cursorWorld } = {
   if (!mgrs && lat != null && lon != null) {
     try { mgrs = latLonToMgrs(lat, lon, 1); } catch (_) { mgrs = null; }
   }
-  if (!mgrs) mgrs = state.activeMgrs || "36UUB0129709498";
+  if (!mgrs) mgrs = state.activeMgrs || "—";
   if (!soil && lat != null && lon != null) soil = safeSoil(() => getSoilAtLatLon(lat, lon));
   if (!soil && mgrs) soil = safeSoil(() => getSoilAtMgrs(mgrs));
 

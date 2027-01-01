@@ -16,6 +16,7 @@ import {
   BETWEEN_STAGE_MEDICAL_RULES_RU,
 } from "../src/mdmp_campaign.js";
 import { describePosition } from "../src/mgrs.js";
+import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
 import "../src/sandbox_personnel_factory.js";
 import { listSandboxStructures } from "../src/quick_battle.js";
 import { openOrbatEditor } from "./orbat_editor.js";
@@ -40,11 +41,7 @@ export const MDMP_UI_STEPS = Object.freeze([
 ]);
 
 /** Этапы кампании по умолчанию (если состояние кампании не передаёт свой список). */
-export const DEFAULT_CAMPAIGN_STAGES = Object.freeze([
-  { id: "hostomel", nameRu: "Гостомель: высадка и оборона аэродрома", objectiveRu: "Удержать аэродром и подступы к посёлку, организовать оборону и эвакуацию раненых." },
-  { id: "hostomel_counterattack", nameRu: "Гостомель: контратака и удержание рубежа", objectiveRu: "Отразить наступление противника, восстановить позиции и сохранить боеспособность батальона." },
-  { id: "irpin_crossing", nameRu: "Переправа через р. Ирпень", objectiveRu: "Контролировать переправу, вести разведку и не допустить прорыва в глубину района операции (AO)." },
-]);
+export const DEFAULT_CAMPAIGN_STAGES = Object.freeze((UI_DISPLAY_PARAMS.campaignStages || []).map((st) => Object.freeze({ ...st })));
 
 /** Шаги интерактивного наставника. */
 export const TUTORIAL_STEPS = Object.freeze([
@@ -208,7 +205,7 @@ export function mountMenuMdmpUI(opts = {}) {
     v.appendChild(el(doc, "p", "mmd-lead", "FragO · тактический командир батальона на непрерывной метрической карте MGRS."));
     const list = el(doc, "div", "mmd-menu-list");
     const items = [
-      ["historical", "Исторический режим", "Сценарий «Гостомель»: историческая обстановка и состав сил."],
+      ["historical", "Исторический режим", "Историческая обстановка и состав сил выбранного района."],
       ["open-mdmp", "Доктринальный режим (MDMP)", "Планирование, бюджет подготовки, «Полигон» и CASEVAC."],
       ["open-campaign", "Кампания", "Последовательные этапы с переносом состояния батальона."],
       ["open-tutorial", "Обучение", "Пошаговый наставник по карте, приказам, COA, ISTAR и CASEVAC."],
@@ -558,7 +555,7 @@ export function mountMenuMdmpUI(opts = {}) {
       case "back-menu": state.view = "main"; render(); break;
       case "historical":
         close();
-        if (typeof o.onStartScenario === "function") safeCall(o.onStartScenario, "hostomel");
+        if (typeof o.onStartScenario === "function") safeCall(o.onStartScenario, DEFAULT_CAMPAIGN_STAGES[0]?.id ?? null);
         else safeCall(o.onPlayMap);
         break;
       case "open-mdmp": state.view = "mdmp"; render(); break;

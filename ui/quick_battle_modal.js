@@ -17,6 +17,7 @@ import {
   TIME_OF_DAY_PRESETS,
 } from "../src/quick_battle.js";
 import { buildSandboxScenarioWithPersonnel } from "../src/sandbox_personnel_factory.js";
+import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
 import {
   SANDBOX_LAYOUTS,
   SANDBOX_START_DISTANCES,
@@ -223,18 +224,7 @@ export function previewEnemyForce(ui) {
   };
 }
 
-const SECTOR_LABEL_PLACEMENT = {
-  northern_chernihiv: { dx: 0, dy: 18, anchor: "middle" },
-  northern_sumy: { dx: 0, dy: 18, anchor: "middle" },
-  kharkiv_vovchansk: { dx: 10, dy: -6, anchor: "start" },
-  kupiansk: { dx: 10, dy: 4, anchor: "start" },
-  lyman_kreminna: { dx: 10, dy: 4, anchor: "start" },
-  chasiv_yar_bakhmut: { dx: -12, dy: -12, anchor: "end" },
-  pokrovsk: { dx: -12, dy: 2, anchor: "end" },
-  vuhledar_kurakhove: { dx: -12, dy: 16, anchor: "end" },
-  zaporizhzhia_orikhiv: { dx: 10, dy: 16, anchor: "start" },
-  kherson_dnipro: { dx: 0, dy: -10, anchor: "middle" },
-};
+const SECTOR_LABEL_PLACEMENT = UI_DISPLAY_PARAMS.sectorLabelPlacement || {};
 
 function reinforcementLabels(ids) {
   const list = orderedReinforcements(ids);

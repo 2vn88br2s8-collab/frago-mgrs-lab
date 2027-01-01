@@ -47,7 +47,7 @@ export function sideGroupOf(side) {
   return "zsu";
 }
 
-/** Точка камеры из cameraTarget { x, y, mgrs } (UTM 36N) или { lat, lon } -> { lat, lon }. */
+/** Точка камеры из cameraTarget { x, y, zone, hemisphere, mgrs } или { lat, lon } -> { lat, lon }. */
 export function cameraTargetToLatLon(target) {
   if (!target || typeof target !== "object") return null;
   if (isNum(target.lat) && isNum(target.lon)) return { lat: target.lat, lon: target.lon };
@@ -55,7 +55,10 @@ export function cameraTargetToLatLon(target) {
     try { const ll = mgrsToLatLon(target.mgrs); if (ll && isNum(ll.lat)) return { lat: ll.lat, lon: ll.lon }; } catch { /* ниже UTM */ }
   }
   if (isNum(target.x) && isNum(target.y)) {
-    try { const ll = utmToLatLon(36, "N", target.x, target.y); return { lat: ll.lat, lon: ll.lon }; } catch { return null; }
+    const zone = target.zone ?? target.utm?.zone;
+    const hemisphere = target.hemisphere ?? target.utm?.hemisphere;
+    if (!Number.isFinite(Number(zone)) || (hemisphere !== "N" && hemisphere !== "S")) return null;
+    try { const ll = utmToLatLon(Number(zone), hemisphere, target.x, target.y); return { lat: ll.lat, lon: ll.lon }; } catch { return null; }
   }
   return null;
 }
@@ -257,7 +260,7 @@ export function resolvePointUtm(worldPos) {
   const u = worldPos.utm && typeof worldPos.utm === "object" ? worldPos.utm : {};
   const e = finiteCoord(worldPos.eastingM) ?? finiteCoord(worldPos.easting) ?? finiteCoord(u.eastingM) ?? finiteCoord(u.easting);
   const n = finiteCoord(worldPos.northingM) ?? finiteCoord(worldPos.northing) ?? finiteCoord(u.northingM) ?? finiteCoord(u.northing);
-  if (e !== null && n !== null) return { eastingM: e, northingM: n, zone: u.zone ?? worldPos.zone ?? null, hemisphere: u.hemisphere ?? worldPos.hemisphere ?? "N" };
+  if (e !== null && n !== null) return { eastingM: e, northingM: n, zone: u.zone ?? worldPos.zone ?? null, hemisphere: u.hemisphere ?? worldPos.hemisphere ?? (finiteCoord(worldPos.lat) !== null ? (worldPos.lat < 0 ? "S" : "N") : null) };
   let lat = finiteCoord(worldPos.lat);
   let lon = finiteCoord(worldPos.lon);
   if ((lat === null || lon === null) && typeof worldPos.mgrs === "string") {
@@ -269,7 +272,7 @@ export function resolvePointUtm(worldPos) {
     const ce = finiteCoord(c?.eastingM) ?? finiteCoord(c?.easting);
     const cn = finiteCoord(c?.northingM) ?? finiteCoord(c?.northing);
     if (ce === null || cn === null) return null;
-    return { eastingM: ce, northingM: cn, zone: c.zone ?? null, hemisphere: c.hemisphere ?? "N" };
+    return { eastingM: ce, northingM: cn, zone: c.zone ?? null, hemisphere: c.hemisphere ?? (lat < 0 ? "S" : "N") };
   } catch {
     return null;
   }
@@ -283,7 +286,7 @@ export function buildMapPointCardHtml(worldPos, state = {}, opts = {}) {
     d = null;
   }
   const utm = resolvePointUtm(worldPos);
-  const utmStr = utm ? (utm.zone ? utm.zone + (utm.hemisphere || "N") + " " : "") + r0(utm.eastingM) + "E / " + r0(utm.northingM) + "N" : "—";
+  const utmStr = utm ? (utm.zone ? utm.zone + (utm.hemisphere === "N" || utm.hemisphere === "S" ? utm.hemisphere : "") + " " : "") + r0(utm.eastingM) + "E / " + r0(utm.northingM) + "N" : "—";
   const coords = isNum(worldPos?.lat) && isNum(worldPos?.lon) ? worldPos.lat.toFixed(5) + ", " + worldPos.lon.toFixed(5) : "—";
   const rows = d ? [
     ["MGRS", d.mgrs],
@@ -655,7 +658,9 @@ export function mountTacticalPanels(deps) {
     const es = corners.map((c) => c.eastingM ?? c.utm?.eastingM).filter(isNum);
     const ns = corners.map((c) => c.northingM ?? c.utm?.northingM).filter(isNum);
     if (!es.length || !ns.length) return null;
-    return { minX: Math.min(...es) - padM, maxX: Math.max(...es) + padM, minY: Math.min(...ns) - padM, maxY: Math.max(...ns) + padM };
+    const zone = vp.zone ?? corners.find((c) => c && (c.zone ?? c.utm?.zone) != null)?.zone ?? corners.find((c) => c?.utm?.zone != null)?.utm?.zone ?? null;
+    const hemisphere = vp.hemisphere ?? corners.find((c) => c && (c.hemisphere === "N" || c.hemisphere === "S"))?.hemisphere ?? (Number.isFinite(vp.centerLat) ? (vp.centerLat < 0 ? "S" : "N") : null);
+    return { minX: Math.min(...es) - padM, maxX: Math.max(...es) + padM, minY: Math.min(...ns) - padM, maxY: Math.max(...ns) + padM, zone, hemisphere };
   }
 
   function stepForBounds(b, targetCells) {
@@ -705,7 +710,7 @@ export function mountTacticalPanels(deps) {
       const b = viewportBoundsUtm(0);
       if (b) {
         try {
-          const f = sampleElevationField({ minEasting: b.minX, maxEasting: b.maxX, minNorthing: b.minY, maxNorthing: b.maxY, zone: 36 }, { cols: 24, rows: 24 });
+          const f = sampleElevationField({ minEasting: b.minX, maxEasting: b.maxX, minNorthing: b.minY, maxNorthing: b.maxY, zone: b.zone, hemisphere: b.hemisphere }, { cols: 24, rows: 24 });
           stats = { minM: f.minM, maxM: f.maxM };
         } catch { stats = null; }
       }
@@ -1077,7 +1082,7 @@ export function mountTacticalPanels(deps) {
   function manualSave() {
     try {
       const store = deps.getHistoryStore?.();
-      const rec = createManualBattleRecording(store || state, { titleRu: "Бой: " + (state.scenarioName || "Гостомель · AO") });
+      const rec = createManualBattleRecording(store || state, { titleRu: "Бой: " + (state.scenarioName || "AO") });
       const json = stripOnlineTerrainFromSaveJson(serializeBattleRecording(rec));
       savedRecording = loadBattleRecording(json);
       const msg = describeRecordingRu(rec);

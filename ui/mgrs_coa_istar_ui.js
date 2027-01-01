@@ -378,7 +378,7 @@ export function mountCoaIstarUI(options = {}) {
   mgrsField.appendChild(h("span", null, "Центр (MGRS)"));
   const mgrsInput = h("input", "mci-input");
   mgrsInput.type = "text";
-  mgrsInput.placeholder = "36U UB 12345 67890";
+  mgrsInput.placeholder = "MGRS";
   mgrsInput.autocomplete = "off";
   mgrsInput.spellcheck = false;
   mgrsInput.dataset.mci = "zoneMgrs";

@@ -37,7 +37,7 @@ import { latLonToMgrs, mgrsToLatLon, distanceMeters, azimuthDeg } from "../src/m
 import { mountCoaIstarUI } from "./mgrs_coa_istar_ui.js";
 import { mountMenuMdmpUI } from "./mgrs_menu_mdmp.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
-import { computeLineOfSight, LOCAL_DATASET_AO_REFERENCE_POINTS } from "../src/physical_los.js";
+import { computeLineOfSight } from "../src/physical_los.js";
 import { renderActionSvg } from "../src/nato_symbol_renderer.js";
 import { getSoilAtLatLon } from "../src/theater_soil_map.js";
 import {
@@ -60,6 +60,8 @@ import {
   historyStoreWithoutOnlineTerrain,
 } from "../src/save_compact.js";
 import SANDBOX_SAVE_DATA from "../data/sandbox_save.json" with { type: "json" };
+import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
+import UI_DISPLAY_PARAMS from "../data/ui_display_params.json" with { type: "json" };
 import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
 import { createRoutePicker } from "./route_picker_ui.js";
 import {
@@ -364,8 +366,8 @@ function routePointsOf(route) {
 }
 
 function buildInitialState() {
-  const zsuAnchor = { lat: 50.6025, lon: 30.1895 };
-  const rfAnchor = { lat: 50.6052, lon: 30.1948 };
+  const zsuAnchor = { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu };
+  const rfAnchor = { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.rf };
 
   const zsuPlatoon = generatePlatoon({
     side: "zsu",
@@ -437,7 +439,7 @@ function buildInitialState() {
     startClock: "11:00",
     season: "summer",
     playerSide: "zsu",
-    scenarioName: "Гостомель · AO (MGRS)",
+    scenarioName: UI_DISPLAY_PARAMS.defaultScenarioNameRu || "AO (MGRS)",
     units: rawUnits,
   });
 
@@ -495,7 +497,7 @@ function buildInitialState() {
   });
 
   gameState.engineering = createEngineeringState({ turn: 1 });
-  gameState.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+  gameState.causalityLog = createCausalityLog({ battleId: UI_DISPLAY_PARAMS.defaultBattleId || "ao_1", playerSide: "zsu" });
 
   // Первичная оценка связи и морали
   const initComms = evaluateStateComms(gameState);
@@ -803,7 +805,7 @@ export function initMgrsHud() {
 
     // РТР (SIGINT) пеленгация активного противника для отображения зон КБР/РТР и слияния сенсоров
     const sigintStations = listSigintStations();
-    const zsuAnchorPos = state.units.find((u) => u.side === "zsu")?.position || { lat: 50.6025, lon: 30.1895 };
+    const zsuAnchorPos = state.units.find((u) => u.side === "zsu")?.position || { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu };
     const rfFirst = state.units.find((u) => u.id === "rf_1sq");
     const baseEvents = (state.sensorEvents || []).filter((ev) => ev && ev.kind === "cbr_live");
 
@@ -967,7 +969,7 @@ export function initMgrsHud() {
       if (radars.length > 0) {
         const bty = state.fireSupport.batteries.find((b) => b.id === "zsu_bty_1");
         const cbr = trackArtilleryShot(
-          { ...radars[0], position: { lat: 50.614, lon: 30.207 } },
+          { ...radars[0], position: radars[0].position || state.units.find((u) => u.side === "zsu")?.position || { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu } },
           {
             id: "cbr_" + (req.mission?.id || state.turn),
             origin: bty?.position || unit.position,
@@ -1156,7 +1158,7 @@ export function initMgrsHud() {
           return;
         }
         const bty = (state.fireSupport?.batteries || []).find((b) => b && (b.id === req?.batteryId || b.batteryId === req?.batteryId));
-        const btyPos = bty?.position || { lat: 50.565, lon: 30.16 };
+        const btyPos = bty?.position || unit.position || { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu };
         const caliberMm = (bty?.assetId && FIRE_SUPPORT_ASSETS?.[bty.assetId]?.caliberMm) || 120;
         const cbr = trackArtilleryShot(state.sensorFusion, {
           turn: state.turn,
@@ -1780,7 +1782,8 @@ export function initMgrsHud() {
     const soil = worldPos.soil || {};
     const eastingM = Number.isFinite(worldPos.eastingM) ? worldPos.eastingM : worldPos.utm?.eastingM;
     const northingM = Number.isFinite(worldPos.northingM) ? worldPos.northingM : worldPos.utm?.northingM;
-    const utmZone = worldPos.utm?.zone ? `${worldPos.utm.zone}${worldPos.utm.hemisphere || "N"} ` : "";
+    const utmHem = worldPos.utm?.hemisphere || (Number.isFinite(worldPos.lat) ? (worldPos.lat < 0 ? "S" : "N") : "");
+    const utmZone = worldPos.utm?.zone ? `${worldPos.utm.zone}${utmHem} ` : "";
     const utmStr = Number.isFinite(eastingM) && Number.isFinite(northingM)
       ? `${utmZone}${Math.round(eastingM)}E / ${Math.round(northingM)}N`
       : "—";
@@ -2809,10 +2812,10 @@ export function initMgrsHud() {
       }
       normalizeEngineLogEntries();
       const q = casevacQueueCount();
-      showFlash(`CASEVAC: заявка ${res.requestId || ""} в очереди (раненых в очереди: ${q}). Медмашина выедет со следующего хода.`);
+      showFlash("Заявка на эвакуацию создана — назначьте транспорт во вкладке «Логистика»");
     } else {
       const why = REASON_RU[res.reason] || res.reasonRu || (res.rejected && res.rejected[0] && REASON_RU[res.rejected[0].reason]) || res.reason || "недоступно";
-      addLog("эвакуация", `CASEVAC отклонён: ${why}.`);
+      addLog("эвакуация", `CASEVAC отклонён: ${String(why).replace(/\.+$/, "")}.`);
       showFlash(`CASEVAC отклонён: ${why}`);
     }
     renderAll();
@@ -4705,12 +4708,12 @@ export function initMgrsHud() {
     const sel = selectedUnit() || controllableUnits()[0] || state.units?.[0] || null;
     state.selectedUnitId = sel ? sel.id : null;
     if (sel && checkControllable(sel)) state.lastFriendlyUnitId = sel.id;
-    if (!state.causalityLog) state.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+    if (!state.causalityLog) state.causalityLog = createCausalityLog({ battleId: UI_DISPLAY_PARAMS.defaultBattleId || "ao_1", playerSide: "zsu" });
     const expectedFsTurn = Math.max(0, (state.turn || 1) - 1);
     const expectedTurnMin = Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : 10;
     if (!state.fireSupport) {
       state.fireSupport = createFireSupportState({ turn: expectedFsTurn, turnMinutes: expectedTurnMin });
-      addBattery(state.fireSupport, { id: "zsu_bty_1", side: "zsu", asset: "mortar_120", position: { lat: 50.598, lon: 30.182 }, ammo: { he: 24, smoke: 12, illum: 4 } });
+      addBattery(state.fireSupport, { id: "zsu_bty_1", side: "zsu", asset: "mortar_120", position: { ...(state.units.find((u) => u.side === "zsu")?.position || ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu) }, ammo: { he: 24, smoke: 12, illum: 4 } });
     } else {
       state.fireSupport.turn = expectedFsTurn;
       state.fireSupport.turnMinutes = expectedTurnMin;
@@ -4802,7 +4805,7 @@ export function initMgrsHud() {
     st.log = [
       { time: st.clock, kind: "система", text: "Операция начата: район операции готов к планированию." },
     ];
-    st.causalityLog = createCausalityLog({ battleId: "hostomel_ao_1", playerSide: "zsu" });
+    st.causalityLog = createCausalityLog({ battleId: UI_DISPLAY_PARAMS.defaultBattleId || "ao_1", playerSide: "zsu" });
     st.initialUnitsSnapshot = serializeGameState({ units: st.units }).units;
     st.turn = 1;
   }
@@ -5136,7 +5139,7 @@ export function initMgrsHud() {
 
     const anchorOf = (side) => {
       const list = gs.units.filter((u) => u.side === side && u.position);
-      if (!list.length) return scenario.sector ? { lat: scenario.sector.lat, lon: scenario.sector.lon } : { lat: 50.6, lon: 30.2 };
+      if (!list.length) return scenario.sector ? { lat: scenario.sector.lat, lon: scenario.sector.lon } : (scenario.center && Number.isFinite(scenario.center.lat) ? { lat: scenario.center.lat, lon: scenario.center.lon } : { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu });
       return {
         lat: list.reduce((a, u) => a + u.position.lat, 0) / list.length,
         lon: list.reduce((a, u) => a + u.position.lon, 0) / list.length,
@@ -5270,7 +5273,7 @@ export function initMgrsHud() {
       const a = scenario.anchors && scenario.anchors[side];
       if (a && Number.isFinite(a.lat) && Number.isFinite(a.lon)) return { lat: a.lat, lon: a.lon };
       const list = gs.units.filter((u) => u.side === side && u.position);
-      if (!list.length) return scenario.sector ? { lat: scenario.sector.lat, lon: scenario.sector.lon } : { lat: 50.6, lon: 30.2 };
+      if (!list.length) return scenario.sector ? { lat: scenario.sector.lat, lon: scenario.sector.lon } : (scenario.center && Number.isFinite(scenario.center.lat) ? { lat: scenario.center.lat, lon: scenario.center.lon } : { ...ENGINE_AREA_DEFAULTS.defaultUnitAnchors.zsu });
       return {
         lat: list.reduce((acc, u) => acc + u.position.lat, 0) / list.length,
         lon: list.reduce((acc, u) => acc + u.position.lon, 0) / list.length,
@@ -7103,7 +7106,7 @@ export function initMgrsHud() {
         stabilization_point_outside_ao: "точка вне района операции",
         medevac_vehicle_outside_ao: "точка вне района операции",
       }[res.reason] || res.reasonRu || res.reason || "отклонено";
-      addLog("эвакуация", `Планирование CASEVAC отклонено: ${why}.`);
+      addLog("эвакуация", `Планирование CASEVAC отклонено: ${String(why).replace(/\.+$/, "")}.`);
       showFlash(`CASEVAC: ${why}`);
     }
     const preview = casevacStagingPreview();
@@ -7134,7 +7137,7 @@ export function initMgrsHud() {
 
   function startScenarioFromMenu(stageId) {
     startCleanNewGame();
-    state.scenarioStageId = stageId || "hostomel";
+    state.scenarioStageId = stageId || (UI_DISPLAY_PARAMS.campaignStages?.[0]?.id ?? null);
     casevacStagingPreview();
     menuMdmpUi?.close();
     renderAll();
