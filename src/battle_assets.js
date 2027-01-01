@@ -9,7 +9,7 @@ import {
   listUnitSoldiers,
 } from "./fire_support.js";
 import { normalizeFireSide } from "./fire_mission_api.js";
-import { HIGHER_FIRE_SALVO_PRESETS, HIGHER_RECON_ASSET_PRESETS } from "./higher_hq_reserves.js";
+import { resolveHigherHqGrants, listHigherHqEngineering } from "./higher_hq_reserves.js";
 
 export const OBSERVATION_POST_GROUP_RU = "Наблюдательный пост (любое подразделение)";
 
@@ -87,49 +87,10 @@ function batteryParentOf(u) {
   return p.replace(/_(pl|vzv|vzvod|section|sq)\d+$/i, "") || p;
 }
 
-function grantForSide(g, side) {
-  if (!g) return null;
-  if (g === true) return { side: null };
-  if (Array.isArray(g)) return g.length ? { side: null, assets: g } : null;
-  if (typeof g !== "object" || g.granted === false || g.enabled === false) return null;
-  if (g.side === undefined && (g.zsu !== undefined || g.rf !== undefined)) return grantForSide(g[side], side);
-  if (g.side !== undefined && normalizeFireSide(g.side) !== side) return null;
-  return g;
-}
-
-function higherHqGranted(state, side) {
-  const grants = [
-    state?.higherHqSupport,
-    state?.scenario?.higherHqSupport,
-    state?.sideTasks?.[side]?.higherHqSupport,
-    state?.sideProfiles?.[side]?.higherHqSupport,
-    state?.sandboxSetup?.higherHqSupport,
-    state?.higherHqState?.granted === true ? state.higherHqState : null,
-  ];
-  for (const raw of grants) {
-    const g = grantForSide(raw, side);
-    if (g) return g;
-  }
-  return null;
-}
-
 /** listGrantedHigherHqAssets(state, side) → только выделенные сценарием средства старшего начальника. */
 export function listGrantedHigherHqAssets(state, side) {
   const s = normalizeFireSide(side);
-  const g = higherHqGranted(state, s);
-  const result = { side: s, granted: false, fire: [], recon: [] };
-  if (!g) return result;
-  const choose = (value, presets) => {
-    const all = Object.values(presets);
-    if (value === true) return all;
-    if (!Array.isArray(value)) return [];
-    const ids = new Set(value.map((x) => String(x && typeof x === "object" ? (x.id ?? x.assetId) : x)));
-    return all.filter((item) => ids.has(item.id));
-  };
-  const common = g.assets ?? g.assetIds;
-  const fire = g.fire ?? g.fireAssets ?? g.salvoAssets;
-  const recon = g.recon ?? g.reconAssets;
-  const specific = common !== undefined || fire !== undefined || recon !== undefined;
+  const resolved = resolveHigherHqGrants(state, s);
   const hp = state?.higherHqState;
   const hq = hp?.higherHq && (hp.side === undefined || normalizeFireSide(hp.side) === s) ? hp.higherHq : null;
   const make = (item, left) => ({
@@ -138,9 +99,14 @@ export function listGrantedHigherHqAssets(state, side) {
     higherHq: true, available: left !== 0,
     reasonRu: left === 0 ? "Лимит поддержки старшего начальника исчерпан" : "Выделено старшим начальником",
   });
-  result.fire = choose(fire ?? common ?? (specific ? [] : true), HIGHER_FIRE_SALVO_PRESETS).map((x) => make(x, hq?.salvosRemaining));
-  result.recon = choose(recon ?? common ?? (specific ? [] : true), HIGHER_RECON_ASSET_PRESETS).map((x) => make(x, hq?.reconRemaining));
-  result.granted = result.fire.length > 0 || result.recon.length > 0;
+  const result = {
+    side: s,
+    granted: false,
+    fire: resolved.fire.map((x) => make(x, hq?.salvosRemaining)),
+    recon: resolved.recon.map((x) => make(x, hq?.reconRemaining)),
+    engineering: listHigherHqEngineering(state, s),
+  };
+  result.granted = result.fire.length > 0 || result.recon.length > 0 || result.engineering.length > 0;
   return result;
 }
 
@@ -308,7 +274,7 @@ export function listBattleFireAssets(state, side, target = null) {
     groups.push({ id: "higher_hq", nameRu: "Старший начальник", kind: "higher_hq", higherHq: true, sections: [section] });
     assets.push(section);
   }
-  return { side: s, groups, assets, higherHqGranted: higher.granted };
+  return { side: s, groups, assets, higherHqGranted: higher.fire.length > 0 || higher.recon.length > 0 };
 }
 
 /** Плоский список для панелей «Заявка ОВгП» и зон огня: только реально присутствующие средства. */
