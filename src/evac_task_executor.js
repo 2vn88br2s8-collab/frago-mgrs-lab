@@ -20,6 +20,7 @@ import {
   releaseShuttleLoadingPlan,
   effectiveVehicleSpeedKmh,
   normalizeShuttlePosition,
+  CasevacHemisphereError,
   CASEVAC_FIRE_PARAMS,
 } from "./casevac_shuttle.js";
 import {
@@ -384,7 +385,10 @@ function safeShuttleNorm(pos) {
     const n = normalizeShuttlePosition(pos);
     if (n?.frame === "utm" && Number.isFinite(n.eastingM) && Number.isFinite(n.northingM)) return n;
     if (n?.frame === "local" && Number.isFinite(n.x) && Number.isFinite(n.y)) return n;
-  } catch { /* недействительная позиция */ }
+  } catch (e) {
+    if (e instanceof CasevacHemisphereError) throw e;
+    /* недействительная позиция */
+  }
   return null;
 }
 

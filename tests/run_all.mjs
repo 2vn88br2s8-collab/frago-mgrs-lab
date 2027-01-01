@@ -157,6 +157,7 @@ const specialists = [
   { name: "battle_terrain_roads_cap", file: "./battle_terrain_roads_cap.test.mjs" },
   { name: "medpost_marker_visibility", file: "./medpost_marker_visibility.test.mjs" },
   { name: "medmodel_universal", file: "./medmodel_universal.test.mjs" },
+  { name: "medmodel_hemisphere", file: "./medmodel_hemisphere.test.mjs" },
   { name: "no_nontoe_casevac", file: "./no_nontoe_casevac.test.mjs" },
   { name: "evac_task_queue", file: "./evac_task_queue.test.mjs" },
   { name: "fastest_route", file: "./fastest_route.test.mjs" },
