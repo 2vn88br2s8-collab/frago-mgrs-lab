@@ -51,6 +51,24 @@
 <link rel="stylesheet" href="ui/contact_axis_ui.css?v=20270101-r17">
   <link rel="stylesheet" href="ui/battle_terrain_ui.css?v=20270101-r17">
   <link rel="stylesheet" href="ui/unit_split_ui.css?v=20270101-r17">
+=======
+<link rel="stylesheet" href="ui/menu.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/radial_menu.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/tactical_tablet.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/mgrs_coa_istar_ui.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/combat_hud.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/fire_mission_sheet.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/fire_forecast_sheet.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/mgrs_menu_mdmp.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/order_chain_ui.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/combat_hud.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/engineering_ui.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/deployment_ui.css?v=20270101-r16">
+<link rel="stylesheet" href="ui/contact_axis_ui.css?v=20270101-r16">
+  <link rel="stylesheet" href="ui/battle_terrain_ui.css?v=20270101-r16">
+  <link rel="stylesheet" href="ui/unit_split_ui.css?v=20270101-r16">
+  <link rel="stylesheet" href="ui/route_picker_ui.css">
+>>>>>>> aecbf7a (feat(hud): add route mode picker for move orders)
 </head>
 <body class="tactical-tablet-ui in-battle">
 <canvas id="map"></canvas>
@@ -190,6 +208,10 @@
 
 <div id="unitStackPicker" class="unit-stack-picker" hidden role="listbox" aria-label="Выбор отряда"></div>
 
+<script type="module">
+import { preloadFsFiles } from "./src/browser_node_fs.js";
+await preloadFsFiles(["../data/water_crossing_limits.json", "../data/soil_trafficability_params.json"]);
+</script>
 <script type="module" src="./ui/mgrs_app.js?v=20270101-r17"></script>
 </body>
 </html>

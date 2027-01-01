@@ -61,6 +61,7 @@ import {
 } from "../src/save_compact.js";
 import SANDBOX_SAVE_DATA from "../data/sandbox_save.json" with { type: "json" };
 import { createLegendTooltip, DEFAULT_LAYER_BUTTON_SELECTOR } from "./mgrs_legend_tooltip.js";
+import { createRoutePicker } from "./route_picker_ui.js";
 import {
   createGameState,
   resolveTurn as engineResolveTurn,
@@ -2912,6 +2913,8 @@ export function initMgrsHud() {
     return res;
   }
 
+  let lastRouteResult = null;
+
   function setUnitRoute(unitId, points, opts = {}) {
     const unit = state.units.find((u) => u.id === unitId);
     if (!unit) return null;
@@ -2928,6 +2931,8 @@ export function initMgrsHud() {
           lat: p.lat,
           lon: p.lon,
           mgrs: p.mgrs || latLonToMgrs(p.lat, p.lon, 1),
+          ...(p.mode ? { mode: p.mode } : {}),
+          ...(p.straight === true ? { straight: true } : {}),
         }))
       : null;
     if (!pts || pts.length === 0) {
@@ -2942,7 +2947,12 @@ export function initMgrsHud() {
       return unit;
     }
     const mode = opts.maneuverMode || opts.mode || unit.maneuverMode || "contact";
-    const res = engineSetUnitRoute(state, unitId, pts, { maneuverMode: mode });
+    const routeOpts = { maneuverMode: mode };
+    if (opts.routeMode !== undefined) routeOpts.routeMode = opts.routeMode;
+    if (opts.legMode !== undefined) routeOpts.legMode = opts.legMode;
+    if (opts.straightLegs !== undefined) routeOpts.straightLegs = opts.straightLegs;
+    const res = engineSetUnitRoute(state, unitId, pts, routeOpts);
+    lastRouteResult = res;
     normalizeEngineLogEntries();
     if (!res.ok) {
       showFlash(res.error || "Маршрут невозможен");
@@ -3541,6 +3551,11 @@ export function initMgrsHud() {
         }
       }
 
+      if (routePicker && routePicker.isOpen() && routePicker.isManual() && !state.pendingAction) {
+        routePicker.addWaypoint({ lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs });
+        return;
+      }
+
       if (state.pendingAction && state.pendingAction.type === "fire_target") {
         const shooter = state.units.find((u) => u.id === state.pendingAction.unitId) || selectedUnit();
         const enemyHit = hitUnits.find((h) => h.unit && !checkControllable(h.unit));
@@ -3686,13 +3701,16 @@ export function initMgrsHud() {
           return;
         }
         if (unit) {
-          const ok = setUnitRoute(unit.id, [target], { maneuverMode: mode });
+          const ok = setUnitRoute(unit.id, [target], { maneuverMode: mode, routeMode: "fastest" });
           if (ok) {
             clearChainForNewOrder(unit.id);
             markManeuverOrder(unit, pending.actionId || null, mode);
           }
           if (ok && unit.etaMin != null) {
             showFlash(`Маршрут (${MANEUVER_MODE_SHORT_RU[mode]}): ETA ≈ ${Math.round(unit.etaMin)} мин`);
+          }
+          if (ok && checkControllable(unit)) {
+            routePicker.open(unit, target, { maneuverMode: mode, actionId: pending.actionId || null });
           }
         }
         state.pendingAction = null;
@@ -7134,6 +7152,30 @@ export function initMgrsHud() {
     onBeginPickCasevacPoint: (kind) => beginCasevacPick(kind),
   });
 
+  let routePicker = null;
+  routePicker = createRoutePicker({
+    mapLayer,
+    isPlayerUnit: (unit) => checkControllable(unit),
+    turnDurationMin: () => (Number.isFinite(state.turnDurationMin) && state.turnDurationMin > 0 ? state.turnDurationMin : 10),
+    getEnv: () => ({ ...(state.maneuverEnv && typeof state.maneuverEnv === "object" ? state.maneuverEnv : {}), ...(state.scene && typeof state.scene === "object" ? state.scene : {}) }),
+    issue: (unitId, data, sess) => {
+      const unit = state.units.find((u) => u.id === unitId);
+      if (!unit || !checkControllable(unit)) return { ok: false, reason: "Управление этим подразделением недоступно" };
+      const pts = (data.waypoints || []).map((p) => ({ ...p }));
+      const routeOpts = { maneuverMode: sess.maneuverMode || unit.maneuverMode || "contact", routeMode: data.routeMode };
+      if (data.legMode !== undefined) routeOpts.legMode = data.legMode;
+      if (data.straightLegs !== undefined) routeOpts.straightLegs = data.straightLegs;
+      const issued = setUnitRoute(unitId, pts, routeOpts);
+      const res = lastRouteResult;
+      if (!issued) {
+        const logs = Array.isArray(state.log) ? state.log : [];
+        return { ok: false, ...(res || {}), logEntries: logs, reason: res?.reason || res?.error || "Маршрут невозможен" };
+      }
+      if (sess.actionId) markManeuverOrder(unit, sess.actionId, sess.maneuverMode);
+      return { ok: true, ...(res || {}), route: unit.route, order: unit.order };
+    },
+  });
+
   const api = {
     state,
     mapLayer,
@@ -7812,6 +7854,7 @@ export function initMgrsHud() {
   api.openFireMissionSheet = openFireMissionSheet;
   api.closeFireMissionSheet = closeFireMissionSheet;
   api.dangerCloseModal = dangerCloseModal;
+  api.routePicker = routePicker;
   window.__MGRS_APP__ = api;
   return api;
 }
