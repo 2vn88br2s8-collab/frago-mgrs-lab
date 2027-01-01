@@ -962,6 +962,10 @@ export async function loadBattleTerrain(request, options = {}) {
   const demProviderVersion = demProviderVersionOpt || defaultTilesVersion || (customDemProviderMeta ? customDemProviderMeta.providerVersion : undefined);
 
   const caps = resolveByteCaps(byteCap);
+  // Явно заданные пользователем лимиты сохраняются; лимит по умолчанию зависит от площади района.
+  const explicitLandCoverCap = byteCap && typeof byteCap === "object"
+    && Number.isFinite(byteCap.landcover) && byteCap.landcover > 0;
+  if (!explicitLandCoverCap) caps.landcover = AREAS.defaultLandCoverByteCap(normReq);
   const roadsCaps = resolveRoadsCaps(byteCap);
   const roadsRequestCap = roadsCaps.request;
   const roadsTotalCap = roadsCaps.total;

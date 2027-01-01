@@ -5918,6 +5918,11 @@ export function initMgrsHud() {
       host.setAttribute("data-ux", "istarWeather");
       pane.insertBefore(host, pane.firstChild);
     }
+    // Хост мог быть создан во вложенной панели до построения «Штаба».
+    // В начале вкладки ISTAR статус не смещается вниз запросами доразведки.
+    if (pane.hasAttribute("data-hq-page") && host.parentElement !== pane) {
+      pane.insertBefore(host, pane.firstChild);
+    }
     return host;
   }
 

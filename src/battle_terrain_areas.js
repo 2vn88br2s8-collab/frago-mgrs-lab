@@ -22,8 +22,9 @@ export const AREAS_SIMPLIFY_M = 15;
 export const LANDCOVER_RESOLUTION_M = 10;
 export const LANDCOVER_MAX_TILE_DIM = 1600;
 export const DEFAULT_AREAS_BYTE_CAP = 4 * 1024 * 1024;
-/** Лимит вырезки 10 м покрова: район ~15×10 км ≈ 1,5 МБ (сжатый GeoTIFF ~0,3–0,6 МБ), 6 МБ с запасом. */
+/** Минимальный лимит вырезки 10 м покрова; для больших районов лимит растёт с числом ячеек. */
 export const DEFAULT_LANDCOVER_BYTE_CAP = 6 * 1024 * 1024;
+export const MAX_DEFAULT_LANDCOVER_BYTE_CAP = 32 * 1024 * 1024;
 export const DEFAULT_SOIL_BYTE_CAP = 2 * 1024 * 1024;
 
 const LANDCOVER_COG = "https://ceph.opengeohub.org/arco/lclu/ghlc_lcvmcdt_c_10m_sg_20200101_20201231_go01_epsg4326_v1.2.0_srl04.tif";
@@ -223,12 +224,13 @@ export async function decodeClassTiff(input) {
 
 // ------------------------------------------------------------------ вырезки растров
 
+// Декодер читает только первый канал (классы); избыточная маска удваивает размер распакованного TIFF.
 export function buildLandCoverCropUrl(request) {
   const b = request.bbox;
   const cols = Math.max(1, Math.round(request.cols));
   const rows = Math.max(1, Math.round(request.rows));
   return LANDCOVER_CROP_ENDPOINT + "/" + fmt6(b.lonMin) + "," + fmt6(b.latMin) + "," + fmt6(b.lonMax) + "," + fmt6(b.latMax)
-    + "/" + cols + "x" + rows + ".tif?url=" + encodeURIComponent(LANDCOVER_COG);
+    + "/" + cols + "x" + rows + ".tif?url=" + encodeURIComponent(LANDCOVER_COG) + "&return_mask=false";
 }
 
 export function buildSoilCropUrl(request) {
@@ -623,6 +625,21 @@ async function fetchRasterCrop(url, request, ctx, layer) {
   return { cols, rows, values: rasterToRequestGrid(raster, cols, rows), bytesFetched: byteLength, layer };
 }
 
+/** Лимит по умолчанию для фактической сетки: один байт класса на ячейку и заголовки TIFF тайлов. */
+export function defaultLandCoverByteCap(request) {
+  const bbox = request?.bbox;
+  if (!bbox) return DEFAULT_LANDCOVER_BYTE_CAP;
+  const resM = Number(request.landCoverResolutionM) > 0 ? Number(request.landCoverResolutionM) : LANDCOVER_RESOLUTION_M;
+  const dims = computeLandCoverGridDims(bbox, resM);
+  const cols = Number(request.landCoverCols) > 0 ? Math.round(request.landCoverCols) : dims.cols;
+  const rows = Number(request.landCoverRows) > 0 ? Math.round(request.landCoverRows) : dims.rows;
+  const maxDim = Number(request.landCoverMaxTileDim) > 0 ? Math.round(request.landCoverMaxTileDim) : LANDCOVER_MAX_TILE_DIM;
+  const tiles = Math.max(1, Math.ceil(cols / maxDim)) * Math.max(1, Math.ceil(rows / maxDim));
+  const needed = Math.ceil(cols * rows + tiles * 64 * 1024);
+  if (!Number.isFinite(needed)) return DEFAULT_LANDCOVER_BYTE_CAP;
+  return Math.max(DEFAULT_LANDCOVER_BYTE_CAP, Math.min(MAX_DEFAULT_LANDCOVER_BYTE_CAP, needed));
+}
+
 /**
  * Загрузка вырезки земного покрова на родном разрешении 10 м (cols/rows = протяжённость bbox / 10 м).
  * При размере сетки больше LANDCOVER_MAX_TILE_DIM по любой оси вырезка делится на детерминированные тайлы.
@@ -636,7 +653,7 @@ export async function fetchLandCoverCrop(request, ctx) {
   const maxDim = Number(request.landCoverMaxTileDim) > 0 ? Math.round(request.landCoverMaxTileDim) : LANDCOVER_MAX_TILE_DIM;
   const tilesX = Math.max(1, Math.ceil(cols / maxDim));
   const tilesY = Math.max(1, Math.ceil(rows / maxDim));
-  const byteCap = Number(ctx?.byteCap) > 0 ? Number(ctx.byteCap) : DEFAULT_LANDCOVER_BYTE_CAP;
+  const byteCap = Number(ctx?.byteCap) > 0 ? Number(ctx.byteCap) : defaultLandCoverByteCap(request);
 
   if (tilesX === 1 && tilesY === 1) {
     const subReq = { ...request, bbox, cols, rows };
