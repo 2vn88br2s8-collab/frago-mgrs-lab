@@ -84,3 +84,8 @@ When the viewport crosses from desktop to the mobile breakpoint, HUD Next closes
 ## Periodic refresh focus continuity
 
 The 1.8-second state refresh preserves keyboard focus for an action inside the workspace by matching its action key and occurrence after rerender. The unit search remains exempt from periodic rerendering while focused, preserving its query and caret. This keeps live status updates from interrupting keyboard operation.
+
+
+## Search input and event delegation resilience
+
+The FORCE search does not rerender its input during an active IME composition session. Once composition completes, the filtered list updates while restoring the caret and selection range. Delegated click handling normalizes non-Element event targets before resolving workspace actions.
