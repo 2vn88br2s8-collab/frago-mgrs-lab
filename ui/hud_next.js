@@ -208,12 +208,21 @@ export function mountHudNext(app) {
   }
 
   function renderLogistics(s, units) {
-    const log = s.logistics || {};
-    const assets = asArray(log.assets || log.nodes || log.stockpiles);
-    return sectionHead("SUSTAINMENT", "Логистика", "Ресурсы, снабжение и поддержка.")
-      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("SUPPLY NODES", countLabel(assets.length))}${metric("CONVOYS", countLabel(asArray(log.convoys || log.routes?.convoys).length))}</div>`
+    let dashboard = null;
+    try { dashboard = app.getLogisticsDashboard?.(playerSide()) || null; } catch { dashboard = null; }
+    const projectionReady = dashboard?.ok === true;
+    const networkStocks = dashboard?.stocks?.network || {};
+    const supplyNodes = Object.values(networkStocks).reduce((n, entries) => n + asArray(entries).length, 0);
+    const convoys = asArray(dashboard?.routes?.convoys);
+    const activeConvoys = convoys.filter((c) => c.status && c.status !== "idle").length;
+    const requests = asArray(dashboard?.needs?.requests);
+    const evac = asArray(dashboard?.needs?.evacRequests);
+    const needs = asArray(dashboard?.needs?.units);
+    const shortages = needs.filter((n) => ["ammo", "fuel", "water", "rations"].some((k) => finite(n?.[k]?.shortfall) > 0)).length;
+    return sectionHead("SUSTAINMENT", "Логистика", "Снабжение, транспорт и CASEVAC из штатной проекции приложения.")
+      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("SUPPLY NODES", projectionReady ? countLabel(supplyNodes) : "—")}${metric("ACTIVE CONVOYS", projectionReady ? countLabel(activeConvoys) : "—")}${metric("UNIT SHORTFALLS", projectionReady ? countLabel(shortages) : "—")}${metric("SUPPLY REQUESTS", projectionReady ? countLabel(requests.length) : "—")}${metric("CASEVAC REQUESTS", projectionReady ? countLabel(evac.length) : "—")}</div>`
       + `<div class="hn-command-list"><button type="button" data-hn="open-logistics"><b>Логистическая панель</b><small>Открыть существующий модуль снабжения</small><span>↗</span></button><button type="button" data-hn="open-casevac"><b>Медицинская эвакуация</b><small>Открыть штатные инструменты CASEVAC</small><span>↗</span></button></div>`
-      + empty("Детальные запасы не выводятся, если они не представлены в безопасной проекции состояния.");
+      + (projectionReady ? empty("Детальные заявки и запасы доступны в штатной логистической панели.") : empty("Проекция логистики сейчас недоступна."));
   }
 
   function renderAnalytics(s, units) {
