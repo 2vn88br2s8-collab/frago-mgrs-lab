@@ -1041,6 +1041,7 @@ export function compactInitialUnits(state) {
 
 /** После загрузки: casevac.units и vehicle.damageState снова ссылаются на подразделения и каноническое состояние повреждений. */
 function relinkLoadedState(state) {
+  ensureLogisticsBySide(state);
   if (!state || typeof state !== "object") return;
   if (state.casevac && typeof state.casevac === "object") linkCasevacUnits(state);
   compactInitialUnits(state);
@@ -5274,6 +5275,218 @@ function resolveDestroyedVehicleOccupants(state, u, sink) {
   return { mounted: mounted.length, escaped, wounded, killed };
 }
 
+
+// ---------------------------------------------------------------------------
+// Выезд ремонтников к обездвиженной машине.
+// Если requestRepair отказал из-за дальности (> 200 м), ближайшее свободное ремонтное
+// подразделение своей стороны получает маршрут к машине. Приоритет: узлы rmtz_vtz
+// (structureNodeId / id содержит rmtz_vtz), затем прочие maintenance / repair_base;
+// внутри группы — ближайшее, при равенстве — по id.
+// Обход известного противника: если на отрезке «ремонтник → машина» есть контакт Known
+// (detected/identified) ближе REPAIR_THREAT_CLEARANCE_M, добавляется промежуточная точка
+// в сторону от контакта. Точка остановки — в 150 м от машины со стороны ремонтника,
+// то есть на своей стороне; если рядом с ней известный противник, выбирается точка
+// в 150 м от машины в сторону от противника.
+// Учёт: state.repairDispatch[vehicleId] = { repairUnitId, startedTurn, ... }.
+// ---------------------------------------------------------------------------
+
+const REPAIR_RANGE_M = 200;
+const REPAIR_STOP_M = 150;
+const REPAIR_THREAT_CLEARANCE_M = 500;
+
+function ensureLogisticsBySide(state) {
+  if (!state || typeof state !== "object") return;
+  if (state.logisticsBySide && typeof state.logisticsBySide === "object") return;
+  const fromSetup = [state.setup?.logisticsBySide, state.sandboxSetup?.logisticsBySide]
+    .find((x) => x && typeof x === "object");
+  state.logisticsBySide = fromSetup ? fromSetup : {};
+}
+
+function isRmtzVtz(m) {
+  return [m?.structureNodeId, m?.id, m?.unitType, m?.type].some((x) => typeof x === "string" && x.includes("rmtz_vtz"));
+}
+
+function repairUnitAvailable(m) {
+  if (!m || !unitAlive(m)) return false;
+  if (m.vehicleLost === true) return false;
+  if (classifyVehicleState(m) === "destroyed" || classifyVehicleState(m) === "immobilized") return false;
+  return true;
+}
+
+function distOrInf(a, b) {
+  if (!a?.position || !b?.position) return Infinity;
+  const d = distanceMeters(a.position, b.position);
+  return Number.isFinite(d) ? d : Infinity;
+}
+
+function pointSegmentDistanceM(p, a, b) {
+  try {
+    const P = toUtm(p); const A = toUtm(a); const B = toUtm(b);
+    const dx = B.eastingM - A.eastingM; const dy = B.northingM - A.northingM;
+    const len2 = dx * dx + dy * dy;
+    let t = len2 > 0 ? ((P.eastingM - A.eastingM) * dx + (P.northingM - A.northingM) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(P.eastingM - (A.eastingM + t * dx), P.northingM - (A.northingM + t * dy));
+  } catch { return Infinity; }
+}
+
+function bearingOffset(from, to) {
+  const F = toUtm(from); const T = toUtm(to);
+  return { e: T.eastingM - F.eastingM, n: T.northingM - F.northingM };
+}
+
+function offsetByVector(origin, e, n, distM) {
+  const len = Math.hypot(e, n) || 1;
+  const p = offsetMeters(origin, (e / len) * distM, (n / len) * distM);
+  return { lat: p.lat, lon: p.lon };
+}
+
+/** Маршрут ремонтника: промежуточная точка обхода известного противника и точка остановки у машины. */
+function planRepairDispatchRoute(state, repair, vehicle) {
+  const threats = (knownThreatsBySide(state)[sideGroup(repair.side)] || []).filter((t) => t.position);
+  let stop;
+  const back = bearingOffset(vehicle.position, repair.position);
+  stop = offsetByVector(vehicle.position, back.e, back.n, REPAIR_STOP_M);
+  const nearStop = threats
+    .map((t) => ({ t, d: distanceMeters(stop, t.position) }))
+    .filter((x) => x.d < REPAIR_THREAT_CLEARANCE_M)
+    .sort((a, b) => a.d - b.d || a.t.id.localeCompare(b.t.id))[0];
+  if (nearStop) {
+    const away = bearingOffset(nearStop.t.position, vehicle.position);
+    stop = offsetByVector(vehicle.position, away.e, away.n, REPAIR_STOP_M);
+  }
+  const waypoints = [];
+  const blocking = threats
+    .map((t) => ({ t, d: pointSegmentDistanceM(t.position, repair.position, stop) }))
+    .filter((x) => x.d < REPAIR_THREAT_CLEARANCE_M)
+    .sort((a, b) => a.d - b.d || a.t.id.localeCompare(b.t.id))[0];
+  if (blocking) {
+    const dir = bearingOffset(repair.position, stop);
+    // Перпендикуляр к направлению движения, в сторону от контакта.
+    let pe = -dir.n; let pn = dir.e;
+    const rel = bearingOffset(blocking.t.position, repair.position);
+    if (pe * rel.e + pn * rel.n < 0) { pe = -pe; pn = -pn; }
+    waypoints.push(offsetByVector(blocking.t.position, pe, pn, REPAIR_THREAT_CLEARANCE_M + 200));
+  }
+  waypoints.push(stop);
+  return { waypoints, avoided: Boolean(blocking || nearStop) };
+}
+
+function assignRepairRoute(state, repair, waypoints) {
+  const built = buildManeuverRoute(state, repair, waypoints, repair.maneuverMode ?? "contact");
+  if (!built.found) return { ok: false, reason: built.reason ?? "маршрут не найден" };
+  repair.route = makeUnitRouteObject(state, repair, waypoints.map((p) => posOf(p) ?? p), built.route, null, null);
+  if (repair.tacticalAction && HOLD_ACTIONS.has(repair.tacticalAction)) repair.tacticalAction = null;
+  recomputeEta(state, repair);
+  return { ok: true };
+}
+
+function stepRepairDispatch(state, units, classes, log) {
+  ensureLogisticsBySide(state);
+  if (!state.repairDispatch || typeof state.repairDispatch !== "object") state.repairDispatch = {};
+  const dispatch = state.repairDispatch;
+  const byId = new Map((state.units || []).filter(Boolean).map((u) => [String(u.id), u]));
+  const label = (u) => "«" + (u?.name ?? u?.id) + "»";
+
+  // Сопровождение уже отправленных ремонтников.
+  for (const vehicleId of Object.keys(dispatch).sort()) {
+    const d = dispatch[vehicleId];
+    const v = byId.get(String(vehicleId));
+    const m = byId.get(String(d?.repairUnitId));
+    const vState = v ? classifyVehicleState(v) : "destroyed";
+    if (!v || vState !== "immobilized" || (v.repair && v.repair.status === "in_progress" && v.repair.maintenanceUnitId !== d.repairUnitId)) {
+      if (v && v.repair && v.repair.status === "completed" && d.arrivedTurn != null) {
+        log(v, label(v) + ": ремонт завершён, выезд ремонтников " + label(m) + " закрыт.");
+      } else {
+        log(v ?? { id: vehicleId }, label(v ?? { id: vehicleId }) + ": выезд ремонтников отменён — машина потеряна, отремонтирована или больше не обездвижена.");
+      }
+      if (m && m.route && m.route.repairDispatchFor === String(vehicleId)) m.route = null;
+      delete dispatch[vehicleId];
+      continue;
+    }
+    if (!m || !repairUnitAvailable(m)) {
+      log(v, label(v) + ": выезд ремонтников отменён — ремонтное подразделение " + label(m ?? { id: d.repairUnitId }) + " потеряно.");
+      delete dispatch[vehicleId];
+      continue;
+    }
+    const dist = distOrInf(v, m);
+    if (dist <= REPAIR_RANGE_M) {
+      if (d.arrivedTurn == null) {
+        d.arrivedTurn = state.turn;
+        log(v, label(m) + ": прибыли к " + label(v) + " (" + Math.round(dist) + " м).");
+      }
+      if (!(v.repair && v.repair.status === "in_progress")) {
+        const r = requestRepair(v, m);
+        if (r.ok) {
+          d.repairStartedTurn = state.turn;
+          if (m.route && m.route.repairDispatchFor === String(vehicleId)) m.route = null;
+          log(v, label(v) + ": ремонт начат силами " + label(m) + ". " + r.reasonRu);
+        } else {
+          log(v, label(v) + ": ремонт не начат — " + r.reasonRu);
+        }
+      }
+      if (v.repair && v.repair.status === "completed") {
+        log(v, label(v) + ": ремонт завершён, выезд ремонтников " + label(m) + " закрыт.");
+        delete dispatch[vehicleId];
+      }
+      continue;
+    }
+    // Ещё в пути: если маршрут снят или закончился, а до машины дальше 200 м, задать маршрут снова.
+    const onRoute = m.route && m.route.repairDispatchFor === String(vehicleId);
+    if (!onRoute && d.arrivedTurn == null) {
+      const plan = planRepairDispatchRoute(state, m, v);
+      const a = assignRepairRoute(state, m, plan.waypoints);
+      if (a.ok) {
+        m.route.repairDispatchFor = String(vehicleId);
+        log(v, label(m) + ": маршрут к " + label(v) + " задан повторно (" + Math.round(dist) + " м).");
+      }
+    }
+  }
+
+  // Новые заявки.
+  const assigned = new Set(Object.values(dispatch).map((d) => String(d?.repairUnitId)));
+  for (const u of units) {
+    if (classes.get(u) !== "immobilized") continue;
+    if (u.repair && u.repair.status === "in_progress") continue;
+    if (dispatch[String(u.id)]) continue;
+    const maint = (state.units || [])
+      .filter((m) => m && m !== u && m.side === u.side && ["maintenance", "repair_base"].includes(m.structureRole || m.role))
+      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    if (!maint.length) {
+      log(u, label(u) + ": ремонт невозможен — на стороне нет ремонтных подразделений.");
+      continue;
+    }
+    let started = false;
+    let distanceRejected = false;
+    for (const m of maint) {
+      const r = requestRepair(u, m);
+      if (r.ok) { log(u, label(u) + ": " + r.reasonRu + " Ремонт выполняет " + label(m) + "."); started = true; break; }
+      log(u, label(u) + ": ремонт силами " + label(m) + " отклонён — " + r.reasonRu);
+      if (/дальше/.test(String(r.reasonRu))) distanceRejected = true;
+    }
+    if (started || !distanceRejected) continue;
+    const candidates = maint
+      .filter((m) => repairUnitAvailable(m) && !assigned.has(String(m.id)) && distOrInf(u, m) > REPAIR_RANGE_M)
+      .map((m) => ({ m, pref: isRmtzVtz(m) ? 0 : 1, d: distOrInf(u, m) }))
+      .sort((a, b) => a.pref - b.pref || a.d - b.d || String(a.m.id).localeCompare(String(b.m.id)));
+    if (!candidates.length) {
+      log(u, label(u) + ": свободных ремонтных подразделений для выезда нет.");
+      continue;
+    }
+    const pick = candidates[0].m;
+    const plan = planRepairDispatchRoute(state, pick, u);
+    const a = assignRepairRoute(state, pick, plan.waypoints);
+    if (!a.ok) {
+      log(u, label(pick) + ": выезд к " + label(u) + " невозможен — " + a.reason + ".");
+      continue;
+    }
+    pick.route.repairDispatchFor = String(u.id);
+    dispatch[String(u.id)] = { repairUnitId: pick.id ?? null, startedTurn: state.turn, arrivedTurn: null, repairStartedTurn: null };
+    assigned.add(String(pick.id));
+    log(u, label(pick) + ": направлен к обездвиженной машине " + label(u) + " (" + Math.round(candidates[0].d) + " м)" + (plan.avoided ? ", маршрут в обход известного противника" : "") + ".");
+  }
+}
+
 function stepVehicleRecoveryTurn(state, sink, options = {}) {
   const api = vehicleCasevacApiFor(options);
   const results = [];
@@ -5349,19 +5562,13 @@ function stepVehicleRecoveryTurn(state, sink, options = {}) {
     }
   }
 
+  // 3a. Ремонт рядом стоящими ремонтниками, выезд дальних ремонтников и начало ремонта по прибытии.
+  stepRepairDispatch(state, units, classes, log);
+
   // 3. Ремонт обездвиженных машин.
   for (const u of units) {
     const cls = classes.get(u);
     const row = rowOf(u);
-    if (cls === "immobilized" && !(u.repair && u.repair.status === "in_progress")) {
-      const maint = (state.units || [])
-        .filter((m) => m && m !== u && m.side === u.side && ["maintenance", "repair_base"].includes(m.structureRole || m.role))
-        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-      for (const m of maint) {
-        const r = requestRepair(u, m);
-        if (r.ok) { log(u, label(u) + ": " + r.reasonRu); break; }
-      }
-    }
     if (u.repair && u.repair.status === "in_progress") {
       const r = advanceRepair(u, state.turnDurationMin);
       row.repair = { ok: r.ok, completed: r.completed === true, status: u.repair.status };
@@ -5682,6 +5889,7 @@ export function resolveTurn(state, options = {}) {
   if (!Number.isFinite(state.simTimeMin)) state.simTimeMin = 0;
   ensureWaveBCState(state);
   relinkLoadedState(state);
+  ensureLogisticsBySide(state);
   reconcileVehicleLoss(state);
   trimLiveLog(state);
   for (const u of state.units) ensureFormation(u);
