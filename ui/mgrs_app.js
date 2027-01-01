@@ -3,7 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
-import { mountHudNext } from "./hud_next.js?v=20270101-r13";
+import { mountHudNext } from "./hud_next.js?v=20270101-r14";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -7294,6 +7294,74 @@ export function initMgrsHud() {
     getUnitOrderQueueView: (unitId) => {
       const unit = Array.isArray(state.units) ? state.units.find((u) => u.id === unitId) : null;
       return unit && checkControllable(unit) ? buildUnitOrderQueueView(state, unitId) : { unitId, count: 0, items: [] };
+    },
+    getUnitPhasePlanView: (unitId) => {
+      const unit = Array.isArray(state.units) ? state.units.find((u) => u.id === unitId) : null;
+      if (!unit || !checkControllable(unit)) return null;
+      const side = unit.side || state.playerSide || "zsu";
+      const intel = getIntelView(side);
+      const contacts = Array.isArray(intel?.enemyContacts) ? intel.enemyContacts : [];
+      const contactPoint = (targetId) => {
+        if (targetId == null) return null;
+        const contact = contacts.find((item) => item?.contactLevel === "identified" && (item.id === targetId || item.unitId === targetId));
+        if (!contact) return null;
+        const point = contact.estimatedPosition || contact.position || contact;
+        const mgrs = typeof point?.mgrs === "string" ? point.mgrs : null;
+        return mgrs ? { mgrs, source: "intel", uncertaintyRadiusM: Number.isFinite(contact.uncertaintyRadiusM) ? contact.uncertaintyRadiusM : null } : null;
+      };
+      const pointMgrs = (point) => {
+        if (typeof point?.mgrs === "string" && point.mgrs) return point.mgrs;
+        if (point?.lat == null || point?.lon == null) return null;
+        const lat = Number(point?.lat);
+        const lon = Number(point?.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+        try { return latLonToMgrs(lat, lon, 1); } catch { return null; }
+      };
+      const orderTarget = (order = {}) => {
+        const payload = order.order && typeof order.order === "object" ? order.order : order;
+        if (payload.type === "move") {
+          const waypoints = Array.isArray(payload.waypoints) ? payload.waypoints : [];
+          const destination = waypoints[waypoints.length - 1];
+          const mgrs = pointMgrs(destination);
+          return mgrs ? { mgrs, source: "planned" } : null;
+        }
+        if (payload.type === "fire_support" || payload.type === "smoke") {
+          const mgrs = pointMgrs(payload.target || payload.targetPosition || payload.position);
+          return mgrs ? { mgrs, source: "planned" } : null;
+        }
+        return contactPoint(payload.fireTargetId ?? order.fireTargetId ?? null);
+      };
+      const current = buildChainListModel(state, unitId).find((item) => item.current) || null;
+      const currentTargetId = current?.kind === "move" ? null : (current?.fireTargetId ?? unit.fireTargetId ?? null);
+      const currentTarget = current?.kind === "move"
+        ? (current.endMgrs ? { mgrs: current.endMgrs, source: "planned" } : null)
+        : orderTarget({ fireTargetId: currentTargetId });
+      const currentPlan = current ? {
+        labelRu: current.labelRu || "Текущий приказ",
+        kind: current.kind,
+        target: currentTarget,
+        coordinateNote: currentTargetId != null && !currentTarget ? "Цель не подтверждена в доступной INTEL" : null,
+        etaTurns: Number.isFinite(current.etaTurns) ? current.etaTurns : null,
+      } : null;
+      const queueView = buildUnitOrderQueueView(state, unitId);
+      const rawOrders = Array.isArray(state.orderQueue?.orders) ? state.orderQueue.orders : [];
+      const queued = queueView.items.map((item) => {
+        const raw = rawOrders.find((order) => order?.id === item.id && order.unitId === unitId && order.status === "queued");
+        if (!raw) return null;
+        const payload = raw.order && typeof raw.order === "object" ? raw.order : raw.payload || {};
+        const target = orderTarget(raw);
+        const targetId = payload.fireTargetId ?? raw.fireTargetId ?? null;
+        return {
+          id: item.id,
+          labelRu: item.labelRu || "Приказ",
+          triggerRu: item.triggerRu || "по условию",
+          triggerType: raw.trigger?.type || "on_turn",
+          triggerTurn: Number.isInteger(raw.trigger?.turn) ? raw.trigger.turn : null,
+          target,
+          coordinateNote: targetId != null && !target ? "Цель не подтверждена в доступной INTEL" : null,
+        };
+      }).filter(Boolean);
+      return { unitId, current: currentPlan, queued };
     },
     callArtilleryStrike,
     deploySmoke,

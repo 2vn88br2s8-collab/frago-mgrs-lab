@@ -192,16 +192,40 @@ export function mountHudNext(app) {
       + `<p class="hn-note">Неподтверждённые контакты не повышаются до идентифицированных. Фактическое состояние противника не используется для построения этой панели.</p>`;
   }
 
-  function renderCommand(u, units) {
-    const queues = units.map((unit) => {
-      let view = null;
-      try { view = app.getUnitOrderQueueView?.(unit.id) || null; } catch { view = null; }
-      return { unit, items: asArray(view?.items) };
-    }).filter((entry) => entry.items.length);
-    const queuedCount = queues.reduce((count, entry) => count + entry.items.length, 0);
-    const queuePanel = `<section class="hn-queue"><div class="hn-queue-head"><div><div class="hn-kicker">ORDER PIPELINE</div><h3>Отложенные приказы</h3></div><b>${queuedCount}</b></div>`
-      + (queues.length ? queues.map(({ unit, items }) => `<article class="hn-queue-unit"><div class="hn-queue-unit-head"><strong>${esc(unitName(unit))}</strong><button type="button" data-hn-queue-unit="${esc(unit.id)}" aria-label="Открыть карточку подразделения ${esc(unitName(unit))}">КАРТОЧКА ↗</button></div><ol>${items.map((item) => `<li><span>${esc(item.labelRu || "Приказ")}</span><small>${esc(item.triggerRu || "по готовности")}</small></li>`).join("")}</ol></article>`).join("") : empty("Нет ожидающих приказов."))
-      + `</section>`;
+  function renderCommand(s, u, units) {
+    const phasePlans = units.map((unit) => {
+      try { return { unit, plan: app.getUnitPhasePlanView?.(unit.id) || null }; }
+      catch { return { unit, plan: null }; }
+    });
+    const phaseRows = new Map([[0, new Map()], [1, new Map()], ["conditional", new Map()]]);
+    const addPhaseEntry = (phase, unitId, entry) => {
+      if (!phaseRows.has(phase)) phaseRows.set(phase, new Map());
+      const row = phaseRows.get(phase);
+      if (!row.has(unitId)) row.set(unitId, []);
+      row.get(unitId).push(entry);
+    };
+    for (const { unit, plan } of phasePlans) {
+      if (plan?.current) addPhaseEntry(0, unit.id, { ...plan.current, triggerRu: "Текущий план" });
+      for (const item of asArray(plan?.queued)) {
+        const phase = item.triggerType === "on_turn" && Number.isInteger(item.triggerTurn)
+          ? Math.max(0, item.triggerTurn - (Number.isInteger(s.turn) ? s.turn : 0))
+          : "conditional";
+        addPhaseEntry(phase, unit.id, item);
+      }
+    }
+    const orderedPhases = [...phaseRows.keys()].filter((phase) => phase !== "conditional").sort((a, b) => a - b);
+    if (phaseRows.get("conditional")?.size) orderedPhases.push("conditional");
+    const phaseLabel = (phase) => phase === "conditional" ? "УСЛОВИЕ" : phase === 0 ? "F0" : `F+${phase}`;
+    const phaseCell = (entries) => entries?.length ? entries.map((entry) => {
+      const coordinate = entry.target?.mgrs
+        ? `<code>${esc(entry.target.mgrs)}</code>${entry.target.source === "intel" ? `<small class="hn-phase-uncertainty">INTEL · ${Number.isFinite(entry.target.uncertaintyRadiusM) ? `±${Math.round(entry.target.uncertaintyRadiusM)} м` : "оценка"}</small>` : ""}`
+        : `<small class="hn-phase-no-coordinate">${esc(entry.coordinateNote || "Координата не задана")}</small>`;
+      const eta = Number.isFinite(entry.etaTurns) && entry.etaTurns > 0 ? `<small>ETA · ${entry.etaTurns} х.</small>` : "";
+      return `<article class="hn-phase-order"><strong>${esc(entry.labelRu || "Приказ")}</strong><small>${esc(entry.triggerRu || "")}</small>${coordinate}${eta}</article>`;
+    }).join("") : `<span class="hn-phase-empty">—</span>`;
+    const phaseTable = `<section class="hn-phase-section"><div class="hn-queue-head"><div><div class="hn-kicker">SYNCHRONIZATION MATRIX</div><h3>Синхронизация по фазам</h3><p>F0 — текущая фаза · F+1 — следующий ход</p></div></div>`
+      + `<div class="hn-phase-scroll" role="region" aria-label="Таблица синхронизации по фазам" tabindex="0"><table class="hn-phase-table"><thead><tr><th scope="col">ФАЗА</th>${units.map((unit) => `<th scope="col"><button type="button" data-hn-open-unit="${esc(unit.id)}" aria-label="Открыть карточку подразделения ${esc(unitName(unit))}">${esc(unitName(unit))}</button></th>`).join("")}</tr></thead><tbody>${orderedPhases.map((phase) => `<tr><th scope="row">${phaseLabel(phase)}</th>${units.map((unit) => `<td>${phaseCell(phaseRows.get(phase)?.get(unit.id))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+      + `<p class="hn-phase-note">Координаты движения берутся из маршрута. Координаты огневых целей показываются только при наличии в подтверждённом INTEL; условные приказы не привязываются к вымышленному ходу.</p></section>`;
     return sectionHead("COMMAND INTERFACE", "Командование", "Команды выполняются штатными обработчиками симуляции.")
       + selectedSummary(u)
       + (u ? `<div class="hn-command-list">
@@ -209,7 +233,7 @@ export function mountHudNext(app) {
         <button type="button" data-hn="open-route"><b>Маршрут и манёвр</b><small>Открыть штатное меню манёвра и маршрута</small><span>↗</span></button>
         <button type="button" data-hn="open-fire"><b>Огневая задача</b><small>Открыть штатный интерфейс назначения цели</small><span>↗</span></button>
       </div>` : empty("Для командования выберите доступное подразделение." ))
-      + queuePanel;
+      + phaseTable;
   }
 
   function renderComms(s, units) {
@@ -308,7 +332,7 @@ export function mountHudNext(app) {
       overview: () => renderOverview(s, units, u, intel),
       force: () => renderForce(units, u),
       intel: () => renderIntel(intel),
-      command: () => renderCommand(u, units),
+      command: () => renderCommand(s, u, units),
       comms: () => renderComms(s, units),
       logistics: () => renderLogistics(s, units),
       analytics: () => renderAnalytics(s, units),
@@ -375,8 +399,8 @@ export function mountHudNext(app) {
       render();
       return;
     }
-    const queuedUnit = target.closest("[data-hn-queue-unit]");
-    if (queuedUnit) { openUnitCard(queuedUnit.dataset.hnQueueUnit); return; }
+    const queuedUnit = target.closest("[data-hn-open-unit]");
+    if (queuedUnit) { openUnitCard(queuedUnit.dataset.hnOpenUnit); return; }
     const action = target.closest("[data-hn]");
     if (!action) return;
     switch (action.dataset.hn) {
