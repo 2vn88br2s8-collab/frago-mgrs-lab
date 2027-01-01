@@ -10,6 +10,17 @@ import { createPhysicalEntity, computeMaxSpeedMps } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
 import { SOIL_DATA } from "./theater_soil_map.js";
+import {
+  WATER_LIMITS,
+  CROSSING_TYPE_LABELS_RU,
+  getWaterCrossingLimits,
+  isWaterFordableForMover,
+  registerCrossing,
+  removeCrossing,
+  listCrossings,
+  pointToUtmSafe,
+} from "./battle_terrain_water.js";
+export { registerCrossing, removeCrossing, listCrossings };
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 const SOIL_WETNESS = JSON.parse(readFileSync(new URL("../data/soil_trafficability_params.json", import.meta.url), "utf8"));
@@ -55,17 +66,40 @@ export const ROUTE_MODES = Object.freeze({
 
 export const ROUTE_MODE_IDS = Object.freeze(["fastest", "roads_only", "cross_country", "manual"]);
 
+export const ROUTE_MODE_ALIASES = Object.freeze({
+  // Русские подписи
+  "быстрейший": "fastest",
+  "только по дорогам": "roads_only",
+  "по пересечённой местности": "cross_country",
+  "по пересеченной местности": "cross_country",
+  "вручную": "manual",
+  // Украинские подписи
+  "найшвидший": "fastest",
+  "тільки дорогами": "roads_only",
+  "пересіченою місцевістю": "cross_country",
+  "вручну": "manual",
+  // Короткие псевдонимы
+  fast: "fastest",
+  roads: "roads_only",
+  road_only: "roads_only",
+  offroad: "cross_country",
+  off_road: "cross_country",
+  waypoints: "manual",
+});
+
+export function isKnownRouteMode(value) {
+  if (typeof value !== "string") return false;
+  const k = value.trim().toLowerCase();
+  if (!k) return false;
+  return Object.prototype.hasOwnProperty.call(ROUTE_MODES, k)
+    || Object.prototype.hasOwnProperty.call(ROUTE_MODE_ALIASES, k);
+}
+
 export function normalizeRouteMode(mode) {
   if (!mode) return "fastest";
   const k = String(mode).trim().toLowerCase();
-  if (ROUTE_MODES[k]) return k;
-  for (const mode of Object.values(ROUTE_MODES)) {
-    if (k === mode.label.toLowerCase() || k === mode.labelUk.toLowerCase()) return mode.id;
-  }
-  if (k === "fast") return "fastest";
-  if (k === "roads" || k === "road_only") return "roads_only";
-  if (k === "offroad" || k === "off_road") return "cross_country";
-  if (k === "waypoints") return "manual";
+  if (Object.prototype.hasOwnProperty.call(ROUTE_MODES, k)) return k;
+  if (Object.prototype.hasOwnProperty.call(ROUTE_MODE_ALIASES, k)) return ROUTE_MODE_ALIASES[k];
   return "fastest";
 }
 
@@ -378,6 +412,9 @@ function buildRoadGraph(roadSegments, zone, hemisphere) {
     const widthM = Number(seg.widthM) > 0 ? Number(seg.widthM) : 6;
     const highway = seg.highway ?? null;
     const bridge = Boolean(seg.bridge);
+    const capacityT = Number.isFinite(seg.capacityT) ? Number(seg.capacityT) : null;
+    const ford = Boolean(seg.ford);
+    const fordDepthM = Number.isFinite(seg.fordDepthM) ? Number(seg.fordDepthM) : null;
     const utmPts = new Array(pts.length);
     for (let i = 0; i < pts.length; i++) {
       const u = pointToUtmInZone(pts[i], zone, hemisphere);
@@ -395,7 +432,7 @@ function buildRoadGraph(roadSegments, zone, hemisphere) {
         ax: a.e, ay: a.n, bx: b.e, by: b.n,
         minX: Math.min(a.e, b.e), maxX: Math.max(a.e, b.e),
         minY: Math.min(a.n, b.n), maxY: Math.max(a.n, b.n),
-        surface, widthM, highway, bridge, polyId: si,
+        surface, widthM, highway, bridge, capacityT, ford, fordDepthM, polyId: si,
       });
     }
   }
@@ -476,11 +513,12 @@ function buildRoadGraph(roadSegments, zone, hemisphere) {
     edges.push({
       id: edgeId, u, v, len,
       surface: s.surface, widthM: s.widthM, highway: s.highway, bridge: s.bridge,
+      capacityT: s.capacityT, ford: s.ford, fordDepthM: s.fordDepthM,
       minE: Math.min(nu.e, nv.e), maxE: Math.max(nu.e, nv.e),
       minN: Math.min(nu.n, nv.n), maxN: Math.max(nu.n, nv.n),
     });
-    nu.adj.push({ to: v, edgeId, len, surface: s.surface, widthM: s.widthM, bridge: s.bridge });
-    nv.adj.push({ to: u, edgeId, len, surface: s.surface, widthM: s.widthM, bridge: s.bridge });
+    nu.adj.push({ to: v, edgeId, len, surface: s.surface, widthM: s.widthM, bridge: s.bridge, capacityT: s.capacityT, ford: s.ford, fordDepthM: s.fordDepthM });
+    nv.adj.push({ to: u, edgeId, len, surface: s.surface, widthM: s.widthM, bridge: s.bridge, capacityT: s.capacityT, ford: s.ford, fordDepthM: s.fordDepthM });
   };
 
   for (let i = 0; i < rawSegs.length; i++) {
@@ -687,6 +725,266 @@ function pointInPolyIndex(idx, e, n) {
 }
 
 const soilCellMemoCache = new WeakMap();
+
+// ------------------------------------------------------------------ индекс водных преград и переправ (WeakMap)
+
+const waterIndexCache = new WeakMap();
+
+function segIntersectsPolyEdge(ax, ay, bx, by, poly) {
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const p = poly[j]; const q = poly[i];
+    if (segSegIntersectionT(ax, ay, bx, by, p.x, p.y, q.x, q.y)) return true;
+  }
+  return false;
+}
+
+function buildWaterIndex(waterSegments, zone, hemisphere) {
+  const items = [];
+  let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+  for (let si = 0; si < waterSegments.length; si++) {
+    const seg = waterSegments[si];
+    if (!seg) continue;
+    if (seg.geometryType === "polygon" || (Array.isArray(seg.polygon) && seg.polygon.length >= 3)) {
+      const raw = seg.polygon;
+      if (!Array.isArray(raw) || raw.length < 3) continue;
+      const poly = new Array(raw.length);
+      let bMinX = Infinity, bMaxX = -Infinity, bMinY = Infinity, bMaxY = -Infinity;
+      for (let i = 0; i < raw.length; i++) {
+        const u = pointToUtmInZone(raw[i], zone, hemisphere);
+        poly[i] = { x: u.e, y: u.n };
+        if (u.e < bMinX) bMinX = u.e; if (u.e > bMaxX) bMaxX = u.e;
+        if (u.n < bMinY) bMinY = u.n; if (u.n > bMaxY) bMaxY = u.n;
+      }
+      if (bMinX < minE) minE = bMinX; if (bMaxX > maxE) maxE = bMaxX;
+      if (bMinY < minN) minN = bMinY; if (bMaxY > maxN) maxN = bMaxY;
+      items.push({ idx: items.length, kind: "polygon", seg, poly, minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY, halfW: 0 });
+    } else {
+      const raw = seg.points ?? seg.line;
+      if (!Array.isArray(raw) || raw.length < 2) continue;
+      const halfW = Math.max((Number(seg.widthM) || 6) * 0.5, 1.5);
+      const utmPts = raw.map((p) => pointToUtmInZone(p, zone, hemisphere));
+      for (let i = 0; i + 1 < utmPts.length; i++) {
+        const a = utmPts[i]; const b = utmPts[i + 1];
+        if (Math.hypot(b.e - a.e, b.n - a.n) < 0.25) continue;
+        const bMinX = Math.min(a.e, b.e) - halfW;
+        const bMaxX = Math.max(a.e, b.e) + halfW;
+        const bMinY = Math.min(a.n, b.n) - halfW;
+        const bMaxY = Math.max(a.n, b.n) + halfW;
+        if (bMinX < minE) minE = bMinX; if (bMaxX > maxE) maxE = bMaxX;
+        if (bMinY < minN) minN = bMinY; if (bMaxY > maxN) maxN = bMaxY;
+        items.push({
+          idx: items.length, kind: "line", seg,
+          ax: a.e, ay: a.n, bx: b.e, by: b.n,
+          halfW, halfW2: halfW * halfW,
+          minX: bMinX, maxX: bMaxX, minY: bMinY, maxY: bMaxY,
+        });
+      }
+    }
+  }
+  if (items.length === 0) return null;
+  const gridM = 120;
+  const invGridM = 1 / gridM;
+  const originE = Math.floor(minE * invGridM) * gridM;
+  const originN = Math.floor(minN * invGridM) * gridM;
+  const gridW = Math.max(1, Math.floor((maxE - originE) * invGridM) + 1);
+  const gridH = Math.max(1, Math.floor((maxN - originN) * invGridM) + 1);
+  const buckets = new Array(gridW * gridH);
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const gx0 = Math.max(0, Math.floor((it.minX - originE) * invGridM));
+    const gx1 = Math.min(gridW - 1, Math.floor((it.maxX - originE) * invGridM));
+    const gy0 = Math.max(0, Math.floor((it.minY - originN) * invGridM));
+    const gy1 = Math.min(gridH - 1, Math.floor((it.maxY - originN) * invGridM));
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const rowOff = gy * gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const gi = rowOff + gx;
+        let arr = buckets[gi];
+        if (!arr) { arr = []; buckets[gi] = arr; }
+        arr.push(i);
+      }
+    }
+  }
+  return { items, minE, maxE, minN, maxN, gridM, invGridM, originE, originN, gridW, gridH, buckets };
+}
+
+function getWaterIndex(waterSegments, zone, hemisphere) {
+  if (!Array.isArray(waterSegments) || waterSegments.length === 0) return null;
+  let byZone = waterIndexCache.get(waterSegments);
+  if (!byZone) { byZone = new Map(); waterIndexCache.set(waterSegments, byZone); }
+  const key = zone + ":" + hemisphere;
+  let idx = byZone.get(key);
+  if (idx !== undefined) return idx;
+  idx = buildWaterIndex(waterSegments, zone, hemisphere);
+  if (byZone.size >= MAX_GRAPH_ZONES) byZone.delete(byZone.keys().next().value);
+  byZone.set(key, idx);
+  return idx;
+}
+
+function findCrossedWater(idx, ae, an, be, bn) {
+  if (!idx) return null;
+  const sMinX = ae < be ? ae : be; const sMaxX = ae > be ? ae : be;
+  const sMinY = an < bn ? an : bn; const sMaxY = an > bn ? an : bn;
+  if (sMaxX < idx.minE || sMinX > idx.maxE || sMaxY < idx.minN || sMinY > idx.maxN) return null;
+  const gx0 = Math.max(0, Math.floor((sMinX - idx.originE) * idx.invGridM));
+  const gx1 = Math.min(idx.gridW - 1, Math.floor((sMaxX - idx.originE) * idx.invGridM));
+  const gy0 = Math.max(0, Math.floor((sMinY - idx.originN) * idx.invGridM));
+  const gy1 = Math.min(idx.gridH - 1, Math.floor((sMaxY - idx.originN) * idx.invGridM));
+  let hits = null;
+  let seenSegs = null;
+  for (let gy = gy0; gy <= gy1; gy++) {
+    const rowOff = gy * idx.gridW;
+    for (let gx = gx0; gx <= gx1; gx++) {
+      const arr = idx.buckets[rowOff + gx];
+      if (!arr) continue;
+      for (let k = 0; k < arr.length; k++) {
+        const it = idx.items[arr[k]];
+        if (sMaxX < it.minX || sMinX > it.maxX || sMaxY < it.minY || sMinY > it.maxY) continue;
+        if (seenSegs && seenSegs.has(it.seg)) continue;
+        let hit = false;
+        if (it.kind === "line") {
+          hit = segSegDistSq(ae, an, be, bn, it.ax, it.ay, it.bx, it.by) <= it.halfW2;
+        } else {
+          const mx = (ae + be) * 0.5; const my = (an + bn) * 0.5;
+          hit = pointInPolyXY(ae, an, it.poly)
+            || pointInPolyXY(be, bn, it.poly)
+            || pointInPolyXY(mx, my, it.poly)
+            || segIntersectsPolyEdge(ae, an, be, bn, it.poly);
+        }
+        if (hit) {
+          if (!hits) { hits = []; seenSegs = new Set(); }
+          seenSegs.add(it.seg);
+          hits.push(it);
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+function pointInWaterIndex(idx, e, n) {
+  return findCrossedWater(idx, e, n, e, n) !== null;
+}
+
+function nearestWaterNormal(idx, e, n, maxDistM = 160) {
+  if (!idx) return null;
+  const maxD2 = maxDistM * maxDistM;
+  const gx0 = Math.max(0, Math.floor((e - maxDistM - idx.originE) * idx.invGridM));
+  const gx1 = Math.min(idx.gridW - 1, Math.floor((e + maxDistM - idx.originE) * idx.invGridM));
+  const gy0 = Math.max(0, Math.floor((n - maxDistM - idx.originN) * idx.invGridM));
+  const gy1 = Math.min(idx.gridH - 1, Math.floor((n + maxDistM - idx.originN) * idx.invGridM));
+  let bestD2 = maxD2;
+  let best = null;
+  for (let gy = gy0; gy <= gy1; gy++) {
+    const rowOff = gy * idx.gridW;
+    for (let gx = gx0; gx <= gx1; gx++) {
+      const arr = idx.buckets[rowOff + gx];
+      if (!arr) continue;
+      for (let k = 0; k < arr.length; k++) {
+        const it = idx.items[arr[k]];
+        if (it.kind !== "line") continue;
+        const d2 = pointSegDistSq(e, n, it.ax, it.ay, it.bx, it.by);
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          const dx = it.bx - it.ax; const dy = it.by - it.ay;
+          const L = Math.hypot(dx, dy) || 1;
+          best = { nx: -dy / L, ny: dx / L, halfW: it.halfW };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function collectActiveCrossings(req) {
+  const byId = new Map();
+  const add = (c) => {
+    if (!c || typeof c !== "object") return;
+    const id = c.id ?? ("crossing_" + byId.size);
+    byId.set(id, { ...c, id });
+  };
+  const staticSources = [
+    req.waterCrossings,
+    req.water?.crossings,
+    req.terrainEnv?.waterCrossings,
+    req.env?.waterCrossings,
+    req.crossings,
+  ];
+  for (const arr of staticSources) {
+    if (Array.isArray(arr)) for (const c of arr) add(c);
+  }
+  // Динамические переправы (перезаписывают статические с тем же id)
+  const dynTargets = [req.terrainEnv, req.env, req.state, req];
+  for (const t of dynTargets) {
+    if (!t || typeof t !== "object") continue;
+    try {
+      const dyn = listCrossings(t);
+      for (const c of dyn) add(c);
+    } catch {
+      // ignore
+    }
+  }
+  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+function isCrossingUsableForMover(c, mover, fordLimits, moverMassT) {
+  if (!c) return false;
+  if (Array.isArray(c.allowedClasses) && c.allowedClasses.length > 0) {
+    if (!c.allowedClasses.includes(mover.moverClass)) return false;
+  }
+  if (Array.isArray(c.allowedProfiles) && c.allowedProfiles.length > 0) {
+    if (!c.allowedProfiles.includes(mover.id) && !(mover.moverClass === "foot" && c.allowedProfiles.includes("infantry"))) {
+      return false;
+    }
+  }
+  if (Number.isFinite(c.capacityT) && c.capacityT > 0 && moverMassT > c.capacityT + 1e-6) {
+    return false;
+  }
+  if (c.type === "ford" && Number.isFinite(c.depthM) && c.depthM > fordLimits.maxDepthM + 1e-6) {
+    return false;
+  }
+  return true;
+}
+
+function resolveCrossingPortals(c, waterIdx, zone, hemisphere) {
+  const halfPad = 6;
+  if (Array.isArray(c.polyline) && c.polyline.length >= 2) {
+    const u0 = pointToUtmSafe(c.polyline[0], zone, hemisphere);
+    const u1 = pointToUtmSafe(c.polyline[c.polyline.length - 1], zone, hemisphere);
+    if (!u0 || !u1) return null;
+    let ax = u0.e, ay = u0.n, bx = u1.e, by = u1.n;
+    const dx = bx - ax, dy = by - ay;
+    const L = Math.hypot(dx, dy) || 1;
+    const tx = dx / L, ty = dy / L;
+    // Если конец переправы оказался внутри водной полосы — выносим портал на сухой берег
+    for (let step = 0; step < 6 && pointInWaterIndex(waterIdx, ax, ay); step++) {
+      ax -= tx * halfPad; ay -= ty * halfPad;
+    }
+    for (let step = 0; step < 6 && pointInWaterIndex(waterIdx, bx, by); step++) {
+      bx += tx * halfPad; by += ty * halfPad;
+    }
+    return { entry: { e: ax, n: ay }, exit: { e: bx, n: by } };
+  }
+  if (c.position) {
+    const p = pointToUtmSafe(c.position, zone, hemisphere);
+    if (!p) return null;
+    const norm = nearestWaterNormal(waterIdx, p.e, p.n, 160);
+    const nx = norm ? norm.nx : 1;
+    const ny = norm ? norm.ny : 0;
+    const span = (norm ? norm.halfW : Math.max(6, (Number(c.widthM) || 12) * 0.5)) + 8;
+    let ax = p.e - nx * span, ay = p.n - ny * span;
+    let bx = p.e + nx * span, by = p.n + ny * span;
+    for (let step = 0; step < 6 && pointInWaterIndex(waterIdx, ax, ay); step++) {
+      ax -= nx * halfPad; ay -= ny * halfPad;
+    }
+    for (let step = 0; step < 6 && pointInWaterIndex(waterIdx, bx, by); step++) {
+      bx += nx * halfPad; by += ny * halfPad;
+    }
+    return { entry: { e: ax, n: ay }, exit: { e: bx, n: by } };
+  }
+  return null;
+}
+
 const SOIL_MEMO_CELL_M = 50;
 const SOIL_MEMO_MAX = 8192;
 
@@ -793,8 +1091,23 @@ export function formatRouteBreakdown(segments = []) {
   const list = [...agg.values()]
     .map((r) => ({ ...r, lengthM: r1(r.lengthM), timeS: r1(r.timeS) }))
     .sort((a, b) => (b.lengthM - a.lengthM) || (SURFACE_ORDER.indexOf(a.surface) - SURFACE_ORDER.indexOf(b.surface)));
-  const breakdownRu = list.map((r) => r.labelRu + " " + fmtBreakdownLen(r.lengthM)).join(" · ");
-  return { breakdown: list, breakdownRu };
+  const seenCross = new Set();
+  const crossings = [];
+  for (const s of segments) {
+    const cr = s?.crossing;
+    if (!cr || !cr.id || seenCross.has(cr.id)) continue;
+    seenCross.add(cr.id);
+    crossings.push({
+      id: cr.id,
+      type: cr.type,
+      labelRu: cr.labelRu ?? CROSSING_TYPE_LABELS_RU[cr.type] ?? CROSSING_TYPE_LABELS_RU.crossing,
+      waitTimeS: cr.waitTimeS ?? 0,
+    });
+  }
+  const parts = list.map((r) => r.labelRu + " " + fmtBreakdownLen(r.lengthM));
+  for (const cr of crossings) parts.push(cr.labelRu);
+  const breakdownRu = parts.join(" · ");
+  return crossings.length > 0 ? { breakdown: list, breakdownRu, crossings } : { breakdown: list, breakdownRu };
 }
 
 function makeWaypoint(e, n, zone, hemisphere, elevFn) {
@@ -814,7 +1127,9 @@ function mergeStyledSegments(rawSteps) {
     const kind = st.kind === "road" ? "road" : "cross_country";
     const surface = kind === "road" ? normalizeRoadSurface(st.surface) : normalizeOffroadSurface(st.surface);
     const prev = out.length > 0 ? out[out.length - 1] : null;
-    if (prev && prev.kind === kind && prev.surface === surface) {
+    const crId = st.crossing?.id ?? null;
+    const prevCrId = prev?.crossing?.id ?? null;
+    if (prev && prev.kind === kind && prev.surface === surface && prevCrId === crId) {
       const lastPt = prev.points[prev.points.length - 1];
       const nextPts = (lastPt && Math.hypot(lastPt.eastingM - st.from.eastingM, lastPt.northingM - st.from.northingM) < 0.05)
         ? [st.to] : [st.from, st.to];
@@ -830,6 +1145,7 @@ function mergeStyledSegments(rawSteps) {
         lengthM: st.lengthM,
         timeS: st.timeS,
         style: styleForSegment(kind, surface),
+        ...(st.crossing ? { crossing: { ...st.crossing } } : {}),
       });
     }
   }
@@ -1086,6 +1402,21 @@ function planSingleLeg(req, modeId) {
     return { ok: true, factor, gainM };
   };
 
+  // Водные преграды и переправы (нулевой оверхед и бит-в-бит совпадение, если слой пуст)
+  const waterSegments = Array.isArray(req.waterSegments) ? req.waterSegments
+    : Array.isArray(req.water?.segments) ? req.water.segments
+    : Array.isArray(req.terrainEnv?.waterSegments) ? req.terrainEnv.waterSegments
+    : Array.isArray(req.env?.waterSegments) ? req.env.waterSegments
+    : [];
+  const waterIndex = waterSegments.length > 0 ? getWaterIndex(waterSegments, zone, hemisphere) : null;
+  const fordLimits = waterIndex ? getWaterCrossingLimits(mover) : null;
+  const moverMassT = waterIndex
+    ? ((mover.loadInfo?.totalMassKg ?? mover.p.massKg ?? (fordLimits.massT * 1000)) / 1000)
+    : 0;
+  const usableCrossings = waterIndex
+    ? collectActiveCrossings(req).filter((c) => isCrossingUsableForMover(c, mover, fordLimits, moverMassT))
+    : [];
+
   // Дорожный граф
   const roadSegments = Array.isArray(req.roadSegments) ? req.roadSegments : [];
   const roadGraph = roadSegments.length > 0 ? getRoadGraph(roadSegments, zone, hemisphere) : null;
@@ -1107,6 +1438,15 @@ function planSingleLeg(req, modeId) {
       const a = pts[i]; const b = pts[i + 1];
       const len = Math.hypot(b.eastingM - a.eastingM, b.northingM - a.northingM);
       if (len < EPS) continue;
+      if (waterIndex) {
+        const wHits = findCrossedWater(waterIndex, a.eastingM, a.northingM, b.eastingM, b.northingM);
+        if (wHits && wHits.length > 0) {
+          const allFordable = wHits.every((h) => isWaterFordableForMover(h.seg, mover));
+          if (!allFordable) {
+            return { ...fail("straight leg crosses water without crossing"), blockedByWater: true };
+          }
+        }
+      }
       const mx = (a.eastingM + b.eastingM) * 0.5;
       const my = (a.northingM + b.northingM) * 0.5;
       const sl = evalSlope(a.eastingM - oe, a.northingM - on, b.eastingM - oe, b.northingM - on, len);
@@ -1181,6 +1521,33 @@ function planSingleLeg(req, modeId) {
   // Оценка стоимости внедорожного ребра (ax, ay) -> (bx, by) в локальных координатах
   const evalOffroadEdge = (ax, ay, bx, by, len) => {
     if (blockedSegByBuilding(ax, ay, bx, by)) return null;
+    let waterCrossing = null;
+    let fordExtraTimeS = 0;
+    if (waterIndex) {
+      const wHits = findCrossedWater(waterIndex, oe + ax, on + ay, oe + bx, on + by);
+      if (wHits && wHits.length > 0) {
+        let maxW = 0;
+        for (let hi = 0; hi < wHits.length; hi++) {
+          const seg = wHits[hi].seg;
+          if (!isWaterFordableForMover(seg, mover)) return null;
+          if ((seg.widthM || 0) > maxW) maxW = seg.widthM || 0;
+        }
+        const fFactor = WATER_LIMITS.estimatedFord?.fordSpeedFactor ?? 0.35;
+        const wetLen = Math.min(len, Math.max(3, maxW));
+        const fordSpd = Math.max(0.2, mover.vOffroad * fFactor);
+        fordExtraTimeS = wetLen / fordSpd - wetLen / mover.vOffroad;
+        waterCrossing = {
+          id: "est_ford_" + wHits[0].seg.id,
+          type: "ford",
+          labelRu: CROSSING_TYPE_LABELS_RU.ford,
+          waitTimeS: 0,
+          capacityT: null,
+          throughput: null,
+          estimated: true,
+          depthM: wHits[0].seg.depthM,
+        };
+      }
+    }
     const sl = evalSlope(ax, ay, bx, by, len);
     if (!sl.ok) return null;
     const nSamples = len > 120 ? Math.min(5, Math.ceil(len / 80)) : (len > 40 ? 2 : 1);
@@ -1213,12 +1580,48 @@ function planSingleLeg(req, modeId) {
     if (preferCover) cost += exposureWeight * (exposedLen / mover.vOffroad);
     if (avoidRoads && openRoadCnt > 0) cost += 0.5 * timeS * (openRoadCnt / nSamples);
     if (modeId === "cross_country" && openRoadCnt > 0) cost += 0.6 * timeS * (openRoadCnt / nSamples);
-    return { timeS, cost, surface: dominantSurface, gainM: sl.gainM, coverFrac };
+    if (fordExtraTimeS > 0) { timeS += fordExtraTimeS; cost += fordExtraTimeS; }
+    return waterCrossing
+      ? { timeS, cost, surface: dominantSurface, gainM: sl.gainM, coverFrac, crossing: waterCrossing }
+      : { timeS, cost, surface: dominantSurface, gainM: sl.gainM, coverFrac };
   };
 
   // Оценка стоимости дорожного ребра (ax, ay) -> (bx, by)
-  const evalRoadEdge = (ax, ay, bx, by, len, surface, bridge) => {
+  const evalRoadEdge = (ax, ay, bx, by, len, surface, bridge, ed = null) => {
     if (!bridge && blockedSegByBuilding(ax, ay, bx, by)) return null;
+    let roadCrossing = null;
+    if (waterIndex) {
+      const capT = Number.isFinite(ed?.capacityT) ? ed.capacityT : null;
+      if (bridge && capT !== null && moverMassT > capT + 1e-6) return null;
+      const wHits = findCrossedWater(waterIndex, oe + ax, on + ay, oe + bx, on + by);
+      if (wHits && wHits.length > 0) {
+        if (bridge) {
+          roadCrossing = {
+            id: "bridge_edge_" + (ed?.id ?? 0),
+            type: "bridge",
+            labelRu: CROSSING_TYPE_LABELS_RU.bridge,
+            waitTimeS: 0,
+            capacityT: capT,
+            throughput: null,
+          };
+        } else if (ed?.ford) {
+          const dM = Number.isFinite(ed.fordDepthM) ? ed.fordDepthM : 0.6;
+          if (dM > fordLimits.maxDepthM + 1e-6) return null;
+          roadCrossing = {
+            id: "road_ford_" + (ed?.id ?? 0),
+            type: "ford",
+            labelRu: CROSSING_TYPE_LABELS_RU.ford,
+            waitTimeS: 0,
+            capacityT: null,
+            throughput: null,
+            depthM: dM,
+          };
+        } else {
+          // Дорога пересекает воду без тега bridge=yes и без ford=yes: не является переправой
+          return null;
+        }
+      }
+    }
     const sl = evalSlope(ax, ay, bx, by, len);
     if (!sl.ok) return null;
     const spd = computeRoadSpeedMps(mover, surface, groundState, sl.factor);
@@ -1240,7 +1643,9 @@ function planSingleLeg(req, modeId) {
       // В режиме fastest с preferCover (например stealth/contact) учитываем небольшую открытость, но не ломаем время
       cost += exposureWeight * 0.35 * (len / mover.vOffroad);
     }
-    return { timeS, cost, surface, gainM: sl.gainM, coverFrac: inCov ? 1 : 0 };
+    return roadCrossing
+      ? { timeS, cost, surface, gainM: sl.gainM, coverFrac: inCov ? 1 : 0, crossing: roadCrossing }
+      : { timeS, cost, surface, gainM: sl.gainM, coverFrac: inCov ? 1 : 0 };
   };
 
   // ------------------------------------------------------------------ сборка объединённого графа (дороги + решётка)
@@ -1253,9 +1658,11 @@ function planSingleLeg(req, modeId) {
     adj.push([]);
     return id;
   };
-  const linkEdge = (u, v, kind, surface, len, timeS, cost, gainM, coverFrac) => {
-    adj[u].push({ to: v, kind, surface, len, timeS, cost, gainM, coverFrac });
-    adj[v].push({ to: u, kind, surface, len, timeS, cost, gainM, coverFrac });
+  const linkEdge = (u, v, kind, surface, len, timeS, cost, gainM, coverFrac, crossing = null) => {
+    const e1 = crossing ? { to: v, kind, surface, len, timeS, cost, gainM, coverFrac, crossing } : { to: v, kind, surface, len, timeS, cost, gainM, coverFrac };
+    const e2 = crossing ? { to: u, kind, surface, len, timeS, cost, gainM, coverFrac, crossing } : { to: u, kind, surface, len, timeS, cost, gainM, coverFrac };
+    adj[u].push(e1);
+    adj[v].push(e2);
   };
 
   const START_ID = addNode(S.x, S.y, "start");
@@ -1311,7 +1718,7 @@ function planSingleLeg(req, modeId) {
         linkEdge(endpointId, portalId, "road", ed.surface, cLen, 0, 0, 0, 0);
       } else {
         const ev = evalOffroadEdge(endpointXY.x, endpointXY.y, px, py, cLen);
-        if (ev) linkEdge(endpointId, portalId, "cross_country", ev.surface, cLen, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+        if (ev) linkEdge(endpointId, portalId, "cross_country", ev.surface, cLen, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
       }
     };
 
@@ -1328,8 +1735,8 @@ function planSingleLeg(req, modeId) {
       const portals = edgePortals.get(ei);
       if (!portals || portals.length === 0) {
         const nu = nodes[lu]; const nv = nodes[lv];
-        const ev = evalRoadEdge(nu.x, nu.y, nv.x, nv.y, ed.len, ed.surface, ed.bridge);
-        if (ev) linkEdge(lu, lv, "road", ed.surface, ed.len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+        const ev = evalRoadEdge(nu.x, nu.y, nv.x, nv.y, ed.len, ed.surface, ed.bridge, ed);
+        if (ev) linkEdge(lu, lv, "road", ed.surface, ed.len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
       } else {
         portals.sort((a, b) => a.t - b.t);
         let prevId = lu;
@@ -1339,8 +1746,8 @@ function planSingleLeg(req, modeId) {
           const na = nodes[prevId]; const nb = nodes[curId];
           const segLen = Math.hypot(nb.x - na.x, nb.y - na.y);
           if (segLen >= 0.1) {
-            const ev = evalRoadEdge(na.x, na.y, nb.x, nb.y, segLen, ed.surface, ed.bridge);
-            if (ev) linkEdge(prevId, curId, "road", ed.surface, segLen, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+            const ev = evalRoadEdge(na.x, na.y, nb.x, nb.y, segLen, ed.surface, ed.bridge, ed);
+            if (ev) linkEdge(prevId, curId, "road", ed.surface, segLen, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
           }
           prevId = curId;
         }
@@ -1349,7 +1756,7 @@ function planSingleLeg(req, modeId) {
           const segLen = Math.hypot(nb.x - na.x, nb.y - na.y);
           if (segLen >= 0.1) {
             const ev = evalRoadEdge(na.x, na.y, nb.x, nb.y, segLen, ed.surface, ed.bridge);
-            if (ev) linkEdge(prevId, lv, "road", ed.surface, segLen, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+            if (ev) linkEdge(prevId, lv, "road", ed.surface, segLen, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
           }
         }
       }
@@ -1362,7 +1769,7 @@ function planSingleLeg(req, modeId) {
     // Прямая внедорожная дуга S -> Gt (чтобы короткие открытые маршруты были точны и мгновенны)
     const directEv = evalOffroadEdge(S.x, S.y, Gt.x, Gt.y, D);
     if (directEv) {
-      linkEdge(START_ID, GOAL_ID, "cross_country", directEv.surface, D, directEv.timeS, directEv.cost, directEv.gainM, directEv.coverFrac);
+      linkEdge(START_ID, GOAL_ID, "cross_country", directEv.surface, D, directEv.timeS, directEv.cost, directEv.gainM, directEv.coverFrac, directEv.crossing ?? null);
     }
 
     // Размер ячейки решётки: адаптивный, целевое число узлов ~400..1200
@@ -1406,7 +1813,7 @@ function planSingleLeg(req, modeId) {
           const nv = nodes[v];
           const len = Math.hypot(nv.x - nu.x, nv.y - nu.y);
           const ev = evalOffroadEdge(nu.x, nu.y, nv.x, nv.y, len);
-          if (ev) linkEdge(u, v, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+          if (ev) linkEdge(u, v, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
         }
       }
     }
@@ -1425,7 +1832,7 @@ function planSingleLeg(req, modeId) {
           const len = Math.hypot(nv.x - px, nv.y - py);
           if (len < 0.25) { linkEdge(ptId, v, "cross_country", "open_field", len, 0, 0, 0, 0); continue; }
           const ev = evalOffroadEdge(px, py, nv.x, nv.y, len);
-          if (ev) linkEdge(ptId, v, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+          if (ev) linkEdge(ptId, v, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
         }
       }
     };
@@ -1445,8 +1852,86 @@ function planSingleLeg(req, modeId) {
         const len = Math.hypot(nv.x - rn.x, nv.y - rn.y);
         if (len > cell * 1.6) continue;
         const ev = evalOffroadEdge(rn.x, rn.y, nv.x, nv.y, len);
-        if (ev) linkEdge(localRoadId, v, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac);
+        if (ev) linkEdge(localRoadId, v, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
       }
+    }
+  }
+
+
+  // 3. Порталы переправ через водные преграды (мосты, броды, динамические понтоны/паромы/ТММ)
+  if (waterIndex && usableCrossings.length > 0) {
+    const connectPortalToGraph = (pid, px, py) => {
+      // Прямая связь со стартом и финишем, если на одном берегу
+      const dS = Math.hypot(px - S.x, py - S.y);
+      if (dS < 0.25) linkEdge(pid, START_ID, "cross_country", "open_field", dS, 0, 0, 0, 0);
+      else {
+        const evS = evalOffroadEdge(px, py, S.x, S.y, dS);
+        if (evS) linkEdge(pid, START_ID, "cross_country", evS.surface, dS, evS.timeS, evS.cost, evS.gainM, evS.coverFrac, evS.crossing ?? null);
+      }
+      const dG = Math.hypot(px - Gt.x, py - Gt.y);
+      if (dG < 0.25) linkEdge(pid, GOAL_ID, "cross_country", "open_field", dG, 0, 0, 0, 0);
+      else {
+        const evG = evalOffroadEdge(px, py, Gt.x, Gt.y, dG);
+        if (evG) linkEdge(pid, GOAL_ID, "cross_country", evG.surface, dG, evG.timeS, evG.cost, evG.gainM, evG.coverFrac, evG.crossing ?? null);
+      }
+      // Связь с ближайшими дорожными и решёточными вершинами
+      const maxR = Math.max(cell * 3.0, 350);
+      const maxR2 = maxR * maxR;
+      const cands = [];
+      for (let ni = 2; ni < nodes.length; ni++) {
+        if (ni === pid) continue;
+        const nd = nodes[ni];
+        if (nd.tag === "crossing") continue;
+        const dx = nd.x - px; const dy = nd.y - py;
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= maxR2) cands.push({ ni, d2 });
+      }
+      cands.sort((a, b) => a.d2 - b.d2);
+      const lim = Math.min(8, cands.length);
+      for (let k = 0; k < lim; k++) {
+        const ni = cands[k].ni;
+        const len = Math.sqrt(cands[k].d2);
+        if (len < 0.25) {
+          linkEdge(pid, ni, "cross_country", "open_field", len, 0, 0, 0, 0);
+        } else {
+          const ev = evalOffroadEdge(px, py, nodes[ni].x, nodes[ni].y, len);
+          if (ev) linkEdge(pid, ni, "cross_country", ev.surface, len, ev.timeS, ev.cost, ev.gainM, ev.coverFrac, ev.crossing ?? null);
+        }
+      }
+    };
+
+    for (let ci = 0; ci < usableCrossings.length; ci++) {
+      const c = usableCrossings[ci];
+      const portals = resolveCrossingPortals(c, waterIndex, zone, hemisphere);
+      if (!portals) continue;
+      const ax = portals.entry.e - oe; const ay = portals.entry.n - on;
+      const bx = portals.exit.e - oe; const by = portals.exit.n - on;
+      const uEntry = addNode(ax, ay, "crossing");
+      const uExit = addNode(bx, by, "crossing");
+      const cLen = Math.max(4, Math.hypot(bx - ax, by - ay));
+      const isRoadLike = c.type === "bridge" || c.type === "pontoon" || c.type === "avlb";
+      const cKind = isRoadLike ? "road" : "cross_country";
+      const cSurf = c.surface ?? (isRoadLike ? "asphalt" : "dirt_road");
+      const spd = c.type === "ferry"
+        ? 3.0
+        : isRoadLike
+          ? computeRoadSpeedMps(mover, cSurf, groundState, 1)
+          : Math.max(0.3, mover.vOffroad * (WATER_LIMITS.estimatedFord?.fordSpeedFactor ?? 0.35));
+      const waitTimeS = Number.isFinite(c.waitTimeS) && c.waitTimeS >= 0
+        ? c.waitTimeS
+        : (Number.isFinite(c.throughput) && c.throughput > 0 ? r1(3600 / c.throughput) : 0);
+      const timeS = cLen / spd + waitTimeS;
+      const meta = {
+        id: c.id,
+        type: c.type,
+        labelRu: c.labelRu ?? CROSSING_TYPE_LABELS_RU[c.type] ?? CROSSING_TYPE_LABELS_RU.crossing,
+        waitTimeS,
+        capacityT: c.capacityT ?? null,
+        throughput: c.throughput ?? null,
+      };
+      linkEdge(uEntry, uExit, cKind, cSurf, cLen, timeS, timeS, 0, 0, meta);
+      connectPortalToGraph(uEntry, ax, ay);
+      connectPortalToGraph(uExit, bx, by);
     }
   }
 
@@ -1504,16 +1989,19 @@ function planSingleLeg(req, modeId) {
   let idx = 0;
   while (idx < chainEdges.length) {
     const e0 = chainEdges[idx];
-    if (e0.kind === "road") {
+    if (e0.kind === "road" || e0.crossing) {
       const a = nodes[chainNodes[idx]];
       const b = nodes[chainNodes[idx + 1]];
-      finalSteps.push({ a, b, kind: "road", surface: e0.surface, len: e0.len, timeS: e0.timeS, gainM: e0.gainM, coverFrac: e0.coverFrac });
+      finalSteps.push({
+        a, b, kind: e0.kind, surface: e0.surface, len: e0.len, timeS: e0.timeS, gainM: e0.gainM, coverFrac: e0.coverFrac,
+        ...(e0.crossing ? { crossing: e0.crossing } : {}),
+      });
       idx++;
       continue;
     }
     // Собираем непрерывный внедорожный пролёт
     let endIdx = idx;
-    while (endIdx < chainEdges.length && chainEdges[endIdx].kind !== "road") endIdx++;
+    while (endIdx < chainEdges.length && chainEdges[endIdx].kind !== "road" && !chainEdges[endIdx].crossing) endIdx++;
     // Жадное спрямление внутри [idx .. endIdx]
     let cur = idx;
     while (cur < endIdx) {
@@ -1536,6 +2024,7 @@ function planSingleLeg(req, modeId) {
           a, b: nodes[chainNodes[bestNext]],
           kind: "cross_country", surface: bestEv.surface,
           len: bestEv.len, timeS: bestEv.timeS, gainM: bestEv.gainM, coverFrac: bestEv.coverFrac,
+          ...(bestEv.crossing ? { crossing: bestEv.crossing } : {}),
         });
       } else {
         const ce = chainEdges[cur];
@@ -1555,6 +2044,9 @@ function planSingleLeg(req, modeId) {
   const rawSegSteps = [];
   let totalDistM = 0; let totalTimeS = 0; let elevGainM = 0; let coveredDistM = 0;
   let roadDistM = 0; let offroadDistM = 0;
+  const usedCrossings = [];
+  const usedCrossIds = new Set();
+  const crossedObstacles = [];
 
   for (let i = 0; i < finalSteps.length; i++) {
     const st = finalSteps[i];
@@ -1563,7 +2055,15 @@ function planSingleLeg(req, modeId) {
     if (waypoints.length === 0) waypoints.push(wpA);
     const wpB = makeWaypoint(oe + st.b.x, on + st.b.y, zone, hemisphere, elevUtm);
     waypoints.push(wpB);
-    rawSegSteps.push({ from: wpA, to: wpB, kind: st.kind, surface: st.surface, lengthM: st.len, timeS: st.timeS });
+    rawSegSteps.push({
+      from: wpA, to: wpB, kind: st.kind, surface: st.surface, lengthM: st.len, timeS: st.timeS,
+      ...(st.crossing ? { crossing: st.crossing } : {}),
+    });
+    if (st.crossing && !usedCrossIds.has(st.crossing.id)) {
+      usedCrossIds.add(st.crossing.id);
+      usedCrossings.push({ ...st.crossing });
+      crossedObstacles.push({ id: st.crossing.id, kind: st.crossing.type, action: "cross" });
+    }
     totalDistM += st.len;
     totalTimeS += st.timeS;
     elevGainM += st.gainM;
@@ -1613,8 +2113,8 @@ function planSingleLeg(req, modeId) {
     breakdown,
     breakdownRu,
     crossedFences: [],
-    usedCrossings: [],
-    crossedObstacles: [],
+    usedCrossings,
+    crossedObstacles,
     bypassedObstacles: [],
     coverFraction: totalDistM > 0 ? coveredDistM / totalDistM : 0,
     exposedDistanceM: r1(exposedDistanceM),
@@ -1699,7 +2199,7 @@ export function planFastestRoute(req = {}) {
   const merged = [];
   for (const s of allSegments) {
     const prev = merged.length > 0 ? merged[merged.length - 1] : null;
-    if (prev && prev.kind === s.kind && prev.surface === s.surface) {
+    if (prev && prev.kind === s.kind && prev.surface === s.surface && (prev.crossing?.id ?? null) === (s.crossing?.id ?? null)) {
       prev.points.push(...s.points.slice(1));
       prev.lengthM = r1(prev.lengthM + s.lengthM);
       prev.timeS = r1(prev.timeS + s.timeS);

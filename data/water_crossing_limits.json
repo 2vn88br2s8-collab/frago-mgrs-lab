@@ -1,0 +1,217 @@
+{
+  "schema": "water_crossing_limits_v1",
+  "note": "Пределы преодоления водных преград вброд, оценки параметров водотоков и грузоподъёмности мостов. Значения без открытого справочного источника помечены «допущение». Профильные глубины брода синхронизированы с data/physical_profiles.json (pathfinding.fordMaxDepthM).",
+  "moverClasses": {
+    "foot": {
+      "maxDepthM": 1,
+      "maxBankSlopeDeg": 35,
+      "maxCurrentMps": 1.2,
+      "defaultMassT": 0.1,
+      "source": "FM 3-21.8 / боевой устав пехоты (брод по пояс ~0.9–1.0 м); пределы крутизны берега и течения — допущение",
+      "assumptions": [
+        "maxBankSlopeDeg",
+        "maxCurrentMps"
+      ]
+    },
+    "wheeled": {
+      "maxDepthM": 0.8,
+      "maxBankSlopeDeg": 20,
+      "maxCurrentMps": 1.5,
+      "defaultMassT": 10,
+      "source": "допущение: усреднённый брод армейского полноприводного грузового транспорта по твёрдому дну",
+      "assumptions": [
+        "maxDepthM",
+        "maxBankSlopeDeg",
+        "maxCurrentMps",
+        "defaultMassT"
+      ]
+    },
+    "tracked": {
+      "maxDepthM": 1.2,
+      "maxBankSlopeDeg": 28,
+      "maxCurrentMps": 2,
+      "defaultMassT": 30,
+      "source": "допущение: усреднённый брод гусеничной бронетехники без ОПВТ",
+      "assumptions": [
+        "maxDepthM",
+        "maxBankSlopeDeg",
+        "maxCurrentMps",
+        "defaultMassT"
+      ]
+    }
+  },
+  "profiles": {
+    "soldier": {
+      "moverClass": "foot",
+      "maxDepthM": 1,
+      "maxBankSlopeDeg": 35,
+      "maxCurrentMps": 1.2,
+      "massT": 0.1,
+      "source": "data/physical_profiles.json (fordMaxDepthM=1.0 м); склон берега и течение — допущение",
+      "assumptions": [
+        "maxBankSlopeDeg",
+        "maxCurrentMps"
+      ]
+    },
+    "ural_4320": {
+      "moverClass": "wheeled",
+      "maxDepthM": 0.7,
+      "maxBankSlopeDeg": 20,
+      "maxCurrentMps": 1.4,
+      "massT": 8.42,
+      "source": "открытые ТТХ Урал-4320 (масса 8.42 т, брод 0.7–1.75 м; в data/physical_profiles.json принято 0.7 м); склон и течение — допущение",
+      "assumptions": [
+        "maxBankSlopeDeg",
+        "maxCurrentMps"
+      ]
+    },
+    "btr80": {
+      "moverClass": "wheeled",
+      "maxDepthM": 1,
+      "maxBankSlopeDeg": 25,
+      "maxCurrentMps": 1.6,
+      "massT": 13.6,
+      "source": "открытые ТТХ БТР-80 (масса 13.6 т) и data/physical_profiles.json (fordMaxDepthM=1.0 м; плавание пока не моделируется — допущение)",
+      "assumptions": [
+        "maxBankSlopeDeg",
+        "maxCurrentMps",
+        "noAmphibious"
+      ]
+    },
+    "bmp2": {
+      "moverClass": "tracked",
+      "maxDepthM": 1.2,
+      "maxBankSlopeDeg": 28,
+      "maxCurrentMps": 1.8,
+      "massT": 14.3,
+      "source": "открытые ТТХ БМП-2 (масса 14.3 т) и data/physical_profiles.json (fordMaxDepthM=1.2 м; плавание пока не моделируется — допущение)",
+      "assumptions": [
+        "maxBankSlopeDeg",
+        "maxCurrentMps",
+        "noAmphibious"
+      ]
+    },
+    "t72b": {
+      "moverClass": "tracked",
+      "maxDepthM": 1.2,
+      "maxBankSlopeDeg": 30,
+      "maxCurrentMps": 2.2,
+      "massT": 44.5,
+      "source": "открытые ТТХ Т-72Б (брод без подготовки 1.2 м, подъём 30°, масса 44.5 т, data/physical_profiles.json); течение — допущение",
+      "assumptions": [
+        "maxCurrentMps"
+      ]
+    }
+  },
+  "depthClassM": {
+    "shallow": 0.7,
+    "medium": 1.5,
+    "deep": 3,
+    "assumption": "допущение"
+  },
+  "waterwayDefaults": {
+    "stream": {
+      "widthM": 3,
+      "depthClass": "shallow",
+      "depthM": 0.5,
+      "currentMps": 0.5,
+      "defaultBankSlopeDeg": 12,
+      "assumption": "допущение"
+    },
+    "canal": {
+      "widthM": 10,
+      "depthClass": "medium",
+      "depthM": 1.8,
+      "currentMps": 0.3,
+      "defaultBankSlopeDeg": 25,
+      "assumption": "допущение"
+    },
+    "river": {
+      "widthM": 30,
+      "depthClass": "deep",
+      "depthM": 2.5,
+      "currentMps": 0.8,
+      "defaultBankSlopeDeg": 15,
+      "assumption": "допущение"
+    },
+    "riverbank": {
+      "widthM": 30,
+      "depthClass": "deep",
+      "depthM": 2.5,
+      "currentMps": 0.7,
+      "defaultBankSlopeDeg": 15,
+      "assumption": "допущение"
+    },
+    "lake": {
+      "widthM": 40,
+      "depthClass": "deep",
+      "depthM": 3,
+      "currentMps": 0,
+      "defaultBankSlopeDeg": 10,
+      "assumption": "допущение"
+    },
+    "pond": {
+      "widthM": 20,
+      "depthClass": "medium",
+      "depthM": 1.8,
+      "currentMps": 0,
+      "defaultBankSlopeDeg": 10,
+      "assumption": "допущение"
+    },
+    "reservoir": {
+      "widthM": 60,
+      "depthClass": "deep",
+      "depthM": 3.5,
+      "currentMps": 0,
+      "defaultBankSlopeDeg": 12,
+      "assumption": "допущение"
+    },
+    "water": {
+      "widthM": 30,
+      "depthClass": "deep",
+      "depthM": 2.5,
+      "currentMps": 0,
+      "defaultBankSlopeDeg": 12,
+      "assumption": "допущение"
+    }
+  },
+  "estimatedFord": {
+    "maxWidthM": 15,
+    "requiredDepthClass": "shallow",
+    "softBottomClasses": [
+      "peat",
+      "silt",
+      "marsh",
+      "mud"
+    ],
+    "softBottomDepthPenaltyM": 0.25,
+    "fordSpeedFactor": 0.35,
+    "assumption": "допущение"
+  },
+  "bridgeDefaultCapacityT": {
+    "motorway": 60,
+    "motorway_link": 60,
+    "trunk": 60,
+    "trunk_link": 60,
+    "primary": 60,
+    "primary_link": 50,
+    "secondary": 45,
+    "secondary_link": 40,
+    "tertiary": 30,
+    "tertiary_link": 25,
+    "unclassified": 20,
+    "residential": 20,
+    "service": 15,
+    "track": 12,
+    "default": 30,
+    "assumption": "допущение"
+  },
+  "crossingTypeLabelsRu": {
+    "bridge": "мост",
+    "ford": "брод",
+    "pontoon": "понтон",
+    "ferry": "паром",
+    "avlb": "танковый мост",
+    "crossing": "переправа"
+  }
+}

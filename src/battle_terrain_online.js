@@ -13,6 +13,7 @@ import { latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
 import { clearLosCache } from "./physical_los.js";
 import { setBattleElevationFrame } from "./pathfinding_relief_grid.js";
 import * as AREAS from "./battle_terrain_areas.js";
+import * as WATER from "./battle_terrain_water.js";
 import {
   TERRARIUM_PROVIDER_ID,
   chooseTerrariumZoom,
@@ -48,7 +49,24 @@ export const DEFAULT_ROADS_TOTAL_BYTE_CAP = 20 * 1024 * 1024;
 /** Предельная глубина деления: 2×2 → 4×4 → 8×8. */
 export const ROADS_TILE_MAX_DEPTH = 2;
 export const DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter";
-export const DEFAULT_ROAD_TAGS = Object.freeze(["highway", "surface", "bridge", "lanes", "smoothness", "tracktype"]);
+export const DEFAULT_ROAD_TAGS = Object.freeze(["highway", "surface", "bridge", "lanes", "smoothness", "tracktype", "maxweight", "ford"]);
+export const WATER_LABELS_RU = WATER.WATER_LABELS_RU;
+export {
+  WATER_LIMITS,
+  CROSSING_TYPE_LABELS_RU,
+  isWaterCoverClass,
+  buildOverpassWaterClause,
+  buildOverpassWaterQuery,
+  parseOsmWaterFeatures,
+  extractRoadBridgeCrossings,
+  waterGridToSegments,
+  getWaterCrossingLimits,
+  isWaterFordableForMover,
+  registerCrossing,
+  removeCrossing,
+  listCrossings,
+  getCrossingsVersion,
+} from "./battle_terrain_water.js";
 export const DEFAULT_AREAS_BYTE_CAP = AREAS.DEFAULT_AREAS_BYTE_CAP;
 export const DEFAULT_LANDCOVER_BYTE_CAP = AREAS.DEFAULT_LANDCOVER_BYTE_CAP;
 export const DEFAULT_SOIL_BYTE_CAP = AREAS.DEFAULT_SOIL_BYTE_CAP;
@@ -142,6 +160,32 @@ function soilContentHash(loaded) {
 function surfacesContentHash(loaded) {
   const parts = ["surfaces", loaded?.roads?.source || "empty_roads"];
   for (const seg of loaded?.roads?.roadSegments || []) parts.push(String(seg.surface));
+  return contentHash(parts);
+}
+
+function waterContentHash(loaded) {
+  const w = loaded?.water;
+  if (!w || w.source !== "online_network") return contentHash(["empty_water"]);
+  const parts = ["online_water"];
+  for (const s of w.segments || []) {
+    const pts = s.geometryType === "polygon" ? (s.polygon || []) : (s.points || []);
+    parts.push(
+      String(s.id),
+      String(s.kind),
+      String(s.widthM),
+      String(s.depthClass),
+      String(s.bankSlopeDeg),
+      String(s.bottom),
+      String(s.currentMps),
+      pts.map((p) => fmt6(p.lat) + "," + fmt6(p.lon)).join(";"),
+    );
+  }
+  for (const c of (w.crossings || []).filter((x) => x.source !== "osm_bridge")) {
+    const geom = c.polyline
+      ? c.polyline.map((p) => fmt6(p.lat) + "," + fmt6(p.lon)).join(";")
+      : (c.position ? fmt6(c.position.lat) + "," + fmt6(c.position.lon) : "");
+    parts.push("x:" + String(c.id) + ":" + String(c.type) + ":" + String(c.capacityT ?? "") + ":" + geom);
+  }
   return contentHash(parts);
 }
 
@@ -394,6 +438,7 @@ function normalizeRoadSegmentsPrecision(segments) {
 let customDemCropFetcher = null;
 let customDemProviderMeta = null;
 let customRoadAreaFetcher = null;
+let customWaterFetcher = null;
 let customAreaFetcher = null;
 let customLandCoverFetcher = null;
 let customSoilFetcher = null;
@@ -456,6 +501,15 @@ export function setRoadAreaFetcher(fn) {
   customRoadAreaFetcher = fn;
 }
 
+export function setWaterFetcher(fn) {
+  if (fn === null || fn === undefined) {
+    customWaterFetcher = null;
+    return;
+  }
+  if (typeof fn !== "function") throw new TypeError("setWaterFetcher ожидает функцию или null");
+  customWaterFetcher = fn;
+}
+
 export function buildDemCropUrl(endpoint, request) {
   const b = normalizeBbox(request.bbox);
   const sep = endpoint.includes("?") ? "&" : "?";
@@ -506,18 +560,23 @@ export function buildOverpassRoadQuery(request) {
   const safeHw = rawHw.filter((h) => /^[a-z0-9_]+$/i.test(String(h)) && VEHICLE_ROAD_SET.has(String(h)));
   const hwPattern = (safeHw.length ? safeHw : [...VEHICLE_ROAD_HIGHWAYS]).join("|");
   const bboxStr = `${fmt6(b.latMin)},${fmt6(b.lonMin)},${fmt6(b.latMax)},${fmt6(b.lonMax)}`;
-  return `[out:json][timeout:25];way["highway"~"^(${hwPattern})$"](${bboxStr});out geom qt;`;
+  const waterClause = WATER.buildOverpassWaterClause(b);
+  return `[out:json][timeout:25];(way["highway"~"^(${hwPattern})$"](${bboxStr});${waterClause});out geom qt;`;
 }
 
 /**
- * Один запрос Overpass: дороги и (если includeAreas) полигоны лесов и застройки.
+ * Один запрос Overpass: дороги, водные преграды и (если includeAreas) полигоны лесов и застройки.
  * Отдельные здания не запрашиваются.
  */
 export function buildOverpassBattleQuery(request, includeAreas = false) {
   if (!includeAreas) return buildOverpassRoadQuery(request);
-  const roads = buildOverpassRoadQuery(request).replace("[out:json][timeout:25];", "").replace("out geom qt;", "");
+  const raw = buildOverpassRoadQuery(request)
+    .replace("[out:json][timeout:25];", "")
+    .replace("out geom qt;", "")
+    .replace(/^\(/, "")
+    .replace(/\);$/, "");
   const b = normalizeBbox(request.bbox);
-  return "[out:json][timeout:25];(" + roads + AREAS.buildOverpassAreasClause(b) + ");out geom qt;";
+  return "[out:json][timeout:25];(" + raw + AREAS.buildOverpassAreasClause(b) + ");out geom qt;";
 }
 
 export function stripOsmRoadPayloadTags(payload, allowedTags = DEFAULT_ROAD_TAGS) {
@@ -696,6 +755,8 @@ export function serializeBattleTerrainRequest(loaded) {
     areasHash: areasContentHash(loaded),
     soilHash: soilContentHash(loaded),
     surfacesHash: surfacesContentHash(loaded),
+    waterHash: waterContentHash(loaded),
+    waterSource: loaded.water?.source || "empty_water",
     areas: {
       simplifyM: req.areas?.simplifyM ?? AREAS.AREAS_SIMPLIFY_M,
       landCover: { provider: AREAS.LANDCOVER_PROVIDER_ID, version: AREAS.LANDCOVER_PROVIDER_VERSION },
@@ -783,14 +844,23 @@ export async function restoreBattleTerrain(requestObj, opts = {}) {
     if (soilHash !== saved.soilHash || soilSourceChanged) mismatch.soil = true;
   }
   if (typeof saved.surfacesHash === "string" && surfacesContentHash(loaded) !== saved.surfacesHash) mismatch.surfaces = true;
-  const changed = Boolean(mismatch.relief || mismatch.roads || mismatch.areas || mismatch.soil || mismatch.surfaces);
+  if (typeof saved.waterHash === "string") {
+    const waterHash = waterContentHash(loaded);
+    const savedWaterSrc = saved.waterSource ?? saved.sources?.water;
+    const emptyOnlineWaterHash = contentHash(["online_water"]);
+    const savedHadWater = saved.waterHash !== emptyOnlineWaterHash && savedWaterSrc === "online_network";
+    const loadedHasWater = waterHash !== emptyOnlineWaterHash && loaded.water?.source === "online_network";
+    if (loaded.water?.source !== "online_network" && savedHadWater) fallback.water = true;
+    if (waterHash !== saved.waterHash && (savedHadWater || loadedHasWater)) mismatch.water = true;
+  }
+  const changed = Boolean(mismatch.relief || mismatch.roads || mismatch.areas || mismatch.soil || mismatch.surfaces || mismatch.water);
   const warningRu = changed ? BATTLE_TERRAIN_CHANGED_WARNING_RU : null;
   return {
     loaded,
     mismatch,
     fallback,
     warningRu,
-    fallbackLabelRu: fallback.relief || fallback.roads || fallback.areas || fallback.soil ? BATTLE_TERRAIN_FALLBACK_LABEL_RU : null,
+    fallbackLabelRu: fallback.relief || fallback.roads || fallback.areas || fallback.soil || fallback.water ? BATTLE_TERRAIN_FALLBACK_LABEL_RU : null,
   };
 }
 
@@ -857,6 +927,7 @@ export async function loadBattleTerrain(request, options = {}) {
     areaFetcher = customAreaFetcher,
     landCoverFetcher = customLandCoverFetcher,
     soilFetcher = customSoilFetcher,
+    waterFetcher = customWaterFetcher,
     areas: areasEnabled = true,
     overpassUrl = DEFAULT_OVERPASS_URL,
     throwOnByteCap = false,
@@ -1019,6 +1090,7 @@ export async function loadBattleTerrain(request, options = {}) {
       const surfaced = AREAS.applyRoadSurfaceTags(stripped);
       const converted = buildSandboxRoadSegments(surfaced.payload, normReq);
       const roadSegments = AREAS.refineRoadSegmentSurfaces(normalizeRoadSegmentsPrecision(converted), surfaced.index);
+      const roadBridgeCrossings = WATER.extractRoadBridgeCrossings(rawPayload, roadSegments);
       roadsResult = {
         source: "online_network",
         providerId: "osm",
@@ -1033,6 +1105,7 @@ export async function loadBattleTerrain(request, options = {}) {
         tilesKept: partialTiles ? partialTiles.kept : null,
         tilesTotal: partialTiles ? partialTiles.total : null,
         roadSegments,
+        bridgeCrossings: roadBridgeCrossings,
       };
     } catch (err) {
       if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED" || err instanceof RoadsTotalCapError)) throw err;
@@ -1187,7 +1260,116 @@ export async function loadBattleTerrain(request, options = {}) {
     }
   }
 
-  const transport = typeof demCropFetcher === "function"
+  // Слой водных преград: OSM (из общих тайлов дорог или отдельного waterFetcher) + растр покрова
+  const activeWaterFetcher = typeof waterFetcher === "function" ? waterFetcher : null;
+  const waterElevFn = reliefResult.grid
+    ? (pt) => sampleGridBilinear(reliefResult.grid, pt.lat, pt.lon)
+    : (pt) => localDemElevationAt({ lat: pt.lat, lon: pt.lon });
+  const waterSoilFn = (lat, lon) => {
+    if (soilResult.grid) {
+      const g = soilResult.grid;
+      const c = Math.max(0, Math.min(g.cols - 1, Math.floor(((lon - bbox.lonMin) / (bbox.lonMax - bbox.lonMin || 1)) * g.cols)));
+      const r = Math.max(0, Math.min(g.rows - 1, Math.floor(((bbox.latMax - lat) / (bbox.latMax - bbox.latMin || 1)) * g.rows)));
+      const code = g.values[r * g.cols + c];
+      const cls = AREAS.soilClassForWrb(code);
+      if (cls) return cls;
+    }
+    return AREAS.getSoilLiteAtLatLon(lat, lon)?.soilClass ?? null;
+  };
+
+  let waterResult;
+  if (offline) {
+    waterResult = {
+      source: "empty_water",
+      fallbackReason: "offline",
+      aborted: false,
+      bytesFetched: 0,
+      partial: false,
+      tilesKept: null,
+      tilesTotal: null,
+      segments: [],
+      crossings: [],
+      labelRu: WATER.WATER_LABELS_RU.offline,
+    };
+  } else {
+    try {
+      let waterPayload = overpassPayload;
+      let waterBytes = 0;
+      let waterOnline = roadsResult.source === "online_network";
+      if (typeof activeWaterFetcher === "function") {
+        const wf = await activeWaterFetcher(normReq, {
+          fetchImpl, signal, byteCap: roadsTotalCap, overpassUrl,
+          fetchWithByteCap: (url, init) => fetchWithByteCap(url, init, { fetchImpl, byteCap: roadsTotalCap, signal, layer: "water" }),
+        });
+        waterPayload = wf && typeof wf === "object" && "payload" in wf ? wf.payload : wf;
+        waterBytes = Number(wf?.bytesFetched) || 0;
+        waterOnline = true;
+      }
+      const osmWater = waterPayload
+        ? WATER.parseOsmWaterFeatures(waterPayload, normReq, { elevationAt: waterElevFn, soilAt: waterSoilFn })
+        : { segments: [], fords: [] };
+      const rasterWater = areasResult.coverGrid
+        ? WATER.waterGridToSegments(areasResult.coverGrid.values, areasResult.coverGrid.cols, areasResult.coverGrid.rows, bbox, {
+            elevationAt: waterElevFn, soilAt: waterSoilFn,
+          })
+        : [];
+      const allWaterSegs = [...osmWater.segments, ...rasterWater];
+      const staticCrossings = [];
+      const seenCross = new Set();
+      for (const c of [...(roadsResult.bridgeCrossings || []), ...osmWater.fords]) {
+        if (!c || seenCross.has(c.id)) continue;
+        seenCross.add(c.id);
+        staticCrossings.push(c);
+      }
+      if (waterOnline || rasterWater.length > 0) {
+        const isPartial = Boolean(roadsResult.partial && typeof activeWaterFetcher !== "function");
+        waterResult = {
+          source: "online_network",
+          fallbackReason: null,
+          aborted: false,
+          bytesFetched: waterBytes,
+          partial: isPartial,
+          tilesKept: typeof activeWaterFetcher === "function" ? null : roadsResult.tilesKept,
+          tilesTotal: typeof activeWaterFetcher === "function" ? null : roadsResult.tilesTotal,
+          segments: allWaterSegs,
+          crossings: staticCrossings,
+          labelRu: isPartial
+            ? WATER.WATER_LABELS_RU.partial(roadsResult.tilesKept, roadsResult.tilesTotal)
+            : (allWaterSegs.length > 0 ? WATER.WATER_LABELS_RU.loaded(allWaterSegs.length) : WATER.WATER_LABELS_RU.empty),
+        };
+      } else {
+        waterResult = {
+          source: "empty_water",
+          fallbackReason: roadsResult.fallbackReason || "network_error",
+          aborted: Boolean(roadsResult.aborted),
+          bytesFetched: 0,
+          partial: false,
+          tilesKept: null,
+          tilesTotal: null,
+          segments: [],
+          crossings: [],
+          labelRu: WATER.WATER_LABELS_RU.failed,
+        };
+      }
+    } catch (err) {
+      if (throwOnByteCap && (err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED")) throw err;
+      waterResult = {
+        source: "empty_water",
+        fallbackReason: reasonOf(err),
+        errorMessage: err?.message || String(err),
+        aborted: isAbortError(err, signal),
+        bytesFetched: 0,
+        partial: false,
+        tilesKept: null,
+        tilesTotal: null,
+        segments: [],
+        crossings: [],
+        labelRu: WATER.WATER_LABELS_RU.failed,
+      };
+    }
+  }
+
+    const transport = typeof demCropFetcher === "function"
     ? (demCropFetcher === fetchTerrariumDemCrop ? "terrarium" : "custom")
     : (typeof demEndpoint === "string" ? "endpoint" : "terrarium");
   let zoom = null;
@@ -1231,12 +1413,14 @@ export async function loadBattleTerrain(request, options = {}) {
     roads: roadsResult,
     areas: areasResult,
     soil: soilResult,
+    water: waterResult,
     labelsRu: {
       areas: areasResult.labelRu,
       soil: soilResult.labelRu,
       surfaces: roadsResult.source === "online_network"
         ? BATTLE_AREAS_LABELS_RU.surfaces.online(roadsResult.roadSegments.length)
         : BATTLE_AREAS_LABELS_RU.surfaces.empty,
+      water: waterResult.labelRu,
     },
   };
 }
@@ -1612,6 +1796,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
       areas: areasLoaded?.labelRu ?? BATTLE_AREAS_LABELS_RU.areas.offline,
       soil: loaded?.soil?.labelRu ?? BATTLE_AREAS_LABELS_RU.soil.local,
       surfaces: loaded?.labelsRu?.surfaces ?? BATTLE_AREAS_LABELS_RU.surfaces.empty,
+      water: loaded?.water?.labelRu ?? loaded?.labelsRu?.water ?? WATER.WATER_LABELS_RU.offline,
     },
     areasMethod: areasLoaded?.method ?? "none",
     zones: areaZones,
@@ -1647,5 +1832,18 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     });
     Object.defineProperty(env, "_zones", { value: internal, enumerable: false, writable: true });
   }
+  const waterSegments = Array.isArray(loaded?.water?.segments) ? loaded.water.segments : [];
+  const waterCrossings = Array.isArray(loaded?.water?.crossings) ? loaded.water.crossings : [];
+  env.waterSegments = waterSegments;
+  env.waterCrossings = waterCrossings;
+  env.water = {
+    source: loaded?.water?.source ?? "empty_water",
+    labelRu: loaded?.water?.labelRu ?? WATER.WATER_LABELS_RU.offline,
+    segments: waterSegments,
+    crossings: waterCrossings,
+  };
+  env.registerCrossing = (spec) => WATER.registerCrossing(env, spec);
+  env.removeCrossing = (id) => WATER.removeCrossing(env, id);
+  env.listCrossings = (opts) => WATER.listCrossings(env, opts);
   return env;
 }

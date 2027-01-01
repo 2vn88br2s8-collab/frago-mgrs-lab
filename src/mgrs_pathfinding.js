@@ -11,14 +11,14 @@ import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
 import {
-  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
-  DEFAULT_TURN_DURATION_MIN, planFastestRoute, normalizeRouteMode, formatRouteBreakdown,
-  computeRouteEta, getRoadGraph,
+  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
+  DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
+  computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
 } from "./fastest_route.js";
 export {
-  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
-  DEFAULT_TURN_DURATION_MIN, planFastestRoute, normalizeRouteMode, formatRouteBreakdown,
-  computeRouteEta, getRoadGraph,
+  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
+  DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
+  computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
 };
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
@@ -820,7 +820,9 @@ export function findPath(req = {}) {
   const hasExplicitMode = req.routeMode !== undefined || req.fastestRoute === true;
   const hasWetlands = (Array.isArray(req.wetlands) && req.wetlands.length > 0)
     || (Array.isArray(req.swamps) && req.swamps.length > 0);
-  if (hasExplicitMode || hasWetlands) {
+  const hasWater = (Array.isArray(req.waterSegments) && req.waterSegments.length > 0)
+    || (Array.isArray(req.water?.segments) && req.water.segments.length > 0);
+  if (hasExplicitMode || hasWetlands || hasWater) {
     return planFastestRoute(req);
   }
   const mover = moverInfo(req.profileId);

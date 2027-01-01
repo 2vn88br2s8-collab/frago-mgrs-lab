@@ -30,6 +30,7 @@ export const LANDCOVER_BUILTUP_CLASS = 1;
 export function isForestClass(c) { return c >= 13 && c <= 26; }
 export function isBuiltupClass(c) { return c === LANDCOVER_BUILTUP_CLASS; }
 export function isWetlandClass(c) { return c === 90 || (c >= 27 && c <= 30); }
+export function isWaterClass(c) { return c === 80 || c === 31 || c === 32 || c === 210; }
 
 export const AREA_FOREST_TAGS = Object.freeze({ landuse: ["forest"], natural: ["wood"] });
 export const AREA_BUILTUP_TAGS = Object.freeze({
