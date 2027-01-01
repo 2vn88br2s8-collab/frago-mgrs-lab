@@ -284,7 +284,9 @@ function buildFrame(item, options) {
   const detail = item.detail;
   const baseR = STYLE.glyphRadiusPx[detail] ?? STYLE.glyphRadiusPx.near;
   const scale = isNum(options.symbolScale) && options.symbolScale > 0 ? options.symbolScale : 1;
-  const glyphPx = clamp(baseR * scale, STYLE.minGlyphRadiusPx, STYLE.maxGlyphRadiusPx);
+  const minDiameter = STYLE.minGlyphDiameterPx?.[detail];
+  const minR = isNum(minDiameter) ? Math.max(STYLE.minGlyphRadiusPx, minDiameter / 2) : STYLE.minGlyphRadiusPx;
+  const glyphPx = Math.max(minR, clamp(baseR * scale, minR, STYLE.maxGlyphRadiusPx));
   const strokePx = clamp(STYLE.strokeWidthPx * (detail === "far" ? 0.8 : 1), STYLE.minStrokePx, STYLE.maxStrokePx);
   let halfSpanPx;
   if (item.spanPx !== null) {
@@ -304,9 +306,9 @@ function buildFrame(item, options) {
   };
 }
 
-function progressPrims(frame, progress, direction) {
+function progressPrims(frame, progress, direction, sign = {}) {
   const r = r2(frame.glyphPx * STYLE.progressRingScale);
-  const off = STYLE.progressRingOffset ?? [0, 0];
+  const off = sign.progressRingOffset ?? STYLE.progressRingOffset ?? [0, 0];
   const c = localToScreen(off[0] * frame.glyphPx, off[1] * frame.glyphPx, frame);
   const start = -Math.PI / 2;
   const sweep = Math.PI * 2 * clamp(progress, 0, 1);
@@ -342,25 +344,29 @@ function buildItemPrims(item, options) {
   const prims = [];
   const dash = st.line === "dashed" ? (st.dashPx ?? [6, 4]) : null;
   for (const prim of sign.primitives) {
-    const p = instantiate(prim, frame, { dash });
+    if (Array.isArray(prim.hideAt) && prim.hideAt.includes(item.detail)) continue;
+    if (prim.requiresAxis && !(isNum(item.spanPx) && item.spanPx > 0)) continue;
+    const statusDash = dash && (!Array.isArray(st.dashRoles) || st.dashRoles.includes(prim.role)) ? dash : null;
+    const p = instantiate(prim, frame, { dash: prim.dashPx ?? statusDash });
     prims.push(p);
   }
   if (st.mark && SIGN_DATA.statusMarks[st.mark]) {
     for (const prim of SIGN_DATA.statusMarks[st.mark]) prims.push(instantiate(prim, frame, { dash: null }));
   }
   if (item.progress !== null && st.progress) {
-    prims.push(...progressPrims(frame, item.progress, st.progressDirection ?? "forward"));
+    prims.push(...progressPrims(frame, item.progress, st.progressDirection ?? "forward", sign));
   }
   const labels = [];
   const showLabels = options.showLabels !== false && item.detail !== "far";
   if (item.queueSize > 0) {
-    const [ou, ov] = STYLE.queueBadgeOffset;
-    const c = localToScreen(ou * frame.glyphPx + frame.halfSpanPx * 0.0, ov * frame.glyphPx, frame);
+    // верхний правый угол знака в экранных координатах, независимо от направления оси
+    const [ox, oy] = STYLE.queueBadgeOffset;
+    const c = { x: r2(frame.cx + ox * frame.glyphPx), y: r2(frame.cy + oy * frame.glyphPx) };
     const text = String(item.queueSize);
     labels.push({ kind: "queue", text, x: c.x, y: c.y, r: r2(Math.max(6, 3.2 + text.length * 2.6)), fontPx: STYLE.badgeFontPx });
   }
   if (showLabels && item.progress !== null && st.progress) {
-    const [ou, ov] = STYLE.progressLabelOffset;
+    const [ou, ov] = sign.progressLabelOffset ?? STYLE.progressLabelOffset;
     const c = localToScreen(ou * frame.glyphPx, ov * frame.glyphPx, frame);
     labels.push({ kind: "progress", text: Math.round(item.progress * 100) + "%", x: c.x, y: c.y, fontPx: STYLE.labelFontPx });
   }

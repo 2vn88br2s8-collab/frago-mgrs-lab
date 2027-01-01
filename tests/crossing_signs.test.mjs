@@ -229,6 +229,58 @@ test("non-default UTM zone 33 and southern hemisphere keep positions", () => {
   assert.ok(Math.abs(s.items[0].center.x) > 100000);
 });
 
+test("mobile circle sizes, selective construction dashes, framing, ford banks and queue anchor", () => {
+  for (const type of ["assault_boats", "ferry", "pontoon_bridge", "mechanized_bridge", "western_bridge_layer", "bridge_repair"]) {
+    for (const status of ["building", "dismantling"]) {
+      const state = { engineering: { crossings: [crossing("m", type, { status, queue: ["a"] })] } };
+      for (const [ppm, minDiameter] of [[1, 24], [0.1, 16]]) {
+        for (const symbolScale of [1, 0.25]) {
+          const it = CV.buildCrossingOverlaySpec(state, { ...OPTS, pxPerMeter: ppm, symbolScale }).items[0];
+          const circle = it.prims.find((p) => p.role === "frame");
+          assert.ok(circle.r * 2 >= minDiameter, type + " circle at " + ppm);
+          assert.ok(circle.dash, type + " dashed outer circle");
+          for (const p of it.prims) {
+            if (p.role === "axis") assert.ok(p.dash, type + " dashed axis");
+            if (p.role === "glyph") {
+              assert.ok(!p.dash, type + " solid inner glyph");
+              const def = DATA.signs[it.sign].primitives.find((q) => q.role === "glyph");
+              const expected = DATA.signs[it.sign].primitives.filter((q) => q.role === "glyph")[it.prims.filter((q) => q.role === "glyph").indexOf(p)] ?? def;
+              const pt = p.pts[0];
+              assert.ok(Math.abs(Math.hypot(pt.x - it.center.x, pt.y - it.center.y) - Math.hypot(expected.pts[0][0], expected.pts[0][1]) * circle.r) < 0.05);
+            }
+          }
+          const badge = it.labels.find((l) => l.kind === "queue");
+          assert.ok(Math.abs(badge.x - (it.center.x + circle.r)) < 0.01);
+          assert.ok(Math.abs(badge.y - (it.center.y - circle.r)) < 0.01);
+          if (type === "bridge_repair") {
+            const frame = it.prims.filter((p) => p.role === "approach");
+            assert.equal(frame.length, 2);
+            for (const f of frame) {
+              assert.equal(f.pts.length, 4);
+              assert.ok(Math.abs(f.pts[1].x - f.pts[2].x) < 0.01, "framing runs along the north-south axis");
+              assert.ok(Math.abs(f.pts[0].x - it.center.x) > Math.abs(f.pts[1].x - it.center.x), "ends open outward");
+            }
+            assert.ok((frame[0].pts[1].x - it.center.x) * (frame[1].pts[1].x - it.center.x) < 0);
+          }
+        }
+      }
+    }
+  }
+  for (const type of ["ford", "ford_prep"]) {
+    const state = { engineering: { crossings: [crossing("f", type)] } };
+    const near = CV.buildCrossingOverlaySpec(state, OPTS).items[0];
+    const banks = near.prims.filter((p) => p.role === "bank");
+    assert.equal(banks.length, 2);
+    for (const b of banks) {
+      assert.ok(b.dash);
+      assert.ok(Math.abs(b.pts[0].y - b.pts[1].y) < 0.01, "bank runs across the north-south axis");
+    }
+    assert.equal(CV.buildCrossingOverlaySpec(state, { ...OPTS, pxPerMeter: 0.1 }).items[0].prims.filter((p) => p.role === "bank").length, 0);
+    const point = crossing("fp", type, { polyline: undefined, position: { eastingM: 500000, northingM: 5600000, zone: ZONE, hemisphere: "N" } });
+    assert.equal(CV.buildCrossingOverlaySpec({ engineering: { crossings: [point] } }, OPTS).items[0].prims.filter((p) => p.role === "bank").length, 0);
+  }
+});
+
 test("no area-bound constants, randomness or banned abbreviation in own files", () => {
   const files = ["../src/crossing_viz.js", "../data/crossing_signs.json", "./crossing_signs.test.mjs"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8"));
   const banned = "\u0411\u0420\u041e";

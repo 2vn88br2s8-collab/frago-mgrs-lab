@@ -31,9 +31,9 @@
     "minStrokePx": 1.2,
     "maxStrokePx": 3,
     "glyphRadiusPx": {
-      "near": 11,
-      "mid": 9,
-      "far": 7
+      "near": 12,
+      "mid": 10,
+      "far": 8
     },
     "minGlyphRadiusPx": 6,
     "maxGlyphRadiusPx": 16,
@@ -50,8 +50,8 @@
     "badgeFontPx": 8.5,
     "progressRingScale": 1.05,
     "queueBadgeOffset": [
-      2.6,
-      2.2
+      1,
+      -1
     ],
     "progressLabelOffset": [
       0,
@@ -60,7 +60,12 @@
     "progressRingOffset": [
       0,
       -2.9
-    ]
+    ],
+    "minGlyphDiameterPx": {
+      "near": 24,
+      "mid": 20,
+      "far": 16
+    }
   },
   "sides": {
     "zsu": [
@@ -93,7 +98,11 @@
       ],
       "progress": "build",
       "progressDirection": "forward",
-      "opacity": 1
+      "opacity": 1,
+      "dashRoles": [
+        "frame",
+        "axis"
+      ]
     },
     "operational": {
       "line": "solid",
@@ -120,7 +129,11 @@
       ],
       "progress": "dismantle",
       "progressDirection": "reverse",
-      "opacity": 0.9
+      "opacity": 0.9,
+      "dashRoles": [
+        "frame",
+        "axis"
+      ]
     },
     "dismantled": {
       "hidden": true
@@ -257,6 +270,52 @@
               0.5
             ]
           ]
+        },
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "bank",
+          "pts": [
+            [
+              -0.82,
+              -1.7
+            ],
+            [
+              -0.82,
+              1.7
+            ]
+          ],
+          "dashPx": [
+            6,
+            3
+          ],
+          "hideAt": [
+            "far"
+          ],
+          "requiresAxis": true
+        },
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "bank",
+          "pts": [
+            [
+              0.82,
+              -1.7
+            ],
+            [
+              0.82,
+              1.7
+            ]
+          ],
+          "dashPx": [
+            6,
+            3
+          ],
+          "hideAt": [
+            "far"
+          ],
+          "requiresAxis": true
         }
       ]
     },
@@ -570,6 +629,52 @@
       "layout": "point",
       "primitives": [
         {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "approach",
+          "pts": [
+            [
+              -2.35,
+              -1.95
+            ],
+            [
+              -1.95,
+              -1.4
+            ],
+            [
+              1.95,
+              -1.4
+            ],
+            [
+              2.35,
+              -1.95
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "approach",
+          "pts": [
+            [
+              -2.35,
+              1.95
+            ],
+            [
+              -1.95,
+              1.4
+            ],
+            [
+              1.95,
+              1.4
+            ],
+            [
+              2.35,
+              1.95
+            ]
+          ]
+        },
+        {
           "k": "circle",
           "space": "glyph",
           "role": "frame",
@@ -626,6 +731,14 @@
             ]
           ]
         }
+      ],
+      "progressRingOffset": [
+        0,
+        -3.15
+      ],
+      "progressLabelOffset": [
+        0,
+        -4.85
       ]
     },
     "pontoon_bridge": {
