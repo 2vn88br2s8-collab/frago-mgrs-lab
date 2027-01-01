@@ -114,7 +114,7 @@ try {
         "const unit = app.state.units.find((u) => u.id === 'zsu_1sq');" +
         "const schemaBefore = JSON.stringify(RADIAL_SCHEMA);" +
         "const host = document.getElementById('radialMenuHost');" +
-        "const snap = () => ({ html: host.querySelector('svg')?.outerHTML || '', items: [...host.querySelectorAll('.radial-sector.outer')].map((g) => g.getAttribute('data-radial-id')), left: host.style.left, top: host.style.top });" +
+        "const snap = () => ({ html: host.querySelector('svg')?.outerHTML || '', items: [...host.querySelectorAll('.radial-sector.outer')].map((g) => g.getAttribute('data-radial-id')), left: host.style.left, top: host.style.top, crossing: [...host.querySelectorAll('.radial-sector.outer')].filter((g) => g.getAttribute('data-radial-id') === 'def_crossing').map((g) => ({ disabled: g.getAttribute('aria-disabled') === 'true', reason: g.getAttribute('title') || '' }))[0] || null });" +
         "const def = createRadialMenu({});" +
         "const same = createRadialMenu({ getItems: (u, group) => group.items });" +
         "const fallback = createRadialMenu({ getItems: () => undefined });" +
@@ -133,7 +133,14 @@ try {
         assert.deepEqual(g.a.items, g.expected, g.id + ": пункты по умолчанию");
         assert.deepEqual(g.b, g.a, g.id + ": те же пункты через getItems");
         assert.deepEqual(g.c, g.a, g.id + ": возврат к схеме по умолчанию");
-        assert.deepEqual(g.d.items, g.expected, g.id + ": обычный отряд в игре");
+        // requirement change 2027-01-01: «Переправа» visible, disabled for non-engineers
+        if (g.id === "defense") {
+          assert.deepEqual(g.d.items, [...g.expected, "def_crossing"], g.id + ": обычный отряд в игре");
+          assert(g.d.crossing && g.d.crossing.disabled, "def_crossing недоступен обычному отряду");
+          assert(typeof g.d.crossing.reason === "string" && g.d.crossing.reason.trim().length > 0 && /[А-Яа-яЁё]/.test(g.d.crossing.reason), "def_crossing: есть причина недоступности на русском");
+        } else {
+          assert.deepEqual(g.d.items, g.expected, g.id + ": обычный отряд в игре");
+        }
         assert.equal(g.d.left, g.a.left);
         assert.equal(g.d.top, g.a.top);
         const paths = (html) => [...html.matchAll(/<path class="sector-bg" d="([^"]+)"/g)].map((m) => m[1]);

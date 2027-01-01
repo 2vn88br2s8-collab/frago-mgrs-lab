@@ -255,7 +255,8 @@ test("destroy снимает панель и вызывает onOverlayToggle(fa
 test("cache-busting ?v=20270101-r17 на всех 5 ресурсах index.html", () => {
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
   for (const a of ["ui/tactical_tablet.css", "ui/menu.css", "ui/radial_menu.css", "./ui/mgrs_app.js", "ui/mgrs_coa_istar_ui.css"]) {
-    assert.ok(html.includes('"' + a + '?v=20270101-r17"'), "нет cache-busting для " + a);
+    // release bump r18
+    assert.ok(html.includes('"' + a + '?v=20270101-r18"'), "нет cache-busting для " + a);
   }
 });
 
