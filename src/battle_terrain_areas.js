@@ -9,6 +9,10 @@
 
 import { latLonToUtm, utmToLatLon, mgrsToUtm, describePosition } from "./mgrs.js";
 import { getSoilLiteAtLatLon, SOIL_DATA } from "./theater_soil_map.js";
+import {
+  localTerrainDatasetsForBbox, localAreaZonesForBbox as localAreaZonesFromData,
+  defaultLocalTerrainDataset,
+} from "./local_terrain_data.js";
 
 export const LANDCOVER_PROVIDER_ID = "landcover_raster_10m";
 export const LANDCOVER_PROVIDER_VERSION = "ghlc10m-2020-v1";
@@ -39,8 +43,8 @@ export const AREA_BUILTUP_TAGS = Object.freeze({
 });
 export const AREA_WETLAND_TAGS = Object.freeze({ natural: ["wetland"] });
 
-// Протяжённость нарисованных вручную зон Гостомеля (по их координатам).
-export const HOSTOMEL_ZONES_EXTENT = Object.freeze({ latMin: 50.5299, latMax: 50.6228, lonMin: 30.1725, lonMax: 30.3394 });
+// Протяжённость зон встроенного локального набора (из data/local_terrain/*.json). Имя экспорта сохранено для совместимости.
+export const HOSTOMEL_ZONES_EXTENT = Object.freeze({ ...(defaultLocalTerrainDataset()?.extent ?? {}) });
 
 export const BATTLE_AREAS_LABELS_RU = Object.freeze({
   areas: Object.freeze({
@@ -532,16 +536,27 @@ export function coverGridToZones(values, cols, rows, bbox) {
   return zones;
 }
 
-// ------------------------------------------------------------------ Гостомель
+// ------------------------------------------------------------------ локальные наборы данных
 
-export function bboxOverlapsHostomel(b) {
-  const h = HOSTOMEL_ZONES_EXTENT;
-  return Boolean(b) && b.latMin <= h.latMax && b.latMax >= h.latMin && b.lonMin <= h.lonMax && b.lonMax >= h.lonMin;
+/** Пересекает ли bbox extent хотя бы одного локального набора данных (выбор по bbox, не по названию места). */
+export function bboxOverlapsLocalTerrain(b) {
+  return localTerrainDatasetsForBbox(b).length > 0;
 }
 
+/** Локальные зоны леса/застройки всех наборов, пересекающих bbox. */
+export function localAreaZonesForBbox(b) {
+  return localAreaZonesFromData(b);
+}
+
+/** Совместимость: прежнее имя, теперь проверка пересечения с любым локальным набором. */
+export function bboxOverlapsHostomel(b) {
+  return bboxOverlapsLocalTerrain(b);
+}
+
+/** Совместимость: зоны леса/застройки переданного списка зон встроенного набора. */
 export function hostomelLocalAreaZones(zones) {
   return (zones ?? []).filter((z) => z.kind === "forest" || z.kind === "treeline" || z.kind === "building")
-    .map((z) => ({ ...z, polygon: z.polygon.map((p) => ({ ...p })), source: "local_hostomel" }));
+    .map((z) => ({ ...z, polygon: z.polygon.map((p) => ({ ...p })), source: "local_" + (defaultLocalTerrainDataset()?.id ?? "local") }));
 }
 
 // ------------------------------------------------------------------ покрытия дорог

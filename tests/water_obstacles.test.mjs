@@ -266,7 +266,7 @@ await test("5. registerCrossing открывает маршрут, throughput д
   const before = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "fastest",
     roadSegments: roadSegs,
     terrainEnv: env,
@@ -288,7 +288,7 @@ await test("5. registerCrossing открывает маршрут, throughput д
   const rFast = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "fastest",
     roadSegments: roadSegs,
     terrainEnv: env,
@@ -312,7 +312,7 @@ await test("5. registerCrossing открывает маршрут, throughput д
   const rSlow = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "fastest",
     roadSegments: roadSegs,
     terrainEnv: env,
@@ -329,12 +329,24 @@ await test("5. registerCrossing открывает маршрут, throughput д
   const after = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "fastest",
     roadSegments: roadSegs,
     terrainEnv: env,
   });
   assert.equal(after.found, false, "после removeCrossing маршрут снова должен быть заблокирован");
+
+  // requirement change 2027-01-01: universal sandbox per user — плавающая БМП-2 без переправы идёт вплавь.
+  const bmpSwim5 = FR.planFastestRoute({
+    start: pt(100, 300),
+    goal: pt(900, 300),
+    profileId: "bmp2",
+    routeMode: "fastest",
+    roadSegments: roadSegs,
+    terrainEnv: env,
+  });
+  assert.equal(bmpSwim5.found, true, "БМП-2 без переправы переплывает реку");
+  assert.ok(bmpSwim5.usedCrossings.some((c) => c.type === "swim"), "БМП-2: переправа вплавь");
 });
 
 
@@ -375,7 +387,7 @@ await test("7. Вода не пересекается в cross_country и в п�
   const ccBlocked = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "cross_country",
     waterSegments: [river],
   });
@@ -393,7 +405,7 @@ await test("7. Вода не пересекается в cross_country и в п�
   const ccViaBridge = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "cross_country",
     waterSegments: [river],
     waterCrossings: [bridge],
@@ -405,13 +417,24 @@ await test("7. Вода не пересекается в cross_country и в п�
   const straightRes = FR.planFastestRoute({
     start: pt(100, 300),
     goal: pt(900, 300),
-    profileId: "bmp2",
+    profileId: "t72b",
     routeMode: "manual",
     straightLegs: true,
     waterSegments: [river],
   });
   assert.equal(straightRes.found, false);
   assert.equal(straightRes.blockedByWater, true);
+
+  // requirement change 2027-01-01: universal sandbox per user — БМП-2 в cross_country переплывает глубокую реку.
+  const bmpCc = FR.planFastestRoute({
+    start: pt(100, 300),
+    goal: pt(900, 300),
+    profileId: "bmp2",
+    routeMode: "cross_country",
+    waterSegments: [river],
+  });
+  assert.equal(bmpCc.found, true, "БМП-2 в cross_country переплывает реку");
+  assert.ok(bmpCc.usedCrossings.some((c) => c.type === "swim"), "БМП-2 cross_country: вплавь");
 });
 
 // ------------------------------------------------------------------ 8. Сериализация: waterHash без геометрии, восстановление и русские подписи

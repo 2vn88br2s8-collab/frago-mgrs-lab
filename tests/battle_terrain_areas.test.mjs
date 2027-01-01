@@ -126,7 +126,7 @@ await test("1. Преобразование и упрощение полигон
   assert.equal(built.assumption, "допущение");
   for (const z of zones) for (const p of z.polygon) {
     for (const k of ["eastingM", "northingM", "easting", "northing", "zone", "hemisphere", "mgrs", "lat", "lon"]) assert.ok(k in p, k);
-    assert.equal(p.zone, 36);
+    assert.equal(p.zone, 37); // requirement change 2027-01-01: universal sandbox per user — зона считается по координатам (lon 37.3 → зона 37)
   }
   // упрощение: лишние точки на прямой удаляются
   const frame = { toXY: (p) => ({ x: p.lon * 74000, y: p.lat * 111000 }) };

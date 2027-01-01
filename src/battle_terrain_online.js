@@ -7,7 +7,10 @@
 // Для повтора сохраняются только параметры запроса и контрольные суммы.
 // При отказе/офлайне/превышении лимита байт — откат по каждому слою отдельно (локальный terrain_dem / пустые дороги).
 
-import { elevationAt as localDemElevationAt, HOSTOMEL_TERRAIN_ZONES } from "./terrain_dem.js";
+import {
+  elevationAt as localDemElevationAt, createAoGridFrame,
+} from "./terrain_dem.js";
+import { localTerrainDatasetsForBbox } from "./local_terrain_data.js";
 import { buildSandboxRoadSegments } from "./sandbox_road_segments.js";
 import { latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
 import { clearLosCache } from "./physical_los.js";
@@ -15,7 +18,6 @@ import { setBattleElevationFrame } from "./pathfinding_relief_grid.js";
 import * as AREAS from "./battle_terrain_areas.js";
 import * as WATER from "./battle_terrain_water.js";
 // Сетка, в которой terrain_dem (toAoGrid) сравнивает точки с полигонами зон.
-const TERRAIN_DEM_GRID_ZONE = 36;
 import {
   TERRARIUM_PROVIDER_ID,
   chooseTerrariumZoom,
@@ -1129,7 +1131,8 @@ export async function loadBattleTerrain(request, options = {}) {
   // Основной источник — растр земного покрова; запасной — полигоны Overpass; откат — пустой слой
   // (+ локальные зоны Гостомеля, если район боя их пересекает).
   const simplifyM = Number(normReq.areas?.simplifyM) > 0 ? Number(normReq.areas.simplifyM) : AREAS.AREAS_SIMPLIFY_M;
-  const localHostomel = AREAS.bboxOverlapsHostomel(bbox);
+  // Локальные наборы данных выбираются по пересечению bbox района боя с их extent.
+  const localHostomel = localTerrainDatasetsForBbox(bbox).length > 0;
   const reasonOf = (err) => ((err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"));
   let areasResult;
   if (!areasEnabled) {
@@ -1266,7 +1269,9 @@ export async function loadBattleTerrain(request, options = {}) {
   const activeWaterFetcher = typeof waterFetcher === "function" ? waterFetcher : null;
   const waterElevFn = reliefResult.grid
     ? (pt) => sampleGridBilinear(reliefResult.grid, pt.lat, pt.lon)
-    : (pt) => localDemElevationAt({ lat: pt.lat, lon: pt.lon });
+    : (localTerrainDatasetsForBbox(bbox).length > 0
+      ? (pt) => localDemElevationAt({ lat: pt.lat, lon: pt.lon })
+      : () => NaN);
   const waterSoilFn = (lat, lon) => {
     if (soilResult.grid) {
       const g = soilResult.grid;
@@ -1464,14 +1469,23 @@ function resolveLatLonFromPoint(p, defaultZone, defaultHemisphere) {
  * и maneuver_modes.js (roadSegments).
  */
 export function createBattleTerrainEnv(loaded, options = {}) {
-  const bbox = loaded?.bbox ? normalizeBbox(loaded.bbox) : { latMin: 50.5, latMax: 50.7, lonMin: 30.1, lonMax: 30.3 };
+  // Без bbox район боя не определён: явная ошибка, никакого места по умолчанию.
+  const rawBbox = loaded?.bbox ?? loaded?.relief?.grid?.bbox ?? options.bbox ?? null;
+  if (!rawBbox) {
+    throw new TypeError("createBattleTerrainEnv: требуется bbox района боя (loaded.bbox или options.bbox)");
+  }
+  const bbox = normalizeBbox(rawBbox);
+  const aoGridFrame = createAoGridFrame(bbox);
   const centerUtm = latLonToUtm((bbox.latMin + bbox.latMax) / 2, (bbox.lonMin + bbox.lonMax) / 2);
   const defaultZone = options.zone ?? centerUtm.zone;
   const defaultHemisphere = options.hemisphere ?? centerUtm.hemisphere;
   const grid = loaded?.relief?.grid ?? null;
+  // Локальная офлайн-модель рельефа применима только там, где есть локальный набор данных;
+  // вне его extent без загруженного рельефа высота неизвестна (NaN), а не рельеф другого места.
+  const localReliefApplies = localTerrainDatasetsForBbox(bbox).length > 0;
   const fallbackElevationAt = typeof options.fallbackElevationAt === "function"
     ? options.fallbackElevationAt
-    : localDemElevationAt;
+    : (localReliefApplies ? localDemElevationAt : () => NaN);
   const roadSegments = normalizeRoadSegmentsPrecision(loaded?.roads?.roadSegments || []);
 
   let demCacheId = nextBattleDemCacheId++;
@@ -1559,7 +1573,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   const areasLoaded = loaded?.areas ?? null;
   const useLocal = Boolean(areasLoaded?.localHostomel) && options.localHostomelZones !== false;
   const onlineZones = Array.isArray(areasLoaded?.zones) ? areasLoaded.zones : [];
-  const areaZones = [...(useLocal ? AREAS.hostomelLocalAreaZones(HOSTOMEL_TERRAIN_ZONES) : []), ...onlineZones].map((z) => ({ ...z }));
+  const areaZones = [...(useLocal ? AREAS.localAreaZonesForBbox(bbox) : []), ...onlineZones].map((z) => ({ ...z }));
   const forests = areaZones.filter((z) => z.kind === "forest" || z.kind === "treeline");
   const buildings = areaZones.filter((z) => z.kind === "building");
   const wetlands = areaZones.filter((z) => z.kind === "wetland" || z.kind === "swamp");
@@ -1776,11 +1790,11 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     return g ? g.surface : null;
   }
 
-  // Полигоны для terrain_dem (coverAt, LOS по env.obstacles) в его сетке UTM зоны 36.
+  // Полигоны для terrain_dem (coverAt, LOS по env.obstacles) в сетке AO боя (зона/полушарие по центру bbox).
   const toDemGridPolygon = (poly) => (Array.isArray(poly) ? poly.map((q) => {
-    if (typeof q.lat === "number" && typeof q.lon === "number" && q.zone !== TERRAIN_DEM_GRID_ZONE) {
-      const g = latLonToUtm(q.lat, q.lon, { zone: TERRAIN_DEM_GRID_ZONE });
-      return { ...q, eastingM: g.eastingM, northingM: g.northingM, easting: g.eastingM, northing: g.northingM, zone: TERRAIN_DEM_GRID_ZONE };
+    if (typeof q.lat === "number" && typeof q.lon === "number" && q.zone !== aoGridFrame.zone) {
+      const g = latLonToUtm(q.lat, q.lon, { zone: aoGridFrame.zone });
+      return { ...q, eastingM: g.eastingM, northingM: g.northingM, easting: g.eastingM, northing: g.northingM, zone: aoGridFrame.zone, hemisphere: aoGridFrame.hemisphere };
     }
     return q;
   }) : poly);
@@ -1794,6 +1808,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
     resolutionM: loaded?.resolutionM ?? null,
     utmZone: defaultZone,
     utmHemisphere: defaultHemisphere,
+    aoGridFrame,
     sources: {
       relief: loaded?.relief?.source ?? "local_terrain_dem",
       roads: loaded?.roads?.source ?? "empty_roads",
@@ -1832,11 +1847,10 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   }
   if (areaZones.length) {
     const internal = areaZones.map((z) => {
-      // terrain_dem.coverAt/toAoGrid работают в сетке UTM зоны 36, поэтому внутренние полигоны
-      // переводятся в эту сетку по lat/lon (для зон вне 36 собственные eastingM/northingM отличаются).
+      // Внутренние полигоны terrain_dem.coverAt — в сетке AO боя (env.aoGridFrame), перевод по lat/lon.
       const poly = z.polygon ? z.polygon.map((q) => {
         if (typeof q.lat === "number" && typeof q.lon === "number") {
-          const g = latLonToUtm(q.lat, q.lon, { zone: TERRAIN_DEM_GRID_ZONE });
+          const g = latLonToUtm(q.lat, q.lon, { zone: aoGridFrame.zone });
           return { e: g.eastingM, n: g.northingM };
         }
         return { e: q.eastingM ?? q.easting, n: q.northingM ?? q.northing };

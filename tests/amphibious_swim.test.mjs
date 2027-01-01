@@ -45,12 +45,18 @@ function road(ptsXY, extra = {}) {
     surface: "asphalt", widthM: 7, highway: "secondary", ...extra,
   };
 }
-// Дальний северный мост в y=3000: объезд длинный, поэтому плавание для БМП-2 быстрее
 const bridgeRoads = [
   road([[100, 300], [100, 1500], [460, 1500]]),
   road([[460, 1500], [540, 1500]], { bridge: true, capacityT: 60 }),
   road([[540, 1500], [900, 1500], [900, 300]]),
 ];
+// Мост без дорог в y=2600: подъезд к нему только по полю, поэтому для БМП-2 плавание законно быстрее
+// объезда даже с подготовкой в несколько минут; Т-72Б плавать не может и идёт к мосту.
+const farBridge = {
+  id: "br_far", type: "bridge",
+  polyline: [pt(460, 2600), pt(540, 2600)].map((p) => ({ lat: p.lat, lon: p.lon })),
+  allowedClasses: ["foot", "wheeled", "tracked"], capacityT: 60, labelRu: "мост",
+};
 const base = { start: pt(100, 300), goal: pt(900, 300), routeMode: "fastest" };
 
 await test("1. Данные плавания: признаки профилей, скорости БМП-2/БТР-80, источники или «допущение»", async () => {
@@ -75,7 +81,7 @@ await test("1. Данные плавания: признаки профилей,
 });
 
 await test("2. БМП-2 переплывает глубокую реку, Т-72Б идёт в объезд через мост", async () => {
-  const bmp = FR.planFastestRoute({ ...base, profileId: "bmp2", roadSegments: bridgeRoads, waterSegments: [river("r_swim")] });
+  const bmp = FR.planFastestRoute({ ...base, profileId: "bmp2", waterCrossings: [farBridge], waterSegments: [river("r_swim")] });
   assert.equal(bmp.found, true);
   assert.ok(bmp.usedCrossings.some((c) => c.type === "swim"), "БМП-2 должна плыть: " + JSON.stringify(bmp.usedCrossings));
   assert.ok(!bmp.usedCrossings.some((c) => c.type === "bridge"));
@@ -84,7 +90,7 @@ await test("2. БМП-2 переплывает глубокую реку, Т-72�
   assert.ok(seg, "сегмент плавания");
   assert.equal(seg.crossing.labelRu, "вплавь");
 
-  const tank = FR.planFastestRoute({ ...base, profileId: "t72b", roadSegments: bridgeRoads, waterSegments: [river("r_swim")] });
+  const tank = FR.planFastestRoute({ ...base, profileId: "t72b", waterCrossings: [farBridge], waterSegments: [river("r_swim")] });
   assert.equal(tank.found, true);
   assert.ok(tank.usedCrossings.some((c) => c.type === "bridge"), "Т-72Б должна идти через мост");
   assert.ok(!tank.usedCrossings.some((c) => c.type === "swim"));

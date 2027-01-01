@@ -8,6 +8,7 @@ import {
   latLonToMgrs, mgrsToLatLon, utmToMgrs, NATO_MILS_PER_CIRCLE,
 } from "./mgrs.js";
 import { postureSilhouette } from "./physics_model.js";
+import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
 
@@ -1244,15 +1245,8 @@ export function evaluateSlopePassability(profileId, spec = {}) {
 
 // ---------------------------------------------------------------- опорные точки Гостомеля (AO, 36UUB)
 
-const REFERENCE_RAW = [
-  { id: "antonov_rwy15_threshold", nameRu: "Аэропорт Антонов, порог ВПП 15", lat: 50.617698669433594, lon: 30.181299209594727, elevationM: 156, aoRu: "Аэропорт Антонов (Гостомель), северо-западный порог ВПП 15/33", source: "OurAirports runways.csv UKKM" },
-  { id: "antonov_rwy33_threshold", nameRu: "Аэропорт Антонов, порог ВПП 33", lat: 50.589298248291016, lon: 30.202600479125977, elevationM: 154, aoRu: "Аэропорт Антонов (Гостомель), юго-восточный порог ВПП 15/33", source: "OurAirports runways.csv UKKM" },
-  { id: "antonov_airport_ref", nameRu: "Аэропорт Антонов, контрольная точка аэродрома", lat: 50.6035, lon: 30.1919, elevationM: 156, aoRu: "Аэропорт Антонов (Гостомель), ARP", source: "Wikipedia / OurAirports UKKM" },
-  { id: "hostomel_center", nameRu: "Гостомель, центр посёлка", lat: 50.56917, lon: 30.26528, elevationM: 111, aoRu: "Посёлок Гостомель, центр", source: "Wikipedia Gostomel" },
-  { id: "irpin_bridge_hostomel", nameRu: "Мост через р. Ирпень у Гостомеля", lat: 50.55333, lon: 30.28444, elevationM: 107, aoRu: "Переправа через р. Ирпень (Мостище)", source: "Wikipedia Irpin Bridge, Hostomel" },
-  { id: "moshchun_forest_edge", nameRu: "Мощун, окраина у леса", lat: 50.603, lon: 30.313, elevationM: 114, aoRu: "Мощун, восточная часть AO у леса", source: "Wikipedia Moshchun" },
-  { id: "bucha_station_approach", nameRu: "Станция Буча, подход со стороны Гостомеля", lat: 50.54889, lon: 30.22139, elevationM: 134, aoRu: "Буча, железнодорожная станция, юго-западный подход", source: "Wikipedia Bucha railway station" },
-];
+// Опорные точки встроенного локального набора местности — данные (data/local_terrain/*.json), не логика.
+const REFERENCE_RAW = defaultLocalTerrainDataset()?.referencePoints ?? [];
 
 export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) => {
   const mgrs = latLonToMgrs(r.lat, r.lon, 1);
@@ -1273,7 +1267,7 @@ export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) 
 
 export function hostomelReferencePoint(id) {
   const p = HOSTOMEL_AO_REFERENCE_POINTS.find((q) => q.id === id);
-  if (!p) throw new RangeError("Unknown Hostomel reference point: " + id);
+  if (!p) throw new RangeError("Unknown local reference point: " + id);
   return p;
 }
 

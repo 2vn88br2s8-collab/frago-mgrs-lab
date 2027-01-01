@@ -9,7 +9,8 @@
 import {
   toUtm, describePosition, utmToLatLon, latLonToUtm, distanceMeters,
 } from "./mgrs.js";
-import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "./physical_los.js";
+import { computeLineOfSight } from "./physical_los.js";
+import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
 import { updateSoldiersWorldPositions, isSoldierAlive, worldPoint } from "./maneuver_modes.js";
 import { getFortificationCoverAt } from "./engineering.js";
 import { smokeTransmittanceAlong } from "./fow_istar.js";
@@ -18,8 +19,99 @@ import { parseOsmBuilding } from "./terrain_providers.js";
 export const TERRAIN_DEM_CONTRACT_VERSION = "1.0.0";
 
 const DEG = Math.PI / 180;
-const ZONE = 36;
-const HEMI = "N";
+// ------------------------------------------------------------------ локальные данные и сетка AO
+
+// Встроенный офлайн-набор локальных данных (data/local_terrain/*.json). Место задаётся только данными.
+const LOCAL_DATASET = defaultLocalTerrainDataset();
+
+/**
+ * Сетка AO боя: зона и полушарие UTM, выбранные по центру bbox района боя (или заданные явно).
+ *   createAoGridFrame(bbox)            — { latMin, latMax, lonMin, lonMax }
+ *   createAoGridFrame({ lat, lon })    — центр
+ *   createAoGridFrame({ zone, hemisphere })
+ * Возвращает { zone, hemisphere, centerLat, centerLon, toGrid(pos) -> {e, n}, toLatLon(grid) -> {lat, lon},
+ *              describe(e, n) -> точка с mgrs/lat/lon }.
+ */
+export function createAoGridFrame(bboxOrCenter) {
+  let zone = null;
+  let hemisphere = null;
+  let lat = null;
+  let lon = null;
+  const src = bboxOrCenter;
+  if (src && typeof src === "object") {
+    if (Number.isFinite(src.latMin) && Number.isFinite(src.latMax) && Number.isFinite(src.lonMin) && Number.isFinite(src.lonMax)) {
+      lat = (src.latMin + src.latMax) / 2;
+      lon = (src.lonMin + src.lonMax) / 2;
+    } else if (Number.isFinite(src.lat) && Number.isFinite(src.lon)) {
+      lat = src.lat;
+      lon = src.lon;
+    } else if (src.center && typeof src.center === "object") {
+      return createAoGridFrame(src.center);
+    } else if (src.bbox) {
+      return createAoGridFrame(src.bbox);
+    }
+    if (lat !== null) {
+      const u = latLonToUtm(lat, lon);
+      zone = u.zone;
+      hemisphere = u.hemisphere ?? (lat < 0 ? "S" : "N");
+    } else if (Number.isInteger(src.zone)) {
+      zone = src.zone;
+      hemisphere = src.hemisphere ?? "N";
+    }
+  }
+  if (!Number.isInteger(zone) || zone < 1 || zone > 60) {
+    throw new TypeError("createAoGridFrame: нужен bbox {latMin, latMax, lonMin, lonMax}, центр {lat, lon} или {zone, hemisphere}");
+  }
+  if (hemisphere !== "S") hemisphere = "N";
+  const frame = {
+    zone,
+    hemisphere,
+    centerLat: lat,
+    centerLon: lon,
+    toGrid(pos) { return toFrameGrid(pos, frame); },
+    toLatLon(g) {
+      const e = typeof g?.e === "number" ? g.e : (g?.eastingM ?? g?.easting ?? g?.x ?? g?.[0]);
+      const n = typeof g?.n === "number" ? g.n : (g?.northingM ?? g?.northing ?? g?.y ?? g?.[1]);
+      return utmToLatLon(g?.zone ?? zone, g?.hemisphere ?? hemisphere, e, n);
+    },
+    describe(e, n) { return framePoint(frame, e, n); },
+  };
+  return Object.freeze(frame);
+}
+
+function datasetFrame(ds) {
+  if (ds && ds.grid && Number.isInteger(ds.grid.zone)) return createAoGridFrame({ zone: ds.grid.zone, hemisphere: ds.grid.hemisphere });
+  if (ds && ds.extent) return createAoGridFrame(ds.extent);
+  return null;
+}
+
+// Сетка встроенного офлайн-набора: сетка по умолчанию для совместимого toAoGrid без активной сетки боя.
+const LOCAL_FRAME = datasetFrame(LOCAL_DATASET);
+let ACTIVE_FRAME = null;
+
+/** Задать сетку AO текущего боя (frame из createAoGridFrame, bbox или центр). null — сброс к сетке локального набора. */
+export function setActiveAoGridFrame(frameOrBbox) {
+  if (frameOrBbox === null || frameOrBbox === undefined) { ACTIVE_FRAME = null; return getActiveAoGridFrame(); }
+  ACTIVE_FRAME = typeof frameOrBbox.toGrid === "function" ? frameOrBbox : createAoGridFrame(frameOrBbox);
+  return ACTIVE_FRAME;
+}
+
+/** Активная сетка AO: заданная боем, иначе сетка встроенного локального набора, иначе null. */
+export function getActiveAoGridFrame() {
+  return ACTIVE_FRAME ?? LOCAL_FRAME;
+}
+
+function activeFrame() {
+  const f = ACTIVE_FRAME ?? LOCAL_FRAME;
+  if (!f) throw new Error("Сетка AO не определена: задайте район боя через setActiveAoGridFrame(bbox)");
+  return f;
+}
+
+/** Сетка окружения: env.aoGridFrame, иначе активная сетка. */
+export function aoGridFrameOf(env) {
+  if (env && env.aoGridFrame && typeof env.aoGridFrame.toGrid === "function") return env.aoGridFrame;
+  return activeFrame();
+}
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -27,8 +119,18 @@ const r3 = (v) => Math.round(v * 1000) / 1000;
 
 // ------------------------------------------------------------------ позиции
 
-/** Любая позиция -> { e, n } в сетке UTM зоны 36N (AO Гостомеля). */
-export function toAoGrid(pos) {
+/**
+ * Любая позиция -> { e, n } в сетке AO.
+ * frame (необязательный) — сетка из createAoGridFrame или env.aoGridFrame; без него — активная сетка боя.
+ * Сигнатура toAoGrid(pos) сохранена для существующих вызовов.
+ */
+export function toAoGrid(pos, frame = null) {
+  return toFrameGrid(pos, frame && typeof frame.toGrid === "function" ? frame : (frame ? createAoGridFrame(frame) : activeFrame()));
+}
+
+function toFrameGrid(pos, frame) {
+  const ZONE = frame.zone;
+  const HEMI = frame.hemisphere;
   if (pos && typeof pos === "object" && !Array.isArray(pos)) {
     if (typeof pos.eastingM === "number" && typeof pos.northingM === "number"
         && (pos.zone === undefined || pos.zone === ZONE)
@@ -46,7 +148,7 @@ export function toAoGrid(pos) {
     if (typeof pos.e === "number" && typeof pos.n === "number" && typeof pos.lat !== "number") return { e: pos.e, n: pos.n };
     if (pos.position && typeof pos.mgrs !== "string" && typeof pos.lat !== "number" && !pos.utm
         && typeof pos.eastingM !== "number" && typeof pos.easting !== "number") {
-      return toAoGrid(pos.position);
+      return toFrameGrid(pos.position, frame);
     }
   }
   let p = pos;
@@ -66,40 +168,34 @@ export function toAoGrid(pos) {
   return { e: re.eastingM, n: re.northingM };
 }
 
-function aoPoint(e, n) {
-  const d = describePosition({ zone: ZONE, hemisphere: HEMI, eastingM: e, northingM: n });
+function framePoint(frame, e, n) {
+  const d = describePosition({ zone: frame.zone, hemisphere: frame.hemisphere, eastingM: e, northingM: n });
   return {
-    eastingM: r2(e), northingM: r2(n), easting: r2(e), northing: r2(n), zone: ZONE, hemisphere: HEMI,
+    eastingM: r2(e), northingM: r2(n), easting: r2(e), northing: r2(n), zone: frame.zone, hemisphere: frame.hemisphere,
     mgrs: d.mgrs, lat: d.lat, lon: d.lon,
   };
 }
 
-const P = (e, n) => ({ eastingM: e, northingM: n, zone: ZONE, hemisphere: HEMI });
+function aoPoint(e, n, frame = null) {
+  return framePoint(frame ?? activeFrame(), e, n);
+}
 
 // ------------------------------------------------------------------ DEM
 
-const REF = Object.fromEntries(HOSTOMEL_AO_REFERENCE_POINTS.map((p) => [p.id, p]));
-
 /**
- * Опорные точки DEM: реальные опорные точки AO (их паспортные высоты) +
- * модельные точки возвышенностей вокруг аэродрома (165–182 м) и переходных участков.
+ * Опорные точки DEM встроенного локального набора: опорные высоты района + модельные точки.
+ * Данные: data/local_terrain/*.json (имя экспорта сохранено для совместимости).
  */
-export const HOSTOMEL_DEM_CONTROL_POINTS = Object.freeze([
-  ...HOSTOMEL_AO_REFERENCE_POINTS.map((p) => Object.freeze({
-    id: p.id, kind: "reference", eastingM: p.eastingM, northingM: p.northingM, elevationM: p.elevationM, mgrs: p.mgrs,
-  })),
-  ...[
-    { id: "ridge_west_of_airport", e: 297800, n: 5610500, z: 178 },
-    { id: "ridge_northwest", e: 299200, n: 5613200, z: 174 },
-    { id: "high_ground_north", e: 303800, n: 5613800, z: 170 },
-    { id: "ridge_southwest_bucha", e: 300600, n: 5602600, z: 168 },
-    { id: "upland_south", e: 305000, n: 5601500, z: 150 },
-    { id: "terrace_east_airport", e: 304200, n: 5608600, z: 140 },
-  ].map((p) => Object.freeze({
-    id: p.id, kind: "model", eastingM: p.e, northingM: p.n, elevationM: p.z,
-    mgrs: describePosition(P(p.e, p.n)).mgrs,
-  })),
-]);
+export const HOSTOMEL_DEM_CONTROL_POINTS = Object.freeze((LOCAL_DATASET?.controlPoints ?? []).map((p) => Object.freeze({ ...p })));
+
+/** JSON-сериализуемые дескрипторы препятствий и укрытий встроенного локального набора (UTM сетки набора + MGRS 1 м). */
+export const HOSTOMEL_TERRAIN_ZONES = Object.freeze((LOCAL_DATASET?.zones ?? []).map((z) => Object.freeze({
+  ...z,
+  ...(z.polygon ? { polygon: z.polygon.map((p) => Object.freeze({ ...p })) } : {}),
+  ...(z.points ? { points: z.points.map((p) => Object.freeze({ ...p })) } : {}),
+  ...(z.centerline ? { centerline: z.centerline.map((p) => Object.freeze({ ...p })) } : {}),
+})));
+
 
 // Модифицированный метод Шепарда (обратные расстояния, степень 3): точно проходит через
 // опорные точки, непрерывен и гладок всюду, без сеточных разрывов.
@@ -216,163 +312,6 @@ function distToPolygonEdge(p, poly) {
   return best;
 }
 
-function orientedRect(a, b, halfW, ext = 0) {
-  const L = Math.hypot(b.e - a.e, b.n - a.n) || 1;
-  const ux = (b.e - a.e) / L; const uy = (b.n - a.n) / L;
-  const nx = -uy * halfW; const ny = ux * halfW;
-  const a2 = { e: a.e - ux * ext, n: a.n - uy * ext };
-  const b2 = { e: b.e + ux * ext, n: b.n + uy * ext };
-  return [
-    { e: a2.e + nx, n: a2.n + ny }, { e: b2.e + nx, n: b2.n + ny },
-    { e: b2.e - nx, n: b2.n - ny }, { e: a2.e - nx, n: a2.n - ny },
-  ];
-}
-
-function box(e0, n0, e1, n1) {
-  return [{ e: e0, n: n0 }, { e: e1, n: n0 }, { e: e1, n: n1 }, { e: e0, n: n1 }];
-}
-
-function corridor(line, halfW) {
-  // полоса вокруг ломаной: левая сторона вперёд, правая назад
-  const left = []; const right = [];
-  for (let i = 0; i < line.length; i++) {
-    const a = line[Math.max(0, i - 1)]; const b = line[Math.min(line.length - 1, i + 1)];
-    const L = Math.hypot(b.e - a.e, b.n - a.n) || 1;
-    const nx = (-(b.n - a.n) / L) * halfW; const ny = ((b.e - a.e) / L) * halfW;
-    left.push({ e: line[i].e + nx, n: line[i].n + ny });
-    right.push({ e: line[i].e - nx, n: line[i].n - ny });
-  }
-  return left.concat(right.reverse());
-}
-
-const RWY15 = { e: REF.antonov_rwy15_threshold.eastingM, n: REF.antonov_rwy15_threshold.northingM };
-const RWY33 = { e: REF.antonov_rwy33_threshold.eastingM, n: REF.antonov_rwy33_threshold.northingM };
-const ARP = { e: REF.antonov_airport_ref.eastingM, n: REF.antonov_airport_ref.northingM };
-const HOST = { e: REF.hostomel_center.eastingM, n: REF.hostomel_center.northingM };
-const BRIDGE = { e: REF.irpin_bridge_hostomel.eastingM, n: REF.irpin_bridge_hostomel.northingM };
-const MOSH = { e: REF.moshchun_forest_edge.eastingM, n: REF.moshchun_forest_edge.northingM };
-const BUCHA = { e: REF.bucha_station_approach.eastingM, n: REF.bucha_station_approach.northingM };
-
-// Русло р. Ирпень: с севера (Мощун) на юг через мост у Гостомеля (Мостище).
-const IRPIN_CENTERLINE = [
-  { e: MOSH.e - 150, n: MOSH.n + 2200 },
-  { e: MOSH.e - 700, n: MOSH.n + 900 },
-  { e: BRIDGE.e + 260, n: BRIDGE.n + 1500 },
-  { e: BRIDGE.e + 40, n: BRIDGE.n + 600 },
-  { e: BRIDGE.e, n: BRIDGE.n },
-  { e: BRIDGE.e - 120, n: BRIDGE.n - 700 },
-  { e: BRIDGE.e - 40, n: BRIDGE.n - 1600 },
-  { e: BRIDGE.e + 200, n: BRIDGE.n - 2600 },
-];
-const IRPIN_HALF_WIDTH_M = 22;
-
-// Железная дорога Киев — Коростень через станцию Буча, насыпь.
-const RAILWAY_LINE = [
-  { e: BUCHA.e - 2600, n: BUCHA.n - 900 },
-  { e: BUCHA.e - 1200, n: BUCHA.n - 380 },
-  { e: BUCHA.e, n: BUCHA.n },
-  { e: BUCHA.e + 1300, n: BUCHA.n + 330 },
-  { e: BUCHA.e + 2700, n: BUCHA.n + 520 },
-  { e: BUCHA.e + 4200, n: BUCHA.n + 560 },
-];
-const LEVEL_CROSSING = { e: BUCHA.e + 1300, n: BUCHA.n + 330 };
-
-const FORD = { e: BRIDGE.e - 110, n: BRIDGE.n - 690 };
-
-function rectAlong(center, dirFrom, dirTo, halfLen, halfW) {
-  const L = Math.hypot(dirTo.e - dirFrom.e, dirTo.n - dirFrom.n) || 1;
-  const ux = (dirTo.e - dirFrom.e) / L; const uy = (dirTo.n - dirFrom.n) / L;
-  return orientedRect({ e: center.e - ux * halfLen, n: center.n - uy * halfLen }, { e: center.e + ux * halfLen, n: center.n + uy * halfLen }, halfW);
-}
-
-function buildZones() {
-  const zones = [];
-  const add = (z) => { zones.push(z); };
-
-  // --- здания
-  const rwyDir = { a: RWY33, b: RWY15 };
-  add({ id: "antonov_hangar_1", kind: "building", labelRu: "Ангар аэродрома Антонов №1", heightM: 18,
-    polygon: rectAlong({ e: ARP.e + 520, n: ARP.n - 120 }, rwyDir.a, rwyDir.b, 60, 35) });
-  add({ id: "antonov_hangar_2", kind: "building", labelRu: "Ангар аэродрома Антонов №2", heightM: 18,
-    polygon: rectAlong({ e: ARP.e + 640, n: ARP.n - 330 }, rwyDir.a, rwyDir.b, 55, 32) });
-  add({ id: "antonov_terminal", kind: "building", labelRu: "Служебно-техническое здание аэродрома", heightM: 9,
-    polygon: box(ARP.e + 380, ARP.n + 160, ARP.e + 470, ARP.n + 220) });
-  add({ id: "antonov_tower", kind: "building", labelRu: "КДП (вышка) аэродрома", heightM: 24,
-    polygon: box(ARP.e + 330, ARP.n + 250, ARP.e + 350, ARP.n + 270) });
-  add({ id: "gostomel_block_1", kind: "building", labelRu: "Гостомель, квартал застройки №1", heightM: 12,
-    polygon: box(HOST.e - 220, HOST.n - 60, HOST.e - 140, HOST.n + 40) });
-  add({ id: "gostomel_block_2", kind: "building", labelRu: "Гостомель, квартал застройки №2", heightM: 9,
-    polygon: box(HOST.e - 100, HOST.n + 80, HOST.e + 20, HOST.n + 130) });
-  add({ id: "gostomel_block_3", kind: "building", labelRu: "Гостомель, квартал застройки №3", heightM: 6,
-    polygon: box(HOST.e + 60, HOST.n - 180, HOST.e + 150, HOST.n - 120) });
-  add({ id: "bucha_block_1", kind: "building", labelRu: "Буча, застройка у станции", heightM: 9,
-    polygon: box(BUCHA.e - 260, BUCHA.n + 120, BUCHA.e - 120, BUCHA.n + 200) });
-
-  // --- леса и лесополосы
-  add({ id: "moshchun_forest", kind: "forest", labelRu: "Лес у Мощуна", heightM: 18, density: 1.0,
-    polygon: [{ e: MOSH.e + 150, n: MOSH.n - 300 }, { e: MOSH.e + 1500, n: MOSH.n - 500 }, { e: MOSH.e + 1900, n: MOSH.n + 900 },
-      { e: MOSH.e + 900, n: MOSH.n + 1500 }, { e: MOSH.e + 100, n: MOSH.n + 800 }] });
-  add({ id: "airport_perimeter_treeline_w", kind: "treeline", labelRu: "Лесополоса западной границы аэродрома", heightM: 14, density: 0.8,
-    polygon: orientedRect({ e: RWY15.e - 520, n: RWY15.n - 150 }, { e: RWY33.e - 520, n: RWY33.n - 150 }, 18, 200) });
-  add({ id: "gostomel_treeline", kind: "treeline", labelRu: "Лесополоса у Гостомеля", heightM: 12, density: 0.7,
-    polygon: orientedRect({ e: HOST.e - 600, n: HOST.n + 500 }, { e: HOST.e + 500, n: HOST.n + 650 }, 14) });
-  add({ id: "irpin_floodplain_brush", kind: "brush", labelRu: "Кустарник поймы р. Ирпень", heightM: 2.5,
-    polygon: corridor([{ e: BRIDGE.e + 90, n: BRIDGE.n + 560 }, { e: BRIDGE.e + 60, n: BRIDGE.n + 120 }], 45) });
-
-  // --- река, мост, брод
-  add({ id: "irpin_river", kind: "river", labelRu: "Русло р. Ирпень",
-    centerline: IRPIN_CENTERLINE, polygon: corridor(IRPIN_CENTERLINE, IRPIN_HALF_WIDTH_M) });
-  add({ id: "irpin_bridge_hostomel", kind: "bridge", labelRu: "Мост через р. Ирпень у Гостомеля", widthM: 12,
-    points: [{ e: BRIDGE.e - 70, n: BRIDGE.n - 4 }, { e: BRIDGE.e + 70, n: BRIDGE.n + 4 }],
-    polygon: box(BRIDGE.e - 75, BRIDGE.n - 9, BRIDGE.e + 75, BRIDGE.n + 9) });
-  add({ id: "irpin_ford_south", kind: "ford", labelRu: "Брод через р. Ирпень южнее моста", widthM: 10, depthM: 0.6,
-    points: [{ e: FORD.e - 60, n: FORD.n }, { e: FORD.e + 60, n: FORD.n }],
-    polygon: box(FORD.e - 65, FORD.n - 8, FORD.e + 65, FORD.n + 8) });
-
-  // --- железная дорога и переезд
-  add({ id: "railway_kyiv_korosten", kind: "railway", type: "embankment", labelRu: "Железная дорога Киев — Коростень (насыпь)",
-    points: RAILWAY_LINE, polygon: corridor(RAILWAY_LINE, 9) });
-  add({ id: "railway_level_crossing_bucha", kind: "level_crossing", labelRu: "Железнодорожный переезд восточнее ст. Буча", widthM: 12,
-    points: [{ e: LEVEL_CROSSING.e, n: LEVEL_CROSSING.n - 30 }, { e: LEVEL_CROSSING.e, n: LEVEL_CROSSING.n + 30 }],
-    polygon: box(LEVEL_CROSSING.e - 9, LEVEL_CROSSING.n - 32, LEVEL_CROSSING.e + 9, LEVEL_CROSSING.n + 32) });
-
-  // --- насыпи / обвалования и воронки
-  add({ id: "airport_berm_east", kind: "berm", labelRu: "Земляной вал восточной стоянки аэродрома", heightM: 2.5,
-    polygon: box(ARP.e + 760, ARP.n - 420, ARP.e + 775, ARP.n - 40) });
-  add({ id: "airport_berm_north", kind: "berm", labelRu: "Обвалование укрытия техники у порога ВПП 15", heightM: 3,
-    polygon: box(RWY15.e + 260, RWY15.n + 120, RWY15.e + 330, RWY15.n + 135) });
-  add({ id: "shell_crater_1", kind: "crater", labelRu: "Воронка от снаряда №1", radiusM: 6,
-    polygon: circlePoly({ e: ARP.e - 150, n: ARP.n - 700 }, 6) });
-  add({ id: "shell_crater_2", kind: "crater", labelRu: "Воронка от снаряда №2", radiusM: 5,
-    polygon: circlePoly({ e: HOST.e - 400, n: HOST.n + 200 }, 5) });
-
-  return zones;
-}
-
-function circlePoly(c, r, n = 12) {
-  const out = [];
-  for (let i = 0; i < n; i++) {
-    const a = (2 * Math.PI * i) / n;
-    out.push({ e: c.e + r * Math.cos(a), n: c.n + r * Math.sin(a) });
-  }
-  return out;
-}
-
-function serializeZone(z) {
-  const out = { id: z.id, kind: z.kind, labelRu: z.labelRu };
-  for (const k of ["type", "heightM", "density", "widthM", "depthM", "radiusM"]) if (z[k] !== undefined) out[k] = z[k];
-  if (z.polygon) out.polygon = z.polygon.map((p) => aoPoint(p.e, p.n));
-  if (z.points) out.points = z.points.map((p) => aoPoint(p.e, p.n));
-  if (z.centerline) out.centerline = z.centerline.map((p) => aoPoint(p.e, p.n));
-  return out;
-}
-
-const RAW_ZONES = buildZones();
-
-/** JSON-сериализуемые дескрипторы препятствий и укрытий AO Гостомеля (UTM 36N + MGRS 1 м). */
-export const HOSTOMEL_TERRAIN_ZONES = Object.freeze(RAW_ZONES.map((z) => Object.freeze(serializeZone(z))));
-
-function zonesByKind(kind) { return HOSTOMEL_TERRAIN_ZONES.filter((z) => z.kind === kind); }
 
 // ------------------------------------------------------------------ рельеф: поправки русла и насыпи
 
@@ -382,6 +321,31 @@ const RAIL_EMBANKMENT_HEIGHT_M = 3.0;
 const RAIL_EMBANKMENT_SIGMA_M = 11;
 const RUNWAY_HALF_WIDTH_M = 45;
 const RUNWAY_BLEND_M = 60;
+
+// Поправки рельефа встроенного локального набора (геометрия — из data/local_terrain/*.json).
+const LOCAL_FEATURES = LOCAL_DATASET?.elevationFeatures ?? {};
+const NO_POINT = { e: NaN, n: NaN };
+const RWY15 = LOCAL_FEATURES.runway?.a ?? NO_POINT;
+const RWY33 = LOCAL_FEATURES.runway?.b ?? NO_POINT;
+const HAS_RUNWAY = Boolean(LOCAL_FEATURES.runway?.a && LOCAL_FEATURES.runway?.b);
+const RIVER_CUT = LOCAL_FEATURES.riverCuts?.[0] ?? null;
+const RIVER_CUT_CENTERLINE = RIVER_CUT?.centerline ?? [];
+const RIVER_GAPS = RIVER_CUT?.gaps ?? [];
+const RAIL_EMBANKMENT = LOCAL_FEATURES.embankments?.[0] ?? null;
+const RAILWAY_LINE = RAIL_EMBANKMENT?.line ?? [];
+const RAIL_GAPS = RAIL_EMBANKMENT?.gaps ?? [];
+
+/** Доля поправки, остающаяся у разрывов (мост, переезд, станция): 0 внутри fullWithinM, 1 после rampM. */
+function gapKeep(e, n, gaps) {
+  let keep = 1;
+  for (let i = 0; i < gaps.length; i++) {
+    const g = gaps[i];
+    const d = Math.hypot(e - g.at.e, n - g.at.n);
+    const k = d < g.fullWithinM ? 0 : clamp((d - g.fullWithinM) / g.rampM, 0, 1);
+    if (i === 0) keep = k; else keep = Math.min(keep, k);
+  }
+  return keep;
+}
 
 const RWY_MAX_DIST = RUNWAY_HALF_WIDTH_M + RUNWAY_BLEND_M;
 const RWY_MAX_DIST_SQ = RWY_MAX_DIST * RWY_MAX_DIST;
@@ -414,11 +378,11 @@ function buildPolylineMask(packed, maxDistM, cellM = 100) {
   return { minE, minN, w, h, invCell, bits };
 }
 
-const IRPIN_MAX_DIST = RIVER_CUT_SIGMA_M * 4;
-const IRPIN_MAX_DIST_SQ = IRPIN_MAX_DIST * IRPIN_MAX_DIST;
-const IRPIN_INV_SIGMA_SQ = 1 / (RIVER_CUT_SIGMA_M * RIVER_CUT_SIGMA_M);
-const IRPIN_PACKED = packPolyline(IRPIN_CENTERLINE, IRPIN_MAX_DIST);
-const IRPIN_MASK = buildPolylineMask(IRPIN_PACKED, IRPIN_MAX_DIST, 100);
+const RIVER_CUT_MAX_DIST = RIVER_CUT_SIGMA_M * 4;
+const RIVER_CUT_MAX_DIST_SQ = RIVER_CUT_MAX_DIST * RIVER_CUT_MAX_DIST;
+const RIVER_CUT_INV_SIGMA_SQ = 1 / (RIVER_CUT_SIGMA_M * RIVER_CUT_SIGMA_M);
+const RIVER_CUT_PACKED = packPolyline(RIVER_CUT_CENTERLINE, RIVER_CUT_MAX_DIST);
+const RIVER_CUT_MASK = buildPolylineMask(RIVER_CUT_PACKED, RIVER_CUT_MAX_DIST, 100);
 
 const RAIL_MAX_DIST = RAIL_EMBANKMENT_SIGMA_M * 4;
 const RAIL_MAX_DIST_SQ = RAIL_MAX_DIST * RAIL_MAX_DIST;
@@ -458,9 +422,9 @@ function makeElevationModel(control, features) {
   const packed = packControlPoints(control);
   const useRiver = !!features.riverCut;
   const useRail = !!features.railEmbankment;
-  const irpinMinE = IRPIN_PACKED.minE, irpinMaxE = IRPIN_PACKED.maxE, irpinMinN = IRPIN_PACKED.minN, irpinMaxN = IRPIN_PACKED.maxN;
+  const riverMinE = RIVER_CUT_PACKED.minE, riverMaxE = RIVER_CUT_PACKED.maxE, riverMinN = RIVER_CUT_PACKED.minN, riverMaxN = RIVER_CUT_PACKED.maxN;
   const railMinE = RAIL_PACKED.minE, railMaxE = RAIL_PACKED.maxE, railMinN = RAIL_PACKED.minN, railMaxN = RAIL_PACKED.maxN;
-  const imMinE = IRPIN_MASK.minE, imMinN = IRPIN_MASK.minN, imW = IRPIN_MASK.w, imInv = IRPIN_MASK.invCell, imBits = IRPIN_MASK.bits;
+  const imMinE = RIVER_CUT_MASK.minE, imMinN = RIVER_CUT_MASK.minN, imW = RIVER_CUT_MASK.w, imInv = RIVER_CUT_MASK.invCell, imBits = RIVER_CUT_MASK.bits;
   const rmMinE = RAIL_MASK.minE, rmMinN = RAIL_MASK.minN, rmW = RAIL_MASK.w, rmInv = RAIL_MASK.invCell, rmBits = RAIL_MASK.bits;
   const { len, ce, cn, cz } = packed;
 
@@ -468,12 +432,11 @@ function makeElevationModel(control, features) {
     if (e >= RWY_MIN_E && e <= RWY_MAX_E && n >= RWY_MIN_N && n <= RWY_MAX_N) {
       z = runwayBlendPacked(e, n, z, packed);
     }
-    if (useRiver && e >= irpinMinE && e <= irpinMaxE && n >= irpinMinN && n <= irpinMaxN) {
+    if (useRiver && e >= riverMinE && e <= riverMaxE && n >= riverMinN && n <= riverMaxN) {
       if (imBits[(((n - imMinN) * imInv) | 0) * imW + (((e - imMinE) * imInv) | 0)]) {
-        const d = distToPackedPolyline(e, n, IRPIN_PACKED);
-        if (d < IRPIN_MAX_DIST) {
-          const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
-          const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
+        const d = distToPackedPolyline(e, n, RIVER_CUT_PACKED);
+        if (d < RIVER_CUT_MAX_DIST) {
+          const keep = gapKeep(e, n, RIVER_GAPS);
           z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-((d / RIVER_CUT_SIGMA_M) ** 2));
         }
       }
@@ -482,9 +445,7 @@ function makeElevationModel(control, features) {
       if (rmBits[(((n - rmMinN) * rmInv) | 0) * rmW + (((e - rmMinE) * rmInv) | 0)]) {
         const d = distToPackedPolyline(e, n, RAIL_PACKED);
         if (d < RAIL_MAX_DIST) {
-          const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
-          const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
-          const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
+          const cut = gapKeep(e, n, RAIL_GAPS);
           z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-((d / RAIL_EMBANKMENT_SIGMA_M) ** 2));
         }
       }
@@ -526,12 +487,11 @@ function makeElevationModel(control, features) {
         return sz / sw;
       };
   const applyRiverRail = (e, n, z) => {
-    if (useRiver && e >= irpinMinE && e <= irpinMaxE && n >= irpinMinN && n <= irpinMaxN) {
+    if (useRiver && e >= riverMinE && e <= riverMaxE && n >= riverMinN && n <= riverMaxN) {
       if (imBits[(((n - imMinN) * imInv) | 0) * imW + (((e - imMinE) * imInv) | 0)]) {
-        const dr = distToPackedPolyline(e, n, IRPIN_PACKED);
-        if (dr < IRPIN_MAX_DIST) {
-          const db = Math.hypot(e - BRIDGE.e, n - BRIDGE.n);
-          const keep = db < 45 ? 0 : clamp((db - 45) / 25, 0, 1);
+        const dr = distToPackedPolyline(e, n, RIVER_CUT_PACKED);
+        if (dr < RIVER_CUT_MAX_DIST) {
+          const keep = gapKeep(e, n, RIVER_GAPS);
           z -= RIVER_CUT_DEPTH_M * keep * Math.exp(-((dr / RIVER_CUT_SIGMA_M) ** 2));
         }
       }
@@ -540,9 +500,7 @@ function makeElevationModel(control, features) {
       if (rmBits[(((n - rmMinN) * rmInv) | 0) * rmW + (((e - rmMinE) * rmInv) | 0)]) {
         const dr = distToPackedPolyline(e, n, RAIL_PACKED);
         if (dr < RAIL_MAX_DIST) {
-          const dc = Math.hypot(e - LEVEL_CROSSING.e, n - LEVEL_CROSSING.n);
-          const ds = Math.hypot(e - BUCHA.e, n - BUCHA.n);
-          const cut = Math.min(dc < 30 ? 0 : clamp((dc - 30) / 20, 0, 1), ds < 40 ? 0 : clamp((ds - 40) / 30, 0, 1));
+          const cut = gapKeep(e, n, RAIL_GAPS);
           z += RAIL_EMBANKMENT_HEIGHT_M * cut * Math.exp(-((dr / RAIL_EMBANKMENT_SIGMA_M) ** 2));
         }
       }
@@ -574,15 +532,15 @@ function makeElevationModel(control, features) {
  *   elevationAt(eastingM, northingM)  — два числа (mgrs_pathfinding, fow_istar)
  *   elevationAt(distanceM, point)     — physical_los: второй аргумент — точка {eastingM, northingM, zone}
  */
-function gridFromArgs(a, b) {
+function gridFromArgs(a, b, frame = null) {
   if (typeof a === "number" && typeof b === "number") return { e: a, n: b };
   // physical_los.js запрашивает высоту концов линии как elevationAt(0) / elevationAt(D) без точки;
   // без координат возвращаем признак отсутствия точки (см. losTerrain).
   if (typeof a === "number" && (b === undefined || b === null)) return null;
-  if (b !== undefined && b !== null && typeof b === "object") return toAoGrid(b);
+  if (b !== undefined && b !== null && typeof b === "object") return toAoGrid(b, frame);
   if (a !== undefined && a !== null && typeof a === "object" && typeof a.eastingM !== "number" && typeof a.easting !== "number"
-      && typeof a.lat !== "number" && typeof a.mgrs !== "string" && !a.utm && !a.pose && a.point) return toAoGrid(a.point);
-  return toAoGrid(a);
+      && typeof a.lat !== "number" && typeof a.mgrs !== "string" && !a.utm && !a.pose && a.point) return toAoGrid(a.point, frame);
+  return toAoGrid(a, frame);
 }
 
 // ------------------------------------------------------------------ укрытия
@@ -723,14 +681,14 @@ function computeNaturalCoverAt(p, zones) {
   return best;
 }
 
-function engineeringCoverAt(engineeringState, pos, p) {
+function engineeringCoverAt(engineeringState, pos, p, frame = null) {
   if (!engineeringState) return null;
   // допускается как состояние src/engineering.js, так и массив фортификаций
   const state = Array.isArray(engineeringState) ? { fortifications: engineeringState } : engineeringState;
   if (!Array.isArray(state.fortifications) || !state.fortifications.length) return null;
   let f = null;
   try {
-    f = getFortificationCoverAt(state, pos && typeof pos === "object" && pos.mgrs ? pos.mgrs : aoPoint(p.e, p.n).mgrs);
+    f = getFortificationCoverAt(state, pos && typeof pos === "object" && pos.mgrs ? pos.mgrs : aoPoint(p.e, p.n, frame).mgrs);
   } catch { f = null; }
   if (!f || !f.found) {
     // запасной поиск по {easting, northing}
@@ -784,6 +742,11 @@ function withInternal(zones) {
 let BASE_ZONES_INTERNAL = null;
 
 export function createHostomelTerrainEnv(options = {}) {
+  const FRAME = options.aoGridFrame && typeof options.aoGridFrame.toGrid === "function"
+    ? options.aoGridFrame
+    : (datasetFrame(options.localDataset ?? LOCAL_DATASET) ?? activeFrame());
+  const ZONE = FRAME.zone;
+  const HEMI = FRAME.hemisphere;
   const useDefaultControl = !options.controlPoints || options.controlPoints === HOSTOMEL_DEM_CONTROL_POINTS;
   const riverCut = options.riverCut !== false;
   const railEmbankment = options.railEmbankment !== false;
@@ -811,7 +774,7 @@ export function createHostomelTerrainEnv(options = {}) {
 
   const elevationAt = (a, b) => {
     if (typeof a === "number" && typeof b === "number") return model(a, b);
-    const g = gridFromArgs(a, b);
+    const g = gridFromArgs(a, b, FRAME);
     if (g === null) return NaN;
     return model(g.e, g.n);
   };
@@ -819,7 +782,7 @@ export function createHostomelTerrainEnv(options = {}) {
   // terrain для computeLineOfSight между observer и target: вызов без точки
   // (концы линии) интерполируется вдоль этой линии.
   const losTerrain = (observer, target, extra = {}) => {
-    const og = toAoGrid(observer); const tg = toAoGrid(target);
+    const og = toAoGrid(observer, FRAME); const tg = toAoGrid(target, FRAME);
     const D = Math.hypot(tg.e - og.e, tg.n - og.n);
     // объёмные здания OSM: корпус здания жёстко перекрывает луч ниже groundElevationM + roofHeightM
     const callBuildings = extra && Array.isArray(extra.osmBuildings)
@@ -837,7 +800,7 @@ export function createHostomelTerrainEnv(options = {}) {
               && (p.hemisphere === undefined || p.hemisphere === HEMI)) {
             return model(p.eastingM, p.northingM);
           }
-          const g = toAoGrid(p);
+          const g = toAoGrid(p, FRAME);
           return model(g.e, g.n);
         }
         if (typeof x === "number" && D > 0) {
@@ -850,7 +813,7 @@ export function createHostomelTerrainEnv(options = {}) {
   };
 
   const slopeAt = (a, b, opts = {}) => {
-    const g = gridFromArgs(a, b);
+    const g = gridFromArgs(a, b, FRAME);
     const h = typeof opts === "number" ? opts : (opts.stepM ?? 5);
     const dzDx = (model(g.e + h, g.n) - model(g.e - h, g.n)) / (2 * h);
     const dzDy = (model(g.e, g.n + h) - model(g.e, g.n - h)) / (2 * h);
@@ -878,7 +841,7 @@ export function createHostomelTerrainEnv(options = {}) {
           && (p.hemisphere === undefined || p.hemisphere === HEMI)) {
         return model(p.eastingM, p.northingM);
       }
-      const g = toAoGrid(p);
+      const g = toAoGrid(p, FRAME);
       return model(g.e, g.n);
     }
     return NaN;
@@ -886,8 +849,8 @@ export function createHostomelTerrainEnv(options = {}) {
 
   const env = {
     contractVersion: TERRAIN_DEM_CONTRACT_VERSION,
-    kind: "hostomel_terrain_env",
-    ao: "Гостомель",
+    kind: LOCAL_DATASET?.envKind ?? "local_terrain_env",
+    ao: LOCAL_DATASET?.aoLabelRu ?? null,
     _fastLosTerrain: { elevationAt: fastDemElevFn },
     _hasOsmBuildings: () => osmParsed.length > 0,
     zone: ZONE,
@@ -896,8 +859,9 @@ export function createHostomelTerrainEnv(options = {}) {
     slopeAt,
     controlPoints: control.map((q) => ({ ...q })),
     zones: zones.map(({ _poly, _line, _minE, _maxE, _minN, _maxN, ...z }) => z),
-    referencePoints: HOSTOMEL_AO_REFERENCE_POINTS.map((p) => ({ ...p })),
+    referencePoints: (LOCAL_DATASET?.referencePoints ?? []).map((p) => ({ ...p })),
   };
+  Object.defineProperty(env, "aoGridFrame", { value: FRAME, enumerable: false });
 
   const pick = (kinds) => env.zones.filter((z) => kinds.includes(z.kind));
   env.buildings = pick(["building"]);
@@ -956,10 +920,11 @@ export function slopeAt(a, b, opts) { return defaultEnv().slopeAt(a, b, opts); }
  */
 export function coverAt(pos, env = null, engineeringState = null) {
   const E = env && env._zones ? env : defaultEnv();
-  const p = toAoGrid(pos);
+  const FRAME = aoGridFrameOf(E);
+  const p = toAoGrid(pos, FRAME);
   const eng = engineeringState ?? (env && !env._zones ? env : null) ?? E.engineeringState ?? null;
   let best = naturalCoverAt(p, E._zones);
-  best = better(best, engineeringCoverAt(eng, pos, p));
+  best = better(best, engineeringCoverAt(eng, pos, p, FRAME));
   const out = best ?? coverRecord("open", "terrain", "открытое место");
   const res = { ...out, eastingM: p.e, northingM: p.n, mgrs: undefined, elevationM: E.elevationAt(p.e, p.n) };
   let _mgrs;
@@ -967,7 +932,7 @@ export function coverAt(pos, env = null, engineeringState = null) {
     enumerable: true,
     configurable: true,
     get() {
-      if (_mgrs === undefined) _mgrs = aoPoint(p.e, p.n).mgrs;
+      if (_mgrs === undefined) _mgrs = aoPoint(p.e, p.n, FRAME).mgrs;
       return _mgrs;
     },
     set(v) { _mgrs = v; },
@@ -1029,14 +994,18 @@ function hasWorldPos(s) {
     || typeof p.eastingM === "number" || typeof p.easting === "number";
 }
 
-function ensureWorldPositions(unit, bearingDeg, formation) {
+function ensureWorldPositions(unit, bearingDeg, formation, frame = null) {
+  const FR_ = frame ?? activeFrame();
+  const toGrid = (pos) => toAoGrid(pos, FR_);
+  const ZONE = FR_.zone;
+  const HEMI = FR_.hemisphere;
   const living = livingSoldiers(unit);
   if (!living.length) return;
   if (living.every(hasWorldPos)) {
     // нормализуем формат: squad_combat учитывает позицию бойца только при наличии lat/lon
     for (const s of living) {
       const p = s.combatPosition ?? s.position;
-      const g = toAoGrid(p);
+      const g = toGrid(p);
       const wp = worldPoint(ZONE, HEMI, g.e, g.n);
       if (s.position && typeof s.position === "object") s.position = { ...s.position, ...wp };
       else s.position = { ...wp };
@@ -1049,10 +1018,10 @@ function ensureWorldPositions(unit, bearingDeg, formation) {
   updateSoldiersWorldPositions(unit, bearingDeg, formation);
   for (const s of living) {
     if (!hasWorldPos(s)) {
-      const g = toAoGrid(unit.position ?? unit);
+      const g = toGrid(unit.position ?? unit);
       s.position = worldPoint(ZONE, HEMI, g.e, g.n);
     } else {
-      const g = toAoGrid(s.combatPosition ?? s.position);
+      const g = toGrid(s.combatPosition ?? s.position);
       const wp = worldPoint(ZONE, HEMI, g.e, g.n);
       s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
     }
@@ -1144,18 +1113,20 @@ function soldierStance(s, unit) {
 export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv = null, engineeringState = null, options = {}) {
   const env = terrainEnv && typeof terrainEnv.elevationAt === "function" ? terrainEnv : defaultEnv();
   const zonesEnv = env._zones ? env : defaultEnv();
+  const FRAME = aoGridFrameOf(zonesEnv);
+  const toGrid = (pos) => toAoGrid(pos, FRAME);
   const eng = engineeringState ?? env.engineeringState ?? null;
   const smokeClouds = options.smokeClouds ?? env.smokeClouds ?? [];
   const smokeBlock = options.smokeBlockTransmittance ?? 0.05;
 
   const brgAD = (() => {
     try {
-      const a = toAoGrid(attacker.position ?? attacker); const b = toAoGrid(defender.position ?? defender);
+      const a = toGrid(attacker.position ?? attacker); const b = toGrid(defender.position ?? defender);
       return (Math.atan2(b.e - a.e, b.n - a.n) / DEG + 360) % 360;
     } catch { return 0; }
   })();
-  ensureWorldPositions(attacker, options.attackerBearingDeg ?? brgAD, options.attackerFormation ?? attacker?.formation ?? "offense");
-  ensureWorldPositions(defender, options.defenderBearingDeg ?? (brgAD + 180) % 360, options.defenderFormation ?? defender?.formation ?? "defense");
+  ensureWorldPositions(attacker, options.attackerBearingDeg ?? brgAD, options.attackerFormation ?? attacker?.formation ?? "offense", FRAME);
+  ensureWorldPositions(defender, options.defenderBearingDeg ?? (brgAD + 180) % 360, options.defenderFormation ?? defender?.formation ?? "defense", FRAME);
 
   const A = livingSoldiers(attacker);
   const D = livingSoldiers(defender);
@@ -1170,11 +1141,11 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
     const c = resolveSoldierCover(s, zonesEnv, eng);
     coverDetailsBySoldierId[s.id] = c;
     coverBySoldierId[s.id] = c.combatCover;
-    const g = toAoGrid(s.combatPosition ?? s.position);
+    const g = toGrid(s.combatPosition ?? s.position);
     gridBySoldierId.set(s.id, g);
     const rawElev = env.elevationAt(g.e, g.n);
     elevBySoldierId.set(s.id, rawElev);
-    positionsBySoldierId[s.id] = { ...aoPoint(g.e, g.n), elevationM: r2(rawElev) };
+    positionsBySoldierId[s.id] = { ...aoPoint(g.e, g.n, FRAME), elevationM: r2(rawElev) };
   }
 
   const pairs = [];
@@ -1184,11 +1155,11 @@ export function buildCombatEnvironmentForSquads(attacker, defender, terrainEnv =
   const obsCache = new Map();
 
   const evalPair = (sh, tg, shUnit, tgUnit, direction) => {
-    const a = gridBySoldierId.get(sh.id) ?? toAoGrid(sh.combatPosition ?? sh.position);
-    const b = gridBySoldierId.get(tg.id) ?? toAoGrid(tg.combatPosition ?? tg.position);
+    const a = gridBySoldierId.get(sh.id) ?? toGrid(sh.combatPosition ?? sh.position);
+    const b = gridBySoldierId.get(tg.id) ?? toGrid(tg.combatPosition ?? tg.position);
     const dist = Math.hypot(b.e - a.e, b.n - a.n);
-    const pa = P(a.e, a.n);
-    const pb = P(b.e, b.n);
+    const pa = { eastingM: a.e, northingM: a.n, zone: FRAME.zone, hemisphere: FRAME.hemisphere };
+    const pb = { eastingM: b.e, northingM: b.n, zone: FRAME.zone, hemisphere: FRAME.hemisphere };
     let los;
     if (dist <= 0.5) {
       los = { hasLOS: true, visibleFraction: 1, transmittance: 1, blockingPoint: null };
@@ -1307,7 +1278,10 @@ export function obstacleHeightAt(a, b = undefined, envOrZones = null) {
   let env = envOrZones;
   let g;
   if (typeof a === "number" && typeof b === "number") g = { e: a, n: b };
-  else { g = toAoGrid(a); if (b && !envOrZones && (Array.isArray(b) || typeof b === "object")) env = b; }
+  else {
+    if (b && !envOrZones && (Array.isArray(b) || typeof b === "object")) env = b;
+    g = toAoGrid(a, env && !Array.isArray(env) ? aoGridFrameOf(env) : null);
+  }
   let zones;
   if (Array.isArray(env)) zones = env;
   else if (env && Array.isArray(env._zones)) zones = env._zones;
@@ -1439,10 +1413,10 @@ export function computeSlopeMobility(slopeDeg, mobilityType = "tracked", surface
   };
 }
 
-function routeXY(p) {
+function routeXY(p, frame = null) {
   if (Array.isArray(p)) return { x: p[0], y: p[1] };
   if (p && typeof p.x === "number" && typeof p.y === "number") return { x: p.x, y: p.y };
-  const g = toAoGrid(p);
+  const g = toAoGrid(p, frame);
   return { x: g.e, y: g.n };
 }
 
@@ -1488,8 +1462,9 @@ class MinHeap {
  */
 export function findCostOptimalRoute(start, goal, options = {}) {
   const mt = normalizeMobilityType(options.mobilityType);
-  const s = routeXY(start);
-  const g = routeXY(goal);
+  const routeFrame = options.terrainEnv && typeof options.terrainEnv === "object" ? aoGridFrameOf(options.terrainEnv) : null;
+  const s = routeXY(start, routeFrame);
+  const g = routeXY(goal, routeFrame);
   const cell = Math.max(2, options.cellSizeM ?? 25);
   const margin = options.marginM ?? Math.max(200, 0.5 * Math.hypot(g.x - s.x, g.y - s.y));
   const bnd = options.bounds ?? {
@@ -1748,4 +1723,6 @@ export function addOsmBuildingsToEnv(env, buildings, opts = {}) {
 export { parseOsmBuilding };
 export { getBuildingOpElevation, getBuildingCoverProfile, parseOsmLengthM, OSM_BUILDING_DEFAULTS } from "./terrain_providers.js";
 
-export { HOSTOMEL_AO_REFERENCE_POINTS, distanceMeters };
+export { distanceMeters };
+/** Опорные точки встроенного локального набора (данные). Имя экспорта сохранено для совместимости. */
+export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze((LOCAL_DATASET?.referencePoints ?? []).map((p) => Object.freeze({ ...p })));

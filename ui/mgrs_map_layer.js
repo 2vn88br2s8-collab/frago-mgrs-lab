@@ -9,8 +9,8 @@ import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json
 import {
   latLonToMgrs, latLonToUtm, utmToLatLon, utmToMgrs, distanceMeters, toUtm, describePosition,
 } from "../src/mgrs.js";
-import { HOSTOMEL_AO_REFERENCE_POINTS, computeLineOfSight } from "../src/physical_los.js";
-import { HOSTOMEL_TERRAIN_ZONES } from "../src/terrain_dem.js";
+import { computeLineOfSight } from "../src/physical_los.js";
+import { localTerrainDatasetsForBbox } from "../src/local_terrain_data.js";
 import {
   getSoilAtLatLon, getTopoTileUrl, latLonToTileFraction, tileToLatLon, SOIL_DATA, TOPO_PROVIDERS,
 } from "../src/theater_soil_map.js";
@@ -36,7 +36,15 @@ const LONG_PRESS_MS = 450;
 const MOUSE_HIT_RADIUS_PX = 24;
 export const TOUCH_HIT_RADIUS_PX = 48;
 
-const DEFAULT_CENTER = { lat: 50.6035, lon: 30.1919 };
+// Начальный центр карты, если вызывающий не задал centerLat/centerLon: центр extent первого
+// зарегистрированного локального набора данных (data/local_terrain/*.json); иначе 0, 0.
+const DEFAULT_CENTER = (() => {
+  const ds = localTerrainDatasetsForBbox({ latMin: -90, latMax: 90, lonMin: -180, lonMax: 180 })[0];
+  if (ds?.mapDefaultCenter && Number.isFinite(ds.mapDefaultCenter.lat)) return { ...ds.mapDefaultCenter };
+  const ext = ds?.extent;
+  if (!ext) return { lat: 0, lon: 0 };
+  return { lat: (ext.latMin + ext.latMax) / 2, lon: (ext.lonMin + ext.lonMax) / 2 };
+})();
 
 const ROUTE_COLORS = {
   line: "#38bdf8",
@@ -462,7 +470,7 @@ export function buildingHeightM(b = {}) {
   return { heightM: BUILDING_DEFAULT_LEVELS * BUILDING_FLOOR_HEIGHT_M, source: "default" };
 }
 
-/** Здания для 2.5D-отрисовки: state.scene.buildings / state.buildings, иначе зоны застройки AO Гостомеля. */
+/** Здания для 2.5D-отрисовки: state.scene.buildings / state.buildings, иначе здания локальных наборов данных, пересекающих видимую область. */
 export function collectBuildingsForMap(state = {}) {
   const out = [];
   const push = (b) => { if (b && typeof b === "object") out.push(b); };
@@ -470,7 +478,10 @@ export function collectBuildingsForMap(state = {}) {
   if (Array.isArray(sc.buildings)) sc.buildings.forEach(push);
   if (Array.isArray(state && state.buildings)) state.buildings.forEach(push);
   if (out.length) return out;
-  return HOSTOMEL_TERRAIN_ZONES.filter((z) => z.kind === "building");
+  const vb = state && typeof state === "object" ? (state.viewportBbox ?? state.bbox ?? null) : null;
+  const datasets = vb ? localTerrainDatasetsForBbox(vb) : localTerrainDatasetsForBbox({ latMin: -90, latMax: 90, lonMin: -180, lonMax: 180 });
+  for (const ds of datasets) for (const z of ds.zones ?? []) if (z.kind === "building") out.push(z);
+  return out;
 }
 
 
@@ -817,9 +828,16 @@ export function createMgrsMapLayer(canvas, options = {}) {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, width, height);
 
-    // Опорные ориентиры района операции AO (Гостомель)
+    // Опорные ориентиры локальных наборов данных, пересекающих видимую область
     ctx.save();
-    for (const ref of HOSTOMEL_AO_REFERENCE_POINTS) {
+    const viewRefs = [];
+    {
+      const sw = screenToWorld(0, height);
+      const ne = screenToWorld(width, 0);
+      const vb = { latMin: Math.min(sw.lat, ne.lat), latMax: Math.max(sw.lat, ne.lat), lonMin: Math.min(sw.lon, ne.lon), lonMax: Math.max(sw.lon, ne.lon) };
+      for (const ds of localTerrainDatasetsForBbox(vb)) for (const ref of ds.referencePoints ?? []) viewRefs.push(ref);
+    }
+    for (const ref of viewRefs) {
       const pt = worldToScreen(ref.lat, ref.lon);
       if (pt.x < -80 || pt.y < -80 || pt.x > width + 80 || pt.y > height + 80) continue;
       ctx.fillStyle = "rgba(148, 163, 184, 0.55)";
@@ -2279,7 +2297,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const n = isFiniteNum(pt.northingM) ? pt.northingM : (isFiniteNum(pt.northing) ? pt.northing : (isFiniteNum(pt.y) && pt.y > 100000 ? pt.y : null));
     if (e !== null && n !== null) {
       try {
-        const ll = utmToLatLon({ zone: pt.zone || 36, band: pt.band || "U", eastingM: e, northingM: n });
+        const ll = utmToLatLon({ zone: pt.zone || viewUtmZone().zone, band: pt.band || "U", eastingM: e, northingM: n });
         return worldToScreen(ll.lat, ll.lon);
       } catch {
         return { x: NaN, y: NaN };
@@ -2738,9 +2756,16 @@ export function createMgrsMapLayer(canvas, options = {}) {
   };
   let tacticalData = {};
 
-  function utmToScreen(x, y) {
+  /** Зона UTM текущего вида карты (по центру вида). */
+  function viewUtmZone() {
+    const u = latLonToUtm(centerLat, centerLon);
+    return { zone: u.zone, hemisphere: u.hemisphere ?? (centerLat < 0 ? "S" : "N") };
+  }
+
+  function utmToScreen(x, y, zone = null, hemisphere = null) {
     try {
-      const ll = utmToLatLon(36, "N", x, y);
+      const vz = zone ? { zone, hemisphere: hemisphere ?? viewUtmZone().hemisphere } : viewUtmZone();
+      const ll = utmToLatLon(vz.zone, vz.hemisphere, x, y);
       return worldToScreen(ll.lat, ll.lon);
     } catch {
       return { x: NaN, y: NaN };
@@ -2774,13 +2799,14 @@ export function createMgrsMapLayer(canvas, options = {}) {
       screenToWorld(width, height),
       screenToWorld(0, height),
     ];
+    const vz = viewUtmZone();
     const es = [];
     const ns = [];
     for (const c of corners) {
       if (!c) continue;
-      const e = c.eastingM ?? c.utm?.eastingM;
-      const n = c.northingM ?? c.utm?.northingM;
-      if (Number.isFinite(e) && Number.isFinite(n)) { es.push(e); ns.push(n); }
+      // углы вида переводятся в зону центра вида, чтобы границы были в одной сетке
+      const u = latLonToUtm(c.lat, c.lon, { zone: vz.zone });
+      if (Number.isFinite(u.eastingM) && Number.isFinite(u.northingM)) { es.push(u.eastingM); ns.push(u.northingM); }
     }
     if (!es.length || !ns.length) return null;
     return {
@@ -2788,7 +2814,8 @@ export function createMgrsMapLayer(canvas, options = {}) {
       maxEasting: Math.max(...es),
       minNorthing: Math.min(...ns),
       maxNorthing: Math.max(...ns),
-      zone: 36,
+      zone: vz.zone,
+      hemisphere: vz.hemisphere,
     };
   }
 
@@ -2837,10 +2864,10 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const cached = ensureSwissReliefCache();
     if (!cached || !cached.bounds) return;
     const b = cached.bounds;
-    const tl = utmToScreen(b.minEasting, b.maxNorthing);
-    const tr = utmToScreen(b.maxEasting, b.maxNorthing);
-    const br = utmToScreen(b.maxEasting, b.minNorthing);
-    const bl = utmToScreen(b.minEasting, b.minNorthing);
+    const tl = utmToScreen(b.minEasting, b.maxNorthing, b.zone, b.hemisphere);
+    const tr = utmToScreen(b.maxEasting, b.maxNorthing, b.zone, b.hemisphere);
+    const br = utmToScreen(b.maxEasting, b.minNorthing, b.zone, b.hemisphere);
+    const bl = utmToScreen(b.minEasting, b.minNorthing, b.zone, b.hemisphere);
     if (!Number.isFinite(tl.x) || !Number.isFinite(br.x)) return;
 
     ctx.save();
