@@ -39,6 +39,7 @@ FragO is a professional operational command environment, not a conventional stra
 - The workspace is progressively disclosed; panel visibility is independent from simulation state.
 - Deferred cross-panel actions are tracked and cancelled on HUD teardown, preventing delayed UI work after unmount.
 - On mobile, a collapsed workspace is visually hidden and removed from keyboard navigation; Escape closes it and restores focus to the panel toggle. Visible controls expose keyboard focus styling.
+- Workspace visibility and accessibility state update immediately when the viewport crosses the mobile/desktop breakpoint; the media-query listener is removed on teardown.
 
 ## Visual system
 
