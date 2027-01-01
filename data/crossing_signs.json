@@ -1,0 +1,976 @@
+{
+  "schema": "frago-mgrs-crossing-signs-v1",
+  "contractVersion": "1.0.0",
+  "note": "Sign geometry for river crossings. Local frame: +u along the crossing axis (across the river), +v perpendicular. glyph units are multiples of the glyph radius; span units: u in [-1, 1] runs from one bank end to the other, v in glyph radii.",
+  "style": {
+    "colors": {
+      "zsu": {
+        "stroke": "#1D6FD8",
+        "fill": "rgba(29, 111, 216, 0.16)"
+      },
+      "rf": {
+        "stroke": "#D63636",
+        "fill": "rgba(214, 54, 54, 0.16)"
+      },
+      "neutral": {
+        "stroke": "#3FAE6A",
+        "fill": "rgba(63, 174, 106, 0.16)"
+      }
+    },
+    "tones": {
+      "dark_blue": {
+        "stroke": "#003A8C",
+        "fill": "rgba(0, 58, 140, 0.18)"
+      }
+    },
+    "background": "#0B1220",
+    "labelHalo": "rgba(5, 9, 18, 0.9)",
+    "badgeText": "#F2F6FC",
+    "destroyedInk": "#E5484D",
+    "strokeWidthPx": 2,
+    "minStrokePx": 1.2,
+    "maxStrokePx": 3,
+    "glyphRadiusPx": {
+      "near": 11,
+      "mid": 9,
+      "far": 7
+    },
+    "minGlyphRadiusPx": 6,
+    "maxGlyphRadiusPx": 16,
+    "spanHalfPx": {
+      "min": 22,
+      "max": 90
+    },
+    "pointSpanFactor": 2.6,
+    "detailThresholds": {
+      "farBelowPxPerMeter": 0.2,
+      "midBelowPxPerMeter": 0.6
+    },
+    "labelFontPx": 9,
+    "badgeFontPx": 8.5,
+    "progressRingScale": 1.05,
+    "queueBadgeOffset": [
+      2.6,
+      2.2
+    ],
+    "progressLabelOffset": [
+      0,
+      -4.6
+    ],
+    "progressRingOffset": [
+      0,
+      -2.9
+    ]
+  },
+  "sides": {
+    "zsu": [
+      "zsu",
+      "ua",
+      "ukr",
+      "ukraine",
+      "friendly",
+      "blue",
+      "friend",
+      "own"
+    ],
+    "rf": [
+      "rf",
+      "ru",
+      "rus",
+      "russia",
+      "hostile",
+      "red",
+      "enemy",
+      "opfor"
+    ]
+  },
+  "statuses": {
+    "building": {
+      "line": "dashed",
+      "dashPx": [
+        6,
+        4
+      ],
+      "progress": "build",
+      "progressDirection": "forward",
+      "opacity": 1
+    },
+    "operational": {
+      "line": "solid",
+      "progress": null,
+      "opacity": 1
+    },
+    "damaged": {
+      "line": "solid",
+      "progress": null,
+      "mark": "damaged",
+      "opacity": 1
+    },
+    "destroyed": {
+      "line": "solid",
+      "progress": null,
+      "mark": "destroyed",
+      "opacity": 0.85
+    },
+    "dismantling": {
+      "line": "dashed",
+      "dashPx": [
+        6,
+        4
+      ],
+      "progress": "dismantle",
+      "progressDirection": "reverse",
+      "opacity": 0.9
+    },
+    "dismantled": {
+      "hidden": true
+    }
+  },
+  "statusAliases": {
+    "building": "building",
+    "under_construction": "building",
+    "constructing": "building",
+    "in_progress": "building",
+    "planned": "building",
+    "ready": "operational",
+    "operational": "operational",
+    "complete": "operational",
+    "completed": "operational",
+    "open": "operational",
+    "intact": "operational",
+    "damaged": "damaged",
+    "partially_damaged": "damaged",
+    "destroyed": "destroyed",
+    "collapsed": "destroyed",
+    "dismantling": "dismantling",
+    "recovering": "dismantling",
+    "removing": "dismantling",
+    "dismantled": "dismantled",
+    "removed": "dismantled"
+  },
+  "statusMarks": {
+    "damaged": [
+      {
+        "k": "polyline",
+        "space": "glyph",
+        "pts": [
+          [
+            -0.55,
+            1.25
+          ],
+          [
+            0.55,
+            -1.25
+          ]
+        ],
+        "role": "damage",
+        "ink": "status",
+        "widthScale": 1.3
+      }
+    ],
+    "destroyed": [
+      {
+        "k": "polyline",
+        "space": "glyph",
+        "pts": [
+          [
+            -1.3,
+            -1.3
+          ],
+          [
+            1.3,
+            1.3
+          ]
+        ],
+        "role": "destroyed",
+        "ink": "destroyed",
+        "widthScale": 1.5
+      },
+      {
+        "k": "polyline",
+        "space": "glyph",
+        "pts": [
+          [
+            -1.3,
+            1.3
+          ],
+          [
+            1.3,
+            -1.3
+          ]
+        ],
+        "role": "destroyed",
+        "ink": "destroyed",
+        "widthScale": 1.5
+      }
+    ]
+  },
+  "signs": {
+    "ford": {
+      "code": "6.2.5",
+      "name": "Вбрід",
+      "layout": "linear",
+      "primitives": [
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "ford",
+          "pts": [
+            [
+              -1,
+              -0.55
+            ],
+            [
+              -0.86,
+              0.05
+            ],
+            [
+              -0.62,
+              -0.62
+            ],
+            [
+              -0.38,
+              0.62
+            ],
+            [
+              -0.14,
+              -0.62
+            ],
+            [
+              0.1,
+              0.62
+            ],
+            [
+              0.34,
+              -0.62
+            ],
+            [
+              0.58,
+              0.62
+            ],
+            [
+              0.8,
+              -0.1
+            ],
+            [
+              1,
+              0.5
+            ]
+          ]
+        }
+      ]
+    },
+    "assault_crossing": {
+      "code": "6.2.5",
+      "name": "Десантна переправа",
+      "layout": "linear",
+      "primitives": [
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "axis",
+          "pts": [
+            [
+              -1,
+              0
+            ],
+            [
+              -0.3,
+              0
+            ]
+          ],
+          "clipGlyph": true
+        },
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "axis",
+          "pts": [
+            [
+              0.3,
+              0
+            ],
+            [
+              1,
+              0
+            ]
+          ],
+          "clipGlyph": true
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "anchor": "start",
+          "role": "chevron",
+          "pts": [
+            [
+              0.75,
+              -0.6
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              0.75,
+              0.6
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "anchor": "end",
+          "role": "chevron",
+          "pts": [
+            [
+              -0.75,
+              -0.6
+            ],
+            [
+              0,
+              0
+            ],
+            [
+              -0.75,
+              0.6
+            ]
+          ]
+        },
+        {
+          "k": "circle",
+          "space": "glyph",
+          "role": "frame",
+          "c": [
+            0,
+            0
+          ],
+          "r": 1,
+          "fill": "bg"
+        },
+        {
+          "k": "polygon",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              0,
+              -0.62
+            ],
+            [
+              0.62,
+              0
+            ],
+            [
+              0,
+              0.62
+            ],
+            [
+              -0.62,
+              0
+            ]
+          ]
+        }
+      ]
+    },
+    "ferry": {
+      "code": "6.2.5",
+      "name": "Паромна переправа",
+      "layout": "linear",
+      "primitives": [
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "axis",
+          "pts": [
+            [
+              -1,
+              0
+            ],
+            [
+              -0.3,
+              0
+            ]
+          ],
+          "clipGlyph": true
+        },
+        {
+          "k": "polyline",
+          "space": "span",
+          "role": "axis",
+          "pts": [
+            [
+              0.3,
+              0
+            ],
+            [
+              1,
+              0
+            ]
+          ],
+          "clipGlyph": true
+        },
+        {
+          "k": "polygon",
+          "space": "glyph",
+          "anchor": "start",
+          "role": "arrow",
+          "fill": "ink",
+          "pts": [
+            [
+              -0.7,
+              0
+            ],
+            [
+              0,
+              -0.42
+            ],
+            [
+              0,
+              0.42
+            ]
+          ]
+        },
+        {
+          "k": "polygon",
+          "space": "glyph",
+          "anchor": "end",
+          "role": "arrow",
+          "fill": "ink",
+          "pts": [
+            [
+              0.7,
+              0
+            ],
+            [
+              0,
+              -0.42
+            ],
+            [
+              0,
+              0.42
+            ]
+          ]
+        },
+        {
+          "k": "circle",
+          "space": "glyph",
+          "role": "frame",
+          "c": [
+            0,
+            0
+          ],
+          "r": 1,
+          "fill": "bg"
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.62,
+              -0.42
+            ],
+            [
+              -0.42,
+              -0.12
+            ],
+            [
+              0.42,
+              -0.12
+            ],
+            [
+              0.62,
+              -0.42
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.62,
+              0.12
+            ],
+            [
+              -0.36,
+              0.46
+            ],
+            [
+              0.36,
+              0.46
+            ],
+            [
+              0.62,
+              0.12
+            ]
+          ]
+        }
+      ]
+    },
+    "bridge": {
+      "code": "6.2.5",
+      "name": "Міст",
+      "layout": "point",
+      "primitives": [
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -1.25,
+              -0.62
+            ],
+            [
+              -0.9,
+              -0.26
+            ],
+            [
+              0.9,
+              -0.26
+            ],
+            [
+              1.25,
+              -0.62
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -1.25,
+              0.62
+            ],
+            [
+              -0.9,
+              0.26
+            ],
+            [
+              0.9,
+              0.26
+            ],
+            [
+              1.25,
+              0.62
+            ]
+          ]
+        }
+      ]
+    },
+    "bridge_site": {
+      "code": "6.2.5",
+      "name": "Мостова переправа",
+      "layout": "point",
+      "primitives": [
+        {
+          "k": "circle",
+          "space": "glyph",
+          "role": "frame",
+          "c": [
+            0,
+            0
+          ],
+          "r": 1,
+          "fill": "bg"
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.78,
+              -0.5
+            ],
+            [
+              -0.55,
+              -0.2
+            ],
+            [
+              0.55,
+              -0.2
+            ],
+            [
+              0.78,
+              -0.5
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.78,
+              0.5
+            ],
+            [
+              -0.55,
+              0.2
+            ],
+            [
+              0.55,
+              0.2
+            ],
+            [
+              0.78,
+              0.5
+            ]
+          ]
+        }
+      ]
+    },
+    "pontoon_bridge": {
+      "code": "6.2.5",
+      "name": "Понтонний міст",
+      "layout": "point",
+      "primitives": [
+        {
+          "k": "circle",
+          "space": "glyph",
+          "role": "frame",
+          "c": [
+            0,
+            0
+          ],
+          "r": 1,
+          "fill": "bg"
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.8,
+              -0.62
+            ],
+            [
+              -0.58,
+              -0.34
+            ],
+            [
+              0.58,
+              -0.34
+            ],
+            [
+              0.8,
+              -0.62
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.8,
+              0.02
+            ],
+            [
+              -0.58,
+              0.26
+            ],
+            [
+              0.58,
+              0.26
+            ],
+            [
+              0.8,
+              0.02
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.5,
+              0.36
+            ],
+            [
+              -0.3,
+              0.66
+            ],
+            [
+              0.3,
+              0.66
+            ],
+            [
+              0.5,
+              0.36
+            ]
+          ]
+        }
+      ]
+    },
+    "mobile_bridge": {
+      "code": "6.2.5",
+      "name": "Міст на мобільній базі",
+      "layout": "point",
+      "primitives": [
+        {
+          "k": "circle",
+          "space": "glyph",
+          "role": "frame",
+          "c": [
+            0,
+            0
+          ],
+          "r": 1,
+          "fill": "bg"
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.72,
+              0.5
+            ],
+            [
+              -0.72,
+              -0.2
+            ],
+            [
+              -0.5,
+              -0.5
+            ],
+            [
+              0.5,
+              -0.5
+            ],
+            [
+              0.72,
+              -0.2
+            ],
+            [
+              0.72,
+              0.5
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.72,
+              0.02
+            ],
+            [
+              0.72,
+              0.02
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.36,
+              0.02
+            ],
+            [
+              -0.36,
+              0.5
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              0.36,
+              0.02
+            ],
+            [
+              0.36,
+              0.5
+            ]
+          ]
+        }
+      ]
+    },
+    "folding_bridge": {
+      "code": "6.2.5",
+      "name": "Складний міст",
+      "layout": "point",
+      "primitives": [
+        {
+          "k": "circle",
+          "space": "glyph",
+          "role": "frame",
+          "c": [
+            0,
+            0
+          ],
+          "r": 1,
+          "fill": "bg"
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.85,
+              -0.5
+            ],
+            [
+              -0.6,
+              -0.2
+            ],
+            [
+              0.6,
+              -0.2
+            ],
+            [
+              0.85,
+              -0.5
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.85,
+              0.5
+            ],
+            [
+              -0.6,
+              0.2
+            ],
+            [
+              0.6,
+              0.2
+            ],
+            [
+              0.85,
+              0.5
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              -0.3,
+              -0.62
+            ],
+            [
+              -0.3,
+              0.62
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              0.3,
+              -0.62
+            ],
+            [
+              0.3,
+              0.62
+            ]
+          ]
+        },
+        {
+          "k": "polyline",
+          "space": "glyph",
+          "role": "glyph",
+          "pts": [
+            [
+              0,
+              -0.2
+            ],
+            [
+              0,
+              0.62
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "types": {
+    "ford_prep": {
+      "sign": "ford",
+      "label": "Брод"
+    },
+    "ford": {
+      "sign": "ford",
+      "label": "Брод"
+    },
+    "assault_boats": {
+      "sign": "assault_crossing",
+      "label": "Дес."
+    },
+    "ferry": {
+      "sign": "ferry",
+      "label": "Паром"
+    },
+    "pontoon_bridge": {
+      "sign": "pontoon_bridge",
+      "label": "Понт."
+    },
+    "pontoon": {
+      "sign": "pontoon_bridge",
+      "label": "Понт."
+    },
+    "mechanized_bridge": {
+      "sign": "folding_bridge",
+      "label": "Мех."
+    },
+    "western_bridge_layer": {
+      "sign": "mobile_bridge",
+      "label": "Моб."
+    },
+    "avlb": {
+      "sign": "mobile_bridge",
+      "label": "Моб."
+    },
+    "bridge_repair": {
+      "sign": "bridge_site",
+      "label": "Восст."
+    },
+    "bridge": {
+      "sign": "bridge",
+      "label": "Мост"
+    }
+  },
+  "waterTypeFallback": {
+    "ford": "ford",
+    "ferry": "ferry",
+    "pontoon": "pontoon_bridge",
+    "avlb": "mechanized_bridge",
+    "bridge": "bridge"
+  },
+  "defaultType": "bridge"
+}
