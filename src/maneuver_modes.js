@@ -454,6 +454,25 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
     if (avoid) { req.avoidRoads = true; req.preferCover = true; }
     else if (prefer && cls !== "infantry") req.preferRoads = true;
   }
+  if (typeof env.soilAt === "function") req.soilAt = env.soilAt;
+  else if (typeof nestedTerrain?.soilAt === "function") req.soilAt = nestedTerrain.soilAt;
+  if (typeof env.surfaceAt === "function") req.surfaceAt = env.surfaceAt;
+  else if (typeof nestedTerrain?.surfaceAt === "function") req.surfaceAt = nestedTerrain.surfaceAt;
+  if (Array.isArray(env.wetlands)) req.wetlands = env.wetlands;
+  else if (Array.isArray(nestedTerrain?.wetlands)) req.wetlands = nestedTerrain.wetlands;
+  if (Array.isArray(env.forests)) req.forests = env.forests;
+  else if (Array.isArray(nestedTerrain?.forests)) req.forests = nestedTerrain.forests;
+  if (Array.isArray(env.urbanAreas)) req.urbanAreas = env.urbanAreas;
+  if (env.weather !== undefined) req.weather = env.weather;
+  if (env.ground !== undefined) req.ground = env.ground;
+  if (env.groundState !== undefined) req.groundState = env.groundState;
+  if (env.rasputitsa !== undefined) req.rasputitsa = env.rasputitsa;
+  if (env.season !== undefined) req.season = env.season;
+  if (env.routeMode !== undefined) req.routeMode = env.routeMode;
+  if (Array.isArray(env.waypoints)) req.waypoints = env.waypoints;
+  if (env.legMode !== undefined) req.legMode = env.legMode;
+  if (env.straightLegs !== undefined) req.straightLegs = env.straightLegs;
+  if (env.turnDurationMin !== undefined) req.turnDurationMin = env.turnDurationMin;
   if (env.bounds) req.bounds = env.bounds;
   if (env.cellM) req.cellM = env.cellM;
   if (env.gait) req.gait = env.gait;
@@ -556,6 +575,10 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
 
   return {
     ...base,
+    ...(path.routeMode ? { routeMode: path.routeMode, routeModeLabel: path.routeModeLabel } : {}),
+    ...(Array.isArray(path.segments) ? { styledSegments: path.segments } : {}),
+    ...(path.breakdownRu ? { breakdown: path.breakdown, breakdownRu: path.breakdownRu } : {}),
+    ...(path.eta ? { routeEta: path.eta } : {}),
     ok: true, found: true,
     points,
     segments,

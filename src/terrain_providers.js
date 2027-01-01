@@ -7,15 +7,15 @@
 // тайм-ауте — бесшовный откат на локальную детерминированную модель
 // (src/terrain_dem.js + src/theater_soil_map.js). Чистый ES-модуль без DOM, детерминированный.
 
-import { toAoGrid, elevationAt as demElevationAt, createHostomelTerrainEnv } from "./terrain_dem.js";
+import { toAoGrid, elevationAt as demElevationAt, createHostomelTerrainEnv, getActiveAoGridFrame } from "./terrain_dem.js";
 import { getSoilAtLatLon, usdaTextureClass, SOIL_DATA } from "./theater_soil_map.js";
 import { LAND_COVER_MATRIX, getLandCoverProfile } from "./environment_weather.js";
-import { utmToLatLon, describePosition } from "./mgrs.js";
+import { utmToLatLon, describePosition, toUtm } from "./mgrs.js";
 
 export const TERRAIN_PROVIDERS_CONTRACT_VERSION = "1.0.0";
 
-const ZONE = 36;
-const HEMI = "N";
+// Зона и полушарие сетки AO берутся из активной сетки боя (terrain_dem.getActiveAoGridFrame),
+// которая выбирается по центру bbox района боя; фиксированной зоны в логике нет.
 const r2 = (v) => Math.round(v * 100) / 100;
 const r3 = (v) => Math.round(v * 1000) / 1000;
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -207,9 +207,22 @@ export function mapSoilGridsToTheaterSoil(input = {}) {
 
 // ------------------------------------------------------------------ координаты
 
+// Сетка точки: активная сетка боя; без неё — собственная зона точки (UTM с zone / MGRS), иначе сетка g.
+function frameForPoint(p) {
+  const fr = getActiveAoGridFrame();
+  if (fr) return fr;
+  try {
+    const u = toUtm(typeof p === "string" ? p : p);
+    if (u && Number.isInteger(u.zone)) return { zone: u.zone, hemisphere: u.hemisphere ?? (typeof u.lat === "number" && u.lat < 0 ? "S" : "N") };
+  } catch { /* нет собственной зоны */ }
+  return null;
+}
+
 function pointLatLon(p, g) {
   if (p && typeof p === "object" && typeof p.lat === "number" && typeof p.lon === "number") return { lat: p.lat, lon: p.lon };
-  const ll = utmToLatLon(ZONE, HEMI, g.e, g.n);
+  const fr = frameForPoint(p);
+  if (!fr) throw new Error("не задана сетка района боя (aoGridFrame): точка без широты/долготы и без зоны UTM");
+  const ll = utmToLatLon(fr.zone, fr.hemisphere, g.e, g.n);
   return { lat: ll.lat, lon: ll.lon };
 }
 
@@ -795,7 +808,9 @@ export function createTerrainProviderRegistry(options = {}) {
     }
 
     const buildingsAtPoint = buildings.filter((b) => pointInPolyEN(g, b.polygonEN)).map((b) => b.id);
-    const d = describePosition({ zone: ZONE, hemisphere: HEMI, eastingM: g.e, northingM: g.n });
+    const fr = frameForPoint(point);
+    if (!fr) throw new Error("не задана сетка района боя (aoGridFrame)");
+    const d = describePosition({ zone: fr.zone, hemisphere: fr.hemisphere, eastingM: g.e, northingM: g.n });
     const logEntries = [];
     logEntries.push(demSource === "offline_terrain_dem"
       ? "Высота земли: локальная модель рельефа (офлайн-откат)"
@@ -920,6 +935,19 @@ export {
   setSoilFetcher,
   buildOverpassBattleQuery,
   BATTLE_AREAS_LABELS_RU,
+  WATER_LABELS_RU,
+  WATER_LIMITS,
+  CROSSING_TYPE_LABELS_RU,
+  setWaterFetcher,
+  buildOverpassWaterQuery,
+  parseOsmWaterFeatures,
+  extractRoadBridgeCrossings,
+  waterGridToSegments,
+  getWaterCrossingLimits,
+  isWaterFordableForMover,
+  registerCrossing,
+  removeCrossing,
+  listCrossings,
 } from "./battle_terrain_online.js";
 export {
   mapRoadSurfaceClass,

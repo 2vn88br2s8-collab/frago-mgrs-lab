@@ -6,6 +6,7 @@
 import OVT_COMBAT_PROFILES from "../data/ovt_combat_profiles.json" with { type: "json" };
 import { createRng } from "./rng.js";
 import { latLonToUtm, mgrsToUtm } from "./mgrs.js";
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 import {
   createVehicleDamageState,
   applyVehicleHit,
@@ -47,7 +48,13 @@ function forkRng(rng, label) {
   return typeof rng.fork === "function" ? rng.fork(label) : rng;
 }
 
-function extractPoint(raw, fallbackZone = 36) {
+// Зона для «голых» easting/northing без zone: зона активной сетки AO (не фиксированная зона).
+function activeFrameZone() {
+  const f = getActiveAoGridFrame();
+  return f && Number.isInteger(f.zone) ? f.zone : undefined;
+}
+
+function extractPoint(raw, fallbackZone = activeFrameZone()) {
   if (!raw) return null;
   if (typeof raw === "string") {
     try {
@@ -106,7 +113,10 @@ function extractPoint(raw, fallbackZone = 36) {
     }
   }
   if (isNum(raw.lat) && isNum(raw.lon)) {
-    const u = latLonToUtm(raw.lat, raw.lon, { zone: raw.zone ?? fallbackZone });
+    // широта/долгота: зона самой точки (или явная raw.zone)
+    const u = raw.zone !== undefined && raw.zone !== null
+      ? latLonToUtm(raw.lat, raw.lon, { zone: raw.zone })
+      : latLonToUtm(raw.lat, raw.lon);
     return { e: u.eastingM, n: u.northingM, zone: u.zone, lat: raw.lat, lon: raw.lon };
   }
   return null;

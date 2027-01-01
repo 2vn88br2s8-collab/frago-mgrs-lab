@@ -354,6 +354,19 @@ export function mgrsToLatLon(mgrsStr, opts = {}) {
 
 // ---------- Позиции и метрическая геометрия ----------
 
+/**
+ * Полушарие UTM-позиции: явное hemisphere; иначе по широте, если она есть у позиции;
+ * иначе ошибка (полушарие по умолчанию не предполагается).
+ */
+function hemisphereOf(h, pos) {
+  if (h === "N" || h === "S") return h;
+  if (typeof h === "string" && (h.toUpperCase() === "N" || h.toUpperCase() === "S")) return h.toUpperCase();
+  if (h !== undefined && h !== null) throw new RangeError("Invalid hemisphere: " + h);
+  const lat = typeof pos?.lat === "number" ? pos.lat : (typeof pos?.latitude === "number" ? pos.latitude : null);
+  if (lat !== null && Number.isFinite(lat)) return lat < 0 ? "S" : "N";
+  throw new RangeError("Не задано полушарие UTM (hemisphere): у позиции нет широты, укажите hemisphere N или S");
+}
+
 /** Приводит позицию (строка MGRS, {lat, lon}, UTM или physics.pose) к UTM. */
 export function toUtm(pos) {
   if (typeof pos === "string") return mgrsToUtm(pos);
@@ -361,7 +374,7 @@ export function toUtm(pos) {
   const u = pos.utm;
   if (u && typeof u === "object") {
     if (!u.utm && !u.pose && typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
-      return { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+      return { zone: u.zone, hemisphere: hemisphereOf(u.hemisphere, typeof u.lat === "number" ? u : pos), eastingM: u.eastingM, northingM: u.northingM };
     }
     return toUtm(u);
   }
@@ -369,7 +382,7 @@ export function toUtm(pos) {
   if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && pos.zone !== undefined) {
     return {
       zone: pos.zone,
-      hemisphere: pos.hemisphere ?? "N",
+      hemisphere: hemisphereOf(pos.hemisphere, pos),
       eastingM: pos.eastingM,
       northingM: pos.northingM,
     };
@@ -452,8 +465,33 @@ export const HOSTOMEL_LEGACY_ANCHOR = Object.freeze({ lat: 50.626, lon: 30.102 }
 const HEX_D = 100;
 const HEX_S = HEX_D / Math.sqrt(3);
 
+// Якорь активной сетки AO (центр района боя). Регистрируется terrain_dem при загрузке и при смене
+// активной сетки; mgrs.js не импортирует terrain_dem (обратная зависимость), поэтому регистрация.
+let ACTIVE_GRID_ANCHOR = null;
+
+/**
+ * Регистрирует якорь активной сетки AO: {lat, lon} центра района боя или null (сброс).
+ * Используется мостом устаревшей сетки, если opts.anchor не задан.
+ */
+export function setActiveGridAnchor(anchor) {
+  if (anchor === null || anchor === undefined) { ACTIVE_GRID_ANCHOR = null; return null; }
+  if (typeof anchor.lat !== "number" || typeof anchor.lon !== "number" || !Number.isFinite(anchor.lat) || !Number.isFinite(anchor.lon)) {
+    throw new TypeError("setActiveGridAnchor: нужен {lat, lon} центра активной сетки AO");
+  }
+  ACTIVE_GRID_ANCHOR = Object.freeze({ lat: anchor.lat, lon: anchor.lon });
+  return ACTIVE_GRID_ANCHOR;
+}
+
+export function getActiveGridAnchor() {
+  return ACTIVE_GRID_ANCHOR;
+}
+
 function anchorUtm(anchor, zone) {
-  const a = anchor ?? HOSTOMEL_LEGACY_ANCHOR;
+  // Якорь по умолчанию не привязан к месту: без opts.anchor берётся центр активной сетки AO.
+  const a = anchor ?? ACTIVE_GRID_ANCHOR;
+  if (!a) {
+    throw new Error("Якорь сетки не задан: передайте opts.anchor или задайте активную сетку AO (setActiveAoGridFrame)");
+  }
   if (typeof a === "string") return mgrsToUtm(a, { anchor: "sw" });
   if (a.mgrs && !a.lat) return mgrsToUtm(a.mgrs, { anchor: "sw" });
   if (typeof a.lat === "number") return latLonToUtm(a.lat, a.lon, zone ? { zone } : {});
@@ -485,6 +523,7 @@ function positionToLocal(anchor, pos) {
 /**
  * Клетка устаревшей сетки -> позиция (центр клетки) в UTM/MGRS/lat/lon.
  * opts: { anchor, cellSizeM = 100, grid = "square" | "hex" }.
+ * Без opts.anchor — центр активной сетки AO; если он не задан, ошибка.
  */
 export function gridCellToMgrs(col, row, opts = {}) {
   const cell = opts.cellSizeM ?? 100;
