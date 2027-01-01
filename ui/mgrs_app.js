@@ -3,7 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
-import { mountHudNext } from "./hud_next.js?v=20270101-r14";
+import { mountHudNext } from "./hud_next.js?v=20270101-r15";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -2984,6 +2984,16 @@ export function initMgrsHud() {
     scheduleChainControlsUpdate();
   }
 
+  function openUnitOrdersPage(unitId) {
+    const unit = state.units.find((u) => u && u.id === unitId);
+    if (!unit || !checkControllable(unit)) return false;
+    sheetPageIndex = 1;
+    selectUnit(unit.id);
+    toggleSheetExpanded(true);
+    renderAll();
+    return true;
+  }
+
   function defaultBearingForUnit(unit) {
     if (!unit?.position) return 90;
     const enemies = state.units.filter((o) => o && o.side !== unit.side && o.position);
@@ -3481,7 +3491,7 @@ export function initMgrsHud() {
     return unitSplitModal;
   }
 
-  function openRadialForUnit(unitId, screenPos) {
+  function openRadialForUnit(unitId, screenPos, initialInnerId = null) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
     if (!checkControllable(unit)) {
@@ -3496,7 +3506,7 @@ export function initMgrsHud() {
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
     lastRadialOpenedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     lastRadialOpenPos = { x: pt.x, y: pt.y };
-    radial.open(unit, pt.x, pt.y);
+    radial.open(unit, pt.x, pt.y, initialInnerId);
     annotateWaveCRadialItems();
     updateQueueHint();
     scheduleChainControlsUpdate();
@@ -7243,6 +7253,7 @@ export function initMgrsHud() {
     selectUnit,
     cycleFriendlyUnit,
     toggleSheetExpanded,
+    openUnitOrdersPage,
     openRadialForUnit,
     setDrawer,
     showMapInfo,
@@ -7331,6 +7342,12 @@ export function initMgrsHud() {
         }
         return contactPoint(payload.fireTargetId ?? order.fireTargetId ?? null);
       };
+      const commandCategory = (type, action, labelRu, hasFireTarget = false) => {
+        const key = `${type || ""} ${action || ""} ${labelRu || ""}`.toLowerCase();
+        if (type === "move" || type === "withdraw" || /maneuver|route|withdraw|маршрут|ман[её]вр|отход/.test(key)) return "maneuver";
+        if (hasFireTarget || ["fire", "fire_support", "fire_target", "smoke", "attack"].includes(type) || /fire|smoke|target|огн|дым|цель огня/.test(key)) return "fire";
+        return "actions";
+      };
       const current = buildChainListModel(state, unitId).find((item) => item.current) || null;
       const currentTargetId = current?.kind === "move" ? null : (current?.fireTargetId ?? unit.fireTargetId ?? null);
       const currentTarget = current?.kind === "move"
@@ -7339,6 +7356,7 @@ export function initMgrsHud() {
       const currentPlan = current ? {
         labelRu: current.labelRu || "Текущий приказ",
         kind: current.kind,
+        category: commandCategory(current.type, current.tacticalAction, current.labelRu, currentTargetId != null),
         target: currentTarget,
         coordinateNote: currentTargetId != null && !currentTarget ? "Цель не подтверждена в доступной INTEL" : null,
         etaTurns: Number.isFinite(current.etaTurns) ? current.etaTurns : null,
@@ -7357,6 +7375,7 @@ export function initMgrsHud() {
           triggerRu: item.triggerRu || "по условию",
           triggerType: raw.trigger?.type || "on_turn",
           triggerTurn: Number.isInteger(raw.trigger?.turn) ? raw.trigger.turn : null,
+          category: commandCategory(payload.type, payload.tacticalAction, item.labelRu, (payload.fireTargetId ?? raw.fireTargetId) != null),
           target,
           coordinateNote: targetId != null && !target ? "Цель не подтверждена в доступной INTEL" : null,
         };

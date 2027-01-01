@@ -109,7 +109,23 @@ body.hud-next-active .tt-root .tt-aar-modal { pointer-events:auto; }
 .hn-command-list button b { font-size: 11px; }
 .hn-command-list button small { grid-column: 1; color: var(--hn-muted); font-size: 9px; }
 .hn-command-list button span { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
-.hn-phase-section { margin-top: 16px; border-top: 1px solid var(--hn-line); }
+.hn-command-tabs { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: 4px; margin-top: 14px; border-bottom: 1px solid var(--hn-line); }
+.hn-command-tabs button { min-width: 0; min-height: 38px; padding: 6px 8px; border: 1px solid transparent; border-bottom: 2px solid transparent; background: transparent; color: var(--hn-muted); font-size: 10px; font-weight: 700; text-align: center; }
+.hn-command-tabs button[aria-selected="true"] { border-color: #263b50; border-bottom-color: var(--hn-cyan); background: #112131; color: var(--hn-cyan); }
+.hn-command-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin: 8px 0 12px; }
+.hn-command-actions button { min-width: 0; min-height: 38px; padding: 5px 4px; border: 1px solid #30475d; background: var(--hn-surface); color: var(--hn-text); font-size: 10px; font-weight: 700; }
+.hn-command-actions button[aria-pressed="true"] { border-color: var(--hn-cyan); background: #10283b; color: var(--hn-cyan); }
+.hn-command-actions button:disabled { cursor: not-allowed; opacity: .45; }
+.hn-orders-section, .hn-phase-section { margin-top: 10px; border-top: 1px solid var(--hn-line); }
+.hn-command-orders { margin: 0; padding: 0; list-style: none; border-top: 1px solid #213144; }
+.hn-command-orders li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; padding: 9px 2px; border-bottom: 1px solid #213144; }
+.hn-command-orders li > div { min-width: 0; }
+.hn-command-orders strong, .hn-command-orders span { display: block; }
+.hn-command-orders strong { font-size: 10px; }
+.hn-command-orders span { margin-top: 3px; color: var(--hn-muted); font-size: 8px; }
+.hn-command-orders code, .hn-command-orders > li > small { grid-column: 1 / -1; }
+.hn-command-orders code { color: var(--hn-cyan); font: 700 9px/1.4 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+.hn-command-orders .hn-phase-uncertainty { grid-column: 1 / -1; }
 .hn-queue-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0 7px; }
 .hn-queue-head h3 { margin: 0; font-size: 13px; font-weight: 650; }
 .hn-queue-head p { margin: 4px 0 0; color: var(--hn-muted); font-size: 9px; }

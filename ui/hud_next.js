@@ -72,6 +72,8 @@ export function mountHudNext(app) {
   });
 
   let active = "overview";
+  let commandMode = "orders";
+  const commandFilters = new Set();
   let panelOpen = false;
   let filter = "";
   let destroyed = false;
@@ -215,25 +217,49 @@ export function mountHudNext(app) {
     }
     const orderedPhases = [...phaseRows.keys()].filter((phase) => phase !== "conditional").sort((a, b) => a - b);
     if (phaseRows.get("conditional")?.size) orderedPhases.push("conditional");
-    const phaseLabel = (phase) => phase === "conditional" ? "УСЛОВИЕ" : phase === 0 ? "F0" : `F+${phase}`;
-    const phaseCell = (entries) => entries?.length ? entries.map((entry) => {
+    const phaseLabel = (phase) => phase === "conditional" ? "УСЛОВИЕ" : phase === 0 ? "P0" : `P+${phase}`;
+    const phaseCell = (entries) => {
+      const visibleEntries = commandFilters.size
+        ? (entries || []).filter((entry) => commandFilters.has(entry.category))
+        : (entries || []);
+      return visibleEntries.length ? visibleEntries.map((entry) => {
       const coordinate = entry.target?.mgrs
         ? `<code>${esc(entry.target.mgrs)}</code>${entry.target.source === "intel" ? `<small class="hn-phase-uncertainty">INTEL · ${Number.isFinite(entry.target.uncertaintyRadiusM) ? `±${Math.round(entry.target.uncertaintyRadiusM)} м` : "оценка"}</small>` : ""}`
         : `<small class="hn-phase-no-coordinate">${esc(entry.coordinateNote || "Координата не задана")}</small>`;
       const eta = Number.isFinite(entry.etaTurns) && entry.etaTurns > 0 ? `<small>ETA · ${entry.etaTurns} х.</small>` : "";
       return `<article class="hn-phase-order"><strong>${esc(entry.labelRu || "Приказ")}</strong><small>${esc(entry.triggerRu || "")}</small>${coordinate}${eta}</article>`;
-    }).join("") : `<span class="hn-phase-empty">—</span>`;
-    const phaseTable = `<section class="hn-phase-section"><div class="hn-queue-head"><div><div class="hn-kicker">SYNCHRONIZATION MATRIX</div><h3>Синхронизация по фазам</h3><p>F0 — текущая фаза · F+1 — следующий ход</p></div></div>`
+      }).join("") : `<span class="hn-phase-empty">—</span>`;
+    };
+    const phaseTable = `<section class="hn-phase-section"><div class="hn-queue-head"><div><div class="hn-kicker">SYNCHRONIZATION MATRIX</div><h3>Синхронизация по фазам</h3><p>P0 — текущая фаза · P+1 — следующий ход</p></div></div>`
       + `<div class="hn-phase-scroll" role="region" aria-label="Таблица синхронизации по фазам" tabindex="0"><table class="hn-phase-table"><thead><tr><th scope="col">ФАЗА</th>${units.map((unit) => `<th scope="col"><button type="button" data-hn-open-unit="${esc(unit.id)}" aria-label="Открыть карточку подразделения ${esc(unitName(unit))}">${esc(unitName(unit))}</button></th>`).join("")}</tr></thead><tbody>${orderedPhases.map((phase) => `<tr><th scope="row">${phaseLabel(phase)}</th>${units.map((unit) => `<td>${phaseCell(phaseRows.get(phase)?.get(unit.id))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
       + `<p class="hn-phase-note">Координаты движения берутся из маршрута. Координаты огневых целей показываются только при наличии в подтверждённом INTEL; условные приказы не привязываются к вымышленному ходу.</p></section>`;
+    const selectedPlan = phasePlans.find((entry) => entry.unit.id === u?.id)?.plan || null;
+    const selectedEntries = selectedPlan ? [
+      ...(selectedPlan.current ? [{ ...selectedPlan.current, phase: "P0", triggerRu: "Текущий приказ" }] : []),
+      ...asArray(selectedPlan.queued).map((item) => ({
+        ...item,
+        phase: item.triggerType === "on_turn" && Number.isInteger(item.triggerTurn)
+          ? phaseLabel(Math.max(0, item.triggerTurn - (Number.isInteger(s.turn) ? s.turn : 0)))
+          : "УСЛОВИЕ",
+      })),
+    ] : [];
+    const orderList = selectedEntries.length
+      ? `<ol class="hn-command-orders">${selectedEntries.map((entry) => `<li><div><strong>${esc(entry.labelRu || "Приказ")}</strong><span>${esc(entry.phase)} · ${esc(entry.triggerRu || "")}</span></div>${entry.target?.mgrs ? `<code>${esc(entry.target.mgrs)}</code>${entry.target.source === "intel" ? `<small class="hn-phase-uncertainty">INTEL · ${Number.isFinite(entry.target.uncertaintyRadiusM) ? `±${Math.round(entry.target.uncertaintyRadiusM)} м` : "оценка"}</small>` : ""}` : `<small class="hn-phase-no-coordinate">${esc(entry.coordinateNote || "Координата не задана")}</small>`}</li>`).join("")}</ol>`
+      : empty("У выбранного подразделения пока нет назначенных или отложенных приказов.");
+    const controls = `<div class="hn-command-tabs" role="tablist" aria-label="Режим командования"><button type="button" role="tab" data-hn-command-tab="orders" aria-selected="${commandMode === "orders"}">Приказы</button><button type="button" role="tab" data-hn-command-tab="matrix" aria-selected="${commandMode === "matrix"}">Матрица синхронизации</button></div>`
+      + `<div class="hn-command-actions" aria-label="Фильтры и команды">${[["fire", "Огонь"], ["maneuver", "Манёвр"], ["actions", "Действия"]].map(([category, text]) => {
+        const isFilter = commandMode === "matrix";
+        const pressed = isFilter && commandFilters.has(category);
+        const labelText = isFilter ? `${pressed ? "Снять фильтр" : "Фильтр"}: ${text}` : !u ? `${text}: выберите подразделение` : `${text} для ${unitName(u)}`;
+        return `<button type="button" data-hn-command-action="${category}" ${isFilter ? `aria-pressed="${pressed}"` : ""} ${!isFilter && !u ? "disabled" : ""} title="${esc(labelText)}">${text}</button>`;
+      }).join("")}</div>`;
+    const commandContent = commandMode === "matrix"
+      ? phaseTable
+      : `<section class="hn-orders-section"><div class="hn-queue-head"><div><div class="hn-kicker">SELECTED UNIT / ORDERS</div><h3>${u ? esc(unitName(u)) : "Приказы выбранного подразделения"}</h3></div><b>${selectedEntries.length}</b></div>${orderList}</section>`;
     return sectionHead("COMMAND INTERFACE", "Командование", "Команды выполняются штатными обработчиками симуляции.")
       + selectedSummary(u)
-      + (u ? `<div class="hn-command-list">
-        <button type="button" data-hn="open-orders"><b>Тактические приказы</b><small>Открыть контекстное меню выбранного подразделения</small><span>↗</span></button>
-        <button type="button" data-hn="open-route"><b>Маршрут и манёвр</b><small>Открыть штатное меню манёвра и маршрута</small><span>↗</span></button>
-        <button type="button" data-hn="open-fire"><b>Огневая задача</b><small>Открыть штатный интерфейс назначения цели</small><span>↗</span></button>
-      </div>` : empty("Для командования выберите доступное подразделение." ))
-      + phaseTable;
+      + controls
+      + commandContent;
   }
 
   function renderComms(s, units) {
@@ -401,6 +427,27 @@ export function mountHudNext(app) {
     }
     const queuedUnit = target.closest("[data-hn-open-unit]");
     if (queuedUnit) { openUnitCard(queuedUnit.dataset.hnOpenUnit); return; }
+    const commandTab = target.closest("[data-hn-command-tab]");
+    if (commandTab) { commandMode = commandTab.dataset.hnCommandTab; render(); return; }
+    const commandAction = target.closest("[data-hn-command-action]");
+    if (commandAction) {
+      const category = commandAction.dataset.hnCommandAction;
+      if (commandMode === "matrix") {
+        if (commandFilters.has(category)) commandFilters.delete(category);
+        else commandFilters.add(category);
+        render();
+        return;
+      }
+      const u = selected();
+      if (!u) return;
+      if (category === "fire" || category === "maneuver") {
+        app.openRadialForUnit?.(u.id, undefined, category === "fire" ? "fire" : "maneuver");
+      } else if (category === "actions") {
+        app.openUnitOrdersPage?.(u.id);
+      }
+      dismissPanelForMapAction();
+      return;
+    }
     const action = target.closest("[data-hn]");
     if (!action) return;
     switch (action.dataset.hn) {
