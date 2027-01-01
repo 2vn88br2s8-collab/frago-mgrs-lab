@@ -107,6 +107,43 @@ function findUnit(opts, unitId) {
   return { id: unitId };
 }
 
+export const PLAYER_ROUTE_MODES = Object.freeze(["fastest", "roads", "cross_country", "manual"]);
+const PLAYER_LEG_MODES = ["fastest", "roads", "cross_country", "straight"];
+
+function showValue(v) {
+  if (typeof v === "string") return v;
+  try { return String(JSON.stringify(v)); } catch { return String(v); }
+}
+
+/** Параметры выбора маршрута игроком. Без routeMode ничего не добавляется. */
+export function readRouteModeOptions(src) {
+  if (!src || typeof src !== "object" || src.routeMode === undefined) return { ok: true, options: null };
+  if (typeof src.routeMode !== "string" || !PLAYER_ROUTE_MODES.includes(src.routeMode)) {
+    return { ok: false, code: "INVALID_ROUTE_MODE", reason: "Неизвестный режим маршрута: " + showValue(src.routeMode) + ". Допустимо: " + PLAYER_ROUTE_MODES.join(", ") + "." };
+  }
+  const options = { routeMode: src.routeMode };
+  if (src.legMode !== undefined) {
+    if (typeof src.legMode !== "string" || !PLAYER_LEG_MODES.includes(src.legMode)) {
+      return { ok: false, code: "INVALID_LEG_MODE", reason: "Неизвестный режим участка маршрута: " + showValue(src.legMode) + ". Допустимо: " + PLAYER_LEG_MODES.join(", ") + "." };
+    }
+    options.legMode = src.legMode;
+  }
+  if (src.straightLegs !== undefined) {
+    if (typeof src.straightLegs !== "boolean") {
+      return { ok: false, code: "INVALID_STRAIGHT_LEGS", reason: "Некорректный параметр прямых участков маршрута: ожидается true или false." };
+    }
+    options.straightLegs = src.straightLegs;
+  }
+  return { ok: true, options };
+}
+
+export function clearRouteModeOptions(target) {
+  if (!target || typeof target !== "object") return;
+  delete target.routeMode;
+  delete target.legMode;
+  delete target.straightLegs;
+}
+
 /**
  * enqueueOrder(queue, order, opts)
  * order: { unitId, order|payload, trigger, executeTurn, planned, labelRu, id }
@@ -123,6 +160,15 @@ export function enqueueOrder(queue, order = {}, opts = {}) {
   const payload = clone(order.order ?? order.payload ?? null) ?? clone(Object.fromEntries(Object.entries(order).filter(([k]) => !["unitId", "trigger", "executeTurn", "planned", "id", "labelRu"].includes(k))));
   const trigger = normalizeTrigger(order.trigger, order);
   const label = order.labelRu ?? orderLabel({ order: payload });
+
+  if (payload && typeof payload === "object" && payload.routeMode !== undefined) {
+    const routeCheck = readRouteModeOptions(payload);
+    if (!routeCheck.ok) {
+      const reason = unitName(unit, unitId) + ": приказ «" + label + "» отклонён — " + routeCheck.reason;
+      logEntries.push({ turn, unitId, side: unit?.side ?? order.side ?? null, category: "очередь приказов", text: reason, details: { code: routeCheck.code } });
+      return { ok: false, blocked: false, code: routeCheck.code, reason, entry: null, logEntries };
+    }
+  }
 
   if (unitId === null || unitId === undefined) {
     const reason = "Приказ не поставлен в очередь: не указано подразделение.";
