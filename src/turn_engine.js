@@ -150,6 +150,8 @@ import {
   CROSSING_RULES,
   listCrossingTypes,
   getCrossingTypeSpec,
+  initMapCrossings,
+  getKnownCrossingsForSide,
 } from "./engineering_crossings.js";
 import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, consumePendingEvacLog, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
@@ -822,6 +824,7 @@ export function attachBattleTerrain(state, loaded) {
   if (!same) state.terrainRequest = req;
   battleTerrainEnvCache.set(state, { request: state.terrainRequest, env });
   registerBattleTerrainEnv(state, env);
+  initMapCrossingsIfPresent(state, env);
   return { ok: true, attached: true, roadSegments: env.roadSegments?.length ?? 0 };
 }
 
@@ -1107,6 +1110,7 @@ export function createGameState(options = {}) {
   const rawUnits = Array.isArray(options.units) ? options.units : makeDefaultUnits(seed);
   if (options.battleTerrain) attachBattleTerrain(state, options.battleTerrain);
   else if (options.terrainRequest && typeof options.terrainRequest === "object") state.terrainRequest = deepClone(options.terrainRequest);
+  else initMapCrossingsIfPresent(state, explicitMapCrossingTerrain(state));
   if (options.battleWeather) attachBattleWeather(state, options.battleWeather);
   else if (options.weatherRequest && typeof options.weatherRequest === "object") state.weatherRequest = deepClone(options.weatherRequest);
   let initialCoordinateContext = null;
@@ -2364,7 +2368,7 @@ function attachRouteMode(route, wps, opts) {
 }
 
 function buildManeuverRoute(state, unit, waypointPositions, mode, startPos = null, routeOpts = null) {
-  const env = maneuverEnv(state);
+  const env = applyKnownMapCrossingsToPlanEnv(state, unit, maneuverEnv(state));
   if (isBattleTerrainPending(state)) {
     return { found: false, code: "BATTLE_TERRAIN_PENDING", reason: "BATTLE_TERRAIN_PENDING: " + BATTLE_TERRAIN_PENDING_MESSAGE };
   }
@@ -4090,6 +4094,204 @@ function crossingList(state) {
   return Array.isArray(list) ? list.filter(Boolean) : [];
 }
 
+function terrainHasMapCrossings(terrain) {
+  if (!terrain || typeof terrain !== "object") return false;
+  return [terrain.bridges, terrain.fords, terrain.crossings, terrain.waterCrossings, terrain.water?.crossings]
+    .some((list) => Array.isArray(list) && list.length > 0);
+}
+
+function explicitMapCrossingTerrain(state, options = {}) {
+  const battle = battleTerrainEnvFor(state);
+  if (battle) return battle;
+  if (state?.terrainEnv && typeof state.terrainEnv === "object") return state.terrainEnv;
+  if (terrainHasMapCrossings(state?.terrain)) return state.terrain;
+  if (terrainHasMapCrossings(state?.scene)) return state.scene;
+  if (options?.terrainEnv && state?.terrainRequest && typeof options.terrainEnv === "object") return options.terrainEnv;
+  return null;
+}
+
+function stateHasMapCrossingData(state, terrain) {
+  if (state?.engineering?.mapCrossingBaseline && typeof state.engineering.mapCrossingBaseline === "object") return true;
+  if (Array.isArray(state?.waterCrossings) && state.waterCrossings.length) return true;
+  if (Array.isArray(state?.water?.crossings) && state.water.crossings.length) return true;
+  return terrainHasMapCrossings(terrain) || terrainHasMapCrossings(state?.scene) || terrainHasMapCrossings(state?.terrain);
+}
+
+function initMapCrossingsIfPresent(state, terrain) {
+  if (!state || typeof state !== "object") return [];
+  if (!stateHasMapCrossingData(state, terrain)) return [];
+  try {
+    return initMapCrossings(state, terrain ? { terrainEnv: terrain } : {});
+  } catch {
+    return [];
+  }
+}
+
+function mapCrossingTerrainOpts(state, options = {}) {
+  const terrain = explicitMapCrossingTerrain(state, options);
+  return terrain ? { terrainEnv: terrain } : {};
+}
+
+function actualMapCrossings(state, options = {}) {
+  if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state, options))) return [];
+  try {
+    return getKnownCrossingsForSide(state, null, { fogEnabled: false, ...mapCrossingTerrainOpts(state, options) })
+      .filter((c) => c && c.origin === "map");
+  } catch {
+    return [];
+  }
+}
+
+function knownMapCrossingsForSide(state, side, options = {}) {
+  if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state, options))) return [];
+  try {
+    return getKnownCrossingsForSide(state, side, mapCrossingTerrainOpts(state, options))
+      .filter((c) => c && c.origin === "map");
+  } catch {
+    return [];
+  }
+}
+
+function mapCrossingImpassable(c) {
+  if (!c) return false;
+  if (c.status === "destroyed" || c.status === "removed" || c.status === "dismantled") return true;
+  return Number.isFinite(c.hp) && c.hp <= 0;
+}
+
+function mapCrossingLine(c, state) {
+  const raw = Array.isArray(c?.polyline) && c.polyline.length >= 2 ? c.polyline
+    : (Array.isArray(c?.points) && c.points.length >= 2 ? c.points : null);
+  if (!raw) {
+    const anchor = crossingAnchorLatLon(c, state);
+    return anchor ? [anchor] : [];
+  }
+  return raw.map((p) => posOf(p) || crossingAnchorLatLon({ position: p }, state)).filter(Boolean);
+}
+
+function nearBankPoint(line, from) {
+  if (!line.length) return null;
+  if (line.length === 1 || !from) return line[0];
+  const a = line[0];
+  const b = line[line.length - 1];
+  let da = Infinity, db = Infinity;
+  try { da = distanceMeters(from, a); } catch { /* нет расстояния */ }
+  try { db = distanceMeters(from, b); } catch { /* нет расстояния */ }
+  return da <= db ? a : b;
+}
+
+function segmentHitsMapCrossing(before, after, line, widthM) {
+  if (!before || !after || !line.length) return false;
+  const radius = Math.max(8, (widthM ?? 12) * 0.5);
+  if (line.length === 1) return distPointToSegmentM(line[0], before, after) <= radius;
+  for (let i = 0; i + 1 < line.length; i++) {
+    if (segmentsIntersect(before, after, line[i], line[i + 1])) return true;
+    if (distPointToSegmentM(line[i], before, after) <= radius && distPointToSegmentM(line[i + 1], before, after) <= radius) return true;
+  }
+  return false;
+}
+
+function rememberMapCrossingKnown(state, side, actual) {
+  if (!state || !actual?.id) return;
+  const eng = state.engineering;
+  if (!eng || typeof eng !== "object") return;
+  const key = sideGroup(side) ?? side;
+  if (!eng.knownMapCrossings || typeof eng.knownMapCrossings !== "object") eng.knownMapCrossings = {};
+  if (!eng.knownMapCrossings[key] || typeof eng.knownMapCrossings[key] !== "object") eng.knownMapCrossings[key] = {};
+  eng.knownMapCrossings[key][String(actual.id)] = { ...actual, origin: "map", lastKnownTurn: state.turn ?? null };
+}
+
+function placeUnitAtBank(unit, bank) {
+  if (!unit || !bank) return;
+  unit.position = { lat: bank.lat, lon: bank.lon };
+  if (bank.mgrs) unit.mgrs = bank.mgrs;
+}
+
+function truncateRouteAtBank(unit, bank) {
+  if (!unit?.route || !bank) {
+    if (unit) unit.route = null;
+    return;
+  }
+  const point = { lat: bank.lat, lon: bank.lon };
+  if (Array.isArray(unit.route.points)) unit.route.points = [point];
+  if (unit.route.maneuverRoute && Array.isArray(unit.route.maneuverRoute.points)) {
+    unit.route.maneuverRoute.points = [point];
+    unit.route.maneuverRoute.remainingM = 0;
+  }
+  unit.route = null;
+  unit.etaMin = 0;
+  unit.etaTurns = 0;
+}
+
+function stopUnitAtImpassableMapCrossing(state, unit, before, after, sink) {
+  if (!unit || !before || !after) return false;
+  const maps = actualMapCrossings(state);
+  if (!maps.length) return false;
+  for (const c of maps) {
+    if (!mapCrossingImpassable(c)) continue;
+    const line = mapCrossingLine(c, state);
+    if (!segmentHitsMapCrossing(before, after, line, c.widthM)) continue;
+    const bank = nearBankPoint(line, before);
+    if (!bank) continue;
+    placeUnitAtBank(unit, bank);
+    truncateRouteAtBank(unit, bank);
+    rememberMapCrossingKnown(state, unit.side, c);
+    addLog(state, "movement", {
+      unitId: unit.id,
+      side: unit.side,
+      category: "переправа",
+      text: (unit.name ?? unit.id) + ": остановлено у ближнего берега — переправа «" + (c.labelRu ?? c.id) + "» разрушена или непроходима.",
+      details: { crossingId: c.id, status: c.status ?? null, bank: { lat: bank.lat, lon: bank.lon } },
+    }, sink);
+    return true;
+  }
+  return false;
+}
+
+function crossingStatusRu(status) {
+  return ({
+    ready: "исправна",
+    damaged: "повреждена",
+    destroyed: "разрушена",
+    repaired: "восстановлена",
+    building: "строится",
+    dismantled: "разобрана",
+    removed: "отсутствует",
+  })[status] ?? String(status ?? "неизвестно");
+}
+
+function logMapCrossingChange(state, sink, change) {
+  const label = change?.crossing?.labelRu ?? change?.crossingId ?? "переправа";
+  addLog(state, "combat", {
+    category: "переправа",
+    text: "Переправа «" + label + "»: состояние изменилось с «" + crossingStatusRu(change?.previousStatus) + "» на «" + crossingStatusRu(change?.status) + "».",
+    details: { crossingId: change?.crossingId ?? null, previousStatus: change?.previousStatus ?? null, status: change?.status ?? null },
+  }, sink);
+}
+
+function knownCrossingGeometry(c) {
+  const out = { id: c.id, type: c.type ?? "bridge", widthM: c.widthM, depthM: c.depthM, labelRu: c.labelRu };
+  if (c.position) out.position = c.position;
+  if (Array.isArray(c.polyline)) out.polyline = c.polyline;
+  if (Array.isArray(c.points)) out.points = c.points;
+  if (Array.isArray(c.polygon)) out.polygon = c.polygon;
+  if (Array.isArray(c.allowedClasses)) out.allowedClasses = c.allowedClasses;
+  return out;
+}
+
+function applyKnownMapCrossingsToPlanEnv(state, unit, env) {
+  const side = sideGroup(unit?.side);
+  if (!side || !aiSidesForState(state).includes(side)) return env;
+  if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state))) return env;
+  const known = knownMapCrossingsForSide(state, side);
+  const passable = known.filter((c) => !mapCrossingImpassable(c)).map(knownCrossingGeometry);
+  const next = { ...env };
+  next.crossings = passable.filter((c) => c.type !== "bridge" && c.type !== "ford");
+  next.bridges = passable.filter((c) => c.type === "bridge");
+  next.fords = passable.filter((c) => c.type === "ford");
+  return next;
+}
+
+
 function crossingAnchorLatLon(crossing, state) {
   const p = crossing?.position ?? (Array.isArray(crossing?.polyline) && crossing.polyline.length ? crossing.polyline[Math.floor(crossing.polyline.length / 2)] : null);
   if (!p) return null;
@@ -4353,12 +4555,19 @@ function collectIndirectImpactsForCrossings(state, combat) {
   return impacts;
 }
 
-function stepCrossingsForTurn(state, sink, combat) {
+function stepCrossingsForTurn(state, sink, combat, options = {}) {
+  const terrainOpts = mapCrossingTerrainOpts(state, options);
   const impacts = collectIndirectImpactsForCrossings(state, combat);
-  if (impacts.length && crossingList(state).length) {
-    try { applyIndirectFireToCrossings(state, impacts, { source: "artillery" }); } catch { /* переправы не обязательны */ }
+  const hasMap = stateHasMapCrossingData(state, explicitMapCrossingTerrain(state, options));
+  if (impacts.length && (crossingList(state).length || hasMap)) {
+    try {
+      applyIndirectFireToCrossings(state, impacts, { source: "artillery" }, {
+        ...terrainOpts,
+        onMapCrossingChange: (change) => logMapCrossingChange(state, sink, change),
+      });
+    } catch { /* переправы не обязательны */ }
   }
-  if (!crossingList(state).length) return null;
+  if (!crossingList(state).length && !hasMap) return null;
   const suppressionByUnit = {};
   const underFireByUnit = {};
   for (const u of state.units || []) {
@@ -4373,6 +4582,8 @@ function stepCrossingsForTurn(state, sink, combat) {
       turnDurationMin: state.turnDurationMin,
       suppressionByUnit,
       underFireByUnit,
+      updateFow: true,
+      ...terrainOpts,
     });
   } catch { return null; }
   releaseCrossingWaits(state, res);
@@ -4394,7 +4605,7 @@ function segmentsIntersect(a, b, c, d) {
 
 function waterSegmentsOf(state) {
   const battle = battleTerrainEnvFor(state);
-  const lists = [state.waterSegments, state.terrainEnv?.waterSegments, battle?.waterSegments, state.scene?.waterSegments];
+  const lists = [state.waterSegments, state.terrainEnv?.waterSegments, state.terrain?.waterSegments, battle?.waterSegments, state.scene?.waterSegments];
   for (const list of lists) if (Array.isArray(list) && list.length) return list;
   return [];
 }
@@ -4457,7 +4668,7 @@ function planAiCrossings(state, sink) {
       const hit = routeWaterHit(mover, waters);
       if (!hit) continue;
       const aiSettings = aiCrossingSettings();
-      const covered = crossingList(state).some((c) => {
+      let covered = crossingList(state).some((c) => {
         if (c.side !== side || (c.status !== "ready" && c.status !== "building")) return false;
         if (aiSettings.reuseRadiusM !== null) {
           return pointNearCrossing(hit.position, crossingAnchorLatLon(c, state), aiSettings.reuseRadiusM);
@@ -4465,6 +4676,15 @@ function planAiCrossings(state, sink) {
         // Without a configured radius, reuse an own crossing that serves the same water segment.
         return (hit.segment?.id != null && c.waterSegmentId === hit.segment.id) || routeUsesCrossing(mover, c, state);
       });
+      if (!covered) {
+        const radius = aiSettings.reuseRadiusM;
+        covered = knownMapCrossingsForSide(state, side).some((c) => {
+          if (mapCrossingImpassable(c)) return false;
+          const anchor = crossingAnchorLatLon(c, state);
+          if (radius !== null) return pointNearCrossing(hit.position, anchor, radius);
+          return (hit.segment?.id != null && c.waterSegmentId === hit.segment.id) || pointNearCrossing(hit.position, anchor, CROSSING_APPROACH_M);
+        });
+      }
       if (covered) continue;
       const eng = engineers.find((u) => !u.activeEngineeringWork) ?? engineers[0];
       if (!eng) continue;
@@ -5097,6 +5317,10 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
       const morMoveMul = getMoraleCombatModifiers(u).movement;
       const step = stepUnitAlongRoute(u, mr, effDt * morMoveMul * tr.wireSpeedMult * tr.vehSpeedMult, maneuverEnv(state));
       const after = posOf(u.position);
+      if (stopUnitAtImpassableMapCrossing(state, u, before, after, sink)) {
+        tr.arrived = true;
+        continue;
+      }
       if (after) {
         u.mgrs = after.mgrs;
         u.utm = { eastingM: after.eastingM, northingM: after.northingM };
@@ -7048,6 +7272,8 @@ export function resolveTurn(state, options = {}) {
 
   const terrainEnv = getTerrainEnv(state, options);
   noteUnloadedTerrain(state, terrainEnv, null);
+  // Старое сохранение: переправы карты появляются при первой потребности, без записи в состояние без явной местности.
+  initMapCrossingsIfPresent(state, explicitMapCrossingTerrain(state, options));
   const resolvingTurn = state.turn;
   // Отладочный журнал боя хранит только текущий ход и ограничен combatDebugLogMaxEntries.
   if (Object.prototype.hasOwnProperty.call(state, "combatDebugLog")) delete state.combatDebugLog;
@@ -7070,7 +7296,7 @@ export function resolveTurn(state, options = {}) {
   const combat = phaseCombat(state, logEntries, options, terrainEnv);
   phases.push({ id: "combat", order: 5, labelRu: "Огонь", results: combat });
   // Разрывы непрямого огня считаются в fire_support.js; здесь они передаются переправам после фазы огня.
-  stepCrossingsForTurn(state, logEntries, combat);
+  stepCrossingsForTurn(state, logEntries, combat, options);
   const tccc = phaseTccc(state, logEntries, options);
   phases.push({ id: "tccc", order: 6, labelRu: "Медицина TCCC, мораль и снабжение", results: tccc });
 
