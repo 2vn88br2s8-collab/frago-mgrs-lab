@@ -15,7 +15,7 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
 
 const asArray = (v) => Array.isArray(v) ? v : [];
 const finite = (v) => Number.isFinite(Number(v)) ? Number(v) : null;
-const label = (v, fallback = "—") => v == null || v === "" ? fallback : String(v);
+const label = (v, fallback = "—") => v == null || v === "" || typeof v === "object" ? fallback : String(v);
 const pct = (v) => finite(v) == null ? "—" : Math.round(Math.max(0, Math.min(100, Number(v)))) + "%";
 
 export function mountHudNext(app) {
@@ -264,8 +264,8 @@ export function mountHudNext(app) {
       case "orders": openOrders(); break;
       case "open-orders": openOrders(); break;
       case "open-unit": openUnitCard(); break;
-      case "open-route": app.routePicker?.open?.(selected()?.id); break;
-      case "open-fire": app.beginFireTargetSelection?.(selected()?.id); break;
+      case "open-route": openOrders(); break;
+      case "open-fire": openOrders(); break;
       case "open-logistics": openExisting('[data-hq-tab="logistics"]'); break;
       case "open-casevac": app.beginCasevacPick?.("stabPoint"); break;
       case "open-aar": app.openAar?.(); break;
