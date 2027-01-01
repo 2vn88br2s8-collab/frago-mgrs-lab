@@ -24,6 +24,7 @@ const checks = [
   ["responsive breakpoints and reduced motion are defined", read("../ui/hud_next.css").includes("@media (max-width: 979px)") && read("../ui/hud_next.css").includes("@media (prefers-reduced-motion: reduce)")],
   ["viewport breakpoint changes update workspace accessibility immediately", hud.includes('const mobileViewport = window.matchMedia("(max-width: 979px)")') && hud.includes("mobileViewport.addEventListener?.(\"change\", onViewportChange)") && hud.includes("mobileViewport.removeEventListener?.(\"change\", onViewportChange)")],
   ["Escape handling is restricted to mobile workspace", hud.includes("!mobileViewport.matches")],
+  ["entering mobile closes the workspace and safely moves focus", hud.includes("if (mobileViewport.matches)") && hud.includes("const focusWasInWorkspace = workspace?.contains(document.activeElement)") && hud.includes("if (focusWasInWorkspace) root.querySelector('[data-hn=\"toggle-panel\"]')?.focus();")],
 ];
 
 let failed = 0;
