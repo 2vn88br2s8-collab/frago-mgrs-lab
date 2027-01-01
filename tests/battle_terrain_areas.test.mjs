@@ -285,7 +285,8 @@ await test("8. Офлайн: пустой слой областей, в Гост
   assert.equal(envOff._zones, undefined);
   assert.equal(envOff.soilAt, undefined);
   const host = await BT.loadBattleTerrain(makeRequest(HOST_BBOX), { offline: true });
-  assert.equal(host.areas.localHostomel, true);
+  // Переименование (requirement change 2027-01-01: universal sandbox per user): localHostomel → localDataset.
+  assert.equal(host.areas.localDataset, true);
   const envHost = BT.createBattleTerrainEnv(host);
   assert.ok(envHost.buildings.length + envHost.forests.length > 0);
   assert.equal(host.areas.labelRu, "Леса и застройка: локальные зоны района");

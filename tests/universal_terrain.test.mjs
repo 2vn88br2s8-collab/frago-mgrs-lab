@@ -132,7 +132,8 @@ await test("6. Встроенный локальный набор: окруже�
   assert.deepEqual(JSON.parse(JSON.stringify(env.zones)), JSON.parse(JSON.stringify(ds.zones)));
   assert.equal(env.referencePoints.length, ds.referencePoints.length);
   const bbox = { ...ds.extent };
-  const benv = BT.createBattleTerrainEnv({ bbox, roads: { roadSegments: [] }, areas: { fallback: true, localHostomel: true, zones: [] } });
+  // Переименование (requirement change 2027-01-01: universal sandbox per user): localHostomel → localDataset.
+  const benv = BT.createBattleTerrainEnv({ bbox, roads: { roadSegments: [] }, areas: { fallback: true, localDataset: true, zones: [] } });
   assert.ok(benv.zones.length > 0, "при откате слоя областей локальные зоны набора подключаются по пересечению bbox");
   assert.equal(benv.aoGridFrame.zone, ds.grid.zone);
   const ref = ds.referencePoints[0];

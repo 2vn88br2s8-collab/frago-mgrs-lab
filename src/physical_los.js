@@ -1257,12 +1257,12 @@ export function evaluateSlopePassability(profileId, spec = {}) {
   };
 }
 
-// ---------------------------------------------------------------- опорные точки Гостомеля (AO, 36UUB)
+// ---------------------------------------------------------------- опорные точки локального набора данных
 
 // Опорные точки встроенного локального набора местности — данные (data/local_terrain/*.json), не логика.
 const REFERENCE_RAW = defaultLocalTerrainDataset()?.referencePoints ?? [];
 
-export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) => {
+export const LOCAL_DATASET_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) => {
   const mgrs = latLonToMgrs(r.lat, r.lon, 1);
   const u = toUtm(mgrs);
   return Object.freeze({
@@ -1279,10 +1279,16 @@ export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze(REFERENCE_RAW.map((r) 
   });
 }));
 
-export function hostomelReferencePoint(id) {
-  const p = HOSTOMEL_AO_REFERENCE_POINTS.find((q) => q.id === id);
+export function localDatasetReferencePoint(id) {
+  const p = LOCAL_DATASET_AO_REFERENCE_POINTS.find((q) => q.id === id);
   if (!p) throw new RangeError("Unknown local reference point: " + id);
   return p;
 }
 
 export { distanceMeters, azimuthDeg, offsetMeters, mgrsToLatLon, latLonToMgrs, utmToMgrs };
+
+/** @deprecated Устаревшее имя; используйте LOCAL_DATASET_AO_REFERENCE_POINTS. */
+export { LOCAL_DATASET_AO_REFERENCE_POINTS as HOSTOMEL_AO_REFERENCE_POINTS };
+
+/** @deprecated Устаревшее имя; используйте localDatasetReferencePoint. */
+export { localDatasetReferencePoint as hostomelReferencePoint };

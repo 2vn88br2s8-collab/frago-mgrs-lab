@@ -6,7 +6,7 @@ import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json
 // лучи метрической видимости LOS (src/physical_los.js) с видимым и перекрытым участками,
 // точные screenToWorld / worldToScreen и тач-дружелюбный хит-тест знаков (>= 44 px на таче).
 
-import {
+import { resolveHemisphere,
   latLonToMgrs, latLonToUtm, utmToLatLon, utmToMgrs, distanceMeters, toUtm, describePosition, latitudeBand,
 } from "../src/mgrs.js";
 import { computeLineOfSight } from "../src/physical_los.js";
@@ -43,6 +43,7 @@ export function mapPointHemisphere(pt, viewCenterLat) {
   if (pt && (pt.hemisphere === "N" || pt.hemisphere === "S")) return pt.hemisphere;
   if (pt && typeof pt.latitude === "number" && Number.isFinite(pt.latitude)) return pt.latitude < 0 ? "S" : "N";
   if (pt && typeof pt.lat === "number" && Number.isFinite(pt.lat)) return pt.lat < 0 ? "S" : "N";
+  if (!(pt && pt.band) && !Number.isFinite(viewCenterLat)) return resolveHemisphere(null);
   const band = pt && pt.band ? String(pt.band).toUpperCase() : mapLatitudeBand(viewCenterLat);
   const i = MAP_LATITUDE_BANDS.indexOf(band);
   if (band.length !== 1 || i < 0) throw new RangeError("Неизвестная широтная зона MGRS: " + String(band));
@@ -2078,12 +2079,12 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const ub = toUtm(b);
     let eb = ub.eastingM; let nb = ub.northingM;
     if (ub.zone !== ua.zone) {
-      const hb = ub.hemisphere ?? (b && typeof b === "object" && Number.isFinite(b.lat) ? (b.lat < 0 ? "S" : "N") : mapPointHemisphere(ub, centerLat));
+      const hb = ((ub.hemisphere === "N" || ub.hemisphere === "S") ? ub.hemisphere : resolveHemisphere(ub.hemisphere ?? null, (b && typeof b === "object" && Number.isFinite(b.lat) ? { lat: b.lat } : mapPointHemisphere(ub, centerLat))));
       const ll = utmToLatLon(ub.zone, hb, ub.eastingM, ub.northingM);
       const re = latLonToUtm(ll.lat, ll.lon, { zone: ua.zone });
       eb = re.eastingM; nb = re.northingM;
     }
-    const d = describePosition({ zone: ua.zone, hemisphere: ua.hemisphere ?? (a && typeof a === "object" && Number.isFinite(a.lat) ? (a.lat < 0 ? "S" : "N") : mapPointHemisphere(ua, centerLat)), eastingM: ua.eastingM + (eb - ua.eastingM) * t, northingM: ua.northingM + (nb - ua.northingM) * t });
+    const d = describePosition({ zone: ua.zone, hemisphere: ((ua.hemisphere === "N" || ua.hemisphere === "S") ? ua.hemisphere : resolveHemisphere(ua.hemisphere ?? null, (a && typeof a === "object" && Number.isFinite(a.lat) ? { lat: a.lat } : mapPointHemisphere(ua, centerLat)))), eastingM: ua.eastingM + (eb - ua.eastingM) * t, northingM: ua.northingM + (nb - ua.northingM) * t });
     return { lat: d.lat, lon: d.lon };
   }
 
@@ -2784,12 +2785,12 @@ export function createMgrsMapLayer(canvas, options = {}) {
   /** Зона UTM текущего вида карты (по центру вида). */
   function viewUtmZone() {
     const u = latLonToUtm(centerLat, centerLon);
-    return { zone: u.zone, hemisphere: u.hemisphere ?? (centerLat < 0 ? "S" : "N") };
+    return { zone: u.zone, hemisphere: ((u.hemisphere === "N" || u.hemisphere === "S") ? u.hemisphere : resolveHemisphere(u.hemisphere ?? null, { lat: centerLat })) };
   }
 
   function utmToScreen(x, y, zone = null, hemisphere = null) {
     try {
-      const vz = zone ? { zone, hemisphere: hemisphere ?? viewUtmZone().hemisphere } : viewUtmZone();
+      const vz = zone ? { zone, hemisphere: ((hemisphere === "N" || hemisphere === "S") ? hemisphere : resolveHemisphere(hemisphere ?? null, viewUtmZone().hemisphere)) } : viewUtmZone();
       const ll = utmToLatLon(vz.zone, vz.hemisphere, x, y);
       return worldToScreen(ll.lat, ll.lon);
     } catch {

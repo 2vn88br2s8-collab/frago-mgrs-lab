@@ -2,8 +2,8 @@
 // Наборы лежат в data/local_terrain/*.json и выбираются только по пересечению bbox района боя
 // с extent набора — никогда по названию места. Чистый ES-модуль без DOM.
 
-import HOSTOMEL_LOCAL from "../data/local_terrain/hostomel.json" with { type: "json" };
-import { mgrsToLatLon, utmToLatLon } from "./mgrs.js";
+import BUILTIN_LOCAL_DATASET from "../data/local_terrain/hostomel.json" with { type: "json" };
+import { resolveHemisphere, mgrsToLatLon, utmToLatLon } from "./mgrs.js";
 
 function deepFreeze(o) {
   if (o && typeof o === "object" && !Object.isFrozen(o)) {
@@ -76,7 +76,7 @@ export function computeLocalDatasetCoverage(ds, marginM = LOCAL_DATASET_COVERAGE
     else if (typeof o.e === "number" && typeof o.n === "number" && Number.isInteger(zone)) {
       const l = utmToLatLon(zone, hemiOf(), o.e, o.n); add(l.lat, l.lon);
     } else if (typeof o.eastingM === "number" && typeof o.northingM === "number" && Number.isInteger(o.zone ?? zone)) {
-      const l = utmToLatLon(o.zone ?? zone, o.hemisphere ?? hemiOf(), o.eastingM, o.northingM); add(l.lat, l.lon);
+      const l = utmToLatLon(o.zone ?? zone, ((o.hemisphere === "N" || o.hemisphere === "S") ? o.hemisphere : resolveHemisphere(o.hemisphere ?? null, hemiOf())), o.eastingM, o.northingM); add(l.lat, l.lon);
     }
     for (const v of Object.values(o)) walk(v);
   };
@@ -92,7 +92,7 @@ export function computeLocalDatasetCoverage(ds, marginM = LOCAL_DATASET_COVERAGE
 }
 
 /** Все зарегистрированные локальные наборы. Добавление нового района = новый JSON + строка здесь. */
-export const LOCAL_TERRAIN_DATASETS = deepFreeze([HOSTOMEL_LOCAL].map((ds) => ({
+export const LOCAL_TERRAIN_DATASETS = deepFreeze([BUILTIN_LOCAL_DATASET].map((ds) => ({
   ...ds,
   fileExtent: ds.extent,
   extent: computeLocalDatasetCoverage(ds),
@@ -123,7 +123,7 @@ export function localTerrainDatasetsForBbox(bbox) {
 }
 
 /**
- * Встроенный офлайн-набор для именованных совместимых API (createHostomelTerrainEnv и модульные
+ * Встроенный офлайн-набор для именованных совместимых API (универсальные конструкторы сред и модульные
  * elevationAt/slopeAt/coverAt без env). Это данные, а не место в логике: берётся набор с
  * defaultOffline === true, иначе первый зарегистрированный.
  */

@@ -8,8 +8,8 @@
 //   Узлы сетки лежат на кромках: узел (col, row) имеет u = col / (cols - 1), v = row / (rows - 1).
 //   Свет «с северо-запада» (азимут 315°) приходит из левого верхнего угла изображения.
 
-import { latLonToUtm } from "./mgrs.js";
-import { createHostomelTerrainEnv, elevationAt as demElevationAt, getActiveAoGridFrame } from "./terrain_dem.js";
+import { resolveHemisphere, latLonToUtm } from "./mgrs.js";
+import { createLocalDatasetTerrainEnv, elevationAt as demElevationAt, getActiveAoGridFrame } from "./terrain_dem.js";
 import { queryTerrainSampleSync, queryTerrainSample } from "./terrain_providers.js";
 
 const DEG = Math.PI / 180;
@@ -78,10 +78,11 @@ export function normalizeBounds(bounds, opts = {}) {
   if (maxE < minE) [minE, maxE] = [maxE, minE];
   if (maxN < minN) [minN, maxN] = [maxN, minN];
   if (!(maxE > minE) || !(maxN > minN)) throw new RangeError("bounds: область должна иметь ненулевую ширину и высоту");
-  // Полушарие: явное, по широтной зоне в строке зоны ("36U"), по широте bounds, иначе активная сетка AO, иначе null.
+  // Полушарие: явное, по широтной зоне в строке зоны (номер + буква MGRS), по широте bounds, иначе активная сетка AO, иначе null.
   let hemisphere = null;
   const hRaw = opts.hemisphere ?? bounds.hemisphere;
   if (hRaw === "N" || hRaw === "S") hemisphere = hRaw;
+  else if (hRaw !== undefined && hRaw !== null) hemisphere = resolveHemisphere(hRaw);
   if (!hemisphere) {
     for (const z of [opts.zone, bounds.zone, bounds.gridZone]) {
       const m = typeof z === "string" ? z.trim().match(/^\d{1,2}\s*([C-HJ-NP-X])/i) : null;
@@ -90,7 +91,7 @@ export function normalizeBounds(bounds, opts = {}) {
   }
   if (!hemisphere && kind === "latlon") {
     const cLat = (firstNum(bounds.minLat, bounds.latMin, bounds.south) + firstNum(bounds.maxLat, bounds.latMax, bounds.north)) / 2;
-    hemisphere = cLat < 0 ? "S" : "N";
+    hemisphere = resolveHemisphere({ lat: cLat });
   }
   if (!hemisphere) { const f = getActiveAoGridFrame(); if (f) hemisphere = f.hemisphere; }
   return { minEasting: minE, maxEasting: maxE, minNorthing: minN, maxNorthing: maxN, zone, hemisphere, inputKind: kind };
@@ -167,7 +168,7 @@ function safeZ(z, fallbackFn, e, n) {
  *   1) opts.getElevationM(easting, northing);
  *   2) провайдеры src/terrain_providers.js (FABDEM v1.2 → Copernicus GLO-30 → офлайн terrain_dem),
  *      синхронно через queryTerrainSampleSync (opts.registry — свой реестр; opts.useProviders === false — пропустить);
- *   3) opts.terrainEnv.elevationAt или createHostomelTerrainEnv() из src/terrain_dem.js.
+ *   3) opts.terrainEnv.elevationAt или createLocalDatasetTerrainEnv(id набора) из src/terrain_dem.js.
  */
 export function sampleElevationField(bounds, opts = {}) {
   const b = normalizeBounds(bounds, opts);

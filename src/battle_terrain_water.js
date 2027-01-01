@@ -417,7 +417,7 @@ export function withUtmZone(p) {
     eastingM: r2(u.eastingM),
     northingM: r2(u.northingM),
     zone: u.zone,
-    hemisphere: u.hemisphere ?? (p.lat >= 0 ? "N" : "S"),
+    hemisphere: ((u.hemisphere === "N" || u.hemisphere === "S") ? u.hemisphere : resolveHemisphere(u.hemisphere ?? null, { lat: p.lat })),
   };
 }
 
@@ -956,10 +956,10 @@ export function pointToUtmSafe(p, zone, hemisphere = null) {
     const u = latLonToUtm(p.lat, p.lon, zone);
     return { e: u.eastingM, n: u.northingM };
   }
-  const u = toUtm(withHemisphere(p, typeof hemisphere === "string" ? hemisphere : null));
+  const u = toUtm(withHemisphere(p, (hemisphere === "N" || hemisphere === "S") ? hemisphere : null));
   const h = resolveHemisphere(u);
   // Без явного полушария целевая сетка остаётся в полушарии самой точки.
-  const targetH = hemisphere ?? h;
+  const targetH = ((hemisphere === "N" || hemisphere === "S") ? hemisphere : resolveHemisphere(hemisphere ?? null, h));
   if (u.zone === zone && h === targetH) {
     return { e: u.eastingM, n: u.northingM };
   }

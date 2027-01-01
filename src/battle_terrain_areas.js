@@ -7,7 +7,7 @@
 // Застройка: отдельные здания не загружаются; зоны жилой/промышленной/коммерческой застройки и
 // населённых пунктов считаются зонами kind "building" с плотностью urban_light — допущение.
 
-import { latLonToUtm, utmToLatLon, mgrsToUtm, describePosition } from "./mgrs.js";
+import { resolveHemisphere, latLonToUtm, utmToLatLon, mgrsToUtm, describePosition } from "./mgrs.js";
 import { getSoilLiteAtLatLon, SOIL_DATA } from "./theater_soil_map.js";
 import {
   localTerrainDatasetsForBbox, localAreaZonesForBbox as localAreaZonesFromData,
@@ -43,8 +43,8 @@ export const AREA_BUILTUP_TAGS = Object.freeze({
 });
 export const AREA_WETLAND_TAGS = Object.freeze({ natural: ["wetland"] });
 
-// Протяжённость зон встроенного локального набора (из data/local_terrain/*.json). Имя экспорта сохранено для совместимости.
-export const HOSTOMEL_ZONES_EXTENT = Object.freeze({ ...(defaultLocalTerrainDataset()?.extent ?? {}) });
+// Протяжённость зон встроенного локального набора (из data/local_terrain/*.json).
+export const LOCAL_DATASET_ZONES_EXTENT = Object.freeze({ ...(defaultLocalTerrainDataset()?.extent ?? {}) });
 
 export const BATTLE_AREAS_LABELS_RU = Object.freeze({
   areas: Object.freeze({
@@ -436,7 +436,7 @@ function stitchRings(members) {
 // корректны в любой зоне UTM и в обоих полушариях.
 function zonePoint(lat, lon) {
   const u = latLonToUtm(lat, lon);
-  const hemisphere = u.hemisphere ?? (lat >= 0 ? "N" : "S");
+  const hemisphere = ((u.hemisphere === "N" || u.hemisphere === "S") ? u.hemisphere : resolveHemisphere(u.hemisphere ?? null, { lat }));
   const d = describePosition({ zone: u.zone, hemisphere, eastingM: u.eastingM, northingM: u.northingM });
   return {
     eastingM: r2(u.eastingM), northingM: r2(u.northingM), easting: r2(u.eastingM), northing: r2(u.northingM),
@@ -460,7 +460,7 @@ function makeZone(id, kind, ringLL, extra = {}) {
 }
 
 /**
- * Полигоны Overpass → зоны kind forest / building в форме зон terrain_dem (UTM 36N + MGRS).
+ * Полигоны Overpass → зоны kind forest / building в форме зон terrain_dem (UTM + MGRS).
  */
 export function buildAreaZonesFromOsm(payload, request, opts = {}) {
   const bbox = request.bbox;
@@ -548,13 +548,13 @@ export function localAreaZonesForBbox(b) {
   return localAreaZonesFromData(b);
 }
 
-/** Совместимость: прежнее имя, теперь проверка пересечения с любым локальным набором. */
-export function bboxOverlapsHostomel(b) {
+/** Пересечение с любым локальным набором данных. */
+export function overlapsLocalDataset(b) {
   return bboxOverlapsLocalTerrain(b);
 }
 
-/** Совместимость: зоны леса/застройки переданного списка зон встроенного набора. */
-export function hostomelLocalAreaZones(zones) {
+/** Зоны леса/застройки переданного списка зон встроенного набора. */
+export function localDatasetZones(zones) {
   return (zones ?? []).filter((z) => z.kind === "forest" || z.kind === "treeline" || z.kind === "building")
     .map((z) => ({ ...z, polygon: z.polygon.map((p) => ({ ...p })), source: "local_" + (defaultLocalTerrainDataset()?.id ?? "local") }));
 }
@@ -659,7 +659,7 @@ export function pointToLatLon(p, zone, hemi) {
   if (typeof p.mgrs === "string") return pointToLatLon(p.mgrs, zone, hemi);
   const e = typeof p.eastingM === "number" ? p.eastingM : p.easting;
   const n = typeof p.northingM === "number" ? p.northingM : p.northing;
-  if (typeof e === "number" && typeof n === "number") return utmToLatLon(p.zone ?? zone, p.hemisphere ?? hemi, e, n);
+  if (typeof e === "number" && typeof n === "number") return utmToLatLon(p.zone ?? zone, ((p.hemisphere === "N" || p.hemisphere === "S") ? p.hemisphere : resolveHemisphere(p.hemisphere ?? null, hemi ?? null)), e, n);
   return null;
 }
 

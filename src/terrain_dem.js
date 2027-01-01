@@ -1,6 +1,6 @@
-// Непрерывный рельеф (DEM) AO Гостомеля (36UUB), карта препятствий и укрытий,
+// Непрерывный рельеф (DEM) AO по локальным наборам данных, карта препятствий и укрытий,
 // подготовка реальных дистанций и LOS «боец против бойца» для src/squad_combat.js.
-// Объединяет опорные высоты HOSTOMEL_AO_REFERENCE_POINTS (src/physical_los.js),
+// Объединяет опорные высоты LOCAL_DATASET_AO_REFERENCE_POINTS (src/physical_los.js),
 // непрерывную LOS src/physical_los.js, препятствия маршрутизатора src/mgrs_pathfinding.js,
 // боевые порядки src/maneuver_modes.js, дымовые завесы (как в src/fow_istar.js)
 // и инженерные фортификации src/engineering.js.
@@ -54,7 +54,7 @@ export function createAoGridFrame(bboxOrCenter) {
     if (lat !== null) {
       const u = latLonToUtm(lat, lon);
       zone = u.zone;
-      hemisphere = u.hemisphere ?? (lat < 0 ? "S" : "N");
+      hemisphere = ((u.hemisphere === "N" || u.hemisphere === "S") ? u.hemisphere : resolveHemisphere(u.hemisphere ?? null, { lat }));
     } else if (Number.isInteger(src.zone)) {
       zone = src.zone;
       hemisphere = resolveHemisphere(src);
@@ -75,7 +75,7 @@ export function createAoGridFrame(bboxOrCenter) {
     toLatLon(g) {
       const e = typeof g?.e === "number" ? g.e : (g?.eastingM ?? g?.easting ?? g?.x ?? g?.[0]);
       const n = typeof g?.n === "number" ? g.n : (g?.northingM ?? g?.northing ?? g?.y ?? g?.[1]);
-      return utmToLatLon(g?.zone ?? zone, g?.hemisphere ?? hemisphere, e, n);
+      return utmToLatLon(g?.zone ?? zone, ((g?.hemisphere === "N" || g?.hemisphere === "S") ? g?.hemisphere : resolveHemisphere(g?.hemisphere ?? null, hemisphere)), e, n);
     },
     describe(e, n) { return framePoint(frame, e, n); },
   };
@@ -207,7 +207,7 @@ function toFrameGrid(pos, frame) {
   }
   const u = toUtm(p);
   if (ZONE === null) return { e: u.eastingM, n: u.northingM }; // без сетки района — собственная зона точки
-  const h = u.hemisphere ?? HEMI;
+  const h = ((u.hemisphere === "N" || u.hemisphere === "S") ? u.hemisphere : resolveHemisphere(u.hemisphere ?? null, HEMI ?? null));
   if (u.zone === ZONE && h === HEMI) return { e: u.eastingM, n: u.northingM };
   const ll = utmToLatLon(u.zone, h, u.eastingM, u.northingM);
   const re = latLonToUtm(ll.lat, ll.lon, { zone: ZONE });
@@ -232,10 +232,10 @@ function aoPoint(e, n, frame = null) {
  * Опорные точки DEM встроенного локального набора: опорные высоты района + модельные точки.
  * Данные: data/local_terrain/*.json (имя экспорта сохранено для совместимости).
  */
-export const HOSTOMEL_DEM_CONTROL_POINTS = Object.freeze((LOCAL_DATASET?.controlPoints ?? []).map((p) => Object.freeze({ ...p })));
+export const LOCAL_DATASET_DEM_CONTROL_POINTS = Object.freeze((LOCAL_DATASET?.controlPoints ?? []).map((p) => Object.freeze({ ...p })));
 
 /** JSON-сериализуемые дескрипторы препятствий и укрытий встроенного локального набора (UTM сетки набора + MGRS 1 м). */
-export const HOSTOMEL_TERRAIN_ZONES = Object.freeze((LOCAL_DATASET?.zones ?? []).map((z) => Object.freeze({
+export const LOCAL_DATASET_TERRAIN_ZONES = Object.freeze((LOCAL_DATASET?.zones ?? []).map((z) => Object.freeze({
   ...z,
   ...(z.polygon ? { polygon: z.polygon.map((p) => Object.freeze({ ...p })) } : {}),
   ...(z.points ? { points: z.points.map((p) => Object.freeze({ ...p })) } : {}),
@@ -802,17 +802,17 @@ function withInternal(zones) {
 }
 
 /**
- * Непрерывное окружение AO Гостомеля.
+ * Непрерывное окружение AO по локальному набору данных.
  * options: { controlPoints?, riverCut = true, railEmbankment = true, zones?, extraZones?, engineeringState?, smokeClouds? }
  */
 let BASE_ZONES_INTERNAL = null;
 
 function datasetControlPoints(ds) {
-  if (ds === LOCAL_DATASET) return HOSTOMEL_DEM_CONTROL_POINTS;
+  if (ds === LOCAL_DATASET) return LOCAL_DATASET_DEM_CONTROL_POINTS;
   return Object.freeze((ds?.controlPoints ?? []).map((p) => Object.freeze({ ...p })));
 }
 function datasetZones(ds) {
-  if (ds === LOCAL_DATASET) return HOSTOMEL_TERRAIN_ZONES;
+  if (ds === LOCAL_DATASET) return LOCAL_DATASET_TERRAIN_ZONES;
   return Object.freeze((ds?.zones ?? []).map((z) => Object.freeze({
     ...z,
     ...(z.polygon ? { polygon: z.polygon.map((p) => Object.freeze({ ...p })) } : {}),
@@ -849,7 +849,7 @@ export function createLocalTerrainEnv(datasetIdOrBbox, options = {}) {
 
 /**
  * Универсальный конструктор среды встроенного локального набора данных.
- * datasetId — id набора из src/local_terrain_data.js; options — как у createHostomelTerrainEnv.
+ * datasetId — id набора из src/local_terrain_data.js; options — параметры среды (controlPoints, riverCut, railEmbankment, zones, extraZones, engineeringState, smokeClouds).
  * Неизвестный id — ошибка с перечнем доступных наборов.
  */
 export function createLocalDatasetTerrainEnv(datasetId, options = {}) {
@@ -873,9 +873,10 @@ export function findLocalDatasetForBbox(bbox) {
   return ds ? { id: ds.id, bbox: { ...ds.extent } } : null;
 }
 
-/** Совместимость: среда встроенного набора по умолчанию (или options.localDataset). */
-export function createHostomelTerrainEnv(options = {}) {
-  return buildLocalTerrainEnv(options.localDataset ?? LOCAL_DATASET, options);
+/** Среда встроенного набора по умолчанию (или options.localDataset). */
+function createDefaultLocalDatasetTerrainEnv(options = {}) {
+  if (options.localDataset || !LOCAL_DATASET) return buildLocalTerrainEnv(options.localDataset ?? LOCAL_DATASET, options);
+  return createLocalDatasetTerrainEnv(LOCAL_DATASET.id, options);
 }
 
 function buildLocalTerrainEnv(DS, options = {}) {
@@ -907,7 +908,7 @@ function buildLocalTerrainEnv(DS, options = {}) {
   const osmParsed = normalizeOsmBuildings(options.osmBuildings, { elevationAt: (e, n) => model(e, n) });
   let zones;
   if (DS === LOCAL_DATASET && baseZones === DS_ZONES && !(options.extraZones && options.extraZones.length) && osmParsed.length === 0) {
-    if (!BASE_ZONES_INTERNAL) BASE_ZONES_INTERNAL = withInternal(HOSTOMEL_TERRAIN_ZONES);
+    if (!BASE_ZONES_INTERNAL) BASE_ZONES_INTERNAL = withInternal(LOCAL_DATASET_TERRAIN_ZONES);
     zones = BASE_ZONES_INTERNAL.slice();
   } else {
     zones = withInternal([...baseZones, ...(options.extraZones ?? []), ...osmParsed.map(osmBuildingZone)]);
@@ -1054,14 +1055,14 @@ function buildLocalTerrainEnv(DS, options = {}) {
 
 let DEFAULT_ENV = null;
 function defaultEnv() {
-  if (!DEFAULT_ENV) DEFAULT_ENV = createHostomelTerrainEnv();
+  if (!DEFAULT_ENV) DEFAULT_ENV = createDefaultLocalDatasetTerrainEnv();
   return DEFAULT_ENV;
 }
 
-/** Высота рельефа AO Гостомеля (модель по умолчанию). Те же соглашения вызова, что и у env.elevationAt. */
+/** Высота рельефа AO по локальному набору данных (модель по умолчанию). Те же соглашения вызова, что и у env.elevationAt. */
 export function elevationAt(a, b) { return defaultEnv().elevationAt(a, b); }
 
-/** Уклон рельефа AO Гостомеля (модель по умолчанию). */
+/** Уклон рельефа AO по локальному набору данных (модель по умолчанию). */
 export function slopeAt(a, b, opts) { return defaultEnv().slopeAt(a, b, opts); }
 
 /**
@@ -1421,7 +1422,7 @@ function zonePolyEN(z) {
 
 /**
  * Высота препятствия (лес, лесополоса, здание, кустарник, вал) над рельефом в точке, м.
- * envOrZones: окружение createHostomelTerrainEnv, массив зон/препятствий или null (AO Гостомеля по умолчанию).
+ * envOrZones: окружение createLocalDatasetTerrainEnv, массив зон/препятствий или null (локальный набор данных по умолчанию).
  */
 export function obstacleHeightAt(a, b = undefined, envOrZones = null) {
   let env = envOrZones;
@@ -1873,5 +1874,11 @@ export { parseOsmBuilding };
 export { getBuildingOpElevation, getBuildingCoverProfile, parseOsmLengthM, OSM_BUILDING_DEFAULTS } from "./terrain_providers.js";
 
 export { distanceMeters };
-/** Опорные точки встроенного локального набора (данные). Имя экспорта сохранено для совместимости. */
-export const HOSTOMEL_AO_REFERENCE_POINTS = Object.freeze((LOCAL_DATASET?.referencePoints ?? []).map((p) => Object.freeze({ ...p })));
+/** Опорные точки встроенного локального набора (данные). */
+export const LOCAL_DATASET_AO_REFERENCE_POINTS = Object.freeze((LOCAL_DATASET?.referencePoints ?? []).map((p) => Object.freeze({ ...p })));
+
+/** @deprecated Устаревшее имя; используйте createLocalDatasetTerrainEnv. */
+export { createDefaultLocalDatasetTerrainEnv as createHostomelTerrainEnv };
+
+/** @deprecated Устаревшее имя; используйте LOCAL_DATASET_TERRAIN_ZONES. */
+export { LOCAL_DATASET_TERRAIN_ZONES as HOSTOMEL_TERRAIN_ZONES };

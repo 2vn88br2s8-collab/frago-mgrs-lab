@@ -1,3 +1,4 @@
+import LEGACY_LOCAL_DATASET from "../data/local_terrain/hostomel.json" with { type: "json" };
 // WGS-84 <-> UTM <-> MGRS. Чистые функции без DOM и без случайности.
 // Прямая/обратная поперечная проекция Меркатора — ряды Krüger (Karney 2011, порядок n^6),
 // точность на уровне миллиметров внутри зоны UTM.
@@ -155,8 +156,9 @@ export function latLonToUtm(lat, lon, opts = {}) {
 /** UTM -> широта/долгота (градусы). */
 export function utmToLatLon(zone, hemisphere, eastingM, northingM) {
   if (!Number.isInteger(zone) || zone < 1 || zone > 60) throw new RangeError(`Invalid UTM zone: ${zone}`);
-  const hemi = hemisphere === "N" || hemisphere === "S" ? hemisphere : String(hemisphere).toUpperCase();
-  if (hemi !== "N" && hemi !== "S") throw new RangeError(`Invalid hemisphere: ${hemisphere}`);
+  const hemi = hemisphere === "N" || hemisphere === "S" ? hemisphere
+    : (hemisphere === undefined || hemisphere === null ? resolveHemisphere(null) : null);
+  if (hemi !== "N" && hemi !== "S") throw new RangeError("Неизвестное полушарие UTM (hemisphere): " + String(hemisphere) + "; допустимы только N или S");
   assertFinite(eastingM, "eastingM");
   assertFinite(northingM, "northingM");
   if (zone === lastUtmZone && hemi === lastUtmHemi && eastingM === lastUtmE && northingM === lastUtmN) {
@@ -360,8 +362,7 @@ export function mgrsToLatLon(mgrsStr, opts = {}) {
  */
 function hemisphereOf(h, pos) {
   if (h === "N" || h === "S") return h;
-  if (typeof h === "string" && (h.toUpperCase() === "N" || h.toUpperCase() === "S")) return h.toUpperCase();
-  if (h !== undefined && h !== null) throw new RangeError("Invalid hemisphere: " + h);
+  if (h !== undefined && h !== null) throw new RangeError("Неизвестное полушарие UTM (hemisphere): " + String(h) + "; допустимы только N или S");
   const lat = typeof pos?.lat === "number" ? pos.lat : (typeof pos?.latitude === "number" ? pos.latitude : null);
   if (lat !== null && Number.isFinite(lat)) return lat < 0 ? "S" : "N";
   throw new RangeError("Не задано полушарие UTM (hemisphere): у позиции нет широты, укажите hemisphere N или S");
@@ -376,7 +377,7 @@ export function setActiveFrameHemisphere(hemisphere) {
 function inferredHemisphere(o) {
   if (o === null || o === undefined) return null;
   if (o === "N" || o === "S") return o;
-  if (typeof o !== "object") throw new RangeError("Invalid hemisphere: " + String(o));
+  if (typeof o !== "object") throw new RangeError("Неизвестное полушарие UTM (hemisphere): " + String(o) + "; допустимы только N или S");
   const h = o.hemisphere;
   if (h === "N" || h === "S") return h;
   if (h !== undefined && h !== null) return hemisphereOf(h, o);
@@ -551,11 +552,11 @@ export function offsetMeters(pos, dxEastM, dyNorthM) {
 }
 
 // ---------- Мост к устаревшей сеточной карте (квадраты 100 м или гексы) ----------
-// Устаревшая карта Гостомеля: северо-западный угол bounds = (GEO_NORTH 50.6260, GEO_WEST 30.1020),
+// Устаревшая карта локального набора: северо-западный угол bounds = legacyGridAnchor (из файла данных),
 // локальные метры [mx восток, my юг]; квадратная клетка (sx, sy) имеет центр ((sx+0.5)*100, (sy+0.5)*100).
 // Гексы flat-top odd-q: центр col -> mx = HEX_S + col*1.5*HEX_S; row -> my = 50 + row*100 + (col нечёт ? 50 : 0).
 
-export const HOSTOMEL_LEGACY_ANCHOR = Object.freeze({ lat: 50.626, lon: 30.102 });
+export const LOCAL_DATASET_LEGACY_ANCHOR = Object.freeze({ lat: LEGACY_LOCAL_DATASET.legacyGridAnchor.lat, lon: LEGACY_LOCAL_DATASET.legacyGridAnchor.lon });
 const HEX_D = 100;
 const HEX_S = HEX_D / Math.sqrt(3);
 
@@ -672,3 +673,6 @@ function cubeRound(qf, rf) {
 }
 
 export const _internal = { HEX_S, DELTA };
+
+/** @deprecated Устаревшее имя; используйте LOCAL_DATASET_LEGACY_ANCHOR. */
+export { LOCAL_DATASET_LEGACY_ANCHOR as HOSTOMEL_LEGACY_ANCHOR };

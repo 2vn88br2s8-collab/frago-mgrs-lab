@@ -12,7 +12,7 @@ import {
 } from "./terrain_dem.js";
 import { localTerrainDatasetsForBbox } from "./local_terrain_data.js";
 import { buildSandboxRoadSegments } from "./sandbox_road_segments.js";
-import { latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
+import { resolveHemisphere, latLonToUtm, utmToLatLon, mgrsToUtm } from "./mgrs.js";
 import { clearLosCache } from "./physical_los.js";
 import { setBattleElevationFrame } from "./pathfinding_relief_grid.js";
 import * as AREAS from "./battle_terrain_areas.js";
@@ -1129,10 +1129,10 @@ export async function loadBattleTerrain(request, options = {}) {
 
   // ---------- 3. Слой лесов и застройки ----------
   // Основной источник — растр земного покрова; запасной — полигоны Overpass; откат — пустой слой
-  // (+ локальные зоны Гостомеля, если район боя их пересекает).
+  // (+ локальные зоны набора данных, если район боя их пересекает).
   const simplifyM = Number(normReq.areas?.simplifyM) > 0 ? Number(normReq.areas.simplifyM) : AREAS.AREAS_SIMPLIFY_M;
   // Локальные наборы данных выбираются по пересечению bbox района боя с их extent.
-  const localHostomel = localTerrainDatasetsForBbox(bbox).length > 0;
+  const localDataset = localTerrainDatasetsForBbox(bbox).length > 0;
   const reasonOf = (err) => ((err instanceof ByteCapExceededError || err?.code === "BYTE_CAP_EXCEEDED") ? "byte_cap_exceeded" : (err?.name === "AbortError" ? "aborted" : "network_error"));
   let areasResult;
   if (!areasEnabled) {
@@ -1220,13 +1220,13 @@ export async function loadBattleTerrain(request, options = {}) {
     }
   }
   areasResult.simplifyM = simplifyM;
-  areasResult.localHostomel = localHostomel && areasResult.fallback === true;
+  areasResult.localDataset = localDataset && areasResult.fallback === true;
   areasResult.forests = areasResult.zones.filter((z) => z.kind === "forest" || z.kind === "treeline");
   areasResult.buildings = areasResult.zones.filter((z) => z.kind === "building");
   areasResult.count = areasResult.zones.length;
   areasResult.labelRu = areasResult.source === "online_network"
     ? (areasResult.count ? BATTLE_AREAS_LABELS_RU.areas.loaded(areasResult.count) : BATTLE_AREAS_LABELS_RU.areas.empty)
-    : areasResult.localHostomel ? BATTLE_AREAS_LABELS_RU.areas.local
+    : areasResult.localDataset ? BATTLE_AREAS_LABELS_RU.areas.local
       : areasResult.fallbackReason === "offline" ? BATTLE_AREAS_LABELS_RU.areas.offline
         : areasResult.fallbackReason === "disabled" ? BATTLE_AREAS_LABELS_RU.areas.empty : BATTLE_AREAS_LABELS_RU.areas.failed;
 
@@ -1461,7 +1461,7 @@ function resolveLatLonFromPoint(p, defaultZone, defaultHemisphere) {
     const e = typeof p.eastingM === "number" ? p.eastingM : (typeof p.easting === "number" ? p.easting : null);
     const n = typeof p.northingM === "number" ? p.northingM : (typeof p.northing === "number" ? p.northing : null);
     if (e !== null && n !== null) {
-      return utmToLatLon(p.zone ?? defaultZone, p.hemisphere ?? defaultHemisphere, e, n);
+      return utmToLatLon(p.zone ?? defaultZone, ((p.hemisphere === "N" || p.hemisphere === "S") ? p.hemisphere : resolveHemisphere(p.hemisphere ?? null, defaultHemisphere ?? null)), e, n);
     }
   }
   return null;
@@ -1482,7 +1482,7 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   const aoGridFrame = createAoGridFrame(bbox);
   const centerUtm = latLonToUtm((bbox.latMin + bbox.latMax) / 2, (bbox.lonMin + bbox.lonMax) / 2);
   const defaultZone = options.zone ?? centerUtm.zone;
-  const defaultHemisphere = options.hemisphere ?? centerUtm.hemisphere;
+  const defaultHemisphere = ((options.hemisphere === "N" || options.hemisphere === "S") ? options.hemisphere : resolveHemisphere(options.hemisphere ?? null, centerUtm.hemisphere));
   const grid = loaded?.relief?.grid ?? null;
   // Локальная офлайн-модель рельефа применима только там, где есть локальный набор данных;
   // вне его extent без загруженного рельефа — плоская базовая высота (по умолчанию 0 м, options.flatElevationM),
@@ -1580,9 +1580,9 @@ export function createBattleTerrainEnv(loaded, options = {}) {
   }
 
   // ---------- леса и застройка ----------
-  // Онлайн-зоны; при откате слоя и пересечении с Гостомелем — локальные нарисованные зоны.
+  // Онлайн-зоны; при откате слоя и пересечении с локальным набором данных — локальные нарисованные зоны.
   const areasLoaded = loaded?.areas ?? null;
-  const useLocal = Boolean(areasLoaded?.localHostomel) && options.localHostomelZones !== false;
+  const useLocal = Boolean(areasLoaded?.localDataset) && options.localDatasetZones !== false;
   const onlineZones = Array.isArray(areasLoaded?.zones) ? areasLoaded.zones : [];
   const areaZones = [...(useLocal ? AREAS.localAreaZonesForBbox(bbox) : []), ...onlineZones].map((z) => ({ ...z }));
   const forests = areaZones.filter((z) => z.kind === "forest" || z.kind === "treeline");
