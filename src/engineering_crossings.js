@@ -9,9 +9,9 @@
 import { createRng } from "./rng.js";
 import { toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import { resolveBattleFrame, contextBattleFrame, frameOfPoint } from "./battle_grid_frame.js";
-import { registerCrossing, removeCrossing, listCrossings, withUtmZone } from "./battle_terrain_water.js";
+import { registerCrossing, removeCrossing, listCrossings, withUtmZone, CROSSING_TYPE_LABELS_RU } from "./battle_terrain_water.js";
 import { getActiveSmokeScreens } from "./smoke_registry.js";
-import { evaluateDetection, normalizeSide } from "./fow_istar.js";
+import { evaluateDetection, normalizeSide, otherSide } from "./fow_istar.js";
 import { inflictWound } from "./soldier_model.js";
 import crossingRules from "../data/engineering_crossings.json" with { type: "json" };
 
@@ -160,6 +160,25 @@ function distanceMeters(a, b, state = null) {
 function crossingAnchorPoint(crossing, state = null) {
   if (!crossing) return null;
   if (crossing.position) return resolveCrossingPoint(crossing.position, state);
+  if (crossing.origin === "map") {
+    const pts = Array.isArray(crossing.polyline) && crossing.polyline.length > 0 ? crossing.polyline
+      : (Array.isArray(crossing.polygon) ? crossing.polygon : []);
+    if (pts.length === 0) return null;
+    if (Array.isArray(crossing.polyline) && crossing.polyline.length >= 2) {
+      const a = resolveCrossingPoint(pts[0], state);
+      const b = resolveCrossingPoint(pts[pts.length - 1], state);
+      if (pts.length === 2 && a && b) {
+        return resolveCrossingPoint({ lat: (a.lat + b.lat) / 2, lon: (a.lon + b.lon) / 2 }, state);
+      }
+      return resolveCrossingPoint(pts[Math.floor(pts.length / 2)], state);
+    }
+    const resolved = pts.map((q) => resolveCrossingPoint(q, state)).filter(Boolean);
+    if (!resolved.length) return null;
+    return resolveCrossingPoint({
+      lat: resolved.reduce((sum, q) => sum + q.lat, 0) / resolved.length,
+      lon: resolved.reduce((sum, q) => sum + q.lon, 0) / resolved.length,
+    }, state);
+  }
   if (Array.isArray(crossing.polyline) && crossing.polyline.length > 0) {
     const mid = crossing.polyline[Math.floor(crossing.polyline.length / 2)];
     return resolveCrossingPoint(mid, state);
@@ -544,17 +563,39 @@ export function startCrossingBuild(state, unitId, spec = {}) {
     return { ok: false, reason: v.reason, reasonRu: v.reasonRu, crossing: null };
   }
 
+  if (spec.mapCrossingId != null) {
+    if (typeSpecId(spec) !== "bridge_repair" || !isMapCrossingId(state, spec.mapCrossingId, spec)) {
+      return { ok: false, reason: "invalid_repair_target", reasonRu: "Восстанавливаемая переправа карты не найдена или указан неверный тип работ", crossing: null };
+    }
+    initMapCrossings(state, spec);
+  }
+  {
+    const explicit = typeof spec.id === "string" && spec.id.trim() ? spec.id.trim() : null;
+    if (explicit && isMapCrossingId(state, explicit, spec)) {
+      return { ok: false, reason: "duplicate_crossing_id", reasonRu: "Переправа карты с таким идентификатором уже существует", crossing: null };
+    }
+  }
+
   const { unit, side, typeSpec, waterSegment, position, polyline, site, requirements } = v;
   const stockObj = ensureBridgeParkStock(unit);
   stockObj[requirements.stockKey] = Math.max(0, (stockObj[requirements.stockKey] ?? 0) - requirements.stockRequired);
 
-  const id = typeof spec.id === "string" && spec.id.trim()
+  let id = typeof spec.id === "string" && spec.id.trim()
     ? spec.id.trim()
     : `xing_${typeSpec.id}_${eng.crossings.length + 1}`;
+  if (!(typeof spec.id === "string" && spec.id.trim())) {
+    let suffix = eng.crossings.length + 1;
+    while (isMapCrossingId(state, id, spec)) {
+      suffix += 1;
+      id = `xing_${typeSpec.id}_${suffix}`;
+    }
+  }
 
   const turn = isNum(state.turn) ? state.turn : (eng.turn ?? 0);
   const crossing = {
     id,
+    origin: "engineered",
+    ...(spec.mapCrossingId != null ? { mapCrossingId: String(spec.mapCrossingId) } : {}),
     type: typeSpec.id,
     waterCrossingType: typeSpec.waterCrossingType,
     labelRu: spec.labelRu ?? typeSpec.labelRu,
@@ -814,6 +855,9 @@ export function startCrossingDismantle(state, unitId, crossingId) {
   if (unit.side && normalizeSide(unit.side) !== crossing.side) {
     return { ok: false, reason: "wrong_side", reasonRu: "Нельзя разобрать чужую переправу в штатном порядке", crossing: null };
   }
+  if (crossing.mapCrossingId && crossing.status === "ready") {
+    return { ok: false, reason: "cannot_dismantle", reasonRu: "Восстановленная переправа карты остаётся на месте", crossing: null };
+  }
 
   if (crossing.registered) {
     removeCrossing(state, crossing.id);
@@ -841,8 +885,24 @@ export function startCrossingDismantle(state, unitId, crossingId) {
 // ---------------------------------------------------------------------------
 
 export function stepCrossingsTurn(state, opts = {}) {
-  const eng = state?.engineering;
-  if (!eng || !Array.isArray(eng.crossings) || eng.crossings.length === 0) {
+  let eng = state?.engineering;
+  let hasMap = false;
+  if (isDict(state)) {
+    hasMap = isDict(eng?.mapCrossingBaseline) || collectMapCrossings(state, opts).entries.size > 0;
+    if (hasMap) {
+      initMapCrossings(state, opts);
+      eng = state.engineering;
+    }
+  }
+  if (!eng || !Array.isArray(eng.crossings) || eng.crossings.length === 0 || (hasMap && eng.crossings.length === 0)) {
+    const detections = [];
+    if (hasMap && opts.updateFow) {
+      const detectionEnv = stepDetectionEnv(opts);
+      for (const side of ["zsu", "rf"]) {
+        const det = evaluateCrossingDetection(state, side, detectionEnv);
+        if (det.newlyDetectedIds.length > 0 || det.changedMapCrossingIds?.length > 0) detections.push(det);
+      }
+    }
     return {
       turn: isNum(opts.turn) ? opts.turn : (isNum(state?.turn) ? state.turn : 0),
       built: [],
@@ -850,7 +910,7 @@ export function stepCrossingsTurn(state, opts = {}) {
       dismantled: [],
       halted: [],
       queueAdvanced: [],
-      detections: [],
+      detections,
       logEntries: [],
     };
   }
@@ -916,6 +976,19 @@ export function stepCrossingsTurn(state, opts = {}) {
       if (c.progressMin >= c.totalBuildMin) {
         c.status = "ready";
         c.completedTurn = turn;
+        if (c.mapCrossingId) {
+          const restored = restoreMapCrossing(state, c.mapCrossingId, opts);
+          c.registered = false;
+          completed.push({ crossingId: c.id, type: c.type, registered: null, restoredMapCrossing: restored.crossing ?? null });
+          eng.crossingLog.push({
+            turn,
+            event: "crossing_completed",
+            crossingId: c.id,
+            type: c.type,
+            waterCrossingType: c.waterCrossingType,
+          });
+          continue;
+        }
         const regSpec = buildWaterRegistrySpec(c);
         const registered = registerCrossing(state, regSpec);
         c.registered = true;
@@ -983,8 +1056,8 @@ export function stepCrossingsTurn(state, opts = {}) {
   const detections = [];
   if (opts.updateFow) {
     for (const side of ["zsu", "rf"]) {
-      const det = evaluateCrossingDetection(state, side, opts.env || {});
-      if (det.newlyDetectedIds.length > 0) detections.push(det);
+      const det = evaluateCrossingDetection(state, side, stepDetectionEnv(opts));
+      if (det.newlyDetectedIds.length > 0 || det.changedMapCrossingIds?.length > 0) detections.push(det);
     }
   }
 
@@ -1092,7 +1165,10 @@ function collectUnitsOnCrossing(state, crossing, opts = {}) {
 
 export function applyCrossingDamage(state, crossingId, damageSpec = {}, opts = {}) {
   const eng = ensureCrossingState(state);
-  const crossing = eng.crossings.find((c) => c && c.id === crossingId);
+  let crossing = eng.crossings.find((c) => c && c.id === crossingId);
+  const isMap = !crossing && isMapCrossingId(state, crossingId, opts);
+  if (isMap) crossing = materializeMapCrossing(state, crossingId, opts);
+  const previousMapStatus = isMap && crossing ? crossing.status : null;
   if (!crossing) {
     return { ok: false, reason: "crossing_not_found", crossingId, damaged: false, destroyed: false, removedFromRegistry: false, damageApplied: 0, losses: [] };
   }
@@ -1133,7 +1209,9 @@ export function applyCrossingDamage(state, crossingId, damageSpec = {}, opts = {
   if (crossing.hp <= 0) {
     destroyed = true;
     crossing.status = "destroyed";
-    if (crossing.registered) {
+    if (isMap) {
+      removedFromRegistry = unregisterMapCrossing(state, crossing.id, opts);
+    } else if (crossing.registered) {
       removedFromRegistry = removeCrossing(state, crossing.id);
       crossing.registered = false;
     } else {
@@ -1149,6 +1227,8 @@ export function applyCrossingDamage(state, crossingId, damageSpec = {}, opts = {
     crossing.unitsOnCrossing = [];
   }
 
+  if (isMap && !destroyed && damageApplied > 0) crossing.status = "damaged";
+
   const turn = isNum(opts.turn) ? opts.turn : (isNum(state.turn) ? state.turn : (eng.turn ?? 0));
   eng.crossingLog.push({
     turn,
@@ -1160,6 +1240,8 @@ export function applyCrossingDamage(state, crossingId, damageSpec = {}, opts = {
     smokeMitigation: r3(smokeMitigation),
     lossesCount: losses.length,
   });
+
+  if (isMap && (damageApplied > 0 || destroyed)) notifyMapCrossing(opts, state, crossing.id, previousMapStatus);
 
   return {
     ok: true,
@@ -1181,8 +1263,22 @@ export function applyCrossingDamage(state, crossingId, damageSpec = {}, opts = {
  * оценивает разрывы impacts по всем активным переправам.
  */
 export function applyIndirectFireToCrossings(state, impacts = [], spec = {}, opts = {}) {
-  const eng = state?.engineering;
-  if (!eng || !Array.isArray(eng.crossings) || eng.crossings.length === 0 || !Array.isArray(impacts) || impacts.length === 0) {
+  let eng = state?.engineering;
+  if (!Array.isArray(impacts) || impacts.length === 0) return { results: [], destroyedIds: [] };
+  const mapTargets = [];
+  if (isDict(state)) {
+    const collected = collectMapCrossings(state, opts);
+    if (collected.entries.size > 0 || isDict(eng?.mapCrossingBaseline)) {
+      const ids = initMapCrossings(state, opts);
+      eng = state.engineering;
+      for (const id of ids) {
+        if (eng.crossings.some((c) => c && String(c.id) === id)) continue;
+        const c = actualMapCrossing(state, id, collected);
+        if (c) mapTargets.push(c);
+      }
+    }
+  }
+  if (!eng || !Array.isArray(eng.crossings) || (eng.crossings.length === 0 && mapTargets.length === 0)) {
     return { results: [], destroyedIds: [] };
   }
   const dr = CROSSING_RULES.damageRules;
@@ -1191,7 +1287,7 @@ export function applyIndirectFireToCrossings(state, impacts = [], spec = {}, opt
   const source = spec.source ?? opts.source ?? "artillery";
   const lethality = isNum(spec.lethality) ? spec.lethality : 1;
 
-  for (const c of eng.crossings) {
+  for (const c of [...eng.crossings, ...mapTargets]) {
     if (!c || c.status === "destroyed" || c.status === "dismantled") continue;
     const anchor = crossingAnchorPoint(c, state);
     if (!anchor) continue;
@@ -1217,6 +1313,402 @@ export function applyIndirectFireToCrossings(state, impacts = [], spec = {}, opt
 }
 
 // ---------------------------------------------------------------------------
+// Общеизвестные переправы карты и последние известные сторонам сведения
+// ---------------------------------------------------------------------------
+
+function isDict(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function own(o, k) {
+  return isDict(o) && Object.prototype.hasOwnProperty.call(o, k);
+}
+
+function put(o, k, v) {
+  Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+}
+
+function mapTurn(state, opts = {}) {
+  if (isNum(opts?.turn)) return opts.turn;
+  return isNum(state?.turn) ? state.turn : (isNum(state?.engineering?.turn) ? state.engineering.turn : 0);
+}
+
+function hasTerrainCrossings(o) {
+  return isDict(o) && (
+    Array.isArray(o.waterCrossings) || Array.isArray(o.water?.crossings) ||
+    Array.isArray(o.crossings) || Array.isArray(o.bridges) || Array.isArray(o.fords) ||
+    typeof o.listCrossings === "function"
+  );
+}
+
+function mapTerrain(state, opts = {}) {
+  if (isDict(opts?.terrainEnv)) return opts.terrainEnv;
+  if (isDict(opts?.env?.terrainEnv)) return opts.env.terrainEnv;
+  if (isDict(opts?.terrain)) return opts.terrain;
+  if (isDict(opts?.env)) {
+    if (isDict(opts.env.terrain)) return opts.env.terrain;
+    if (hasTerrainCrossings(opts.env)) return opts.env;
+  }
+  if (isDict(state?.terrainEnv)) return state.terrainEnv;
+  if (isDict(state?.env)) return state.env;
+  return null;
+}
+
+function mapPoint(p, frame) {
+  if (!isDict(p)) return null;
+  const out = {};
+  for (const k of ["lat", "lon", "mgrs", "zone", "hemisphere", "eastingM", "northingM", "e", "n", "x", "y"]) {
+    if (p[k] !== undefined && (typeof p[k] === "string" || isNum(p[k]))) out[k] = p[k];
+  }
+  if (!((isNum(out.lat) && isNum(out.lon)) || typeof out.mgrs === "string")) {
+    if (out.zone === undefined && out.hemisphere === undefined && Number.isInteger(frame?.zone) &&
+        (frame.hemisphere === "N" || frame.hemisphere === "S")) {
+      out.zone = frame.zone;
+      out.hemisphere = frame.hemisphere;
+    }
+  }
+  return out;
+}
+
+function terrainFrame(state, terrain) {
+  const candidates = [terrain, terrain?.aoGridFrame];
+  for (const c of candidates) {
+    if (Number.isInteger(c?.zone) && (c.hemisphere === "N" || c.hemisphere === "S")) return c;
+  }
+  return null;
+}
+
+function mapCrossingRecord(state, raw, terrain, id) {
+  const frame = terrainFrame(state, terrain);
+  const out = { id: String(id), origin: "map", type: raw.type ?? raw.kind ?? "crossing", side: null };
+  if (isDict(raw.position)) out.position = mapPoint(raw.position, frame);
+  for (const k of ["polyline", "polygon"]) {
+    if (Array.isArray(raw[k])) out[k] = raw[k].map((p) => mapPoint(p, frame)).filter(Boolean);
+  }
+  if (!out.position && !out.polyline?.length && !out.polygon?.length) {
+    const line = Array.isArray(raw.centerline) ? raw.centerline : (Array.isArray(raw.points) ? raw.points : null);
+    if (line) out.polyline = line.map((p) => mapPoint(p, frame)).filter(Boolean);
+    else if (isDict(raw.center)) out.position = mapPoint(raw.center, frame);
+  }
+  for (const k of ["widthM", "depthM", "highway", "surface", "allowedClasses", "allowedProfiles",
+    "capacityT", "throughput", "waitTimeS", "labelRu", "source", "waterSegmentId"]) {
+    const v = raw[k];
+    if (v === null || typeof v === "string" || isNum(v)) out[k] = v;
+    else if (Array.isArray(v)) out[k] = v.filter((x) => typeof x === "string");
+  }
+  if (!out.labelRu) out.labelRu = CROSSING_TYPE_LABELS_RU[out.type] ?? CROSSING_TYPE_LABELS_RU.crossing;
+
+  const fallback = out.type === "ford" ? CROSSING_RULES.types.ford_prep.hp : CROSSING_RULES.types.bridge_repair.hp;
+  const maxHp = isNum(raw.maxHp) && raw.maxHp > 0 ? raw.maxHp
+    : (isNum(raw.hp) && raw.hp > fallback ? raw.hp : fallback);
+  let hp = isNum(raw.hp) ? clamp(raw.hp, 0, maxHp) : maxHp;
+  const rawStatus = typeof raw.status === "string" ? raw.status : null;
+  let status;
+  if (raw.destroyed === true || raw.removed === true || rawStatus === "destroyed" || rawStatus === "removed" || hp <= 0) {
+    status = "destroyed";
+    hp = 0;
+  } else if (rawStatus === "damaged" || hp < maxHp) status = "damaged";
+  else if (rawStatus === "repaired") status = "repaired";
+  else status = "ready";
+  out.status = status;
+  out.hp = hp;
+  out.maxHp = maxHp;
+  return out;
+}
+
+function collectMapCrossings(state, opts = {}) {
+  const entries = new Map();
+  if (!isDict(state)) return { entries, terrain: null };
+  const terrain = mapTerrain(state, opts);
+  const engineered = new Set((Array.isArray(state.engineering?.crossings) ? state.engineering.crossings : [])
+    .filter(Boolean).map((c) => String(c.id)));
+
+  const add = (c, sourceKind, env) => {
+    if (!isDict(c) || c.id === undefined || c.id === null || c.id === "") return;
+    const id = String(c.id);
+    if (engineered.has(id)) return;
+    entries.set(id, { raw: c, sourceKind, terrain: env });
+  };
+  const addList = (list, sourceKind, env, type = null) => {
+    if (!Array.isArray(list)) return;
+    for (const c of list) {
+      if (type && isDict(c)) add({ ...c, type: c.type ?? type }, sourceKind, env);
+      else add(c, sourceKind, env);
+    }
+  };
+
+  addList(state.waterCrossings, "state", null);
+  addList(state.water?.crossings, "state", null);
+  addList(state.maneuverEnv?.waterCrossings, "state", null);
+  if (terrain) {
+    addList(terrain.bridges, "terrain", terrain, "bridge");
+    addList(terrain.fords, "terrain", terrain, "ford");
+    addList(terrain.crossings, "terrain", terrain);
+    addList(terrain.water?.crossings, "terrain", terrain);
+    addList(terrain.waterCrossings, "terrain", terrain);
+  }
+
+  // Динамическая запись реестра MGRSPHYS перекрывает статическую с тем же id.
+  const stateKey = state.terrainEnv && typeof state.terrainEnv === "object" ? state.terrainEnv
+    : (state.env && typeof state.env === "object" ? state.env : state);
+  for (const c of listCrossings(state)) {
+    add(c, stateKey === state ? "state" : "terrain", stateKey === state ? null : stateKey);
+  }
+  if (terrain && terrain !== stateKey) {
+    for (const c of listCrossings(terrain)) add(c, "terrain", terrain);
+  }
+  return { entries, terrain };
+}
+
+function knownMapSnapshot(c, turn = null) {
+  return { ...clone(c), origin: "map", lastKnownTurn: turn };
+}
+
+function sortedMapIds(ids) {
+  return [...ids].map(String).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/**
+ * Сохраняет исходное общеизвестное состояние переправ карты для обеих сторон.
+ * Повторный вызов добавляет только ранее не сохранённые переправы.
+ */
+export function initMapCrossings(state, opts = {}) {
+  if (!isDict(state)) throw new TypeError("initMapCrossings: требуется объект состояния state");
+  const collected = collectMapCrossings(state, opts);
+  const existing = state.engineering?.mapCrossingBaseline;
+  if (collected.entries.size === 0 && !isDict(existing)) return [];
+  const eng = ensureCrossingState(state);
+  if (!isDict(eng.mapCrossingBaseline)) eng.mapCrossingBaseline = {};
+  if (!isDict(eng.mapCrossingSources)) eng.mapCrossingSources = {};
+  if (!isDict(eng.knownMapCrossings)) eng.knownMapCrossings = {};
+  for (const side of ["zsu", "rf"]) {
+    if (!isDict(eng.knownMapCrossings[side])) eng.knownMapCrossings[side] = {};
+  }
+  for (const id of sortedMapIds(collected.entries.keys())) {
+    const e = collected.entries.get(id);
+    if (!own(eng.mapCrossingBaseline, id)) {
+      put(eng.mapCrossingBaseline, id, mapCrossingRecord(state, e.raw, e.terrain, id));
+      put(eng.mapCrossingSources, id, e.sourceKind);
+    }
+  }
+  for (const id of sortedMapIds(Object.keys(eng.mapCrossingBaseline))) {
+    for (const side of ["zsu", "rf"]) {
+      if (!own(eng.knownMapCrossings[side], id)) {
+        put(eng.knownMapCrossings[side], id, knownMapSnapshot(eng.mapCrossingBaseline[id], null));
+      }
+    }
+  }
+  return sortedMapIds(Object.keys(eng.mapCrossingBaseline));
+}
+
+function actualMapCrossing(state, id, collected) {
+  const eng = state.engineering;
+  const overlay = eng.mapCrossings?.[id];
+  if (own(eng.mapCrossings, id) && overlay) return clone(overlay);
+  const entry = collected.entries.get(String(id));
+  if (entry) return mapCrossingRecord(state, entry.raw, entry.terrain, id);
+  const base = eng.mapCrossingBaseline?.[id];
+  if (!base) return null;
+  const source = eng.mapCrossingSources?.[id] ?? "terrain";
+  // Местность может быть временно не подключена после загрузки сохранения.
+  if (source === "terrain" && !collected.terrain) return clone(base);
+  return { ...clone(base), status: "destroyed", hp: 0 };
+}
+
+function isMapCrossingId(state, id, opts = {}) {
+  if (!isDict(state) || id === undefined || id === null) return false;
+  const key = String(id);
+  if ((state.engineering?.crossings || []).some((c) => c && String(c.id) === key)) return false;
+  return own(state.engineering?.mapCrossingBaseline, key) || collectMapCrossings(state, opts).entries.has(key);
+}
+
+function materializeMapCrossing(state, id, opts = {}) {
+  initMapCrossings(state, opts);
+  const key = String(id);
+  const eng = ensureCrossingState(state);
+  if (!isDict(eng.mapCrossings)) eng.mapCrossings = {};
+  if (!own(eng.mapCrossings, key)) {
+    const actual = actualMapCrossing(state, key, collectMapCrossings(state, opts));
+    if (!actual) return null;
+    put(eng.mapCrossings, key, actual);
+  }
+  return eng.mapCrossings[key];
+}
+
+function notifyMapCrossing(opts, state, id, previousStatus) {
+  if (typeof opts?.onMapCrossingChange !== "function") return;
+  const c = state.engineering?.mapCrossings?.[id];
+  opts.onMapCrossingChange({
+    crossingId: String(id),
+    previousStatus,
+    status: c?.status ?? null,
+    crossing: c ? clone(c) : null,
+  });
+}
+
+function unregisterMapCrossing(state, id, opts = {}) {
+  let removed = removeCrossing(state, String(id));
+  const terrain = mapTerrain(state, opts);
+  if (terrain) removed = removeCrossing(terrain, String(id)) || removed;
+  return removed;
+}
+
+/** Учёт удаления переправы карты внешним модулем. Вызывать до удаления из данных местности. */
+export function removeMapCrossing(state, crossingId, opts = {}) {
+  if (!isMapCrossingId(state, crossingId, opts)) {
+    return { ok: false, reason: "crossing_not_found", reasonRu: "Переправа карты не найдена", crossingId };
+  }
+  const c = materializeMapCrossing(state, crossingId, opts);
+  const previousStatus = c.status;
+  c.status = "destroyed";
+  c.hp = 0;
+  const removedFromRegistry = unregisterMapCrossing(state, crossingId, opts);
+  state.engineering.crossingLog.push({ turn: mapTurn(state, opts), event: "map_crossing_removed", crossingId: c.id });
+  notifyMapCrossing(opts, state, c.id, previousStatus);
+  return { ok: true, reason: null, reasonRu: null, crossingId: c.id, removedFromRegistry, crossing: clone(c) };
+}
+
+/** Завершённое восстановление переправы карты; сведения о нём стороны получают только через обнаружение. */
+export function restoreMapCrossing(state, crossingId, opts = {}) {
+  if (!isMapCrossingId(state, crossingId, opts)) {
+    return { ok: false, reason: "crossing_not_found", reasonRu: "Переправа карты не найдена", crossingId };
+  }
+  const c = materializeMapCrossing(state, crossingId, opts);
+  const previousStatus = c.status;
+  c.status = "repaired";
+  c.hp = c.maxHp;
+  c.repaired = true;
+
+  const key = String(crossingId);
+  const staticPresent = (() => {
+    const terrain = mapTerrain(state, opts);
+    const lists = [
+      state.waterCrossings, state.water?.crossings, state.maneuverEnv?.waterCrossings,
+      terrain?.waterCrossings, terrain?.water?.crossings, terrain?.crossings, terrain?.bridges, terrain?.fords,
+    ];
+    return lists.some((list) => Array.isArray(list) && list.some((x) => isDict(x) && String(x.id) === key &&
+      !x.destroyed && !x.removed && x.status !== "destroyed" && x.status !== "removed"));
+  })();
+  if (!staticPresent) {
+    const spec = { id: key, type: c.type, labelRu: c.labelRu };
+    if (c.position) spec.position = resolveCrossingPoint(c.position, state);
+    if (Array.isArray(c.polyline) && c.polyline.length >= 2) spec.polyline = c.polyline.map((p) => resolveCrossingPoint(p, state));
+    if (Array.isArray(c.polygon) && c.polygon.length >= 3) spec.polygon = c.polygon.map((p) => resolveCrossingPoint(p, state));
+    for (const k of ["allowedClasses", "capacityT", "throughput", "waitTimeS", "widthM", "depthM"]) {
+      if (c[k] !== undefined && c[k] !== null) spec[k] = c[k];
+    }
+    const target = isDict(opts.terrainEnv) ? opts.terrainEnv : state;
+    registerCrossing(target, spec);
+  }
+  state.engineering.crossingLog.push({ turn: mapTurn(state, opts), event: "map_crossing_repaired", crossingId: key });
+  notifyMapCrossing(opts, state, key, previousStatus);
+  return { ok: true, reason: null, reasonRu: null, crossingId: key, crossing: clone(c) };
+}
+
+function bestCrossingDetection(observers, targetProxy, mergedEnv) {
+  let bestDet = null;
+  for (const obs of observers) {
+    const det = evaluateDetection(obs, targetProxy, mergedEnv, null);
+    if (!bestDet || det.detectionScore > bestDet.detectionScore) {
+      bestDet = { ...det, observerId: obs.id };
+    }
+  }
+  return bestDet;
+}
+
+function detectionOpts(env = {}) {
+  if (!isDict(env)) return {};
+  const out = {};
+  if (isDict(env.terrainEnv)) out.terrainEnv = env.terrainEnv;
+  else if (isDict(env.terrain) && hasTerrainCrossings(env.terrain)) out.terrainEnv = env.terrain;
+  else if (hasTerrainCrossings(env)) out.terrainEnv = env;
+  if (isNum(env.turn)) out.turn = env.turn;
+  return out;
+}
+
+function detectMapCrossings(state, side, env, result) {
+  const opts = detectionOpts(env);
+  const collected = collectMapCrossings(state, opts);
+  if (collected.entries.size === 0 && !isDict(state?.engineering?.mapCrossingBaseline)) return;
+  const ids = initMapCrossings(state, opts);
+  const eng = state.engineering;
+  const engineered = new Set(eng.crossings.filter(Boolean).map((c) => String(c.id)));
+  const observers = (state.units || []).filter(
+    (u) => u && u.alive !== false && u.side && normalizeSide(u.side) === side && u.position
+  );
+  const smokeScreens = getActiveSmokeScreens(state);
+  const mergedEnv = {
+    ...env,
+    terrain: env.terrain ?? env.terrainEnv ?? state.terrainEnv ?? state.env ?? undefined,
+    smokeClouds: env.smokeClouds ?? smokeScreens,
+    smokeScreens: env.smokeScreens ?? smokeScreens,
+  };
+  const turn = isNum(state.turn) ? state.turn : (eng.turn ?? 0);
+  result.changedMapCrossingIds = [];
+
+  for (const id of ids) {
+    if (engineered.has(id)) continue;
+    const base = eng.mapCrossingBaseline[id];
+    let anchor = null;
+    try { anchor = crossingAnchorPoint(base, state); } catch { anchor = null; }
+    if (!anchor) continue;
+    const targetProxy = {
+      id,
+      side: otherSide(side),
+      position: anchor,
+      type: "vehicle",
+      sizeClass: "vehicle",
+      moving: false,
+      camouflaged: false,
+    };
+    const det = bestCrossingDetection(observers, targetProxy, mergedEnv);
+    if (!det) continue;
+    result.evaluations.push({
+      crossingId: id,
+      origin: "map",
+      observerId: det.observerId,
+      canSee: det.canSee,
+      level: det.level,
+      distanceM: r1(det.distanceM),
+      smokeTransmittance: det.smokeTransmittance,
+    });
+    if (!det.canSee) continue;
+    const previous = eng.knownMapCrossings[side][id];
+    const snapshot = knownMapSnapshot(actualMapCrossing(state, id, collected), turn);
+    const oldData = { ...previous };
+    const newData = { ...snapshot };
+    delete oldData.lastKnownTurn;
+    delete newData.lastKnownTurn;
+    put(eng.knownMapCrossings[side], id, snapshot);
+    result.detectedIds.push(id);
+    if (previous?.lastKnownTurn === null || previous?.lastKnownTurn === undefined) result.newlyDetectedIds.push(id);
+    if (JSON.stringify(oldData) !== JSON.stringify(newData)) result.changedMapCrossingIds.push(id);
+  }
+}
+
+
+function typeSpecId(spec) {
+  return getCrossingTypeSpec(spec.type)?.id ?? null;
+}
+
+function stepDetectionEnv(opts) {
+  const env = opts.env || {};
+  if (isDict(opts.terrainEnv)) return { ...env, terrainEnv: opts.terrainEnv };
+  return env;
+}
+
+function publicInitialMapCrossing(state, entry, id) {
+  const raw = entry.raw;
+  const cartographic = {};
+  for (const k of ["id", "type", "kind", "position", "polyline", "polygon", "centerline", "points", "center",
+    "widthM", "depthM", "highway", "surface", "allowedClasses", "allowedProfiles", "capacityT",
+    "throughput", "waitTimeS", "labelRu", "source", "waterSegmentId"]) {
+    if (raw[k] !== undefined) cartographic[k] = raw[k];
+  }
+  return mapCrossingRecord(state, cartographic, entry.terrain, id);
+}
+
+// ---------------------------------------------------------------------------
 // Туман войны (FOW) и обнаружение переправ через сенсорную модель
 // ---------------------------------------------------------------------------
 
@@ -1224,7 +1716,9 @@ export function evaluateCrossingDetection(state, observerSide, env = {}) {
   const side = normalizeSide(observerSide);
   const eng = state?.engineering;
   if (!eng || !Array.isArray(eng.crossings) || eng.crossings.length === 0) {
-    return { side, detectedIds: [], newlyDetectedIds: [], evaluations: [] };
+    const result = { side, detectedIds: [], newlyDetectedIds: [], evaluations: [] };
+    if (isDict(state)) detectMapCrossings(state, side, env || {}, result);
+    return result;
   }
 
   const turn = isNum(state.turn) ? state.turn : (eng.turn ?? 0);
@@ -1261,13 +1755,7 @@ export function evaluateCrossingDetection(state, observerSide, env = {}) {
       camouflaged: c.status === "ready" && c.type === "ford_prep",
     };
 
-    let bestDet = null;
-    for (const obs of observers) {
-      const det = evaluateDetection(obs, targetProxy, mergedEnv, null);
-      if (!bestDet || det.detectionScore > bestDet.detectionScore) {
-        bestDet = { ...det, observerId: obs.id };
-      }
-    }
+    const bestDet = bestCrossingDetection(observers, targetProxy, mergedEnv);
 
     if (bestDet) {
       evaluations.push({
@@ -1296,7 +1784,9 @@ export function evaluateCrossingDetection(state, observerSide, env = {}) {
     }
   }
 
-  return { side, detectedIds, newlyDetectedIds, evaluations };
+  const result = { side, detectedIds, newlyDetectedIds, evaluations };
+  detectMapCrossings(state, side, env || {}, result);
+  return result;
 }
 
 /**
@@ -1304,7 +1794,7 @@ export function evaluateCrossingDetection(state, observerSide, env = {}) {
  * Противник видит чужую переправу (строящуюся или готовую) только после обнаружения
  * сенсорной моделью (crossing.detectedBy[side] === true), никогда напрямую из Actual.
  */
-export function getKnownCrossingsForSide(state, side, opts = {}) {
+function knownEngineeredCrossings(state, side, opts = {}) {
   const eng = state?.engineering;
   if (!eng || !Array.isArray(eng.crossings)) return [];
   const normSide = side ? normalizeSide(side) : null;
@@ -1320,7 +1810,7 @@ export function getKnownCrossingsForSide(state, side, opts = {}) {
       return Boolean(c.detectedBy && c.detectedBy[normSide]);
     })
     .map((c) => {
-      const copy = clone(c);
+      const copy = { ...clone(c), origin: "engineered" };
       // Для противника скрываем внутренние служебные поля запаса строителя
       if (fogEnabled && normSide && c.side !== normSide) {
         delete copy.stockConsumed;
@@ -1330,4 +1820,74 @@ export function getKnownCrossingsForSide(state, side, opts = {}) {
       }
       return copy;
     });
+}
+
+/**
+ * Known-представление всех переправ: инженерные и общеизвестные переправы карты.
+ * Для переправ карты используются только исходная карта и сохранённые результаты обнаружения.
+ */
+export function getKnownCrossingsForSide(state, side, opts = {}) {
+  const engineered = knownEngineeredCrossings(state, side, opts);
+  if (!isDict(state) || opts.includeMap === false) return engineered;
+  const eng = state.engineering;
+  const normSide = side ? normalizeSide(side) : null;
+  const fogEnabled = opts.fogEnabled !== false && Boolean(normSide);
+  const ownIds = new Set((Array.isArray(eng?.crossings) ? eng.crossings : []).filter(Boolean).map((c) => String(c.id)));
+  const baseline = isDict(eng?.mapCrossingBaseline) ? eng.mapCrossingBaseline : {};
+
+  const views = new Map();
+  if (!fogEnabled) {
+    // Явный просмотр фактического состояния без тумана войны.
+    const collected = collectMapCrossings(state, opts);
+    for (const id of sortedMapIds(new Set([...Object.keys(baseline), ...collected.entries.keys()]))) {
+      let c;
+      if (own(baseline, id)) c = actualMapCrossing(state, id, collected);
+      else {
+        const e = collected.entries.get(id);
+        c = mapCrossingRecord(state, e.raw, e.terrain, id);
+      }
+      if (c && !ownIds.has(id)) views.set(id, knownMapSnapshot(c, mapTurn(state)));
+    }
+    return [...engineered, ...views.values()];
+  }
+
+  // Сохраняем только общеизвестные картографические сведения новых переправ.
+  const collectedInitial = collectMapCrossings(state, opts);
+  const currentKnown = eng?.knownMapCrossings?.[normSide];
+  const missing = [...collectedInitial.entries].filter(([id]) => !own(baseline, id));
+  const incomplete = Object.keys(baseline).some((id) => !own(currentKnown, id));
+  if (missing.length || incomplete) {
+    const target = ensureCrossingState(state);
+    if (!isDict(target.mapCrossingBaseline)) target.mapCrossingBaseline = {};
+    if (!isDict(target.mapCrossingSources)) target.mapCrossingSources = {};
+    if (!isDict(target.knownMapCrossings)) target.knownMapCrossings = {};
+    for (const [id, e] of missing) {
+      put(target.mapCrossingBaseline, id, publicInitialMapCrossing(state, e, id));
+      put(target.mapCrossingSources, id, e.sourceKind);
+    }
+    for (const sd of ["zsu", "rf"]) {
+      if (!isDict(target.knownMapCrossings[sd])) target.knownMapCrossings[sd] = {};
+      for (const id of sortedMapIds(Object.keys(target.mapCrossingBaseline))) {
+        if (!own(target.knownMapCrossings[sd], id)) {
+          put(target.knownMapCrossings[sd], id, knownMapSnapshot(target.mapCrossingBaseline[id], null));
+        }
+      }
+    }
+  }
+  const storedBaseline = isDict(state.engineering?.mapCrossingBaseline) ? state.engineering.mapCrossingBaseline : {};
+  const known = state.engineering?.knownMapCrossings?.[normSide];
+  for (const id of sortedMapIds(Object.keys(storedBaseline))) {
+    if (ownIds.has(id)) continue;
+    views.set(id, own(known, id) ? clone(known[id]) : knownMapSnapshot(storedBaseline[id], null));
+  }
+
+  // Публичная карта: ранее не сохранённые переправы доступны в исходном картографическом виде.
+  // Текущие повреждения, HP и состояние фактических объектов здесь не читаются.
+  const collected = collectMapCrossings(state, opts);
+  for (const [id, e] of collected.entries) {
+    if (views.has(id) || ownIds.has(id) || own(storedBaseline, id)) continue;
+    views.set(id, knownMapSnapshot(publicInitialMapCrossing(state, e, id), null));
+  }
+  const ids = sortedMapIds(views.keys());
+  return [...engineered, ...ids.map((id) => views.get(id))];
 }
