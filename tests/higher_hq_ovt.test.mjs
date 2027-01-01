@@ -1,13 +1,10 @@
 // tests/higher_hq_ovt.test.mjs — Автотесты Блока 10.6 (Резерв батальона + Старший начальник)
 // и Блока 10.4 (Справочник ТТХ «ОВТ» из реальных данных движка).
 
-// requirement change 2027-01-01 06:16: test catalog fixture for higher-HQ structure checks
-await import("./fixtures_higher_hq_structure.mjs");
-const { FIXTURE_FIRE, FIXTURE_FIRE_B, FIXTURE_RECON, OFF_STRUCTURE, FIXTURE_UNITS, fixtureHigherHqGrant } = await import("./fixtures_higher_hq_structure.mjs");
-const { readFileSync } = await import("node:fs");
-const assert = (await import("node:assert/strict")).default;
+import { readFileSync, readdirSync } from "node:fs";
+import assert from "node:assert/strict";
 
-const {
+import {
   HIGHER_HQ_SCHEMA,
   RESERVE_UNIT_STATUSES,
   HIGHER_HQ_REQUEST_TYPES,
@@ -22,9 +19,9 @@ const {
   stepHigherHqTurn,
   serializeHigherHqState,
   deserializeHigherHqState,
-} = await import("../src/higher_hq_reserves.js");
+} from "../src/higher_hq_reserves.js";
 
-const {
+import {
   OVT_CATALOG_TITLE,
   OVT_CATEGORIES,
   OVT_CATEGORY_LIST,
@@ -32,14 +29,22 @@ const {
   buildOvtCatalog,
   filterOvtCatalog,
   getOvtEntryById,
-} = await import("../src/ovt_catalog.js");
+} from "../src/ovt_catalog.js";
 
-const { WEAPON_PROFILES, VEHICLE_ARMOR } = await import("../src/squad_combat.js");
-const { FIRE_SUPPORT_ASSETS, GNSS_GUIDED_MUNITIONS } = await import("../src/fire_support.js");
-const { FUZE_TYPES, WARHEAD_TYPES } = await import("../src/vehicle_damage_ballistics.js");
-const { getCommsCatalog } = await import("../src/comms_ew.js");
-const { OPTICS_DEVICES } = await import("../src/fow_istar.js");
-const PHYSICAL_PROFILES = (await import("../data/physical_profiles.json", { with: { type: "json" } })).default;
+import { WEAPON_PROFILES, VEHICLE_ARMOR } from "../src/squad_combat.js";
+import { FIRE_SUPPORT_ASSETS, GNSS_GUIDED_MUNITIONS } from "../src/fire_support.js";
+import { FUZE_TYPES, WARHEAD_TYPES } from "../src/vehicle_damage_ballistics.js";
+import { getCommsCatalog } from "../src/comms_ew.js";
+import { OPTICS_DEVICES } from "../src/fow_istar.js";
+import PHYSICAL_PROFILES from "../data/physical_profiles.json" with { type: "json" };
+
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+const hqCatalog = JSON.parse(readFileSync(new URL("../data/orbat_catalog.json", import.meta.url), "utf8"));
+const hqArchive = JSON.parse(readFileSync(new URL("../data/higher_hq_catalog_archive.json", import.meta.url), "utf8"));
+const hqReason = hqCatalog.higherHqSupport.refusalReasonsRu.notInStructure;
+const retiredGrant = (side) => Object.fromEntries([[side, Object.fromEntries(
+  ["fire", "recon", "engineering"].map((c) => [c, hqArchive.entries.filter((e) => e.category === c).map((e) => e.id)]),
+)]]);
 
 let passed = 0;
 let failed = 0;
@@ -153,156 +158,54 @@ test("1. Резерв батальона: проверка связи, ввод 
 // ---------------------------------------------------------------------------
 // 2. Старший начальник: higher_fire_salvo (лимит залпов, подлёт, перегрузка, связь с КП)
 // ---------------------------------------------------------------------------
-test("2. Старший начальник: огневые залпы (лимит, leadTimeTurns, перегрузка, связь с КП, отчёт удара)", () => {
-  assert.deepEqual(HIGHER_HQ_REQUEST_TYPE_LIST, ["higher_fire_salvo", "higher_recon"]);
-
-  // requirement change 2027-01-01: universal sandbox — explicit battle frame
-  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
-  const state = createHigherHqState({
-    higherHqSupport: fixtureHigherHqGrant("zsu"),
-    frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
-    side: "zsu",
-    seed: 2026,
-    maxSalvos: 2,
-    maxConcurrentRequests: 1,
-    defaultFireLeadTimeTurns: 2,
-  });
-
-  // Нет связи с КП старшего начальника -> отказ, лимит не тратится
-  const deniedComms = requestHigherHqSupport(state, {
-    type: "higher_fire_salvo",
-    target: { x: 1200, y: 1500 },
-    hqCommsOk: false,
-    turn: 1,
-  });
-  assert.equal(deniedComms.ok, false);
-  assert.equal(deniedComms.reasonCode, "hq_no_comms");
-  assert.equal(state.higherHq.salvosRemaining, 2);
-
-  // Одобренный залп №1 (бригадная 155-мм батарея)
-  const req1 = requestHigherHqSupport(state, {
-    type: "higher_fire_salvo",
-    assetId: FIXTURE_FIRE,
-    target: { x: 1200, y: 1500 },
-    leadTimeTurns: 2,
-    turn: 1,
-  });
-  assert.equal(req1.ok, true);
-  assert.equal(req1.request.status, HIGHER_HQ_REQUEST_STATUSES.APPROVED);
-  assert.equal(state.higherHq.salvosRemaining, 1);
-
-  // Попытка второго одновременного запроса при maxConcurrentRequests = 1 -> перегрузка
-  const deniedOverload = requestHigherHqSupport(state, {
-    type: "higher_fire_salvo",
-    target: { x: 1400, y: 1600 },
-    turn: 1,
-  });
-  assert.equal(deniedOverload.ok, false);
-  assert.equal(deniedOverload.reasonCode, "hq_overloaded");
-  assert.equal(state.higherHq.salvosRemaining, 1);
-
-  const enemies = [
-    { id: "rf_1", side: "rf", nameRu: "1-й мсв РФ", type: "mechanized_platoon", position: { x: 1220, y: 1490 } },
-    { id: "rf_far", side: "rf", nameRu: "Тыловой взвод РФ", type: "logistics", position: { x: 5000, y: 5000 } },
-  ];
-
-  // Ход 2: ещё идёт согласование/подлёт (leadRemainingTurns: 2 -> 1)
-  const step2 = stepHigherHqTurn(state, { turn: 2, enemyUnits: enemies });
-  assert.equal(step2.fireSalvoImpacts.length, 0);
-
-  // Ход 3: залп накрывает цель
-  const step3 = stepHigherHqTurn(state, { turn: 3, enemyUnits: enemies });
-  assert.equal(step3.fireSalvoImpacts.length, 1);
-  const imp = step3.fireSalvoImpacts[0];
-  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
-  assert.equal(imp.roundsFired, FIXTURE_UNITS.fire[0].support.roundsPerSalvo);
-  assert.ok(imp.impactMgrs && imp.impactMgrs.length > 5);
-  assert.equal(imp.affectedUnits.length, 1);
-  assert.equal(imp.affectedUnits[0].unitId, "rf_1");
-  assert.ok(imp.affectedUnits[0].suppressionAdded > 0);
-
-  // Залп №2 (РСЗО) расходует последний лимит
-  const req2 = requestHigherHqSupport(state, {
-    type: "higher_fire_salvo",
-    assetId: FIXTURE_FIRE_B,
-    target: { x: 1200, y: 1500 },
-    leadTimeTurns: 1,
-    turn: 3,
-  });
-  assert.equal(req2.ok, true);
-  assert.equal(state.higherHq.salvosRemaining, 0);
-
-  // Завершаем залп №2
-  const step4 = stepHigherHqTurn(state, { turn: 4, enemyUnits: enemies });
-  assert.equal(step4.fireSalvoImpacts.length, 1);
-  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
-  assert.equal(step4.fireSalvoImpacts[0].roundsFired, FIXTURE_UNITS.fire[1].support.roundsPerSalvo);
-
-  // Попытка залпа №3 -> лимит исчерпан
-  const deniedLimit = requestHigherHqSupport(state, {
-    type: "higher_fire_salvo",
-    target: { x: 1200, y: 1500 },
-    turn: 4,
-  });
-  assert.equal(deniedLimit.ok, false);
-  assert.equal(deniedLimit.reasonCode, "no_salvos_remaining");
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+test("2. Старший начальник: огневые запросы отклоняются для обеих сторон", () => {
+  for (const side of ["zsu", "rf"]) {
+    const state = createHigherHqState({
+      frame: { zone: 56, hemisphere: "S", originEastingM: 330000, originNorthingM: 6250000 },
+      side, seed: 2026, maxSalvos: 2, higherHqSupport: retiredGrant(side),
+    });
+    assert.deepEqual(HIGHER_HQ_REQUEST_TYPE_LIST, ["higher_fire_salvo", "higher_recon"]);
+    assert.deepEqual(Object.keys(HIGHER_FIRE_SALVO_PRESETS), []);
+    for (const assetId of [undefined, ...hqArchive.entries.map((e) => e.id)]) {
+      const res = requestHigherHqSupport(state, { type: "higher_fire_salvo", assetId, target: { x: 1200, y: 1500 }, turn: 1 });
+      assert.equal(res.ok, false);
+      assert.equal(res.reasonCode, "not_in_structure");
+      assert.equal(res.reasonRu, hqReason);
+    }
+    const step = stepHigherHqTurn(state, { turn: 2, enemyUnits: [] });
+    assert.deepEqual(step.fireSalvoImpacts, []);
+    assert.equal(state.higherHq.requests.length, 0);
+    assert.equal(state.higherHq.salvosRemaining, 2);
+    assert.deepEqual(state.higherHqSupport[side], { fire: [], recon: [], engineering: [] });
+  }
 });
 
 // ---------------------------------------------------------------------------
 // 3. Старший начальник: higher_recon (leadTimeTurns + durationTurns, контакты в секторе, logRu)
 // ---------------------------------------------------------------------------
-test("3. Старший начальник: доразведка сектора (leadTimeTurns, durationTurns, контакты и журнал)", () => {
-  // requirement change 2027-01-01: universal sandbox — explicit battle frame
-  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
-  const state = createHigherHqState({
-    higherHqSupport: fixtureHigherHqGrant("zsu"),
-    frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
-    side: "zsu",
-    seed: 3033,
-    maxReconRequests: 2,
-    maxConcurrentRequests: 2,
-  });
-
-  const req = requestHigherHqSupport(state, {
-    type: "higher_recon",
-    assetId: FIXTURE_RECON,
-    target: { x: 2000, y: 2000 },
-    radiusM: 1500,
-    leadTimeTurns: 1,
-    durationTurns: 2,
-    turn: 1,
-  });
-  assert.equal(req.ok, true);
-  assert.equal(state.higherHq.reconRemaining, 1);
-
-  const enemies = [
-    { id: "rf_recon_1", side: "rf", nameRu: "Батарея Д-30", type: "artillery", position: { x: 2150, y: 1950 }, concealment: 0 },
-    { id: "rf_recon_2", side: "rf", nameRu: "Рота на БМП-2", type: "ifv_company", position: { x: 1800, y: 2200 }, concealment: 0.1 },
-    { id: "rf_outside", side: "rf", nameRu: "Вне сектора", type: "tank", position: { x: 8000, y: 8000 } },
-    { id: "zsu_friendly", side: "zsu", nameRu: "Свой взвод", type: "infantry", position: { x: 2010, y: 2010 } },
-  ];
-
-  // Ход 2: 1-й ход работы разведки (lead 1 -> 0 -> executing, duration 2 -> 1)
-  const s2 = stepHigherHqTurn(state, { turn: 2, enemyUnits: enemies });
-  assert.equal(s2.reconReports.length, 1);
-  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
-  assert.equal(s2.reconReports[0].assetId, FIXTURE_RECON);
-  for (const c of s2.reconReports[0].detectedContacts) {
-    assert.notEqual(c.unitId, "rf_outside", "Цели вне радиуса сектора не должны обнаруживаться");
-    assert.notEqual(c.unitId, "zsu_friendly", "Свои подразделения не считаются контактами противника");
-    assert.ok(c.mgrs && c.mgrs.length > 5);
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+test("3. Старший начальник: запросы разведки отклоняются без создания средств", () => {
+  for (const side of ["zsu", "rf"]) {
+    const state = createHigherHqState({
+      frame: { zone: 56, hemisphere: "S", originEastingM: 330000, originNorthingM: 6250000 },
+      side, seed: 3033, maxReconRequests: 2, higherHqSupport: retiredGrant(side),
+    });
+    assert.deepEqual(Object.keys(HIGHER_RECON_ASSET_PRESETS), []);
+    for (const assetId of [undefined, ...hqArchive.entries.filter((e) => e.category === "recon").map((e) => e.id)]) {
+      const res = requestHigherHqSupport(state, { type: "higher_recon", assetId, target: { x: 2000, y: 2000 }, turn: 1 });
+      assert.equal(res.ok, false);
+      assert.equal(res.reasonCode, "not_in_structure");
+      assert.equal(res.reasonRu, hqReason);
+    }
+    const step = stepHigherHqTurn(state, { turn: 2, enemyUnits: [
+      { id: "enemy", side: side === "zsu" ? "rf" : "zsu", position: { x: 2050, y: 2000 } },
+    ] });
+    assert.deepEqual(step.reconReports, []);
+    assert.equal(state.higherHq.requests.length, 0);
+    assert.equal(state.higherHq.reconRemaining, 2);
+    assert.deepEqual(state.engineeringSupport, []);
   }
-
-  // Ход 3: 2-й (заключительный) ход работы разведки (duration 1 -> 0 -> completed)
-  const s3 = stepHigherHqTurn(state, { turn: 3, enemyUnits: enemies });
-  assert.equal(s3.reconReports.length, 1);
-  const totalDetected = s2.reconReports[0].detectedContacts.length + s3.reconReports[0].detectedContacts.length;
-  assert.ok(totalDetected >= 1, "За 2 хода доразведки в секторе должна обнаружиться хотя бы 1 цель противника");
-
-  const stored = state.higherHq.requests.find((r) => r.id === req.request.id);
-  assert.equal(stored.status, HIGHER_HQ_REQUEST_STATUSES.COMPLETED);
-  assert.equal(stored.intelReports.length, 2);
-  assert.ok(state.logRu.length >= 4, "Единый русский журнал logRu должен фиксировать все этапы");
 });
 
 // ---------------------------------------------------------------------------
@@ -310,10 +213,9 @@ test("3. Старший начальник: доразведка сектора 
 // ---------------------------------------------------------------------------
 test("4. Детерминизм higher_hq_reserves по seed и lossless JSON round-trip", () => {
   function runScenario(splitAtTurn2) {
+    // requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
     // requirement change 2027-01-01: universal sandbox — explicit battle frame
-    // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
     let st = createHigherHqState({
-      higherHqSupport: fixtureHigherHqGrant("rf"),
       frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
       side: "rf",
       seed: 987654,
@@ -324,8 +226,13 @@ test("4. Детерминизм higher_hq_reserves по seed и lossless JSON ro
     });
 
     commitBattalionReserve(st, "rf_res_1", { entryPoint: { x: -500, y: 800 }, deployDelayTurns: 2, turn: 1 });
-    requestHigherHqSupport(st, { type: "higher_fire_salvo", assetId: FIXTURE_FIRE, target: { x: 1000, y: 1000 }, leadTimeTurns: 2, turn: 1 });
-    requestHigherHqSupport(st, { type: "higher_recon", assetId: FIXTURE_RECON, target: { x: 1000, y: 1000 }, leadTimeTurns: 1, durationTurns: 2, turn: 1 });
+    // requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+    const fire = requestHigherHqSupport(st, { type: "higher_fire_salvo", target: { x: 1000, y: 1000 }, leadTimeTurns: 2, turn: 1 });
+    const recon = requestHigherHqSupport(st, { type: "higher_recon", target: { x: 1000, y: 1000 }, leadTimeTurns: 1, durationTurns: 2, turn: 1 });
+    assert.equal(fire.ok, false);
+    assert.equal(recon.ok, false);
+    assert.equal(fire.reasonRu, hqReason);
+    assert.equal(recon.reasonRu, hqReason);
 
     const enemies = [
       { id: "zsu_1", side: "zsu", nameRu: "Опорный пункт ЗСУ", type: "infantry", position: { x: 1040, y: 980 } },
@@ -356,35 +263,41 @@ test("4. Детерминизм higher_hq_reserves по seed и lossless JSON ro
   assert.throws(() => deserializeHigherHqState(JSON.stringify({ schema: "bad" })));
 });
 
-test("4a. Прямые запросы: отказ вне штата и успех для средств из штата", () => {
-  const catalog = JSON.parse(readFileSync(new URL("../data/orbat_catalog.json", import.meta.url), "utf8"));
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+test("4a. Старые сохранения: средства старшего начальника удаляются, ожидающие запросы отклоняются", () => {
   const frame = { zone: 56, hemisphere: "S", originEastingM: 330000, originNorthingM: 6250000 };
   for (const side of ["zsu", "rf"]) {
-    for (const [type, category, present] of [
-      ["higher_fire_salvo", "fire", FIXTURE_FIRE],
-      ["higher_recon", "recon", FIXTURE_RECON],
-    ]) {
-      const grant = fixtureHigherHqGrant(side);
-      grant[side][category].push(OFF_STRUCTURE);
-      for (const hq of [
-        createHigherHqState({ side, seed: 11, frame }),
-        createHigherHqState({ side, seed: 11, frame, higherHqSupport: grant }),
-      ]) {
-        const before = { salvos: hq.higherHq.salvosRemaining, recon: hq.higherHq.reconRemaining };
-        const denied = requestHigherHqSupport(hq, { type, assetId: OFF_STRUCTURE, target: { x: 100, y: 100 }, turn: 1 });
-        assert.equal(denied.ok, false);
-        assert.equal(denied.reasonCode, "not_in_structure");
-        assert.equal(denied.reasonRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
-        assert.equal(hq.higherHq.requests.length, 0);
-        assert.deepEqual({ salvos: hq.higherHq.salvosRemaining, recon: hq.higherHq.reconRemaining }, before);
-        if (hq.higherHqSupport) {
-          const granted = createHigherHqState({ side, seed: 11, frame, higherHqSupport: fixtureHigherHqGrant(side) });
-          const ok = requestHigherHqSupport(granted, { type, assetId: present, target: { x: 100, y: 100 }, turn: 1 });
-          assert.equal(ok.ok, true, JSON.stringify(ok));
-          assert.equal(ok.request.assetId, present);
-        }
+    const legacy = createHigherHqState({
+      side, seed: 11, frame,
+      reserves: [{ id: "own_engineers", nameRu: "Инженерный взвод батальона", type: "engineer_platoon", echelon: "platoon", strength: 20 }],
+    });
+    legacy.higherHqSupport = retiredGrant(side);
+    legacy.engineeringSupport = hqArchive.entries.filter((e) => e.category === "engineering").map((e) => structuredClone(e.preservedTemplate));
+    legacy.higherHq.requests = [
+      { id: "old_fire", type: "higher_fire_salvo", assetId: "brigade_155_battery", status: HIGHER_HQ_REQUEST_STATUSES.APPROVED, leadRemainingTurns: 1 },
+      { id: "old_recon", type: "higher_recon", assetId: "brigade_uav", status: HIGHER_HQ_REQUEST_STATUSES.EXECUTING, leadRemainingTurns: 0, durationRemainingTurns: 1 },
+    ];
+    const before = JSON.stringify(legacy);
+    const saved = JSON.parse(serializeHigherHqState(legacy));
+    assert.equal(JSON.stringify(legacy), before, "сохранение не изменяет исходное состояние");
+    for (const restored of [saved, deserializeHigherHqState(before)]) {
+      assert.deepEqual(restored.higherHqSupport[side], { fire: [], recon: [], engineering: [] });
+      assert.deepEqual(restored.engineeringSupport, []);
+      assert.deepEqual(restored.battalionReserves.units, legacy.battalionReserves.units);
+      for (const req of restored.higherHq.requests) {
+        assert.equal(req.status, HIGHER_HQ_REQUEST_STATUSES.DENIED);
+        assert.equal(req.reasonRu, hqReason);
       }
+      const step = stepHigherHqTurn(restored, { turn: 2 });
+      assert.deepEqual(step.fireSalvoImpacts, []);
+      assert.deepEqual(step.reconReports, []);
     }
+    const direct = deserializeHigherHqState(before);
+    direct.higherHq.requests = structuredClone(legacy.higherHq.requests);
+    const step = stepHigherHqTurn(direct, { turn: 2 });
+    assert.deepEqual(step.fireSalvoImpacts, []);
+    assert.deepEqual(step.reconReports, []);
+    for (const req of direct.higherHq.requests) assert.equal(req.status, HIGHER_HQ_REQUEST_STATUSES.DENIED);
   }
 });
 

@@ -4,7 +4,10 @@ import * as Q from "../src/quick_battle.js";
 import * as D from "../src/sandbox_deployment.js";
 import { createPersonnelGenerator } from "../src/sandbox_personnel.js";
 import { getSideSaveView } from "../src/victory.js";
-import { createGameState } from "../src/turn_engine.js";
+import { createGameState, serializeGameState } from "../src/turn_engine.js";
+import { createHistoryStore, recordTurnSnapshot, exportSaveJson, importSaveJson, rewindToTurn } from "../src/save_history.js";
+import { createHigherHqState } from "../src/higher_hq_reserves.js";
+import { getEngineeringStock } from "../src/engineering.js";
 import fs from "node:fs";
 
 let passed = 0, failed = 0;
@@ -13,7 +16,7 @@ function test(name, fn) {
   catch (e) { failed++; console.error("FAIL ", name, e && e.stack ? e.stack : e); }
 }
 
-const deploymentData = JSON.parse(fs.readFileSync(new URL("../data/sandbox_deployment.json", import.meta.url), "utf8"));
+const archive = JSON.parse(fs.readFileSync(new URL("../data/higher_hq_catalog_archive.json", import.meta.url), "utf8"));
 const catalog = JSON.parse(fs.readFileSync(new URL("../data/orbat_catalog.json", import.meta.url), "utf8"));
 
 function build(setup, personnel = true) {
@@ -27,24 +30,9 @@ function grantedSetup(grant, point = null) {
   return setup;
 }
 
-function behindFront(sc, side, pos) {
-  const frame = D.deploymentFrame(sc, side);
-  const l = D.toLocal(frame, pos);
-  return l.depthM - frame.distanceFromContactAxisM;
-}
-
-function insideOwnAo(sc, side, pos) {
-  const ao = D.getSideAO(sc, side);
-  // Проверка попадания через представление зоны: точка внутри полигона AO.
-  const poly = ao.polygon;
-  let inside = false;
-  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-    const yi = poly[i].lat, yj = poly[j].lat, xi = poly[i].lon, xj = poly[j].lon;
-    const hit = ((yi > pos.lat) !== (yj > pos.lat)) && (pos.lon < (xj - xi) * (pos.lat - yi) / (yj - yi) + xi);
-    if (hit) inside = !inside;
-  }
-  return inside;
-}
+const emptyGrant = () => ({ zsu: { fire: [], recon: [], engineering: [] }, rf: { fire: [], recon: [], engineering: [] } });
+const reason = catalog.higherHqSupport.refusalReasonsRu.notInStructure;
+const engineerEntries = archive.entries.filter((e) => e.category === "engineering");
 
 test("без выдачи сценарий не получает бригадных инженеров и higherHqSupport", () => {
   const sc = build(Q.createDefaultSandboxSetup());
@@ -66,46 +54,29 @@ test("повторная сборка без выдачи совпадает п�
   assert.deepEqual(c.higherHqSupportWarnings.map((w) => w.warningRu), [catalog.higherHqSupport.refusalReasonsRu.fire]);
 });
 
-test("выдача создаёт подразделения со штатной численностью и ОВТ, в своём тылу и своём AO", () => {
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; sandbox no longer creates brigade engineers
+test("запрос бригадных инженеров отклоняется, штатные инженеры батальона сохраняются", () => {
   const grant = {
-    zsu: { engineering: ["brigade_pontoon_bridge_company", "brigade_mechanized_bridge_company", "brigade_western_bridge_layer_platoon"] },
+    zsu: { engineering: engineerEntries.map((e) => e.id) },
     rf: { engineering: ["brigade_pontoon_bridge_company", "brigade_mechanized_bridge_company"] },
   };
   const sc = build(grantedSetup(grant));
   const again = build(grantedSetup(grant));
+  const base = build(Q.createDefaultSandboxSetup());
   assert.equal(JSON.stringify(sc), JSON.stringify(again), "детерминированно");
-  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
-  assert.deepEqual(sc.higherHqSupport, Object.fromEntries(Object.entries(grant).map(([side, g]) => [side, { fire: [], recon: [], engineering: g.engineering }])));
-  const cfg = deploymentData.supportPlacement.brigadeEngineer;
-  assert.equal(cfg.tag, "допущение");
-  const templates = new Map(catalog.brigadeEngineerSupport.units.map((t) => [t.id, t]));
-  for (const side of ["zsu", "rf"]) {
-    const created = sc.units.filter((u) => u.side === side && u.brigadeEngineerSupport);
-    assert.equal(created.length, grant[side].engineering.length, side);
-    for (const u of created) {
-      const t = templates.get(u.higherHqTemplateId);
-      assert.ok(t, u.id);
-      assert.equal(u.id.startsWith(side + "_" + t.id), true, u.id);
-      assert.equal(u.personnelCount, t.root.personnel.current);
-      assert.equal(u.soldiers.length, t.root.personnel.current);
-      assert.deepEqual(u.equipment.map((e) => e.id), t.root.equipment.map((e) => e.id));
-      assert.equal(u.engineerType, t.root.engineerType);
-      assert.equal(u.role, "engineering");
-      const depth = behindFront(sc, side, u.position);
-      assert.ok(depth >= cfg.depthMinM - 1 && depth <= cfg.depthMaxM + 1, u.id + " глубина " + depth);
-      assert.ok(depth > 0, u.id + " в тылу");
-      assert.equal(insideOwnAo(sc, side, u.position), true, u.id + " внутри своего AO");
-      assert.equal(sc.deployment.sides[side].echelonByUnit[u.id].supportGroup, "rear");
-    }
-    for (let i = 0; i < created.length; i++) {
-      for (let j = i + 1; j < created.length; j++) {
-        const d = Math.hypot(
-          (created[i].position.lat - created[j].position.lat) * 111320,
-          (created[i].position.lon - created[j].position.lon) * 111320 * Math.cos(created[i].position.lat * Math.PI / 180),
-        );
-        assert.ok(d >= cfg.lateralSpacingM * 0.7, "рассредоточение " + Math.round(d));
-      }
-    }
+  assert.deepEqual(sc.higherHqSupport, emptyGrant());
+  assert.deepEqual(sc.setup.higherHqSupport, emptyGrant());
+  assert.equal(sc.units.some((u) => u.brigadeEngineerSupport || u.higherHqTemplateId), false);
+  assert.deepEqual(sc.units, base.units);
+  assert.deepEqual(sc.higherHqSupportWarnings.map((w) => [w.side, w.templateId, w.warningRu]),
+    Object.entries(grant).flatMap(([side, g]) => g.engineering.map((id) => [side, id, reason])));
+  const battalionEngineers = sc.units.filter((u) => u.structureRole === "engineer");
+  assert.ok(battalionEngineers.length > 0, "штатные инженеры батальона остались");
+  const phase = D.createDeploymentPhase(sc);
+  const own = D.getDeploymentView(phase, "zsu");
+  for (const u of battalionEngineers.filter((x) => x.side === "zsu")) {
+    assert.ok(own.units.some((v) => v.id === u.id), u.id);
+    assert.deepEqual(getEngineeringStock(u), getEngineeringStock(base.units.find((v) => v.id === u.id)));
   }
 });
 
@@ -118,47 +89,33 @@ test("неизвестный шаблон даёт предупреждение 
   assert.equal(sc.higherHqSupportWarnings[0].warningRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
 });
 
-test("чужая сторона не видит выделенные бригадные подразделения в представлении развёртывания", () => {
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; sandbox no longer creates brigade engineers
+test("запрошенные бригадные подразделения не появляются в развёртывании ни одной стороны", () => {
   const sc = build(grantedSetup({ zsu: { engineering: ["brigade_pontoon_bridge_company"] } }));
   const phase = D.createDeploymentPhase(sc);
-  const enemy = D.getDeploymentView(phase, "rf");
-  const own = D.getDeploymentView(phase, "zsu");
-  assert.equal(enemy.units.some((u) => u.id === "zsu_brigade_pontoon_bridge_company"), false);
-  assert.equal(own.units.some((u) => u.id === "zsu_brigade_pontoon_bridge_company"), true);
+  for (const side of ["zsu", "rf"]) {
+    const view = D.getDeploymentView(phase, side);
+    assert.equal(view.units.some((u) => u.id === "zsu_brigade_pontoon_bridge_company"), false);
+    const moved = D.moveDeploymentUnit(phase, side, "zsu_brigade_pontoon_bridge_company", sc.units[0].position);
+    assert.equal(moved.ok, false);
+  }
   const state = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
   Q.applySandboxScenarioToState(state, sc);
-  const enemySave = getSideSaveView(state, "rf");
-  const ownUnits = (enemySave.units || []).filter((u) => u.side === "rf");
-  assert.equal(ownUnits.some((u) => u.brigadeEngineerSupport), false);
-});
-
-test("выдача работает в другой зоне UTM", () => {
-  const point = { lat: 52.5, lon: 13.4 };
-  const grant = { zsu: { engineering: ["brigade_pontoon_bridge_company"] }, rf: { engineering: ["brigade_mechanized_bridge_company"] } };
-  const sc = build(grantedSetup(grant, point));
-  const again = build(grantedSetup(grant, point));
-  assert.equal(JSON.stringify(sc.units.filter((u) => u.brigadeEngineerSupport)), JSON.stringify(again.units.filter((u) => u.brigadeEngineerSupport)));
-  const cfg = deploymentData.supportPlacement.brigadeEngineer;
   for (const side of ["zsu", "rf"]) {
-    const u = sc.units.find((x) => x.side === side && x.brigadeEngineerSupport);
-    assert.ok(u, side);
-    assert.ok(Math.abs(u.position.lon - 13.4) < 1, "другая зона");
-    const depth = behindFront(sc, side, u.position);
-    assert.ok(depth >= cfg.depthMinM - 1 && depth <= cfg.depthMaxM + 1, side + " " + depth);
-    assert.equal(insideOwnAo(sc, side, u.position), true, side + " AO");
+    assert.equal((getSideSaveView(state, side).units || []).some((u) => u.brigadeEngineerSupport), false);
   }
 });
 
-test("игрок перемещает бригадное инженерное подразделение как тыловое", () => {
-  const sc = build(grantedSetup({ zsu: { engineering: ["brigade_pontoon_bridge_company"] } }));
-  const phase = D.createDeploymentPhase(sc);
-  const frame = D.deploymentFrame(sc, "zsu");
-  const outside = D.deploymentLatLon(sc, "zsu", 8000, frame.distanceFromContactAxisM + 5000);
-  const moved = D.moveDeploymentUnit(phase, "zsu", "zsu_brigade_pontoon_bridge_company", outside);
-  assert.equal(moved.ok, true, moved.reasonRu);
-  const front = D.deploymentLatLon(sc, "zsu", 0, frame.distanceFromContactAxisM - 400);
-  const bad = D.validateDeploymentMove(phase, "zsu", "zsu_brigade_pontoon_bridge_company", front);
-  assert.equal(bad.ok, false);
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; sandbox no longer creates brigade engineers
+test("выдача отключена и в другой зоне UTM", () => {
+  const point = { lat: 52.5, lon: 13.4 };
+  const grant = { zsu: { engineering: ["brigade_pontoon_bridge_company"] }, rf: { engineering: ["brigade_mechanized_bridge_company"] } };
+  const sc = build(grantedSetup(grant, point));
+  const base = build(grantedSetup(undefined, point));
+  assert.deepEqual(sc.units, base.units);
+  assert.deepEqual(sc.higherHqSupport, emptyGrant());
+  assert.equal(sc.higherHqSupportWarnings.length, 2);
+  for (const w of sc.higherHqSupportWarnings) assert.equal(w.warningRu, reason);
 });
 
 test("engineerType копируется из узла штата, если он задан, и отсутствует, если его нет", () => {
@@ -180,24 +137,78 @@ test("engineerType копируется из узла штата, если он 
   for (const u of eng) assert.equal(u.engineerType, "sapper");
   const plain = build(Q.createDefaultSandboxSetup());
   assert.equal(plain.units.some((u) => Object.prototype.hasOwnProperty.call(u, "engineerType")), false);
+  // requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; sandbox no longer creates brigade engineers
   const granted = build(grantedSetup({ rf: { engineering: ["brigade_pontoon_bridge_company"] } }));
-  const g = granted.units.find((u) => u.id === "rf_brigade_pontoon_bridge_company");
-  assert.equal(g.engineerType, "pontoon");
+  assert.equal(granted.units.some((u) => u.id === "rf_brigade_pontoon_bridge_company"), false);
 });
 
-test("загрузка сценария не сохраняет устаревшие средства старшего начальника вне штата", () => {
-  // requirement change 2027-01-01 06:16: higher-HQ fire and recon are refused because the higher HQ structure has no such assets
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; sandbox no longer creates brigade engineers
+test("сохранение и загрузка удаляют бригадные средства и отклоняют их ожидающие приказы", () => {
   const sc = build(grantedSetup({ rf: { engineering: ["brigade_pontoon_bridge_company"] } }));
+  const own = sc.units.find((u) => u.side === "rf" && u.structureRole === "engineer") ?? sc.units.find((u) => u.side === "rf");
+  const t = engineerEntries[0].preservedTemplate;
+  const legacyUnit = { ...structuredClone(own), id: "rf_" + t.id, brigadeEngineerSupport: true, higherHqTemplateId: t.id, personnelCount: t.root.personnel.current, soldiers: [] };
+  const oldGrant = { rf: { fire: ["brigade_155_battery"], recon: ["brigade_uav"], engineering: [t.id] } };
+
   const saved = structuredClone(sc);
-  saved.higherHqSupport.rf.fire = ["brigade_155_battery"];
-  saved.higherHqSupport.rf.recon = ["brigade_uav"];
-  saved.higherHqSupport.rf.engineering.push("no_such_bridge_template");
+  saved.units.push(structuredClone(legacyUnit));
+  saved.higherHqSupport = structuredClone({ ...emptyGrant(), ...oldGrant });
   saved.setup.higherHqSupport = structuredClone(saved.higherHqSupport);
-  const state = createGameState({ ...sc, units: sc.units, turn: 1, playerSide: sc.playerSide });
+  if (saved.forces?.rf) {
+    saved.forces.rf.units.push(structuredClone(legacyUnit));
+  }
+  const state = createGameState({ ...structuredClone(saved), units: structuredClone(saved.units), turn: 1, playerSide: saved.playerSide });
   Q.applySandboxScenarioToState(state, saved);
-  const expected = { fire: [], recon: [], engineering: ["brigade_pontoon_bridge_company"] };
-  assert.deepEqual(state.scenario.higherHqSupport.rf, expected);
-  assert.deepEqual(state.sandboxSetup.higherHqSupport.rf, expected);
+  assert.deepEqual(state.scenario.higherHqSupport, emptyGrant());
+  assert.deepEqual(state.sandboxSetup.higherHqSupport, emptyGrant());
+  assert.equal(state.units.some((u) => u.id === legacyUnit.id), false);
+  assert.ok(state.units.some((u) => u.id === own.id));
+
+  const legacy = serializeGameState(state);
+  legacy.units.push(structuredClone(legacyUnit));
+  legacy.initialUnits = [...(legacy.initialUnits || []), structuredClone(legacyUnit)];
+  legacy.scenario.higherHqSupport = structuredClone({ ...emptyGrant(), ...oldGrant });
+  legacy.higherHqState = createHigherHqState({ side: "rf", seed: 3, frame: { zone: 56, hemisphere: "S", originEastingM: 330000, originNorthingM: 6250000 } });
+  legacy.higherHqState.engineeringSupport = [structuredClone(t)];
+  legacy.higherHqState.higherHq.requests = [
+    { id: "pending_fire", type: "higher_fire_salvo", assetId: "brigade_155_battery", status: "approved" },
+    { id: "pending_recon", type: "higher_recon", assetId: "brigade_uav", status: "executing" },
+  ];
+  legacy.orderQueue = { ...(legacy.orderQueue || {}), orders: [{ id: "old_order", unitId: legacyUnit.id, status: "queued" }] };
+
+  const check = (value) => {
+    assert.equal(value.units.some((u) => u.id === legacyUnit.id), false);
+    assert.equal(value.initialUnits.some((u) => u.id === legacyUnit.id), false);
+    assert.ok(value.units.some((u) => u.id === own.id), "инженеры батальона сохранены");
+    assert.deepEqual(value.scenario.higherHqSupport, emptyGrant());
+    assert.deepEqual(value.higherHqState.engineeringSupport, []);
+    for (const req of [...value.higherHqState.higherHq.requests, ...value.orderQueue.orders.filter((o) => o.id === "old_order")]) {
+      assert.equal(req.status, "denied");
+      assert.equal(req.reasonRu, reason);
+    }
+  };
+  check(serializeGameState(legacy));
+
+  // Старая история ходов, записанная до отключения средств старшего начальника.
+  const clean = serializeGameState(state);
+  clean.turn = 1;
+  const store = createHistoryStore(clean);
+  const next = structuredClone(clean);
+  next.turn = 2;
+  recordTurnSnapshot(store, next);
+  store.snapshots[0].state = structuredClone({ ...legacy, turn: 1 });
+  const exported = JSON.parse(exportSaveJson(createHistoryStore(clean)));
+  exported.snapshots[0].state = structuredClone({ ...legacy, turn: 1 });
+  const loaded = importSaveJson(JSON.stringify(exported));
+  check(rewindToTurn(loaded, 1));
+  check(rewindToTurn(store, 1));
+  const resaved = JSON.parse(exportSaveJson(store));
+  assert.equal(JSON.stringify(resaved).includes('"brigadeEngineerSupport":true'), false);
+  check(rewindToTurn(importSaveJson(JSON.stringify(resaved)), 1));
+
+  const setup = grantedSetup(oldGrant);
+  assert.deepEqual(JSON.parse(Q.serializeSandboxSetup(setup)).higherHqSupport, emptyGrant());
+  assert.deepEqual(Q.deserializeSandboxSetup(setup).higherHqSupport, emptyGrant());
 });
 
 console.log("passed", passed, "failed", failed);

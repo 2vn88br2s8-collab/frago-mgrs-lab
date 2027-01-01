@@ -1,20 +1,17 @@
-// requirement change 2027-01-01 06:16: test catalog fixture for higher-HQ structure checks
-await import("./fixtures_higher_hq_structure.mjs");
-const { FIXTURE_FIRE, FIXTURE_FIRE_B, FIXTURE_RECON, OFF_STRUCTURE, FIXTURE_UNITS, fixtureHigherHqGrant } = await import("./fixtures_higher_hq_structure.mjs");
 // Тесты этапа 1 огневой поддержки: общая модель поражения, залп старшего начальника,
 // пропускная способность батарей, API заявок (FSCM, TAI), зоны ЗСО/НЗО/ПЗО, артиллерия ИИ.
-const { suite, test, assert, summarize } = await import("./harness.mjs");
-const fs = await import("../src/fire_support.js");
-const api = await import("../src/fire_mission_api.js");
-const hq = await import("../src/higher_hq_reserves.js");
-const fscm = await import("../src/coa_fscm.js");
-const { planAiFireSupport, applyAiFireSupport } = await import("../src/ai_commander.js");
-const { createGameState } = await import("../src/turn_engine.js");
-const { createSoldier } = await import("../src/soldier_model.js");
-const { createRng } = await import("../src/rng.js");
-const { offsetMeters } = await import("../src/mgrs.js");
-const { readFileSync } = await import("node:fs");
-const params = (await import("../data/fire_support_params.json", { with: { type: "json" } })).default;
+import { suite, test, assert, summarize } from "./harness.mjs";
+import * as fs from "../src/fire_support.js";
+import * as api from "../src/fire_mission_api.js";
+import * as hq from "../src/higher_hq_reserves.js";
+import * as fscm from "../src/coa_fscm.js";
+import { planAiFireSupport, applyAiFireSupport } from "../src/ai_commander.js";
+import { createGameState } from "../src/turn_engine.js";
+import { createSoldier } from "../src/soldier_model.js";
+import { createRng } from "../src/rng.js";
+import { offsetMeters } from "../src/mgrs.js";
+import { readFileSync } from "node:fs";
+import params from "../data/fire_support_params.json" with { type: "json" };
 
 const ANCHOR = "36UUB0129709498";
 const at = (dx, dy) => offsetMeters(ANCHOR, dx, dy).mgrs;
@@ -117,81 +114,79 @@ test("computeSalvoCepM совпадает с КВО залпа обычной з
 
 // ------------------------------------------------------------------ старший начальник
 suite("higher HQ");
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+const hqCatalog = JSON.parse(readFileSync(new URL("../data/orbat_catalog.json", import.meta.url), "utf8"));
+const hqArchive = JSON.parse(readFileSync(new URL("../data/higher_hq_catalog_archive.json", import.meta.url), "utf8"));
+const hqReason = hqCatalog.higherHqSupport.refusalReasonsRu.notInStructure;
 function hqScenario() {
+  // requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
   // requirement change 2027-01-01: universal sandbox — explicit battle frame
-  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
-  const h = hq.createHigherHqState({ higherHqSupport: fixtureHigherHqGrant("zsu"), side: "zsu", seed: 5, frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 } });
-  hq.requestHigherHqSupport(h, { type: "higher_fire_salvo", assetId: FIXTURE_FIRE, target: { x: 1200, y: 1500 }, leadTimeTurns: 0, turn: 1 });
+  const h = hq.createHigherHqState({
+    side: "zsu", seed: 5, frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
+    higherHqSupport: { zsu: { fire: ["brigade_155_battery", "brigade_mlrs_section"], recon: ["brigade_uav"] } },
+  });
+  const request = hq.requestHigherHqSupport(h, { type: "higher_fire_salvo", assetId: "brigade_155_battery", target: { x: 1200, y: 1500 }, leadTimeTurns: 0, turn: 1 });
   const mk = (id, side, x, y) => ({ id, side, position: { x, y }, soldiers: Array.from({ length: 8 }, (_, i) => createSoldier({ side, id: id + "_" + i, seed: i + 1 })), suppression: 0, morale: 100 });
-  const units = [mk("rf_1", "rf", 1210, 1490), mk("rf_hidden", "rf", 1250, 1520), mk("zsu_1", "zsu", 1230, 1500), mk("rf_far", "rf", 5000, 5000)];
+  const units = [mk("rf_1", "rf", 1210, 1490), mk("zsu_1", "zsu", 1230, 1500), mk("rf_far", "rf", 5000, 5000)];
   const step = hq.stepHigherHqTurn(h, { turn: 2, enemyUnits: units.filter((u) => u.side === "rf") });
-  return { h, units, step, state: { seed: 5, turn: 2, units, higherHqState: h, rng: { seed: 5 } } };
+  const supplied = { fireSalvoImpacts: hqArchive.entries.filter((e) => e.category === "fire").map((e, i) => ({
+    turn: 2, requestId: "legacy_" + i, assetId: e.id,
+    impactCenter: { eastingM: 501200, northingM: 5001500 },
+    radiusM: 160, roundsFired: 1,
+    rounds: [{ eastingM: 501200, northingM: 5001500, roundIndex: 0 }],
+  })) };
+  return { h, units, step, request, supplied, state: { seed: 5, turn: 2, units, higherHqState: h, rng: { seed: 5 } } };
 }
-test("прямая заявка и применение залпа старшего начальника проверяют штат", () => {
-  const catalog = JSON.parse(readFileSync(new URL("../data/orbat_catalog.json", import.meta.url), "utf8"));
+test("прямая заявка старшему начальнику отклоняется для огня и разведки", () => {
   const frame = { zone: 56, hemisphere: "S", originEastingM: 330000, originNorthingM: 6250000 };
-  const base = hqScenario();
-  assert(base.step.fireSalvoImpacts.length === 1 && base.step.fireSalvoImpacts[0].assetId === FIXTURE_FIRE);
-  for (const h of [
-    hq.createHigherHqState({ side: "zsu", seed: 5, frame }),
-    hq.createHigherHqState({ side: "zsu", seed: 5, frame, higherHqSupport: { zsu: { fire: [OFF_STRUCTURE], recon: [OFF_STRUCTURE] } } }),
-  ]) {
-    for (const type of ["higher_fire_salvo", "higher_recon"]) {
-      const res = hq.requestHigherHqSupport(h, { type, assetId: OFF_STRUCTURE, target: { x: 100, y: 100 }, turn: 1 });
-      assert(!res.ok && res.reasonCode === "not_in_structure", JSON.stringify(res));
-      assert(res.reasonRu === catalog.higherHqSupport.refusalReasonsRu.notInStructure);
+  for (const side of ["zsu", "rf"]) {
+    for (const granted of [false, true]) {
+      const h = hq.createHigherHqState({
+        side, seed: 5, frame,
+        ...(granted ? { higherHqSupport: { [side]: { fire: ["brigade_155_battery"], recon: ["brigade_uav"] } } } : {}),
+      });
+      for (const type of ["higher_fire_salvo", "higher_recon", "higher_engineering"]) {
+        for (const assetId of [undefined, ...hqArchive.entries.map((e) => e.id)]) {
+          const res = hq.requestHigherHqSupport(h, { type, assetId, target: { x: 100, y: 100 }, turn: 1 });
+          assert(!res.ok && res.reasonCode === "not_in_structure", JSON.stringify(res));
+          assert(res.reasonRu === hqReason);
+        }
+      }
+      assert(h.higherHq.requests.length === 0);
     }
-    assert(h.higherHq.requests.length === 0);
   }
-
-  const off = hqScenario();
-  const before = JSON.stringify(off.state.units);
-  const impact = { ...off.step.fireSalvoImpacts[0], assetId: OFF_STRUCTURE };
-  const denied = api.applyHigherHqSalvos(off.state, { fireSalvoImpacts: [impact] }, null);
-  assert(denied.applied.length === 0);
-  assert(denied.refused.length === 1 && denied.refused[0].reasonCode === "not_in_structure");
-  assert(denied.refused[0].reasonRu === catalog.higherHqSupport.refusalReasonsRu.notInStructure);
-  assert(JSON.stringify(off.state.units) === before);
-
-  const applied = api.applyHigherHqSalvos(base.state, base.step, null);
-  assert(applied.applied.length === 1 && applied.applied[0].assetId === FIXTURE_FIRE);
 });
-test("залп получает точки разрывов, форма fireSalvoImpacts сохранена", () => {
-  const { step } = hqScenario();
-  const imp = step.fireSalvoImpacts[0];
-  assert(Array.isArray(imp.rounds) && imp.rounds.length === imp.roundsFired);
-  for (const k of ["turn", "requestId", "assetId", "impactCenter", "radiusM", "roundsFired", "cepM", "affectedUnits", "summaryRu"]) assert(k in imp, k);
+test("запрос залпа старшего начальника не создаёт разрывов", () => {
+  const { request, step } = hqScenario();
+  assert(request.ok === false && request.reasonRu === hqReason);
+  assert(Array.isArray(step.fireSalvoImpacts) && step.fireSalvoImpacts.length === 0);
 });
-test("applyHigherHqSalvos применяет попадания к Actual-подразделениям обеих сторон и сохраняет результат", () => {
-  const { state, step, units, h } = hqScenario();
-  const res = api.applyHigherHqSalvos(state, step, null);
-  assert(res.applied.length === 1);
-  const rf1 = units.find((u) => u.id === "rf_1");
-  const z1 = units.find((u) => u.id === "zsu_1");
-  const far = units.find((u) => u.id === "rf_far");
-  assert(rf1.suppression > 0 && rf1.underArtilleryThisTurn === true, "противник поражён");
-  assert(z1.suppression > 0, "свои под залпом учтены");
-  assert(far.suppression === 0, "дальний не затронут");
-  assert(state.higherHqImpacts.length === 1 && h.higherHq.impacts.length === 1, "результат сохранён");
-  assert(api.applyHigherHqSalvos(state, step, null).applied.length === 0, "повторно не применяется");
-  const json = JSON.parse(JSON.stringify(state));
-  assert(json.higherHqImpacts.length === 1, "сохранение JSON");
+test("applyHigherHqSalvos отклоняет переданные залпы и не поражает подразделения", () => {
+  const { state, supplied, units, h } = hqScenario();
+  const before = JSON.stringify(units);
+  const res = api.applyHigherHqSalvos(state, supplied, null);
+  assert(res.applied.length === 0);
+  assert(res.refused.length === supplied.fireSalvoImpacts.length);
+  for (const r of res.refused) assert(r.reasonCode === "not_in_structure" && r.reasonRu === hqReason);
+  assert(JSON.stringify(units) === before, "подразделения не поражены");
+  assert(state.higherHqImpacts.length === 0 && h.higherHq.impacts.length === 0);
+  const restored = hq.deserializeHigherHqState(hq.serializeHigherHqState(h));
+  const replay = api.applyHigherHqSalvos({ ...state, higherHqState: restored }, supplied, null);
+  assert(replay.applied.length === 0 && replay.refused.length === supplied.fireSalvoImpacts.length);
 });
-test("отчёт стороне только по Known", () => {
-  const { state, step } = hqScenario();
+test("отклонённый залп старшего начальника не раскрывает сведения сторонам", () => {
+  const { state, supplied } = hqScenario();
   state.intel = { contacts: { zsu: { rf_1: { contactId: "C-zsu-1", targetId: "rf_1", level: "identified", estimatedPosition: { x: 1210, y: 1490 } } }, rf: {} } };
-  const res = api.applyHigherHqSalvos(state, step, null);
-  const zrep = res.knownReports.zsu[0];
-  const ids = zrep.units.map((u) => u.unitId);
-  assert(ids.includes("zsu_1") && ids.includes("rf_1"), "свои и опознанный противник видны");
-  assert(!ids.includes("rf_hidden"), "необнаруженный противник скрыт");
-  assert(zrep.unknownAffectedCount === undefined, "счётчик скрытых поражений не раскрывается");
+  const res = api.applyHigherHqSalvos(state, supplied, null);
+  assert((res.knownReports.zsu ?? []).length === 0);
+  assert((res.knownReports.rf ?? []).length === 0);
 });
-test("детерминизм применения залпа", () => {
+test("детерминизм отказа в применении залпа старшего начальника", () => {
   const a = hqScenario(); const b = hqScenario();
-  api.applyHigherHqSalvos(a.state, a.step, null);
-  api.applyHigherHqSalvos(b.state, b.step, null);
+  const ra = api.applyHigherHqSalvos(a.state, a.supplied, null);
+  const rb = api.applyHigherHqSalvos(b.state, b.supplied, null);
   assert(JSON.stringify(a.state) === JSON.stringify(b.state));
+  assert(JSON.stringify(ra) === JSON.stringify(rb));
 });
 
 // ------------------------------------------------------------------ пропускная способность
@@ -593,17 +588,18 @@ test("manualTriggers не открывает зону другой сторон�
   assert(rfFired, "ручной пуск своей зоны стороны rf срабатывает");
 });
 
-test("повторный applyHigherHqSalvos не стирает сохранённые отчёты", () => {
-  const { state, step } = hqScenario();
-  const first = api.applyHigherHqSalvos(state, step, null);
-  assert(first.applied.length === 1);
+// requirement change 2027-01-01 06:23: only the selected battalion's TOE is available; all higher-HQ grants are disabled
+test("повторный отклонённый applyHigherHqSalvos не стирает сохранённые отчёты", () => {
+  const { state } = hqScenario();
+  state.higherHqKnownReports = { zsu: [{ turn: 1, summaryRu: "Ранее сохранённое донесение" }], rf: [] };
+  state.higherHqState.higherHq.knownReports = structuredClone(state.higherHqKnownReports);
   const before = JSON.stringify(state.higherHqKnownReports);
-  assert(state.higherHqKnownReports.zsu.length + state.higherHqKnownReports.rf.length > 0);
-  api.applyHigherHqSalvos(state, step, null);
-  assert(JSON.stringify(state.higherHqKnownReports) === before, "пустой повтор не стирает отчёты");
+  const supplied = hqScenario().supplied;
+  assert(api.applyHigherHqSalvos(state, supplied, null).applied.length === 0);
+  api.applyHigherHqSalvos(state, { fireSalvoImpacts: [] }, null);
+  assert(JSON.stringify(state.higherHqKnownReports) === before, "отказ или пустой повтор не стирает отчёты");
   assert(JSON.stringify(state.higherHqState.higherHq.knownReports) === before);
 });
-
 
 suite("follow-up fire support 2");
 

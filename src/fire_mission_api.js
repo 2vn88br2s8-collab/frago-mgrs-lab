@@ -840,16 +840,14 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
   const refused = [];
   for (const imp of impacts) {
     const key = String(imp.requestId) + "|" + String(imp.turn);
-    if (state.higherHqImpacts.some((x) => x.key === key)) continue;
     const hqSide = hqSideOf(state, hqStep);
-    const check = imp.assetId != null
-      ? resolveGrantedHigherHqAsset(state, hqSide, "fire", imp.assetId)
-      : resolveGrantedHigherHqAsset({}, hqSide, "fire", null);
+    const check = resolveGrantedHigherHqAsset({}, hqSide, "fire", imp.assetId ?? null);
     if (!check.ok) {
       refused.push({ requestId: imp.requestId, assetId: imp.assetId ?? null, reasonCode: check.reasonCode, reasonRu: check.reasonRu });
       continue;
     }
-    const prof = check.asset.impact ?? FIRE_SUPPORT_PARAMS.higherHqSalvos?.[imp.assetId] ?? {};
+    if (state.higherHqImpacts.some((x) => x.key === key)) continue;
+    const prof = check.asset.impact ?? {};
     const assetDef = FIRE_SUPPORT_ASSETS[prof.assetId] ?? FIRE_SUPPORT_ASSETS.howitzer_152;
     const rounds = Array.isArray(imp.rounds) && imp.rounds.length
       ? imp.rounds.map((p, i) => ({ easting: p.easting ?? p.eastingM, northing: p.northing ?? p.northingM, roundIndex: p.roundIndex ?? i }))

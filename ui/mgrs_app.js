@@ -211,7 +211,7 @@ import {
   cancelQueuedOrder,
   listQueuedOrders,
 } from "../src/order_queue.js";
-import { stepHigherHqTurn } from "../src/higher_hq_reserves.js";
+import { stepHigherHqTurn, sanitizeHigherHqState } from "../src/higher_hq_reserves.js";
 import {
   createCausalityLog,
   recordCausalEvent,
@@ -4729,6 +4729,7 @@ export function initMgrsHud() {
       delete state[k];
     }
     Object.assign(state, snapshot);
+    sanitizeHigherHqState(state);
     ensureCasevacState(state);
     if (savedRng && typeof savedRng.seed === "number") {
       state.rng = createRng(savedRng.seed, savedRng.state, savedRng.calls);

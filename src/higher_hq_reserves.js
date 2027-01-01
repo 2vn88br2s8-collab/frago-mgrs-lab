@@ -62,12 +62,8 @@ const HQ_STRUCTURE = ORBAT_CATALOG.higherHqSupport ?? { categories: {} };
 const HQ_REFUSAL = HQ_STRUCTURE.refusalReasonsRu ?? {};
 
 function hqStructureUnits(category) {
-  const c = HQ_STRUCTURE.categories?.[category];
-  const units = c?.source ? ORBAT_CATALOG[c.source]?.units : c?.units;
-  return (Array.isArray(units) ? units : []).filter((u) =>
-    u && typeof u.id === "string" && u.root &&
-    (u.grantKey === undefined || u.grantKey === category) &&
-    (u.availability === undefined || u.availability === "higherHqSupport"));
+  // Доступны только средства штата выбранного батальона; выделения старшего начальника отключены.
+  return [];
 }
 
 function hqSupportPresets(category) {
@@ -103,12 +99,9 @@ export function resolveGrantedHigherHqAsset(state, side, category, assetId) {
   return { ok: false, reasonCode: outside ? "not_in_structure" : "not_granted", reasonRu: higherHqRefusalReason(category, side, assetId ?? null) };
 }
 
-/** Текст отказа по категории и идентификатору; тексты хранятся в каталоге ОШС. */
+/** Текст отказа; хранится в каталоге ОШС. */
 export function higherHqRefusalReason(category, side, assetId = null) {
-  const available = hqPresetsForSide(category, grantSide(side));
-  if (!Object.keys(available).length) return HQ_REFUSAL[category] ?? HQ_REFUSAL.notInStructure;
-  if (assetId != null && !Object.prototype.hasOwnProperty.call(available, String(assetId))) return HQ_REFUSAL.notInStructure;
-  return HQ_REFUSAL.notGranted;
+  return HQ_REFUSAL[category] ?? HQ_REFUSAL.notInStructure;
 }
 
 function grantSide(side) {
@@ -680,8 +673,8 @@ function requestHigherHqSupportWithBattleFrame(state, req = {}) {
   const turn = Number.isFinite(req.turn) ? Math.floor(req.turn) : state.turn;
   const type = String(req.type ?? "").trim();
 
-  if (type === "higher_fire_salvo" || type === "higher_recon") {
-    const category = type === "higher_fire_salvo" ? "fire" : "recon";
+  if (type === "higher_fire_salvo" || type === "higher_recon" || type === "engineering" || type === "higher_engineering") {
+    const category = type === "higher_fire_salvo" ? "fire" : type === "higher_recon" ? "recon" : "engineering";
     const granted = resolveHigherHqGrants(state, state.side);
     const choices = granted[category];
     const selected = req.assetId != null ? choices.find((x) => x.id === req.assetId) : choices[0];
@@ -1103,7 +1096,7 @@ function stepHigherHqTurnWithBattleFrame(state, context = {}) {
     }
 
     if (req.status === HIGHER_HQ_REQUEST_STATUSES.APPROVED || req.status === HIGHER_HQ_REQUEST_STATUSES.EXECUTING) {
-      const category = req.type === "higher_fire_salvo" ? "fire" : req.type === "higher_recon" ? "recon" : null;
+      const category = req.type === "higher_fire_salvo" ? "fire" : req.type === "higher_recon" ? "recon" : req.type === "engineering" || req.type === "higher_engineering" ? "engineering" : null;
       if (category && !Object.prototype.hasOwnProperty.call(hqPresetsForSide(category, grantSide(state.side)), String(req.assetId))) {
         req.status = HIGHER_HQ_REQUEST_STATUSES.DENIED;
         req.reasonCode = "not_in_structure";
@@ -1155,11 +1148,137 @@ function stepHigherHqTurnWithBattleFrame(state, context = {}) {
 // 3. Сериализация и восстановление состояния
 // ---------------------------------------------------------------------------
 
+function isHigherHqUnit(u) {
+  return Boolean(u && typeof u === "object" && (u.brigadeEngineerSupport === true || u.higherHqTemplateId != null));
+}
+
+function emptyHqGrant() {
+  return { zsu: { fire: [], recon: [], engineering: [] }, rf: { fire: [], recon: [], engineering: [] } };
+}
+
+/** Удаляет средства старшего начальника и отклоняет незавершённые запросы к нему. */
+export function sanitizeHigherHqState(state) {
+  if (!state || typeof state !== "object") return state;
+  const reason = HQ_REFUSAL.notInStructure;
+  const clearGrant = (o) => {
+    if (!o || typeof o !== "object" || Array.isArray(o)) return;
+    if (o.higherHqSupport !== undefined) {
+      const current = o.higherHqSupport;
+      const alreadyEmpty = current && typeof current === "object" && !Array.isArray(current) &&
+        Object.values(current).every((g) => g && typeof g === "object" && !Array.isArray(g) &&
+          Object.entries(g).every(([k, v]) => ["fire", "recon", "engineering"].includes(k) && Array.isArray(v) && v.length === 0));
+      if (!alreadyEmpty) o.higherHqSupport = emptyHqGrant();
+    }
+    if (o.engineeringSupport !== undefined && (!Array.isArray(o.engineeringSupport) || o.engineeringSupport.length)) {
+      o.engineeringSupport = [];
+    }
+  };
+  const containers = [state, state.scenario, state.setup, state.sandboxSetup, state.higherHqState];
+  for (const owner of [state, state.scenario]) {
+    if (!owner || typeof owner !== "object") continue;
+    for (const key of ["sideTasks", "sideProfiles"]) {
+      if (owner[key] && typeof owner[key] === "object") containers.push(...Object.values(owner[key]));
+    }
+  }
+  for (const o of containers) clearGrant(o);
+
+  for (const owner of [state, state.higherHqState]) {
+    if (!owner || typeof owner !== "object") continue;
+    const hq = owner.higherHq;
+    if (!hq || typeof hq !== "object") continue;
+    if (owner.granted === true) owner.granted = false;
+    if (Array.isArray(hq.assets) && hq.assets.length) hq.assets = [];
+    if (Array.isArray(hq.units) && hq.units.length) hq.units = [];
+    for (const req of Array.isArray(hq.requests) ? hq.requests : []) {
+      if (!req || req.status === HIGHER_HQ_REQUEST_STATUSES.COMPLETED || req.status === HIGHER_HQ_REQUEST_STATUSES.DENIED) continue;
+      const category = req.type === "higher_fire_salvo" ? "fire" : req.type === "higher_recon" ? "recon" : "engineering";
+      req.status = HIGHER_HQ_REQUEST_STATUSES.DENIED;
+      req.reasonCode = "not_in_structure";
+      req.reasonRu = higherHqRefusalReason(category, owner.side, req.assetId ?? null) ?? reason;
+    }
+  }
+
+  const removed = new Set();
+  for (const key of ["units", "initialUnits", "initialUnitsSnapshot", "committedUnits"]) {
+    if (!Array.isArray(state[key])) continue;
+    for (const u of state[key]) if (isHigherHqUnit(u)) removed.add(u.id);
+  }
+  for (const f of Object.values(state.forces && typeof state.forces === "object" ? state.forces : {})) {
+    if (Array.isArray(f?.units)) for (const u of f.units) if (isHigherHqUnit(u)) removed.add(u.id);
+  }
+  if (!removed.size) return state;
+
+  for (const key of ["units", "initialUnits", "initialUnitsSnapshot", "committedUnits"]) {
+    if (Array.isArray(state[key])) state[key] = state[key].filter((u) => !isHigherHqUnit(u));
+  }
+  for (const f of Object.values(state.forces && typeof state.forces === "object" ? state.forces : {})) {
+    if (Array.isArray(f?.units) && f.units.some(isHigherHqUnit)) {
+      f.units = f.units.filter((u) => !isHigherHqUnit(u));
+      if (Number.isFinite(f.personnel)) f.personnel = f.units.reduce((n, u) => n + (Number(u?.personnelCount) || 0), 0);
+    }
+  }
+  const deployment = state.deployment?.sides;
+  if (deployment && typeof deployment === "object") {
+    for (const d of Object.values(deployment)) {
+      if (d?.echelonByUnit && typeof d.echelonByUnit === "object") {
+        for (const id of removed) delete d.echelonByUnit[id];
+      }
+    }
+  }
+  const dropOrder = (o) => {
+    if (!o || typeof o !== "object") return false;
+    const pl = o.order ?? o.payload ?? o;
+    return removed.has(o.unitId) || removed.has(o.sourceUnitId) || removed.has(o.engineerUnitId) ||
+      removed.has(pl?.unitId) || removed.has(pl?.sourceUnitId) || removed.has(pl?.engineerUnitId) ||
+      removed.has(o.batteryId) || removed.has(pl?.batteryId);
+  };
+  const batteryIds = new Set();
+  for (const list of [state.batteries, state.sandboxBatteries, state.fireSupport?.batteries]) {
+    if (Array.isArray(list)) for (const b of list) {
+      if (b && (removed.has(b.sourceUnitId) || removed.has(b.unitId))) batteryIds.add(b.id);
+    }
+  }
+  const dropBattery = (list) => Array.isArray(list)
+    ? list.filter((b) => !b || !(removed.has(b.sourceUnitId) || removed.has(b.unitId))) : list;
+  if (Array.isArray(state.batteries)) state.batteries = dropBattery(state.batteries);
+  if (Array.isArray(state.sandboxBatteries)) state.sandboxBatteries = dropBattery(state.sandboxBatteries);
+  if (Array.isArray(state.fireSupport?.batteries)) state.fireSupport.batteries = dropBattery(state.fireSupport.batteries);
+
+  const missions = state.fireSupport?.missions;
+  if (Array.isArray(missions)) {
+    for (const m of missions) {
+      if (!m || !(batteryIds.has(m.batteryId) || dropOrder(m))) continue;
+      if (["completed", "denied", "cancelled", "canceled"].includes(m.status)) continue;
+      m.status = "denied";
+      m.reasonCode = "not_in_structure";
+      m.reasonRu = reason;
+    }
+  }
+  const cancel = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const o of list) {
+      if (!dropOrder(o)) continue;
+      if (["completed", "done", "denied", "cancelled", "canceled", "failed"].includes(o.status)) continue;
+      o.status = "denied";
+      o.reasonCode = "not_in_structure";
+      o.reasonRu = reason;
+    }
+  };
+  cancel(state.orderQueue?.orders);
+  cancel(Array.isArray(state.orderQueue) ? state.orderQueue : null);
+  cancel(state.engineering?.orders);
+  cancel(state.engineering?.tasks);
+  if (removed.has(state.selectedUnitId)) state.selectedUnitId = null;
+  return state;
+}
+
 export function serializeHigherHqState(state) {
   if (!state || state.schema !== HIGHER_HQ_SCHEMA) {
     throw new TypeError("serializeHigherHqState: некорректный объект состояния");
   }
-  return JSON.stringify(state);
+  const snap = clone(state);
+  sanitizeHigherHqState(snap);
+  return JSON.stringify(snap);
 }
 
 export function deserializeHigherHqState(json) {
@@ -1176,20 +1295,6 @@ export function deserializeHigherHqState(json) {
   if (!parsed.rngState || typeof parsed.rngState.state !== "number") {
     throw new TypeError("deserializeHigherHqState: отсутствует rngState");
   }
-  // Старые сохранения не сохраняют средства, отсутствующие в штате старшего начальника.
-  const side = grantSide(parsed.side);
-  if (parsed.higherHqSupport && typeof parsed.higherHqSupport === "object") {
-    const resolved = resolveHigherHqGrants({ higherHqSupport: parsed.higherHqSupport }, side);
-    parsed.higherHqSupport = {
-      [side]: {
-        fire: resolved.fire.map((x) => x.id),
-        recon: resolved.recon.map((x) => x.id),
-        engineering: resolved.engineering.map((x) => x.id),
-      },
-    };
-    parsed.engineeringSupport = clone(resolved.engineering);
-  } else if (Array.isArray(parsed.engineeringSupport)) {
-    delete parsed.engineeringSupport;
-  }
-  return parsed;
+  // Сохранения оставляют только средства штата выбранного батальона.
+  return sanitizeHigherHqState(parsed);
 }
