@@ -73,6 +73,8 @@ export function mountHudNext(app) {
   let filter = "";
   let destroyed = false;
   const pendingTimers = new Set();
+  const mobileViewport = window.matchMedia("(max-width: 979px)");
+  const onViewportChange = () => render();
   const schedule = (fn, delay) => {
     const id = window.setTimeout(() => {
       pendingTimers.delete(id);
@@ -239,7 +241,7 @@ export function mountHudNext(app) {
         if (next) { next.focus(); next.setSelectionRange(start, end); }
       }, { once: true });
     }
-    const mobilePanel = window.matchMedia("(max-width: 979px)").matches;
+    const mobilePanel = mobileViewport.matches;
     const workspace = root.querySelector("#hnWorkspace");
     workspace.inert = mobilePanel && !panelOpen;
     workspace.setAttribute("aria-hidden", String(mobilePanel && !panelOpen));
@@ -328,6 +330,7 @@ export function mountHudNext(app) {
     root.querySelector('[data-hn="toggle-panel"]').focus();
   });
 
+  mobileViewport.addEventListener?.("change", onViewportChange);
   document.body.classList.add("hud-next-active");
   render();
   const refresh = () => {
@@ -341,6 +344,7 @@ export function mountHudNext(app) {
     destroy() {
       destroyed = true;
       window.clearInterval(timer);
+      mobileViewport.removeEventListener?.("change", onViewportChange);
       for (const id of pendingTimers) window.clearTimeout(id);
       pendingTimers.clear();
       root.remove();
