@@ -480,14 +480,20 @@ export function getLogisticsDashboard(state, side) {
   convoys.sort((a, b) => String(a.source).localeCompare(String(b.source)) || String(a.id).localeCompare(String(b.id)));
 
   // Заявки: отдельной структуры заявок на снабжение в состоянии нет.
-  const stored = state?.supplyRequests ?? state?.logistics?.requests ?? null;
-  const requests = [];
-  if (Array.isArray(stored)) {
-    for (const q of stored) {
-      if (!q || (q.side !== undefined && normSide(q.side) !== s)) continue;
-      requests.push({ id: q.id ?? q.requestId ?? null, unitId: q.unitId ?? null, resource: q.resource ?? null, priority: q.priority ?? null, status: q.status ?? null });
-    }
+  // Заявки — задачи очереди логистики своей стороны (src/logistics_task_queue.js), читаются без создания очереди.
+  const queueTasks = Array.isArray(state?.logisticsTasksBySide?.[s]?.tasks) ? state.logisticsTasksBySide[s].tasks : [];
+  const rank = { high: 0, normal: 1, low: 2 };
+  const byQueue = (x, y) => ((rank[x.priority] ?? 1) - (rank[y.priority] ?? 1)) || ((x.order ?? 0) - (y.order ?? 0)) || String(x.id).localeCompare(String(y.id));
+  const copyTask = (t) => JSON.parse(JSON.stringify(t));
+  const requests = [...queueTasks].sort(byQueue).map(copyTask);
+  const openStatuses = new Set(["pending", "assigned", "en_route", "executing"]);
+  const queueMap = new Map();
+  for (const t of queueTasks) {
+    if (!t.assignedAssetId || !openStatuses.has(t.status)) continue;
+    if (!queueMap.has(t.assignedAssetId)) queueMap.set(t.assignedAssetId, []);
+    queueMap.get(t.assignedAssetId).push(t);
   }
+  const assetQueues = [...queueMap.keys()].sort().map((assetId) => ({ assetId, tasks: [...queueMap.get(assetId)].sort(byQueue).map(copyTask) }));
   const evacRequests = [];
   for (const q of state?.casevac?.queue ?? []) {
     if (!q || normSide(q.side) !== s) continue;
@@ -524,8 +530,8 @@ export function getLogisticsDashboard(state, side) {
     needs: {
       units: needs,
       requests,
-      requestsAvailable: Array.isArray(stored),
-      requestsNoteRu: Array.isArray(stored) ? null : "Структура заявок на снабжение в состоянии отсутствует; список пуст.",
+      requestsAvailable: true,
+      assetQueues,
       evacRequests,
       casualtiesAwaitingEvacuation,
     },

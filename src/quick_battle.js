@@ -2818,3 +2818,16 @@ export {
   getLogisticsDashboard,
   LOGISTICS_DASHBOARD_DATA,
 } from "./logistics_dashboard.js";
+
+export {
+  generateLogisticsRequests,
+  assignLogisticsTask,
+  setLogisticsTaskPriority,
+  reorderLogisticsTask,
+  cancelLogisticsTask,
+  getLogisticsTasks,
+  getAssetQueue,
+  getLogisticsTaskBoard,
+  isPlayerControlledSide,
+  LOGISTICS_TASK_QUEUE_DATA,
+} from "./logistics_task_queue.js";

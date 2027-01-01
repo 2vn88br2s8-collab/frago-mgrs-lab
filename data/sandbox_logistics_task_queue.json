@@ -1,0 +1,66 @@
+{
+  "schema": "frago-sandbox-logistics-task-queue-v1",
+  "kinds": [
+    "repair",
+    "supply_ammo",
+    "supply_fuel",
+    "supply_water_rations",
+    "evac_casualties",
+    "recover_vehicle"
+  ],
+  "statuses": [
+    "pending",
+    "assigned",
+    "en_route",
+    "executing",
+    "done",
+    "cancelled",
+    "failed"
+  ],
+  "priorities": [
+    "high",
+    "normal",
+    "low"
+  ],
+  "requestThresholdFraction": 0.35,
+  "requestThresholdSource": "src/logistics_economy.js DEFAULT_REORDER_THRESHOLD",
+  "aiAutoAssign": {
+    "tag": "допущение",
+    "noteRu": "Автоназначение выполняется только для сторон под управлением ИИ. Порядок видов задач по замыслу стороны задан как допущение, источник не найден.",
+    "defence": [
+      "evac_casualties",
+      "repair",
+      "recover_vehicle",
+      "supply_ammo",
+      "supply_fuel",
+      "supply_water_rations"
+    ],
+    "attack": [
+      "supply_ammo",
+      "supply_fuel",
+      "evac_casualties",
+      "repair",
+      "recover_vehicle",
+      "supply_water_rations"
+    ]
+  },
+  "assetRules": {
+    "repair": [
+      "maintenance",
+      "repair_base"
+    ],
+    "recover_vehicle": [
+      "maintenance",
+      "repair_base"
+    ],
+    "evac_casualties": [
+      "battalion_medical",
+      "detached_company_vehicle"
+    ],
+    "supply": [
+      "battalion_truck",
+      "detached_company_vehicle"
+    ],
+    "companyRuleRu": "Машины роты обслуживают только свою роту; машины бронегруппы батальона могут обслуживать любую роту."
+  }
+}
