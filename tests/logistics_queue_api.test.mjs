@@ -79,7 +79,8 @@ test("доступность средств совпадает с назначе
   if (c) { c.detached = true; c.detachRole = "both"; }
   TQ.stepLogisticsRequestsTurn(gs, { turn: 1 });
   const tasks = TQ.getLogisticsTasks(gs, "zsu").tasks;
-  assert.ok(new Set(tasks.map((t) => t.kind)).size >= 5);
+  // requirement change 2027-01-01: repair only for immobilized (executor match) — повреждённая подвижная машина больше не даёт repair, видов заявок четыре.
+  assert.ok(new Set(tasks.map((t) => t.kind)).size >= 4);
 
   const checkAll = () => {
     for (const t of TQ.getLogisticsTasks(gs, "zsu").tasks) {
@@ -157,8 +158,12 @@ test("шаг заявок: все виды потребностей, повто�
   for (const s of ["zsu", "rf"]) {
     const ts = TQ.getLogisticsTasks(gs, s).tasks;
     const has = (kind, field, id) => ts.some((t) => t.kind === kind && t[field] === id);
-    assert.ok(has("repair", "targetUnitId", s + "_mr1_pl1_sq1"), s + " repair");
+    // requirement change 2027-01-01: repair only for immobilized (executor match)
+    assert.equal(ts.some((t) => t.kind === "repair" && t.targetUnitId === s + "_mr1_pl1_sq1"), false, s + " повреждённая подвижная машина: repair не создаётся");
+    assert.equal(ts.some((t) => t.targetUnitId === s + "_mr1_pl1_sq1" && (t.kind === "repair" || t.kind === "recover_vehicle")), false, s + " подвижная машина: нет задач ремонта или эвакуации");
+    // параллельный случай: обездвиженная машина получает recover_vehicle
     assert.ok(has("recover_vehicle", "targetUnitId", s + "_mr1_pl1_sq2"), s + " recover");
+    assert.equal(ts.some((t) => t.kind === "repair" && t.targetUnitId === s + "_mr1_pl1_sq2"), false, s + " обездвиженная: recover_vehicle, не repair");
     assert.ok(has("recrew_vehicle", "targetUnitId", s + "_mr2_pl1_sq1"), s + " recrew");
     assert.ok(has("supply_fuel", "targetUnitId", s + "_mr3_pl1_sq1"), s + " supply");
     assert.ok(has("evac_casualties", "pointId", s + "_mr3_pl1_sq2"), s + " evac");
