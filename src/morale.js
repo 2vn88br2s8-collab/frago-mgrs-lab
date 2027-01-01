@@ -164,7 +164,7 @@ function posDistanceM(a, b) {
   if (a.plain || b.plain) {
     const flat = a.plain ? a : b;
     const geo = a.plain ? b : a;
-    return distanceMeters({ zone: geo.zone, hemisphere: geo.hemisphere ?? "N", eastingM: flat.x, northingM: flat.y }, geo);
+    return Math.hypot(geo.eastingM - flat.x, geo.northingM - flat.y); // плоская точка в сетке географической точки пары
   }
   return distanceMeters(a, b);
 }

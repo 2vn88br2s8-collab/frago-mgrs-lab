@@ -3,7 +3,7 @@
 // физическая сущность и тактический знак по оружию в руках.
 import { readFileSync } from "node:fs";
 import { createRng, hashSeed } from "./rng.js";
-import { describePosition, offsetMeters, latLonToMgrs, latLonToUtm, centralMeridianDeg } from "./mgrs.js";
+import { describePosition, offsetMeters, latLonToMgrs, latLonToUtm, centralMeridianDeg, resolveHemisphere } from "./mgrs.js";
 import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
 import { createPhysicalEntity, computeMass, weaponMapSymbol } from "./physics_model.js";
 
@@ -218,7 +218,7 @@ export function normalizeAoGridFrame(frame) {
     hemisphere = u.hemisphere ?? (lat < 0 ? "S" : "N");
   } else if (Number.isInteger(src.zone)) {
     zone = src.zone;
-    hemisphere = src.hemisphere ?? "N";
+    hemisphere = resolveHemisphere(src, frame !== src ? frame : null);
   }
   if (!Number.isInteger(zone) || zone < 1 || zone > 60) return null;
   return { zone, hemisphere: hemisphere === "S" ? "S" : "N", centerLat: lat, centerLon: lon, toGrid: null };
