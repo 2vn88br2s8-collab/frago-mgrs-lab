@@ -26,6 +26,34 @@ export const UNIT_STATUS_RU = Object.freeze({
   no_fire: "не ведёт огонь",
 });
 
+export const VEHICLE_COMPONENT_RU = Object.freeze({
+  optics: "оптика",
+  weapons: "вооружение",
+  mobility: "ход",
+  comms: "связь",
+});
+
+export const VEHICLE_COMPONENT_STATUS_RU = Object.freeze({
+  ok: "исправно",
+  damaged: "повреждено",
+  destroyed: "выведено",
+});
+
+function normalizeVehicleComponents(vc) {
+  if (!vc || typeof vc !== "object") return null;
+  const order = ["optics", "weapons", "mobility", "comms"];
+  const items = [];
+  for (const key of order) {
+    const raw = vc[key] ?? vc.components?.[key]?.status ?? null;
+    if (typeof raw !== "string" || !VEHICLE_COMPONENT_STATUS_RU[raw]) continue;
+    items.push({ key, labelRu: VEHICLE_COMPONENT_RU[key], status: raw, statusRu: VEHICLE_COMPONENT_STATUS_RU[raw] });
+  }
+  const missionKill = vc.missionKill === true;
+  if (!items.length && !missionKill) return null;
+  const damaged = items.filter((i) => i.status !== "ok");
+  return { items, damaged, missionKill, hasDamage: damaged.length > 0 || missionKill };
+}
+
 function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 function str(v) { return typeof v === "string" && v.trim() ? v : null; }
 
@@ -60,6 +88,7 @@ export function buildUnitCombatStatusModel(status) {
     marchContactReaction: status.marchContactReaction === "breakthrough" || status.marchContactReaction === "engage"
       ? status.marchContactReaction
       : null,
+    vehicleComponents: normalizeVehicleComponents(status.vehicleComponents),
   };
 }
 
@@ -151,6 +180,11 @@ export function renderUnitCombatStatusHtml(model, view = "expanded") {
   if (!compact && m.suppression !== null) {
     p.push('<span class="chu-status-line" data-suppression="' + escapeHtml(m.suppression) + '">Подавление: ' + Math.round(m.suppression)
       + (m.suppressionThreshold !== null ? " (порог " + Math.round(m.suppressionThreshold) + ")" : "") + "</span>");
+  }
+  if (m.vehicleComponents && m.vehicleComponents.hasDamage) {
+    const parts = m.vehicleComponents.damaged.map((d) => escapeHtml(d.labelRu + ": " + d.statusRu));
+    if (m.vehicleComponents.missionKill) parts.push("потеря боеспособности");
+    p.push('<span class="chu-status-line" data-vehicle-components="1">Узлы техники: ' + parts.join(", ") + "</span>");
   }
   p.push(renderMarchReactionHtml(m, compact));
   p.push("</div>");

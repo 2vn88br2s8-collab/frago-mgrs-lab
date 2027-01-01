@@ -265,6 +265,23 @@ test("Марш: подключение карточки передаёт выб�
   assertEqual(c.listenerCount(), 0, "слушатель снят");
 });
 
+test("Повреждения узлов техники показываются только при наличии повреждений или missionKill", () => {
+  const okHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    vehicleComponents: { optics: "ok", weapons: "ok", mobility: "ok", comms: "ok", missionKill: false },
+  })), "expanded");
+  assert(!okHtml.includes("data-vehicle-components"), "исправная машина не показывает блок узлов");
+
+  const dmgModel = CS.buildUnitCombatStatusModel(status({
+    vehicleComponents: { optics: "damaged", weapons: "ok", mobility: "destroyed", comms: "ok", missionKill: true },
+  }));
+  const dmgHtml = CS.renderUnitCombatStatusHtml(dmgModel, "expanded");
+  assert(dmgHtml.includes('data-vehicle-components="1"'), "блок узлов показан");
+  assert(dmgHtml.includes("оптика: повреждено"), "оптика");
+  assert(dmgHtml.includes("ход: выведено"), "ход");
+  assert(dmgHtml.includes("потеря боеспособности"), "missionKill");
+  assert(!dmgHtml.includes("вооружение: исправно"), "исправные узлы не загромождают строку");
+});
+
 test("Марш: подсказка маршрута показывает выбранную реакцию", () => {
   assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "breakthrough"), "Манёвр (Быстро) — коснитесь карты · при контакте: Прорываться", "прорыв");
   assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "engage"), "Манёвр (Быстро) — коснитесь карты · при контакте: Вступить в бой", "бой");

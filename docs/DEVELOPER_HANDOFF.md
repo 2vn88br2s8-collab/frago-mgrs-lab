@@ -580,15 +580,15 @@ flowchart TD
 | Механика | Состояние | Где лежит наработка |
 |---|---|---|
 | Трофейная радиостанция | Подключён автоматический бросок при занятии позиции нейтрализованного противника; требуется прогон игровой механики | `src/captured_radio.js`, `src/turn_engine.js`, `tests/captured_radio.test.mjs` |
-| РЭБ против РЛС | Не подключено | `src/comms_ew.js` (`evaluateRadarOecm`, `resolveGroundRadarType`) |
+| РЭБ против РЛС | Подключено в `turn_engine.js` (`runNativeFireSupport` → `cbrRadars`, требуется прогон `npm test`) | `src/comms_ew.js` (`evaluateRadarOecm`), `src/turn_engine.js` |
 | Перенос личного состава кампании | Частично: логика этапов есть, интерфейса и штатных мест нет | `src/mdmp_campaign.js`, `/workspace/combat-model-plan/campaign_roster.md` (вне репозитория) |
 | Огонь по движущимся целям | Не реализовано | `/workspace/combat-model-plan/overwatch.md` |
 | Два режима огня засады | Не реализовано | `overwatch.md` §4, `plan.md` |
-| Индивидуальная бронезащита (СИБЗ) | Не подключено | `src/combat_ballistics_bridge.js` |
-| Осколочное поражение соседней пехоты | Не подключено | `src/combat_ballistics_bridge.js` |
-| Смена огневой позиции батареи | Частично: API есть, вызова из хода, ИИ и интерфейса нет | `src/fire_support.js` |
-| Показ повреждений узлов техники | Частично: расчёт есть, показа нет | `src/vehicle_damage_ballistics.js`, `src/combat_ballistics_bridge.js` |
-| Эвакуация при занятой медицинской машине | Частично | `src/vehicle_casevac.js` |
+| Индивидуальная бронезащита (СИБЗ) | Подключено в `squad_combat.js` (`rollHitLocation`, `evaluatePersonalArmor`, требуется прогон `npm test`) | `src/combat_ballistics_bridge.js`, `src/squad_combat.js` |
+| Осколочное поражение соседней пехоты | Подключено в `squad_combat.js` (`resolveInfantryBlastSplash` + `nearbyUnits` из `turn_engine.js`, требуется прогон `npm test`) | `src/combat_ballistics_bridge.js`, `src/squad_combat.js`, `src/turn_engine.js` |
+| Смена огневой позиции батареи | Подключено: автосмена для батарей ИИ/`autoDisplace` при критическом риске КБР и `displaceFireSupportBattery` (интерфейса команды игрока нет, требуется прогон `npm test`) | `src/fire_support.js`, `src/turn_engine.js` |
+| Показ повреждений узлов техники | Подключено в `getUnitCombatStatus` и `ui/combat_status_ui.js` (при повреждении или `missionKill`, требуется прогон `npm test`) | `src/vehicle_damage_ballistics.js`, `src/combat_ballistics_bridge.js`, `src/turn_engine.js`, `ui/combat_status_ui.js` |
+| Эвакуация при занятой медицинской машине | Подключено: при занятых выделенных эвакомашинах и наличии санитарной машины челнока ожидающие передаются в челночный CASEVAC (требуется прогон `npm test`) | `src/vehicle_casevac.js` |
 | Шаблоны SOP для «Полигона» | Не реализовано | `sandbox.md`, этап 3 |
 | Единый формат приказа | Не реализовано | `sandbox.md`, этап 2 |
 | Огневые позиции в бою и смена плана | Не реализовано | `sandbox.md`, этапы 5 и 6 |

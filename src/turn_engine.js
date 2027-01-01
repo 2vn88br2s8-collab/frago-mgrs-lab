@@ -59,6 +59,7 @@ import {
   deliverDueReports,
   buildKnownStateSnapshot,
   evaluateGnssJamming,
+  evaluateRadarOecm,
   bufferOfflineIntel,
   flushOfflineIntel,
 } from "./comms_ew.js";
@@ -134,6 +135,7 @@ import {
   createFireSupportState,
   getBattery,
   advanceFireSupportTurn,
+  requestBatteryDisplacement,
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
@@ -6357,9 +6359,13 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
         fireRefusals.push({ unitId: p.target.id, targetId: p.u.id, reason: "roe", reasonRu: defenderRoe.reasonRu || ("ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»"), returnFire: true });
       }
     }
+    const nearbyUnits = p.target?.position
+      ? state.units.filter((x) => x && x !== p.target && unitAlive(x) && x.position && sideGroup(x.side) === sideGroup(p.target.side) && distanceMeters(x.position, p.target.position) <= 50)
+      : [];
     if (useOoda && defenderReturnAllowed) {
       const eng = resolveSquadEngagement(p.u, p.target, {
         ...p.ctx,
+        nearbyUnits,
         defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy,
         defenderRoeMode: defenderRoe?.roeMode ?? null,
         returnFire: true,
@@ -6379,7 +6385,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       };
       ooda = eng.ooda ?? null;
     } else {
-      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
+      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, nearbyUnits, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
     }
     reconcileVehicleLoss(state);
     underFire.add(p.target.id);
@@ -6564,15 +6570,40 @@ function runNativeFireSupport(state, underFire, sink, terrainEnv) {
         cause: "Залп ОВгП (" + (battery?.nameRu ?? ev.missionId) + ", " + ev.rounds + " сн.)",
         effect: "Поражено подразделений: " + (ev.units?.length ?? 0) + ", дымовых завес: " + (ev.smoke?.length ?? 0),
       });
-      // Передача выстрела в КБР противника (src/sensor_fusion.js).
+      // Передача выстрела в КБР противника (src/sensor_fusion.js) с учётом РЭБ против РЛС (OECM).
       if (battery?.position && mission?.target && (state.cbrRadars?.length ?? 0) > 0) {
         const bSide = sideGroup(battery.side);
+        const ewJammers = Array.isArray(state.ewJammers) ? state.ewJammers : [];
+        const oecmReports = [];
         for (const radar of state.cbrRadars) {
           if (!radar || radar.active === false) continue;
           if (radar.side && bSide && sideGroup(radar.side) === bSide) continue;
           try {
+            let effectiveRadar = radar;
+            let oecm = null;
+            if (ewJammers.length > 0) {
+              oecm = evaluateRadarOecm(radar, ewJammers, { turn: state.turn });
+              if (oecm && oecm.jammed) {
+                const m = oecm.rangeMultiplier;
+                const effKm = Math.max(0.1, oecm.effectiveRangeM / 1000);
+                effectiveRadar = {
+                  ...radar,
+                  rangeKm: typeof radar.rangeKm === "number" ? radar.rangeKm * m : effKm,
+                  mortarRangeKm: typeof radar.mortarRangeKm === "number" ? radar.mortarRangeKm * m : effKm,
+                  artyRangeKm: typeof radar.artyRangeKm === "number" ? radar.artyRangeKm * m : effKm,
+                  mlrsRangeKm: typeof radar.mlrsRangeKm === "number" ? radar.mlrsRangeKm * m : effKm,
+                };
+                oecmReports.push({ radarId: radar.id ?? null, side: radar.side ?? null, rangeMultiplier: oecm.rangeMultiplier, effectiveRangeM: oecm.effectiveRangeM, affectingJammerIds: oecm.affectingJammerIds, emitters: oecm.emitters });
+                addLog(state, "combat", {
+                  side: radar.side ?? null,
+                  category: "РЭБ",
+                  text: "Помехи РЭБ снизили дальность " + (oecm.radarNameRu ?? radar.id ?? "РЛС КБР") + " до " + Math.round(oecm.effectiveRangeM) + " м (×" + oecm.rangeMultiplier + ").",
+                  details: { radarId: radar.id ?? null, rangeMultiplier: oecm.rangeMultiplier, affectingJammerIds: oecm.affectingJammerIds },
+                }, sink);
+              }
+            }
             const cbr = trackArtilleryShot(
-              radar,
+              effectiveRadar,
               {
                 launchPos: battery.position,
                 impactPos: mission.target,
@@ -6600,6 +6631,34 @@ function runNativeFireSupport(state, underFire, sink, terrainEnv) {
             }
           } catch {
             // Безопасный пропуск.
+          }
+        }
+        if (oecmReports.length > 0) {
+          state.lastRadarOecm = { turn: state.turn, reports: oecmReports };
+        }
+      }
+      // Автоматическая смена огневой позиции батареи ИИ (или с флагом autoDisplace) при критическом риске КБР.
+      if (battery?.position) {
+        const bSide = sideGroup(battery.side);
+        const streak = fs.batteryStreaks?.[battery.id];
+        const busyDisplacing = battery.displacement && Number.isFinite(battery.displacement.untilTurn) && state.turn < battery.displacement.untilTurn;
+        const canAutoDisplace = battery.autoDisplace === true || (bSide && !isPlayerControlledSide(state, bSide));
+        if (canAutoDisplace && !busyDisplacing && streak?.risk === "critical") {
+          const angle = (state.rng?.next ? state.rng.next() : 0.25) * Math.PI * 2;
+          const shiftM = 400 + (state.rng?.next ? state.rng.next() : 0.5) * 250;
+          const movedPos = offsetMeters(battery.position, Math.cos(angle) * shiftM, Math.sin(angle) * shiftM);
+          const dRes = requestBatteryDisplacement(fs, battery.id, movedPos, {
+            side: battery.side,
+            turn: state.turn,
+            turnDurationMin: state.turnDurationMin,
+          });
+          if (dRes?.ok) {
+            addLog(state, "combat", {
+              side: battery.side ?? null,
+              category: "огневая поддержка",
+              text: "ОВгП: " + (battery.nameRu ?? battery.id) + " автоматически меняет позицию из-за высокого риска КБР (готовность — ход " + dRes.readyTurn + ").",
+              details: { batteryId: battery.id, readyTurn: dRes.readyTurn, lostMinutes: dRes.lostMinutes, auto: true },
+            }, sink);
           }
         }
       }
@@ -8017,6 +8076,16 @@ export function getUnitCombatStatus(state, unitId) {
   }
 
   const marchContactReaction = u.maneuverMode === "fast" ? resolveMarchContactReaction(u) : null;
+  const ds = u.damageState ?? u.vehicle?.damageState ?? null;
+  const vehicleComponents = ds?.components
+    ? {
+        optics: ds.components.optics?.status ?? "ok",
+        weapons: ds.components.weapons?.status ?? "ok",
+        mobility: ds.components.mobility?.status ?? "ok",
+        comms: ds.components.comms?.status ?? "ok",
+        missionKill: Boolean(ds.missionKill || ds.destroyed),
+      }
+    : null;
 
   return {
     unitId: u.id,
@@ -8028,9 +8097,33 @@ export function getUnitCombatStatus(state, unitId) {
     noAmmo,
     noComms,
     marchContactReaction,
+    vehicleComponents,
     status,
     statusRu,
   };
+}
+
+/**
+ * Ручная команда смены огневой позиции батареи ОВгП.
+ */
+export function displaceFireSupportBattery(state, batteryId, newPosition = null, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = requestBatteryDisplacement(fs, batteryId, newPosition, {
+    side,
+    turn: opts.turn ?? state.turn,
+    turnDurationMin: opts.turnDurationMin ?? state.turnDurationMin,
+  });
+  if (res?.ok) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: приказана смена огневой позиции батареи " + batteryId + " (готовность — ход " + res.readyTurn + ").",
+      details: { batteryId, readyTurn: res.readyTurn, lostMinutes: res.lostMinutes },
+    });
+  }
+  return res;
 }
 
 const CONTACT_LEVEL_SUMMARY_RU = Object.freeze({

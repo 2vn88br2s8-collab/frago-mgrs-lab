@@ -138,6 +138,25 @@ function run() {
     assertEqual((st.vehicleCasevac.casualties || []).length, 0);
   });
 
+  test("все выделенные эвакомашины заняты, есть санитарная машина челнока: новые раненые передаются в челнок", () => {
+    const st = withToeCasevac(engineState(3, {
+      carriers: [{ id: "z3#0", unitId: "z3", side: "zsu", kind: "company_vehicle", detached: true, detachRole: "evac", litterCapacity: 2, ambulatoryCapacity: 4 }],
+    }));
+    const vc = VC.ensureVehicleCasevacState(st);
+    vc.transports["z3#0"] = {
+      id: "z3#0", side: "zsu", unitId: "z3", detachRole: "evac", phase: "to_destination",
+      pos: { x: 0, y: 0 }, onboard: ["busy_1"], trips: 1, distanceTravelledM: 100,
+    };
+    const u = st.units[0];
+    const wounded = u.soldiers.find((x) => !dead(x));
+    wounded.statuses = { ...(wounded.statuses || {}), woundLevel: "severe", wounds: [{ id: wounded.id + "_wv", severity: "severe", cause: "vehicle_destroyed" }], casualtyStatus: "wounded_incapacitated" };
+    const r = VC.collectVehicleCasualties(st, u, { turnNumber: 1, vehicleState: "destroyed" });
+    assert(r.ok, r.reasonRu);
+    const c = r.collected.find((x) => x.soldierId === wounded.id);
+    assert(c, "раненый собран");
+    assertEqual(c.route, "shuttle", "передан в челнок при занятой выделенной машине");
+  });
+
   test("нет ни выделенных, ни санитарных машин: боец не берётся под управление", () => {
     const st = engineState(3);
     st.casevac.vehicles = [];

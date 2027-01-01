@@ -684,15 +684,24 @@ function shuttleAmbulances(state, side) {
     && v.stage !== "destroyed" && v.stage !== "immobilized");
 }
 
+function hasIdleEvacTransport(state, vc, side) {
+  return evacTransports(state, vc, side).some((t) => t.phase === "idle" && (!Array.isArray(t.onboard) || t.onboard.length === 0));
+}
+
 /**
  * Режим эвакуации стороны:
- *  - "chain": есть выделенная машина evac/both — трёхэтапная цепочка;
- *  - "shuttle": выделенных нет, но есть санитарная машина челночного CASEVAC — заявка в челнок;
+ *  - "chain": есть свободная выделенная машина evac/both — трёхэтапная цепочка;
+ *  - "shuttle": выделенных нет или все они заняты, но есть санитарная машина челночного CASEVAC — заявка в челнок;
  *  - "none": нет ни выделенных, ни челночных машин — боец не берётся под управление;
  *  - "legacy": челночной системы в состоянии нет (изолированный вызов) — прежнее поведение.
  */
 function evacuationMode(state, vc, side) {
-  if (evacTransports(state, vc, side).length) return "chain";
+  const transports = evacTransports(state, vc, side);
+  if (transports.length) {
+    if (hasIdleEvacTransport(state, vc, side)) return "chain";
+    if (shuttleSystemPresent(state) && shuttleAmbulances(state, side).length) return "shuttle";
+    return "chain";
+  }
   if (!shuttleSystemPresent(state)) return "legacy";
   if (shuttleAmbulances(state, side).length) return "shuttle";
   return "none";
@@ -728,8 +737,9 @@ function handToShuttle(state, rec, s, turn, events, vc) {
     s.casevacRequested = true;
     s.casevacShuttle = { ...(s.casevacShuttle || {}), status: s.casevacShuttle?.status ?? "queued", source: "casevac_shuttle", via: "vehicle_casevac_fallback" };
   }
-  logEvent(vc, events, { type: "fallback_shuttle_requested", turnNumber: turn, side: rec.side, vehicleUnitId: rec.vehicleUnitId, soldierId: rec.soldierId, requestId: res.requestId ?? null },
-    "Запасная эвакуация: выделенных эвакомашин нет, " + rec.label + " передан в заявку челночного CASEVAC"
+  const busyFallback = evacTransports(state, vc, rec.side).length > 0;
+  logEvent(vc, events, { type: "fallback_shuttle_requested", turnNumber: turn, side: rec.side, vehicleUnitId: rec.vehicleUnitId, soldierId: rec.soldierId, requestId: res.requestId ?? null, reason: busyFallback ? "dedicated_evac_busy" : "no_dedicated_evac" },
+    "Запасная эвакуация: " + (busyFallback ? "выделенные эвакомашины заняты, " : "выделенных эвакомашин нет, ") + rec.label + " передан в заявку челночного CASEVAC"
       + (res.requestId ? " " + res.requestId : "") + " на санитарную машину; золотой час продолжает идти.");
   return { ok: true, requestId: res.requestId ?? null };
 }
