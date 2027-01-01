@@ -151,6 +151,7 @@ const specialists = [
   { name: "nakaz140_logistics_signs", file: "./nakaz140_logistics_signs.test.mjs" },
   { name: "vehicle_casevac", file: "./vehicle_casevac.test.mjs" },
   { name: "vehicle_casevac_fallback", file: "./vehicle_casevac_fallback.test.mjs" },
+  { name: "battle_terrain_roads_cap", file: "./battle_terrain_roads_cap.test.mjs" },
 ];
 
 function parseCounts(text) {
