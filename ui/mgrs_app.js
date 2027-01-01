@@ -6667,7 +6667,7 @@ export function initMgrsHud() {
     state.casevac = null;
     ensureCasevacState(state);
     state.casevacStaging = null;
-    addLog("эвакуация", "Планирование CASEVAC: стабпункт и медмашина возвращены в тыл по умолчанию.");
+    addLog("эвакуация", "Планирование CASEVAC: размещение медсредств сброшено.");
     menuMdmpUi?.setCasevacPreview(null);
     pushCasevacToMap();
     renderAll();

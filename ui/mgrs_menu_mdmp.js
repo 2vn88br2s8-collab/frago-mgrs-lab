@@ -158,7 +158,7 @@ export function mountMenuMdmpUI(opts = {}) {
     plan: null,
     planSide: "zsu",
     prepMessage: "",
-    staging: undefined, // undefined — брать из мира; null — тыл по умолчанию
+    staging: undefined, // undefined — брать из мира; null — размещение медсредств сброшено
     stagingExplicit: false,
     selectedStageId: null,
   };
@@ -374,19 +374,19 @@ export function mountMenuMdmpUI(opts = {}) {
     const block = el(doc, "div", "mmd-card mmd-casevac");
     attr(block, "data-casevac-block", "1");
     block.appendChild(el(doc, "h3", "mmd-card-title", "Планирование CASEVAC"));
-    block.appendChild(el(doc, "p", "mmd-text", "Задайте пункт стабилизации (стабпункт) и позицию медмашины старшего начальника на карте. Если точки не указаны, используется тыл по умолчанию."));
+    block.appendChild(el(doc, "p", "mmd-text", "Задайте на карте положение штатного медицинского пункта и штатной эвакуационной машины."));
     const st = currentStaging();
     const stab = st && typeof st === "object" ? formatPointMgrs(st.stabPoint) : (typeof st === "string" ? null : null);
     const med = st && typeof st === "object" ? formatPointMgrs(st.medevac ?? st.medevacVehicle ?? st.medevacPoint) : null;
     const grid = el(doc, "div", "mmd-casevac-grid");
     const a = el(doc, "div", "mmd-casevac-item");
     a.appendChild(el(doc, "div", "mmd-casevac-label", "Стабпункт"));
-    const av = el(doc, "div", "mmd-casevac-value" + (stab ? "" : " is-default"), stab ? stab : "Тыл по умолчанию");
+    const av = el(doc, "div", "mmd-casevac-value" + (stab ? "" : " is-default"), stab ? stab : "Не размещено");
     attr(av, "data-casevac-stab", "1");
     a.appendChild(av);
     const b = el(doc, "div", "mmd-casevac-item");
-    b.appendChild(el(doc, "div", "mmd-casevac-label", "Медмашина старшего начальника"));
-    const bv = el(doc, "div", "mmd-casevac-value" + (med ? "" : " is-default"), med ? med : "Тыл по умолчанию");
+    b.appendChild(el(doc, "div", "mmd-casevac-label", "Штатная эвакуационная машина"));
+    const bv = el(doc, "div", "mmd-casevac-value" + (med ? "" : " is-default"), med ? med : "Не размещено");
     attr(bv, "data-casevac-medevac", "1");
     b.appendChild(bv);
     grid.appendChild(a);
@@ -395,7 +395,7 @@ export function mountMenuMdmpUI(opts = {}) {
     const btns = el(doc, "div", "mmd-casevac-btns");
     btns.appendChild(button(doc, "mmd-btn", "Указать стабпункт на карте", "pick-stab"));
     btns.appendChild(button(doc, "mmd-btn", "Указать позицию медмашины на карте", "pick-medevac"));
-    btns.appendChild(button(doc, "mmd-btn mmd-danger", "Сбросить в тыл по умолчанию", "reset-casevac"));
+    btns.appendChild(button(doc, "mmd-btn mmd-danger", "Сбросить размещение медсредств", "reset-casevac"));
     block.appendChild(btns);
     return block;
   }
