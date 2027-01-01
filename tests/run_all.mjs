@@ -29,6 +29,7 @@ const specialists = [
   { name: "theater_soil_map", file: "./theater_soil_map.test.mjs" },
   { name: "squad_combat", file: "./squad_combat.test.mjs" },
   { name: "mgrs_map_layer", file: "./mgrs_map_layer.test.mjs" },
+  { name: "dark_basemap", file: "./dark_basemap.test.mjs" },
   { name: "mgrs_card_roster", file: "./mgrs_card_roster.test.mjs" },
   { name: "mgrs_symbols_layer", file: "./mgrs_symbols_layer.test.mjs" },
   { name: "save_history", file: "./save_history.test.mjs" },
@@ -209,6 +210,7 @@ const specialists = [
   { name: "universal_ui_cleanup", file: "./universal_ui_cleanup.test.mjs" },
   { name: "logistics_queue_preconditions", file: "./logistics_queue_preconditions.test.mjs" },
   { name: "logistics_route_hold", file: "./logistics_route_hold.test.mjs" },
+  { name: "terrain_10m_raster", file: "./terrain_10m_raster.test.mjs" },
 ];
 
 function parseCounts(text) {
