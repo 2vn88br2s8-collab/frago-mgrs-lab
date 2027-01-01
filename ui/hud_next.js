@@ -42,7 +42,7 @@ export function mountHudNext(app) {
       <nav class="hn-tabs" aria-label="Рабочие области">
         ${NAV.map(([id, short, full], i) => `<button type="button" data-hn-tab="${id}" aria-pressed="${i === 0}" title="${full}"><span>${short}</span><small>${full}</small></button>`).join("")}
       </nav>
-      <div class="hn-content" data-hn="content" aria-live="polite"></div>
+      <div class="hn-content" data-hn="content" aria-live="off"></div>
       <footer class="hn-panel-foot"><span data-hn="selection">NO ACTIVE SELECTION</span><span>FRAGO / HUD NEXT</span></footer>
     </aside>
     <nav class="hn-commandbar" aria-label="Картографические и командные инструменты">
