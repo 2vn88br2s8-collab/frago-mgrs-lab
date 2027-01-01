@@ -228,11 +228,22 @@ export function mountHudNext(app) {
   }
 
   function renderAnalytics(s, units) {
-    const report = s.lastTurnReport || {};
-    const engagements = asArray(report.engagements);
-    const events = asArray(report.events);
-    return sectionHead("ASSESSMENT", "Аналитика", "Оценка хода · причинно-следственная история.")
-      + `<div class="hn-metrics">${metric("TURN", label(s.turn))}${metric("ENGAGEMENTS", countLabel(engagements.length))}${metric("EVENTS", countLabel(events.length || asArray(s.log).length))}${metric("OWN ELEMENTS", countLabel(units.length))}</div>`
+    let report = null;
+    try { report = app.getAarReport?.() || null; } catch { report = null; }
+    const side = playerSide();
+    const casualties = report?.casualties?.bySide?.[side];
+    const missing = casualties == null;
+    const kia = missing ? null : casualties.kia;
+    const wia = missing ? null : casualties.wia ?? casualties.wounded
+      ?? ((finite(casualties.light) ?? 0) + (finite(casualties.moderate) ?? 0) + (finite(casualties.severe) ?? 0));
+    const evacuated = missing ? null : casualties.evacuated ?? casualties.casevac;
+    const casualtyCount = (value) => {
+      const count = finite(value);
+      return count == null ? "—" : String(Math.max(0, Math.round(count)));
+    };
+    const events = asArray(s.log);
+    return sectionHead("ASSESSMENT", "Аналитика", "Оценка хода · потери своих сил и журнал операции.")
+      + `<div class="hn-metrics">${metric("TURN", label(s.turn))}${metric("OWN KIA", casualtyCount(kia))}${metric("OWN WIA", casualtyCount(wia))}${metric("OWN CASEVAC", casualtyCount(evacuated))}${metric("EVENTS", countLabel(events.length))}${metric("OWN ELEMENTS", countLabel(units.length))}</div>`
       + `<div class="hn-command-list"><button type="button" data-hn="open-aar"><b>After Action Review</b><small>Открыть штатный разбор боя</small><span>↗</span></button><button type="button" data-hn="open-log"><b>Журнал событий</b><small>Открыть журнал и историю ходов</small><span>↗</span></button></div>`;
   }
 
