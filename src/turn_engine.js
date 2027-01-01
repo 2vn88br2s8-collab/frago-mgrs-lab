@@ -133,6 +133,7 @@ import {
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
 import { generateLogisticsRequests, isPlayerControlledSide } from "./logistics_task_queue.js";
+import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
   createDoctrineState,
@@ -1552,7 +1553,7 @@ export function submitCasevacRequest(state, { unitId, soldierIds = null, priorit
     return { ok: false, request: null, queueLength: qLen(), reason: missing.length ? "soldier_not_found" : unwounded.length ? "soldier_not_wounded" : "no_soldiers",
       rejected: [...missing.map((id) => ({ soldierId: id, reason: "soldier_not_found" })), ...unwounded.map((id) => ({ soldierId: id, reason: "soldier_not_wounded" }))] };
   }
-  if (!casevacPairAvailable(cv, sideGroup(unit.side))) {
+  if (!casevacPairAvailable(cv, sideGroup(unit.side)) && !hasToeLogisticsMedicalAssets(state, sideGroup(unit.side))) {
     const reasonRu = "Нет штатного медицинского пункта или штатной эвакуационной машины. Раненые остаются на месте под обычным учётом TCCC.";
     return { ok: false, request: null, queueLength: qLen(), reason: "no_toe_casevac_assets", reasonRu,
       rejected: ids.map((id) => ({ soldierId: id, reason: "no_toe_casevac_assets", reasonRu })) };
@@ -1567,7 +1568,15 @@ export function submitCasevacRequest(state, { unitId, soldierIds = null, priorit
   for (const e of res.events || []) {
     casevacLog(state, e.text, { type: e.type, requestId: res.requestId, soldierIds: e.soldierIds ?? ids }, unit.id, unit.side);
   }
-  return { ok: true, request: res.request, requestId: res.requestId, queueLength: qLen(), reason: null, rejected };
+  let createdTask = null;
+  const side = sideGroup(unit.side);
+  if (isPlayerControlledSide(state, side)) {
+    try {
+      const g = generateLogisticsRequests(state, side);
+      createdTask = (g?.created || []).find((t) => t.kind === "evac_casualties" && String(t.pointId) === String(unit.id ?? unit.unitId)) ?? null;
+    } catch { /* очередь не обязательна */ }
+  }
+  return { ok: true, request: res.request, requestId: res.requestId, task: createdTask, queueLength: qLen(), reason: null, rejected };
 }
 
 /** Раненые под управлением челнока: составной ключ «unitId/soldierId». */
@@ -1613,6 +1622,8 @@ function stepCasevacForTurn(state, sink) {
   const cv = ensureCasevacState(state);
   const dt = state.turnDurationMin;
   const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("casevac_shuttle:turn:" + state.turn) : state.rng;
+  reconcileCancelledEvacTasks(state);
+  const skipVehicleIds = consumeSteppedEvacVehicleIds(state);
   let res;
   try {
     res = stepCasevacShuttleTurn(cv, {
@@ -1621,6 +1632,8 @@ function stepCasevacForTurn(state, sink) {
       terrain: casevacTerrain(state),
       enemyFireZones: deriveCasevacFireZones(state),
       rng,
+          canAutoDispatch: (v) => !isPlayerControlledSide(state, v?.side),
+      skipVehicleIds,
     });
   } catch (e) {
     addLog(state, "tccc", { category: "эвакуация", text: "Ошибка челночной эвакуации CASEVAC: " + (e?.message ?? e) }, sink);
@@ -5601,6 +5614,7 @@ export function registerLogisticsEvacHandler(handler) {
   logisticsEvacHandler = typeof handler === "function" ? handler : null;
   return logisticsEvacHandler;
 }
+registerLogisticsEvacHandler(handleEvacCasualtiesTask);
 
 const LOGISTICS_TASK_PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 const LOGISTICS_TASK_OPEN = new Set(["assigned", "en_route", "executing"]);
@@ -5912,7 +5926,13 @@ function stepVehicleCasevacForTurn(state, sink, options = {}) {
   if (!api || typeof api.stepVehicleCasevacTurn !== "function") return null;
   const rng = state.rng && typeof state.rng.fork === "function" ? state.rng.fork("vehicle_casevac") : state.rng;
   try {
-    const res = api.stepVehicleCasevacTurn(state, { turnMinutes: state.turnDurationMin, turnNumber: state.turn, rng });
+    const res = api.stepVehicleCasevacTurn(state, {
+      turnMinutes: state.turnDurationMin,
+      turnNumber: state.turn,
+      rng,
+      canAutoDispatch: (side) => !isPlayerControlledSide(state, side),
+      skipTransportIds: getOpenEvacTaskAssetIds(state),
+    });
     for (const ev of res?.events || []) {
       const text = typeof ev === "string" ? ev : ev?.text ?? ev?.textRu ?? null;
       if (text) addLog(state, "tccc", { category: "эвакуация из машин", text }, sink);

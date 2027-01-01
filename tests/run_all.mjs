@@ -154,6 +154,7 @@ const specialists = [
   { name: "battle_terrain_roads_cap", file: "./battle_terrain_roads_cap.test.mjs" },
   { name: "medpost_marker_visibility", file: "./medpost_marker_visibility.test.mjs" },
   { name: "no_nontoe_casevac", file: "./no_nontoe_casevac.test.mjs" },
+  { name: "evac_task_queue", file: "./evac_task_queue.test.mjs" },
 ];
 
 function parseCounts(text) {

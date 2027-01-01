@@ -1093,8 +1093,17 @@ export function stepVehicleCasevacTurn(state, options = {}) {
   }
 
   // 2. Перевозка выделенными эвакомашинами по сторонам.
+  const canAutoDispatch = typeof options?.canAutoDispatch === "function" ? options.canAutoDispatch : null;
+  const skipTransportIds = options?.skipTransportIds ?? null;
+  const shouldSkipTransport = (id) => {
+    if (!skipTransportIds) return false;
+    if (typeof skipTransportIds.has === "function") return skipTransportIds.has(id);
+    if (Array.isArray(skipTransportIds)) return skipTransportIds.includes(id);
+    return false;
+  };
   const sides = [...new Set(vc.casualties.map((c) => c.side).concat(Object.values(vc.transports).map((t) => t.side)))].sort();
   for (const side of sides) {
+    if (canAutoDispatch && !canAutoDispatch(side)) continue;
     const transports = evacTransports(state, vc, side);
     const activeIds = new Set(transports.map((t) => t.id));
     // Машина, переставшая быть выделенной/исправной, высаживает ожидающих обратно.
@@ -1109,7 +1118,10 @@ export function stepVehicleCasevacTurn(state, options = {}) {
       t.phase = "idle";
       t.leg = null;
     }
-    for (const t of transports) stepTransport(state, vc, t, side, minutes, turnNumber, rng, options, events, moved, delivered, kia);
+    for (const t of transports) {
+      if (shouldSkipTransport(t.id)) continue;
+      stepTransport(state, vc, t, side, minutes, turnNumber, rng, options, events, moved, delivered, kia);
+    }
 
     // 3. Без эвакомашин: легкораненые идут пешком к медпосту роты (допущение).
     if (!transports.length) {
@@ -1355,3 +1367,57 @@ export const vehicleCasevacApi = Object.freeze({
   stepVehicleCasevacTurn,
   isInVehicleCasevac,
 });
+
+/**
+ * Завершает доставку раненого из vehicleCasevac на медпост роты или медпункт батальона
+ * по назначенной задаче evac_casualties (без автоматического движения).
+ */
+export function finalizeVehicleCasevacDelivery(state, rec, {
+  targetStage = "battalion",
+  destPos = null,
+  transportId = null,
+  turnNumber = 0,
+  rng = null,
+  tickMinutes = 0,
+} = {}) {
+  const vc = ensureVehicleCasevacState(state);
+  const s = findSoldier(state, rec.unitId, rec.soldierId);
+  const events = [];
+  const delivered = [];
+  const kia = [];
+  if (!s || soldierDead(s)) {
+    vc.casualties = vc.casualties.filter((x) => x !== rec);
+    return { ok: false, reason: "dead", events, delivered, kia };
+  }
+  if (tickMinutes > 0) {
+    const c = restoreTimeline(s);
+    if (!c.evacuated) {
+      advanceTo(c, c.minute + tickMinutes, soldierRng(rng, turnNumber, rec.soldierId, "task_deliver_tick"));
+      syncBack(s, c);
+      rec.goldenHourElapsedMin = c.minute;
+      rec.severity = worstSeverity(c);
+      if (!c.alive) {
+        markSoldier(s, "died", { stage: rec.stage });
+        vc.casualties = vc.casualties.filter((x) => x !== rec);
+        vc.lost.push({ soldierId: rec.soldierId, unitId: rec.unitId, side: rec.side, vehicleUnitId: rec.vehicleUnitId, reason: "died_in_chain", diedAtMin: c.diedAtMin, turnNumber });
+        kia.push({ soldierId: rec.soldierId, unitId: rec.unitId, side: rec.side, reason: "died_in_chain" });
+        return { ok: false, reason: "died_in_chain", events, delivered, kia };
+      }
+    }
+  }
+  if (targetStage === "company") {
+    rec.pos = destPos ? clone(destPos) : clone(rec.points?.company ?? rec.pos);
+    rec.stage = "company";
+    rec.status = "waiting_company";
+    rec.transportId = null;
+    rec.stageTurns = rec.stageTurns || {};
+    rec.stageTurns.company = turnNumber;
+    markSoldier(s, "waiting_company", { stage: "company" });
+    logEvent(vc, events, { type: "casualty_arrived_company", turnNumber, side: rec.side, soldierId: rec.soldierId, transportId },
+      "Прибыл на медицинский пост роты: " + rec.label + "; ЗЧ " + rec.goldenHourElapsedMin + " мин продолжает идти.");
+    return { ok: true, stage: "company", events, delivered, kia };
+  }
+  const fakeT = { id: transportId ?? "task_evac", name: transportId ?? "эвакомашина" };
+  deliverToBattalion(state, vc, rec, s, fakeT, turnNumber, rng, events, delivered, kia);
+  return { ok: true, survived: delivered.length > 0, stage: "battalion", events, delivered, kia };
+}
