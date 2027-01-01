@@ -262,6 +262,47 @@ await test("10. Назначение допустимого средства и 
   assert.equal(refused.status, "pending");
 });
 
+
+await test("11. Приоритет, порядок кнопками и перетаскиванием, отмена", async () => {
+  await openRequests();
+  const ids = await taskIds();
+  const target = ids.find(id => id !== globalThis.__assigned?.taskId) || ids[0];
+  await evalJs("document.querySelector('#ttLogisticsSheet [data-lg-priority=high][data-lg-task-id=\"" + target + "\"]').click()");
+  await sleep(200);
+  const pr = await evalJs("(async () => { const m = await import('/src/quick_battle.js'); const s = window.__MGRS_APP__.state; return m.getLogisticsTasks(s, s.playerSide || 'zsu').tasks.find(t => t.id === " + JSON.stringify(target) + ").priority; })()");
+  assert.equal(pr, "high");
+
+  const before = await orderIds();
+  const moveId = before[before.length - 1];
+  await evalJs("document.querySelector('#ttLogisticsSheet [data-lg-up=\"" + moveId + "\"]').click()");
+  await sleep(200);
+  const afterUp = await orderIds();
+  assert.equal(afterUp.indexOf(moveId), before.indexOf(moveId) - 1, "кнопка «вверх» меняет порядок: " + JSON.stringify({ before, afterUp }));
+
+  await evalJs("document.getElementById('ttLogisticsSheet').setAttribute('data-sheet-snap', 'full')");
+  await sleep(200);
+  await evalJs("document.querySelector('#ttLogisticsSheet [data-lg-task]')?.scrollIntoView({ block: 'start' })");
+  const drag = await evalJs("(() => { const rows = [...document.querySelectorAll('#ttLogisticsSheet [data-lg-task]')].filter(x => x.getAttribute('draggable') === 'true'); if (rows.length < 2) return null; const src = rows[0]; const dst = rows[rows.length - 1]; dst.scrollIntoView({ block: 'nearest' }); const body = document.querySelector('#ttLogisticsSheet .lg-sheet-body'); if (body) body.scrollTop = Math.max(0, body.scrollTop - 80); const a = src.querySelector('[data-lg-drag]').getBoundingClientRect(); const b = dst.getBoundingClientRect(); return { id: src.dataset.lgTask, x0: a.left + a.width / 2, y0: a.top + a.height / 2, x1: b.left + b.width / 2, y1: b.top + Math.min(20, b.height / 2) }; })()");
+  assert(drag, "есть строки для перетаскивания");
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: drag.x0, y: drag.y0 }] });
+  for (let i = 1; i <= 6; i++) {
+    await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: drag.x0 + (drag.x1 - drag.x0) * i / 6, y: drag.y0 + (drag.y1 - drag.y0) * i / 6 }] });
+    await sleep(30);
+  }
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await sleep(300);
+  const afterDrag = await orderIds();
+  assert.equal(afterDrag[afterDrag.length - 1], drag.id, "перетаскивание касанием переносит заявку: " + JSON.stringify({ drag: drag.id, afterDrag }));
+
+  await shot("logistics-requests-390x844.png");
+
+  const cancelId = (await taskIds())[0];
+  await evalJs("document.querySelector('#ttLogisticsSheet [data-lg-cancel=\"" + cancelId + "\"]').click()");
+  await sleep(250);
+  const cancelled = await evalJs("(async () => { const m = await import('/src/quick_battle.js'); const s = window.__MGRS_APP__.state; return m.getLogisticsTasks(s, s.playerSide || 'zsu').tasks.find(t => t.id === " + JSON.stringify(cancelId) + ").status; })()");
+  assert.equal(cancelled, "cancelled");
+});
+
 await test("12. Очередь средства на карточке подразделения", async () => {
   const a = globalThis.__assigned;
   assert(a, "есть назначенное средство");

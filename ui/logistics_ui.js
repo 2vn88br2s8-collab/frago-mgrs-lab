@@ -118,12 +118,19 @@ function candidateAssetIds(state, side) {
   return [...ids];
 }
 
-/** Допустимые средства: пробное назначение на копии состояния, без изменения боя. */
+/** Допустимые средства: пробное назначение на одной копии состояния, без изменения боя. */
 export function validAssetsForTask(state, side, taskId) {
   const out = [];
+  let clone;
+  try { clone = structuredClone(state); } catch (_) { return out; }
+  const tasks = clone?.logisticsTasksBySide?.[side]?.tasks || [];
+  const task = tasks.find((t) => t && t.id === taskId);
+  const snapshot = task ? structuredClone(task) : null;
   for (const id of candidateAssetIds(state, side)) {
-    let clone;
-    try { clone = structuredClone(state); } catch (_) { return out; }
+    if (task && snapshot) {
+      for (const k of Object.keys(task)) delete task[k];
+      Object.assign(task, structuredClone(snapshot));
+    }
     const res = assignLogisticsTask(clone, side, taskId, id);
     if (res && res.ok) out.push(id);
   }
@@ -323,7 +330,11 @@ export function createLogisticsTab(opts) {
 
   function model() {
     const st = opts.getState();
-    return getLogisticsDashboard(st, st?.playerSide || "zsu");
+    try {
+      return getLogisticsDashboard(st, st?.playerSide || "zsu");
+    } catch (err) {
+      return { ok: false, reasonRu: "Данные логистики недоступны." };
+    }
   }
 
   function ensureSheet() {
@@ -369,7 +380,7 @@ export function createLogisticsTab(opts) {
       layerOn: Boolean(opts.isLayerOn?.()),
       message: state.message,
       messageOk: state.messageOk,
-      validAssets: (taskId) => validAssetsForTask(st, side, taskId),
+      validAssets: (() => { const cache = new Map(); return (taskId) => { if (!cache.has(taskId)) cache.set(taskId, validAssetsForTask(st, side, taskId)); return cache.get(taskId); }; })(),
     });
   }
 

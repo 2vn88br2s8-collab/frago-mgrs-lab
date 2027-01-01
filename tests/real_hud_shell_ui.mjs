@@ -2326,7 +2326,8 @@ async function verifyViewport(label, width, height) {
       `${label}: layers folder geometry ${JSON.stringify(folderCheck.panel)}`);
     assert(folderCheck.blur === 'none' && folderCheck.scrimHidden && folderCheck.pointer === 'auto',
       `${label}: layers folder must not blur/dim the map ${JSON.stringify({ blur: folderCheck.blur, scrimHidden: folderCheck.scrimHidden, pointer: folderCheck.pointer })}`);
-    assert(folderCheck.pages === 2 && folderCheck.dots === 2 && folderCheck.page1 === 'LOS,Высоты,Кольца,Сектора,Огонь,Связь,КБР,Линейка,3D' && folderCheck.page2 === 'Топо,Спутник,OSM,MGRS,Грунты,FOW,Знаки,Маршруты,Дороги,Леса,Застройка',
+    // requirement change 2027-01-01: logistics tab/supply routes layer per user
+    assert(folderCheck.pages === 2 && folderCheck.dots === 2 && folderCheck.page1 === 'LOS,Высоты,Кольца,Сектора,Огонь,Связь,КБР,Линейка,3D' && folderCheck.page2 === 'Топо,Спутник,OSM,MGRS,Грунты,FOW,Знаки,Маршруты,Дороги,Леса,Застройка,Маршруты снабжения',
       `${label}: layers folder pages ${JSON.stringify({ p1: folderCheck.page1, p2: folderCheck.page2, pages: folderCheck.pages, dots: folderCheck.dots })}`);
     assert(folderCheck.toolsInDrawer === 0 && !folderCheck.burgerTools.includes('reserves') && !folderCheck.burgerTools.includes('oob') && folderCheck.burgerTools.includes('ovt'),
       `${label}: non-map tools must live outside layers (HQ/OOB moved out of burger) ${JSON.stringify(folderCheck)}`);
@@ -2432,7 +2433,8 @@ async function verifyViewport(label, width, height) {
           p1DotsOk: dotsR1.bottom <= dr1.bottom + 0.5 && dotsR1.bottom <= window.innerHeight + 0.5,
           p2DotsOk: dotsR2.bottom <= dr2.bottom + 0.5 && dotsR2.bottom <= window.innerHeight + 0.5,
           p1CapsOk: p1Caps.length === 9 && p1Caps.every(Boolean),
-          p2CapsOk: p2Caps.length === 11 && p2Caps.every(Boolean),
+          // requirement change 2027-01-01: logistics tab/supply routes layer per user
+          p2CapsOk: p2Caps.length === 12 && p2Caps.every(Boolean),
           p1NoScroll, p2NoScroll,
           scrollH: Math.max(p1ScrollH, p2ScrollH), clientH: Math.min(p1ClientH, p2ClientH),
           drawerH: Math.round(dr1.height), vh: window.innerHeight,
@@ -2474,7 +2476,8 @@ async function verifyViewport(label, width, height) {
       `${label}: inline OOB / clean contacts failed ${JSON.stringify(polishCheck)}`);
     assert(polishCheck.hqTabText === '' && polishCheck.hqTabAria === 'HQ' && polishCheck.hqTabHasSvg && polishCheck.hqTabOnRight && polishCheck.hqTabNoOverlap,
       `${label}: right-edge HQ chevron tab failed ${JSON.stringify(polishCheck)}`);
-    assert(polishCheck.hqOpen && polishCheck.hqOnRight && polishCheck.hqHasLabelInHeader && polishCheck.hqTabsText === 'Резерв,ОВгП,ISTAR,Доктрина' && polishCheck.hqClosedByX && polishCheck.hqClosedByBackdrop,
+    // requirement change 2027-01-01: logistics tab/supply routes layer per user
+    assert(polishCheck.hqOpen && polishCheck.hqOnRight && polishCheck.hqHasLabelInHeader && polishCheck.hqTabsText === 'Резерв,ОВгП,ISTAR,Доктрина,Логистика' && polishCheck.hqClosedByX && polishCheck.hqClosedByBackdrop,
       `${label}: right-side HQ drawer failed ${JSON.stringify(polishCheck)}`);
     assert(polishCheck.drawerGeo.p1DotsOk && polishCheck.drawerGeo.p2DotsOk && polishCheck.drawerGeo.p1CapsOk && polishCheck.drawerGeo.p2CapsOk && polishCheck.drawerGeo.p1NoScroll && polishCheck.drawerGeo.p2NoScroll,
       `${label}: #ttLayersDrawer zero-clipping failed ${JSON.stringify(polishCheck.drawerGeo)}`);
