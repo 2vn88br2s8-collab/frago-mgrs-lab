@@ -76,7 +76,9 @@ function utmZoneForView(view, opts) {
       return { zone: u.zone, hemisphere: u.hemisphere ?? "N" };
     } catch { /* ниже */ }
   }
-  return { zone: 36, hemisphere: "N" };
+  // Зона неизвестна: не подставляем зону какого-либо района; easting/northing без зоны
+  // остаются метрическими без географической привязки.
+  return null;
 }
 
 /**
@@ -106,10 +108,12 @@ export function normalizeOverlayPosition(p, view = null, opts = {}) {
     const nRaw = isNum(p.northingM) ? p.northingM : (isNum(p.northing) ? p.northing : null);
     if (eRaw !== null && nRaw !== null) {
       const ref = utmZoneForView(view, opts);
-      const zone = Number.isInteger(p.zone) ? p.zone : ref.zone;
-      const hemisphere = String(p.hemisphere ?? ref.hemisphere).toUpperCase() === "S" ? "S" : "N";
+      const zone = Number.isInteger(p.zone) ? p.zone : (ref ? ref.zone : null);
+      const hemisphere = String(p.hemisphere ?? ref?.hemisphere ?? "N").toUpperCase() === "S" ? "S" : "N";
       let lat = null; let lon = null;
-      try { const ll = utmToLatLon(zone, hemisphere, eRaw, nRaw); lat = ll.lat; lon = ll.lon; } catch { /* пропуск */ }
+      if (zone !== null) {
+        try { const ll = utmToLatLon(zone, hemisphere, eRaw, nRaw); lat = ll.lat; lon = ll.lon; } catch { /* пропуск */ }
+      }
       return { lat, lon, e: eRaw, n: nRaw, zone, hemisphere, local: false };
     }
     if (typeof p.mgrs === "string") return normalizeOverlayPosition(p.mgrs, view, opts);

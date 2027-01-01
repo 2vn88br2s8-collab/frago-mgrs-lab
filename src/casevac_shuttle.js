@@ -23,7 +23,8 @@
 //    забирается следующим автоматическим рейсом.
 
 import { createRng } from "./rng.js";
-import { toUtm, utmToLatLon, utmToMgrs, latitudeBand } from "./mgrs.js";
+import { readFileSync } from "node:fs";
+import { toUtm, utmToLatLon, utmToMgrs, latitudeBand, latLonToUtm } from "./mgrs.js";
 import { sampleSoil, resolveGroundState } from "./maneuver_modes.js";
 import { advanceTo, casevac as timelineCasevac, worstSeverity } from "./tccc_timeline.js";
 
@@ -63,8 +64,11 @@ const STAGE_RU = {
 };
 const EPS = 1e-9;
 const STATE_VERSION = 1;
-// Опорная точка театра для грунта при локальных координатах (центр района Гостомеля).
-export const CASEVAC_REFERENCE_LATLON = Object.freeze({ lat: 50.626, lon: 30.102 });
+// Параметры эвакуации из данных (data/medical_gear.json → casevac).
+const MED_CASEVAC = JSON.parse(readFileSync(new URL("../data/medical_gear.json", import.meta.url), "utf8")).casevac ?? {};
+export const CASEVAC_NEUTRAL_SOIL = Object.freeze(JSON.parse(JSON.stringify(MED_CASEVAC.neutralSoil ?? null)));
+export const CASEVAC_FIRE_PARAMS = Object.freeze({ ...(MED_CASEVAC.fire ?? {}) });
+export const CASEVAC_REAR_FALLBACK = Object.freeze({ ...(MED_CASEVAC.rearFallback ?? {}) });
 
 const clone = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -114,6 +118,80 @@ function pointAlong(a, b, d) {
   const y = A.y + (B.y - A.y) * t;
   if (a.frame === "local") return { frame: "local", x, y };
   return { frame: "utm", zone: a.zone, hemisphere: a.hemisphere, eastingM: x, northingM: y };
+}
+
+// ------------------------------------------------------------------ геопривязка района операции
+
+const isFin = (v) => typeof v === "number" && Number.isFinite(v);
+
+function utmFromAny(o) {
+  if (!o || typeof o !== "object") return null;
+  try {
+    if (isFin(o.lat) && isFin(o.lon)) {
+      const u = latLonToUtm(o.lat, o.lon);
+      return { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+    }
+    if (typeof o.mgrs === "string") {
+      const u = toUtm(o.mgrs);
+      return { zone: u.zone, hemisphere: u.hemisphere ?? "N", eastingM: u.eastingM, northingM: u.northingM };
+    }
+    const src = o.utm && typeof o.utm === "object" ? o.utm : o;
+    const e = isFin(src.eastingM) ? src.eastingM : src.easting;
+    const n = isFin(src.northingM) ? src.northingM : src.northing;
+    if (isFin(e) && isFin(n) && Number.isInteger(Number(src.zone)) && src.zone !== null && src.zone !== undefined) {
+      return { zone: Number(src.zone), hemisphere: String(src.hemisphere ?? "N").toUpperCase() === "S" ? "S" : "N", eastingM: e, northingM: n };
+    }
+  } catch { /* нет геопривязки */ }
+  return null;
+}
+
+/**
+ * Геопривязка локальных метров { x, y } района операции: где находится локальная точка (0, 0)
+ * и как направлены оси. Источники (первый найденный): terrain.georef / aoGeoref / localOrigin /
+ * aoOrigin / mapOrigin / origin, terrain.scene.*, terrain.bbox (юго-западный угол bbox = (0, 0)).
+ * Формат: { origin: <lat/lon | MGRS | UTM с зоной>, originLocal?: { x, y }, xAxisBearingDeg?, ySign? }.
+ * Зона UTM и полушарие берутся из самой привязки — любая зона, любое полушарие.
+ * Без привязки возвращает null (никакой привязки к месту по умолчанию).
+ */
+export function resolveAoGeoreference(terrain) {
+  if (!terrain || typeof terrain !== "object") return null;
+  const cands = [];
+  for (const src of [terrain, terrain.scene, terrain.ao, terrain.georeference]) {
+    if (!src || typeof src !== "object") continue;
+    for (const k of ["georef", "aoGeoref", "localOrigin", "aoOrigin", "mapOrigin", "origin"]) {
+      if (src[k] && typeof src[k] === "object") cands.push(src[k]);
+    }
+  }
+  for (const c of cands) {
+    const o = utmFromAny(c.origin && typeof c.origin === "object" ? c.origin : c) ?? (typeof c.mgrs === "string" ? utmFromAny(c) : null);
+    if (!o) continue;
+    const ol = c.originLocal && typeof c.originLocal === "object" ? c.originLocal : null;
+    const bearing = isFin(c.xAxisBearingDeg) ? c.xAxisBearingDeg : 90;
+    const ySign = c.ySign === -1 || c.yAxis === "south" ? -1 : 1;
+    return { ...o, originLocalX: ol && isFin(ol.x) ? ol.x : 0, originLocalY: ol && isFin(ol.y) ? ol.y : 0, xAxisBearingDeg: bearing, ySign };
+  }
+  for (const src of [terrain, terrain.scene, terrain.terrainRequest]) {
+    const b = src && typeof src === "object" ? src.bbox ?? src.bounds : null;
+    if (!b || typeof b !== "object") continue;
+    const latMin = isFin(b.latMin) ? b.latMin : isFin(b.minLat) ? b.minLat : isFin(b.south) ? b.south : null;
+    const lonMin = isFin(b.lonMin) ? b.lonMin : isFin(b.minLon) ? b.minLon : isFin(b.west) ? b.west : null;
+    if (latMin === null || lonMin === null) continue;
+    const o = utmFromAny({ lat: latMin, lon: lonMin });
+    if (o) return { ...o, originLocalX: 0, originLocalY: 0, xAxisBearingDeg: 90, ySign: 1 };
+  }
+  return null;
+}
+
+/** Локальные метры { x, y } → UTM по геопривязке района операции. */
+export function localToAoUtm(local, georef) {
+  if (!local || !georef) return null;
+  const dx = local.x - georef.originLocalX;
+  const dy = (local.y - georef.originLocalY) * georef.ySign;
+  const a = (georef.xAxisBearingDeg * Math.PI) / 180;
+  // ось x: направление bearing a; ось y: повёрнута на 90° против часовой (при a = 90° — на север)
+  const east = dx * Math.sin(a) - dy * Math.cos(a);
+  const north = dx * Math.cos(a) + dy * Math.sin(a);
+  return { frame: "utm", zone: georef.zone, hemisphere: georef.hemisphere, eastingM: georef.eastingM + east, northingM: georef.northingM + north };
 }
 
 function describeNorm(n) {
@@ -498,15 +576,28 @@ export function effectiveVehicleSpeedKmh(vehicle, { weather = null, terrain = nu
     if (n && n.frame === "utm") {
       const ll = utmToLatLon(n.zone, n.hemisphere, n.eastingM, n.northingM);
       samples.push({ lat: ll.lat, lon: ll.lon });
-    } else {
-      // Локальные метры { x, y } без геопривязки: грунт опорной точки театра (район операции),
-      // чтобы класс подвижности (колёсная/гусеничная) учитывался через проходимость грунта.
-      samples.push({ lat: CASEVAC_REFERENCE_LATLON.lat, lon: CASEVAC_REFERENCE_LATLON.lon });
+    } else if (n && n.frame === "local") {
+      // Локальные метры { x, y }: переводим в географию через геопривязку самого района операции.
+      const geo = localToAoUtm(n, resolveAoGeoreference(terrain));
+      if (geo) {
+        const ll = utmToLatLon(geo.zone, geo.hemisphere, geo.eastingM, geo.northingM);
+        samples.push({ lat: ll.lat, lon: ll.lon });
+      }
     }
-    soilFactor = sampleSoil(samples, cls, env, { mobilityClass: cls }).soilFactor;
+    if (!samples.length) {
+      // Нет позиции или нет геопривязки района операции: нейтральный грунт из данных
+      // (data/medical_gear.json → casevac.neutralSoil), без привязки к какому-либо месту.
+      const neutral = CASEVAC_NEUTRAL_SOIL;
+      const prev = env.soilAt;
+      env.soilAt = () => (neutral ? { soilClass: neutral.soilClass, trafficability: neutral.trafficability } : null);
+      samples.push({ lat: 0, lon: 0 }); // координаты не используются: soilAt возвращает нейтральный грунт
+      if (!neutral) soilFactor = sampleSoil(samples, cls, { ...env, soilAt: () => 1 }, { mobilityClass: cls }).soilFactor;
+    }
+    if (soilFactor === undefined) soilFactor = sampleSoil(samples, cls, env, { mobilityClass: cls }).soilFactor;
   }
   const hpFrac = vehicle.maxHp > 0 ? clamp(vehicle.hp / vehicle.maxHp, 0, 1) : 1;
-  const damageFactor = vehicle.damaged ? 0.5 + 0.5 * hpFrac : 1;
+  const dmgLoss = isFin(CASEVAC_FIRE_PARAMS.damagedSpeedLoss) ? CASEVAC_FIRE_PARAMS.damagedSpeedLoss : 0.5;
+  const damageFactor = vehicle.damaged ? 1 - dmgLoss * (1 - hpFrac) : 1;
   const suppFactor = vehicle.suppressed ? CASEVAC_SHUTTLE_DEFAULTS.suppressionSpeedFactor : 1;
   const kmh = Math.max(0.5, num(vehicle.maxSpeedKmh, CASEVAC_SHUTTLE_DEFAULTS.maxSpeedKmh[cls]) * soilFactor * damageFactor * suppFactor);
   return { kmh, soilFactor, damageFactor, suppFactor, groundState: resolveGroundState(env).state, mobilityClass: cls };
@@ -517,7 +608,7 @@ export function effectiveVehicleSpeedKmh(vehicle, { weather = null, terrain = nu
 function armorMitigation(armorLevel) {
   const a = Math.max(0, num(armorLevel, 0));
   // armorLevel: 0 — небронированная; 1 — лёгкая броня; 2+ — усиленная. Доля поглощённого урона.
-  return a / (a + 1.5);
+  return a / (a + CASEVAC_FIRE_PARAMS.armorMitigationHalfLevel);
 }
 
 function fireZonesFor(vehicle, zones) {
@@ -541,8 +632,8 @@ function resolveFire(state, vehicle, segFrom, segTo, zones, rng, minutes, bucket
     const fr = typeof base.fork === "function"
       ? base.fork("casevac_fire:" + turnNumber + ":" + vehicle.id + ":" + (z.id ?? "zone") + ":" + vehicle.stage)
       : base;
-    const exposure = clamp(minutes / CASEVAC_SHUTTLE_DEFAULTS.turnMinutes, 0.2, 2);
-    const pFire = clamp(intensity * 0.9 * exposure, 0, 0.98);
+    const exposure = clamp(minutes / CASEVAC_SHUTTLE_DEFAULTS.turnMinutes, CASEVAC_FIRE_PARAMS.exposureMinFraction, CASEVAC_FIRE_PARAMS.exposureMaxFraction);
+    const pFire = clamp(intensity * CASEVAC_FIRE_PARAMS.underFireProbabilityFactor * exposure, 0, CASEVAC_FIRE_PARAMS.underFireProbabilityCap);
     if (!fr.chance(pFire)) continue;
     vehicle.underFire = true;
     const mit = armorMitigation(vehicle.armorLevel);
@@ -550,17 +641,17 @@ function resolveFire(state, vehicle, segFrom, segTo, zones, rng, minutes, bucket
       "Под огнём: " + vehicle.name + " (" + STAGE_RU[vehicle.stage] + ") попала под огонь противника"
         + (z.id ? " в зоне " + z.id : "") + ".");
     out.push("under_fire");
-    if (fr.chance(clamp(0.35 + 0.5 * intensity, 0, 0.95))) {
+    if (fr.chance(clamp(CASEVAC_FIRE_PARAMS.suppressionProbabilityBase + CASEVAC_FIRE_PARAMS.suppressionProbabilityPerIntensity * intensity, 0, CASEVAC_FIRE_PARAMS.suppressionProbabilityCap))) {
       vehicle.suppressed = true;
-      vehicle.suppressionRemainingMin = Math.max(vehicle.suppressionRemainingMin, CASEVAC_SHUTTLE_DEFAULTS.suppressionMin + 5 * intensity);
+      vehicle.suppressionRemainingMin = Math.max(vehicle.suppressionRemainingMin, CASEVAC_SHUTTLE_DEFAULTS.suppressionMin + CASEVAC_FIRE_PARAMS.suppressionExtraMinPerIntensity * intensity);
       logEvent(state, bucket, { type: "vehicle_suppressed", vehicleId: vehicle.id, zoneId: z.id ?? null, suppressionMin: r2(vehicle.suppressionRemainingMin) },
         "Подавление: " + vehicle.name + " снижает скорость под огнём примерно на " + Math.round(vehicle.suppressionRemainingMin) + " мин.");
       out.push("suppressed");
     }
-    const pHit = clamp((0.25 + 0.55 * intensity) * (1 - 0.6 * mit), 0, 0.95);
+    const pHit = clamp((CASEVAC_FIRE_PARAMS.hitProbabilityBase + CASEVAC_FIRE_PARAMS.hitProbabilityPerIntensity * intensity) * (1 - CASEVAC_FIRE_PARAMS.hitArmorReduction * mit), 0, CASEVAC_FIRE_PARAMS.hitProbabilityCap);
     if (fr.chance(pHit)) {
-      const raw = (10 + 35 * intensity) * fr.nextFloat(0.6, 1.2);
-      const dmg = raw * (1 - 0.8 * mit);
+      const raw = (CASEVAC_FIRE_PARAMS.damageBase + CASEVAC_FIRE_PARAMS.damagePerIntensity * intensity) * fr.nextFloat(CASEVAC_FIRE_PARAMS.damageRollMin, CASEVAC_FIRE_PARAMS.damageRollMax);
+      const dmg = raw * (1 - CASEVAC_FIRE_PARAMS.damageArmorReduction * mit);
       vehicle.hp = Math.max(0, r2(vehicle.hp - dmg));
       vehicle.damaged = true;
       if (vehicle.hp <= 0) {
@@ -571,7 +662,7 @@ function resolveFire(state, vehicle, segFrom, segTo, zones, rng, minutes, bucket
         out.push("destroyed");
         break;
       }
-      if (vehicle.hp <= vehicle.maxHp * CASEVAC_SHUTTLE_DEFAULTS.immobilizedHpFraction || fr.chance(0.25 * (1 - mit))) {
+      if (vehicle.hp <= vehicle.maxHp * CASEVAC_SHUTTLE_DEFAULTS.immobilizedHpFraction || fr.chance(CASEVAC_FIRE_PARAMS.immobilizeProbabilityBase * (1 - mit))) {
         vehicle.stageBeforeStop = vehicle.stage;
         vehicle.stage = "immobilized";
         logEvent(state, bucket, { type: "vehicle_immobilized", vehicleId: vehicle.id, zoneId: z.id ?? null, damage: r2(dmg), hp: vehicle.hp },

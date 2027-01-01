@@ -24,12 +24,15 @@
 
 import { createRng } from "./rng.js";
 import { sideGroup } from "./comms_ew.js";
-import { describePosition, offsetMeters } from "./mgrs.js";
+import { describePosition, latLonToUtm, utmToLatLon } from "./mgrs.js";
 import {
   CASEVAC_SHUTTLE_DEFAULTS,
   requestCasevac as shuttleRequestCasevac,
   normalizeShuttlePosition,
   effectiveVehicleSpeedKmh,
+  resolveAoGeoreference,
+  localToAoUtm,
+  CASEVAC_REAR_FALLBACK,
 } from "./casevac_shuttle.js";
 import { classifyVehicleState, crewMembers } from "./vehicle_recovery.js";
 import {
@@ -55,10 +58,10 @@ export const VEHICLE_CASEVAC_DEFAULTS = Object.freeze({
   unloadLitterMin: CASEVAC_SHUTTLE_DEFAULTS.unloadLitterMin,
   unloadAmbulatoryMin: CASEVAC_SHUTTLE_DEFAULTS.unloadAmbulatoryMin,
   // Допущение: легкораненый без выделенной эвакомашины может сам дойти до медпоста роты.
-  lightWalkSpeedKmh: 2,
-  // Допущения для позиций этапов, если нет узлов сети тыла и стабпунктов.
-  companyRearOffsetM: 500,
-  battalionRearOffsetM: 1500,
+  lightWalkSpeedKmh: CASEVAC_REAR_FALLBACK.lightWalkSpeedKmh,
+  // Допущения для позиций этапов, если нет узлов сети тыла и стабпунктов (data/medical_gear.json → casevac.rearFallback).
+  companyRearOffsetM: CASEVAC_REAR_FALLBACK.companyRearOffsetM,
+  battalionRearOffsetM: CASEVAC_REAR_FALLBACK.battalionRearOffsetM,
   goldenHourMin: GOLDEN_HOUR_MIN,
 });
 
@@ -146,15 +149,187 @@ function describeNorm(n) {
   }
 }
 
-/** Смещение в тыл: для стороны игрока — на юг, для противника — на север (как тыловой стабпункт движка). */
+/**
+ * Направление в тыл стороны — только по сведениям самой стороны (Known), не по фактическим
+ * позициям противника (Actual):
+ *  1) известные стороне контакты противника (state.intel.contacts[side], оценка позиции
+ *     estimatedPosition): тыл — от центра известных контактов через точку from дальше в тыл;
+ *  2) без контактов — собственная геометрия стороны: заданный тыльный азимут, своя линия фронта →
+ *     тыльная линия, ось разграничения + сторона развёртывания, либо сторона оси, на которой
+ *     стоят свои подразделения при развёртывании (state.initialUnits);
+ *  3) если и этого нет — точка этапа остаётся на месте сбора (никакого «юг для игрока»).
+ */
+const isFin = (v) => typeof v === "number" && Number.isFinite(v);
+
+function sideGeoref(state) {
+  const cands = [state?.terrain, state?.scene, state?.terrainRequest ? { bbox: state.terrainRequest.bbox } : null, state?.ao];
+  for (const t of cands) {
+    if (!t || typeof t !== "object") continue;
+    const g = resolveAoGeoreference(t);
+    if (g) return g;
+  }
+  return null;
+}
+
+/** Позиция в плоской сетке, общей с from: локальные метры либо UTM в зоне from. */
+function toFrameOf(pos, from, state) {
+  if (pos === undefined || pos === null || !from) return null;
+  const n = normPos(pos, pos && typeof pos === "object" ? pos.mgrs ?? null : null);
+  if (!n) return null;
+  if (n.frame === from.frame) {
+    if (n.frame === "local" || (n.zone === from.zone && n.hemisphere === from.hemisphere)) return xy(n);
+    return utmIntoZone(n, from.zone, from.hemisphere);
+  }
+  const g = sideGeoref(state);
+  if (!g) return null;
+  if (from.frame === "utm" && n.frame === "local") {
+    const u = localToAoUtm(n, g);
+    return u ? toFrameOf(u, from, state) : null;
+  }
+  if (from.frame === "local" && n.frame === "utm") {
+    const q = utmIntoZone(n, g.zone, g.hemisphere);
+    const a = (g.xAxisBearingDeg * Math.PI) / 180;
+    const e = q.x - g.eastingM, nn = q.y - g.northingM;
+    const dx = e * Math.sin(a) + nn * Math.cos(a);
+    const dy = (-e * Math.cos(a) + nn * Math.sin(a)) * g.ySign;
+    return { x: g.originLocalX + dx, y: g.originLocalY + dy };
+  }
+  return null;
+}
+
+function utmIntoZone(n, zone, hemisphere) {
+  const ll = utmToLatLon(n.zone, n.hemisphere, n.eastingM, n.northingM);
+  const re = latLonToUtm(ll.lat, ll.lon, { zone });
+  let north = re.northingM;
+  if (hemisphere === "N" && re.hemisphere === "S") north -= 10000000;
+  if (hemisphere === "S" && re.hemisphere === "N") north += 10000000;
+  return { x: re.eastingM, y: north };
+}
+
+function knownContactPoints(state, side, from) {
+  const bag = state?.intel?.contacts?.[side];
+  if (!bag || typeof bag !== "object") return [];
+  const list = Array.isArray(bag) ? bag : Object.values(bag);
+  const out = [];
+  for (const c of list) {
+    if (!c || typeof c !== "object" || c.expired) continue;
+    const lvl = c.level ?? c.contactLevel ?? "none";
+    if (lvl === "none") continue;
+    const p = toFrameOf(c.estimatedPosition ?? c.position ?? null, from, state);
+    if (p) out.push(p);
+  }
+  return out;
+}
+
+function centroidOf(pts) {
+  if (!pts.length) return null;
+  return { x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length };
+}
+
+function sideSetup(state, side) {
+  for (const st of [state?.setup, state?.sandboxSetup, state?.scene?.setup]) {
+    const ss = st?.sides?.[side];
+    if (ss && typeof ss === "object") return ss;
+  }
+  return null;
+}
+
+function axisPointsOf(state, from) {
+  const cands = [state?.contactAxis, state?.setup?.contactAxis, state?.sandboxSetup?.contactAxis, state?.scene?.contactAxis];
+  for (const ax of cands) {
+    if (!Array.isArray(ax) || ax.length < 2) continue;
+    const pts = ax.map((p) => toFrameOf(p, from, state)).filter(Boolean);
+    if (pts.length >= 2) return pts;
+  }
+  return null;
+}
+
+function axisBearingOf(state, from) {
+  const pts = axisPointsOf(state, from);
+  if (pts) {
+    const a = pts[0], b = pts[pts.length - 1];
+    if (Math.hypot(b.x - a.x, b.y - a.y) > EPS) return (Math.atan2(b.x - a.x, b.y - a.y) * 180) / Math.PI;
+  }
+  for (const loc of [state?.location, state?.setup?.location, state?.sandboxSetup?.location, state?.scene?.location]) {
+    if (loc && isFin(loc.axisBearingDeg)) return loc.axisBearingDeg;
+  }
+  return null;
+}
+
+/** Сторона оси, на которой стоят свои подразделения при развёртывании: +1 слева, -1 справа, 0 неизвестно. */
+function ownSideOfAxis(state, side, from, axisPts) {
+  const own = (Array.isArray(state?.initialUnits) ? state.initialUnits : [])
+    .filter((u) => u && sideOf(u.side) === side)
+    .map((u) => toFrameOf(u.position ?? u.pos ?? null, from, state)).filter(Boolean);
+  const c = centroidOf(own);
+  if (!c) return 0;
+  let best = null;
+  for (let i = 0; i + 1 < axisPts.length; i++) {
+    const a = axisPts[i], b = axisPts[i + 1];
+    const L2 = (b.x - a.x) ** 2 + (b.y - a.y) ** 2;
+    const t = L2 > 0 ? Math.max(0, Math.min(1, ((c.x - a.x) * (b.x - a.x) + (c.y - a.y) * (b.y - a.y)) / L2)) : 0;
+    const px = a.x + (b.x - a.x) * t, py = a.y + (b.y - a.y) * t;
+    const d = Math.hypot(c.x - px, c.y - py);
+    if (!best || d < best.d) best = { d, cross: (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) };
+  }
+  if (!best || best.d < 1) return 0;
+  return best.cross > 0 ? 1 : -1;
+}
+
+/** Единичный вектор тыла { dx, dy, source } либо null. */
+export function resolveRearDirection(state, side, fromPos) {
+  const sd = sideOf(side);
+  const from = normPos(fromPos);
+  if (!from || !sd) return null;
+  const F = xy(from);
+  const known = knownContactPoints(state, sd, from);
+  if (known.length) {
+    const c = centroidOf(known);
+    const dx = F.x - c.x, dy = F.y - c.y;
+    const L = Math.hypot(dx, dy);
+    if (L > 1) return { dx: dx / L, dy: dy / L, source: "known_contacts" };
+  }
+  const area = state?.sideTasks?.[sd]?.area ?? null;
+  if (area && isFin(area.rearBearingDeg)) {
+    const a = (area.rearBearingDeg * Math.PI) / 180;
+    return { dx: Math.sin(a), dy: Math.cos(a), source: "own_rear_bearing" };
+  }
+  if (area && Array.isArray(area.frontLine) && Array.isArray(area.rearLine)) {
+    const f = centroidOf(area.frontLine.map((p) => toFrameOf(p, from, state)).filter(Boolean));
+    const r = centroidOf(area.rearLine.map((p) => toFrameOf(p, from, state)).filter(Boolean));
+    if (f && r && Math.hypot(r.x - f.x, r.y - f.y) > 1) {
+      const L = Math.hypot(r.x - f.x, r.y - f.y);
+      return { dx: (r.x - f.x) / L, dy: (r.y - f.y) / L, source: "own_front_rear_lines" };
+    }
+  }
+  const axisBrg = axisBearingOf(state, from);
+  if (axisBrg !== null) {
+    let sign = 0;
+    const ds = sideSetup(state, sd)?.deploySide;
+    if (ds === "left") sign = -1;
+    else if (ds === "right") sign = 1;
+    else {
+      const axisPts = axisPointsOf(state, from);
+      if (axisPts) sign = -ownSideOfAxis(state, sd, from, axisPts);
+    }
+    if (sign !== 0) {
+      const a = ((axisBrg + sign * 90) * Math.PI) / 180;
+      return { dx: Math.sin(a), dy: Math.cos(a), source: ds ? "deployment_side" : "own_deployment_geometry" };
+    }
+  }
+  return null;
+}
+
 function rearOffset(state, side, from, meters) {
   if (!from) return null;
-  const player = sideOf(state?.playerSide ?? "zsu") ?? "zsu";
-  const sign = sideOf(side) === player ? -1 : 1;
-  if (from.frame === "local") return { frame: "local", x: from.x, y: from.y + sign * meters };
-  const o = offsetMeters({ eastingM: from.eastingM, northingM: from.northingM, zone: from.zone, hemisphere: from.hemisphere }, 0, sign * meters);
-  return { frame: "utm", zone: o.utm.zone, hemisphere: o.utm.hemisphere, eastingM: o.utm.eastingM, northingM: o.utm.northingM };
+  const dir = resolveRearDirection(state, side, from);
+  if (!dir) return clone(from);
+  const F = xy(from);
+  const x = F.x + dir.dx * meters, y = F.y + dir.dy * meters;
+  if (from.frame === "local") return { frame: "local", x, y };
+  return { frame: "utm", zone: from.zone, hemisphere: from.hemisphere, eastingM: x, northingM: y };
 }
+
 
 // ------------------------------------------------------------------ доступ к бойцам и подразделениям
 

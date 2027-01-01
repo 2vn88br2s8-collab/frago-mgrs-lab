@@ -20,6 +20,7 @@ import {
   releaseShuttleLoadingPlan,
   effectiveVehicleSpeedKmh,
   normalizeShuttlePosition,
+  CASEVAC_FIRE_PARAMS,
 } from "./casevac_shuttle.js";
 import {
   ensureVehicleCasevacState,
@@ -396,7 +397,7 @@ function buildEnemyFireZones(state, side) {
     if (!p) continue;
     const live = Array.isArray(u.soldiers) ? u.soldiers.filter((x) => x && !soldierDead(x)).length : 1;
     if (live <= 0) continue;
-    zones.push({ pos: p, radiusM: u.fireRangeM ?? 300, intensity: 0.45, side: normSide(u.side) });
+    zones.push({ pos: p, radiusM: u.fireRangeM ?? CASEVAC_FIRE_PARAMS.enemyFireRangeFallbackM, intensity: CASEVAC_FIRE_PARAMS.enemyFireIntensityFallback, side: normSide(u.side) });
   }
   return zones;
 }
