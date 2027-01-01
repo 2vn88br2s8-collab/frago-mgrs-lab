@@ -160,7 +160,7 @@ await test("2. Растр земного покрова — основной и�
   assert.ok(lc.url.includes("/" + req.cols + "x" + req.rows + ".tif"), "вырезка по сетке запроса");
   assert.ok(lc.url.includes("37.300000,48.200000,37.340000,48.230000"));
   const overpass = calls.filter((c) => c.method === "POST");
-  assert.equal(overpass.length, 1, "один POST дорог");
+  assert.equal(overpass.length, 4, "четыре POST участков дорог");
   assert.ok(!decodeURIComponent(overpass[0].body).includes("landuse"), "при успешном растре полигоны не запрашиваются");
   assert.ok(calls.every((c) => c.cache === "no-store"));
   // строка 0 сетки — юг: застройка на юго-востоке
