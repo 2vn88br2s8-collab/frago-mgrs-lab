@@ -194,22 +194,65 @@ export function bindIstarObserver(istarState, id, observerId) {
   return { ok: true, zone: clone(z) };
 }
 
-/** Кандидаты в наблюдатели: наблюдатели, БпЛА и свои подразделения из состояния ISTAR. */
+function isDedicatedReconUnit(u) {
+  const role = String(u?.structureRole ?? u?.role ?? "").toLowerCase();
+  const name = String(u?.name ?? u?.shortName ?? "");
+  return ["recon", "uav", "uav_recon", "observer", "forward_observer"].includes(role) || u?.observer === true
+    || /розвід|развед|бпла|спостер|наблюд/i.test(name)
+    || /^(РЗВ|ВУ)$/i.test(String(u?.shortName ?? u?.name ?? "").trim()) || /_(rzv|vu)$/.test(String(u?.id));
+}
+
+/** Кандидаты в наблюдатели: средства разведки, затем остальные свои подразделения как наблюдательные посты. */
 export function listObserverCandidates(istarState) {
   const s = istarState && typeof istarState === "object" && !Array.isArray(istarState) ? istarState : {};
-  const out = [];
+  const dedicated = [], posts = [];
   const seen = new Set();
-  const add = (x, kindRu) => {
+  const add = (x, kindRu, post = false) => {
     if (!x || x.id === undefined || x.id === null) return;
+    if (s.side && x.side && String(x.side) !== String(s.side)) return;
     const id = String(x.id);
     if (seen.has(id)) return;
     seen.add(id);
-    out.push({ id, name: x.name || x.shortName || x.label || id, kindRu });
+    const lost = x.destroyed === true || x.alive === false;
+    const moving = Array.isArray(x.route?.waypoints) && x.route.waypoints.length > (x.route.waypointsReached ?? 0);
+    const reasonRu = x.reasonRu || (lost ? "Недоступно: подразделение выведено из строя" : moving ? "Занято: подразделение совершает манёвр" : "Доступно");
+    const available = x.available !== undefined ? x.available !== false : !lost && !moving;
+    (post ? posts : dedicated).push({
+      id, name: x.nameRu || x.name || x.shortName || x.label || id, kindRu,
+      available, reasonRu, disabled: lost || x.status === "unavailable",
+      groupId: post ? "observation_post" : "dedicated_recon",
+      groupNameRu: post ? "Наблюдательный пост (любое подразделение)" : "Средства разведки",
+    });
   };
-  (Array.isArray(s.observers) ? s.observers : []).forEach((o) => add(o, o && (o.isUav || o.kind === "uav") ? "БпЛА" : "Наблюдатель"));
-  (Array.isArray(s.uavs) ? s.uavs : []).forEach((u) => add(u, "БпЛА"));
-  (Array.isArray(s.units) ? s.units : []).forEach((u) => add(u, "Отряд"));
-  return out;
+  if (Array.isArray(s.reconAssets)) {
+    for (const a of s.reconAssets) add(a, a?.kindRu || "Разведка", a?.kind === "observation_post");
+  } else {
+    (Array.isArray(s.observers) ? s.observers : []).forEach((o) => add(o, o && (o.isUav || o.kind === "uav") ? "БпЛА" : "Наблюдатель"));
+    (Array.isArray(s.uavs) ? s.uavs : []).forEach((u) => add(u, "БпЛА"));
+    const units = Array.isArray(s.units) ? s.units.filter(Boolean) : [];
+    for (const u of units) if (isDedicatedReconUnit(u)) add(u, u.role === "uav" || u.structureRole === "uav" || u.structureRole === "uav_recon" ? "БпЛА" : "Разведка");
+    for (const u of units) if (!isDedicatedReconUnit(u)) add(u, "Отряд", true);
+  }
+  return [...dedicated, ...posts];
+}
+
+function appendObserverOptions(select, candidates) {
+  const groups = new Map();
+  for (const c of candidates) {
+    let group = groups.get(c.groupId);
+    if (!group) {
+      group = h("optgroup", null);
+      group.setAttribute("label", c.groupNameRu);
+      group.label = c.groupNameRu;
+      groups.set(c.groupId, group);
+      select.appendChild(group);
+    }
+    const o = h("option", null, c.kindRu + ": " + c.name + " — " + c.reasonRu);
+    o.value = c.id;
+    if (c.disabled) o.setAttribute("disabled", "");
+    group.appendChild(o);
+  }
+  if (select.style) Object.assign(select.style, { maxWidth: "100%", minWidth: "0", minHeight: "44px", boxSizing: "border-box" });
 }
 
 function h(tag, cls, text) {
@@ -421,11 +464,7 @@ export function mountCoaIstarUI(options = {}) {
     const none = h("option", null, "— без привязки —");
     none.value = "";
     obsSelect.appendChild(none);
-    for (const c of listObserverCandidates(istar())) {
-      const o = h("option", null, c.kindRu + ": " + c.name);
-      o.value = c.id;
-      obsSelect.appendChild(o);
-    }
+    appendObserverOptions(obsSelect, listObserverCandidates(istar()));
     if (prev && Array.from(obsSelect.options).some((o) => o.value === prev)) obsSelect.value = prev;
   }
 
@@ -466,11 +505,7 @@ export function mountCoaIstarUI(options = {}) {
       const none = h("option", null, "— без привязки —");
       none.value = "";
       sel.appendChild(none);
-      for (const c of candidates) {
-        const o = h("option", null, c.kindRu + ": " + c.name);
-        o.value = c.id;
-        sel.appendChild(o);
-      }
+      appendObserverOptions(sel, candidates);
       sel.value = obs ? String(obs) : "";
       const fly = button("mci-icon-btn", "◎", { "data-mci-fly-zone": z.id, "aria-label": "Перелететь к зоне", title: "Перелететь к зоне" });
       const del = button("mci-icon-btn mci-danger", "✕", { "data-mci-del-zone": z.id, "aria-label": "Удалить зону", title: "Удалить зону" });

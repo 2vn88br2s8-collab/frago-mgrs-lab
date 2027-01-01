@@ -189,7 +189,14 @@ test("9. 10.6 Резерв и штаб: ввод резерва, залп и д�
   m = buildReservePanelModel(hq);
   assert(m.reserves[0].status === "deploying" && !m.reserves[0].available, "статус резерва обновлён");
   assert(m.requests.length === 2 && m.salvosRemaining === m.maxSalvos - 1 && m.reconRemaining === m.maxReconRequests - 1, "очередь и лимиты");
-  assert(m.salvoPresets.length >= 2 && m.reconPresets.length >= 3, "пресеты средств");
+  assert(m.salvoPresets.length === 0 && m.reconPresets.length === 0, "без разрешения сценария средств старшего начальника нет");
+  st.scenario = { higherHqSupport: { zsu: { fire: ["brigade_mlrs_section"], recon: ["brigade_uav"] }, rf: { fire: ["brigade_155_battery"], recon: ["brigade_rtr"] } } };
+  m = buildReservePanelModel(hq, st);
+  assert(m.salvoPresets.map((p) => p.id).join(",") === "brigade_mlrs_section" && m.reconPresets.map((p) => p.id).join(",") === "brigade_uav", "только выделенные сценарием средства своей стороны");
+  assert([...m.salvoPresets, ...m.reconPresets].every((p) => p.higherHq === true), "средства помечены как поддержка старшего начальника");
+  st.scenario.higherHqSupport = false;
+  m = buildReservePanelModel(hq, st);
+  assert(m.salvoPresets.length === 0 && m.reconPresets.length === 0, "отозванная поддержка не показывается");
 });
 
 test("10. Гигиена: без Math.random, без запрещённой аббревиатуры, строго «ОВТ»", () => {
