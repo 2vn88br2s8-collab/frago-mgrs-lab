@@ -193,6 +193,7 @@ const specialists = [
   { name: "pathfinding_polyline", file: "./pathfinding_polyline.test.mjs" },
   { name: "r18_logistics_requests_wiring", file: "./r18_logistics_requests_wiring.test.mjs" },
   { name: "real_hud_shell_ui", file: "./real_hud_shell_ui.mjs" },
+  { name: "hud_next_ui", file: "./hud_next_ui.test.mjs" },
   { name: "route_data_boot_ui", file: "./route_data_boot_ui.test.mjs" },
   { name: "route_picker_rivers", file: "./route_picker_rivers.test.mjs" },
   { name: "route_picker_ui", file: "./route_picker_ui.test.mjs" },
