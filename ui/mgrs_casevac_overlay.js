@@ -65,18 +65,49 @@ export function medevacStatusLabelRu(status) {
 
 function isNum(n) { return typeof n === "number" && Number.isFinite(n); }
 
+function validZone(z) { return Number.isInteger(z) && z >= 1 && z <= 60; }
+
+function hemOf(h) {
+  if (typeof h !== "string") return null;
+  const v = h.toUpperCase();
+  return v === "N" || v === "S" ? v : null;
+}
+
+function hemFromLat(lat) { return isNum(lat) ? (lat < 0 ? "S" : "N") : null; }
+
+function viewCenterLat(view) {
+  if (isNum(view?.centerLat)) return view.centerLat;
+  if (isNum(view?.center?.lat)) return view.center.lat;
+  return null;
+}
+
+/**
+ * Полушарие UTM: полушарие точки -> полушарие параметров/вида -> известная широта точки -> центр вида.
+ * src/mgrs.js не задаёт полушарие по умолчанию для ввода только с зоной (требует N или S),
+ * поэтому при неизвестном полушарии возвращается null, и точка считается плоской метрической.
+ */
+export function resolveOverlayHemisphere(p, view = null, opts = {}) {
+  return hemOf(p?.hemisphere)
+    ?? hemOf(opts?.hemisphere)
+    ?? hemOf(view?.hemisphere)
+    ?? hemFromLat(p?.lat)
+    ?? hemFromLat(p?.latitude)
+    ?? hemFromLat(viewCenterLat(view));
+}
+
+/** Зона UTM вида или null, если зона не задана и не выводится из центра вида. */
 function utmZoneForView(view, opts) {
   const z = opts?.utmZone ?? view?.utmZone ?? view?.zone;
-  if (Number.isInteger(z) && z >= 1 && z <= 60) {
-    return { zone: z, hemisphere: String(opts?.hemisphere ?? view?.hemisphere ?? "N").toUpperCase() === "S" ? "S" : "N" };
+  if (validZone(z)) {
+    return { zone: z, hemisphere: resolveOverlayHemisphere(null, view, opts) };
   }
   if (view && isNum(view.centerLat) && isNum(view.centerLon)) {
     try {
       const u = latLonToUtm(view.centerLat, view.centerLon);
-      return { zone: u.zone, hemisphere: u.hemisphere ?? "N" };
+      return { zone: u.zone, hemisphere: u.hemisphere ?? null };
     } catch { /* ниже */ }
   }
-  return { zone: 36, hemisphere: "N" };
+  return { zone: null, hemisphere: resolveOverlayHemisphere(null, view, opts) };
 }
 
 /**
@@ -89,25 +120,41 @@ export function normalizeOverlayPosition(p, view = null, opts = {}) {
   try {
     if (typeof p === "string") {
       const u = mgrsToUtm(p);
-      const ll = utmToLatLon(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
-      return { lat: ll.lat, lon: ll.lon, e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: u.hemisphere ?? "N", local: false };
+      const hemisphere = resolveOverlayHemisphere(u, view, opts);
+      const ll = utmToLatLon(u.zone, hemisphere, u.eastingM, u.northingM);
+      return { lat: ll.lat, lon: ll.lon, e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere, local: false };
     }
     if (Array.isArray(p) && p.length >= 2 && isNum(p[0]) && isNum(p[1])) {
       return normalizeOverlayPosition({ easting: p[0], northing: p[1] }, view, opts);
     }
     if (typeof p !== "object") return null;
     if (isNum(p.lat) && isNum(p.lon)) {
-      let e = null; let n = null; let zone;
-      try { const u = latLonToUtm(p.lat, p.lon); e = u.eastingM; n = u.northingM; zone = u.zone; } catch { /* вне UTM */ }
-      return { lat: p.lat, lon: p.lon, e, n, zone, local: false };
+      let e = null; let n = null; let zone; let hemisphere = hemFromLat(p.lat);
+      try { const u = latLonToUtm(p.lat, p.lon); e = u.eastingM; n = u.northingM; zone = u.zone; hemisphere = u.hemisphere; } catch { /* вне UTM */ }
+      return { lat: p.lat, lon: p.lon, e, n, zone, hemisphere, local: false };
     }
-    if (p.utm && typeof p.utm === "object") return normalizeOverlayPosition(p.utm, view, opts);
+    if (p.utm && typeof p.utm === "object") {
+      let inner = p.utm;
+      if (inner !== p && !Array.isArray(inner) && hemOf(inner.hemisphere) === null) {
+        const outerHem = hemOf(p.hemisphere);
+        if (outerHem) inner = { ...inner, hemisphere: outerHem };
+        else {
+          const outerLat = isNum(p.lat) ? p.lat : p.latitude;
+          if (isNum(outerLat) && !isNum(inner.lat) && !isNum(inner.latitude)) inner = { ...inner, latitude: outerLat };
+        }
+      }
+      return normalizeOverlayPosition(inner, view, opts);
+    }
     const eRaw = isNum(p.eastingM) ? p.eastingM : (isNum(p.easting) ? p.easting : null);
     const nRaw = isNum(p.northingM) ? p.northingM : (isNum(p.northing) ? p.northing : null);
     if (eRaw !== null && nRaw !== null) {
       const ref = utmZoneForView(view, opts);
-      const zone = Number.isInteger(p.zone) ? p.zone : ref.zone;
-      const hemisphere = String(p.hemisphere ?? ref.hemisphere).toUpperCase() === "S" ? "S" : "N";
+      const zone = validZone(p.zone) ? p.zone : ref.zone;
+      const hemisphere = resolveOverlayHemisphere(p, view, opts);
+      // Без зоны или полушария координаты остаются плоскими метрами, как в локальном пути.
+      if (!validZone(zone) || !hemisphere) {
+        return { lat: null, lon: null, e: eRaw, n: nRaw, zone: validZone(zone) ? zone : null, hemisphere: hemisphere ?? null, local: true };
+      }
       let lat = null; let lon = null;
       try { const ll = utmToLatLon(zone, hemisphere, eRaw, nRaw); lat = ll.lat; lon = ll.lon; } catch { /* пропуск */ }
       return { lat, lon, e: eRaw, n: nRaw, zone, hemisphere, local: false };
@@ -115,7 +162,7 @@ export function normalizeOverlayPosition(p, view = null, opts = {}) {
     if (typeof p.mgrs === "string") return normalizeOverlayPosition(p.mgrs, view, opts);
     if (isNum(p.x) && isNum(p.y)) {
       const local = p.frame === "local" || (Math.abs(p.x) < 100000 && Math.abs(p.y) < 100000);
-      if (!local) return normalizeOverlayPosition({ easting: p.x, northing: p.y, zone: p.zone }, view, opts);
+      if (!local) return normalizeOverlayPosition({ easting: p.x, northing: p.y, zone: p.zone, hemisphere: p.hemisphere, latitude: p.latitude }, view, opts);
       const origin = opts?.localOrigin ?? view?.localOrigin ?? null;
       if (origin) {
         const o = normalizeOverlayPosition(origin, view, opts);
@@ -127,7 +174,18 @@ export function normalizeOverlayPosition(p, view = null, opts = {}) {
     }
     for (const k of ["pos", "position", "location", "center"]) {
       if (p[k] && p[k] !== p) {
-        const r = normalizeOverlayPosition(p[k], view, opts);
+        const outerHem = hemOf(p.hemisphere);
+        const nested = p[k];
+        const hasMetric = typeof nested === "object" && (
+          (isNum(nested.eastingM) || isNum(nested.easting) || Array.isArray(nested)) &&
+          (isNum(nested.northingM) || isNum(nested.northing) || Array.isArray(nested))
+        );
+        let target = nested;
+        if (outerHem && hasMetric) {
+          if (Array.isArray(nested)) target = { easting: nested[0], northing: nested[1], hemisphere: outerHem };
+          else if (!hemOf(nested.hemisphere)) target = { ...nested, hemisphere: outerHem };
+        }
+        const r = normalizeOverlayPosition(target, view, opts);
         if (r) return r;
       }
     }
@@ -153,7 +211,7 @@ export function projectOverlayPoint(norm, view, opts = {}) {
   try {
     if (mode === "latlon") {
       if (isNum(norm.lat) && isNum(norm.lon)) s = view.worldToScreen(norm.lat, norm.lon);
-      else if (isNum(norm.e) && isNum(norm.n)) s = view.worldToScreen({ eastingM: norm.e, northingM: norm.n, zone: norm.zone, hemisphere: norm.hemisphere ?? "N" });
+      else if (isNum(norm.e) && isNum(norm.n)) s = view.worldToScreen({ eastingM: norm.e, northingM: norm.n, zone: norm.zone ?? null, hemisphere: norm.hemisphere ?? null });
     } else if (isNum(norm.e) && isNum(norm.n)) {
       s = view.worldToScreen(norm.e, norm.n);
     } else if (isNum(norm.lat) && isNum(norm.lon)) {

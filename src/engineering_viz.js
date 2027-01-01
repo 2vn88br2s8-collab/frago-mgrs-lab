@@ -176,7 +176,7 @@ function pointOf(obj) {
   return obj;
 }
 
-function fallbackProject(p) {
+function fallbackProject(p, options = null) {
   if (p === null || p === undefined) return { x: NaN, y: NaN };
   if (Array.isArray(p) && p.length >= 2 && isNum(p[0]) && isNum(p[1])) return { x: p[0], y: -p[1] };
   if (typeof p === "string") {
@@ -193,9 +193,23 @@ function fallbackProject(p) {
   if (typeof p.mgrs === "string") {
     try { const u = toUtm(p.mgrs); return { x: u.eastingM, y: -u.northingM }; } catch { /* дальше */ }
   }
-  if (isNum(p.lon) && isNum(p.lat)) return { x: p.lon * 111320 * Math.cos((p.lat * Math.PI) / 180), y: -p.lat * 110540 };
+  if (isNum(p.lon) && isNum(p.lat)) {
+    // UTM в зоне, заданной видом, либо в зоне самой точки; вне диапазона UTM — приближение.
+    if (typeof latLonToUtm === "function") {
+      try {
+        const view = options?.view ?? options?.viewport ?? null;
+        let zone = options?.utmZone ?? view?.utmZone ?? view?.zone;
+        if (!(Number.isInteger(zone) && zone >= 1 && zone <= 60)) {
+          zone = isNum(view?.centerLat) && isNum(view?.centerLon) ? latLonToUtm(view.centerLat, view.centerLon).zone : null;
+        }
+        const u = latLonToUtm(p.lat, p.lon, zone ? { zone } : {});
+        return { x: u.eastingM, y: -u.northingM };
+      } catch { /* ниже приближение */ }
+    }
+    return { x: p.lon * 111320 * Math.cos((p.lat * Math.PI) / 180), y: -p.lat * 110540 };
+  }
   for (const k of ["position", "pos", "center", "location"]) {
-    if (p[k] !== undefined && p[k] !== p) return fallbackProject(p[k]);
+    if (p[k] !== undefined && p[k] !== p) return fallbackProject(p[k], options);
   }
   return { x: NaN, y: NaN };
 }
@@ -219,7 +233,7 @@ function makeProjector(options) {
         }
       }
     }
-    return fallbackProject(src);
+    return fallbackProject(src, options);
   };
 }
 
