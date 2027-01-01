@@ -108,6 +108,8 @@ function utmPoint(u, context = null, allowIncomplete = false) {
       if (active && active.zone === u.zone && serialFrame(active)) hemisphere = active.hemisphere;
       else throw new RangeError("Не задано полушарие UTM (hemisphere): у позиции нет широты, укажите hemisphere N или S");
     } else hemisphere = null;
+  } else if (hemisphere !== "N" && hemisphere !== "S") {
+    throw new RangeError("Недопустимое полушарие UTM (hemisphere): допускаются только N или S");
   }
   return { kind: "utm", zone: u.zone, hemisphere, e: u.eastingM, n: u.northingM };
 }
