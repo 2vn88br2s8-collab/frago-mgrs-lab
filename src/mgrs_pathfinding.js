@@ -11,14 +11,14 @@ import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
 import {
-  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
+  ROUTE_MODES, ROUTE_LEG_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
   DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
   computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
   getAmphibiousProfile, isWaterSwimmableForProfile,
 } from "./fastest_route.js";
 import { resolvePlannerCrossingView, applyKnownCrossingView } from "./battle_terrain_water.js";
 export {
-  ROUTE_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
+  ROUTE_MODES, ROUTE_LEG_MODES, ROUTE_MODE_IDS, ROUTE_MODE_ALIASES, ROUTE_SURFACE_STYLES, SURFACE_BREAKDOWN_LABELS_RU,
   DEFAULT_TURN_DURATION_MIN, planFastestRoute, isKnownRouteMode, normalizeRouteMode, formatRouteBreakdown,
   computeRouteEta, getRoadGraph, registerCrossing, removeCrossing, listCrossings,
   getAmphibiousProfile, isWaterSwimmableForProfile,

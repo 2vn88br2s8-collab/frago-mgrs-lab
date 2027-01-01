@@ -489,6 +489,24 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
   if (typeof payloadKg === "number") req.payloadKg = payloadKg;
   else if (typeof loadRatio === "number") req.loadRatio = loadRatio;
 
+  // Водные преграды и переправы среды для явно выбранного режима маршрута.
+  // Полигональные реки env.rivers передаются выше и учитываются самим планировщиком.
+  if (env.routeMode !== undefined) {
+    if (!Array.isArray(env.rivers) && Array.isArray(nestedTerrain?.rivers)) req.rivers = nestedTerrain.rivers;
+    const water = Array.isArray(env.waterSegments) ? env.waterSegments
+      : Array.isArray(env.water?.segments) ? env.water.segments
+      : Array.isArray(nestedTerrain?.waterSegments) ? nestedTerrain.waterSegments
+      : Array.isArray(nestedTerrain?.water?.segments) ? nestedTerrain.water.segments : null;
+    if (water && water.length > 0) req.waterSegments = water;
+    const waterCrossings = [
+      ...(Array.isArray(nestedTerrain?.waterCrossings) ? nestedTerrain.waterCrossings : []),
+      ...(Array.isArray(nestedTerrain?.water?.crossings) ? nestedTerrain.water.crossings : []),
+      ...(Array.isArray(env.water?.crossings) ? env.water.crossings : []),
+      ...(Array.isArray(env.waterCrossings) ? env.waterCrossings : []),
+    ];
+    if (waterCrossings.length > 0) req.waterCrossings = waterCrossings;
+  }
+
   const path = findPath(req);
 
   const base = {
@@ -733,6 +751,7 @@ export function stepUnitAlongRoute(unit, route, dtMinutes, env = {}) {
   const live = segs.map((s) => {
     if (!s.distanceM && s.distanceM !== 0) s.distanceM = polylineLength(s.path);
     s.distanceM = polylineLength(s.path);
+    s.lengthM = s.distanceM;
     return liveSegmentPhysics(s, routeCtx, unit, env, cls, profileId);
   });
 
@@ -1392,6 +1411,7 @@ function decorateSegmentGeometry(seg, zone, hemi) {
   const mll = utmToLatLon(zone, hemi, mid.e, mid.n);
   seg.mid = { lat: mll.lat, lon: mll.lon, e: mid.e, n: mid.n };
   seg.distanceM = polylineLength(seg.path);
+  seg.lengthM = seg.distanceM;
   seg.points = pts;
   return seg;
 }
