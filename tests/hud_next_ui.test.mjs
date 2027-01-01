@@ -9,6 +9,8 @@ const routePicker = read("../ui/route_picker_ui.js");
 const checks = [
   ["eight workspaces", ["overview", "force", "intel", "command", "comms", "logistics", "analytics", "settings"].every((id) => hud.includes(`["${id}",`))],
   ["side-scoped intelligence", hud.includes("app.getIntelView?.(playerSide())") && !hud.includes("state().actualUnits")],
+  ["LOGISTICS uses the existing read-only dashboard projection", hud.includes("app.getLogisticsDashboard?.(playerSide())") && app.includes("readLogisticsDashboard(state, side)") && app.includes("getLogisticsDashboard:")],
+  ["application cache token follows the updated integration API", read("../index.html").includes("ui/mgrs_app.js?v=20270101-r23")],
   ["COMMS reads live network and unit communication state", hud.includes("const network = s.commsNetwork || {}") && hud.includes("u.comms?.status") && hud.includes("u.comms?.jammed")],
   ["selected-unit summaries exclude non-controllable state", hud.includes("return unit && app.isPlayerControllable?.(unit) ? unit : null;")],
   ["controllability-filtered force list", hud.includes("app.isPlayerControllable?.(u)")],
