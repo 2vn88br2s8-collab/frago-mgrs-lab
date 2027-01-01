@@ -865,9 +865,44 @@ async function verifyViewport(label, width, height) {
         id: b.dataset.waveCAction,
         disabled: b.disabled,
       }));
+      // requirement change 2027-01-01: no automatic player logistics / no non-TOE units per user
+      const cvEngine = await import(new URL('./src/turn_engine.js', location.href).href);
+      const cvQueue = await import(new URL('./src/logistics_task_queue.js', location.href).href);
+      const cvMgrs = await import(new URL('./src/mgrs.js', location.href).href);
+      const cvState = app.state;
+      const cvRear = cvMgrs.offsetMeters(cvState.units.find((u) => u.id === 'zsu_1sq').position, 0, -1500);
+      const cvPos = { lat: cvRear.lat, lon: cvRear.lon };
+      cvState.units.push({
+        id: 'toe-medical', name: 'Медицинский пункт батальона', side: 'zsu', structureRole: 'medical',
+        position: { ...cvPos }, soldiers: [], holdFire: true,
+        vehicle: { category: 'ambulance', count: 1 },
+      });
+      cvState.logisticsBySide = {
+        ...(cvState.logisticsBySide || {}),
+        zsu: {
+          side: 'zsu',
+          nodes: [{ id: 'toe-medical-point', kind: 'battalion_medical', side: 'zsu', labelRu: 'Медицинский пункт батальона',
+            position: { ...cvPos }, hostUnitId: 'toe-medical' }],
+          carriers: [{ id: 'toe-medical#0', unitId: 'toe-medical', side: 'zsu', kind: 'battalion_medical',
+            detached: true, detachRole: 'evac', litterCapacity: 2, ambulatoryCapacity: 4,
+            mobilityClass: 'wheeled', maxSpeedKmh: 50, armorLevel: 1 }],
+        },
+      };
+      const cvPlaced = cvEngine.setCasevacStaging(cvState, {
+        stabilizationPoint: { id: 'toe-medical-point', pos: { ...cvPos } },
+        medevacVehicle: { id: 'toe-medical#0', pos: { ...cvPos }, homeStabPointId: 'toe-medical-point' },
+      });
+      if (!cvPlaced.ok) throw new Error('Размещение штатных медсредств: ' + (cvPlaced.reasonRu || cvPlaced.reason));
       const cvBtn = document.querySelector('[data-casevac-action]');
       const cvBtnPresent = !!cvBtn;
       if (cvBtn) cvBtn.click();
+      // Игрок назначает штатную медмашину на ожидающую задачу эвакуации.
+      cvQueue.generateLogisticsRequests(app.state, 'zsu');
+      const cvTask = cvQueue.getLogisticsTasks(app.state, 'zsu').tasks.find((t) =>
+        t.kind === 'evac_casualties' && t.status === 'pending' && String(t.pointId) === 'zsu_1sq');
+      if (!cvTask) throw new Error('Нет ожидающей задачи эвакуации evac_casualties');
+      const cvAssigned = cvQueue.assignLogisticsTask(app.state, 'zsu', cvTask.id, 'toe-medical#0');
+      if (!cvAssigned.ok) throw new Error('Назначение эвакуации: ' + cvAssigned.reasonRu);
       const turnDurationMin = Number(app.state.turnDurationMin) || 10;
       const tcccBefore = app.getUnitTcccStatus('zsu_1sq');
       const queuedBefore = (tcccBefore.casualties || []).some((c) => c.casevac?.status === 'requested');
