@@ -202,7 +202,10 @@ await test("1. Запрос рельефа и дорог строго по bbox 
     assert.equal(init.headers["Accept-Encoding"], "gzip");
     const decoded = decodeURIComponent(String(init.body).replace(/^data=/, ""));
     assert.ok(decoded.includes("out geom qt;"), "должен быть out geom qt;");
-    assert.ok(decoded.includes(req.bbox.latMin.toFixed(6)), "bbox должен передаваться в Overpass");
+    const allowedBoxes = decoded.includes("landuse") ? [req.bbox] : BT.splitBboxTiles(req.bbox, 2);
+    const allowed = allowedBoxes.map((b) => "(" + [b.latMin, b.lonMin, b.latMax, b.lonMax].map((v) => v.toFixed(6)).join(",") + ")");
+    const requested = decoded.match(/\([0-9.\-]+,[0-9.\-]+,[0-9.\-]+,[0-9.\-]+\)/g) || [];
+    assert.ok(requested.length > 0 && requested.every((b) => allowed.includes(b)), "bbox должен передаваться в Overpass");
     assert.ok(!decoded.includes("footway"), "не должно быть пешеходных классов");
     return makeStreamResponse([JSON.stringify(makeOverpassPayload(req.bbox))]);
   };
@@ -216,7 +219,7 @@ await test("1. Запрос рельефа и дорог строго по bbox 
     demProviderVersion: "1.2",
   });
 
-  assert.equal(calls.length, 5, "1 запрос рельефа + 1 POST дорог + растр покрова + полигоны областей (запасной источник) + растр почв");
+  assert.equal(calls.length, 8, "1 запрос рельефа + 4 POST участков дорог + растр покрова + полигоны областей (запасной источник) + растр почв");
   assert.equal(loaded.relief.source, "online_network");
   assert.equal(loaded.relief.providerId, "fabdem");
   assert.equal(loaded.relief.providerVersion, "1.2");
@@ -292,7 +295,7 @@ await test("3. Загрузка и восстановление ничего н�
   const second = await BT.loadBattleTerrain(req, { fetchImpl: mockFetch, demEndpoint: "https://dem.mock/crop" });
   const restored = await BT.restoreBattleTerrain(saved, { fetchImpl: mockFetch });
   BT.createBattleTerrainEnv(restored.loaded).elevationAt({ lat: 48.22, lon: 37.33 });
-  assert.equal(netCalls, 15, "каждая загрузка и каждое восстановление заново запрашивают все слои (рельеф, дороги, покров, области, почвы)");
+  assert.equal(netCalls, 24, "каждая загрузка и каждое восстановление заново запрашивают все слои (рельеф, дороги, покров, области, почвы)");
   assert.equal(first.relief.source, "online_network");
   assert.equal(second.relief.source, "online_network");
   assert.equal(restored.loaded.roads.source, "online_network");
