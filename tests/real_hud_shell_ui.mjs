@@ -2954,14 +2954,6 @@ async function verifyViewport(label, width, height) {
         if (await evalJs("Boolean(window.__MGRS_APP__)")) break;
       }
       await sleep(250);
-      await evalJs(`(() => {
-        // requirement change 2027-01-01: higher-HQ support only when the scenario grants it
-        const hqGame = window.__MGRS_APP__.state;
-        hqGame.scenario = {
-          ...(hqGame.scenario || {}),
-          higherHqSupport: { zsu: { fire: ['brigade_155_battery', 'brigade_mlrs_section'], recon: ['brigade_uav', 'brigade_rtr', 'brigade_kbr'] } },
-        };
-      })()`);
       const before = await evalJs(`(() => {
         const tab = document.getElementById('ttHqEdgeTab');
         const r = tab.getBoundingClientRect();
