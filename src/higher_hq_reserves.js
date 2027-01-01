@@ -9,6 +9,7 @@
 // Чистый ES-модуль, 100% детерминизм через ./rng.js, без DOM, состояние сериализуемо в JSON.
 
 import { createRng, hashSeed } from "./rng.js";
+import ORBAT_CATALOG from "../data/orbat_catalog.json" with { type: "json" };
 import {
   latLonToUtm,
   mgrsToUtm,
@@ -107,6 +108,99 @@ export const HIGHER_RECON_ASSET_PRESETS = Object.freeze({
     durationTurns: 2,
   }),
 });
+
+export const HIGHER_ENGINEERING_ASSET_PRESETS = Object.freeze(Object.fromEntries(
+  (ORBAT_CATALOG.brigadeEngineerSupport?.units ?? []).map((u) => [u.id, u]),
+));
+
+function grantSide(side) {
+  const s = String(side ?? "").trim().toLowerCase();
+  if (["zsu", "ua", "ukr", "ukraine", "blue", "friendly"].includes(s)) return "zsu";
+  if (["rf", "rus", "russia", "red", "hostile"].includes(s)) return "rf";
+  return s || null;
+}
+
+function grantForSide(g, side) {
+  if (!g) return null;
+  if (Array.isArray(g)) return g.length ? { side: null, assets: g } : null;
+  if (typeof g !== "object" || g.granted === false || g.enabled === false) return null;
+  if (g.side === undefined && (g.zsu !== undefined || g.rf !== undefined)) return grantForSide(g[side], side);
+  if (g.side !== undefined && grantSide(g.side) !== side) return null;
+  return g;
+}
+
+function chooseGranted(value, presets) {
+  if (!Array.isArray(value)) return [];
+  const ids = new Set(value.filter((x) => x != null).map((x) => String(typeof x === "object" ? (x.id ?? x.assetId ?? x.templateId) : x)));
+  return Object.values(presets).filter((item) => ids.has(item.id));
+}
+
+/** Каждая категория выделяет только перечисленные в ней идентификаторы. */
+export function resolveHigherHqGrants(state, side) {
+  const s = grantSide(side);
+  const grants = [
+    state?.higherHqSupport,
+    state?.scenario?.higherHqSupport,
+    state?.sideTasks?.[s]?.higherHqSupport,
+    state?.sideProfiles?.[s]?.higherHqSupport,
+    state?.sandboxSetup?.higherHqSupport,
+    state?.higherHqState?.higherHqSupport,
+    state?.higherHqState?.granted === true ? state.higherHqState : null,
+  ];
+  const result = { fire: [], recon: [], engineering: [] };
+  let g = null;
+  for (const raw of grants) {
+    g = grantForSide(raw, s);
+    if (g) break;
+  }
+  if (!g) return result;
+  result.fire = chooseGranted(g.fire ?? g.fireAssets ?? g.salvoAssets ?? [], HIGHER_FIRE_SALVO_PRESETS);
+  result.recon = chooseGranted(g.recon ?? g.reconAssets ?? [], HIGHER_RECON_ASSET_PRESETS);
+  const engineering = {};
+  for (const [id, item] of Object.entries(HIGHER_ENGINEERING_ASSET_PRESETS)) {
+    if (!Array.isArray(item.allowedSides) || item.allowedSides.includes(s)) engineering[id] = item;
+  }
+  result.engineering = chooseGranted(g.engineering ?? [], engineering);
+  // Старый явный общий список: только перечисленные идентификаторы, по соответствующей категории.
+  const common = g.assets ?? g.assetIds;
+  if (Array.isArray(common)) {
+    if (g.fire === undefined && g.fireAssets === undefined && g.salvoAssets === undefined) result.fire = chooseGranted(common, HIGHER_FIRE_SALVO_PRESETS);
+    if (g.recon === undefined && g.reconAssets === undefined) result.recon = chooseGranted(common, HIGHER_RECON_ASSET_PRESETS);
+    if (g.engineering === undefined) result.engineering = chooseGranted(common, engineering);
+  }
+  return result;
+}
+
+/** Выделенные сценарием инженерные подразделения старшего начальника. */
+export function listHigherHqEngineering(state, side = state?.side) {
+  return resolveHigherHqGrants(state, side).engineering.map((item) => ({
+    id: item.id,
+    assetId: item.id,
+    templateId: item.id,
+    category: "engineering",
+    nameRu: item.name,
+    labelRu: item.name,
+    engineerType: item.root?.engineerType ?? null,
+    echelon: item.root?.echelon ?? null,
+    allocationEchelon: item.allocationEchelon ?? null,
+    higherHq: true,
+    available: true,
+    reasonRu: "Выделено старшим начальником",
+  }));
+}
+
+/** Копия выделенного шаблона инженерного подразделения; без выделения — отказ. */
+export function getHigherHqEngineeringTemplate(state, assetId, side = state?.side) {
+  const item = resolveHigherHqGrants(state, side).engineering.find((u) => u.id === assetId);
+  if (!item) {
+    return {
+      ok: false,
+      reasonCode: "not_granted",
+      reasonRu: "Сценарий не выделил это инженерное средство старшего начальника",
+    };
+  }
+  return { ok: true, template: clone(item) };
+}
 
 // ---------------------------------------------------------------------------
 // Вспомогательные функции
@@ -478,10 +572,24 @@ export function createHigherHqState(opts = {}) {
     battalionCommsOk: opts.battalionCommsOk !== undefined ? Boolean(opts.battalionCommsOk) : true,
   });
 
+  const grantedSupport = opts.higherHqSupport !== undefined ? opts.higherHqSupport : opts.scenario?.higherHqSupport;
+  const hasGrant = grantedSupport !== undefined;
+  const resolvedGrant = hasGrant ? resolveHigherHqGrants({ higherHqSupport: grantedSupport }, side) : null;
+
   return {
     schema: HIGHER_HQ_SCHEMA,
     version: HIGHER_HQ_VERSION,
     side,
+    ...(hasGrant ? {
+      higherHqSupport: {
+        [side]: {
+          fire: resolvedGrant.fire.map((x) => x.id),
+          recon: resolvedGrant.recon.map((x) => x.id),
+          engineering: resolvedGrant.engineering.map((x) => x.id),
+        },
+      },
+      engineeringSupport: clone(resolvedGrant.engineering),
+    } : {}),
     seed,
     rngState: rng.getState(),
     turn: Math.max(0, Math.floor(opts.turn ?? 0)),
@@ -527,6 +635,18 @@ function requestHigherHqSupportWithBattleFrame(state, req = {}) {
   const hq = state.higherHq;
   const turn = Number.isFinite(req.turn) ? Math.floor(req.turn) : state.turn;
   const type = String(req.type ?? "").trim();
+
+  if (state.higherHqSupport !== undefined && (type === "higher_fire_salvo" || type === "higher_recon")) {
+    const granted = resolveHigherHqGrants(state, state.side);
+    const choices = type === "higher_fire_salvo" ? granted.fire : granted.recon;
+    const selected = req.assetId != null ? choices.find((x) => x.id === req.assetId) : choices[0];
+    if (!selected) {
+      const reasonRu = "Сценарий не выделил это средство старшего начальника";
+      appendLog(state.logRu, turn, "hq_request_denied", type, "Ход " + turn + ": Отказ (" + reasonRu + ").");
+      return { ok: false, reasonCode: "not_granted", reasonRu };
+    }
+    req = { ...req, assetId: selected.id };
+  }
 
   if (!HIGHER_HQ_REQUEST_TYPES[type]) {
     const reasonRu = `Неизвестный тип запроса старшему начальнику: «${type}»`;
