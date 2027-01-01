@@ -152,7 +152,11 @@ import {
   getCrossingTypeSpec,
   initMapCrossings,
   getKnownCrossingsForSide,
+  setKnownMapCrossing,
+  getActualCrossings,
+  getCrossingBankPoints,
 } from "./engineering_crossings.js";
+import { findFirstImpassableCrossing, isCrossingImpassable } from "./battle_terrain_water.js";
 import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, consumePendingEvacLog, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
 import { computeUnitEntities } from "./unit_entity.js";
 import {
@@ -4135,7 +4139,7 @@ function mapCrossingTerrainOpts(state, options = {}) {
 function actualMapCrossings(state, options = {}) {
   if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state, options))) return [];
   try {
-    return getKnownCrossingsForSide(state, null, { fogEnabled: false, ...mapCrossingTerrainOpts(state, options) })
+    return getActualCrossings(state, mapCrossingTerrainOpts(state, options))
       .filter((c) => c && c.origin === "map");
   } catch {
     return [];
@@ -4156,48 +4160,6 @@ function mapCrossingImpassable(c) {
   if (!c) return false;
   if (c.status === "destroyed" || c.status === "removed" || c.status === "dismantled") return true;
   return Number.isFinite(c.hp) && c.hp <= 0;
-}
-
-function mapCrossingLine(c, state) {
-  const raw = Array.isArray(c?.polyline) && c.polyline.length >= 2 ? c.polyline
-    : (Array.isArray(c?.points) && c.points.length >= 2 ? c.points : null);
-  if (!raw) {
-    const anchor = crossingAnchorLatLon(c, state);
-    return anchor ? [anchor] : [];
-  }
-  return raw.map((p) => posOf(p) || crossingAnchorLatLon({ position: p }, state)).filter(Boolean);
-}
-
-function nearBankPoint(line, from) {
-  if (!line.length) return null;
-  if (line.length === 1 || !from) return line[0];
-  const a = line[0];
-  const b = line[line.length - 1];
-  let da = Infinity, db = Infinity;
-  try { da = distanceMeters(from, a); } catch { /* нет расстояния */ }
-  try { db = distanceMeters(from, b); } catch { /* нет расстояния */ }
-  return da <= db ? a : b;
-}
-
-function segmentHitsMapCrossing(before, after, line, widthM) {
-  if (!before || !after || !line.length) return false;
-  const radius = Math.max(8, (widthM ?? 12) * 0.5);
-  if (line.length === 1) return distPointToSegmentM(line[0], before, after) <= radius;
-  for (let i = 0; i + 1 < line.length; i++) {
-    if (segmentsIntersect(before, after, line[i], line[i + 1])) return true;
-    if (distPointToSegmentM(line[i], before, after) <= radius && distPointToSegmentM(line[i + 1], before, after) <= radius) return true;
-  }
-  return false;
-}
-
-function rememberMapCrossingKnown(state, side, actual) {
-  if (!state || !actual?.id) return;
-  const eng = state.engineering;
-  if (!eng || typeof eng !== "object") return;
-  const key = sideGroup(side) ?? side;
-  if (!eng.knownMapCrossings || typeof eng.knownMapCrossings !== "object") eng.knownMapCrossings = {};
-  if (!eng.knownMapCrossings[key] || typeof eng.knownMapCrossings[key] !== "object") eng.knownMapCrossings[key] = {};
-  eng.knownMapCrossings[key][String(actual.id)] = { ...actual, origin: "map", lastKnownTurn: state.turn ?? null };
 }
 
 function placeUnitAtBank(unit, bank) {
@@ -4226,25 +4188,47 @@ function stopUnitAtImpassableMapCrossing(state, unit, before, after, sink) {
   if (!unit || !before || !after) return false;
   const maps = actualMapCrossings(state);
   if (!maps.length) return false;
-  for (const c of maps) {
-    if (!mapCrossingImpassable(c)) continue;
-    const line = mapCrossingLine(c, state);
-    if (!segmentHitsMapCrossing(before, after, line, c.widthM)) continue;
-    const bank = nearBankPoint(line, before);
-    if (!bank) continue;
-    placeUnitAtBank(unit, bank);
-    truncateRouteAtBank(unit, bank);
-    rememberMapCrossingKnown(state, unit.side, c);
-    addLog(state, "movement", {
-      unitId: unit.id,
-      side: unit.side,
-      category: "переправа",
-      text: (unit.name ?? unit.id) + ": остановлено у ближнего берега — переправа «" + (c.labelRu ?? c.id) + "» разрушена или непроходима.",
-      details: { crossingId: c.id, status: c.status ?? null, bank: { lat: bank.lat, lon: bank.lon } },
-    }, sink);
-    return true;
+  // findFirstImpassableCrossing проверяет только середину участка, поэтому длинный пройденный
+  // отрезок передаётся разбитым на части, чтобы не пропустить переправу.
+  const actual = maps.map((c) => (Number.isFinite(c.hp) && c.hp <= 0 && !isCrossingImpassable(c) ? { ...c, destroyed: true } : c));
+  const travelled = [before];
+  if (actual.some((c) => isCrossingImpassable(c))) {
+    let length = 0;
+    try { length = distanceMeters(before, after); } catch { length = 0; }
+    const parts = Number.isFinite(length) ? Math.max(1, Math.ceil(length / 10)) : 1;
+    for (let i = 1; i < parts; i++) {
+      const t = i / parts;
+      travelled.push({
+        lat: before.lat + (after.lat - before.lat) * t,
+        lon: before.lon + (after.lon - before.lon) * t,
+      });
+    }
   }
-  return false;
+  travelled.push(after);
+  const hit = findFirstImpassableCrossing(travelled, actual);
+  if (!hit) return false;
+  const c = maps.find((x) => String(x.id) === String(hit.crossingId));
+  if (!c) return false;
+  const banks = getCrossingBankPoints(c, { state, ...mapCrossingTerrainOpts(state), from: before });
+  const bank = (banks?.a ? crossingAnchorLatLon({ position: banks.a }, state) : null)
+    ?? (hit.stopPoint ? crossingAnchorLatLon({ position: hit.stopPoint }, state) : null)
+    ?? before;
+  placeUnitAtBank(unit, bank);
+  truncateRouteAtBank(unit, bank);
+  const status = ["destroyed", "removed"].includes(c.status) ? c.status : "destroyed";
+  setKnownMapCrossing(state, sideGroup(unit.side) ?? unit.side, c.id, {
+    status,
+    ...(Number.isFinite(state.turn) && state.turn >= 0 ? { turn: state.turn } : {}),
+    ...mapCrossingTerrainOpts(state),
+  });
+  addLog(state, "movement", {
+    unitId: unit.id,
+    side: unit.side,
+    category: "переправа",
+    text: (unit.name ?? unit.id) + ": остановлено у ближнего берега — переправа «" + (c.labelRu ?? c.id) + "» разрушена или непроходима.",
+    details: { crossingId: c.id, status: c.status ?? null, bank: { lat: bank.lat, lon: bank.lon } },
+  }, sink);
+  return true;
 }
 
 function crossingStatusRu(status) {
@@ -4269,6 +4253,7 @@ function logMapCrossingChange(state, sink, change) {
 }
 
 function knownCrossingGeometry(c, state) {
+  // crossingView не преобразует геометрию; планировщик по умолчанию читает points или polygon.
   const out = { id: c.id, type: c.type ?? "bridge", labelRu: c.labelRu };
   if (Number.isFinite(c.widthM)) out.widthM = c.widthM;
   if (Number.isFinite(c.depthM)) out.depthM = c.depthM;
@@ -4289,6 +4274,10 @@ function knownCrossingGeometry(c, state) {
   }
   if (Array.isArray(c.allowedClasses)) out.allowedClasses = c.allowedClasses;
   if (Array.isArray(c.allowedProfiles)) out.allowedProfiles = c.allowedProfiles;
+  if (c.status !== undefined) out.status = c.status;
+  if (c.destroyed === true) out.destroyed = true;
+  if (c.removed === true) out.removed = true;
+  if (Number.isFinite(c.hp) && c.hp <= 0) out.destroyed = true;
   return out;
 }
 
@@ -4296,13 +4285,17 @@ function applyKnownMapCrossingsToPlanEnv(state, unit, env) {
   const side = sideGroup(unit?.side);
   if (!side) return env;
   if (!stateHasMapCrossingData(state, explicitMapCrossingTerrain(state))) return env;
-  const known = knownMapCrossingsForSide(state, side);
-  const passable = known.filter((c) => !mapCrossingImpassable(c)).map((c) => knownCrossingGeometry(c, state)).filter(Boolean);
-  const next = { ...env };
-  next.crossings = passable.filter((c) => c.type !== "bridge" && c.type !== "ford");
-  next.bridges = passable.filter((c) => c.type === "bridge");
-  next.fords = passable.filter((c) => c.type === "ford");
-  return next;
+  const known = knownMapCrossingsForSide(state, side)
+    .map((c) => knownCrossingGeometry(c, state))
+    .filter(Boolean);
+  return {
+    ...env,
+    crossings: [],
+    bridges: [],
+    fords: [],
+    side,
+    crossingView: known,
+  };
 }
 
 
