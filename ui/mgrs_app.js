@@ -3,6 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
+import { mountHudNext } from "./hud_next.js";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -7915,6 +7916,7 @@ export function initMgrsHud() {
     issue: (unitId, payload) => enqueueChainedOrder(state, unitId, payload, { labelRu: "Переправа" }),
   });
   api.crossingPanel = crossingPanel;
+  api.hudNext = mountHudNext(api);
   window.__MGRS_APP__ = api;
   return api;
 }
