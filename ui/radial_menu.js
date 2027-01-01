@@ -1,5 +1,7 @@
 // ui/radial_menu.js — Двухкольцевое радиальное меню приказов (SVG, 2D + 2.5D, touch + mouse)
 
+import { crossingRadialItem } from "./crossing_panel_ui.js";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const INNER_R0 = 34;
@@ -71,6 +73,7 @@ export const RADIAL_SCHEMA = [
       { id: "def_combat", label: "Бой", icon: "holdFire" },
       { id: "def_mines", label: "Мины", icon: "mines" },
       { id: "def_breach", label: "Проход", icon: "breach" },
+      { id: "def_crossing", label: "Переправа", icon: "breach" },
     ],
   },
   {
@@ -85,6 +88,8 @@ export const RADIAL_SCHEMA = [
     ],
   },
 ];
+
+const DEFAULT_CROSSING_ITEM = RADIAL_SCHEMA.find((g) => g.id === "defense").items.find((it) => it.id === "def_crossing");
 
 function polar(r, deg) {
   const rad = (deg * Math.PI) / 180;
@@ -148,9 +153,10 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon, getItems
   let disabledToastTimer = null;
 
   function itemsFor(group) {
-    if (typeof getItems !== "function") return group.items;
-    const items = getItems(currentUnit, group);
-    return Array.isArray(items) ? items : group.items;
+    const custom = typeof getItems === "function" ? getItems(currentUnit, group) : undefined;
+    const items = Array.isArray(custom) ? custom : group.items;
+    if (!items.includes(DEFAULT_CROSSING_ITEM)) return items;
+    return items.map((it) => (it === DEFAULT_CROSSING_ITEM ? crossingRadialItem(currentUnit, it) : it));
   }
 
   function showDisabledReason(item, unit) {
@@ -309,12 +315,12 @@ export function createRadialMenu({ onAction, onClose, renderActionIcon, getItems
             icon: item.icon,
             isOuter: true,
             isActive: false,
-            ...(typeof getItems === "function" && typeof item.disabled === "boolean"
+            ...((typeof getItems === "function" || item.id === "def_crossing") && typeof item.disabled === "boolean"
               ? { availability: { disabled: item.disabled, reasonRu: item.reasonRu, label: item.label } }
               : {}),
             onClick: () => {
               const u = currentUnit;
-              if (typeof getItems === "function") {
+              if (typeof getItems === "function" || item.id === "def_crossing") {
                 const current = (itemsFor(sec) || []).find((it) => it && it.id === item.id);
                 const blocked = current && current.disabled ? current : (item.disabled ? item : null);
                 if (blocked) {
