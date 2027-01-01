@@ -1,13 +1,14 @@
 /**
  * Данные вкладки штаба «Логистика»: getLogisticsDashboard(state, side).
  * Только своя сторона. О противнике — лишь контакты своей разведки (knownContactsForSide).
- * Состояние не изменяется и целиком не копируется. Бюджет O(подразделения + плечи + контакты).
+ * Отсутствующая сеть логистики создаётся лениво, как в getLogisticsNetwork. Состояние целиком не копируется. Бюджет O(подразделения + плечи + контакты).
  */
 import DASH from "../data/sandbox_logistics_dashboard.json" with { type: "json" };
 import { knownContactsForSide } from "./fire_mission_api.js";
 import { combatLoadFor, vehicleFuelCapacity } from "./logistics_economy.js";
 import { getEngineeringStock } from "./engineering.js";
 import { latLonToMgrs } from "./mgrs.js";
+import { getLogisticsNetwork } from "./sandbox_logistics_network.js";
 
 export const LOGISTICS_DASHBOARD_DATA = DASH;
 
@@ -236,11 +237,63 @@ function carrierLost(c, unit) {
     || unit.damageState?.components?.mobility?.status === "destroyed";
 }
 
+function structuralRoutes(net, unitById, s) {
+  if (!net) return [];
+  const nodes = (net.nodes ?? []).filter((n) => {
+    if (!n) return false;
+    if (n.side !== undefined && normSide(n.side) !== s) return false;
+    const host = n.hostUnitId ? unitById.get(String(n.hostUnitId)) : null;
+    return !host || normSide(host.side) === s;
+  });
+  const existing = new Set();
+  for (const r of net.routes ?? []) {
+    if (!r) continue;
+    existing.add(r.from + ">" + r.to);
+    existing.add(r.to + ">" + r.from);
+  }
+  const out = [];
+  for (const link of DASH.structuralLegs.links) {
+    let froms = nodes.filter((n) => n.kind === link.from);
+    if (!froms.length && link.fallbackFrom) froms = nodes.filter((n) => n.kind === link.fallbackFrom);
+    for (const a of froms) {
+      for (const b of nodes.filter((n) => n.kind === link.to)) {
+        if (a.id === b.id) continue;
+        if (a.companyId != null && b.companyId != null && a.companyId !== b.companyId) continue;
+        const key = a.id + ">" + b.id;
+        if (existing.has(key)) continue;
+        existing.add(key);
+        existing.add(b.id + ">" + a.id);
+        out.push({
+          id: "network:" + a.id + ">" + b.id,
+          from: a.id, to: b.id, cargo: link.cargo,
+          carrierIds: [], priority: 0, status: null, derived: true,
+        });
+      }
+      if (link.firstOnly) break;
+    }
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ основной вызов
 
 export function getLogisticsDashboard(state, side) {
+  return buildLogisticsDashboard(state, side, true);
+}
+
+/** Чтение тех же данных без создания отсутствующей сети. */
+export function readLogisticsDashboard(state, side) {
+  return buildLogisticsDashboard(state, side, false);
+}
+
+function buildLogisticsDashboard(state, side, initialize) {
   const s = normSide(side);
   if (!SIDES.has(s)) return { ok: false, reason: "unknown_side", reasonRu: "Неизвестная сторона." };
+  if (initialize && state && typeof state === "object" && !networkOf(state, s)) {
+    const hidden = [state.logisticsBySide, state.sandboxSetup?.logisticsBySide, state.setup?.logisticsBySide, state.scenario?.setup?.logisticsBySide]
+      .some((c) => c && c[s] && c[s].hidden);
+    if (!hidden) getLogisticsNetwork(state, s);
+  }
   const turnMin = num(state?.turnDurationMin) ?? DASH.turnDurationMin;
   const hours = turnMin / 60;
   const units = unitsOf(state);
@@ -379,7 +432,7 @@ export function getLogisticsDashboard(state, side) {
   const legs = [];
   const carriers = net?.carriers ?? [];
   const carrierById = new Map(carriers.map((c) => [c.id, c]));
-  for (const rt of net?.routes ?? []) {
+  for (const rt of [...(net?.routes ?? []), ...(initialize ? structuralRoutes(net, unitById, s) : [])]) {
     if (!rt) continue;
     const a = nodeById.get(rt.from);
     const b = nodeById.get(rt.to);
@@ -428,6 +481,7 @@ export function getLogisticsDashboard(state, side) {
       blocked,
       threatened,
       reasonRu: reasons.length ? [...new Set(reasons)].join(" ") : null,
+      ...(rt.derived ? { derived: true } : {}),
     });
   }
 

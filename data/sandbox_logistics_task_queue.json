@@ -33,6 +33,12 @@
     "low"
   ],
   "requestThresholdFraction": 0.35,
+  "requestThresholdTag": "допущение",
+  "vehicleDamage": {
+    "intactHullHp": 100,
+    "componentStatuses": ["damaged", "destroyed"],
+    "source": "src/vehicle_damage_ballistics.js createVehicleDamageState"
+  },
   "requestThresholdSource": "src/logistics_economy.js DEFAULT_REORDER_THRESHOLD",
   "aiAutoAssign": {
     "tag": "допущение",

@@ -5,7 +5,11 @@
  * state.logisticsTasksBySide создаётся лениво: пока очередь пуста, в состояние ничего не пишется.
  */
 import DATA from "../data/sandbox_logistics_task_queue.json" with { type: "json" };
-import { getLogisticsDashboard } from "./logistics_dashboard.js";
+import { readLogisticsDashboard } from "./logistics_dashboard.js";
+import { DEFAULT_REORDER_THRESHOLD } from "./logistics_economy.js";
+import { getLogisticsNetwork } from "./sandbox_logistics_network.js";
+import { distanceMeters } from "./mgrs.js";
+import PHYSICAL from "../data/physical_profiles.json" with { type: "json" };
 import { classifyVehicleState, isVehicleDestroyed, crewLost, donorIsReserve, livingSoldiers, recrewCountFor, VEHICLE_RECOVERY_DATA } from "./vehicle_recovery.js";
 import LOGISTICS_DATA from "../data/sandbox_logistics.json" with { type: "json" };
 
@@ -95,7 +99,7 @@ function view(task) {
 
 // ------------------------------------------------------------------ генерация заявок
 
-function addRequest(state, side, q, spec, created) {
+function addRequest(state, side, q, spec, created, turn = state.turn ?? 0) {
   const target = spec.targetUnitId ?? spec.pointId;
   const dup = q.tasks.find((t) => t.kind === spec.kind && String(targetOf(t)) === String(target) && OPEN.has(t.status));
   if (dup) return null;
@@ -106,7 +110,7 @@ function addRequest(state, side, q, spec, created) {
     kind: spec.kind,
     ...(spec.targetUnitId ? { targetUnitId: spec.targetUnitId } : { pointId: spec.pointId }),
     ...(spec.cargo !== undefined ? { cargo: spec.cargo } : {}),
-    createdTurn: state.turn ?? 0,
+    createdTurn: turn,
     status: "pending",
     priority: "normal",
     order,
@@ -117,12 +121,28 @@ function addRequest(state, side, q, spec, created) {
   return task;
 }
 
-export function generateLogisticsRequests(state, side) {
-  const s = normSide(side);
-  if (!SIDES.includes(s)) return fail("Неизвестная сторона.", { created: [] });
+function observedVehicleDamage(u) {
+  const v = u.vehicle && typeof u.vehicle === "object" && u.vehicle !== u ? u.vehicle : null;
+  for (const o of [u, v]) {
+    if (!o) continue;
+    if (o.damaged === true || o.vehicleState === "damaged") return true;
+  }
+  for (const ds of [u.damageState, v?.damageState]) {
+    if (!ds || typeof ds !== "object") continue;
+    if (typeof ds.hullHp === "number" && ds.hullHp > 0 && ds.hullHp < DATA.vehicleDamage.intactHullHp) return true;
+    if (ds.components && typeof ds.components === "object") {
+      for (const c of Object.values(ds.components)) {
+        if (c && DATA.vehicleDamage.componentStatuses.includes(c.status)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function collectRequestSpecs(state, s) {
   const specs = [];
-  const dash = getLogisticsDashboard(state, s);
-  const thr = DATA.requestThresholdFraction;
+  const dash = readLogisticsDashboard(state, s);
+  const thr = typeof DATA.requestThresholdFraction === "number" ? DATA.requestThresholdFraction : DEFAULT_REORDER_THRESHOLD;
   for (const n of dash.ok ? dash.needs.units : []) {
     const low = (r) => r.norm > 0 && r.current / r.norm < thr;
     if (low(n.ammo)) specs.push({ kind: "supply_ammo", targetUnitId: n.unitId, cargo: { ammoByType: Object.fromEntries(Object.entries(n.ammo.byType).filter(([, v]) => v.shortfall > 0).map(([k, v]) => [k, v.shortfall])) }, reasonRu: "БК ниже порога заявки." });
@@ -134,6 +154,8 @@ export function generateLogisticsRequests(state, side) {
     const st = classifyVehicleState(u);
     if (st === "immobilized") {
       specs.push({ kind: "recover_vehicle", targetUnitId: u.id, reasonRu: "Машина обездвижена: требуется эвакуация или ремонт." });
+    } else if (st !== "destroyed" && !u.destroyed && observedVehicleDamage(u)) {
+      specs.push({ kind: "repair", targetUnitId: u.id, reasonRu: "Машина повреждена: требуется ремонт." });
     }
     if (st !== "destroyed" && (st === "crew_lost" || (st === "immobilized" && crewLost(u)))) {
       specs.push({ kind: "recrew_vehicle", targetUnitId: u.id, cargo: { recrewCount: recrewCountFor(u) }, reasonRu: "Замена экипажа: экипаж машины погиб, требуются солдаты резерва." });
@@ -143,15 +165,59 @@ export function generateLogisticsRequests(state, side) {
     if (p.casualties > 0) specs.push({ kind: "evac_casualties", pointId: p.pointId, cargo: { casualties: p.casualties }, reasonRu: "Раненые ожидают эвакуации." });
   }
 
+  return specs;
+}
+
+export function generateLogisticsRequests(state, side, options = {}) {
+  const turn = options?.turn ?? null;
+  const precomputed = options?.specs ?? null;
+  const s = normSide(side);
+  if (!SIDES.includes(s)) return fail("Неизвестная сторона.", { created: [] });
+  const specs = precomputed ?? collectRequestSpecs(state, s);
   const created = [];
   if (specs.length) {
     const q = ensureQueue(state, s);
-    for (const spec of specs) addRequest(state, s, q, spec, created);
-    // Если всё оказалось дублями и очередь была пустой — не оставлять пустую запись.
+    for (const spec of specs) addRequest(state, s, q, spec, created, turn ?? state.turn ?? 0);
   }
   let assigned = [];
   if (!isPlayerControlledSide(state, s)) assigned = aiAssign(state, s);
   return { ok: true, reasonRu: created.length ? "Создано заявок: " + created.length + "." : "Новых заявок нет.", created: created.map(view), assigned, playerControlled: isPlayerControlledSide(state, s) };
+}
+
+/**
+ * Раз в ход переводит наблюдаемое состояние обеих сторон в заявки.
+ * turn записывается только как номер хода создания новой заявки.
+ * Без потребностей состояние не изменяется.
+ */
+export function stepLogisticsRequestsTurn(state, { turn } = {}) {
+  if (!state || typeof state !== "object") return fail("Ожидается состояние боя.", { created: [], assigned: [], bySide: {} });
+  const recordedTurn = Number.isFinite(turn) ? turn : (state.turn ?? 0);
+  const observed = SIDES.map((s) => ({ side: s, specs: collectRequestSpecs(state, s) }));
+  const created = [];
+  const assigned = [];
+  const bySide = {};
+  if (!observed.some((o) => o.specs.length > 0)) {
+    for (const s of SIDES) bySide[s] = { created: 0, assigned: 0, playerControlled: isPlayerControlledSide(state, s) };
+    return { ok: true, reasonRu: "Новых заявок нет.", turn: recordedTurn, created, assigned, bySide };
+  }
+  for (const { side, specs } of observed) {
+    const player = isPlayerControlledSide(state, side);
+    const aiPending = !player && tasksOf(state, side).some((t) => t.status === "pending");
+    if (!specs.length && !aiPending) {
+      bySide[side] = { created: 0, assigned: 0, playerControlled: player };
+      continue;
+    }
+    if (!player && !networkOf(state, side)) {
+      const hidden = [state.logisticsBySide, state.sandboxSetup?.logisticsBySide, state.setup?.logisticsBySide]
+        .some((c) => c && c[side] && c[side].hidden);
+      if (!hidden) getLogisticsNetwork(state, side, { phase: "battle" });
+    }
+    const r = generateLogisticsRequests(state, side, { turn: recordedTurn, specs });
+    created.push(...r.created);
+    assigned.push(...r.assigned.map((a) => ({ side, ...a })));
+    bySide[side] = { created: r.created.length, assigned: r.assigned.length, playerControlled: player };
+  }
+  return { ok: true, reasonRu: created.length ? "Создано заявок: " + created.length + "." : "Новых заявок нет.", turn: recordedTurn, created, assigned, bySide };
 }
 
 // ------------------------------------------------------------------ средства
@@ -311,10 +377,11 @@ function aiAssign(state, side) {
   for (const t of pending) {
     for (const id of (t.kind === "recrew_vehicle" ? donors : assets)) {
       if (busy.has(id)) continue;
-      const asset = findAsset(state, side, id);
-      if (validateAsset(state, side, t, asset)) continue;
-      assignInternal(state, side, t, id);
-      busy.add(id);
+      // ИИ назначает только конкретное средство, которое прошло общую проверку.
+      const check = validateLogisticsAssignment(state, side, t.id, id);
+      if (!check.ok || String(check.assetId) !== String(id) || check.busy) continue;
+      assignInternal(state, side, t, check.assetId);
+      busy.add(check.assetId);
       out.push({ taskId: t.id, assetId: id });
       break;
     }
@@ -332,20 +399,161 @@ function locateTask(state, side, taskId) {
   return { s, task };
 }
 
-export function assignLogisticsTask(state, side, taskId, assetId) {
+/** Общая чистая проверка назначения для assignLogisticsTask и listEligibleAssetsForTask. */
+function validateLogisticsAssignment(state, side, taskId, assetId) {
   const loc = locateTask(state, side, taskId);
-  if (loc.error) return loc.error;
+  if (loc.error) return { ok: false, reasonRu: loc.error.reasonRu, error: loc.error, assetId };
   const { s, task } = loc;
-  if (task.status !== "pending" && task.status !== "assigned") return fail("Назначить средство можно только задаче в состоянии pending или assigned.", { task: view(task) });
+  const reject = (reasonRu) => ({ ok: false, reasonRu, error: fail(reasonRu, { task: view(task) }), s, task, assetId });
+  if (task.status !== "pending" && task.status !== "assigned") return reject("Назначить средство можно только задаче в состоянии pending или assigned.");
   const resolved = resolveReserveGroup(state, s, task, assetId);
-  if (resolved?.error) return fail(resolved.error, { task: view(task) });
-  if (resolved) assetId = resolved.assetId;
-  const asset = findAsset(state, s, assetId);
+  if (resolved?.error) return reject(resolved.error);
+  const finalId = resolved ? resolved.assetId : assetId;
+  const asset = findAsset(state, s, finalId);
   const err = validateAsset(state, s, task, asset);
-  if (err) return fail(err, { task: view(task) });
-  const busy = tasksOf(state, s).find((t) => t !== task && OPEN.has(t.status) && t.assignedAssetId === assetId);
-  assignInternal(state, s, task, assetId);
-  return { ok: true, reasonRu: busy ? "Средство назначено; у него уже есть незавершённая задача " + busy.id + "." : "Средство назначено.", task: view(task) };
+  if (err) return reject(err);
+  const busy = tasksOf(state, s).find((t) => t !== task && OPEN.has(t.status) && t.assignedAssetId === finalId) ?? null;
+  return {
+    ok: true,
+    reasonRu: busy ? "Средство назначено; у него уже есть незавершённая задача " + busy.id + "." : "Средство назначено.",
+    s, task, assetId: finalId, asset, busy,
+  };
+}
+
+export function assignLogisticsTask(state, side, taskId, assetId) {
+  const check = validateLogisticsAssignment(state, side, taskId, assetId);
+  if (!check.ok) return check.error;
+  assignInternal(state, check.s, check.task, check.assetId);
+  return { ok: true, reasonRu: check.reasonRu, task: view(check.task) };
+}
+
+function validPos(p) {
+  return Boolean(p && typeof p === "object" && Number.isFinite(p.lat) && Number.isFinite(p.lon));
+}
+
+function taskTargetPosition(state, side, task) {
+  const ownUnit = (id) => unitsOf(state).find((u) => u && id != null && String(u.id) === String(id) && normSide(u.side) === side) ?? null;
+  if (task.targetUnitId != null) {
+    const u = ownUnit(task.targetUnitId);
+    return validPos(u?.position) ? u.position : null;
+  }
+  const id = task.pointId;
+  if (id == null) return null;
+  const net = networkOf(state, side);
+  const node = (net?.nodes ?? []).find((n) => n && String(n.id) === String(id));
+  if (node) {
+    const host = node.hostUnitId ? unitsOf(state).find((u) => u && String(u.id) === String(node.hostUnitId)) : null;
+    if (host && normSide(host.side) !== side) return null;
+    if (validPos(node.position)) return node.position;
+  }
+  if (task.kind === "evac_casualties") {
+    for (const q of state?.casevac?.queue ?? []) {
+      if (q && normSide(q.side) === side && String(q.unitId ?? q.requestId) === String(id) && validPos(q.pickupPos)) return q.pickupPos;
+    }
+    for (const c of state?.vehicleCasevac?.casualties ?? []) {
+      if (!c || normSide(c.side) !== side) continue;
+      const stage = c.stage ?? "platoon";
+      if ((c.vehicleUnitId ?? c.unitId ?? "unknown") + ":" + stage === String(id)) {
+        const p = c.points?.[stage] ?? c.pos;
+        if (validPos(p)) return p;
+        const u = ownUnit(c.vehicleUnitId ?? c.unitId);
+        if (validPos(u?.position)) return u.position;
+      }
+    }
+  }
+  const u = ownUnit(id) ?? ownUnit(String(id).split(":")[0]);
+  return validPos(u?.position) ? u.position : null;
+}
+
+function positive(v) {
+  return typeof v === "number" && Number.isFinite(v) && v > 0;
+}
+
+function estimateEtaMin(state, side, task, asset) {
+  if (!asset) return undefined;
+  const from = asset.unit?.position ?? asset.carrier?.position;
+  const to = taskTargetPosition(state, side, task);
+  if (!validPos(from) || !validPos(to)) return undefined;
+  let speed = null;
+  for (const o of [asset.carrier, asset.unit]) {
+    if (!o) continue;
+    if (positive(o.speedMps)) { speed = o.speedMps; break; }
+    if (positive(o.speedKmh)) { speed = o.speedKmh / 3.6; break; }
+    if (positive(o.maxSpeedKmh)) { speed = o.maxSpeedKmh / 3.6; break; }
+  }
+  if (speed === null) {
+    const u = asset.unit;
+    if (task.kind === "recrew_vehicle" && (!u?.vehicle || asset.unit?.dismounted === true)) {
+      speed = PHYSICAL.infantry?.baseWalkMps ?? null;
+    } else {
+      const profileId = u?.vehicle?.profileId ?? u?.vehicleProfileId ?? u?.profileId
+        ?? asset.carrier?.symbol?.equipmentClass ?? null;
+      let profile = profileId && Object.prototype.hasOwnProperty.call(PHYSICAL.profiles, profileId) ? PHYSICAL.profiles[profileId] : null;
+      if (!profile && asset.carrier) {
+        const k = asset.carrier.kind;
+        const fallback = k === "battalion_truck" || k === "battalion_medical" ? "ural_4320" : k === "company_vehicle" ? "btr_80" : null;
+        const mapped = fallback === "btr_80" ? "btr80" : fallback;
+        if (mapped) profile = PHYSICAL.profiles[mapped] ?? null;
+      }
+      if (profile) speed = profile.maxOffroadSpeedMps;
+      else if (task.kind === "recrew_vehicle") speed = PHYSICAL.infantry?.baseWalkMps ?? null;
+    }
+  }
+  if (!positive(speed)) return undefined;
+  try {
+    const d = distanceMeters(from, to);
+    if (!Number.isFinite(d)) return undefined;
+    return Math.round((d / speed / 60) * 10) / 10;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Средства своей стороны для задачи: сначала допустимые, затем по assetId. Состояние не изменяется. */
+export function listEligibleAssetsForTask(state, side, taskId) {
+  const loc = locateTask(state, side, taskId);
+  if (loc.error) return [];
+  const { s, task } = loc;
+  const net = networkOf(state, s);
+  const units = unitsOf(state);
+  const ownUnit = new Map();
+  for (const u of units) if (u && u.id !== undefined && normSide(u.side) === s) ownUnit.set(String(u.id), u);
+  const allUnits = new Map();
+  for (const u of units) if (u && u.id !== undefined) allUnits.set(String(u.id), u);
+  const ids = new Map();
+  const add = (id) => { if (id !== undefined && id !== null && !ids.has(String(id))) ids.set(String(id), id); };
+
+  for (const c of net?.carriers ?? []) {
+    if (!c || c.id == null) continue;
+    if (c.side !== undefined && normSide(c.side) !== s) continue;
+    const host = allUnits.get(String(c.unitId));
+    if (host && normSide(host.side) !== s) continue;
+    add(c.id);
+  }
+  for (const u of ownUnit.values()) {
+    if (task.kind === "recrew_vehicle" || u.structureRole === "maintenance" || u.structureRole === "repair_base") add(u.id);
+  }
+  if (task.kind === "recrew_vehicle") {
+    for (const g of net?.reserves ?? []) {
+      if (g && g.id != null && (g.side === undefined || normSide(g.side) === s)) add(g.id);
+    }
+  }
+
+  const out = [];
+  for (const id of ids.values()) {
+    const check = validateLogisticsAssignment(state, side, taskId, id);
+    const item = { assetId: id, ok: check.ok, reasonRu: check.ok && !check.busy ? "Средство доступно для назначения." : check.reasonRu };
+    if (check.ok) {
+      const eta = estimateEtaMin(state, side, task, check.asset);
+      if (eta !== undefined) item.etaMin = eta;
+    }
+    out.push(item);
+  }
+  return out.sort((a, b) => {
+    if (a.ok !== b.ok) return a.ok ? -1 : 1;
+    const x = String(a.assetId), y = String(b.assetId);
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
 }
 
 export function setLogisticsTaskPriority(state, side, taskId, priority) {

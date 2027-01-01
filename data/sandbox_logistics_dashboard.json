@@ -22,5 +22,44 @@
   "engineeringRoles": [
     "engineer"
   ],
-  "fuelCapacitySource": "src/logistics_economy.js vehicleFuelCapacity"
+  "fuelCapacitySource": "src/logistics_economy.js vehicleFuelCapacity",
+  "structuralLegs": {
+    "tag": "допущение",
+    "noteRu": "Информационные связи между узлами сети для отображения. Не сохраняются как маршруты и не назначают транспорт.",
+    "links": [
+      {
+        "from": "battalion_ammo_point",
+        "to": "company_supply_point",
+        "cargo": "ammo",
+        "fallbackFrom": "field_trains"
+      },
+      {
+        "from": "refuel_point",
+        "to": "company_supply_point",
+        "cargo": "fuel",
+        "fallbackFrom": "field_trains"
+      },
+      {
+        "from": "food_point",
+        "to": "company_supply_point",
+        "cargo": "food",
+        "fallbackFrom": "field_trains"
+      },
+      {
+        "from": "company_supply_point",
+        "to": "platoon_position",
+        "cargo": "ammo"
+      },
+      {
+        "from": "platoon_collection",
+        "to": "company_medical_post",
+        "cargo": "wounded"
+      },
+      {
+        "from": "company_medical_post",
+        "to": "battalion_medical",
+        "cargo": "wounded"
+      }
+    ]
+  }
 }
