@@ -12,7 +12,7 @@ import {
   evaluateDetection, createIstarZone, isPointInIstarZone, normalizeSide, otherSide,
 } from "./fow_istar.js";
 import { jammingOnLink, evaluateGnssJamming } from "./comms_ew.js";
-import { withBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint, currentBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, withBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, plainBattleFrame, frameOfPoint, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const ISTAR_TASKS_CONTRACT_VERSION = "1.0.0";
 export const ISTAR_TASKS_SCHEMA = "frago-mgrs-istar-tasks-v1";
@@ -94,7 +94,7 @@ function activeGridZone() {
 function activeGridHemisphere() {
   const f = currentBattleFrame();
   if (!f) return missingBattleFrame("istar_tasks");
-  return f.hemisphere === "S" ? "S" : "N";
+  return battleHemisphere(f, null, "istar_tasks");
 }
 
 export function worldPos(pos, context = null) {

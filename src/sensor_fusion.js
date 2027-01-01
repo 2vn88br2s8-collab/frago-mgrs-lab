@@ -12,7 +12,7 @@ import TRACKER_PARAMS from "../data/sensor_fusion_params.json" with { type: "jso
 import { toUtm, describePosition, distanceMeters, azimuthDeg, offsetMeters, latLonToUtm, utmToLatLon } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
 import { createRng, hashSeed } from "./rng.js";
-import { withBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, withBattleFrame, missingBattleFrame, contextBattleFrame, plainBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const SENSOR_FUSION_VERSION = "1.0.0";
 export const RENDER_STYLE_UNCERTAIN = "pale_red_dashed";
@@ -35,7 +35,7 @@ let INFERRED_FRAME = null;
 function battleFrame() {
   const f = currentBattleFrame();
   if (!f || !Number.isInteger(f.zone)) return null;
-  return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  return { zone: f.zone, hemisphere: battleHemisphere(f, null, "sensor_fusion") };
 }
 
 function currentFrame() {
@@ -44,11 +44,11 @@ function currentFrame() {
 
 function adoptFrame(u) {
   if (battleFrame() || INFERRED_FRAME || !u || !Number.isInteger(u.zone)) return;
-  INFERRED_FRAME = { zone: u.zone, hemisphere: u.hemisphere === "S" ? "S" : "N" };
+  INFERRED_FRAME = { zone: u.zone, hemisphere: battleHemisphere(u, null, "sensor_fusion") };
 }
 
 function projectInto(u, f) {
-  const h = u.hemisphere === "S" ? "S" : "N";
+  const h = battleHemisphere(u, f, "sensor_fusion");
   if (u.zone === f.zone && h === f.hemisphere) return { e: u.eastingM, n: u.northingM };
   const ll = utmToLatLon(u.zone, h, u.eastingM, u.northingM);
   const re = latLonToUtm(ll.lat, ll.lon, { zone: f.zone });

@@ -18,7 +18,7 @@ import {
 } from "./environment_weather.js";
 import { describePosition, mgrsToLatLon } from "./mgrs.js";
 import { createAoGridFrame } from "./terrain_dem.js";
-import { asBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame, withBattleFrame, scopedBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, asBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame, withBattleFrame, scopedBattleFrame } from "./battle_grid_frame.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
 import { localTerrainDatasetsForBbox, normalizeLatLonBbox } from "./local_terrain_data.js";
 import { utmToLatLon } from "./mgrs.js";
@@ -28,7 +28,7 @@ export const TACTICAL_OVERLAYS_CONTRACT_VERSION = "1.0.0";
 
 function overlayFrame() {
   const f = currentBattleFrame();
-  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: battleHemisphere(f, null, "tactical_overlays") };
   return null;
 }
 
@@ -437,13 +437,27 @@ function registryDatasetsAt(x, y, opts, state, t) {
   return atPoint.filter((ds) => inArea.has(ds));
 }
 
+function registryDatasetFrame(ds, active) {
+  const grid = ds.grid;
+  const extent = normalizeLatLonBbox(ds.extent ?? ds.bbox ?? grid);
+  const ownExtent = ds.extent ?? ds.bbox ?? grid;
+  const center = extent && Number.isFinite(ownExtent?.latMin ?? ownExtent?.minLat ?? ownExtent?.south)
+    && Number.isFinite(ownExtent?.latMax ?? ownExtent?.maxLat ?? ownExtent?.north)
+    ? { lat: (extent.latMin + extent.latMax) / 2, lon: (extent.lonMin + extent.lonMax) / 2 }
+    : null;
+  const hemisphere = grid.hemisphere === "N" || grid.hemisphere === "S" ? grid.hemisphere
+    : battleHemisphere(grid, center ?? active ?? null, "tactical_overlays");
+  return resolveBattleFrame({ opts: { frame: { zone: grid.zone, hemisphere } }, where: "tactical_overlays" });
+}
+
 function registryZonesAt(datasets) {
   const f = overlayFrame();
   const out = [];
   for (const ds of datasets) {
     const dz = ds.grid?.zone;
-    const dh = ds.grid?.hemisphere;
-    const same = !f || !Number.isInteger(dz) || (dz === f.zone && (dh ?? "N") === f.hemisphere);
+    const datasetFrame = Number.isInteger(dz) ? registryDatasetFrame(ds, f) : null;
+    const dh = datasetFrame?.hemisphere;
+    const same = !f || !datasetFrame || (datasetFrame.zone === f.zone && dh === f.hemisphere);
     for (const z of ds.zones ?? []) {
       if (same || !Array.isArray(z.polygon)) { out.push(z); continue; }
       const frame = { zone: f.zone, hemisphere: f.hemisphere };
@@ -475,12 +489,19 @@ function landCoverFromTerrain(x, y, opts, state) {
     }
   }
   let cover = null;
+  let coverCompatibility = false;
+  const activeCover = overlayFrame();
+  if (!(t && (t._zones || (Array.isArray(t.zones) && t.zones.length))) && activeCover) {
+    coverCompatibility = (datasets ?? registryDatasetsAt(x, y, opts, state, t)).some((ds) => {
+      if (!ds.grid || ds.grid.zone !== activeCover.zone) return false;
+      const datasetFrame = registryDatasetFrame(ds, activeCover);
+      return datasetFrame.hemisphere === activeCover.hemisphere;
+    });
+  }
   try {
     const env = t && (t._zones || (Array.isArray(t.zones) && t.zones.length)) ? t : null;
     // Стандартное окружение DEM относится к встроенному набору: используем его только при пересечении районов.
-    const active = overlayFrame();
-    const compatibleDefault = (datasets ?? registryDatasetsAt(x, y, opts, state, t)).some((ds) =>
-      active && ds.grid && ds.grid.zone === active.zone && (ds.grid.hemisphere ?? "N") === active.hemisphere);
+    const compatibleDefault = coverCompatibility;
     if (env) cover = demCoverAt({ x, y }, env);
     else if (compatibleDefault) cover = demCoverAt({ x, y }, null);
   } catch { cover = null; }

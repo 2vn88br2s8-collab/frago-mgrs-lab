@@ -10,7 +10,7 @@
 import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
 import { toUtm, distanceMeters, describePosition, offsetMeters, latLonToUtm } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
-import { withBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, withBattleFrame, missingBattleFrame, asBattleFrame, contextBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 export const COMMS_EW_VERSION = "1.0.0";
 
@@ -137,7 +137,7 @@ function activeGridBase() {
   const f = currentBattleFrame();
   if (!f || !Number.isInteger(f.zone)) return missingBattleFrame("comms_ew");
   const zone = f.zone;
-  const hemisphere = f.hemisphere === "S" ? "S" : "N";
+  const hemisphere = battleHemisphere(f, null, "comms_ew");
   if (f && Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) {
     const c = latLonToUtm(f.centerLat, f.centerLon, { zone });
     return { zone, hemisphere, eastingM: c.eastingM, northingM: c.northingM };

@@ -4,7 +4,7 @@
 // Без сторонних зависимостей, 100% офлайн и детерминированно.
 
 import { latLonToUtm, mgrsToUtm, utmToLatLon, utmToMgrs, latitudeBand } from "./mgrs.js";
-import { asBattleFrame, contextBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
+import { battleHemisphere, asBattleFrame, contextBattleFrame, frameOfPoint, missingBattleFrame, resolveBattleFrame, currentBattleFrame } from "./battle_grid_frame.js";
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -32,7 +32,7 @@ function frameZoneOf(frame) {
   const explicit = asBattleFrame(frame);
   if (explicit) return { zone: explicit.zone, hemisphere: explicit.hemisphere };
   const f = currentBattleFrame();
-  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: battleHemisphere(f, null, "smoke_registry") };
   return { zone: null, hemisphere: null };
 }
 
