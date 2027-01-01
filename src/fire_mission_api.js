@@ -6,6 +6,7 @@
 // Решения принимаются по Known, поражение считается по Actual.
 
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
+import { resolveGrantedHigherHqAsset } from "./higher_hq_reserves.js";
 import { createRng } from "./rng.js";
 import { toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import {
@@ -836,12 +837,20 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
   const r = handle.rng.fork ? handle.rng.fork("higher_hq_apply|" + String(hqStep?.turn ?? state.turn ?? 0)) : handle.rng;
   const fs = fsOf(state);
   const applied = [];
+  const refused = [];
   for (const imp of impacts) {
     const key = String(imp.requestId) + "|" + String(imp.turn);
     if (state.higherHqImpacts.some((x) => x.key === key)) continue;
-    const prof = FIRE_SUPPORT_PARAMS.higherHqSalvos?.[imp.assetId] ?? FIRE_SUPPORT_PARAMS.higherHqSalvos?.brigade_155_battery ?? {};
-    const assetDef = FIRE_SUPPORT_ASSETS[prof.assetId] ?? FIRE_SUPPORT_ASSETS.howitzer_152;
     const hqSide = hqSideOf(state, hqStep);
+    const check = imp.assetId != null
+      ? resolveGrantedHigherHqAsset(state, hqSide, "fire", imp.assetId)
+      : resolveGrantedHigherHqAsset({}, hqSide, "fire", null);
+    if (!check.ok) {
+      refused.push({ requestId: imp.requestId, assetId: imp.assetId ?? null, reasonCode: check.reasonCode, reasonRu: check.reasonRu });
+      continue;
+    }
+    const prof = check.asset.impact ?? FIRE_SUPPORT_PARAMS.higherHqSalvos?.[imp.assetId] ?? {};
+    const assetDef = FIRE_SUPPORT_ASSETS[prof.assetId] ?? FIRE_SUPPORT_ASSETS.howitzer_152;
     const rounds = Array.isArray(imp.rounds) && imp.rounds.length
       ? imp.rounds.map((p, i) => ({ easting: p.easting ?? p.eastingM, northing: p.northing ?? p.northingM, roundIndex: p.roundIndex ?? i }))
       : (imp.impactCenter ? [{ easting: imp.impactCenter.eastingM, northing: imp.impactCenter.northingM, roundIndex: 0 }] : []);
@@ -909,7 +918,7 @@ export function applyHigherHqSalvos(state, hqStep, rng, opts = {}) {
   }
   state.higherHqKnownReports = stored;
   if (hs?.higherHq) hs.higherHq.knownReports = clone(stored);
-  return { applied, knownReports };
+  return refused.length ? { applied, knownReports, refused } : { applied, knownReports };
 }
 
 // ---------------------------------------------------------------------------

@@ -93,6 +93,16 @@ function hqPresetsForSide(category, side) {
     Array.isArray(item.allowedSides) && item.allowedSides.includes(side)));
 }
 
+/** Средство запроса: только выделенное сценарием и присутствующее в штате. */
+export function resolveGrantedHigherHqAsset(state, side, category, assetId) {
+  const choices = resolveHigherHqGrants(state, side)[category] ?? [];
+  const asset = assetId != null ? choices.find((x) => x.id === assetId) : choices[0];
+  if (asset) return { ok: true, asset };
+  const structural = hqPresetsForSide(category, grantSide(side));
+  const outside = assetId == null || !Object.prototype.hasOwnProperty.call(structural, String(assetId));
+  return { ok: false, reasonCode: outside ? "not_in_structure" : "not_granted", reasonRu: higherHqRefusalReason(category, side, assetId ?? null) };
+}
+
 /** Текст отказа по категории и идентификатору; тексты хранятся в каталоге ОШС. */
 export function higherHqRefusalReason(category, side, assetId = null) {
   const available = hqPresetsForSide(category, grantSide(side));

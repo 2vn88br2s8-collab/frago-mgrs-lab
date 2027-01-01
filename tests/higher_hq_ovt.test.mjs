@@ -1,10 +1,13 @@
 // tests/higher_hq_ovt.test.mjs — Автотесты Блока 10.6 (Резерв батальона + Старший начальник)
 // и Блока 10.4 (Справочник ТТХ «ОВТ» из реальных данных движка).
 
-import { readFileSync } from "node:fs";
-import assert from "node:assert/strict";
+// requirement change 2027-01-01 06:16: test catalog fixture for higher-HQ structure checks
+await import("./fixtures_higher_hq_structure.mjs");
+const { FIXTURE_FIRE, FIXTURE_FIRE_B, FIXTURE_RECON, OFF_STRUCTURE, FIXTURE_UNITS, fixtureHigherHqGrant } = await import("./fixtures_higher_hq_structure.mjs");
+const { readFileSync } = await import("node:fs");
+const assert = (await import("node:assert/strict")).default;
 
-import {
+const {
   HIGHER_HQ_SCHEMA,
   RESERVE_UNIT_STATUSES,
   HIGHER_HQ_REQUEST_TYPES,
@@ -19,9 +22,9 @@ import {
   stepHigherHqTurn,
   serializeHigherHqState,
   deserializeHigherHqState,
-} from "../src/higher_hq_reserves.js";
+} = await import("../src/higher_hq_reserves.js");
 
-import {
+const {
   OVT_CATALOG_TITLE,
   OVT_CATEGORIES,
   OVT_CATEGORY_LIST,
@@ -29,14 +32,14 @@ import {
   buildOvtCatalog,
   filterOvtCatalog,
   getOvtEntryById,
-} from "../src/ovt_catalog.js";
+} = await import("../src/ovt_catalog.js");
 
-import { WEAPON_PROFILES, VEHICLE_ARMOR } from "../src/squad_combat.js";
-import { FIRE_SUPPORT_ASSETS, GNSS_GUIDED_MUNITIONS } from "../src/fire_support.js";
-import { FUZE_TYPES, WARHEAD_TYPES } from "../src/vehicle_damage_ballistics.js";
-import { getCommsCatalog } from "../src/comms_ew.js";
-import { OPTICS_DEVICES } from "../src/fow_istar.js";
-import PHYSICAL_PROFILES from "../data/physical_profiles.json" with { type: "json" };
+const { WEAPON_PROFILES, VEHICLE_ARMOR } = await import("../src/squad_combat.js");
+const { FIRE_SUPPORT_ASSETS, GNSS_GUIDED_MUNITIONS } = await import("../src/fire_support.js");
+const { FUZE_TYPES, WARHEAD_TYPES } = await import("../src/vehicle_damage_ballistics.js");
+const { getCommsCatalog } = await import("../src/comms_ew.js");
+const { OPTICS_DEVICES } = await import("../src/fow_istar.js");
+const PHYSICAL_PROFILES = (await import("../data/physical_profiles.json", { with: { type: "json" } })).default;
 
 let passed = 0;
 let failed = 0;
@@ -154,7 +157,9 @@ test("2. Старший начальник: огневые залпы (лими�
   assert.deepEqual(HIGHER_HQ_REQUEST_TYPE_LIST, ["higher_fire_salvo", "higher_recon"]);
 
   // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
   const state = createHigherHqState({
+    higherHqSupport: fixtureHigherHqGrant("zsu"),
     frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
     side: "zsu",
     seed: 2026,
@@ -177,7 +182,7 @@ test("2. Старший начальник: огневые залпы (лими�
   // Одобренный залп №1 (бригадная 155-мм батарея)
   const req1 = requestHigherHqSupport(state, {
     type: "higher_fire_salvo",
-    assetId: "brigade_155_battery",
+    assetId: FIXTURE_FIRE,
     target: { x: 1200, y: 1500 },
     leadTimeTurns: 2,
     turn: 1,
@@ -209,7 +214,8 @@ test("2. Старший начальник: огневые залпы (лими�
   const step3 = stepHigherHqTurn(state, { turn: 3, enemyUnits: enemies });
   assert.equal(step3.fireSalvoImpacts.length, 1);
   const imp = step3.fireSalvoImpacts[0];
-  assert.equal(imp.roundsFired, HIGHER_FIRE_SALVO_PRESETS.brigade_155_battery.roundsPerSalvo);
+  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
+  assert.equal(imp.roundsFired, FIXTURE_UNITS.fire[0].support.roundsPerSalvo);
   assert.ok(imp.impactMgrs && imp.impactMgrs.length > 5);
   assert.equal(imp.affectedUnits.length, 1);
   assert.equal(imp.affectedUnits[0].unitId, "rf_1");
@@ -218,7 +224,7 @@ test("2. Старший начальник: огневые залпы (лими�
   // Залп №2 (РСЗО) расходует последний лимит
   const req2 = requestHigherHqSupport(state, {
     type: "higher_fire_salvo",
-    assetId: "brigade_mlrs_section",
+    assetId: FIXTURE_FIRE_B,
     target: { x: 1200, y: 1500 },
     leadTimeTurns: 1,
     turn: 3,
@@ -229,7 +235,8 @@ test("2. Старший начальник: огневые залпы (лими�
   // Завершаем залп №2
   const step4 = stepHigherHqTurn(state, { turn: 4, enemyUnits: enemies });
   assert.equal(step4.fireSalvoImpacts.length, 1);
-  assert.equal(step4.fireSalvoImpacts[0].roundsFired, HIGHER_FIRE_SALVO_PRESETS.brigade_mlrs_section.roundsPerSalvo);
+  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
+  assert.equal(step4.fireSalvoImpacts[0].roundsFired, FIXTURE_UNITS.fire[1].support.roundsPerSalvo);
 
   // Попытка залпа №3 -> лимит исчерпан
   const deniedLimit = requestHigherHqSupport(state, {
@@ -246,7 +253,9 @@ test("2. Старший начальник: огневые залпы (лими�
 // ---------------------------------------------------------------------------
 test("3. Старший начальник: доразведка сектора (leadTimeTurns, durationTurns, контакты и журнал)", () => {
   // requirement change 2027-01-01: universal sandbox — explicit battle frame
+  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
   const state = createHigherHqState({
+    higherHqSupport: fixtureHigherHqGrant("zsu"),
     frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
     side: "zsu",
     seed: 3033,
@@ -256,7 +265,7 @@ test("3. Старший начальник: доразведка сектора 
 
   const req = requestHigherHqSupport(state, {
     type: "higher_recon",
-    assetId: "brigade_uav",
+    assetId: FIXTURE_RECON,
     target: { x: 2000, y: 2000 },
     radiusM: 1500,
     leadTimeTurns: 1,
@@ -276,7 +285,8 @@ test("3. Старший начальник: доразведка сектора 
   // Ход 2: 1-й ход работы разведки (lead 1 -> 0 -> executing, duration 2 -> 1)
   const s2 = stepHigherHqTurn(state, { turn: 2, enemyUnits: enemies });
   assert.equal(s2.reconReports.length, 1);
-  assert.equal(s2.reconReports[0].assetId, HIGHER_RECON_ASSET_PRESETS.brigade_uav.id);
+  // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
+  assert.equal(s2.reconReports[0].assetId, FIXTURE_RECON);
   for (const c of s2.reconReports[0].detectedContacts) {
     assert.notEqual(c.unitId, "rf_outside", "Цели вне радиуса сектора не должны обнаруживаться");
     assert.notEqual(c.unitId, "zsu_friendly", "Свои подразделения не считаются контактами противника");
@@ -301,7 +311,9 @@ test("3. Старший начальник: доразведка сектора 
 test("4. Детерминизм higher_hq_reserves по seed и lossless JSON round-trip", () => {
   function runScenario(splitAtTurn2) {
     // requirement change 2027-01-01: universal sandbox — explicit battle frame
+    // requirement change 2027-01-01 06:16: higher-HQ requests succeed only for granted assets present in the higher HQ structure
     let st = createHigherHqState({
+      higherHqSupport: fixtureHigherHqGrant("rf"),
       frame: { zone: 36, hemisphere: "N", originEastingM: 500000, originNorthingM: 5000000 },
       side: "rf",
       seed: 987654,
@@ -312,8 +324,8 @@ test("4. Детерминизм higher_hq_reserves по seed и lossless JSON ro
     });
 
     commitBattalionReserve(st, "rf_res_1", { entryPoint: { x: -500, y: 800 }, deployDelayTurns: 2, turn: 1 });
-    requestHigherHqSupport(st, { type: "higher_fire_salvo", target: { x: 1000, y: 1000 }, leadTimeTurns: 2, turn: 1 });
-    requestHigherHqSupport(st, { type: "higher_recon", target: { x: 1000, y: 1000 }, leadTimeTurns: 1, durationTurns: 2, turn: 1 });
+    requestHigherHqSupport(st, { type: "higher_fire_salvo", assetId: FIXTURE_FIRE, target: { x: 1000, y: 1000 }, leadTimeTurns: 2, turn: 1 });
+    requestHigherHqSupport(st, { type: "higher_recon", assetId: FIXTURE_RECON, target: { x: 1000, y: 1000 }, leadTimeTurns: 1, durationTurns: 2, turn: 1 });
 
     const enemies = [
       { id: "zsu_1", side: "zsu", nameRu: "Опорный пункт ЗСУ", type: "infantry", position: { x: 1040, y: 980 } },
@@ -342,6 +354,38 @@ test("4. Детерминизм higher_hq_reserves по seed и lossless JSON ro
   assert.equal(parsed.schema, HIGHER_HQ_SCHEMA);
   assert.equal(parsed.committedUnits.length, 1);
   assert.throws(() => deserializeHigherHqState(JSON.stringify({ schema: "bad" })));
+});
+
+test("4a. Прямые запросы: отказ вне штата и успех для средств из штата", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../data/orbat_catalog.json", import.meta.url), "utf8"));
+  const frame = { zone: 56, hemisphere: "S", originEastingM: 330000, originNorthingM: 6250000 };
+  for (const side of ["zsu", "rf"]) {
+    for (const [type, category, present] of [
+      ["higher_fire_salvo", "fire", FIXTURE_FIRE],
+      ["higher_recon", "recon", FIXTURE_RECON],
+    ]) {
+      const grant = fixtureHigherHqGrant(side);
+      grant[side][category].push(OFF_STRUCTURE);
+      for (const hq of [
+        createHigherHqState({ side, seed: 11, frame }),
+        createHigherHqState({ side, seed: 11, frame, higherHqSupport: grant }),
+      ]) {
+        const before = { salvos: hq.higherHq.salvosRemaining, recon: hq.higherHq.reconRemaining };
+        const denied = requestHigherHqSupport(hq, { type, assetId: OFF_STRUCTURE, target: { x: 100, y: 100 }, turn: 1 });
+        assert.equal(denied.ok, false);
+        assert.equal(denied.reasonCode, "not_in_structure");
+        assert.equal(denied.reasonRu, catalog.higherHqSupport.refusalReasonsRu.notInStructure);
+        assert.equal(hq.higherHq.requests.length, 0);
+        assert.deepEqual({ salvos: hq.higherHq.salvosRemaining, recon: hq.higherHq.reconRemaining }, before);
+        if (hq.higherHqSupport) {
+          const granted = createHigherHqState({ side, seed: 11, frame, higherHqSupport: fixtureHigherHqGrant(side) });
+          const ok = requestHigherHqSupport(granted, { type, assetId: present, target: { x: 100, y: 100 }, turn: 1 });
+          assert.equal(ok.ok, true, JSON.stringify(ok));
+          assert.equal(ok.request.assetId, present);
+        }
+      }
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------
