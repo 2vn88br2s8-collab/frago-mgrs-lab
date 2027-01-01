@@ -46,7 +46,9 @@ const EXPECTED = {
   "zsu_mb_btr_var0": {
     "personnel": 605,
     "nodes": 64,
-    "equipment": {
+    "equipment": { // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
+      "assault_boat_set": 1,
+      "ford_kit": 1,
       "btr80": 46,
       "truck_cargo": 24,
       "pickup_4x4": 2,
@@ -67,12 +69,14 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "c1d4988157e41772d7625086513fb6b06aedd5a3ac6a9a54a72dff4a71db3112"
+    "treeSha256": "9707c61a880c03ab023265c523749fb170967ce17b08fca233bf08c405b53ccd" // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
   },
   "zsu_mb_btr_var1": {
     "personnel": 697,
     "nodes": 70,
-    "equipment": {
+    "equipment": { // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
+      "assault_boat_set": 1,
+      "ford_kit": 1,
       "btr80": 46,
       "truck_cargo": 32,
       "pickup_4x4": 6,
@@ -94,12 +98,14 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "21ddd473ca478b9b7ec601e93dde53976996f5d9282729dfaf39eb9ed85329c8"
+    "treeSha256": "3a993488b8ee884b38dec28a11bceb354845db54b4930907faacb487a69bfef1" // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
   },
   "zsu_mb_btr_var2": {
     "personnel": 745,
     "nodes": 73,
-    "equipment": {
+    "equipment": { // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
+      "assault_boat_set": 1,
+      "ford_kit": 1,
       "btr80": 46,
       "truck_cargo": 32,
       "pickup_4x4": 12,
@@ -122,12 +128,14 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "a3bef65ad644a6a899476748f297b91bc991cdb716ec545fabde964382ad5148"
+    "treeSha256": "dea256b8aa2c8c95c99a970cd0c7841bd5b5ceff7543e990067507860c9b4263" // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
   },
   "zsu_mb_btr_var3": {
     "personnel": 875,
     "nodes": 74,
-    "equipment": {
+    "equipment": { // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
+      "assault_boat_set": 1,
+      "ford_kit": 1,
       "btr80": 46,
       "truck_cargo": 32,
       "pickup_4x4": 20,
@@ -152,7 +160,7 @@ const EXPECTED = {
       "pkm": 6,
       "igla": 9
     },
-    "treeSha256": "eee350944aa9524d253c0cc9d5b7cbad288472a4a0fc4482f19ab853cebe4181"
+    "treeSha256": "e6f09911df71a81ff2ebd0c7936dd369cdf96df386cda5878bea3ac790d5e271" // requirement change 2027-01-01: engineer crossing kits (user river-crossings request)
   },
   "zsu_mb_bmp_2020": {
     "personnel": 520,
