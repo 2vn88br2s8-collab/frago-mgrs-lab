@@ -268,6 +268,7 @@ export function mountHudNext(app) {
     app.selectUnit?.(u.id);
     app.toggleSheetExpanded?.();
     app.renderAll?.();
+    dismissPanelForMapAction();
   }
 
   root.addEventListener("click", (ev) => {
@@ -292,9 +293,9 @@ export function mountHudNext(app) {
         reopen.hidden = false;
         break;
       case "map": active = "overview"; panelOpen = false; render(); break;
-      case "center": openExisting("#tacBtnCenter"); break;
-      case "layers": openExisting("#tacLayersBtn"); break;
-      case "hq": openExisting("#ttHqEdgeTab"); break;
+      case "center": openExisting("#tacBtnCenter"); dismissPanelForMapAction(); break;
+      case "layers": openExisting("#tacLayersBtn"); dismissPanelForMapAction(); break;
+      case "hq": openExisting("#ttHqEdgeTab"); dismissPanelForMapAction(); break;
       case "orders": openOrders(); break;
       case "open-orders": openOrders(); break;
       case "open-unit": openUnitCard(); break;
@@ -303,18 +304,18 @@ export function mountHudNext(app) {
         const u = selected();
         if (u) {
           app.beginFireTargetSelection?.(u.id);
-          panelOpen = false;
-          render();
+          dismissPanelForMapAction();
         }
         break;
       }
       case "open-logistics":
         openExisting("#ttHqEdgeTab");
+        dismissPanelForMapAction();
         schedule(() => openExisting('[data-hq-tab="logistics"]'), 100);
         break;
       case "open-casevac": app.beginCasevacPick?.("stabPoint"); dismissPanelForMapAction(); break;
-      case "open-aar": app.openAar?.(); break;
-      case "open-log": openExisting('[data-tt="logBtn"]'); break;
+      case "open-aar": app.openAar?.(); dismissPanelForMapAction(); break;
+      case "open-log": openExisting('[data-tt="logBtn"]'); dismissPanelForMapAction(); break;
       case "fow": app.setFowEnabled?.(state().fowEnabled === false); app.renderAll?.(); render(); break;
       default: break;
     }
