@@ -51,6 +51,7 @@ export function mountHudNext(app) {
       <button type="button" data-hn="layers"><b>LAYERS</b><small>Слои</small></button>
       <button type="button" data-hn="hq"><b>HQ</b><small>Штаб</small></button>
       <button type="button" data-hn="orders"><b>ORDERS</b><small>Приказ</small></button>
+      <button type="button" data-hn="next-turn" aria-label="Подготовить следующий ход" title="Подготовить следующий ход"><b>ХОД</b><small>Далее</small></button>
     </nav>`;
   document.body.appendChild(root);
   const reopen = document.createElement("button");
@@ -264,6 +265,12 @@ export function mountHudNext(app) {
     root.querySelector('[data-hn="time"]').textContent = label(s.clock);
     root.querySelector('[data-hn="own"]').textContent = String(units.length);
     root.querySelector('[data-hn="phase"]').textContent = label(s.phaseLabel, "PLANNING");
+    const nextTurnButton = root.querySelector('[data-hn="next-turn"]');
+    const nativeEndTurnButton = document.querySelector('[data-tt="endBtn"]');
+    if (nextTurnButton) {
+      nextTurnButton.disabled = nativeEndTurnButton?.disabled === true;
+      nextTurnButton.title = nextTurnButton.disabled ? "Ход недоступен: ждём местность" : "Подготовить следующий ход";
+    }
     root.querySelector('[data-hn="selection"]').textContent = u ? `SELECTED / ${unitName(u)}` : "NO ACTIVE SELECTION";
     root.querySelectorAll("[data-hn-tab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.hnTab === active)));
     const renderers = {
@@ -351,6 +358,12 @@ export function mountHudNext(app) {
       case "center": openExisting("#tacBtnCenter"); dismissPanelForMapAction(); break;
       case "layers": openExisting("#tacLayersBtn"); dismissPanelForMapAction(); break;
       case "hq": openExisting("#ttHqEdgeTab"); dismissPanelForMapAction(); break;
+      case "next-turn": {
+        const nativeEndTurnButton = document.querySelector('[data-tt="endBtn"]');
+        if (!nativeEndTurnButton?.disabled) app.openPreTurnSummary?.();
+        dismissPanelForMapAction();
+        break;
+      }
       case "orders": openOrders(); break;
       case "open-orders": openOrders(); break;
       case "open-unit": openUnitCard(); break;
