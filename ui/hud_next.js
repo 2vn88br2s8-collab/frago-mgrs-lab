@@ -1,78 +1,292 @@
-const NAV = [["overview","OPS"],["force","FORCE"],["intel","INTEL"],["log","LOG"]];
-const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const NAV = [
+  ["overview", "OPS", "Обстановка"],
+  ["force", "FORCE", "Подразделения"],
+  ["intel", "INTEL", "Разведка"],
+  ["command", "COMMAND", "Командование"],
+  ["comms", "COMMS", "Связь"],
+  ["logistics", "LOG", "Логистика"],
+  ["analytics", "ANALYTICS", "Аналитика"],
+  ["settings", "SYSTEM", "Система"],
+];
+
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+}[c]));
+
+const asArray = (v) => Array.isArray(v) ? v : [];
+const finite = (v) => Number.isFinite(Number(v)) ? Number(v) : null;
+const label = (v, fallback = "—") => v == null || v === "" ? fallback : String(v);
+const pct = (v) => finite(v) == null ? "—" : Math.round(Math.max(0, Math.min(100, Number(v)))) + "%";
+
 export function mountHudNext(app) {
-  if (!app || document.getElementById("hudNextRoot")) return null;
+  if (!app || typeof document === "undefined" || document.getElementById("hudNextRoot")) return null;
+
   const root = document.createElement("div");
   root.id = "hudNextRoot";
   root.innerHTML = `
     <header class="hn-top">
-      <div class="hn-brand">FRAG<span>O</span></div>
-      <div class="hn-status"><span>OPS <b data-hn="turn">—</b></span><span>OWN <b data-hn="own">—</b></span><span class="hn-hide-mobile">CONTACTS <b data-hn="contacts">—</b></span></div>
-      <div class="hn-spacer"></div>
+      <button class="hn-brand" type="button" data-hn="overview" aria-label="FragO — оперативная картина">
+        <span class="hn-mark" aria-hidden="true"><i></i></span><span class="hn-word">FRAG<span>O</span></span>
+      </button>
+      <div class="hn-status" aria-label="Состояние операции">
+        <span><small>TURN</small><b data-hn="turn">—</b></span>
+        <span><small>TIME</small><b data-hn="time">—</b></span>
+        <span><small>OWN</small><b data-hn="own">—</b></span>
+        <span class="hn-status-wide"><small>PHASE</small><b data-hn="phase">—</b></span>
+      </div>
+      <span class="hn-spacer"></span>
+      <button class="hn-icon-btn" type="button" data-hn="toggle-panel" aria-expanded="false" aria-controls="hnWorkspace" title="Показать рабочую панель">PANEL</button>
       <button class="hn-mode" type="button" data-hn="legacy">LEGACY HUD</button>
     </header>
-    <section class="hn-layout" aria-label="FragO operational interface">
-      <nav class="hn-tabs" aria-label="Operational sections">${NAV.map(([id,label],i)=>`<button type="button" data-hn-tab="${id}" aria-pressed="${i===0}">${label}</button>`).join("")}</nav>
+    <aside class="hn-workspace" id="hnWorkspace" aria-label="Рабочая область">
+      <nav class="hn-tabs" aria-label="Рабочие области">
+        ${NAV.map(([id, short, full], i) => `<button type="button" data-hn-tab="${id}" aria-pressed="${i === 0}" title="${full}"><span>${short}</span><small>${full}</small></button>`).join("")}
+      </nav>
       <div class="hn-content" data-hn="content" aria-live="polite"></div>
-    </section>
-    <nav class="hn-bottom" aria-label="Map controls">
-      <button type="button" data-hn="map">MAP</button><button type="button" data-hn="hq">HQ</button><button type="button" data-hn="layers">LAYERS</button>
+      <footer class="hn-panel-foot"><span data-hn="selection">NO ACTIVE SELECTION</span><span>FRAGO / HUD NEXT</span></footer>
+    </aside>
+    <nav class="hn-commandbar" aria-label="Картографические и командные инструменты">
+      <button type="button" data-hn="map" aria-pressed="true"><b>MAP</b><small>Карта</small></button>
+      <button type="button" data-hn="center"><b>CENTER</b><small>Центр</small></button>
+      <button type="button" data-hn="layers"><b>LAYERS</b><small>Слои</small></button>
+      <button type="button" data-hn="hq"><b>HQ</b><small>Штаб</small></button>
+      <button type="button" data-hn="orders"><b>ORDERS</b><small>Приказ</small></button>
     </nav>`;
   document.body.appendChild(root);
+
   let active = "overview";
+  let panelOpen = false;
+  let filter = "";
+  let destroyed = false;
   const contentEl = root.querySelector('[data-hn="content"]');
   const state = () => app.state || {};
-  const friendly = () => (state().units || []).filter((u) => app.isPlayerControllable?.(u));
+  const playerSide = () => state().activeSide || state().playerSide || "zsu";
+  const friendly = () => asArray(state().units).filter((u) => app.isPlayerControllable?.(u));
   const selected = () => {
     const s = state();
-    return (s.units || []).find((u) => u.id === s.selectedUnitId || u.id === s.selectedId || u.id === s.selectedUnit?.id);
+    return asArray(s.units).find((u) => u.id === s.selectedUnitId) || null;
   };
-  function row(u) {
-    const name = u.shortName || u.name || u.id || "Unit";
-    const status = u.status || u.combatStatus || (u.moraleState || "—");
-    const loc = u.mgrs || u.position?.mgrs || "";
-    return `<div class="hn-row"><button type="button" data-hn-unit="${esc(u.id)}"><strong>${esc(name)}</strong><small>${esc(status)} · ${esc(loc)}</small></button><span class="hn-tag">${esc(u.side || u.faction || "—")}</span></div>`;
+  const knownIntel = () => {
+    try {
+      const view = app.getIntelView?.();
+      if (Array.isArray(view)) return view;
+      return asArray(view?.contacts || view?.tracks || view?.knownContacts);
+    } catch { return []; }
+  };
+  const countLabel = (n) => Number.isFinite(n) ? String(n) : "—";
+  const unitName = (u) => u?.shortName || u?.name || u?.id || "Подразделение";
+  const location = (u) => u?.mgrs || u?.position?.mgrs || "MGRS не задан";
+  const statusOf = (u) => u?.combatStatus?.labelRu || u?.statusLabelRu || u?.status || u?.moraleState || "Состояние не классифицировано";
+  const tag = (v) => `<span class="hn-tag">${esc(label(v))}</span>`;
+  const row = (u) => `
+    <button class="hn-unit-row" type="button" data-hn-unit="${esc(u.id)}">
+      <span class="hn-unit-symbol" aria-hidden="true">${u.side === playerSide() ? "F" : "·"}</span>
+      <span class="hn-unit-copy"><strong>${esc(unitName(u))}</strong><small>${esc(statusOf(u))} · ${esc(location(u))}</small></span>
+      ${tag(u.maneuverMode || "—")}
+    </button>`;
+  const metric = (name, value, hint = "") => `
+    <div class="hn-metric"><small>${esc(name)}</small><b>${esc(value)}</b>${hint ? `<span>${esc(hint)}</span>` : ""}</div>`;
+  const sectionHead = (kicker, heading, sub = "") => `
+    <div class="hn-section-head"><div class="hn-kicker">${esc(kicker)}</div><h2>${esc(heading)}</h2>${sub ? `<p>${esc(sub)}</p>` : ""}</div>`;
+  const empty = (message) => `<div class="hn-empty">${esc(message)}</div>`;
+  const selectedSummary = (u) => {
+    if (!u) return empty("Выберите подразделение на карте или в списке FORCE.");
+    const soldiers = asArray(u.soldiers);
+    const alive = soldiers.filter((s) => s && s.alive !== false && s.statuses?.casualtyStatus !== "dead").length;
+    return `
+      <section class="hn-context">
+        <div class="hn-context-head"><div><div class="hn-kicker">SELECTED ELEMENT</div><h3>${esc(unitName(u))}</h3></div>${tag(u.side)}</div>
+        <div class="hn-context-grid">
+          ${metric("MGRS", location(u))}
+          ${metric("PERSONNEL", soldiers.length ? `${alive}/${soldiers.length}` : "—")}
+          ${metric("AMMUNITION", pct(u.ammoPct))}
+          ${metric("SUPPRESSION", pct(u.suppression))}
+        </div>
+        <div class="hn-context-meta"><span>MANEUVER <b>${esc(label(u.maneuverMode))}</b></span><span>ORDER <b>${esc(label(u.tacticalAction || u.order?.type || "Нет"))}</b></span></div>
+        <div class="hn-actions">
+          <button type="button" data-hn="open-orders">Открыть команды <span>↗</span></button>
+          <button type="button" data-hn="open-unit">Карточка подразделения <span>↗</span></button>
+        </div>
+      </section>`;
+  };
+
+  function renderOverview(s, units, u, intel) {
+    const contacts = intel.length;
+    const report = s.lastTurnReport || {};
+    const log = asArray(s.log);
+    return sectionHead("COMMON OPERATIONAL PICTURE", label(s.scenarioName, "Оперативная обстановка"), "Единая картина операции · MGRS / WEGO")
+      + `<div class="hn-metrics">${metric("TURN", label(s.turn))}${metric("OWN ELEMENTS", countLabel(units.length))}${metric("KNOWN CONTACTS", countLabel(contacts))}${metric("EVENTS", countLabel(log.length))}</div>`
+      + selectedSummary(u)
+      + `<div class="hn-block"><div class="hn-block-title">CURRENT PHASE</div><p>${esc(label(s.phaseLabel, "Фаза не определена"))}</p><small>Симуляция использует общее состояние и существующий движок FragO.</small></div>`
+      + `<div class="hn-block"><div class="hn-block-title">LATEST ACTIVITY</div>${log.length ? `<p>${esc(log[log.length - 1]?.text || log[log.length - 1]?.message || "Событие записано")}</p>` : empty("Нет новых событий.")}</div>`;
   }
+
+  function renderForce(units, u) {
+    const visible = units.filter((x) => !filter || [unitName(x), x.id, location(x)].join(" ").toLowerCase().includes(filter.toLowerCase()));
+    return sectionHead("FORCE MANAGEMENT", "Подразделения", "Состав сил · выбор синхронизирован с оперативной картой")
+      + `<label class="hn-search"><span>⌕</span><input type="search" data-hn-filter value="${esc(filter)}" placeholder="Найти подразделение или MGRS" aria-label="Поиск подразделения"></label>`
+      + `<div class="hn-list-meta"><span>PLAYER CONTROL</span><b>${visible.length} / ${units.length}</b></div>`
+      + (visible.length ? visible.map(row).join("") : empty("Подразделения не найдены."))
+      + selectedSummary(u);
+  }
+
+  function renderIntel(intel) {
+    return sectionHead("INTELLIGENCE PICTURE", "Разведывательная картина", "Отображаются только контакты, доступные текущему представлению игрока.")
+      + `<div class="hn-list-meta"><span>KNOWN / SIDE-SCOPED</span><b>${intel.length}</b></div>`
+      + (intel.length ? intel.map((c) => `
+        <div class="hn-contact"><div><strong>${esc(c.label || c.name || c.callsign || "Неопознанный контакт")}</strong><small>${esc(c.confidence || c.classification || c.level || "Степень подтверждения не указана")}</small></div>${tag(c.status || c.type || "TRACK")}</div>`).join("") : empty("Нет контактов в текущем разведывательном представлении."))
+      + `<p class="hn-note">Неподтверждённые контакты не повышаются до идентифицированных. Фактическое состояние противника не используется для построения этой панели.</p>`;
+  }
+
+  function renderCommand(u) {
+    return sectionHead("COMMAND INTERFACE", "Командование", "Команды выполняются штатными обработчиками симуляции.")
+      + selectedSummary(u)
+      + (u ? `<div class="hn-command-list">
+        <button type="button" data-hn="open-orders"><b>Тактические приказы</b><small>Открыть контекстное меню выбранного подразделения</small><span>↗</span></button>
+        <button type="button" data-hn="open-route"><b>Планирование маршрута</b><small>Использовать существующий выбор маршрута на карте</small><span>↗</span></button>
+        <button type="button" data-hn="open-fire"><b>Огневая задача</b><small>Открыть штатный интерфейс назначения цели</small><span>↗</span></button>
+      </div>` : empty("Для командования выберите доступное подразделение." ));
+  }
+
+  function renderComms(s, units) {
+    const reports = s.commsReports || s.commsState || {};
+    const side = playerSide();
+    const report = reports?.[side] || reports;
+    return sectionHead("NETWORK STATUS", "Связь и управление", "Сводка доступных данных связи для стороны игрока.")
+      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("NETWORK", label(report?.status || report?.state || "Данные по сети не агрегированы"))}${metric("EW", label(report?.ewStatus || report?.jamming || "—"))}</div>`
+      + (units.length ? units.map((u) => `<div class="hn-contact"><div><strong>${esc(unitName(u))}</strong><small>${esc(label(u.commsStatus || u.comms?.status || "Статус канала не указан"))}</small></div>${tag(u.radioStatus || u.comms?.quality || "LINK")}</div>`).join("") : empty("Нет доступных подразделений."));
+  }
+
+  function renderLogistics(s, units) {
+    const log = s.logistics || {};
+    const assets = asArray(log.assets || log.nodes || log.stockpiles);
+    return sectionHead("SUSTAINMENT", "Логистика", "Ресурсы, снабжение и поддержка.")
+      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("SUPPLY NODES", countLabel(assets.length))}${metric("CONVOYS", countLabel(asArray(log.convoys || log.routes?.convoys).length))}</div>`
+      + `<div class="hn-command-list"><button type="button" data-hn="open-logistics"><b>Логистическая панель</b><small>Открыть существующий модуль снабжения</small><span>↗</span></button><button type="button" data-hn="open-casevac"><b>Медицинская эвакуация</b><small>Открыть штатные инструменты CASEVAC</small><span>↗</span></button></div>`
+      + empty("Детальные запасы не выводятся, если они не представлены в безопасной проекции состояния.");
+  }
+
+  function renderAnalytics(s, units) {
+    const report = s.lastTurnReport || {};
+    const engagements = asArray(report.engagements);
+    const events = asArray(report.events);
+    return sectionHead("ASSESSMENT", "Аналитика", "Оценка хода · причинно-следственная история.")
+      + `<div class="hn-metrics">${metric("TURN", label(s.turn))}${metric("ENGAGEMENTS", countLabel(engagements.length))}${metric("EVENTS", countLabel(events.length || asArray(s.log).length))}${metric("OWN ELEMENTS", countLabel(units.length))}</div>`
+      + `<div class="hn-command-list"><button type="button" data-hn="open-aar"><b>After Action Review</b><small>Открыть штатный разбор боя</small><span>↗</span></button><button type="button" data-hn="open-log"><b>Журнал событий</b><small>Открыть журнал и историю ходов</small><span>↗</span></button></div>`;
+  }
+
+  function renderSettings(s) {
+    return sectionHead("SYSTEM CONFIGURATION", "Система", "Настройки отображения не меняют механику симуляции.")
+      + `<div class="hn-setting"><div><b>Туман войны</b><small>Отображение разведывательной информации стороны игрока</small></div><button type="button" data-hn="fow" aria-pressed="${s.fowEnabled !== false}">${s.fowEnabled === false ? "OFF" : "ON"}</button></div>`
+      + `<div class="hn-setting"><div><b>Интерфейс</b><small>HUD Next и классический тактический HUD</small></div><button type="button" data-hn="legacy">LEGACY</button></div>`
+      + `<div class="hn-note">HUD Next использует существующее состояние, карту и командные обработчики. Изменение интерфейса не отключает игровые механики.</div>`;
+  }
+
   function render() {
-    const s = state(), units = friendly(), sel = selected();
-    root.querySelector('[data-hn="turn"]').textContent = s.turnNumber ?? s.turn ?? "—";
-    root.querySelector('[data-hn="own"]').textContent = units.length;
-    const intel = typeof app.getIntelView === "function" ? app.getIntelView() : null;
-    const contacts = Array.isArray(intel) ? intel.length : (intel?.contacts?.length ?? "—");
-    root.querySelector('[data-hn="contacts"]').textContent = contacts;
-    root.querySelectorAll("[data-hn-tab]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.hnTab === active)));
-    if (active === "force") {
-      contentEl.innerHTML = `<div class="hn-kicker">ORDER OF BATTLE</div><h2 class="hn-heading">Friendly force · ${units.length}</h2>${units.length ? units.map(row).join("") : '<div class="hn-empty">No controllable units in current view.</div>'}`;
-    } else if (active === "intel") {
-      const list = Array.isArray(intel) ? intel : (intel?.contacts || intel?.tracks || []);
-      contentEl.innerHTML = `<div class="hn-kicker">INTELLIGENCE PICTURE</div><h2 class="hn-heading">Known contacts</h2>${list.length ? list.map(c=>`<div class="hn-row"><div><strong>${esc(c.label || c.name || c.callsign || "Unidentified contact")}</strong><small>${esc(c.confidence || c.classification || "Unconfirmed")}</small></div><span class="hn-tag">TRACK</span></div>`).join("") : '<div class="hn-empty">No contact data exposed by the current intel view.</div>'}<div class="hn-empty">Only contacts returned by the side-specific intelligence view are shown.</div>`;
-    } else if (active === "log") {
-      const entries = s.log || s.events || [];
-      contentEl.innerHTML = `<div class="hn-kicker">EVENT RECORD</div><h2 class="hn-heading">Operational log</h2>${entries.length ? entries.slice(-30).reverse().map(e=>`<div class="hn-row"><div><strong>${esc(e.title || e.type || "Event")}</strong><small>${esc(e.text || e.message || e.description || "")}</small></div></div>`).join("") : '<div class="hn-empty">No recent events available.</div>'}`;
-    } else {
-      contentEl.innerHTML = `<div class="hn-kicker">COMMON OPERATIONAL PICTURE</div><h2 class="hn-heading">${esc(s.scenarioName || s.scenario?.name || "Operational overview")}</h2><div class="hn-row"><div><strong>Selected element</strong><small>${esc(sel?.shortName || sel?.name || "None — select a symbol on the map")}</small></div><span class="hn-tag">${sel ? "SELECTED" : "MAP"}</span></div><div class="hn-row"><div><strong>Friendly elements</strong><small>Player-controllable force</small></div><span class="hn-tag">${units.length}</span></div><div class="hn-row"><div><strong>Simulation</strong><small>Existing WEGO engine · shared live state</small></div><span class="hn-tag">LIVE</span></div><div class="hn-empty">Map remains the primary workspace. Select a unit on the map or open FORCE to inspect the order of battle.</div>`;
+    if (destroyed || !root.isConnected) return;
+    const s = state();
+    const units = friendly();
+    const u = selected();
+    const intel = knownIntel();
+    root.querySelector('[data-hn="turn"]').textContent = label(s.turn);
+    root.querySelector('[data-hn="time"]').textContent = label(s.clock);
+    root.querySelector('[data-hn="own"]').textContent = String(units.length);
+    root.querySelector('[data-hn="phase"]').textContent = label(s.phaseLabel, "PLANNING");
+    root.querySelector('[data-hn="selection"]').textContent = u ? `SELECTED / ${unitName(u)}` : "NO ACTIVE SELECTION";
+    root.querySelectorAll("[data-hn-tab]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.hnTab === active)));
+    const renderers = {
+      overview: () => renderOverview(s, units, u, intel),
+      force: () => renderForce(units, u),
+      intel: () => renderIntel(intel),
+      command: () => renderCommand(u),
+      comms: () => renderComms(s, units),
+      logistics: () => renderLogistics(s, units),
+      analytics: () => renderAnalytics(s, units),
+      settings: () => renderSettings(s),
+    };
+    contentEl.innerHTML = (renderers[active] || renderers.overview)();
+    const input = contentEl.querySelector("[data-hn-filter]");
+    if (input) {
+      input.addEventListener("input", () => {
+        filter = input.value;
+        const start = input.selectionStart;
+        const end = input.selectionEnd;
+        render();
+        const next = contentEl.querySelector("[data-hn-filter]");
+        if (next) { next.focus(); next.setSelectionRange(start, end); }
+      }, { once: true });
     }
+    root.querySelector('[data-hn="toggle-panel"]').setAttribute("aria-expanded", String(panelOpen));
+    root.classList.toggle("hn-panel-open", panelOpen);
   }
+
+  function openExisting(selector) {
+    const el = document.querySelector(selector);
+    if (el && typeof el.click === "function") el.click();
+  }
+  function openOrders() {
+    const u = selected();
+    if (!u) return;
+    try { app.openRadialForUnit?.(u.id); } catch { openExisting("#map"); }
+  }
+  function openUnitCard() {
+    const u = selected();
+    if (!u) return;
+    app.selectUnit?.(u.id);
+    app.toggleSheetExpanded?.();
+    app.renderAll?.();
+  }
+
   root.addEventListener("click", (ev) => {
     const tab = ev.target.closest("[data-hn-tab]");
-    if (tab) { active = tab.dataset.hnTab; render(); return; }
+    if (tab) { active = tab.dataset.hnTab; panelOpen = true; render(); return; }
     const unit = ev.target.closest("[data-hn-unit]");
-    if (unit) { app.selectUnit?.(unit.dataset.hnUnit); app.renderAll?.(); render(); return; }
+    if (unit) {
+      app.selectUnit?.(unit.dataset.hnUnit);
+      app.renderAll?.();
+      panelOpen = true;
+      render();
+      return;
+    }
     const action = ev.target.closest("[data-hn]");
     if (!action) return;
-    if (action.dataset.hn === "legacy") {
-      document.body.classList.remove("hud-next-active");
-      root.hidden = true;
-    } else if (action.dataset.hn === "hq") {
-      app.setDrawer?.("reserves");
-    } else if (action.dataset.hn === "layers") {
-      app.setDrawer?.("layers");
-    } else if (action.dataset.hn === "map") {
-      active = "overview"; render();
+    switch (action.dataset.hn) {
+      case "overview": active = "overview"; panelOpen = true; render(); break;
+      case "toggle-panel": panelOpen = !panelOpen; render(); break;
+      case "legacy":
+        document.body.classList.remove("hud-next-active");
+        root.hidden = true;
+        break;
+      case "map": active = "overview"; panelOpen = false; render(); break;
+      case "center": openExisting("#tacBtnCenter"); break;
+      case "layers": openExisting("#tacLayersBtn"); break;
+      case "hq": openExisting("#ttHqEdgeTab"); break;
+      case "orders": openOrders(); break;
+      case "open-orders": openOrders(); break;
+      case "open-unit": openUnitCard(); break;
+      case "open-route": app.routePicker?.open?.(selected()?.id); break;
+      case "open-fire": app.beginFireTargetSelection?.(selected()?.id); break;
+      case "open-logistics": openExisting('[data-hq-tab="logistics"]'); break;
+      case "open-casevac": app.beginCasevacPick?.("stabPoint"); break;
+      case "open-aar": app.openAar?.(); break;
+      case "open-log": openExisting('[data-tt="logBtn"]'); break;
+      case "fow": app.setFowEnabled?.(state().fowEnabled === false); app.renderAll?.(); render(); break;
+      default: break;
     }
   });
+
   document.body.classList.add("hud-next-active");
   render();
-  const timer = window.setInterval(() => { if (!root.hidden) render(); }, 1200);
-  return { root, render, destroy() { window.clearInterval(timer); root.remove(); document.body.classList.remove("hud-next-active"); } };
+  const refresh = () => { if (!root.hidden) render(); };
+  const timer = window.setInterval(refresh, 1800);
+  return {
+    root,
+    render,
+    destroy() {
+      destroyed = true;
+      window.clearInterval(timer);
+      root.remove();
+      document.body.classList.remove("hud-next-active");
+    },
+  };
 }
