@@ -336,6 +336,81 @@ function progressPrims(frame, progress, direction, sign = {}) {
   return prims;
 }
 
+function progressLabelPosition(frame, prims, labels, text) {
+  const ring = prims.find((p) => p.k === "progress");
+  const gap = STYLE.progressLabelGapPx ?? 4;
+  const hw = text.length * STYLE.labelFontPx * (STYLE.progressLabelCharWidth ?? 0.34) + 1.3;
+  const hh = STYLE.labelFontPx / 2 + 1.3;
+  const pad = ring ? ring.r + ring.width / 2 + gap : 0;
+  const candidates = [];
+  if (ring) {
+    candidates.push({ x: ring.c.x + pad + hw, y: ring.c.y });
+    candidates.push({ x: ring.c.x, y: ring.c.y + pad + hh });
+  }
+  const collides = (c) => {
+    for (const lb of labels) {
+      if (lb.kind !== "queue") continue;
+      const dx = Math.max(Math.abs(lb.x - c.x) - hw, 0);
+      const dy = Math.max(Math.abs(lb.y - c.y) - hh, 0);
+      if (Math.hypot(dx, dy) <= lb.r + 2) return true;
+    }
+    for (const pr of prims) {
+      const margin = (pr.width || 1.5) / 2 + 1;
+      if (pr.k === "circle" || pr.k === "progress") {
+        const dx = Math.max(Math.abs(pr.c.x - c.x) - hw, 0);
+        const dy = Math.max(Math.abs(pr.c.y - c.y) - hh, 0);
+        const near = Math.hypot(dx, dy);
+        const far = Math.hypot(Math.abs(pr.c.x - c.x) + hw, Math.abs(pr.c.y - c.y) + hh);
+        if (near <= pr.r + margin && (far >= pr.r - margin || pr.fill === "bg")) return true;
+      } else if (Array.isArray(pr.pts)) {
+        const pts = pr.k === "polygon" ? [...pr.pts, pr.pts[0]] : pr.pts;
+        const box = { x0: c.x - hw - margin, x1: c.x + hw + margin, y0: c.y - hh - margin, y1: c.y + hh + margin };
+        for (let i = 0; i < pts.length; i++) {
+          const a = pts[i];
+          const b = pts[Math.min(i + 1, pts.length - 1)];
+          // отсечение отрезка по прямоугольнику подписи
+          let t0 = 0;
+          let t1 = 1;
+          let hit = true;
+          for (const [p, q] of [[a.x - b.x, a.x - box.x0], [b.x - a.x, box.x1 - a.x], [a.y - b.y, a.y - box.y0], [b.y - a.y, box.y1 - a.y]]) {
+            if (p === 0) {
+              if (q < 0) { hit = false; break; }
+            } else {
+              const t = q / p;
+              if (p < 0) {
+                if (t > t1) { hit = false; break; }
+                if (t > t0) t0 = t;
+              } else {
+                if (t < t0) { hit = false; break; }
+                if (t < t1) t1 = t;
+              }
+            }
+          }
+          if (hit) return true;
+        }
+      }
+    }
+    return false;
+  };
+  let bottom = frame.cy + frame.glyphPx;
+  for (const pr of prims) {
+    if (pr.k === "circle" || pr.k === "progress") bottom = Math.max(bottom, pr.c.y + pr.r + (pr.width || 0) / 2);
+    else if (Array.isArray(pr.pts)) for (const p of pr.pts) {
+      if (Math.abs(p.x - frame.cx) <= hw + 2) bottom = Math.max(bottom, p.y + (pr.width || 0) / 2);
+    }
+  }
+  // запасное положение — под центральной частью знака
+  candidates.push({ x: frame.cx, y: frame.cy + frame.glyphPx + gap + hh });
+  candidates.push({ x: frame.cx, y: bottom + gap + hh });
+  for (const c of candidates) {
+    if (!collides(c)) return { x: r2(c.x), y: r2(c.y) };
+  }
+  // если длинная линия идёт через подпись под знаком, опустить подпись ниже всего знака
+  let c = { x: frame.cx, y: bottom + gap + hh };
+  for (let i = 0; i < 200 && (collides(c)); i++) c = { x: c.x, y: c.y + hh * 2 + gap };
+  return { x: r2(c.x), y: r2(c.y) };
+}
+
 function buildItemPrims(item, options) {
   const sign = SIGN_DATA.signs[item.sign];
   const st = SIGN_DATA.statuses[item.status] ?? SIGN_DATA.statuses.operational;
@@ -366,9 +441,9 @@ function buildItemPrims(item, options) {
     labels.push({ kind: "queue", text, x: c.x, y: c.y, r: r2(Math.max(6, 3.2 + text.length * 2.6)), fontPx: STYLE.badgeFontPx });
   }
   if (showLabels && item.progress !== null && st.progress) {
-    const [ou, ov] = sign.progressLabelOffset ?? STYLE.progressLabelOffset;
-    const c = localToScreen(ou * frame.glyphPx, ov * frame.glyphPx, frame);
-    labels.push({ kind: "progress", text: Math.round(item.progress * 100) + "%", x: c.x, y: c.y, fontPx: STYLE.labelFontPx });
+    const text = Math.round(item.progress * 100) + "%";
+    const c = progressLabelPosition(frame, prims, labels, text);
+    labels.push({ kind: "progress", text, x: c.x, y: c.y, fontPx: STYLE.labelFontPx });
   }
   if (showLabels && options.showTypeLabels === true) {
     const c = localToScreen(frame.halfSpanPx + frame.glyphPx * 0.6, frame.glyphPx * 1.2, frame);

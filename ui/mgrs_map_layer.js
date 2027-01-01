@@ -18,6 +18,7 @@ import { findPath, ROUTE_MODES } from "../src/mgrs_pathfinding.js";
 import * as defaultSymbolsLayer from "./mgrs_symbols_layer.js";
 import { drawSensorZonesOnCanvas, renderFusedContactSymbolSvg, GHOST_CONTACT_OPACITY } from "../src/sensor_viz.js";
 import { drawEngineeringOnCanvas, drawEngineeringCoverIndicators } from "../src/engineering_viz.js";
+import { drawCrossingsOnCanvas } from "../src/crossing_viz.js";
 import { engineeringSideToneOptions } from "./poligon_ui.js";
 import { getEngineeringView } from "../src/engineering.js";
 import { describeUnitStatusBadges } from "./mgrs_card_roster.js";
@@ -2715,6 +2716,19 @@ export function createMgrsMapLayer(canvas, options = {}) {
     }
 
     drawEngineeringLayer(st);
+    try {
+      if (layerFlags.engineering !== false && Array.isArray(st.engineering?.crossings) && st.engineering.crossings.length > 0) {
+        drawCrossingsOnCanvas(ctx, st, {
+          project: projectSensorPoint,
+          pxPerMeter: 1 / Math.max(0.01, mpp),
+          viewerSide: st.viewerSide || st.playerSide || opts.viewerSide || "zsu",
+          showLabels: true,
+          ...engineeringSideToneOptions(st),
+        });
+      }
+    } catch {
+      // не ломаем рендер карты при неполной геометрии переправы
+    }
   }
 
   // Инженерные сооружения (окопы, перекрытые щели, минные поля с проходами, заграждения, ПТ-рвы).
