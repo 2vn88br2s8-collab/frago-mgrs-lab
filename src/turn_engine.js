@@ -102,6 +102,8 @@ import {
   createHostomelTerrainEnv,
   buildCombatEnvironmentForSquads,
   coverAt,
+  createAoGridFrame,
+  getActiveAoGridFrame,
 } from "./terrain_dem.js";
 import {
   createIntelState,
@@ -1444,10 +1446,32 @@ function deriveCasevacFireZones(state) {
   return zones;
 }
 
-function casevacTerrain(state) {
+function casevacAoBbox(state) {
+  const req = state?.terrainRequest;
+  const b = req && typeof req === "object" ? req.bbox : null;
+  if (b && [b.latMin, b.latMax, b.lonMin, b.lonMax].every((v) => Number.isFinite(v))) {
+    return { latMin: b.latMin, latMax: b.latMax, lonMin: b.lonMin, lonMax: b.lonMax };
+  }
+  const cov = ENGINE_AREA_DEFAULTS.builtinDemCoverage;
+  if (cov && aoInsideBuiltinDemCoverage(state)) {
+    return { latMin: cov.latMin, latMax: cov.latMax, lonMin: cov.lonMin, lonMax: cov.lonMax };
+  }
+  return null;
+}
+
+export function casevacTerrain(state) {
   const t = { season: soilSeasonFor(state.season) };
   if (state.ground !== undefined && state.ground !== null) t.ground = state.ground;
   if (state.groundState !== undefined && state.groundState !== null) t.groundState = state.groundState;
+  // Геопривязка локальных метров { x, y }: юго-западный угол bbox = (0, 0), иначе центр района.
+  const bbox = casevacAoBbox(state);
+  if (bbox) {
+    t.bbox = bbox;
+    t.georef = { origin: { lat: bbox.latMin, lon: bbox.lonMin } };
+  } else {
+    const p = aoReferencePoint(state);
+    if (p) t.georef = { origin: { lat: p.lat, lon: p.lon } };
+  }
   return t;
 }
 
@@ -6375,7 +6399,7 @@ export function getUnitCombatStatus(state, unitId) {
         const uClone = deepClone(u);
         const targetClone = deepClone(target);
         if (state?.useTerrainDem !== false) {
-          try { ensureStatusSoldierPositions(uClone, targetClone); } catch { /* ignore */ }
+          try { ensureStatusSoldierPositions(uClone, targetClone, state); } catch { /* ignore */ }
         }
         const ctx = {
           turn: state.turn,
@@ -6805,7 +6829,7 @@ export function previewFireOrder(state, unitId, targetId) {
           soldiers: [{ id: "known_contact_proxy", alive: true, position: { ...targetPos }, statuses: { alive: true, stance: "standing" } }],
         };
     if (state?.useTerrainDem !== false) {
-      try { ensureStatusSoldierPositions(uClone, targetForEngage); } catch { /* ignore */ }
+      try { ensureStatusSoldierPositions(uClone, targetForEngage, state); } catch { /* ignore */ }
     }
     const ctx = {
       turn: state.turn,
@@ -6874,7 +6898,28 @@ export function previewFireOrder(state, unitId, targetId) {
 }
 
 // Позиция бойца в её собственной зоне UTM и полушарии, без фиксированной зоны.
-function statusWorldFromPosition(pos, fallback) {
+export function statusAoFrame(state, fallback) {
+  const battle = state ? battleTerrainEnvFor(state) : null;
+  if (battle?.aoGridFrame && typeof battle.aoGridFrame.toGrid === "function") return battle.aoGridFrame;
+  const active = getActiveAoGridFrame();
+  if (active && typeof active.toGrid === "function") {
+    // Активная сетка по умолчанию — сетка встроенного набора; для другого района берём сетку самого района.
+    const p = aoReferencePoint(state);
+    if (p && !aoInsideBuiltinDemCoverage(state)) {
+      try { return createAoGridFrame(p); } catch { /* сетка района не определена */ }
+    }
+    if (p) return active;
+  }
+  if (fallback) {
+    try {
+      const u = toUtm(fallback);
+      return createAoGridFrame({ zone: u.zone, hemisphere: u.hemisphere ?? "N" });
+    } catch { return null; }
+  }
+  return active ?? null;
+}
+
+function statusWorldFromPosition(pos, fallback, frame = null) {
   const src = pos ?? fallback;
   if (src == null) return null;
   let u;
@@ -6882,10 +6927,15 @@ function statusWorldFromPosition(pos, fallback) {
     const local = src && typeof src === "object" ? src : null;
     const e = local ? (local.eastingM ?? local.easting ?? local.x ?? local.e) : undefined;
     const n = local ? (local.northingM ?? local.northing ?? local.y ?? local.n) : undefined;
-    if (typeof e !== "number" || typeof n !== "number" || !fallback) return null;
-    let frame;
-    try { frame = toUtm(fallback); } catch { return null; }
-    u = { zone: frame.zone, hemisphere: frame.hemisphere ?? "N", eastingM: e, northingM: n };
+    if (typeof e !== "number" || typeof n !== "number") return null;
+    if (frame && Number.isInteger(frame.zone)) {
+      u = { zone: frame.zone, hemisphere: frame.hemisphere ?? "N", eastingM: e, northingM: n };
+    } else {
+      if (!fallback) return null;
+      let own;
+      try { own = toUtm(fallback); } catch { return null; }
+      u = { zone: own.zone, hemisphere: own.hemisphere ?? "N", eastingM: e, northingM: n };
+    }
   }
   return worldPoint(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
 }
@@ -6903,13 +6953,13 @@ function statusHasWorldPos(s) {
     || typeof p.eastingM === "number" || typeof p.easting === "number";
 }
 
-function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
+function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation, frame = null) {
   const living = statusLivingSoldiers(unit);
   if (!living.length) return;
   if (living.every(statusHasWorldPos)) {
     for (const s of living) {
       const p = s.combatPosition ?? s.position;
-      const wp = statusWorldFromPosition(p, unit.position ?? unit);
+      const wp = statusWorldFromPosition(p, unit.position ?? unit, frame);
       if (!wp) continue;
       if (s.position && typeof s.position === "object") s.position = { ...s.position, ...wp };
       else s.position = { ...wp };
@@ -6922,21 +6972,22 @@ function ensureUnitWorldPositionsForStatus(unit, bearingDeg, formation) {
   updateSoldiersWorldPositions(unit, bearingDeg, formation);
   for (const s of living) {
     if (!statusHasWorldPos(s)) {
-      const unitWp = statusWorldFromPosition(unit.position ?? unit, unit.position ?? unit);
+      const unitWp = statusWorldFromPosition(unit.position ?? unit, unit.position ?? unit, frame);
       if (unitWp) s.position = unitWp;
     } else {
-      const wp = statusWorldFromPosition(s.combatPosition ?? s.position, unit.position ?? unit);
+      const wp = statusWorldFromPosition(s.combatPosition ?? s.position, unit.position ?? unit, frame);
       if (wp) s.position = s.position && typeof s.position === "object" ? { ...s.position, ...wp } : { ...wp };
     }
   }
 }
 
-function ensureStatusSoldierPositions(attacker, defender) {
+function ensureStatusSoldierPositions(attacker, defender, state = null) {
   const brgAD = (() => {
     try {
       return azimuthDeg(attacker.position ?? attacker, defender.position ?? defender);
     } catch { return 0; }
   })();
-  ensureUnitWorldPositionsForStatus(attacker, brgAD, attacker?.formation ?? "offense");
-  ensureUnitWorldPositionsForStatus(defender, (brgAD + 180) % 360, defender?.formation ?? "defense");
+  const frame = statusAoFrame(state, attacker?.position ?? defender?.position ?? null);
+  ensureUnitWorldPositionsForStatus(attacker, brgAD, attacker?.formation ?? "offense", frame);
+  ensureUnitWorldPositionsForStatus(defender, (brgAD + 180) % 360, defender?.formation ?? "defense", frame);
 }

@@ -178,3 +178,45 @@ test("key terrain outcomes follow attacker and defender roles when both sides ar
   assert.equal(incomplete.result.winner, "rf");
   assert.equal(incomplete.result.code, "hostomel_rf_key_terrain_incomplete");
 });
+
+import { statusAoFrame, casevacTerrain } from "../src/turn_engine.js";
+
+test("status grid frame follows the area for another UTM zone", () => {
+  const anchor = { lat: 52.52, lon: 13.405 };
+  const st = battleAt(anchor);
+  const frame = statusAoFrame(st, anchor);
+  assert.equal(frame.zone, 33);
+  assert.equal(frame.hemisphere, "N");
+  const south = battleAt({ lat: -33.9249, lon: 18.4241 });
+  const sf = statusAoFrame(south, { lat: -33.9249, lon: 18.4241 });
+  assert.equal(sf.zone, 34);
+  assert.equal(sf.hemisphere, "S");
+  const home = battleAt({ lat: 50.6025, lon: 30.1895 });
+  assert.equal(statusAoFrame(home, { lat: 50.6025, lon: 30.1895 }).zone, 36);
+});
+
+test("casevac terrain carries the AO georeference", () => {
+  const home = battleAt({ lat: 50.6025, lon: 30.1895 });
+  const t = casevacTerrain(home);
+  assert.ok(t.georef?.origin);
+  assert.equal(t.bbox.latMin, defaults.builtinDemCoverage.latMin);
+  assert.equal(t.georef.origin.lat, defaults.builtinDemCoverage.latMin);
+  assert.equal(t.georef.origin.lon, defaults.builtinDemCoverage.lonMin);
+
+  const outside = battleAt({ lat: 52.52, lon: 13.405 });
+  const o = casevacTerrain(outside);
+  assert.ok(o.georef?.origin);
+  assert.ok(Math.abs(o.georef.origin.lat - 52.52) < 0.05);
+  assert.ok(Math.abs(o.georef.origin.lon - 13.405) < 0.05);
+  assert.equal(o.bbox, undefined);
+});
+
+test("outside coverage the built-in dataset is not used", () => {
+  const st = battleAt({ lat: 48.7, lon: 44.5 });
+  resolveTurn(st);
+  assert.equal(st.terrainStatus?.labelRu, "рельеф не загружен");
+  const flat = battleAt({ lat: 48.7, lon: 44.5 });
+  flat.useTerrainDem = false;
+  resolveTurn(flat);
+  assert.equal(flat.terrainStatus, undefined);
+});
