@@ -7,7 +7,7 @@
 
 import FIRE_SUPPORT_PARAMS from "../data/fire_support_params.json" with { type: "json" };
 import { createRng } from "./rng.js";
-import { toUtm } from "./mgrs.js";
+import { toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
 import {
   FIRE_SUPPORT_ASSETS,
   FIRE_MODES,
@@ -191,10 +191,18 @@ function polygonCentroid(poly) {
     let e = 0, n = 0, zone = null, hemisphere = null;
     for (const p of pts) {
       const u = toUtm(p);
-      e += u.eastingM;
-      n += u.northingM;
-      zone = u.zone;
-      hemisphere = u.hemisphere;
+      if (zone === null) { zone = u.zone; hemisphere = u.hemisphere; }
+      let ue = u.eastingM, un = u.northingM;
+      if (u.zone !== zone || u.hemisphere !== hemisphere) {
+        const ll = utmToLatLon(u.zone, u.hemisphere, u.eastingM, u.northingM);
+        const re = latLonToUtm(ll.lat, ll.lon, { zone });
+        ue = re.eastingM;
+        un = re.northingM;
+        if (hemisphere === "N" && re.hemisphere === "S") un -= 10000000;
+        if (hemisphere === "S" && re.hemisphere === "N") un += 10000000;
+      }
+      e += ue;
+      n += un;
     }
     return { eastingM: e / pts.length, northingM: n / pts.length, zone, hemisphere };
   } catch {

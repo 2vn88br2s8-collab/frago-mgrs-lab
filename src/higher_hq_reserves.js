@@ -9,8 +9,8 @@
 // Чистый ES-модуль, 100% детерминизм через ./rng.js, без DOM, состояние сериализуемо в JSON.
 
 import { createRng, hashSeed } from "./rng.js";
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 import {
-  HOSTOMEL_LEGACY_ANCHOR,
   latLonToUtm,
   mgrsToUtm,
   utmToLatLon,
@@ -152,13 +152,18 @@ function defaultFrame(frame = null) {
       originNorthingM: Number(frame.originNorthingM),
     };
   }
-  const anchorUtm = latLonToUtm(HOSTOMEL_LEGACY_ANCHOR.lat, HOSTOMEL_LEGACY_ANCHOR.lon);
-  return {
-    zone: anchorUtm.zone,
-    hemisphere: anchorUtm.hemisphere,
-    originEastingM: Math.round(anchorUtm.eastingM),
-    originNorthingM: Math.round(anchorUtm.northingM),
-  };
+  // Якорь боя: центр активной сетки AO, иначе начало локальных метров в сетке AO.
+  const af = getActiveAoGridFrame();
+  const zone = af && Number.isInteger(af.zone) ? af.zone : 1;
+  const hemisphere = af && af.hemisphere === "S" ? "S" : "N";
+  let originEastingM = 500000;
+  let originNorthingM = 5000000;
+  if (af && Number.isFinite(af.centerLat) && Number.isFinite(af.centerLon)) {
+    const c = latLonToUtm(af.centerLat, af.centerLon, { zone });
+    originEastingM = Math.round(c.eastingM);
+    originNorthingM = Math.round(c.northingM);
+  }
+  return { zone, hemisphere, originEastingM, originNorthingM };
 }
 
 /**

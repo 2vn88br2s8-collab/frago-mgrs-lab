@@ -9,7 +9,6 @@ import {
   slopeAt as demSlopeAt,
   obstacleHeightAt as demObstacleHeightAt,
   coverAt as demCoverAt,
-  HOSTOMEL_TERRAIN_ZONES,
 } from "./terrain_dem.js";
 import {
   getLandCoverProfile,
@@ -18,13 +17,17 @@ import {
   computeHorizonDistanceM,
 } from "./environment_weather.js";
 import { describePosition, mgrsToLatLon } from "./mgrs.js";
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 import { getSoilAtLatLon } from "./theater_soil_map.js";
 import { canEngageByRoe, evaluateWra, ROE_MODES } from "./doctrine_roe_wra.js";
 
 export const TACTICAL_OVERLAYS_CONTRACT_VERSION = "1.0.0";
 
-const AO_ZONE = 36;
-const AO_HEMI = "N";
+function overlayFrame() {
+  const f = getActiveAoGridFrame();
+  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  return null;
+}
 
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -76,7 +79,9 @@ function tryPoint(p) {
 /** Точка сетки AO -> { x, y, mgrs, lat, lon } (MGRS с точностью 1 м). */
 export function describeOverlayPoint(x, y, elevationM = 0) {
   try {
-    const d = describePosition({ zone: AO_ZONE, hemisphere: AO_HEMI, eastingM: x, northingM: y }, elevationM);
+    const f = overlayFrame();
+    if (!f) return { x: r2(x), y: r2(y), mgrs: null, lat: null, lon: null };
+    const d = describePosition({ zone: f.zone, hemisphere: f.hemisphere, eastingM: x, northingM: y }, elevationM);
     return { x: r2(x), y: r2(y), mgrs: d.mgrs, lat: d.lat, lon: d.lon };
   } catch {
     // локальные модельные координаты вне сетки MGRS зоны 36: возвращаем только метры
@@ -372,7 +377,7 @@ const ZONE_KIND_TO_LAND_COVER = Object.freeze({
 
 function landCoverFromTerrain(x, y, opts, state) {
   const t = terrainOf(opts, state);
-  const zones = t && Array.isArray(t.zones) ? t.zones : (t ? null : HOSTOMEL_TERRAIN_ZONES);
+  const zones = t && Array.isArray(t.zones) ? t.zones : null;
   if (zones) {
     for (const z of zones) {
       if (!ZONE_KIND_TO_LAND_COVER[z.kind]) continue;

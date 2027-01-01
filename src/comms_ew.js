@@ -8,7 +8,8 @@
 // и в браузере без синхронного XHR и без предзагрузки через browser_node_fs).
 
 import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
-import { toUtm, distanceMeters, describePosition, offsetMeters } from "./mgrs.js";
+import { getActiveAoGridFrame } from "./terrain_dem.js";
+import { toUtm, distanceMeters, describePosition, offsetMeters, latLonToUtm } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
 
 export const COMMS_EW_VERSION = "1.0.0";
@@ -132,17 +133,28 @@ export function resolveUnitRadio(unit, options = {}) {
 // ------------------------------------------------------------------ позиции
 
 /** Приводит позицию (строка MGRS, {mgrs}, {lat,lon}, {easting,northing}, {x,y}, unit) к UTM. */
+function activeGridBase() {
+  const f = getActiveAoGridFrame();
+  const zone = f && Number.isInteger(f.zone) ? f.zone : 1;
+  const hemisphere = f && f.hemisphere === "S" ? "S" : "N";
+  if (f && Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) {
+    const c = latLonToUtm(f.centerLat, f.centerLon, { zone });
+    return { zone, hemisphere, eastingM: c.eastingM, northingM: c.northingM };
+  }
+  return { zone, hemisphere, eastingM: 500000, northingM: 5000000 };
+}
+
 export function toMetricPosition(pos, ref = null) {
   if (pos === null || pos === undefined) throw new TypeError("Позиция не задана");
   if (typeof pos === "string") return toUtm(pos);
   if (typeof pos !== "object") throw new TypeError("Некорректная позиция");
   if (typeof pos.x === "number" && typeof pos.y === "number" && pos.eastingM === undefined && pos.easting === undefined && pos.lat === undefined) {
-    const base = ref ? toMetricPosition(ref) : toUtm("36UUB0000000000");
+    const base = ref ? toMetricPosition(ref) : activeGridBase();
     return { zone: base.zone, hemisphere: base.hemisphere ?? "N", eastingM: pos.x, northingM: pos.y };
   }
   if (typeof pos.easting === "number" && typeof pos.northing === "number" && pos.eastingM === undefined) {
-    if (pos.zone !== undefined) return { zone: pos.zone, hemisphere: pos.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
-    const base = ref ? toMetricPosition(ref) : toUtm("36UUB0000000000");
+    if (pos.zone !== undefined) return { zone: pos.zone, hemisphere: pos.hemisphere ?? (typeof pos.lat === "number" && pos.lat < 0 ? "S" : activeGridBase().hemisphere), eastingM: pos.easting, northingM: pos.northing };
+    const base = ref ? toMetricPosition(ref) : activeGridBase();
     return { zone: base.zone, hemisphere: base.hemisphere ?? "N", eastingM: pos.easting, northingM: pos.northing };
   }
   try {

@@ -6,6 +6,7 @@
 // Чистый детерминированный ES-модуль без DOM, состояние JSON-сериализуемо.
 
 import { toMetricPoint, metricDistance, isPointInZone, distanceToZoneM, describeMetricPoint } from "./victory.js";
+import { utmToLatLon, latLonToUtm } from "./mgrs.js";
 
 export const COA_FSCM_SCHEMA = "frago-mgrs-coa-fscm-v1";
 export const COA_FSCM_VERSION = "1.0.0";
@@ -58,11 +59,20 @@ function r1(v) { return Math.round(v * 10) / 10; }
 // Метрическая сетка
 // ---------------------------------------------------------------------------
 
+function reprojectToRef(p, ref) {
+  const ll = utmToLatLon(p.zone, p.hemisphere, p.e, p.n);
+  const re = latLonToUtm(ll.lat, ll.lon, { zone: ref.zone });
+  let n = re.northingM;
+  if (ref.hemisphere === "N" && re.hemisphere === "S") n -= 10000000;
+  if (ref.hemisphere === "S" && re.hemisphere === "N") n += 10000000;
+  return { e: re.eastingM, n };
+}
+
 function gridOf(pos, ref) {
   const p = toMetricPoint(pos);
   if (p.kind === "utm") {
     if (!ref || (p.zone === ref.zone && p.hemisphere === ref.hemisphere)) return { e: p.e, n: p.n };
-    // пересчёт между зонами через метрическое смещение не нужен: используем расстояние victory.js для редких случаев
+    return reprojectToRef(p, ref);
   }
   return { e: p.e, n: p.n, metric: p.kind === "metric" };
 }
@@ -78,7 +88,7 @@ function toGridList(points, ref) {
   return points.map((p) => {
     const m = toMetricPoint(p);
     if (m.kind === "utm" && ref && (m.zone !== ref.zone || m.hemisphere !== ref.hemisphere)) {
-      // другая зона UTM: приближение через широту/долготу не требуется в пределах одного AO
+      return reprojectToRef(m, ref);
     }
     return { e: m.e, n: m.n };
   });
@@ -86,7 +96,8 @@ function toGridList(points, ref) {
 
 /** Расстояние от точки до отрезка, м. */
 export function pointToSegmentDistanceM(p, a, b) {
-  const P = gridOf(p), A = gridOf(a), B = gridOf(b);
+  const ref = refOf([a, b, p]);
+  const P = gridOf(p, ref), A = gridOf(a, ref), B = gridOf(b, ref);
   const dx = B.e - A.e, dy = B.n - A.n;
   const l2 = dx * dx + dy * dy;
   let t = l2 > 0 ? ((P.e - A.e) * dx + (P.n - A.n) * dy) / l2 : 0;

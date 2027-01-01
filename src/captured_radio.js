@@ -315,8 +315,8 @@ export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTra
     let position = null;
     if (up !== null) {
       const mp = toMetricPosition(up);
-      try { const d = describePosition(mp); position = { mgrs: d.mgrs, eastingM: d.utm.eastingM, northingM: d.utm.northingM }; }
-      catch { position = { mgrs: null, easting: mp.eastingM, northing: mp.northingM }; }
+      try { const d = describePosition(mp); position = { mgrs: d.mgrs, eastingM: d.utm.eastingM, northingM: d.utm.northingM, zone: d.utm.zone, hemisphere: d.utm.hemisphere }; }
+      catch { position = { mgrs: null, easting: mp.eastingM, northing: mp.northingM, zone: mp.zone, hemisphere: mp.hemisphere }; }
     }
     const chatter = options.chatter?.[u.id] ?? ("Перехват радиосети «" + cs.networkId + "»: " + (callsign ? "позывной «" + callsign + "»" : "станция без позывного")
       + (affiliation ? ", " + affiliation : "") + " ведёт переговоры" + (u.currentOrderRu ? " (" + u.currentOrderRu + ")" : "") + ".");
@@ -328,7 +328,7 @@ export function getCapturedRadioIntel(capturedState, enemyUnits = [], contactTra
       unitId: u.id ?? null,
       emitterId: u.id ?? null,
       networkId: cs.networkId,
-      position: position ? (position.mgrs ?? { easting: position.easting, northing: position.northing }) : null,
+      position: position ? (position.mgrs ?? { easting: position.easting, northing: position.northing, zone: position.zone, hemisphere: position.hemisphere }) : null,
       mgrs: position ? position.mgrs : null,
       uncertaintyM: options.uncertaintyM ?? 150,
       vehicleType: u.vehicleType ?? null,

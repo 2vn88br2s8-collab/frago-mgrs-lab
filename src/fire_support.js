@@ -40,7 +40,7 @@ function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 // ---------------------------------------------------------------------------
 
 function utmPoint(u) {
-  return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", e: u.eastingM, n: u.northingM };
+  return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? (typeof u.lat === "number" && u.lat < 0 ? "S" : "N"), e: u.eastingM, n: u.northingM };
 }
 
 /** Привести позицию к внутренней метрической точке (как в src/victory.js). */

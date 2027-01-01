@@ -6,6 +6,7 @@
 // Чистый ES-модуль без DOM. Состояние JSON-сериализуемо. Случайность — только src/rng.js.
 
 import CATALOG from "../data/comms_ew_radar_uav.json" with { type: "json" };
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 import { createRng } from "./rng.js";
 import { describePosition, offsetMeters, distanceMeters, toUtm } from "./mgrs.js";
 import {
@@ -86,12 +87,21 @@ export function getSigintSpec(typeId) {
 
 // ------------------------------------------------------------------ позиции и геометрия
 
+function activeGridZone() {
+  const f = getActiveAoGridFrame();
+  return f && Number.isInteger(f.zone) ? f.zone : undefined;
+}
+function activeGridHemisphere() {
+  const f = getActiveAoGridFrame();
+  return f && f.hemisphere === "S" ? "S" : "N";
+}
+
 export function worldPos(pos) {
   let p = pos;
   if (p && typeof p === "object" && !p.utm && !p.pose && typeof p.mgrs !== "string" && typeof p.lat !== "number"
       && typeof p.eastingM !== "number" && typeof p.easting !== "number" && p.position) p = p.position;
   if (p && typeof p === "object" && typeof p.easting === "number" && p.eastingM === undefined) {
-    p = { zone: p.zone, hemisphere: p.hemisphere ?? "N", eastingM: p.easting, northingM: p.northing };
+    p = { zone: p.zone ?? activeGridZone(), hemisphere: p.hemisphere ?? activeGridHemisphere(), eastingM: p.easting, northingM: p.northing };
   }
   const d = describePosition(p);
   return { lat: d.lat, lon: d.lon, utm: { ...d.utm }, mgrs: d.mgrs };
@@ -125,7 +135,7 @@ function zoneCenter(zone) {
   const e = vs.reduce((s, v) => s + v.e, 0) / vs.length;
   const n = vs.reduce((s, v) => s + v.n, 0) / vs.length;
   const ref = toUtm(zone.vertices[0].utm ?? zone.vertices[0]);
-  return worldPos({ zone: ref.zone, hemisphere: ref.hemisphere ?? "N", eastingM: e, northingM: n });
+  return worldPos({ zone: ref.zone, hemisphere: ref.hemisphere ?? activeGridHemisphere(), eastingM: e, northingM: n });
 }
 
 function zoneExtentM(zone) {
@@ -261,7 +271,9 @@ export function registerIstarZone(state, spec) {
 export function addUav(state, spec = {}) {
   const cat = getTacticalUavSpec(spec.typeId);
   const side = normalizeSide(spec.side ?? (cat.side !== "both" ? cat.side : "zsu"));
-  const base = worldPos(spec.base ?? spec.baseMgrs ?? spec.position ?? "36UUB0129709498");
+  const baseRaw = spec.base ?? spec.baseMgrs ?? spec.position;
+  if (baseRaw === undefined || baseRaw === null) throw new TypeError("addUav: не задана площадка запуска (base / baseMgrs / position)");
+  const base = worldPos(baseRaw);
   const prof = AIRFRAME_PROFILES[cat.airframe] ?? AIRFRAME_PROFILES.fixed_wing;
   const uav = {
     id: spec.id ? String(spec.id) : nextId(state, "uav"),

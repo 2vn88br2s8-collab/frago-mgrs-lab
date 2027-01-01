@@ -14,11 +14,24 @@ import {
   utmToMgrs,
   latitudeBand,
 } from "./mgrs.js";
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 
 export const CONCENTRATED_FIRE_SCHEMA = "frago-mgrs-concentrated-fire-v1";
 export const CONCENTRATED_FIRE_VERSION = "1.0.0";
 export const DEFAULT_TURN_DURATION_SEC = 300;
-const DEFAULT_FRAME = Object.freeze({ kind: "utm", zone: 37, hemisphere: "N" });
+function localMetricAnchorNorthing(f) {
+  const af = getActiveAoGridFrame();
+  if (af && af.zone === f.zone && Number.isFinite(af.centerLat) && Number.isFinite(af.centerLon)) {
+    return latLonToUtm(af.centerLat, af.centerLon, { zone: f.zone }).northingM;
+  }
+  return 5000000;
+}
+
+function defaultFrame() {
+  const f = getActiveAoGridFrame();
+  if (f && Number.isInteger(f.zone)) return { kind: "utm", zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  return { kind: "utm", zone: 1, hemisphere: "N" };
+}
 
 function clone(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
@@ -296,7 +309,7 @@ function detectGeoFrame(input) {
 }
 
 function projectToFrame(eastingM, northingM, frame) {
-  const f = frame || DEFAULT_FRAME;
+  const f = frame || defaultFrame();
   const ll = utmToLatLon(f.zone, f.hemisphere, eastingM, northingM);
   const band = latitudeBand(ll.lat);
   const mgrs = utmToMgrs({ zone: f.zone, hemisphere: f.hemisphere, band, eastingM, northingM }, 1);
@@ -321,7 +334,7 @@ export function normalizeCoordinate(point, frame = null) {
   if (point === null || point === undefined) {
     throw new TypeError("normalizeCoordinate: ожидается координата (MGRS, lat/lon или UTM/x,y)");
   }
-  const f = frame || detectGeoFrame(point) || DEFAULT_FRAME;
+  const f = frame || detectGeoFrame(point) || defaultFrame();
 
   // Уже нормализованная локальная метрическая точка
   if (point && typeof point === "object" && point.localMetric === true && isNum(point.x) && isNum(point.y)) {
@@ -377,7 +390,7 @@ export function normalizeCoordinate(point, frame = null) {
       }
       // Локальная метрическая сетка (например, x: 1000, y: 2000) — сохраняем точные метры и вычисляем геопривязку относительно опорной точки (500000E, 5350000N в зоне f)
       const anchorE = 500000;
-      const anchorN = 5350000;
+      const anchorN = localMetricAnchorNorthing(f);
       const ll = utmToLatLon(f.zone, f.hemisphere, anchorE + e, anchorN + n);
       const band = latitudeBand(ll.lat);
       const mgrs = utmToMgrs(
@@ -433,7 +446,7 @@ export function computePolygonCentroid(vertices, frame = null) {
     throw new RangeError("computePolygonCentroid: пустой список вершин");
   }
   const pts = vertices.map(vertexXY);
-  const f = frame || (vertices[0] && vertices[0].zone ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || "N" } : DEFAULT_FRAME);
+  const f = frame || (vertices[0] && vertices[0].zone ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || defaultFrame().hemisphere } : defaultFrame());
   const isLocal = Boolean(vertices[0] && vertices[0].localMetric);
 
   let signedArea2 = 0;
@@ -510,7 +523,7 @@ export function isPointInPolygon(point, vertices, opts = {}) {
   const frame =
     opts.frame ||
     (vertices[0] && vertices[0].zone
-      ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || "N" }
+      ? { kind: "utm", zone: vertices[0].zone, hemisphere: vertices[0].hemisphere || defaultFrame().hemisphere }
       : null);
 
   let p;
@@ -557,7 +570,7 @@ function normalizePolygon(rawVertices, frame = null) {
       }
     }
   }
-  const f = resolvedFrame || DEFAULT_FRAME;
+  const f = resolvedFrame || defaultFrame();
   const list = rawVertices.map((v) => normalizeCoordinate(v, f));
 
   // Убираем дублирующую замыкающую вершину (если последняя совпадает с первой)

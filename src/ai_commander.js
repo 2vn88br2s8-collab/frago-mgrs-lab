@@ -35,8 +35,6 @@ import {
   VEHICLE_ARMAMENT,
 } from "./squad_combat.js";
 import {
-  buildDoctrineBattleConfig,
-  applyHostomelAoProfile,
   isPointInZone,
   distanceToZoneM,
   normalizeZone,
@@ -65,7 +63,6 @@ export const AI_DOCTRINE = Object.freeze({
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const r1 = (v) => Math.round(v * 10) / 10;
 const r2 = (v) => Math.round(v * 100) / 100;
-const HOSTOMEL_PROFILE = "hostomel_5km";
 
 function deepClone(v) {
   if (v === null || typeof v !== "object") return v;
@@ -573,14 +570,12 @@ function collectObjectives(state, options) {
   // Публичная геометрия сценария: если цели не заданы явно, берём ключевую местность
   // профиля Гостомеля (или цели доктрины по умолчанию) из src/victory.js.
   const poligon = state?.mode === "poligon" || Boolean(state?.sideTasks) || Boolean(state?.sandboxSetup);
+  // Цели берутся только из состояния боя / сценария / доктрины; местность по умолчанию не подставляется.
   if (!cands.length && !poligon && options?.useDefaultObjectives !== false) {
-    try {
-      const cfg = state?.doctrine && typeof state.doctrine === "object" && Array.isArray(state.doctrine.objectiveZones)
-        ? state.doctrine
-        : applyHostomelAoProfile(buildDoctrineBattleConfig({ aoProfile: HOSTOMEL_PROFILE }));
-      if (Array.isArray(cfg.keyTerrainZones) && cfg.keyTerrainZones.length) add(cfg.keyTerrainZones);
-      else add(cfg.objectiveZones);
-    } catch { /* без целей */ }
+    const cfg = state?.doctrine && typeof state.doctrine === "object" && Array.isArray(state.doctrine.objectiveZones)
+      ? state.doctrine
+      : null;
+    if (cfg) add(cfg.objectiveZones);
   }
   const seen = new Set();
   const out = [];

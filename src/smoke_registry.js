@@ -4,6 +4,7 @@
 // Без сторонних зависимостей, 100% офлайн и детерминированно.
 
 import { latLonToUtm, mgrsToUtm, utmToLatLon, utmToMgrs, latitudeBand } from "./mgrs.js";
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 
 function isNum(v) {
   return typeof v === "number" && Number.isFinite(v);
@@ -25,7 +26,15 @@ function r3(v) {
   return Math.round(v * 1000) / 1000;
 }
 
-function normalizeCenter(raw, fallbackZone = 36) {
+function frameZoneOf(frame) {
+  if (frame && Number.isInteger(frame.zone)) return { zone: frame.zone, hemisphere: frame.hemisphere === "S" ? "S" : null };
+  const f = getActiveAoGridFrame();
+  if (f && Number.isInteger(f.zone)) return { zone: f.zone, hemisphere: f.hemisphere === "S" ? "S" : "N" };
+  return { zone: null, hemisphere: null };
+}
+
+function normalizeCenter(raw, fallback = null) {
+  const fb = fallback && typeof fallback === "object" ? fallback : { zone: Number.isInteger(fallback) ? fallback : null, hemisphere: null };
   if (!raw) return { easting: 0, northing: 0 };
   if (typeof raw === "string") {
     try {
@@ -35,6 +44,7 @@ function normalizeCenter(raw, fallbackZone = 36) {
         northing: r2(u.northingM),
         mgrs: raw,
         zone: u.zone,
+        hemisphere: u.hemisphere,
       };
     } catch {
       return { easting: 0, northing: 0, mgrs: raw };
@@ -67,10 +77,13 @@ function normalizeCenter(raw, fallbackZone = 36) {
     if (isNum(raw.lon)) out.lon = raw.lon;
     if (typeof raw.mgrs === "string") out.mgrs = raw.mgrs;
     if (raw.zone !== undefined) out.zone = raw.zone;
-    else if (fallbackZone !== null && n >= 100000) out.zone = fallbackZone;
+    else if (Number.isInteger(fb.zone) && n >= 100000) out.zone = fb.zone;
+    if (raw.hemisphere === "S" || raw.hemisphere === "N") out.hemisphere = raw.hemisphere;
+    else if (isNum(raw.lat)) out.hemisphere = raw.lat < 0 ? "S" : "N";
+    else if (fb.hemisphere) out.hemisphere = fb.hemisphere;
     if (!out.mgrs && out.zone !== undefined && n >= 100000 && e >= 100000 && e <= 900000) {
       try {
-        const hemi = raw.hemisphere ?? "N";
+        const hemi = out.hemisphere ?? "N";
         const ll = utmToLatLon(out.zone, hemi, e, n);
         out.lat = out.lat ?? ll.lat;
         out.lon = out.lon ?? ll.lon;
@@ -97,7 +110,7 @@ function normalizeCenter(raw, fallbackZone = 36) {
     }
   }
   if (isNum(raw.lat) && isNum(raw.lon)) {
-    const u = latLonToUtm(raw.lat, raw.lon, { zone: raw.zone ?? fallbackZone });
+    const u = latLonToUtm(raw.lat, raw.lon, Number.isInteger(raw.zone) ? { zone: raw.zone } : {});
     return {
       easting: r2(u.eastingM),
       northing: r2(u.northingM),
@@ -126,7 +139,7 @@ function normalizeSmokeScreen(s, idx = 0) {
   if (!(rawRemaining > 0) || !(density >= 0.05)) return null;
 
   const rawCenter = s.center ?? s.position ?? (s.centerMgrs ? { mgrs: s.centerMgrs } : (s.mgrs ? { mgrs: s.mgrs } : null));
-  const center = normalizeCenter(rawCenter);
+  const center = normalizeCenter(rawCenter, frameZoneOf(null));
   const radiusM = r1(Math.max(1, isNum(s.radiusM) ? s.radiusM : 35));
   const initialDensity = r3(clamp(isNum(s.initialDensity) ? s.initialDensity : density, 0, 1));
   const normDensity = r3(clamp(density, 0, 1));
@@ -200,8 +213,7 @@ export function spawnLocalSmokeScreen(fireSupportState, opts = {}) {
   if (!Array.isArray(fs.smokeScreens)) fs.smokeScreens = [];
   if (!isNum(fs.nextId)) fs.nextId = fs.smokeScreens.length + 1;
 
-  const zone = fs.frame?.zone ?? opts.zone ?? 36;
-  const center = normalizeCenter(opts.center ?? opts.position, zone);
+  const center = normalizeCenter(opts.center ?? opts.position, frameZoneOf(fs.frame ?? (Number.isInteger(opts.zone) ? { zone: opts.zone, hemisphere: opts.hemisphere } : null)));
   const radiusM = r1(Math.max(1, isNum(opts.radiusM) ? opts.radiusM : 35));
   const density = r3(clamp(isNum(opts.density) ? opts.density : 0.85, 0.05, 1));
   const remainingTurns = Math.max(1, Math.floor(isNum(opts.durationTurns) ? opts.durationTurns : (isNum(opts.remainingTurns) ? opts.remainingTurns : 2)));
