@@ -7,6 +7,7 @@
 
 import { readFileSync } from "node:fs";
 import { withHemisphere, resolveHemisphere, describePosition, toUtm, utmToLatLon, latLonToUtm } from "./mgrs.js";
+
 import { computeMaxSpeedMps, createPhysicalEntity } from "./physics_model.js";
 import { effectiveVehicleMass } from "./physical_los.js";
 import { reliefGridSampler } from "./pathfinding_relief_grid.js";
@@ -683,7 +684,7 @@ function buildCoverAreaIndex(coverAreas, zone, hemisphere) {
   }
   const spanX = Math.max(1, allMaxX - allMinX);
   const spanY = Math.max(1, allMaxY - allMinY);
-  let gridM = Math.max(16, Math.ceil(Math.max(spanX, spanY) / 256));
+  let gridM = Math.max(10, Math.ceil(Math.max(spanX, spanY) / 512));
   let gridW = Math.floor(spanX / gridM) + 2;
   let gridH = Math.floor(spanY / gridM) + 2;
   while (gridW * gridH > 65536) {
@@ -871,6 +872,7 @@ export function findPath(req = {}) {
 }
 
 function findPathUnchecked(req) {
+
   // Честное планирование по времени и дорожному графу:
   // активируется при явном routeMode/fastestRoute либо когда заданы дороги/болота без мелких препятствий заборов/ЖД.
   const hasExplicitMode = req.routeMode !== undefined || req.fastestRoute === true;
@@ -897,7 +899,8 @@ function findPathUnchecked(req) {
   const Gt = toLocal(req.goal);
   const surface = surfaceReq;
 
-  const buildings = (req.buildings ?? []).map((b, i) => {
+  const landCoverRasterEarly = req.landCoverRaster ?? req.env?.landCoverRaster ?? null;
+  const buildings = (landCoverRasterEarly ? [] : (req.buildings ?? [])).map((b, i) => {
     const poly = asPolygon(b, toLocal);
     return { id: b.id ?? "building_" + i, poly, ...computeBounds(poly) };
   });
@@ -979,8 +982,12 @@ function findPathUnchecked(req) {
     const poly = corridorPoly({ widthM: 10, ...c });
     return { id: c.id ?? "level_crossing_" + i, type: "level_crossing", poly, ...computeBounds(poly) };
   });
-  const coverIdx = Array.isArray(req.coverAreas) && req.coverAreas.length > 0
-    ? getCoverAreaIndex(req.coverAreas, origin.zone, origin.hemisphere)
+  const landCoverRaster = req.landCoverRaster ?? req.env?.landCoverRaster ?? null;
+  const coverAreasSrc = Array.isArray(req.coverAreas) && landCoverRaster
+    ? req.coverAreas.filter((a) => a && (a.cover === "brush" || a.kind === "brush"))
+    : req.coverAreas;
+  const coverIdx = Array.isArray(coverAreasSrc) && coverAreasSrc.length > 0
+    ? getCoverAreaIndex(coverAreasSrc, origin.zone, origin.hemisphere)
     : null;
   const coverAreas = coverIdx ? coverIdx.polys : EMPTY_ARR;
   const coverLines = (req.coverLines ?? []).map((c, i) => {
@@ -996,7 +1003,7 @@ function findPathUnchecked(req) {
   const hasRivers = rivers.length > 0;
   const hasCrossings = crossings.length > 0;
   const hasRailways = railways.length > 0;
-  const hasCover = coverAreas.length > 0 || coverLines.length > 0 || hasBuildings;
+  const hasCover = coverAreas.length > 0 || coverLines.length > 0 || hasBuildings || Boolean(landCoverRaster);
 
   const elevationAt = typeof req.elevationAt === "function" ? req.elevationAt : null;
   const oe = origin.eastingM;
@@ -1238,6 +1245,16 @@ function findPathUnchecked(req) {
   const probePt = { x: 0, y: 0 };
   const _segRes = { ok: true, len: 0, time: 0, exposed: 0, extraTime: 0, fences: EMPTY_ARR, railways: EMPTY_ARR, crossings: EMPTY_ARR, level: EMPTY_ARR, roadA: null, roadB: null, roadCost: undefined };
 
+  function landCoverLatLonOf(p) {
+    let ll = p._lcLl;
+    if (ll) return ll;
+    const e = oe + p.x;
+    const n = on + p.y;
+    ll = utmToLatLon(origin.zone, origin.hemisphere, e, n);
+    Object.defineProperty(p, "_lcLl", { value: ll, enumerable: false, configurable: true });
+    return ll;
+  }
+
   function evalSegment(a, b, needMetrics = false, preLen = -1) {
     const dx = b.x - a.x; const dy = b.y - a.y;
     const len = preLen >= 0 ? preLen : Math.hypot(dx, dy);
@@ -1282,13 +1299,20 @@ function findPathUnchecked(req) {
       const hitAreas = coverIdx !== null && coverIdx.gridW > 0
         && !(oe + sMaxX < coverIdx.allMinX - EPS || oe + sMinX > coverIdx.allMaxX + EPS || on + sMaxY < coverIdx.allMinY - EPS || on + sMinY > coverIdx.allMaxY + EPS);
       checkCover = hitLinesOrBld || hitAreas;
-      coverOnlyRaster = hitAreas && !hitLinesOrBld && !checkWater;
+      coverOnlyRaster = hitAreas && !hitLinesOrBld && !checkWater && !landCoverRaster;
     }
 
     let exposed = 0;
     let touchedWater = false;
     let n = 0;
-    if (coverOnlyRaster) {
+    if (needCover && landCoverRaster && !checkWater && !coverOnlyRaster) {
+      const llA = landCoverLatLonOf(a);
+      const llB = landCoverLatLonOf(b);
+      const covF = typeof landCoverRaster.coverFractionAlong === "function"
+        ? landCoverRaster.coverFractionAlong(llA, llB)
+        : Math.min(1, (() => { const seg = landCoverRaster.sampleSegment(llA, llB); return seg.forestFraction + seg.builtupFraction; })());
+      exposed = Math.max(0, (1 - covF) * len);
+    } else if (coverOnlyRaster) {
       const uax = oe + a.x, uay = on + a.y;
       const ubx = oe + b.x, uby = on + b.y;
       const { originX, originY, gridM, invGridM, gridW, gridH, state, buckets, polys } = coverIdx;
@@ -1730,10 +1754,26 @@ function findPathUnchecked(req) {
     return cost;
   };
 
+  let rasterCoverIrrelevant = false;
+  if (preferCover && landCoverRaster && typeof landCoverRaster.hasCoverInEllipse === "function" && !elevationAt) {
+    const llS = utmToLatLon(origin.zone, origin.hemisphere, oe + S.x, on + S.y);
+    const llG = utmToLatLon(origin.zone, origin.hemisphere, oe + Gt.x, on + Gt.y);
+    const directCover = typeof landCoverRaster.coverFractionAlong === "function"
+      ? landCoverRaster.coverFractionAlong(llS, llG)
+      : 1;
+    if (directCover === 0) {
+      const weight = Number.isFinite(exposureWeight) && exposureWeight > 0 ? exposureWeight : 0;
+      rasterCoverIrrelevant = !landCoverRaster.hasCoverInEllipse(llS, llG, 1 + weight);
+    } else if (directCover >= 1 - 1e-12) {
+      // Полностью укрытая прямая не дороже любого более длинного пути: время растёт с длиной, штраф за открытость неотрицателен.
+      rasterCoverIrrelevant = true;
+    }
+  }
+
   let pts = null;
   // Прямой маршрут без DEM: используем его, только если доказана связность исходного графа.
   // Исходное спрямление первым делом проверяет прямую старт->цель.
-  if (!preferRoads && !avoidRoads && !elevationAt && Number.isFinite(baseSpeed) && baseSpeed > 0 && (!preferCover || !hasCover)
+  if (!preferRoads && !avoidRoads && !elevationAt && Number.isFinite(baseSpeed) && baseSpeed > 0 && (!preferCover || !hasCover || rasterCoverIrrelevant)
       && Number.isFinite(cell) && cell > 0) {
     const radius = req.neighborRadiusM ?? cell * 2.9;
     const D = dist(S, Gt);

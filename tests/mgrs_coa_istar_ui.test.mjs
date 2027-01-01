@@ -257,7 +257,8 @@ test("cache-busting ?v=20270101-r17 на всех 5 ресурсах index.html"
   for (const a of ["ui/tactical_tablet.css", "ui/menu.css", "ui/radial_menu.css", "./ui/mgrs_app.js", "ui/mgrs_coa_istar_ui.css"]) {
     // release bump r18
     // requirement change 2027-01-01: r19 dark basemap per user
-    assert.ok(html.includes('"' + a + '?v=20270101-r19"'), "нет cache-busting для " + a);
+    // requirement change 2027-01-01: r20 cache bump for 10 m terrain per user
+    assert.ok(html.includes('"' + a + '?v=20270101-r20"'), "нет cache-busting для " + a);
   }
 });
 

@@ -610,11 +610,33 @@ function wrapSoilAt(state, soilAt) {
 function applyBattleAreaFields(state, env, battle) {
   if (typeof battle.soilAt === "function") env.soilAt = wrapSoilAt(state, battle.soilAt);
   if (typeof battle.surfaceAt === "function") env.surfaceAt = battle.surfaceAt;
-  if (Array.isArray(battle.forests) && battle.forests.length) env.forests = battle.forests;
-  if (Array.isArray(battle.coverAreas) && battle.coverAreas.length && !env.coverAreas) env.coverAreas = battle.coverAreas;
-  // env.buildings намеренно не копируется: застройка остаётся стоимостью, не препятствием.
-  if (Array.isArray(battle.buildings) && battle.buildings.length) {
-    env.builtUpAreas = battle.buildings;
+  if (battle.landCoverRaster && !env.landCoverRaster) env.landCoverRaster = battle.landCoverRaster;
+  const raster = env.landCoverRaster ?? battle.landCoverRaster;
+  if (!raster) {
+    if (Array.isArray(battle.forests) && battle.forests.length) env.forests = battle.forests;
+    if (Array.isArray(battle.coverAreas) && battle.coverAreas.length && !env.coverAreas) env.coverAreas = battle.coverAreas;
+    // env.buildings намеренно не копируется: застройка остаётся стоимостью, не препятствием.
+    if (Array.isArray(battle.buildings) && battle.buildings.length) {
+      env.builtUpAreas = battle.buildings;
+    }
+  } else if (Array.isArray(battle.coverAreas) && battle.coverAreas.length && !env.coverAreas) {
+    const brush = battle.coverAreas.filter((a) => a && (a.cover === "brush" || a.kind === "brush"));
+    if (brush.length) env.coverAreas = brush;
+  }
+}
+
+function applyLocalLandCoverFields(state, env) {
+  const local = getTerrainEnv(state);
+  if (!local || !local.landCoverRaster) return;
+  if (!env.landCoverRaster) env.landCoverRaster = local.landCoverRaster;
+  if (Array.isArray(env.forests)) env.forests = [];
+  if (Array.isArray(env.coverAreas)) {
+    env.coverAreas = env.coverAreas.filter((a) => a && (a.cover === "brush" || a.kind === "brush"));
+  }
+  if (Array.isArray(env.buildings) && env.landCoverRaster) {
+    // Застройка из полигонов сцены уже в растре локального набора либо не является стоимостью движения отдельно от растра.
+    env.builtUpAreas = env.buildings;
+    env.buildings = [];
   }
 }
 
@@ -634,6 +656,8 @@ function maneuverEnv(state, extra = {}) {
     const battle = battleTerrainEnvFor(state);
     if (battle && Array.isArray(battle.roadSegments) && battle.roadSegments.length) env.roadSegments = battle.roadSegments;
     if (battle) applyBattleAreaFields(state, env, battle);
+  } else {
+    applyLocalLandCoverFields(state, env);
   }
   return { ...env, ...extra };
 }
@@ -5690,7 +5714,8 @@ function phaseMovement(state, sink, terrainEnv, options = {}) {
 
 function losBetween(state, a, b) {
   try {
-    const ctx = { obstacles: state.scene?.obstacles, losObstacles: state.scene?.losObstacles, scene: state.scene };
+    const terrainEnv = getTerrainEnv(state);
+    const ctx = { obstacles: state.scene?.obstacles, losObstacles: state.scene?.losObstacles, scene: state.scene, landCoverRaster: terrainEnv?.landCoverRaster ?? null };
     const r = checkShooterLos(a.position, b.position, null, b, ctx);
     return Boolean(r.hasLOS);
   } catch {

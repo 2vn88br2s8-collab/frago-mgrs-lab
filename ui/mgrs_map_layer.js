@@ -592,8 +592,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
     engineering: true,
     battleRoads: true,
     supplyRoutes: false,
-    battleForests: true,
-    battleBuiltUp: true,
+    battleForests: false,
+    battleBuiltUp: false,
+    devBattleAreas: false,
     ...(opts.layerFlags || {}),
   };
 
@@ -3826,7 +3827,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   /** Леса и застройка района боя: зоны { kind, polygon: [{ lat, lon }] }. */
   function drawBattleAreasLayer() {
-    if (!battleAreasOverlay) return;
+    // Игроку заливки/квадраты зон лесов, застройки и болот не рисуются (только подложка карты);
+    // отрисовка возможна лишь при явном dev-флаге devBattleAreas.
+    if (!layerFlags.devBattleAreas || !battleAreasOverlay) return;
     const zones = Array.isArray(battleAreasOverlay.zones) ? battleAreasOverlay.zones : [];
     if (!zones.length) return;
     const trace = (poly) => {

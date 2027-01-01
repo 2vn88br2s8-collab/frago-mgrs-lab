@@ -19,8 +19,12 @@ export const LANDCOVER_PROVIDER_VERSION = "ghlc10m-2020-v1";
 export const SOIL_PROVIDER_ID = "soil_raster_250m";
 export const SOIL_PROVIDER_VERSION = "wrb-v2";
 export const AREAS_SIMPLIFY_M = 15;
+export const LANDCOVER_RESOLUTION_M = 10;
+export const LANDCOVER_MAX_TILE_DIM = 1600;
 export const DEFAULT_AREAS_BYTE_CAP = 4 * 1024 * 1024;
-export const DEFAULT_LANDCOVER_BYTE_CAP = 2 * 1024 * 1024;
+/** Минимальный лимит вырезки 10 м покрова; для больших районов лимит растёт с числом ячеек. */
+export const DEFAULT_LANDCOVER_BYTE_CAP = 6 * 1024 * 1024;
+export const MAX_DEFAULT_LANDCOVER_BYTE_CAP = 32 * 1024 * 1024;
 export const DEFAULT_SOIL_BYTE_CAP = 2 * 1024 * 1024;
 
 const LANDCOVER_COG = "https://ceph.opengeohub.org/arco/lclu/ghlc_lcvmcdt_c_10m_sg_20200101_20201231_go01_epsg4326_v1.2.0_srl04.tif";
@@ -220,12 +224,13 @@ export async function decodeClassTiff(input) {
 
 // ------------------------------------------------------------------ вырезки растров
 
+// Декодер читает только первый канал (классы); избыточная маска удваивает размер распакованного TIFF.
 export function buildLandCoverCropUrl(request) {
   const b = request.bbox;
   const cols = Math.max(1, Math.round(request.cols));
   const rows = Math.max(1, Math.round(request.rows));
   return LANDCOVER_CROP_ENDPOINT + "/" + fmt6(b.lonMin) + "," + fmt6(b.latMin) + "," + fmt6(b.lonMax) + "," + fmt6(b.latMax)
-    + "/" + cols + "x" + rows + ".tif?url=" + encodeURIComponent(LANDCOVER_COG);
+    + "/" + cols + "x" + rows + ".tif?url=" + encodeURIComponent(LANDCOVER_COG) + "&return_mask=false";
 }
 
 export function buildSoilCropUrl(request) {
@@ -237,15 +242,503 @@ export function buildSoilCropUrl(request) {
     + "&FORMAT=image/tiff&SCALESIZE=Long(" + cols + "),Lat(" + rows + ")";
 }
 
+/** Размеры растра земного покрова по bbox и шагу resolutionM (по умолчанию 10 м). */
+export function computeLandCoverGridDims(bbox, resolutionM = LANDCOVER_RESOLUTION_M) {
+  const res = Number(resolutionM) > 0 ? Number(resolutionM) : LANDCOVER_RESOLUTION_M;
+  const lat0 = (bbox.latMin + bbox.latMax) / 2;
+  const mLat = 111132.92 - 559.82 * Math.cos(2 * lat0 * Math.PI / 180);
+  const mLon = Math.max(1000, 111412.84 * Math.cos(lat0 * Math.PI / 180) - 93.5 * Math.cos(3 * lat0 * Math.PI / 180));
+  const spanLatM = Math.max(1, (bbox.latMax - bbox.latMin) * mLat);
+  const spanLonM = Math.max(1, (bbox.lonMax - bbox.lonMin) * mLon);
+  const cols = Math.max(1, Math.round(spanLonM / res));
+  const rows = Math.max(1, Math.round(spanLatM / res));
+  return { cols, rows, resolutionM: res, cellWidthM: spanLonM / cols, cellHeightM: spanLatM / rows, mLat, mLon };
+}
+
+/** Классификация кода растра в строковый тип покрова. */
+export function landCoverKindOfClass(code) {
+  if (isBuiltupClass(code)) return "building";
+  if (isWetlandClass(code)) return "wetland";
+  if (isForestClass(code)) return "forest";
+  if (isWaterClass(code)) return "water";
+  return "open";
+}
+
+/**
+ * Компактный Uint8-растр земного покрова (строка 0 — юг latMin, столбец 0 — запад lonMin).
+ * Даёт O(1) запросы classAt/isForestAt/isWetlandAt/isBuiltupAt, точный DDA по отрезку для LOS
+ * и агрегацию долей классов по крупным ячейкам cellClassShares.
+ */
+export function createLandCoverRaster({ bbox, cols, rows, values, resolutionM = LANDCOVER_RESOLUTION_M, source = "landcover_raster" }) {
+  if (!bbox || !(cols > 0) || !(rows > 0)) {
+    throw new RangeError("Некорректные параметры растра земного покрова");
+  }
+  const cCount = Math.round(cols);
+  const rCount = Math.round(rows);
+  const data = values instanceof Uint8Array ? values : Uint8Array.from(values, (v) => (Number(v) & 255));
+  if (data.length !== cCount * rCount) {
+    throw new RangeError("Размер буфера растра земного покрова не совпадает с cols*rows");
+  }
+  const latMin = bbox.latMin;
+  const latMax = bbox.latMax;
+  const lonMin = bbox.lonMin;
+  const lonMax = bbox.lonMax;
+  const spanLat = Math.max(1e-12, latMax - latMin);
+  const spanLon = Math.max(1e-12, lonMax - lonMin);
+  const invSpanLat = 1 / spanLat;
+  const invSpanLon = 1 / spanLon;
+  const lat0 = (latMin + latMax) * 0.5;
+  const mLat = 111132.92 - 559.82 * Math.cos(2 * lat0 * Math.PI / 180);
+  const mLon = Math.max(1000, 111412.84 * Math.cos(lat0 * Math.PI / 180) - 93.5 * Math.cos(3 * lat0 * Math.PI / 180));
+  const cellWidthM = (spanLon * mLon) / cCount;
+  const cellHeightM = (spanLat * mLat) / rCount;
+
+  const resolveLL = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") return { lat: a, lon: b };
+    return pointToLatLon(a);
+  };
+
+  const classAtLL = (lat, lon) => {
+    if (lat < latMin || lat > latMax || lon < lonMin || lon > lonMax) return 0;
+    let c = Math.floor((lon - lonMin) * invSpanLon * cCount);
+    let r = Math.floor((lat - latMin) * invSpanLat * rCount);
+    if (c < 0) c = 0; else if (c >= cCount) c = cCount - 1;
+    if (r < 0) r = 0; else if (r >= rCount) r = rCount - 1;
+    return data[r * cCount + c];
+  };
+
+  const classAt = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") return classAtLL(a, b);
+    const p = resolveLL(a, b);
+    return p ? classAtLL(p.lat, p.lon) : 0;
+  };
+  const isForestAt = (a, b) => isForestClass(classAt(a, b));
+  const isWetlandAt = (a, b) => isWetlandClass(classAt(a, b));
+  const isBuiltupAt = (a, b) => isBuiltupClass(classAt(a, b));
+  const isWaterAt = (a, b) => isWaterClass(classAt(a, b));
+  const landCoverAt = (a, b) => landCoverKindOfClass(classAt(a, b));
+
+
+  const COARSE_FACTOR = 8;
+  let coarseOcc = null;
+  let coarseCols = 0;
+  let coarseRows = 0;
+  function ensureCoarseOccupancy() {
+    if (coarseOcc) return;
+    coarseCols = Math.ceil(cCount / COARSE_FACTOR);
+    coarseRows = Math.ceil(rCount / COARSE_FACTOR);
+    coarseOcc = new Uint8Array(coarseCols * coarseRows);
+    for (let r = 0; r < rCount; r++) {
+      const cr = (r / COARSE_FACTOR) | 0;
+      const rowOff = r * cCount;
+      const cRow = cr * coarseCols;
+      for (let c = 0; c < cCount; c++) {
+        const code = data[rowOff + c];
+        if (code === 0 || code === 255) continue;
+        if (landCoverKindOfClass(code) === "open") continue;
+        coarseOcc[cRow + ((c / COARSE_FACTOR) | 0)] = 1;
+      }
+    }
+  }
+  function coarseSegmentIsOpen(p0, p1) {
+    ensureCoarseOccupancy();
+    const lonA = p0.lon < p1.lon ? p0.lon : p1.lon;
+    const lonB = p0.lon > p1.lon ? p0.lon : p1.lon;
+    const latA = p0.lat < p1.lat ? p0.lat : p1.lat;
+    const latB = p0.lat > p1.lat ? p0.lat : p1.lat;
+    if (lonB < lonMin || lonA > lonMax || latB < latMin || latA > latMax) return true;
+    let c0 = Math.floor((lonA - lonMin) * invSpanLon * coarseCols);
+    let c1 = Math.floor((lonB - lonMin) * invSpanLon * coarseCols);
+    let r0 = Math.floor((latA - latMin) * invSpanLat * coarseRows);
+    let r1 = Math.floor((latB - latMin) * invSpanLat * coarseRows);
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 >= coarseCols) c1 = coarseCols - 1;
+    if (r1 >= coarseRows) r1 = coarseRows - 1;
+    if (c1 < c0 || r1 < r0) return true;
+    for (let r = r0; r <= r1; r++) {
+      const off = r * coarseCols;
+      for (let c = c0; c <= c1; c++) {
+        if (coarseOcc[off + c]) return false;
+      }
+    }
+    return true;
+  }
+
+  /** Точный проход отрезка (a → b) по 10 м ячейкам (2D DDA): доли классов, первое попадание и интервалы для LOS. */
+  const sampleSegment = (a, b, opts = {}) => {
+    const p0 = resolveLL(a);
+    const p1 = resolveLL(b);
+    const wantIntervals = opts.intervals === true;
+    const emptyResult = () => ({
+      lengthM: 0,
+      forestFraction: 0, builtupFraction: 0, wetlandFraction: 0, waterFraction: 0, openFraction: 1,
+      forestLengthM: 0, builtupLengthM: 0, wetlandLengthM: 0, waterLengthM: 0,
+      firstHit: null, firstForestHit: null, firstBuiltupHit: null,
+      segments: wantIntervals ? [] : null,
+    });
+    if (!p0 || !p1) return emptyResult();
+    if (!wantIntervals && coarseSegmentIsOpen(p0, p1)) {
+      const lengthM0 = Math.hypot((p1.lat - p0.lat) * mLat, (p1.lon - p0.lon) * mLon);
+      return {
+        lengthM: lengthM0,
+        forestFraction: 0, builtupFraction: 0, wetlandFraction: 0, waterFraction: 0, openFraction: 1,
+        forestLengthM: 0, builtupLengthM: 0, wetlandLengthM: 0, waterLengthM: 0,
+        firstHit: null, firstForestHit: null, firstBuiltupHit: null,
+        segments: null,
+      };
+    }
+    const dLat = p1.lat - p0.lat;
+    const dLon = p1.lon - p0.lon;
+    const lengthM = Math.hypot(dLat * mLat, dLon * mLon);
+    if (!(lengthM > 1e-9)) {
+      const code = classAtLL(p0.lat, p0.lon);
+      const kind = landCoverKindOfClass(code);
+      const hit = kind !== "open" ? { classCode: code, kind, t: 0, distanceM: 0, lat: p0.lat, lon: p0.lon } : null;
+      return {
+        lengthM: 0,
+        forestFraction: kind === "forest" ? 1 : 0,
+        builtupFraction: kind === "building" ? 1 : 0,
+        wetlandFraction: kind === "wetland" ? 1 : 0,
+        waterFraction: kind === "water" ? 1 : 0,
+        openFraction: kind === "open" ? 1 : 0,
+        forestLengthM: 0, builtupLengthM: 0, wetlandLengthM: 0, waterLengthM: 0,
+        firstHit: hit,
+        firstForestHit: kind === "forest" ? hit : null,
+        firstBuiltupHit: kind === "building" ? hit : null,
+        segments: wantIntervals ? [] : null,
+      };
+    }
+
+    // Клиппинг отрезка по bbox растра (Liang-Barsky)
+    let tMin = 0;
+    let tMax = 1;
+    const clip = (p, q) => {
+      if (Math.abs(p) < 1e-15) return q >= 0;
+      const r = q / p;
+      if (p < 0) { if (r > tMax) return false; if (r > tMin) tMin = r; }
+      else { if (r < tMin) return false; if (r < tMax) tMax = r; }
+      return true;
+    };
+    if (!clip(-dLon, p0.lon - lonMin) || !clip(dLon, lonMax - p0.lon) || !clip(-dLat, p0.lat - latMin) || !clip(dLat, latMax - p0.lat) || tMax <= tMin) {
+      return { ...emptyResult(), lengthM };
+    }
+
+    // Координаты в пространстве ячеек [0..cCount] × [0..rCount]
+    const gx0 = (p0.lon - lonMin) * invSpanLon * cCount;
+    const gy0 = (p0.lat - latMin) * invSpanLat * rCount;
+    const gx1 = (p1.lon - lonMin) * invSpanLon * cCount;
+    const gy1 = (p1.lat - latMin) * invSpanLat * rCount;
+    const dgx = gx1 - gx0;
+    const dgy = gy1 - gy0;
+
+    let t = tMin;
+    const eps = 1e-12;
+    const sx = gx0 + dgx * (t + Math.min(1e-9, (tMax - t) * 0.01));
+    const sy = gy0 + dgy * (t + Math.min(1e-9, (tMax - t) * 0.01));
+    let cx = Math.min(cCount - 1, Math.max(0, Math.floor(sx)));
+    let cy = Math.min(rCount - 1, Math.max(0, Math.floor(sy)));
+
+    const stepX = dgx > 0 ? 1 : (dgx < 0 ? -1 : 0);
+    const stepY = dgy > 0 ? 1 : (dgy < 0 ? -1 : 0);
+    const tDeltaX = stepX !== 0 ? Math.abs(1 / dgx) : Infinity;
+    const tDeltaY = stepY !== 0 ? Math.abs(1 / dgy) : Infinity;
+    let tNextX = stepX > 0 ? ((cx + 1) - gx0) / dgx : (stepX < 0 ? (cx - gx0) / dgx : Infinity);
+    let tNextY = stepY > 0 ? ((cy + 1) - gy0) / dgy : (stepY < 0 ? (cy - gy0) / dgy : Infinity);
+    if (tNextX < t - eps) tNextX = t;
+    if (tNextY < t - eps) tNextY = t;
+
+    let forestF = 0, builtupF = 0, wetlandF = 0, waterF = 0;
+    let firstHit = null, firstForestHit = null, firstBuiltupHit = null;
+    const segments = wantIntervals ? [] : null;
+    const maxSteps = cCount + rCount + 8;
+
+    for (let iter = 0; iter < maxSteps && t < tMax - eps; iter++) {
+      const tEnd = Math.min(tMax, tNextX, tNextY);
+      const dt = tEnd - t;
+      if (dt > eps) {
+        const code = data[cy * cCount + cx];
+        const kind = landCoverKindOfClass(code);
+        if (kind !== "open") {
+          if (kind === "forest") forestF += dt;
+          else if (kind === "building") builtupF += dt;
+          else if (kind === "wetland") wetlandF += dt;
+          else if (kind === "water") waterF += dt;
+          if (!firstHit) {
+            firstHit = { classCode: code, kind, t, distanceM: t * lengthM, lat: p0.lat + dLat * t, lon: p0.lon + dLon * t };
+          }
+          if (kind === "forest" && !firstForestHit) {
+            firstForestHit = { classCode: code, kind, t, distanceM: t * lengthM, lat: p0.lat + dLat * t, lon: p0.lon + dLon * t };
+          }
+          if (kind === "building" && !firstBuiltupHit) {
+            firstBuiltupHit = { classCode: code, kind, t, distanceM: t * lengthM, lat: p0.lat + dLat * t, lon: p0.lon + dLon * t };
+          }
+          if (wantIntervals && (kind === "forest" || kind === "building")) {
+            const obsType = kind === "building" ? "urban" : "forest";
+            const startM = t * lengthM;
+            const endM = tEnd * lengthM;
+            const last = segments.length ? segments[segments.length - 1] : null;
+            if (last && last.type === obsType && Math.abs(last.endM - startM) <= 1e-4) {
+              last.endM = endM;
+            } else {
+              segments.push({ startM, endM, type: obsType, classCode: code });
+            }
+          }
+        }
+      }
+      t = tEnd;
+      if (tNextX <= tNextY) {
+        cx += stepX;
+        tNextX += tDeltaX;
+        if (cx < 0 || cx >= cCount) break;
+      } else {
+        cy += stepY;
+        tNextY += tDeltaY;
+        if (cy < 0 || cy >= rCount) break;
+      }
+    }
+
+    const clampF = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+    const forestFraction = clampF(forestF);
+    const builtupFraction = clampF(builtupF);
+    const wetlandFraction = clampF(wetlandF);
+    const waterFraction = clampF(waterF);
+    const openFraction = clampF(1 - forestFraction - builtupFraction - wetlandFraction - waterFraction);
+    return {
+      lengthM,
+      forestFraction, builtupFraction, wetlandFraction, waterFraction, openFraction,
+      forestLengthM: forestFraction * lengthM,
+      builtupLengthM: builtupFraction * lengthM,
+      wetlandLengthM: wetlandFraction * lengthM,
+      waterLengthM: waterFraction * lengthM,
+      firstHit, firstForestHit, firstBuiltupHit,
+      segments,
+    };
+  };
+
+  const hasCoverInEllipse = (a, b, factor) => {
+    const p0 = resolveLL(a);
+    const p1 = resolveLL(b);
+    if (!p0 || !p1) return true;
+    ensureCoarseOccupancy();
+    const k = Number(factor) > 1 ? Number(factor) : 1;
+    const ax = p0.lon * mLon, ay = p0.lat * mLat;
+    const bx = p1.lon * mLon, by = p1.lat * mLat;
+    const direct = Math.hypot(bx - ax, by - ay);
+    const limit = direct * k;
+    const pad = Math.max(0, (limit - direct) * 0.5) + Math.max(cellWidthM, cellHeightM) * COARSE_FACTOR;
+    const minX = Math.min(ax, bx) - pad;
+    const maxX = Math.max(ax, bx) + pad;
+    const minY = Math.min(ay, by) - pad;
+    const maxY = Math.max(ay, by) + pad;
+    const lon0 = minX / mLon, lon1 = maxX / mLon;
+    const lat0 = minY / mLat, lat1 = maxY / mLat;
+    let c0 = Math.floor((lon0 - lonMin) * invSpanLon * coarseCols);
+    let c1 = Math.floor((lon1 - lonMin) * invSpanLon * coarseCols);
+    let r0 = Math.floor((lat0 - latMin) * invSpanLat * coarseRows);
+    let r1 = Math.floor((lat1 - latMin) * invSpanLat * coarseRows);
+    if (c0 < 0) c0 = 0;
+    if (r0 < 0) r0 = 0;
+    if (c1 >= coarseCols) c1 = coarseCols - 1;
+    if (r1 >= coarseRows) r1 = coarseRows - 1;
+    const cellLon = (lonMax - lonMin) / coarseCols;
+    const cellLat = (latMax - latMin) / coarseRows;
+    const dLonCell = (lonMax - lonMin) / cCount;
+    const dLatCell = (latMax - latMin) / rCount;
+    let fc0 = Math.floor((lon0 - lonMin) * invSpanLon * cCount);
+    let fc1 = Math.ceil((lon1 - lonMin) * invSpanLon * cCount) - 1;
+    let fr0 = Math.floor((lat0 - latMin) * invSpanLat * rCount);
+    let fr1 = Math.ceil((lat1 - latMin) * invSpanLat * rCount) - 1;
+    if (fc0 < 0) fc0 = 0;
+    if (fr0 < 0) fr0 = 0;
+    if (fc1 >= cCount) fc1 = cCount - 1;
+    if (fr1 >= rCount) fr1 = rCount - 1;
+    for (let r = fr0; r <= fr1; r++) {
+      const off = r * cCount;
+      const y0 = (latMin + r * dLatCell) * mLat;
+      const y1 = (latMin + (r + 1) * dLatCell) * mLat;
+      for (let c = fc0; c <= fc1; c++) {
+        const code = data[off + c];
+        if (code === 0 || code === 255 || landCoverKindOfClass(code) === "open") continue;
+        const x0 = (lonMin + c * dLonCell) * mLon;
+        const x1 = (lonMin + (c + 1) * dLonCell) * mLon;
+        const qx = Math.min(x1, Math.max(x0, ax));
+        const qy = Math.min(y1, Math.max(y0, ay));
+        const corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1], [qx, qy], [Math.min(x1, Math.max(x0, bx)), Math.min(y1, Math.max(y0, by))]];
+        let hit = false;
+        for (const [x, y] of corners) {
+          if (Math.hypot(x - ax, y - ay) + Math.hypot(x - bx, y - by) <= limit + 1e-6) { hit = true; break; }
+        }
+        if (hit) return true;
+      }
+    }
+    return false;
+  };
+
+  const coverFractionAlong = (a, b) => {
+    const p0 = resolveLL(a);
+    const p1 = resolveLL(b);
+    if (!p0 || !p1) return 0;
+    if (coarseSegmentIsOpen(p0, p1)) return 0;
+    const seg = sampleSegment(p0, p1);
+    return Math.min(1, seg.forestFraction + seg.builtupFraction);
+  };
+
+  /**
+   * Агрегация долей классов 10 м растра внутри крупной ячейки cellBbox ({ latMin, latMax, lonMin, lonMax }).
+   * Используются все 10 м пиксели ячейки, а не выборка по центру.
+   */
+  const cellClassShares = (cellBbox) => {
+    if (!cellBbox) {
+      return { totalPixels: 0, forestShare: 0, builtupShare: 0, wetlandShare: 0, waterShare: 0, openShare: 1, dominant: "open" };
+    }
+    const c0 = Math.max(0, Math.floor((cellBbox.lonMin - lonMin) * invSpanLon * cCount));
+    const c1 = Math.min(cCount - 1, Math.ceil((cellBbox.lonMax - lonMin) * invSpanLon * cCount) - 1);
+    const r0 = Math.max(0, Math.floor((cellBbox.latMin - latMin) * invSpanLat * rCount));
+    const r1 = Math.min(rCount - 1, Math.ceil((cellBbox.latMax - latMin) * invSpanLat * rCount) - 1);
+    if (c1 < c0 || r1 < r0) {
+      return { totalPixels: 0, forestShare: 0, builtupShare: 0, wetlandShare: 0, waterShare: 0, openShare: 1, dominant: "open" };
+    }
+    let forest = 0, builtup = 0, wetland = 0, water = 0, open = 0;
+    for (let r = r0; r <= r1; r++) {
+      const off = r * cCount;
+      for (let c = c0; c <= c1; c++) {
+        const code = data[off + c];
+        if (isBuiltupClass(code)) builtup++;
+        else if (isWetlandClass(code)) wetland++;
+        else if (isForestClass(code)) forest++;
+        else if (isWaterClass(code)) water++;
+        else open++;
+      }
+    }
+    const totalPixels = (r1 - r0 + 1) * (c1 - c0 + 1);
+    const inv = totalPixels > 0 ? 1 / totalPixels : 0;
+    const forestShare = forest * inv;
+    const builtupShare = builtup * inv;
+    const wetlandShare = wetland * inv;
+    const waterShare = water * inv;
+    const openShare = open * inv;
+    let dominant = "open";
+    let best = open;
+    if (forest > best) { best = forest; dominant = "forest"; }
+    if (builtup > best) { best = builtup; dominant = "building"; }
+    if (wetland > best) { best = wetland; dominant = "wetland"; }
+    if (water > best) { best = water; dominant = "water"; }
+    return { totalPixels, forestShare, builtupShare, wetlandShare, waterShare, openShare, dominant };
+  };
+
+  /** Подсчёт пикселей по классам (для статуса слоя). */
+  const countClasses = () => {
+    let forest = 0, builtup = 0, wetland = 0, water = 0;
+    for (let i = 0; i < data.length; i++) {
+      const v = data[i];
+      if (v === 0 || v === 255) continue;
+      if (isBuiltupClass(v)) builtup++;
+      else if (isWetlandClass(v)) wetland++;
+      else if (isForestClass(v)) forest++;
+      else if (isWaterClass(v)) water++;
+    }
+    return { forest, builtup, wetland, water, total: data.length };
+  };
+
+  const rasterObj = {
+    bbox: { latMin, latMax, lonMin, lonMax },
+    cols: cCount,
+    rows: rCount,
+    resolutionM: Number(resolutionM) || LANDCOVER_RESOLUTION_M,
+    cellWidthM,
+    cellHeightM,
+    byteLength: data.byteLength,
+    source,
+    classAt,
+    isForestAt,
+    isWetlandAt,
+    isBuiltupAt,
+    isWaterAt,
+    landCoverAt,
+    sampleSegment,
+    coverFractionAlong,
+    hasCoverInEllipse,
+    cellClassShares,
+    countClasses,
+  };
+  Object.defineProperty(rasterObj, "values", { value: data, enumerable: false, writable: false, configurable: true });
+  return rasterObj;
+}
+
+/**
+ * Растеризация точных полигонов зон (Overpass или локального набора) в компактный 10 м Uint8-растр.
+ * Приоритет классов: застройка (1) > болото (90) > лес (13).
+ */
+export function rasterizeZonesToLandCover(zones, bbox, opts = {}) {
+  const resM = Number(opts.resolutionM) > 0 ? Number(opts.resolutionM) : LANDCOVER_RESOLUTION_M;
+  const dims = computeLandCoverGridDims(bbox, resM);
+  const cols = Number(opts.cols) > 0 ? Math.round(opts.cols) : dims.cols;
+  const rows = Number(opts.rows) > 0 ? Math.round(opts.rows) : dims.rows;
+  const values = new Uint8Array(cols * rows);
+  const latMin = bbox.latMin;
+  const lonMin = bbox.lonMin;
+  const spanLat = Math.max(1e-12, bbox.latMax - latMin);
+  const spanLon = Math.max(1e-12, bbox.lonMax - lonMin);
+  const dLat = spanLat / rows;
+  const invSpanLon = cols / spanLon;
+
+  const priorityOf = (kind) => (kind === "building" ? 3 : (kind === "wetland" || kind === "swamp") ? 2 : (kind === "forest" || kind === "treeline") ? 1 : 0);
+  const codeOf = (kind) => (kind === "building" ? LANDCOVER_BUILTUP_CLASS : (kind === "wetland" || kind === "swamp") ? 90 : 13);
+
+  const ordered = (Array.isArray(zones) ? zones : [])
+    .filter((z) => z && Array.isArray(z.polygon) && z.polygon.length >= 3 && priorityOf(z.kind) > 0)
+    .sort((a, b) => priorityOf(a.kind) - priorityOf(b.kind));
+
+  const xs = [];
+  for (const z of ordered) {
+    const poly = z.polygon;
+    const code = codeOf(z.kind);
+    let zLatMin = Infinity, zLatMax = -Infinity;
+    for (let i = 0; i < poly.length; i++) {
+      const lat = poly[i].lat;
+      if (lat < zLatMin) zLatMin = lat;
+      if (lat > zLatMax) zLatMax = lat;
+    }
+    const r0 = Math.max(0, Math.floor((zLatMin - latMin) / dLat));
+    const r1 = Math.min(rows - 1, Math.floor((zLatMax - latMin) / dLat));
+    const n = poly.length;
+    for (let r = r0; r <= r1; r++) {
+      const y = latMin + (r + 0.5) * dLat;
+      xs.length = 0;
+      for (let i = 0, j = n - 1; i < n; j = i++) {
+        const a = poly[i];
+        const b = poly[j];
+        if ((a.lat > y) !== (b.lat > y)) {
+          xs.push(a.lon + ((y - a.lat) * (b.lon - a.lon)) / (b.lat - a.lat));
+        }
+      }
+      if (xs.length < 2) continue;
+      xs.sort((u, v) => u - v);
+      const rowOff = r * cols;
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const c0 = Math.max(0, Math.ceil((xs[k] - lonMin) * invSpanLon - 0.5));
+        const c1 = Math.min(cols - 1, Math.floor((xs[k + 1] - lonMin) * invSpanLon - 0.5));
+        for (let c = c0; c <= c1; c++) values[rowOff + c] = code;
+      }
+    }
+  }
+  return createLandCoverRaster({
+    bbox, cols, rows, values, resolutionM: resM, source: opts.source ?? "osm_areas_raster_10m",
+  });
+}
+
 /** Растр (строка 0 — север) → сетка запроса (строка 0 — latMin), ближайший сосед по центрам ячеек. */
 export function rasterToRequestGrid(raster, cols, rows) {
-  const out = new Array(cols * rows);
+  const out = new Uint8Array(cols * rows);
   for (let r = 0; r < rows; r++) {
     const fy = (r + 0.5) / rows; // доля от юга
     const sy = Math.min(raster.height - 1, Math.max(0, Math.floor((1 - fy) * raster.height)));
+    const rowOff = r * cols;
+    const srcOff = sy * raster.width;
     for (let c = 0; c < cols; c++) {
       const sx = Math.min(raster.width - 1, Math.max(0, Math.floor(((c + 0.5) / cols) * raster.width)));
-      out[r * cols + c] = raster.data[sy * raster.width + sx];
+      out[rowOff + c] = raster.data[srcOff + sx] & 255;
     }
   }
   return out;
@@ -259,8 +752,86 @@ async function fetchRasterCrop(url, request, ctx, layer) {
   return { cols, rows, values: rasterToRequestGrid(raster, cols, rows), bytesFetched: byteLength, layer };
 }
 
+/** Лимит по умолчанию для фактической сетки: один байт класса на ячейку и заголовки TIFF тайлов. */
+export function defaultLandCoverByteCap(request) {
+  const bbox = request?.bbox;
+  if (!bbox) return DEFAULT_LANDCOVER_BYTE_CAP;
+  const resM = Number(request.landCoverResolutionM) > 0 ? Number(request.landCoverResolutionM) : LANDCOVER_RESOLUTION_M;
+  const dims = computeLandCoverGridDims(bbox, resM);
+  const cols = Number(request.landCoverCols) > 0 ? Math.round(request.landCoverCols) : dims.cols;
+  const rows = Number(request.landCoverRows) > 0 ? Math.round(request.landCoverRows) : dims.rows;
+  const maxDim = Number(request.landCoverMaxTileDim) > 0 ? Math.round(request.landCoverMaxTileDim) : LANDCOVER_MAX_TILE_DIM;
+  const tiles = Math.max(1, Math.ceil(cols / maxDim)) * Math.max(1, Math.ceil(rows / maxDim));
+  const needed = Math.ceil(cols * rows + tiles * 64 * 1024);
+  if (!Number.isFinite(needed)) return DEFAULT_LANDCOVER_BYTE_CAP;
+  return Math.max(DEFAULT_LANDCOVER_BYTE_CAP, Math.min(MAX_DEFAULT_LANDCOVER_BYTE_CAP, needed));
+}
+
+/**
+ * Загрузка вырезки земного покрова на родном разрешении 10 м (cols/rows = протяжённость bbox / 10 м).
+ * При размере сетки больше LANDCOVER_MAX_TILE_DIM по любой оси вырезка делится на детерминированные тайлы.
+ */
 export async function fetchLandCoverCrop(request, ctx) {
-  return fetchRasterCrop(buildLandCoverCropUrl(request), request, ctx, "landcover");
+  const bbox = request.bbox;
+  const resM = Number(request.landCoverResolutionM) > 0 ? Number(request.landCoverResolutionM) : LANDCOVER_RESOLUTION_M;
+  const dims = computeLandCoverGridDims(bbox, resM);
+  const cols = Number(request.landCoverCols) > 0 ? Math.round(request.landCoverCols) : dims.cols;
+  const rows = Number(request.landCoverRows) > 0 ? Math.round(request.landCoverRows) : dims.rows;
+  const maxDim = Number(request.landCoverMaxTileDim) > 0 ? Math.round(request.landCoverMaxTileDim) : LANDCOVER_MAX_TILE_DIM;
+  const tilesX = Math.max(1, Math.ceil(cols / maxDim));
+  const tilesY = Math.max(1, Math.ceil(rows / maxDim));
+  const byteCap = Number(ctx?.byteCap) > 0 ? Number(ctx.byteCap) : defaultLandCoverByteCap(request);
+
+  if (tilesX === 1 && tilesY === 1) {
+    const subReq = { ...request, bbox, cols, rows };
+    const got = await fetchRasterCrop(buildLandCoverCropUrl(subReq), subReq, ctx, "landcover");
+    const raster = createLandCoverRaster({ bbox, cols, rows, values: got.values, resolutionM: resM, source: "landcover_raster" });
+    return { cols, rows, resolutionM: resM, bbox, values: raster.values, raster, bytesFetched: got.bytesFetched, tilesX: 1, tilesY: 1, layer: "landcover" };
+  }
+
+  const full = new Uint8Array(cols * rows);
+  let totalBytes = 0;
+  const dLon = (bbox.lonMax - bbox.lonMin) / cols;
+  const dLat = (bbox.latMax - bbox.latMin) / rows;
+
+  for (let ty = 0; ty < tilesY; ty++) {
+    const r0 = Math.floor((ty * rows) / tilesY);
+    const r1 = Math.floor(((ty + 1) * rows) / tilesY);
+    const tRows = r1 - r0;
+    const tLatMin = bbox.latMin + r0 * dLat;
+    const tLatMax = bbox.latMin + r1 * dLat;
+    for (let tx = 0; tx < tilesX; tx++) {
+      const c0 = Math.floor((tx * cols) / tilesX);
+      const c1 = Math.floor(((tx + 1) * cols) / tilesX);
+      const tCols = c1 - c0;
+      const tBbox = {
+        latMin: tLatMin,
+        latMax: tLatMax,
+        lonMin: bbox.lonMin + c0 * dLon,
+        lonMax: bbox.lonMin + c1 * dLon,
+      };
+      const subReq = { ...request, bbox: tBbox, cols: tCols, rows: tRows };
+      const { bytes, byteLength } = await ctx.fetchWithByteCap(buildLandCoverCropUrl(subReq), {
+        method: "GET", headers: { Accept: "image/tiff" },
+      });
+      totalBytes += byteLength;
+      if (totalBytes > byteCap) {
+        const err = new Error("Превышен лимит байт для landcover: " + totalBytes + " > " + byteCap);
+        err.code = "BYTE_CAP_EXCEEDED";
+        err.receivedBytes = totalBytes;
+        err.byteCap = byteCap;
+        err.layer = "landcover";
+        throw err;
+      }
+      const decoded = await decodeClassTiff(bytes);
+      const tileVals = rasterToRequestGrid(decoded, tCols, tRows);
+      for (let r = 0; r < tRows; r++) {
+        full.set(tileVals.subarray(r * tCols, (r + 1) * tCols), (r0 + r) * cols + c0);
+      }
+    }
+  }
+  const raster = createLandCoverRaster({ bbox, cols, rows, values: full, resolutionM: resM, source: "landcover_raster" });
+  return { cols, rows, resolutionM: resM, bbox, values: raster.values, raster, bytesFetched: totalBytes, tilesX, tilesY, layer: "landcover" };
 }
 
 export async function fetchSoilCrop(request, ctx) {

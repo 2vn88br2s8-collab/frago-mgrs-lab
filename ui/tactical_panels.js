@@ -901,7 +901,7 @@ export function mountTacticalPanels(deps) {
       ["osm", "osm", "OSM", "OpenStreetMap"],
     ].map(([id, icon, cap, full]) => folderTile(`data-tp-basemap="${id}" aria-label="${escHtml(full)}"`, FOLDER_ICONS[icon], cap, curBase === id)).join("");
     const mapTiles = [
-      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"], ["battleForests", "Леса"], ["battleBuiltUp", "Застройка"], ["supplyRoutes", "Маршруты снабжения"],
+      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"], ["supplyRoutes", "Маршруты снабжения"],
     ].map(([key, cap]) => {
       const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
       return folderTile(`data-layer-key="${key}"`, FOLDER_ICONS[key], cap, on);
@@ -969,7 +969,7 @@ export function mountTacticalPanels(deps) {
       if (folderHead) syncDarkBasemap(folderHead);
       body.querySelectorAll("[data-layer-key]").forEach((b) => {
         const key = b.dataset.layerKey;
-        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "battleForests", "battleBuiltUp", "supplyRoutes"].includes(key)) return;
+        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "supplyRoutes"].includes(key)) return;
         const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
         b.setAttribute("aria-pressed", String(on));
       });
@@ -998,7 +998,7 @@ export function mountTacticalPanels(deps) {
     });
     body.querySelectorAll("[data-layer-key]").forEach((btn) => {
       const key = btn.dataset.layerKey;
-      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "battleForests", "battleBuiltUp", "supplyRoutes"].includes(key)) return;
+      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "supplyRoutes"].includes(key)) return;
       btn.addEventListener("click", () => {
         if (key === "fow") {
           if (typeof deps.setFowEnabled === "function") deps.setFowEnabled(!state.fowEnabled);
