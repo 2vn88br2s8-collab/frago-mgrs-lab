@@ -154,7 +154,6 @@ import {
   getKnownCrossingsForSide,
   setKnownMapCrossing,
   getActualCrossings,
-  getCrossingBankPoints,
 } from "./engineering_crossings.js";
 import { findFirstImpassableCrossing, isCrossingImpassable } from "./battle_terrain_water.js";
 import { handleEvacCasualtiesTask, reconcileCancelledEvacTasks, consumeSteppedEvacVehicleIds, consumePendingEvacLog, getOpenEvacTaskAssetIds, hasToeLogisticsMedicalAssets } from "./evac_task_executor.js";
@@ -4188,31 +4187,12 @@ function stopUnitAtImpassableMapCrossing(state, unit, before, after, sink) {
   if (!unit || !before || !after) return false;
   const maps = actualMapCrossings(state);
   if (!maps.length) return false;
-  // findFirstImpassableCrossing проверяет только середину участка, поэтому длинный пройденный
-  // отрезок передаётся разбитым на части, чтобы не пропустить переправу.
   const actual = maps.map((c) => (Number.isFinite(c.hp) && c.hp <= 0 && !isCrossingImpassable(c) ? { ...c, destroyed: true } : c));
-  const travelled = [before];
-  if (actual.some((c) => isCrossingImpassable(c))) {
-    let length = 0;
-    try { length = distanceMeters(before, after); } catch { length = 0; }
-    const parts = Number.isFinite(length) ? Math.max(1, Math.ceil(length / 10)) : 1;
-    for (let i = 1; i < parts; i++) {
-      const t = i / parts;
-      travelled.push({
-        lat: before.lat + (after.lat - before.lat) * t,
-        lon: before.lon + (after.lon - before.lon) * t,
-      });
-    }
-  }
-  travelled.push(after);
-  const hit = findFirstImpassableCrossing(travelled, actual);
+  const hit = findFirstImpassableCrossing([before, after], actual, { state, ...mapCrossingTerrainOpts(state) });
   if (!hit) return false;
   const c = maps.find((x) => String(x.id) === String(hit.crossingId));
-  if (!c) return false;
-  const banks = getCrossingBankPoints(c, { state, ...mapCrossingTerrainOpts(state), from: before });
-  const bank = (banks?.a ? crossingAnchorLatLon({ position: banks.a }, state) : null)
-    ?? (hit.stopPoint ? crossingAnchorLatLon({ position: hit.stopPoint }, state) : null)
-    ?? before;
+  if (!c || !hit.stopPoint) return false;
+  const bank = posOf(hit.stopPoint, before) ?? crossingAnchorLatLon({ position: hit.stopPoint }, state);
   placeUnitAtBank(unit, bank);
   truncateRouteAtBank(unit, bank);
   const status = ["destroyed", "removed"].includes(c.status) ? c.status : "destroyed";

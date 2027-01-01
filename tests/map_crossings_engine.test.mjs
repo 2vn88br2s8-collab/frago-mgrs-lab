@@ -289,4 +289,30 @@ test("existing player route is replanned onto the alternate bridge when the mane
   assert.ok(u.route, JSON.stringify({ pos: u.position, log: (st.log || []).slice(-5) }));
   assert.equal(u.route.maneuverMode, "fast");
   assert.deepEqual(usedIds(u.route), ["alt_bridge"]);
+
+  for (const routeMode of ["fastest", "cross_country"]) {
+    const game = playerRiverGame();
+    const initial = TE.setUnitRoute(game.st, "z1", [at(0, 200)], { maneuverMode: "contact", routeMode });
+    assert.equal(initial.ok, true, initial.error);
+    assert.equal(game.u.route.routeMode, routeMode);
+    assert.deepEqual(usedIds(game.u.route), ["main_bridge"], routeMode);
+    const bridgeState = game.st.engineering.knownMapCrossings.zsu.main_bridge;
+    bridgeState.status = "destroyed";
+    bridgeState.hp = 0;
+
+    game.u.maneuverMode = "fast";
+    game.st.turnDurationMin = 0.1;
+    TE.resolveTurn(game.st);
+    assert.ok(game.u.route, routeMode + ": " + JSON.stringify({ pos: game.u.position, log: (game.st.log || []).slice(-5) }));
+    assert.equal(game.u.route.maneuverMode, "fast", routeMode);
+    assert.equal(game.u.route.routeMode, routeMode);
+    assert.deepEqual(usedIds(game.u.route), ["alt_bridge"], routeMode);
+
+    const planned = playerRiverGame();
+    planned.st.engineering.knownMapCrossings.zsu.main_bridge.status = "destroyed";
+    planned.st.engineering.knownMapCrossings.zsu.main_bridge.hp = 0;
+    const preview = TE.planChainedRoute(planned.st, "z1", at(0, 200), "fast", { routeMode });
+    assert.equal(preview.found, true, preview.reason);
+    assert.deepEqual(usedIds(preview.route), ["alt_bridge"], routeMode);
+  }
 });
