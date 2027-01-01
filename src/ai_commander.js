@@ -13,7 +13,33 @@
 //   * Чистый ES-модуль без DOM; детерминированный ГПСЧ src/rng.js; вывод JSON-сериализуем.
 
 import { createRng, hashSeed } from "./rng.js";
-import { describePosition, distanceMeters, azimuthDeg, offsetMeters } from "./mgrs.js";
+import {
+  describePosition as describeMgrsPosition,
+  distanceMeters as distanceMgrsMeters,
+  azimuthDeg as azimuthMgrsDeg,
+  offsetMeters as offsetMgrsMeters,
+} from "./mgrs.js";
+import { positionWithHemisphere } from "./victory.js";
+
+function describePosition(p) {
+  return describeMgrsPosition(positionWithHemisphere(p));
+}
+function aiCoordinatePair(a, b) {
+  const A = positionWithHemisphere(a, null, [b]);
+  const B = positionWithHemisphere(b, null, [A]);
+  return [A, B];
+}
+function distanceMeters(a, b) {
+  const [A, B] = aiCoordinatePair(a, b);
+  return distanceMgrsMeters(A, B);
+}
+function azimuthDeg(a, b) {
+  const [A, B] = aiCoordinatePair(a, b);
+  return azimuthMgrsDeg(A, B);
+}
+function offsetMeters(p, eastM, northM) {
+  return offsetMgrsMeters(positionWithHemisphere(p), eastM, northM);
+}
 import { findPath } from "./mgrs_pathfinding.js";
 import {
   sideGroup,

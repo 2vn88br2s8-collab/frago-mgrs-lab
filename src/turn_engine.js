@@ -99,11 +99,13 @@ import {
   getFortificationCoverAt,
 } from "./engineering.js";
 import {
-  createHostomelTerrainEnv,
+  createLocalTerrainEnv,
+  findLocalDatasetForBbox,
   buildCombatEnvironmentForSquads,
   coverAt,
   createAoGridFrame,
   getActiveAoGridFrame,
+  toAoGrid,
 } from "./terrain_dem.js";
 import {
   createIntelState,
@@ -140,6 +142,7 @@ import {
   updateDoctrineState,
   evaluateDoctrinalVictory,
   evaluateSandboxVictory,
+  positionWithHemisphere,
 } from "./victory.js";
 import {
   createCausalityLog,
@@ -374,18 +377,22 @@ export function isPlayerControllable(unit, playerSide = "zsu") {
 
 // ------------------------------------------------------------------ позиции
 
-function posOf(p) {
+function toUtmInFrame(p, frame = null, related = []) {
+  return toUtm(positionWithHemisphere(p, frame, related));
+}
+
+function posOf(p, frame = null) {
   if (!p) return null;
   try {
-    const d = describePosition(p);
+    const d = describePosition(positionWithHemisphere(p, frame));
     return { lat: d.lat, lon: d.lon, mgrs: d.mgrs, eastingM: d.utm.eastingM, northingM: d.utm.northingM, zone: d.utm.zone, hemisphere: d.utm.hemisphere };
   } catch {
     return null;
   }
 }
 
-function utmOf(p) {
-  const u = toUtm(p);
+function utmOf(p, frame = null) {
+  const u = toUtmInFrame(p, frame);
   return { e: u.eastingM, n: u.northingM, zone: u.zone, hemisphere: u.hemisphere ?? "N" };
 }
 
@@ -434,10 +441,10 @@ function ensureFormation(unit) {
       }
       continue;
     }
-    const sp = posOf(soldierPos(s, unit)) ?? anchor;
+    const sp = posOf(soldierPos(s, unit), anchor) ?? anchor;
     let de = 0; let dn = 0;
     try {
-      const a = utmOf(anchor); const b = utmOf(sp);
+      const a = utmOf(anchor); const b = utmOf(sp, anchor);
       de = b.e - a.e; dn = b.n - a.n;
     } catch { /* keep zero */ }
     s.formationOffset = { eastM: r2(de), northM: r2(dn) };
@@ -650,11 +657,51 @@ function makeDefaultUnits(seed) {
   ];
 }
 
-function initUnit(raw, state) {
+function lacksUtmHemisphere(p, depth = 0) {
+  if (!p || typeof p !== "object" || depth > 10) return false;
+  if (p.utm && typeof p.utm === "object") {
+    const u = p.utm;
+    if (!u.utm && !u.pose && typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+      return u.hemisphere == null && typeof u.lat !== "number" && typeof p.lat !== "number" && typeof p.latitude !== "number";
+    }
+    return lacksUtmHemisphere(u, depth + 1);
+  }
+  if (p.pose && typeof p.pose === "object") return lacksUtmHemisphere(p.pose, depth + 1);
+  return typeof p.eastingM === "number" && typeof p.northingM === "number" && p.zone !== undefined
+    && p.hemisphere == null && typeof p.lat !== "number" && typeof p.latitude !== "number";
+}
+
+function initUnit(raw, state, context = null) {
   const u = deepClone(raw);
   u.side = sideGroup(u.side) ?? u.side;
   if (!Array.isArray(u.soldiers)) u.soldiers = Array.isArray(u.crew) ? u.crew : [];
   for (const s of u.soldiers) if (s) normalizeSoldierForUnit(s, u);
+  const candidates = [u.position];
+  for (const s of u.soldiers) {
+    if (s) candidates.push(s.position, s.combatPosition);
+  }
+  if (candidates.some((c) => lacksUtmHemisphere(c))) {
+    let frame = state ? statusAoFrame(state, null) : null;
+    const related = [u.position, u.mgrs];
+    for (const s of u.soldiers) if (s) related.push(s.position, s.combatPosition, s.mgrs);
+    if (context) related.push(...context());
+    for (const c of related) {
+      if (frame) break;
+      if (!c) continue;
+      try {
+        const known = toUtm(c);
+        frame = { zone: known.zone, hemisphere: known.hemisphere };
+      } catch { /* поиск другой опорной позиции */ }
+    }
+    if (frame) {
+      if (lacksUtmHemisphere(u.position)) u.position = positionWithHemisphere(u.position, frame);
+      for (const s of u.soldiers) {
+        if (!s) continue;
+        if (lacksUtmHemisphere(s.position)) s.position = positionWithHemisphere(s.position, frame);
+        if (lacksUtmHemisphere(s.combatPosition)) s.combatPosition = positionWithHemisphere(s.combatPosition, frame);
+      }
+    }
+  }
   if (!u.position && u.mgrs) {
     const p = posOf(u.mgrs);
     if (p) u.position = { lat: p.lat, lon: p.lon };
@@ -688,7 +735,8 @@ function initUnit(raw, state) {
  * Создаёт сериализуемое состояние партии.
  * options: { seed, turn, turnDurationMin, season, startClock, playerSide, units, scene, terrain, hq, scenarioName }
  */
-let _cachedHostomelDem = null;
+const _localDatasetTerrainEnvs = new Map();
+const _flatTerrainEnvs = new WeakMap();
 
 /**
  * Рельеф района боя, загруженный заранее (WARNO вызывает loadBattleTerrain до расстановки).
@@ -840,7 +888,7 @@ function aoReferencePoint(state) {
   for (const c of candidates) {
     if (!c) continue;
     try {
-      const d = describePosition(c);
+      const d = describePosition(positionWithHemisphere(c));
       if (Number.isFinite(d.lat) && Number.isFinite(d.lon)) return { lat: d.lat, lon: d.lon };
     } catch { /* следующая опора */ }
   }
@@ -850,19 +898,57 @@ function aoReferencePoint(state) {
     const p = u?.position ?? u?.mgrs;
     if (!p) continue;
     try {
-      const d = describePosition(p);
+      const d = describePosition(positionWithHemisphere(p));
       lat += d.lat; lon += d.lon; n++;
     } catch { /* позиция не разобрана */ }
   }
   return n ? { lat: lat / n, lon: lon / n } : null;
 }
 
-function aoInsideBuiltinDemCoverage(state) {
-  const box = ENGINE_AREA_DEFAULTS.builtinDemCoverage;
-  if (!box) return true;
+function localDatasetTerrainEnv(id) {
+  let env = _localDatasetTerrainEnvs.get(id);
+  if (!env) {
+    env = createLocalTerrainEnv(id);
+    _localDatasetTerrainEnvs.set(id, env);
+  }
+  return env;
+}
+
+function terrainAoBbox(state) {
   const p = aoReferencePoint(state);
-  if (!p) return true;
-  return p.lat >= box.latMin && p.lat <= box.latMax && p.lon >= box.lonMin && p.lon <= box.lonMax;
+  if (p) return { latMin: p.lat, latMax: p.lat, lonMin: p.lon, lonMax: p.lon };
+  for (const b of [state?.doctrineConfig?.ao?.bbox, state?.ao?.bbox, state?.ao, state?.terrainRequest?.bbox]) {
+    if (b && typeof b === "object"
+        && [b.latMin, b.latMax, b.lonMin, b.lonMax].every((v) => Number.isFinite(v))
+        && b.latMin <= b.latMax && b.lonMin <= b.lonMax) {
+      return { latMin: b.latMin, latMax: b.latMax, lonMin: b.lonMin, lonMax: b.lonMax };
+    }
+  }
+  return null;
+}
+
+function terrainDatasetForBbox(bbox) {
+  const found = findLocalDatasetForBbox(bbox);
+  if (found) return found;
+  // Объявленная область встроенного DEM шире extent локального набора данных.
+  const box = ENGINE_AREA_DEFAULTS.builtinDemCoverage;
+  if (box && bbox.latMin <= box.latMax && bbox.latMax >= box.latMin
+      && bbox.lonMin <= box.lonMax && bbox.lonMax >= box.lonMin) {
+    return { id: ENGINE_AREA_DEFAULTS.defaultLocalTerrainDatasetId, bbox: box };
+  }
+  return null;
+}
+
+function flatTerrainEnv(state, bbox) {
+  const key = [bbox.latMin, bbox.latMax, bbox.lonMin, bbox.lonMax].join(",");
+  const cacheable = Boolean(state && typeof state === "object");
+  if (cacheable) {
+    const hit = _flatTerrainEnvs.get(state);
+    if (hit && hit.key === key) return hit.env;
+  }
+  const env = createLocalTerrainEnv(bbox);
+  if (cacheable) _flatTerrainEnvs.set(state, { key, env });
+  return env;
 }
 
 function getTerrainEnv(state, options = {}) {
@@ -871,20 +957,21 @@ function getTerrainEnv(state, options = {}) {
   if (battle) return battle;
   if (state?.useTerrainDem === false) return null;
   if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return null;
-  if (!aoInsideBuiltinDemCoverage(state)) return null;
-  if (!_cachedHostomelDem) _cachedHostomelDem = createHostomelTerrainEnv();
-  return _cachedHostomelDem;
+  const bbox = terrainAoBbox(state);
+  if (!bbox) return localDatasetTerrainEnv(ENGINE_AREA_DEFAULTS.defaultLocalTerrainDatasetId);
+  const dataset = terrainDatasetForBbox(bbox);
+  if (dataset) {
+    return localDatasetTerrainEnv(dataset.id);
+  }
+  return flatTerrainEnv(state, bbox);
 }
 
 function noteUnloadedTerrain(state, terrainEnv, sink) {
-  if (terrainEnv) return;
-  if (state?.terrainRequest) return;
-  if (state?.useTerrainDem === false) return;
-  if (ENGINE_AREA_DEFAULTS.defaultTerrain !== "builtin_area_dem") return;
-  if (aoInsideBuiltinDemCoverage(state)) return;
-  const labelRu = "рельеф не загружен";
-  if (state.terrainStatus?.labelRu === labelRu) return;
-  state.terrainStatus = { loaded: false, labelRu };
+  const relief = terrainEnv?.reliefStatus;
+  if (!relief || relief.loaded !== false) return;
+  const labelRu = relief.labelRu;
+  if (state.terrainStatus?.loaded === relief.loaded && state.terrainStatus?.labelRu === labelRu) return;
+  state.terrainStatus = { loaded: relief.loaded, labelRu };
   addLog(state, "turn", { category: "местность", text: labelRu }, sink);
 }
 
@@ -1016,7 +1103,11 @@ export function createGameState(options = {}) {
   else if (options.terrainRequest && typeof options.terrainRequest === "object") state.terrainRequest = deepClone(options.terrainRequest);
   if (options.battleWeather) attachBattleWeather(state, options.battleWeather);
   else if (options.weatherRequest && typeof options.weatherRequest === "object") state.weatherRequest = deepClone(options.weatherRequest);
-  state.units = rawUnits.map((u) => initUnit(u, state));
+  let initialCoordinateContext = null;
+  state.units = rawUnits.map((u) => initUnit(u, state, () => {
+    if (!initialCoordinateContext) initialCoordinateContext = rawUnits.map((x) => x?.position ?? x?.mgrs).filter(Boolean);
+    return initialCoordinateContext;
+  }));
   applyInitialMountPosture(state, options);
   state.initialUnits = deepClone(state.units);
   compactInitialUnits(state);
@@ -1190,7 +1281,7 @@ function finiteNum(v) {
 }
 
 /** Разбор координат стабпункта/машины: MGRS, lat/lon, UTM, локальные метры { x, y }. */
-function parseCasevacPlacement(spec) {
+function parseCasevacPlacement(spec, frame = null) {
   if (spec === undefined || spec === null) return { ok: true, norm: null };
   let raw = spec;
   if (typeof spec === "object") {
@@ -1212,7 +1303,7 @@ function parseCasevacPlacement(spec) {
   }
   let norm = null;
   try {
-    norm = normalizeShuttlePosition(raw, typeof spec === "object" ? spec.mgrs ?? null : null);
+    norm = normalizeShuttlePosition(positionWithHemisphere(raw, frame), typeof spec === "object" ? spec.mgrs ?? null : null);
   } catch {
     return { ok: false, reason: "invalid_coordinates" };
   }
@@ -1282,9 +1373,10 @@ export function setCasevacStaging(state, { stabilizationPoint = null, medevacVeh
   if (stabilizationPoint !== null && typeof stabilizationPoint !== "object") return fail("invalid_stabilization_point");
   if (medevacVehicle !== null && typeof medevacVehicle !== "object") return fail("invalid_medevac_vehicle");
 
-  const spParse = parseCasevacPlacement(stabilizationPoint);
+  const placementFrame = statusAoFrame(state, aoReferencePoint(state));
+  const spParse = parseCasevacPlacement(stabilizationPoint, placementFrame);
   if (!spParse.ok) return fail("invalid_stabilization_point_coordinates");
-  const vParse = parseCasevacPlacement(medevacVehicle);
+  const vParse = parseCasevacPlacement(medevacVehicle, placementFrame);
   if (!vParse.ok) return fail("invalid_medevac_vehicle_coordinates");
   if (spParse.norm && !withinAoBounds(state, spParse.norm)) return fail("stabilization_point_outside_ao");
   if (vParse.norm && !withinAoBounds(state, vParse.norm)) return fail("medevac_vehicle_outside_ao");
@@ -5406,7 +5498,9 @@ function distOrInf(a, b) {
 
 function pointSegmentDistanceM(p, a, b) {
   try {
-    const P = toUtm(p); const A = toUtm(a); const B = toUtm(b);
+    const P = toUtmInFrame(p, null, [a, b]);
+    const A = toUtmInFrame(a, P, [b]);
+    const B = toUtmInFrame(b, A, [P]);
     const dx = B.eastingM - A.eastingM; const dy = B.northingM - A.northingM;
     const len2 = dx * dx + dy * dy;
     let t = len2 > 0 ? ((P.eastingM - A.eastingM) * dx + (P.northingM - A.northingM) * dy) / len2 : 0;
@@ -5416,7 +5510,8 @@ function pointSegmentDistanceM(p, a, b) {
 }
 
 function bearingOffset(from, to) {
-  const F = toUtm(from); const T = toUtm(to);
+  const F = toUtmInFrame(from, null, [to]);
+  const T = toUtmInFrame(to, F);
   return { e: T.eastingM - F.eastingM, n: T.northingM - F.northingM };
 }
 
@@ -6913,42 +7008,48 @@ export function statusAoFrame(state, fallback) {
   const battle = state ? battleTerrainEnvFor(state) : null;
   if (battle?.aoGridFrame && typeof battle.aoGridFrame.toGrid === "function") return battle.aoGridFrame;
   const active = getActiveAoGridFrame();
-  if (active && typeof active.toGrid === "function") {
-    // Активная сетка по умолчанию — сетка встроенного набора; для другого района берём сетку самого района.
-    const p = aoReferencePoint(state);
-    if (p && !aoInsideBuiltinDemCoverage(state)) {
-      try { return createAoGridFrame(p); } catch { /* сетка района не определена */ }
+  const bbox = state ? terrainAoBbox(state) : null;
+  if (bbox) {
+    const dataset = terrainDatasetForBbox(bbox);
+    if (!dataset) {
+      try { return createAoGridFrame(bbox); } catch { /* сетка района не определена */ }
+    } else {
+      if (active && typeof active.toGrid === "function") return active;
+      const local = localDatasetTerrainEnv(dataset.id).aoGridFrame;
+      if (local && typeof local.toGrid === "function") return local;
     }
-    if (p) return active;
   }
   if (fallback) {
     try {
-      const u = toUtm(fallback);
-      return createAoGridFrame({ zone: u.zone, hemisphere: u.hemisphere ?? "N" });
+      const u = toUtmInFrame(fallback, active);
+      return createAoGridFrame({ zone: u.zone, hemisphere: u.hemisphere });
     } catch { return null; }
   }
-  return active ?? null;
+  if (active && typeof active.toGrid === "function") return active;
+  return null;
 }
 
 function statusWorldFromPosition(pos, fallback, frame = null) {
   const src = pos ?? fallback;
   if (src == null) return null;
   let u;
-  try { u = toUtm(src); } catch {
+  try { u = toUtmInFrame(src, frame, fallback && fallback !== src ? [fallback] : []); } catch {
     const local = src && typeof src === "object" ? src : null;
     const e = local ? (local.eastingM ?? local.easting ?? local.x ?? local.e) : undefined;
     const n = local ? (local.northingM ?? local.northing ?? local.y ?? local.n) : undefined;
     if (typeof e !== "number" || typeof n !== "number") return null;
-    if (frame && Number.isInteger(frame.zone)) {
-      u = { zone: frame.zone, hemisphere: frame.hemisphere ?? "N", eastingM: e, northingM: n };
-    } else {
+    let target = frame && Number.isInteger(frame.zone) ? frame : null;
+    if (!target) {
       if (!fallback) return null;
-      let own;
-      try { own = toUtm(fallback); } catch { return null; }
-      u = { zone: own.zone, hemisphere: own.hemisphere ?? "N", eastingM: e, northingM: n };
+      try {
+        const own = toUtmInFrame(fallback);
+        target = createAoGridFrame({ zone: own.zone, hemisphere: own.hemisphere });
+      } catch { return null; }
     }
+    const g = toAoGrid({ x: e, y: n }, target);
+    u = toUtm({ zone: target.zone, hemisphere: target.hemisphere, eastingM: g.e, northingM: g.n });
   }
-  return worldPoint(u.zone, u.hemisphere ?? "N", u.eastingM, u.northingM);
+  return worldPoint(u.zone, u.hemisphere, u.eastingM, u.northingM);
 }
 
 function statusLivingSoldiers(unit) {

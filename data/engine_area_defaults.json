@@ -2,6 +2,7 @@
   "defaultAoCenterMgrs": "36UUB0129709498",
   "defaultAoProfileId": "hostomel_5km",
   "defaultTerrain": "builtin_area_dem",
+  "defaultLocalTerrainDatasetId": "hostomel",
   "defaultUnitAnchors": {
     "zsu": {
       "lat": 50.6025,

@@ -17,6 +17,7 @@ import {
   distanceMeters,
 } from "./mgrs.js";
 import ENGINE_AREA_DEFAULTS from "../data/engine_area_defaults.json" with { type: "json" };
+import { getActiveAoGridFrame } from "./terrain_dem.js";
 
 
 function clone(o) { return o === undefined ? undefined : JSON.parse(JSON.stringify(o)); }
@@ -58,7 +59,75 @@ const FRAME_HINT = "Метрическая позиция { easting, northing } 
 
 function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 
-function utmPoint(u) {
+function hemisphereCode(h) {
+  if (h === "N" || h === "S") return h;
+  if (typeof h === "string") {
+    const code = h.toUpperCase();
+    if (code === "N" || code === "S") return code;
+  }
+  return null;
+}
+
+function hemisphereFromLatitude(p) {
+  const lat = typeof p?.lat === "number" ? p.lat : (typeof p?.latitude === "number" ? p.latitude : null);
+  return lat !== null && Number.isFinite(lat) ? (lat < 0 ? "S" : "N") : null;
+}
+
+// Дополняет UTM-позицию явным полушарием: своя широта, заданная сетка,
+// активная сетка боя или полушарие связанной позиции.
+export function positionWithHemisphere(pos, frame = null, related = [], depth = 0) {
+  if (!pos || typeof pos !== "object" || depth > 10) return pos;
+  const fallback = () => {
+    const h = hemisphereCode(frame?.hemisphere);
+    if (h) return h;
+    const active = getActiveAoGridFrame();
+    if (active) {
+      const a = hemisphereCode(active.hemisphere);
+      if (a) return a;
+    }
+    for (const other of related ?? []) {
+      if (!other || other === pos) continue;
+      try {
+        const u = toUtm(other);
+        const code = hemisphereCode(u.hemisphere);
+        if (code) return code;
+      } catch { /* у связанной позиции нет полушария */ }
+    }
+    return null;
+  };
+  const nested = (key) => {
+    const own = hemisphereCode(pos.hemisphere) ?? hemisphereFromLatitude(pos);
+    const inner = positionWithHemisphere(pos[key], own ? { hemisphere: own } : frame, related, depth + 1);
+    return inner === pos[key] ? pos : { ...pos, [key]: inner };
+  };
+  const u = pos.utm;
+  if (u && typeof u === "object") {
+    if (!u.utm && !u.pose && typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+      if (u.hemisphere !== undefined && u.hemisphere !== null) return pos;
+      const ownLatitude = typeof u.lat === "number" ? u : pos;
+      const h = hemisphereFromLatitude(ownLatitude) ?? hemisphereCode(pos.hemisphere) ?? hemisphereFromLatitude(pos) ?? fallback();
+      return h ? { ...pos, utm: { ...u, hemisphere: h } } : pos;
+    }
+    return nested("utm");
+  }
+  if (pos.pose && typeof pos.pose === "object") return nested("pose");
+  if (typeof pos.eastingM === "number" && typeof pos.northingM === "number" && pos.zone !== undefined) {
+    if (pos.hemisphere !== undefined && pos.hemisphere !== null) return pos;
+    const h = hemisphereFromLatitude(pos) ?? fallback();
+    return h ? { ...pos, hemisphere: h } : pos;
+  }
+  return pos;
+}
+
+function utmPoint(u, frame = null) {
+  if (typeof u.eastingM === "number" && typeof u.northingM === "number" && u.zone !== undefined) {
+    const converted = toUtm(positionWithHemisphere(
+      { zone: u.zone, hemisphere: u.hemisphere, eastingM: u.eastingM, northingM: u.northingM,
+        ...(typeof u.lat === "number" ? { lat: u.lat } : {}),
+        ...(typeof u.latitude === "number" ? { latitude: u.latitude } : {}) },
+      frame));
+    return { kind: "utm", zone: converted.zone, hemisphere: converted.hemisphere, e: converted.eastingM, n: converted.northingM };
+  }
   return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", e: u.eastingM, n: u.northingM };
 }
 
@@ -69,21 +138,24 @@ function utmPoint(u) {
  * Метрические форматы без привязки: { easting, northing }, { x, y } — трактуются как метры
  * (восток, север) в той же сетке, что и опорная точка.
  */
-export function toMetricPoint(pos) {
-  if (typeof pos === "string") return utmPoint(toUtm(pos));
+export function toMetricPoint(pos, frame = null) {
+  const context = frame && typeof frame === "object" ? frame : null;
+  if (typeof pos === "string") return utmPoint(toUtm(pos), context);
   if (Array.isArray(pos) && pos.length >= 2 && isNum(pos[0]) && isNum(pos[1])) {
     return { kind: "metric", e: pos[0], n: pos[1] };
   }
   if (!pos || typeof pos !== "object") throw new TypeError("Position required");
-  if (typeof pos.mgrs === "string") return utmPoint(toUtm(pos.mgrs));
-  if (pos.utm && typeof pos.utm === "object") return toMetricPoint(pos.utm);
-  if (pos.pose && typeof pos.pose === "object") return toMetricPoint(pos.pose);
-  if (isNum(pos.lat) && isNum(pos.lon)) return utmPoint(latLonToUtm(pos.lat, pos.lon));
-  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return utmPoint(pos);
+  if (typeof pos.mgrs === "string") return utmPoint(toUtm(pos.mgrs), context);
+  const own = hemisphereCode(pos.hemisphere) ?? hemisphereFromLatitude(pos);
+  const inherited = own ? { hemisphere: own } : context;
+  if (pos.utm && typeof pos.utm === "object") return toMetricPoint(pos.utm, inherited);
+  if (pos.pose && typeof pos.pose === "object") return toMetricPoint(pos.pose, inherited);
+  if (isNum(pos.lat) && isNum(pos.lon)) return utmPoint(latLonToUtm(pos.lat, pos.lon), context);
+  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return utmPoint(pos, context);
   if (isNum(pos.easting) && isNum(pos.northing)) return { kind: "metric", e: pos.easting, n: pos.northing };
   if (isNum(pos.eastingM) && isNum(pos.northingM)) return { kind: "metric", e: pos.eastingM, n: pos.northingM };
   if (isNum(pos.x) && isNum(pos.y)) return { kind: "metric", e: pos.x, n: pos.y };
-  if (pos.position && typeof pos.position !== "undefined" && pos.position !== pos) return toMetricPoint(pos.position);
+  if (pos.position && typeof pos.position !== "undefined" && pos.position !== pos) return toMetricPoint(pos.position, inherited);
   throw new TypeError("Unrecognized position format");
 }
 
@@ -114,9 +186,27 @@ function toFrameGrid(p, frame) {
  * frame — опорная геопривязанная точка (нужна, только если обе точки метрические без привязки — тогда не нужна,
  * либо если одна из точек метрическая: она считается заданной в сетке опорной точки).
  */
+function optionalMetricPoint(pos, frame = null) {
+  if (pos == null) return null;
+  try { return pos.kind ? pos : toMetricPoint(pos, frame); } catch { return null; }
+}
+
 export function metricDistance(a, b, frame = null) {
-  const A = a && a.kind ? a : toMetricPoint(a);
-  const B = b && b.kind ? b : toMetricPoint(b);
+  let A, B;
+  const given = frameUtm(frame);
+  try {
+    A = a && a.kind ? a : toMetricPoint(a, given);
+  } catch (err) {
+    const other = optionalMetricPoint(b, given);
+    if (!other || other.kind !== "utm") throw err;
+    A = toMetricPoint(a, other);
+  }
+  try {
+    B = b && b.kind ? b : toMetricPoint(b, given);
+  } catch (err) {
+    if (!A || A.kind !== "utm") throw err;
+    B = toMetricPoint(b, A);
+  }
   if (A.kind === "utm" && B.kind === "utm") {
     return distanceMeters(
       { zone: A.zone, hemisphere: A.hemisphere, eastingM: A.e, northingM: A.n },
@@ -131,8 +221,8 @@ export function metricDistance(a, b, frame = null) {
 
 /** Описание позиции: метрические координаты + MGRS, если позиция геопривязана. */
 export function describeMetricPoint(pos, frame = null) {
-  const p = toMetricPoint(pos);
   const f = frameUtm(frame);
+  const p = toMetricPoint(pos, f);
   if (p.kind === "utm") {
     const d = describePosition({ zone: p.zone, hemisphere: p.hemisphere, eastingM: p.e, northingM: p.n });
     return { easting: p.e, northing: p.n, mgrs: d.mgrs, lat: d.lat, lon: d.lon, georeferenced: true };
@@ -221,7 +311,17 @@ export function normalizeZone(zone, frame = null) {
   const f = frameUtm(frame);
   const verts = polygonVertices(zone);
   if (verts && verts.length >= 3) {
-    const pts = verts.map((v) => toMetricPoint(v));
+    const pts = verts.map((v) => {
+        try { return toMetricPoint(v, f); }
+        catch (err) {
+          for (const other of verts) {
+            if (other === v) continue;
+            const refPoint = optionalMetricPoint(other, f);
+            if (refPoint?.kind === "utm") return toMetricPoint(v, refPoint);
+          }
+          throw err;
+        }
+      });
     const ref = f || pts.find((p) => p.kind === "utm") || null;
     const grid = pts.map((p) => toFrameGrid(p, ref));
     let se = 0, sn = 0;
@@ -231,7 +331,7 @@ export function normalizeZone(zone, frame = null) {
   const center = zone.center !== undefined ? zone.center : (typeof zone.mgrs === "string" ? zone.mgrs : zone);
   const radiusM = isNum(zone.radiusM) ? zone.radiusM : isNum(zone.radius) ? zone.radius : null;
   if (radiusM === null) throw new TypeError("Zone must be a circle (center + radiusM) or a polygon (>= 3 vertices)");
-  const cp = toMetricPoint(center);
+  const cp = toMetricPoint(center, f);
   const ref = f || (cp.kind === "utm" ? cp : null);
   return { shape: "circle", grid: [toFrameGrid(cp, ref)], ref, radiusM, centroid: toFrameGrid(cp, ref), raw: zone };
 }

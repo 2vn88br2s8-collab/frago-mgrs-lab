@@ -2,7 +2,7 @@
 // габариты и силуэт по позе, масса и переносимый груз, кинематика движения.
 import { readFileSync } from "node:fs";
 import {
-  describePosition, toUtm, distanceMeters, azimuthDeg, offsetMeters, latLonToUtm,
+  describePosition, toUtm, distanceMeters, azimuthDeg, offsetMeters, latLonToUtm, getActiveGridAnchor,
 } from "./mgrs.js";
 
 const PROFILES = JSON.parse(readFileSync(new URL("../data/physical_profiles.json", import.meta.url), "utf8"));
@@ -83,7 +83,15 @@ export function createPhysicalEntity(spec = {}) {
   if (!profile) throw new RangeError(`Unknown physical profile: ${profileId}`);
   const kind = profile.kind;
   const posture = spec.posture || (kind === "soldier" ? "standing" : kind === "vehicle" ? "mounted" : "dug_in");
-  const pos = describePosition(spec.position ?? "36UUB0129709498", spec.elevationM ?? 0);
+  // Позиция по умолчанию не привязана к месту: центр env.aoGridFrame / spec.aoGridFrame, иначе центр активной
+  // сетки AO; если позиции нет и сетка не задана — pose без координат (объект используется только для профиля).
+  const frame = spec.aoGridFrame ?? spec.env?.aoGridFrame ?? null;
+  let fallbackPos = null;
+  if (frame && Number.isFinite(frame.centerLat) && Number.isFinite(frame.centerLon)) fallbackPos = { lat: frame.centerLat, lon: frame.centerLon };
+  else fallbackPos = getActiveGridAnchor();
+  const pos = spec.position !== undefined && spec.position !== null
+    ? describePosition(spec.position, spec.elevationM ?? 0)
+    : (fallbackPos ? describePosition(fallbackPos, spec.elevationM ?? 0) : { utm: null, elevationM: spec.elevationM ?? 0, mgrs: null, lat: null, lon: null });
   const sil = postureSilhouette(profile, posture);
   const mass = computeMass({
     bodyMassKg: spec.mass?.bodyMassKg ?? profile.bodyMassKg ?? profile.massKg ?? 0,
