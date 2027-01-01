@@ -72,6 +72,15 @@ export function mountHudNext(app) {
   let panelOpen = false;
   let filter = "";
   let destroyed = false;
+  const pendingTimers = new Set();
+  const schedule = (fn, delay) => {
+    const id = window.setTimeout(() => {
+      pendingTimers.delete(id);
+      if (!destroyed) fn();
+    }, delay);
+    pendingTimers.add(id);
+    return id;
+  };
   const contentEl = root.querySelector('[data-hn="content"]');
   const state = () => app.state || {};
   const playerSide = () => state().activeSide || state().playerSide || "zsu";
@@ -295,7 +304,7 @@ export function mountHudNext(app) {
       }
       case "open-logistics":
         openExisting("#ttHqEdgeTab");
-        window.setTimeout(() => openExisting('[data-hq-tab="logistics"]'), 100);
+        schedule(() => openExisting('[data-hq-tab="logistics"]'), 100);
         break;
       case "open-casevac": app.beginCasevacPick?.("stabPoint"); break;
       case "open-aar": app.openAar?.(); break;
@@ -325,6 +334,8 @@ export function mountHudNext(app) {
     destroy() {
       destroyed = true;
       window.clearInterval(timer);
+      for (const id of pendingTimers) window.clearTimeout(id);
+      pendingTimers.clear();
       root.remove();
       reopen.remove();
       document.body.classList.remove("hud-next-active");
