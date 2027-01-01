@@ -2821,6 +2821,8 @@ export {
 
 export {
   generateLogisticsRequests,
+  stepLogisticsRequestsTurn,
+  listEligibleAssetsForTask,
   assignLogisticsTask,
   setLogisticsTaskPriority,
   reorderLogisticsTask,
