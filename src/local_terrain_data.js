@@ -3,6 +3,7 @@
 // с extent набора — никогда по названию места. Чистый ES-модуль без DOM.
 
 import HOSTOMEL_LOCAL from "../data/local_terrain/hostomel.json" with { type: "json" };
+import { mgrsToLatLon, utmToLatLon } from "./mgrs.js";
 
 function deepFreeze(o) {
   if (o && typeof o === "object" && !Object.isFrozen(o)) {
@@ -12,8 +13,44 @@ function deepFreeze(o) {
   return o;
 }
 
-/** Все зарегистрированные локальные наборы. Добавление нового района = новый JSON + строка здесь. */
-import { mgrsToLatLon, utmToLatLon } from "./mgrs.js";
+const GEOMETRY_KEYS = ["controlPoints", "zones", "referencePoints", "elevationFeatures", "scene", "buildings"];
+
+/**
+ * Полушарие набора: явное grid.hemisphere, иначе по широтам самого набора (lat/lon, MGRS).
+ * Если определить нельзя — ошибка; полушарие по умолчанию не подставляется.
+ */
+export function localDatasetHemisphere(ds) {
+  const explicit = ds?.grid?.hemisphere;
+  if (explicit === "N" || explicit === "S") return explicit;
+  if (explicit !== undefined && explicit !== null) {
+    throw new RangeError("localDatasetHemisphere: неизвестное полушарие «" + String(explicit) + "» в наборе «" + String(ds?.id ?? "") + "»");
+  }
+  let lo = Infinity, hi = -Infinity;
+  const walk = (o) => {
+    if (Array.isArray(o)) { o.forEach(walk); return; }
+    if (!o || typeof o !== "object") return;
+    let lat = null;
+    if (typeof o.lat === "number" && typeof o.lon === "number") lat = o.lat;
+    else if (typeof o.mgrs === "string") { try { lat = mgrsToLatLon(o.mgrs).lat; } catch { /* не MGRS */ } }
+    if (Number.isFinite(lat)) { lo = Math.min(lo, lat); hi = Math.max(hi, lat); }
+    for (const v of Object.values(o)) walk(v);
+  };
+  for (const k of GEOMETRY_KEYS) walk(ds?.[k]);
+  if (!Number.isFinite(lo)) {
+    const e = normalizeLatLonBbox(ds?.extent);
+    if (e) { lo = e.latMin; hi = e.latMax; }
+  }
+  if (Number.isFinite(lo)) return (lo + hi) / 2 < 0 ? "S" : "N";
+  throw new RangeError("localDatasetHemisphere: полушарие набора «" + String(ds?.id ?? "") + "» не определено — укажите grid.hemisphere (N или S) в файле набора");
+}
+
+function hemisphereResolver(ds) {
+  let value;
+  return () => {
+    if (value === undefined) value = localDatasetHemisphere(ds);
+    return value;
+  };
+}
 
 /** Запас вокруг геометрии набора, м: локальная модель рельефа экстраполирует за опорные точки. */
 export const LOCAL_DATASET_COVERAGE_MARGIN_M = 300;
@@ -25,7 +62,7 @@ export const LOCAL_DATASET_COVERAGE_MARGIN_M = 300;
 export function computeLocalDatasetCoverage(ds, marginM = LOCAL_DATASET_COVERAGE_MARGIN_M) {
   let latMin = Infinity, latMax = -Infinity, lonMin = Infinity, lonMax = -Infinity;
   const zone = ds?.grid?.zone;
-  const hemi = ds?.grid?.hemisphere ?? "N";
+  const hemiOf = hemisphereResolver(ds);
   const add = (lat, lon) => {
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
     latMin = Math.min(latMin, lat); latMax = Math.max(latMax, lat);
@@ -37,13 +74,13 @@ export function computeLocalDatasetCoverage(ds, marginM = LOCAL_DATASET_COVERAGE
     if (typeof o.lat === "number" && typeof o.lon === "number") add(o.lat, o.lon);
     else if (typeof o.mgrs === "string") { try { const l = mgrsToLatLon(o.mgrs); add(l.lat, l.lon); } catch { /* не MGRS */ } }
     else if (typeof o.e === "number" && typeof o.n === "number" && Number.isInteger(zone)) {
-      const l = utmToLatLon(zone, hemi, o.e, o.n); add(l.lat, l.lon);
+      const l = utmToLatLon(zone, hemiOf(), o.e, o.n); add(l.lat, l.lon);
     } else if (typeof o.eastingM === "number" && typeof o.northingM === "number" && Number.isInteger(o.zone ?? zone)) {
-      const l = utmToLatLon(o.zone ?? zone, o.hemisphere ?? hemi, o.eastingM, o.northingM); add(l.lat, l.lon);
+      const l = utmToLatLon(o.zone ?? zone, o.hemisphere ?? hemiOf(), o.eastingM, o.northingM); add(l.lat, l.lon);
     }
     for (const v of Object.values(o)) walk(v);
   };
-  for (const k of ["controlPoints", "zones", "referencePoints", "elevationFeatures", "scene", "buildings"]) walk(ds?.[k]);
+  for (const k of GEOMETRY_KEYS) walk(ds?.[k]);
   if (!Number.isFinite(latMin)) {
     const e = normalizeLatLonBbox(ds?.extent);
     if (!e) throw new RangeError("computeLocalDatasetCoverage: у набора нет геометрии");
@@ -54,6 +91,7 @@ export function computeLocalDatasetCoverage(ds, marginM = LOCAL_DATASET_COVERAGE
   return { latMin: latMin - dLat, latMax: latMax + dLat, lonMin: lonMin - dLon, lonMax: lonMax + dLon };
 }
 
+/** Все зарегистрированные локальные наборы. Добавление нового района = новый JSON + строка здесь. */
 export const LOCAL_TERRAIN_DATASETS = deepFreeze([HOSTOMEL_LOCAL].map((ds) => ({
   ...ds,
   fileExtent: ds.extent,

@@ -7,7 +7,7 @@ import STRUCTURES_DATA from "../data/sandbox_structures.json" with { type: "json
 // точные screenToWorld / worldToScreen и тач-дружелюбный хит-тест знаков (>= 44 px на таче).
 
 import {
-  latLonToMgrs, latLonToUtm, utmToLatLon, utmToMgrs, distanceMeters, toUtm, describePosition,
+  latLonToMgrs, latLonToUtm, utmToLatLon, utmToMgrs, distanceMeters, toUtm, describePosition, latitudeBand,
 } from "../src/mgrs.js";
 import { computeLineOfSight } from "../src/physical_los.js";
 import { localTerrainDatasetsForBbox } from "../src/local_terrain_data.js";
@@ -26,6 +26,28 @@ import { drawCoaFscmOverlay, drawIstarOverlay } from "./mgrs_coa_istar_overlay.j
 import { sampleElevationField, renderSwissReliefPixels, extractContours } from "../src/hypsometry_relief.js";
 
 export const MAP_LAYER_CONTRACT_VERSION = "1.0.0";
+
+// Широтные зоны MGRS C–X (без I и O); C–M — южное полушарие, N–X — северное.
+const MAP_LATITUDE_BANDS = "CDEFGHJKLMNPQRSTUVWX";
+
+/** Широтная зона MGRS для широты; за пределами UTM широта ограничивается краями −80…84. */
+export function mapLatitudeBand(lat) {
+  return latitudeBand(Math.max(-80, Math.min(84, lat)));
+}
+
+/**
+ * Полушарие UTM точки на карте: явное hemisphere, по широте точки, по её широтной зоне MGRS,
+ * иначе по широте центра текущего вида карты.
+ */
+export function mapPointHemisphere(pt, viewCenterLat) {
+  if (pt && (pt.hemisphere === "N" || pt.hemisphere === "S")) return pt.hemisphere;
+  if (pt && typeof pt.latitude === "number" && Number.isFinite(pt.latitude)) return pt.latitude < 0 ? "S" : "N";
+  if (pt && typeof pt.lat === "number" && Number.isFinite(pt.lat)) return pt.lat < 0 ? "S" : "N";
+  const band = pt && pt.band ? String(pt.band).toUpperCase() : mapLatitudeBand(viewCenterLat);
+  const i = MAP_LATITUDE_BANDS.indexOf(band);
+  if (band.length !== 1 || i < 0) throw new RangeError("Неизвестная широтная зона MGRS: " + String(band));
+  return i < MAP_LATITUDE_BANDS.indexOf("N") ? "S" : "N";
+}
 
 const TILE_SIZE = 256;
 const MIN_ZOOM = 11;
@@ -2056,11 +2078,12 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const ub = toUtm(b);
     let eb = ub.eastingM; let nb = ub.northingM;
     if (ub.zone !== ua.zone) {
-      const ll = utmToLatLon(ub.zone, ub.hemisphere ?? "N", ub.eastingM, ub.northingM);
+      const hb = ub.hemisphere ?? (b && typeof b === "object" && Number.isFinite(b.lat) ? (b.lat < 0 ? "S" : "N") : mapPointHemisphere(ub, centerLat));
+      const ll = utmToLatLon(ub.zone, hb, ub.eastingM, ub.northingM);
       const re = latLonToUtm(ll.lat, ll.lon, { zone: ua.zone });
       eb = re.eastingM; nb = re.northingM;
     }
-    const d = describePosition({ zone: ua.zone, hemisphere: ua.hemisphere ?? "N", eastingM: ua.eastingM + (eb - ua.eastingM) * t, northingM: ua.northingM + (nb - ua.northingM) * t });
+    const d = describePosition({ zone: ua.zone, hemisphere: ua.hemisphere ?? (a && typeof a === "object" && Number.isFinite(a.lat) ? (a.lat < 0 ? "S" : "N") : mapPointHemisphere(ua, centerLat)), eastingM: ua.eastingM + (eb - ua.eastingM) * t, northingM: ua.northingM + (nb - ua.northingM) * t });
     return { lat: d.lat, lon: d.lon };
   }
 
@@ -2297,7 +2320,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
     const n = isFiniteNum(pt.northingM) ? pt.northingM : (isFiniteNum(pt.northing) ? pt.northing : (isFiniteNum(pt.y) && pt.y > 100000 ? pt.y : null));
     if (e !== null && n !== null) {
       try {
-        const ll = utmToLatLon({ zone: pt.zone || viewUtmZone().zone, band: pt.band || "U", eastingM: e, northingM: n });
+        const band = pt.band || mapLatitudeBand(Number.isFinite(pt.latitude) ? pt.latitude : centerLat);
+        const hemisphere = pt.hemisphere === "N" || pt.hemisphere === "S" ? pt.hemisphere : mapPointHemisphere({ band }, centerLat);
+        const ll = utmToLatLon(pt.zone || viewUtmZone().zone, hemisphere, e, n);
         return worldToScreen(ll.lat, ll.lon);
       } catch {
         return { x: NaN, y: NaN };

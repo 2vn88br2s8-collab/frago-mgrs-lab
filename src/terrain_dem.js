@@ -10,7 +10,7 @@ import {
   toUtm, describePosition, utmToLatLon, latLonToUtm, distanceMeters, setActiveGridAnchor,
 } from "./mgrs.js";
 import { computeLineOfSight } from "./physical_los.js";
-import { defaultLocalTerrainDataset, LOCAL_TERRAIN_DATASETS, localTerrainDatasetsForBbox, normalizeLatLonBbox } from "./local_terrain_data.js";
+import { defaultLocalTerrainDataset, LOCAL_TERRAIN_DATASETS, localTerrainDatasetsForBbox, normalizeLatLonBbox, localDatasetHemisphere } from "./local_terrain_data.js";
 import { updateSoldiersWorldPositions, isSoldierAlive, worldPoint } from "./maneuver_modes.js";
 import { getFortificationCoverAt } from "./engineering.js";
 import { smokeTransmittanceAlong } from "./fow_istar.js";
@@ -80,7 +80,7 @@ export function createAoGridFrame(bboxOrCenter) {
 }
 
 function datasetFrame(ds) {
-  if (ds && ds.grid && Number.isInteger(ds.grid.zone)) return createAoGridFrame({ zone: ds.grid.zone, hemisphere: ds.grid.hemisphere });
+  if (ds && ds.grid && Number.isInteger(ds.grid.zone)) return createAoGridFrame({ zone: ds.grid.zone, hemisphere: localDatasetHemisphere(ds) });
   if (ds && ds.extent) return createAoGridFrame(ds.extent);
   return null;
 }
@@ -96,7 +96,7 @@ function publishGridAnchor() {
   else setActiveGridAnchor(null);
 }
 
-/** Задать сетку AO текущего боя (frame из createAoGridFrame, bbox или центр). null — сброс к сетке локального набора. */
+/** Задать сетку AO текущего боя (frame из createAoGridFrame, bbox или центр). null — активной сетки нет (getActiveAoGridFrame() вернёт null). */
 export function setActiveAoGridFrame(frameOrBbox) {
   if (frameOrBbox === null || frameOrBbox === undefined) { ACTIVE_FRAME = null; publishGridAnchor(); return getActiveAoGridFrame(); }
   ACTIVE_FRAME = typeof frameOrBbox.toGrid === "function" ? frameOrBbox : createAoGridFrame(frameOrBbox);
