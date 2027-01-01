@@ -56,6 +56,7 @@ FragO is a professional operational command environment, not a conventional stra
 - `ui/hud_next.js`: operational workspace, eight navigation areas, selected-element summary, friendly force search, side-scoped intelligence list, contextual command routing, system controls.
 - COMMS reads `state.commsNetwork` and per-unit `comms` projections created by the existing communications engine; it derives the friendly link and jamming summary without recomputing network state.
 - LOGISTICS reads the existing read-only dashboard projection through the application API; the panel summarizes nodes, active transport, unit shortfalls and CASEVAC requests without initializing or changing logistics state.
+- ANALYTICS reads the existing AAR report and displays only the active player's casualty totals; the detailed report remains in the native AAR view.
 - `ui/hud_next.css`: responsive desktop workspace, mobile bottom sheet, compact command dock, typography and visual tokens.
 - `tests/hud_next_ui.test.mjs`: focused static integration-contract checks, included in `tests/run_all.mjs`.
 - `index.html`: HUD Next stylesheet and application cache versions updated.
