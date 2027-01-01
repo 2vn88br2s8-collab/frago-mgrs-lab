@@ -8,7 +8,7 @@
 // Канонические состояния: steady (устойчив) → shaken (потрясён) → pinned (прижат) → routed (отходит в панике).
 // Чистый ES-модуль без DOM, состояние сериализуемо в JSON, случайность только через ./rng.js.
 
-import { distanceMeters, toUtm } from "./mgrs.js";
+import { distanceMeters, toUtm, resolveHemisphere } from "./mgrs.js";
 import { createAoGridFrame, toAoGrid } from "./terrain_dem.js";
 import { isPlainXY } from "./soldier_model.js";
 
@@ -143,7 +143,7 @@ function posOf(u, frame = null) {
       const ownZone = Number.isInteger(p.zone) ? p.zone : (Number.isInteger(u?.zone) ? u.zone : null);
       if (ownZone) {
         const h = p.hemisphere ?? u?.hemisphere;
-        return { zone: ownZone, hemisphere: h === "S" ? "S" : "N", eastingM: p.x, northingM: p.y };
+        return { zone: ownZone, hemisphere: h === "N" || h === "S" ? h : resolveHemisphere({ ...p, hemisphere: h }, u), eastingM: p.x, northingM: p.y };
       }
       return { plain: true, x: p.x, y: p.y };
     }
@@ -164,7 +164,7 @@ function posDistanceM(a, b) {
   if (a.plain || b.plain) {
     const flat = a.plain ? a : b;
     const geo = a.plain ? b : a;
-    return distanceMeters({ zone: geo.zone, hemisphere: geo.hemisphere ?? "N", eastingM: flat.x, northingM: flat.y }, geo);
+    return Math.hypot(geo.eastingM - flat.x, geo.northingM - flat.y); // плоская точка в сетке географической точки пары
   }
   return distanceMeters(a, b);
 }

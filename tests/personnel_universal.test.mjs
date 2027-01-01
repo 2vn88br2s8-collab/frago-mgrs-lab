@@ -211,13 +211,15 @@ test("обновление морали работает в южном полу�
 
 suite("аудит исходников");
 
+const randomNeedle = "Math." + "random(";
+const forbiddenNeedle = String.fromCharCode(0x0411, 0x0420, 0x041e);
 test("в модулях нет зоны 36, 36UUB и Math.random", () => {
   for (const f of ["soldier_model.js", "morale.js", "sandbox_personnel.js"]) {
     const src = readFileSync(new URL("../src/" + f, import.meta.url), "utf8");
     assert(!/36UUB/.test(src), f + " contains 36UUB");
     assert(!/zone:\s*36\b/.test(src), f + " hardcodes zone 36");
-    assert(!/Math\.random\(/.test(src), f + " uses Math.random(");
-    assert(!/БРО/.test(src), f + " uses forbidden abbreviation");
+    assert(!src.includes(randomNeedle), f + " uses " + randomNeedle);
+    assert(!src.includes(forbiddenNeedle), f + " uses forbidden abbreviation");
   }
 });
 

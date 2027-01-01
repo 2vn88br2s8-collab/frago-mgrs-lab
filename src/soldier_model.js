@@ -3,7 +3,7 @@
 // физическая сущность и тактический знак по оружию в руках.
 import { readFileSync } from "node:fs";
 import { createRng, hashSeed } from "./rng.js";
-import { describePosition, offsetMeters, latLonToMgrs, latLonToUtm, centralMeridianDeg } from "./mgrs.js";
+import { describePosition, offsetMeters, latLonToMgrs, latLonToUtm, centralMeridianDeg, resolveHemisphere } from "./mgrs.js";
 import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
 import { createPhysicalEntity, computeMass, weaponMapSymbol } from "./physics_model.js";
 
@@ -193,7 +193,7 @@ export function normalizeAoGridFrame(frame) {
   if (typeof frame.toGrid === "function" && Number.isInteger(frame.zone)) {
     return {
       zone: frame.zone,
-      hemisphere: frame.hemisphere === "S" ? "S" : "N",
+      hemisphere: resolveHemisphere(frame),
       centerLat: frame.centerLat ?? null,
       centerLon: frame.centerLon ?? null,
       toGrid: (p) => frame.toGrid(p),
@@ -218,16 +218,16 @@ export function normalizeAoGridFrame(frame) {
     hemisphere = u.hemisphere ?? (lat < 0 ? "S" : "N");
   } else if (Number.isInteger(src.zone)) {
     zone = src.zone;
-    hemisphere = src.hemisphere ?? "N";
+    hemisphere = resolveHemisphere(src, frame !== src ? frame : null);
   }
   if (!Number.isInteger(zone) || zone < 1 || zone > 60) return null;
-  return { zone, hemisphere: hemisphere === "S" ? "S" : "N", centerLat: lat, centerLon: lon, toGrid: null };
+  return { zone, hemisphere: resolveHemisphere({ hemisphere }), centerLat: lat, centerLon: lon, toGrid: null };
 }
 
 function datasetGrid() {
   const ds = defaultLocalTerrainDataset();
   const g = ds?.grid;
-  if (g && Number.isInteger(g.zone)) return { zone: g.zone, hemisphere: g.hemisphere === "S" ? "S" : "N" };
+  if (g && Number.isInteger(g.zone)) return { zone: g.zone, hemisphere: resolveHemisphere(g, ds.mapDefaultCenter ?? null) };
   const c = ds?.mapDefaultCenter;
   if (c && Number.isFinite(c.lat) && Number.isFinite(c.lon)) {
     const u = latLonToUtm(c.lat, c.lon);
@@ -242,7 +242,7 @@ export function defaultPersonnelPosition(aoGridFrame = null) {
   if (f) {
     if (Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) return { lat: f.centerLat, lon: f.centerLon };
     // Сетка задана только зоной: точка на осевом меридиане этой зоны.
-    return { lat: f.hemisphere === "S" ? -10 : 10, lon: centralMeridianDeg(f.zone) };
+    return { lat: resolveHemisphere(f) === "S" ? -10 : 10, lon: centralMeridianDeg(f.zone) };
   }
   const ds = defaultLocalTerrainDataset();
   const c = ds?.mapDefaultCenter;
@@ -265,18 +265,18 @@ export function isPlainXY(p) {
 
 /** { x, y } -> UTM: собственная зона точки, иначе сетка AO, иначе сетка встроенного набора данных. */
 export function plainXYToUtm(p, aoGridFrame = null) {
-  if (Number.isInteger(p.zone)) return { zone: p.zone, hemisphere: p.hemisphere === "S" ? "S" : "N", eastingM: p.x, northingM: p.y };
+  if (Number.isInteger(p.zone)) return { zone: p.zone, hemisphere: p.hemisphere === "N" || p.hemisphere === "S" ? p.hemisphere : resolveHemisphere(p, isFrameLike(aoGridFrame) ? normalizeAoGridFrame(aoGridFrame) : null), eastingM: p.x, northingM: p.y };
   const f = normalizeAoGridFrame(aoGridFrame);
   if (f) {
     if (f.toGrid) {
       const g = f.toGrid(p);
       return { zone: f.zone, hemisphere: f.hemisphere, eastingM: g.e, northingM: g.n };
     }
-    return { zone: f.zone, hemisphere: p.hemisphere === "S" ? "S" : f.hemisphere, eastingM: p.x, northingM: p.y };
+    return { zone: f.zone, hemisphere: resolveHemisphere(p, f), eastingM: p.x, northingM: p.y };
   }
   const d = datasetGrid();
   if (!d) throw new TypeError("Plain {x, y} position needs a zone or an AO grid frame");
-  return { zone: d.zone, hemisphere: p.hemisphere === "S" ? "S" : d.hemisphere, eastingM: p.x, northingM: p.y };
+  return { zone: d.zone, hemisphere: resolveHemisphere(p, d), eastingM: p.x, northingM: p.y };
 }
 
 /** Позиция бойца: переданная (с поддержкой { x, y }) либо позиция по умолчанию. */
