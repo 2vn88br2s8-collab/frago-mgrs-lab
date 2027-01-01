@@ -16,7 +16,8 @@ import { createRng } from "./rng.js";
 import {
   toUtm, utmToLatLon, latLonToUtm, utmToMgrs, latitudeBand,
 } from "./mgrs.js";
-import { getSoilAtLatLon } from "./theater_soil_map.js";
+import { getSoilAtLatLon, inTheater } from "./theater_soil_map.js";
+import { resolveBattleFrame, contextBattleFrame, frameOfPoint } from "./battle_grid_frame.js";
 import { inflictWound } from "./soldier_model.js";
 import engineeringRules from "../data/engineering_rules.json" with { type: "json" };
 import engineeringEngineParams from "../data/engineering_engine_params.json" with { type: "json" };
@@ -35,27 +36,105 @@ function isNum(v) { return typeof v === "number" && Number.isFinite(v); }
 // Координаты
 // ---------------------------------------------------------------------------
 
-function utmPoint(u) {
-  return { kind: "utm", zone: u.zone, hemisphere: u.hemisphere ?? "N", e: u.eastingM, n: u.northingM };
+const BANDS = "CDEFGHJKLMNPQRSTUVWX";
+
+function serialFrame(f) {
+  if (!f || !Number.isInteger(f.zone) || (f.hemisphere !== "N" && f.hemisphere !== "S")) return null;
+  return { kind: "utm", zone: f.zone, hemisphere: f.hemisphere };
 }
 
-export function toMetricPoint(pos) {
-  if (typeof pos === "string") return utmPoint(toUtm(pos));
+function intrinsicHemisphere(u) {
+  if (!u || typeof u !== "object") return null;
+  if (u.hemisphere === "N" || u.hemisphere === "S") return { hemisphere: u.hemisphere };
+  const lat = isNum(u.lat) ? u.lat : isNum(u.latitude) ? u.latitude : null;
+  if (lat !== null) return { hemisphere: lat < 0 ? "S" : "N" };
+  if (typeof u.band === "string" && /^[C-HJ-NP-X]$/i.test(u.band)) {
+    const band = u.band.toUpperCase();
+    return { hemisphere: BANDS.indexOf(band) < BANDS.indexOf(latitudeBand(0)) ? "S" : "N" };
+  }
+  return null;
+}
+
+/** Явно заданная сетка боя или местности; без глобальной и фиксированной сетки. */
+function declaredContext(contexts) {
+  for (const c of contexts) {
+    if (!c || typeof c !== "object" || Array.isArray(c)) continue;
+    const own = serialFrame(frameOf(c));
+    if (own) return own;
+    try {
+      const f = serialFrame(contextBattleFrame(c));
+      if (f) return f;
+    } catch { /* следующий источник */ }
+  }
+  return null;
+}
+
+function unitContext(unit) {
+  if (!unit || typeof unit !== "object") return null;
+  const declared = declaredContext([unit]);
+  if (declared) return declared;
+  if (typeof unit.mgrs === "string") return serialFrame(frameOfPoint(unit.mgrs));
+  if (isNum(unit.lat) && isNum(unit.lon)) return serialFrame(frameOfPoint({ lat: unit.lat, lon: unit.lon }));
+  for (const soldier of listUnitSoldiers(unit)) {
+    const raw = explicitSoldierPosition(soldier);
+    const f = raw ? serialFrame(frameOfPoint(raw)) : null;
+    if (f) return f;
+  }
+  return null;
+}
+
+function contextResolver(state, contexts = [], units = []) {
+  return () => {
+    const own = serialFrame(frameOf(state));
+    if (own) return own;
+    const declared = declaredContext([state, ...contexts]);
+    if (declared) return declared;
+    for (const u of units) {
+      const f = unitContext(u);
+      if (f) return f;
+    }
+    return null;
+  };
+}
+
+function utmPoint(u, context = null, allowIncomplete = false) {
+  let hemisphere = u.hemisphere;
+  if (hemisphere === undefined || hemisphere === null) {
+    const own = intrinsicHemisphere(u);
+    const supplied = own || (context ? context() : null);
+    if (supplied) hemisphere = supplied.hemisphere;
+    else if (!allowIncomplete) {
+      const active = resolveBattleFrame({ required: false });
+      if (active && active.zone === u.zone && serialFrame(active)) hemisphere = active.hemisphere;
+      else throw new RangeError("Не задано полушарие UTM (hemisphere): у позиции нет широты, укажите hemisphere N или S");
+    } else hemisphere = null;
+  }
+  return { kind: "utm", zone: u.zone, hemisphere, e: u.eastingM, n: u.northingM };
+}
+
+function metricPoint(pos, context = null, allowIncomplete = false) {
+  const convert = (u, c = context) => utmPoint(u, c, allowIncomplete);
+  if (typeof pos === "string") return convert(toUtm(pos));
   if (Array.isArray(pos) && pos.length >= 2 && isNum(pos[0]) && isNum(pos[1])) return { kind: "metric", e: pos[0], n: pos[1] };
   if (!pos || typeof pos !== "object") throw new TypeError("Position required");
-  if (typeof pos.mgrs === "string") return utmPoint(toUtm(pos.mgrs));
-  if (pos.utm && typeof pos.utm === "object") return toMetricPoint(pos.utm);
-  if (pos.pose && typeof pos.pose === "object") return toMetricPoint(pos.pose);
-  if (isNum(pos.lat) && isNum(pos.lon)) return utmPoint(latLonToUtm(pos.lat, pos.lon));
-  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return utmPoint(pos);
+  if (typeof pos.mgrs === "string") return convert(toUtm(pos.mgrs));
+  const nested = (value) => metricPoint(value, () => intrinsicHemisphere(pos) || (context ? context() : null), allowIncomplete);
+  if (pos.utm && typeof pos.utm === "object") return nested(pos.utm);
+  if (pos.pose && typeof pos.pose === "object") return nested(pos.pose);
+  if (isNum(pos.lat) && isNum(pos.lon)) return convert(latLonToUtm(pos.lat, pos.lon));
+  if (isNum(pos.eastingM) && isNum(pos.northingM) && pos.zone !== undefined) return convert(pos);
   if (isNum(pos.easting) && isNum(pos.northing)) return { kind: "metric", e: pos.easting, n: pos.northing };
   if (isNum(pos.eastingM) && isNum(pos.northingM)) return { kind: "metric", e: pos.eastingM, n: pos.northingM };
   if (isNum(pos.x) && isNum(pos.y)) return { kind: "metric", e: pos.x, n: pos.y };
   if (isNum(pos.e) && isNum(pos.n)) return { kind: "metric", e: pos.e, n: pos.n };
   for (const k of ["position", "pos", "location"]) {
-    if (pos[k] !== undefined && pos[k] !== null && pos[k] !== pos) return toMetricPoint(pos[k]);
+    if (pos[k] !== undefined && pos[k] !== null && pos[k] !== pos) return nested(pos[k]);
   }
   throw new TypeError("Unrecognized position format");
+}
+
+export function toMetricPoint(pos) {
+  return metricPoint(pos);
 }
 
 function frameOf(state) {
@@ -76,7 +155,7 @@ function gridOf(p, frame) {
 }
 
 export function toGrid(state, pos) {
-  return gridOf(toMetricPoint(pos), frameOf(state));
+  return gridOf(metricPoint(pos, contextResolver(state)), frameOf(state));
 }
 
 function gridLatLon(state, g) {
@@ -97,12 +176,33 @@ export function describeGrid(state, g) {
   return out;
 }
 
-function adoptFrame(state, pos) {
-  if (state.frame || pos === null || pos === undefined) return;
+function deriveFrame(state, pos, contexts = [], units = []) {
+  if (pos === null || pos === undefined) return null;
+  const context = contextResolver(state, contexts, units);
   try {
-    const p = toMetricPoint(pos);
-    if (p.kind === "utm") state.frame = { kind: "utm", zone: p.zone, hemisphere: p.hemisphere };
-  } catch { /* не геопривязано */ }
+    const p = metricPoint(pos, context, true);
+    if (p.kind !== "utm") return null;
+    let hemisphere = p.hemisphere;
+    if (hemisphere === null) {
+      const active = resolveBattleFrame({ required: false });
+      if (active && active.zone === p.zone && serialFrame(active)) hemisphere = active.hemisphere;
+      else return null;
+    }
+    const resolved = resolveBattleFrame({
+      opts: { frame: { kind: "utm", zone: p.zone, hemisphere } },
+      required: false,
+    });
+    const plain = serialFrame(resolved);
+    return plain ?? { kind: "utm", zone: p.zone, hemisphere };
+  } catch {
+    return null; /* не геопривязано */
+  }
+}
+
+function adoptFrame(state, pos, contexts = [], units = []) {
+  if (state.frame || pos === null || pos === undefined) return;
+  const f = deriveFrame(state, pos, contexts, units);
+  if (f) state.frame = f;
 }
 
 function dist(a, b) { return Math.hypot(a.e - b.e, a.n - b.n); }
@@ -227,25 +327,7 @@ function lerp(a, b, t) { return { e: a.e + (b.e - a.e) * t, n: a.n + (b.n - a.n)
 // ---------------------------------------------------------------------------
 
 // Множитель скорости отрывки по классу грунта театра.
-export const SOIL_DIG_RATES = Object.freeze({
-  oleshky_sand: 1.3,
-  polissia_sandy_peat: 1.15,
-  steppe_chestnut_loam: 1.05,
-  gray_forest_loam: 1.0,
-  chernozem_clay_loam: 0.8,
-  river_floodplain_alluvial: 0.7,
-  sivash_saline_marsh: 0.55,
-  crimean_mountain_rocky: 0.4,
-  urban_concrete: 0.3,
-  urban: 0.3,
-  concrete: 0.3,
-  rocky: 0.4,
-  sand: 1.3,
-  sandy: 1.3,
-  loam: 1.0,
-  clay: 0.75,
-  frozen: 0.45,
-});
+export const SOIL_DIG_RATES = Object.freeze({ ...engineeringRules.soilDigRates.classes });
 
 export const SEASON_DIG_RATES = Object.freeze({ dry: 1.0, wet_rasputitsa: 0.85, frozen: 0.45 });
 
@@ -270,16 +352,44 @@ export function soilDigRate(soilClass, season = "dry") {
   return { soilClass: k, baseRate: base, season, seasonMult, rate: r3(base * seasonMult) };
 }
 
-function lookupSoil(state, g, override) {
+function suppliedTerrainSoil(ll, contexts) {
+  for (const c of contexts) {
+    if (!c || typeof c !== "object") continue;
+    const envs = [c.terrainEnv, c.battleTerrainEnv, c.env, c.maneuverEnv, c.terrain];
+    if (typeof c.soilAt === "function") envs.unshift(c);
+    for (const env of envs) {
+      if (!env || typeof env !== "object") continue;
+      try {
+        let v = null;
+        if (ll && typeof env.soilAt === "function") v = env.soilAt(ll.lat, ll.lon);
+        if (v == null && typeof env.soilClass === "string") v = env.soilClass;
+        const soilClass = typeof v === "string" ? v : v?.soilClass;
+        if (typeof soilClass === "string" && soilClass) {
+          const out = { soilClass, source: "battle_terrain" };
+          if (v && typeof v === "object" && v.soilClassRu) out.soilClassRu = v.soilClassRu;
+          return out;
+        }
+      } catch { /* следующий источник грунта */ }
+    }
+  }
+  return null;
+}
+
+function lookupSoil(state, g, override, contexts = []) {
   if (override) return { soilClass: String(override), source: "override" };
   const ll = gridLatLon(state, g);
+  const supplied = suppliedTerrainSoil(ll, [state, ...contexts]);
+  if (supplied) return supplied;
   if (ll) {
     try {
-      const s = getSoilAtLatLon(ll.lat, ll.lon);
-      return { soilClass: s.soilClass, soilClassRu: s.soilClassRu, source: "theater_soil_map" };
+      // Региональный набор применяется только внутри своего покрытия.
+      if (inTheater(ll.lat, ll.lon)) {
+        const s = getSoilAtLatLon(ll.lat, ll.lon);
+        return { soilClass: s.soilClass, soilClassRu: s.soilClassRu, source: "theater_soil_map" };
+      }
     } catch { /* офлайн-набор недоступен */ }
   }
-  return { soilClass: "gray_forest_loam", source: "default" };
+  return { soilClass: engineeringRules.soilDigRates?.defaultSoilClass ?? "gray_forest_loam", source: "default" };
 }
 
 // ---------------------------------------------------------------------------
@@ -325,10 +435,17 @@ function rngFor(state, rng) {
 function saveRng(state, holder) { if (!holder.external) state.rng = holder.rng.getState(); }
 
 /**
- * createEngineeringState({ seed, turn, season, frame })
+ * createEngineeringState({ seed, turn, season, frame, state, env, unit })
  */
 export function createEngineeringState(opts = {}) {
   const seed = opts.seed ?? 1;
+  const initialFrame = opts.frame || opts.aoGridFrame || opts.state || opts.env || opts.unit
+    ? (declaredContext([
+        { frame: opts.frame, aoGridFrame: opts.aoGridFrame },
+        opts.env,
+        opts.state,
+      ]) ?? unitContext(opts.unit))
+    : null;
   return {
     contractVersion: ENGINEERING_CONTRACT_VERSION,
     kind: "mgrs_engineering",
@@ -336,7 +453,7 @@ export function createEngineeringState(opts = {}) {
     season: opts.season ?? "dry",
     seed,
     rng: createRng(seed).getState(),
-    frame: null,
+    frame: initialFrame,
     fortifications: [],
     minefields: [],
     breaches: [],
@@ -645,7 +762,7 @@ export function startDigging(state, spec = {}, unit = null) {
   const unitId = spec.unitId ?? u?.id ?? null;
   const posRaw = spec.position ?? (u ? unitPosition(u) : null) ?? (unitPosition(spec) !== spec ? unitPosition(spec) : null);
   if (posRaw === null || posRaw === undefined) return { ok: false, reason: "Не указана позиция для отрывки." };
-  adoptFrame(state, posRaw);
+  adoptFrame(state, posRaw, [spec], [u]);
   const g = toGrid(state, posRaw);
   const coverDistanceM = isNum(spec.coverDistanceM) && spec.coverDistanceM > 0 ? spec.coverDistanceM : DEFAULT_TRENCH_COVER_DISTANCE_M;
   let f = state.fortifications.find((x) => {
@@ -654,7 +771,12 @@ export function startDigging(state, spec = {}, unit = null) {
     return unitId === null || x.unitId === unitId;
   });
   if (f && f.active) return { ok: true, alreadyDigging: true, fortification: clone(f) };
-  const soil = lookupSoil(state, g, spec.soilClass ?? spec.soil ?? null);
+  const soilContexts = [];
+  if (u && typeof u === "object") {
+    soilContexts.push({ terrainEnv: u.terrainEnv, battleTerrainEnv: u.battleTerrainEnv, env: u.env, terrain: u.terrain });
+  }
+  soilContexts.unshift({ terrainEnv: spec.terrainEnv, battleTerrainEnv: spec.battleTerrainEnv, env: spec.env, terrain: spec.terrain });
+  const soil = lookupSoil(state, g, spec.soilClass ?? spec.soil ?? null, soilContexts);
   const season = spec.season ?? state.season ?? "dry";
   const rate = soilDigRate(soil.soilClass, season);
   const geom = buildFortLine(state, g, spec, u);
@@ -1462,10 +1584,10 @@ export function ensureEngineeringStock(unit) {
   return unit.engineeringStock;
 }
 
-function makeReadOnlyFrameState(eng, posRaw) {
+function makeReadOnlyFrameState(eng, posRaw, contexts = [], units = []) {
   if (eng && eng.frame && eng.frame.kind === "utm") return eng;
   const tmp = { frame: null };
-  adoptFrame(tmp, posRaw);
+  adoptFrame(tmp, posRaw, [eng, ...contexts], units);
   return tmp;
 }
 
@@ -1607,7 +1729,9 @@ function validateSquadObstacleRequest(state, unit, request) {
   }
 
   const eng = resolveEngState(state);
-  const frameState = makeReadOnlyFrameState(eng, posRaw);
+  const frameContexts = state !== eng && state ? [state] : [];
+  const frameUnits = [unit];
+  const frameState = makeReadOnlyFrameState(eng, posRaw, frameContexts, frameUnits);
   const g = toGrid(frameState, posRaw);
   const rawSegs = computeSquadObstacleSegments(frameState, g, unit, layout, distanceM);
   const totalLengthM = rawSegs.reduce((acc, s) => acc + s.lengthM, 0);
@@ -1651,7 +1775,7 @@ function validateSquadObstacleRequest(state, unit, request) {
     stockBefore: stock,
     stockAfter,
     durationMin,
-    _internal: { eng, posRaw, g, rawSegs, kind, layout, mineType, distanceM, density, totalLengthM },
+    _internal: { eng, posRaw, g, rawSegs, kind, layout, mineType, distanceM, density, totalLengthM, frame: frameState.frame },
   };
 }
 
@@ -1705,6 +1829,7 @@ export function startSquadObstacle(state, unit, request) {
   if (!isNum(eng.nextId)) eng.nextId = 1;
 
   const { posRaw, rawSegs, kind, layout, mineType, distanceM, density, totalLengthM } = v._internal;
+  if (!eng.frame && v._internal.frame) eng.frame = { ...v._internal.frame };
   adoptFrame(eng, posRaw);
   const g = toGrid(eng, posRaw);
   const anchorPosition = describeGrid(eng, g);
@@ -1972,7 +2097,7 @@ export function evaluateObstacleTransit(state, unit, from, to) {
   if (!eng || !Array.isArray(eng.obstacles) || eng.obstacles.length === 0) return none;
   if (!from || !to) return none;
 
-  const frameState = makeReadOnlyFrameState(eng, from);
+  const frameState = makeReadOnlyFrameState(eng, from, state !== eng && state ? [state] : [], [unit]);
   let a, b;
   try {
     a = toGrid(frameState, from);
