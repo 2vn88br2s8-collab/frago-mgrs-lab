@@ -104,7 +104,7 @@ test("выбор наблюдателя ISTAR не предлагает все �
 test("панели заявки ОВгП и зон огня берут список из средств боя", () => {
   const src = fs.readFileSync(new URL("../ui/fire_mission_ui.js", import.meta.url), "utf8");
   assert((src.match(/listBattleFireAssetChoices\(/g) || []).length === 2, "оба списка");
-  assert(!/callSafe\(deps\.listFireSupportBatteries/.test(src), "старый список не используется");
+  assert(/Array\.isArray\(st0\.fireSupport\?\.batteries\)/.test(src), "список боя используется при наличии батарей");
 });
 
 const sum = summarize();

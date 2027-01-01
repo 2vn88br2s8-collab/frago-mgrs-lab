@@ -60,8 +60,14 @@ function gridOf(fs, p) {
   try { return toGrid(fs, p); } catch { return null; }
 }
 
+function gridEN(g) {
+  return { e: g.e ?? g.easting ?? g.eastingM, n: g.n ?? g.northing ?? g.northingM };
+}
+
 function gridDist(a, b) {
-  return Math.hypot(a.easting - b.easting, a.northing - b.northing);
+  const x = gridEN(a);
+  const y = gridEN(b);
+  return Math.hypot(x.e - y.e, x.n - y.n);
 }
 
 const MORTAR_WEAPON = /^mortar/i;
@@ -123,7 +129,7 @@ export function listBattleFireAssets(state, side, target = null) {
     let rangeM = null;
     let reachable = null;
     if (tg && b.position) {
-      rangeM = Math.round(gridDist({ easting: b.position.easting, northing: b.position.northing }, tg) * 10) / 10;
+      rangeM = Math.round(gridDist(b.position, tg) * 10) / 10;
       reachable = rangeM <= (def.maxRangeM ?? Infinity) && rangeM >= (def.minRangeM ?? 0);
     }
     const tp = batteryThroughput(b, { state: fs, gameState: state?.kind === "mgrs_fire_support" ? null : state, turn: fs.turn, turnDurationMin: tdm });

@@ -297,7 +297,7 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
 
   function refreshBatteries() {
     const st0 = stateOf();
-    const list = st0 && (st0.fireSupport || Array.isArray(st0.units))
+    const list = st0 && (Array.isArray(st0.fireSupport?.batteries))
       ? listBattleFireAssetChoices(st0, side(), st.target ?? undefined)
       : callSafe(deps.listFireSupportBatteries, st0, side(), st.target ?? undefined);
     st.batteries = Array.isArray(list) ? list : [];
@@ -537,7 +537,7 @@ export function mountFireZoneSection(container, deps = {}, options = {}) {
 
   function refreshBatteries() {
     const st0 = stateOf();
-    if (st0 && (st0.fireSupport || Array.isArray(st0.units))) {
+    if (st0 && (Array.isArray(st0.fireSupport?.batteries))) {
       const list = listBattleFireAssetChoices(st0, side());
       st.batteries = Array.isArray(list) ? list : [];
     } else st.batteries = Array.isArray(options.batteries) ? options.batteries : [];
