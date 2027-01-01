@@ -979,6 +979,7 @@ const IMPASSABLE_CROSSING_STATUSES = new Set(["destroyed", "removed", "dismantle
 export function isCrossingImpassable(c) {
   if (!c || typeof c !== "object") return false;
   if (c.destroyed === true || c.removed === true) return true;
+  if (typeof c.hp === "number" && c.hp <= 0) return true;
   return typeof c.status === "string" && IMPASSABLE_CROSSING_STATUSES.has(c.status);
 }
 
