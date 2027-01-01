@@ -5307,6 +5307,7 @@ export function initMgrsHud() {
       restoreWarnings,
       weather: battleWeatherPreload.phase !== "idle" ? { phase: battleWeatherPreload.phase, loaded: battleWeatherPreload.loaded } : null,
     });
+    syncBattleTerrainLoadingIndicator();
     syncBattleWeatherHud();
     syncDeploymentStartGate();
   }
@@ -5827,6 +5828,40 @@ export function initMgrsHud() {
     const host = istarWeatherHost();
     if (!host) return;
     if (battleWeatherHudEl && battleWeatherHudEl.parentElement !== host) host.appendChild(battleWeatherHudEl);
+    const status = battleTerrainStatusUi && battleTerrainStatusUi.root;
+    if (status && status.parentElement !== host) {
+      host.appendChild(status);
+      status.classList.add("bt-status-in-istar");
+    }
+  }
+
+  let battleTerrainLoadingBtn = null;
+  function syncBattleTerrainLoadingIndicator() {
+    if (typeof document === "undefined") return;
+    const root = battleTerrainStatusUi && battleTerrainStatusUi.root;
+    const loading = Boolean(root && !root.hidden && !root.querySelector('[data-bt="cancel"]').hidden);
+    if (!battleTerrainLoadingBtn) {
+      if (!loading) return;
+      const meta = document.querySelector(".tt-topbar .tt-meta");
+      if (!meta) return;
+      battleTerrainLoadingBtn = document.createElement("button");
+      battleTerrainLoadingBtn.type = "button";
+      battleTerrainLoadingBtn.id = "ttBattleTerrainLoading";
+      battleTerrainLoadingBtn.className = "bt-loading-indicator";
+      battleTerrainLoadingBtn.title = "Загрузка местности и погоды: открыть ISTAR";
+      battleTerrainLoadingBtn.setAttribute("aria-label", battleTerrainLoadingBtn.title);
+      battleTerrainLoadingBtn.setAttribute("aria-controls", "ttBattleTerrainStatus");
+      const ring = document.createElement("span");
+      ring.className = "bt-loading-ring";
+      ring.setAttribute("aria-hidden", "true");
+      battleTerrainLoadingBtn.appendChild(ring);
+      battleTerrainLoadingBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.dispatchEvent(new CustomEvent("tt-open-istar-status"));
+      });
+      meta.insertBefore(battleTerrainLoadingBtn, meta.firstChild);
+    }
+    if (battleTerrainLoadingBtn.hidden !== !loading) battleTerrainLoadingBtn.hidden = !loading;
   }
 
 
@@ -6103,6 +6138,7 @@ export function initMgrsHud() {
     if (battleTerrainPreload.phase === "loading") resetBattleTerrainPreload();
     if (!battleWeatherPreload.battleActive && battleWeatherPreload.phase === "loading") resetBattleWeatherPreload();
     if (battleTerrainStatusUi) battleTerrainStatusUi.hide();
+    syncBattleTerrainLoadingIndicator();
     if (typeof document !== "undefined" && document.body) {
       document.body.classList.remove("deployment-active");
     }
@@ -7570,12 +7606,22 @@ export function initMgrsHud() {
         syncHqTabs(pages);
       }
     }
+    document.addEventListener("tt-open-istar-status", () => {
+      openHq("istar");
+      placeBattleWeatherInIstar();
+      const status = battleTerrainStatusUi && battleTerrainStatusUi.root;
+      if (status) status.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
     const obs = new MutationObserver(() => {
       if (syncing) return;
       syncing = true;
       try {
         const hqOpen = modal.dataset.kind === "reserves" && !modal.hidden;
         if (hqOpen) buildHq();
+        else if ((battleTerrainStatusUi && !battleTerrainStatusUi.root.isConnected) || (battleWeatherHudEl && !battleWeatherHudEl.isConnected)) {
+          // Другое окно заменило содержимое «Штаба»: сохраняем статус в скрытой панели ISTAR.
+          placeBattleWeatherInIstar();
+        }
         else if (coaIstarUi.isOpen() && !coaIstarUi.isPicking() && modal.hidden) {
           // COA закрыт вместе с окном «Штаб»
         }

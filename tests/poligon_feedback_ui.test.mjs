@@ -161,6 +161,27 @@ await test("6. ВОП/РОП перерисовываются и после см
 });
 
 for (let i = 0; i < 80; i++) { await sleep(500); if (!(await evalJs("document.querySelector('[data-dep=start]')?.disabled"))) break; }
+await sleep(300);
+await test("6a. Статус местности на развёртывании находится в ISTAR, подробности раскрываются там же", async () => {
+  for (let i = 0; i < 40; i++) {
+    if (await evalJs("document.getElementById('ttBattleTerrainStatus').classList.contains('bt-status-collapsed')")) break;
+    await sleep(250);
+  }
+  const closed = await evalJs("(() => { const s = document.getElementById('ttBattleTerrainStatus'); const b = document.getElementById('ttBattleTerrainLoading'); return { hidden: s.hidden, inIstar: !!s.closest('[data-hq-page=istar], [data-mci-pane=istar]'), height: s.getBoundingClientRect().height, spinnerVisible: !!b && !b.hidden && b.getBoundingClientRect().height > 0 }; })()");
+  assert(!closed.hidden && closed.inIstar && closed.height === 0 && !closed.spinnerVisible, JSON.stringify(closed));
+  await evalJs("document.getElementById('ttHqEdgeTab').click()");
+  await sleep(500);
+  await evalJs("document.querySelector('[data-hq-tab=istar]').click()");
+  await sleep(700);
+  const compact = await evalJs("(() => { const s = document.getElementById('ttBattleTerrainStatus'); const r = s.getBoundingClientRect(); const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return { inIstar: !!s.closest('[data-hq-page=istar]'), collapsed: s.classList.contains('bt-status-collapsed'), height: r.height, hit: !!hit && s.contains(hit) }; })()");
+  assert(compact.inIstar && compact.collapsed && compact.height > 0 && compact.hit, JSON.stringify(compact));
+  const expanded = await evalJs("(() => { const s = document.getElementById('ttBattleTerrainStatus'); s.querySelector('[data-bt=toggle]').click(); const n = s.querySelector('[data-bt=note]'); return { expanded: s.querySelector('[data-bt=toggle]').getAttribute('aria-expanded'), rows: [...s.querySelectorAll('.bt-status-row')].filter(x => x.getBoundingClientRect().height > 0).length, noteOk: n.hidden || n.getBoundingClientRect().height > 0 }; })()");
+  assert(expanded.expanded === "true" && expanded.rows > 0 && expanded.noteOk, JSON.stringify(expanded));
+  await evalJs("document.querySelector('#ttBattleTerrainStatus [data-bt=toggle]').click()");
+  await evalJs("document.querySelector('.tp-modal [data-tp=modalClose]').click()");
+  await sleep(400);
+});
+
 await evalJs("document.querySelector('[data-dep=start]')?.click()");
 await sleep(2500);
 
@@ -183,11 +204,11 @@ await test("7. Погода не плавает над картой, а пока
   await shot("feedback-istar-weather-390x844.png");
 });
 
-await test("8. Статус «Местность и погода» остаётся компактной плашкой на карте; предупреждения восстановления доступны", async () => {
-  const s = await evalJs("(() => { const s = document.getElementById('ttBattleTerrainStatus'); const b = s.querySelector('[data-bt=toggle]'); return { onMap: !s.closest('[data-ux=istarWeather]'), collapsed: s.classList.contains('bt-status-collapsed'), hidden: s.hidden, note: !!s.querySelector('[data-bt=note]'), toggle: !!b }; })()");
-  assert(s.onMap && s.note && s.toggle, "статус остаётся компактной плашкой на карте, предупреждения доступны: " + JSON.stringify(s));
-  const floating = await evalJs("[...document.querySelectorAll('.bw-hud')].filter(e => getComputedStyle(e).position === 'fixed' && !e.hidden).length");
-  assert.equal(floating, 0, "плавающих строк погоды нет");
+await test("8. Статус «Местность и погода» находится во вкладке ISTAR; предупреждения восстановления доступны", async () => {
+  const s = await evalJs("(() => { const s = document.getElementById('ttBattleTerrainStatus'); const b = s.querySelector('[data-bt=toggle]'); return { inIstar: !!s.closest('[data-hq-page=istar] [data-ux=istarWeather]'), position: getComputedStyle(s).position, note: !!s.querySelector('[data-bt=note]'), toggle: !!b }; })()");
+  assert(s.inIstar && s.position === "static" && s.note && s.toggle, JSON.stringify(s));
+  const floating = await evalJs("[...document.querySelectorAll('.bw-hud, .bt-status')].filter(e => ['fixed', 'absolute'].includes(getComputedStyle(e).position) && !e.hidden).length");
+  assert.equal(floating, 0, "плавающих строк погоды и статуса нет");
 });
 
 await test("9. Лист «Заявка ОВгП»: ручка и точки привязки касанием", async () => {
