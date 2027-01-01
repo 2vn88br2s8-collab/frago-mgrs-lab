@@ -436,6 +436,122 @@ test("цепочка vehicle_casevac: сторона игрока не двиг�
   assert.equal(vcTask.status, "done", vcTask.reasonRu);
 });
 
+function stageBattalionMedical(st) {
+  const med = at(-300, -4800);
+  const car = at(200, -4600);
+  const r = TE.setCasevacStaging(st, {
+    stabilizationPoint: { id: "zsu_bn_medical", pos: med },
+    medevacVehicle: { id: "zsu_bn_med#0", pos: car, homeStabPointId: "zsu_bn_medical" },
+  });
+  assert.equal(r.ok, true, r.reason);
+  return { med, car };
+}
+
+function assertValidVehiclePosition(v) {
+  assert.ok(v, "медмашина существует");
+  assert.ok(Number.isFinite(v.pos?.lat) && Number.isFinite(v.pos?.lon), "действительная позиция медмашины: " + JSON.stringify(v.pos));
+}
+
+test("заранее размещённая через setCasevacStaging медмашина сохраняет позицию и проходит assigned -> done", () => {
+  const st = makeBattle({ turnDurationMin: 2 });
+  const { med, car } = stageBattalionMedical(st);
+  const sq = U(st, "zsu_mr1_pl1_sq1");
+  const [s1] = woundSoldiers(sq, 1, "moderate");
+  assert.equal(TE.submitCasevacRequest(st, { unitId: sq.id, soldierIds: [s1.id] }).ok, true);
+  const task = st.logisticsTasksBySide.zsu.tasks.find((x) => x.kind === "evac_casualties");
+  assert.equal(TQ.assignLogisticsTask(st, "zsu", task.id, "zsu_bn_med#0").ok, true);
+
+  TE.resolveTurn(st, { ai: false });
+  assert.equal(task.status, "en_route", task.reasonRu);
+  const v = st.casevac.vehicles[0];
+  assertValidVehiclePosition(v);
+  assert.ok(distanceMeters(v.assignment.pickupPos, ANCHOR) < 5);
+  assert.ok(distanceMeters(v.route.from, car) < 5, "выезд с размещённой позиции, а не с позиции подразделения");
+  assert.ok(distanceMeters(v.pos, car) > 50, "машина движется");
+  assert.ok(distanceMeters(v.pos, car) <= 45000 / 60 * st.turnDurationMin + 5);
+  assert.equal(st.casevac.vehicles.length, 1);
+
+  const seen = runUntilDone(st, task, 40);
+  assertValidVehiclePosition(v);
+  assert.equal(task.status, "done", task.reasonRu);
+  assert.ok(seen.includes("executing"), seen.join(","));
+  assert.equal(s1.evacuated, true);
+  assert.ok(distanceMeters(v.pos, med) < 5, "выгрузка на размещённом медпункте");
+});
+
+test("частичные рейсы размещённой медмашины: остаток вывозится следующими рейсами без ошибки вместимости", () => {
+  const st = makeBattle();
+  stageBattalionMedical(st);
+  const sq = U(st, "zsu_mr1_pl1_sq1");
+  const ws = woundSoldiers(sq, 5, "moderate");
+  assert.equal(TE.submitCasevacRequest(st, { unitId: sq.id, soldierIds: ws.map((s) => s.id) }).ok, true);
+
+  for (let i = 0; i < 40 && !ws.every((s) => s.evacuated); i++) {
+    const open = st.logisticsTasksBySide.zsu.tasks.some((x) => x.kind === "evac_casualties" && ["pending", "assigned", "en_route", "executing"].includes(x.status));
+    if (!open) TQ.generateLogisticsRequests(st, "zsu");
+    for (const x of st.logisticsTasksBySide.zsu.tasks) {
+      if (x.kind === "evac_casualties" && x.status === "pending") {
+        assert.equal(TQ.assignLogisticsTask(st, "zsu", x.id, "zsu_bn_med#0").ok, true);
+      }
+    }
+    TE.resolveTurn(st, { ai: false });
+    assertValidVehiclePosition(st.casevac.vehicles[0]);
+  }
+  const tasks = st.logisticsTasksBySide.zsu.tasks.filter((x) => x.kind === "evac_casualties");
+  for (const x of tasks) {
+    assert.doesNotMatch(x.reasonRu, /Недостаточно вместимости/);
+    assert.equal(x.status, "done", x.reasonRu);
+  }
+  assert.equal(tasks.length, 3);
+  assert.ok(ws.every((s) => s.evacuated === true));
+  assert.equal(st.casevac.vehicles[0].loadingPlan.length, 0);
+});
+
+for (const afterStart of [false, true]) {
+  test("ошибка обработчика освобождает план погрузки (" + (afterStart ? "в пути" : "при выезде") + "), следующий рейс выполняется", () => {
+    const st = makeBattle();
+    stageBattalionMedical(st);
+    const sq = U(st, "zsu_mr1_pl1_sq1");
+    const ws = woundSoldiers(sq, 3, "moderate");
+    assert.equal(TE.submitCasevacRequest(st, { unitId: sq.id, soldierIds: ws.map((s) => s.id) }).ok, true);
+    const task = st.logisticsTasksBySide.zsu.tasks.find((x) => x.kind === "evac_casualties");
+    assert.equal(TQ.assignLogisticsTask(st, "zsu", task.id, "zsu_bn_med#0").ok, true);
+    if (afterStart) {
+      TE.resolveTurn(st, { ai: false });
+      assert.equal(task.status, "en_route", task.reasonRu);
+    }
+
+    const fork = st.rng.fork;
+    st.rng.fork = () => { throw new Error("тестовая ошибка"); };
+    try {
+      handleEvacCasualtiesTask(st, task, { turnNumber: st.turn, turnMinutes: st.turnDurationMin, assetUnit: U(st, "zsu_bn_med_unit") });
+    } finally {
+      delete st.rng.fork;
+      if (st.rng.fork !== fork) st.rng.fork = fork;
+    }
+    const v = st.casevac.vehicles[0];
+    assert.equal(task.status, "failed");
+    assert.match(task.reasonRu, /тестовая ошибка/);
+    assert.equal(task.assignedAssetId, "zsu_bn_med#0");
+    assert.equal(v.loadingPlan.length, 0);
+    assert.equal(v.onboard.length, 0);
+    assert.equal(v.stage, "idle_at_stab");
+    assert.equal(st.casevac.queue.flatMap((q) => q.casualties).length, 3, "все раненые возвращены в очередь без дублей");
+
+    for (let i = 0; i < 30 && !ws.every((s) => s.evacuated); i++) {
+      TQ.generateLogisticsRequests(st, "zsu");
+      for (const x of st.logisticsTasksBySide.zsu.tasks) {
+        if (x.kind === "evac_casualties" && x.status === "pending") {
+          assert.equal(TQ.assignLogisticsTask(st, "zsu", x.id, "zsu_bn_med#0").ok, true);
+        }
+      }
+      TE.resolveTurn(st, { ai: false });
+    }
+    for (const x of st.logisticsTasksBySide.zsu.tasks) assert.doesNotMatch(x.reasonRu, /Недостаточно вместимости/);
+    assert.ok(ws.every((s) => s.evacuated === true), JSON.stringify(st.logisticsTasksBySide.zsu.tasks.map((x) => [x.status, x.reasonRu])));
+  });
+}
+
 test("гигиена: без Math.random и запрещённой аббревиатуры", () => {
   for (const rel of ["../src/evac_task_executor.js", "./evac_task_queue.test.mjs"]) {
     const src = readFileSync(new URL(rel, import.meta.url), "utf8");

@@ -10,6 +10,7 @@ import * as SH from "../src/save_history.js";
 import { generatePlatoon, inflictWound } from "../src/soldier_model.js";
 import { offsetMeters, distanceMeters, describePosition } from "../src/mgrs.js";
 import { createRng } from "../src/rng.js";
+import { assignLogisticsTask, generateLogisticsRequests, getLogisticsTasks } from "../src/logistics_task_queue.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ANCHOR = { lat: 50.6025, lon: 30.1895 };
@@ -65,6 +66,23 @@ function woundedOf(unit, n) {
   const list = unit.soldiers.filter((s) => !s.isPlatoonMedic).slice(0, n);
   for (const s of list) inflictWound(s, { severity: "moderate", location: "leg" });
   return list;
+}
+
+// requirement change 2027-01-01: no automatic logistics for player per user
+// Игрок назначает размещённую штатную медмашину на ожидающую задачу эвакуации (в том числе на новый рейс для остатка).
+function assignPlayerEvac(st) {
+  const side = "zsu";
+  const find = () => getLogisticsTasks(st, side).tasks.find((t) => t.kind === "evac_casualties" && t.status === "pending");
+  let task = find();
+  if (!task) {
+    const open = getLogisticsTasks(st, side).tasks.some((t) => t.kind === "evac_casualties" && ["assigned", "en_route", "executing"].includes(t.status));
+    if (open || !st.casevac.queue.some((q) => q.casualties.length > 0)) return;
+    generateLogisticsRequests(st, side);
+    task = find();
+  }
+  if (!task) throw new Error("нет ожидающей задачи evac_casualties");
+  const r = assignLogisticsTask(st, side, task.id, st.casevac.vehicles[0].id);
+  if (!r.ok) throw new Error("назначение эвакуации: " + r.reasonRu);
 }
 
 const gh = (s) => (typeof s.goldenHourElapsedMin === "number" ? s.goldenHourElapsedMin : s.tccc?.casualty?.minute ?? 0);
@@ -149,14 +167,17 @@ test("submitCasevacRequest ставит реальную заявку и не л
 
 suite("Челночный цикл через resolveTurn");
 // requirement change 2027-01-01: no non-TOE units per user
+// requirement change 2027-01-01: no automatic logistics for player per user
 test("выезд → погрузка → доставка → автоматический второй рейс при превышении вместимости", () => {
   const st = toeWorld();
   const z1 = st.units[0];
   const ws = woundedOf(z1, 3);
   assert(TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: ws.map((s) => s.id) }).ok);
+  assignPlayerEvac(st);
   const stages = [st.casevac.vehicles[0].stage];
   const deliveredByTurn = [];
   for (let t = 0; t < 6; t++) {
+    if (t > 0) assignPlayerEvac(st);
     TE.resolveTurn(st);
     const s = st.casevac.vehicles[0].stage;
     if (stages[stages.length - 1] !== s) stages.push(s);
@@ -168,8 +189,10 @@ test("выезд → погрузка → доставка → автомати�
   assert(/Прибытие к точке погрузки/.test(texts), "прибытие и погрузка");
   assert(/Погрузка завершена/.test(texts));
   assert(/Доставлен на стабпункт/.test(texts), "доставка на стабпункт");
-  assert(/Автоматический челночный рейс №2/.test(texts), "автоматический второй рейс");
-  assert(st.events.some((e) => e.type === "vehicle_auto_sortie"), "событие второго рейса в world.events");
+  // requirement change 2027-01-01: no automatic logistics for player per user
+  assert(/Выезд медмашины по задаче: .* к точке погрузки за 1 ранеными/.test(texts), "второй рейс по назначению игрока");
+  // requirement change 2027-01-01: no automatic logistics for player per user
+  assert(st.events.filter((e) => e.type === "vehicle_dispatched").length === 2, "событие второго рейса в world.events");
   assertEqual(st.casevac.delivered.length, 3, "все трое доставлены");
   assert(deliveredByTurn[0] < 3, "за первый ход доставлены не все (вместимость лежачих 2)");
   const turns = new Set(st.casevac.delivered.map((d) => d.deliveredTurn));
@@ -185,6 +208,7 @@ test("выезд → погрузка → доставка → автомати�
 });
 
 // requirement change 2027-01-01: no non-TOE units per user
+// requirement change 2027-01-01: no automatic logistics for player per user
 test("наблюдаются стадии движения к точке погрузки, погрузки, движения на стабпункт и выгрузки", () => {
   const st = toeWorld(21);
   const z1 = st.units[0];
@@ -192,6 +216,7 @@ test("наблюдаются стадии движения к точке пог�
   const far = offsetMeters(ANCHOR, 0, -4500);
   assert(TE.setCasevacStaging(st, { stabilizationPoint: { pos: { lat: far.lat, lon: far.lon } } }).ok);
   assert(TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: [a.id] }).ok);
+  assignPlayerEvac(st);
   const seen = new Set([st.casevac.vehicles[0].stage]);
   let evSeen = 0;
   const evStage = { vehicle_dispatched: "en_route_to_pickup", vehicle_auto_sortie: "en_route_to_pickup", vehicle_arrived_pickup: "loading",
@@ -214,16 +239,19 @@ test("наблюдаются стадии движения к точке пог�
 
 suite("Нет двойного тика TCCC");
 // requirement change 2027-01-01: no non-TOE units per user
+// requirement change 2027-01-01: no automatic logistics for player per user
 test("управляемый челноком раненый: ровно turnMinutes за ход; неуправляемый тоже; после доставки ЗЧ стоит", () => {
   const st = toeWorld();
   const z1 = st.units[0];
   const [m1, m2, m3, free] = woundedOf(z1, 4);
   assert(TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: [m1.id, m2.id, m3.id] }).ok);
+  assignPlayerEvac(st);
   const managed = [m1, m2, m3];
   let prevM = managed.map(gh);
   let prevF = gh(free);
   const deliveredAt = new Map();
   for (let t = 1; t <= 6; t++) {
+    if (t > 1) assignPlayerEvac(st);
     TE.resolveTurn(st);
     managed.forEach((s, i) => {
       const cur = gh(s);
@@ -294,15 +322,17 @@ test("одинаковый seed → одинаковые world.casevac, собы
 });
 
 // requirement change 2027-01-01: no non-TOE units per user
+// requirement change 2027-01-01: no automatic logistics for player per user
 test("сохранение/загрузка JSON: после round-trip челнок работает с актуальными бойцами мира", () => {
   const st = toeWorld(9);
   const z1 = st.units[0];
   const ws = woundedOf(z1, 3);
   TE.submitCasevacRequest(st, { unitId: "z1", soldierIds: ws.map((s) => s.id) });
+  assignPlayerEvac(st);
   TE.resolveTurn(st);
   const loaded = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
   loaded.rng = createRng(loaded.rng._seed ?? loaded.seed, loaded.rng._state, loaded.rng._calls);
-  for (let i = 0; i < 4; i++) { TE.resolveTurn(st); TE.resolveTurn(loaded); }
+  for (let i = 0; i < 4; i++) { assignPlayerEvac(st); assignPlayerEvac(loaded); TE.resolveTurn(st); TE.resolveTurn(loaded); }
   const ids = ws.map((s) => s.id);
   const got = ids.map((id) => { const s = loaded.units[0].soldiers.find((x) => x.id === id); return Boolean(s.evacuated); });
   assert(got.every(Boolean), "после загрузки доставка отмечается на бойцах мира: " + got.join(","));
