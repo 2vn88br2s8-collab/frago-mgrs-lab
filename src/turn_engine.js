@@ -4920,20 +4920,18 @@ function snapshotLogisticsRoutes(state) {
     const hit = protectedLogisticsTaskOfUnit(state, unit);
     if (!hit) continue;
     const fields = {};
-    for (const k of ["route", "etaMin", "etaTurns", "maneuverMode", "tacticalAction", "order"]) {
+    // Только поля маршрута движения. Приказ, режим манёвра, тактическое действие
+    // и реакция на контакт не сохраняются и не восстанавливаются.
+    for (const k of ["route", "etaMin", "etaTurns"]) {
       fields[k] = { present: Object.prototype.hasOwnProperty.call(unit, k), value: unit[k] };
     }
-    const v = hit.vehicle;
     saved.push({
       unit, task: hit.task, fields,
       routeFields: unit.route ? {
         logisticsTaskFor: unit.route.logisticsTaskFor,
-        maneuverMode: unit.route.maneuverMode,
         maneuverRoute: unit.route.maneuverRoute,
         points: unit.route.points,
       } : null,
-      vehicle: v,
-      vehicleFields: v ? { route: v.route, logisticsTaskId: v.logisticsTaskId, assignment: v.assignment } : null,
     });
   }
   return saved.length ? saved : null;
@@ -4951,13 +4949,12 @@ function restoreLogisticsRoutes(saved) {
     if (u.route && item.routeFields) {
       const rf = item.routeFields;
       if (rf.logisticsTaskFor !== undefined) u.route.logisticsTaskFor = rf.logisticsTaskFor;
-      if (rf.maneuverMode !== undefined) u.route.maneuverMode = rf.maneuverMode;
       if (rf.maneuverRoute !== undefined) u.route.maneuverRoute = rf.maneuverRoute;
       if (rf.points !== undefined) u.route.points = rf.points;
     }
-    // Сохранённые партии могли уже получить оборонительный приказ ИИ, останавливающий движение.
-    if (HOLD_ACTIONS.has(u.tacticalAction) && u.order?.source === "ai") u.tacticalAction = null;
-    if (item.vehicle) Object.assign(item.vehicle, item.vehicleFields);
+    // Оборонительное действие ИИ останавливает движение по сохранённому маршруту.
+    // Снимается только оно; приказ и реакция на контакт не переписываются.
+    if (u.route && HOLD_ACTIONS.has(u.tacticalAction) && u.order?.source === "ai") u.tacticalAction = null;
   }
 }
 

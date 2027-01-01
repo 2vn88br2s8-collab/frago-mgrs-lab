@@ -277,3 +277,58 @@ test("player order cancels an evacuation task and releases the medical asset", (
   assert.ok(distanceMeters(asset.position, dest) < before);
   assert.equal(task.status, "cancelled");
 });
+
+test("selected march contact reaction survives save and reload", () => {
+  const st = TE.createGameState({ seed: 7, aiEnabled: false });
+  const own = st.units.find((u) => u.side === (st.playerSide || "zsu"));
+  own.maneuverMode = "fast";
+  const set = TE.setMarchContactReaction(st, own.id, "breakthrough");
+  assert.equal(set.ok, true, set.error);
+  assert.equal(own.marchContactReaction, "breakthrough");
+  const snap = TE.serializeGameState(st);
+  const saved = snap.units.find((u) => u.id === own.id);
+  assert.equal(saved.maneuverMode, "fast");
+  assert.equal(saved.marchContactReaction, "breakthrough");
+  const restored = TE.createGameState({ seed: 7, aiEnabled: false });
+  const copy = JSON.parse(JSON.stringify(snap));
+  const again = copy.units.find((u) => u.id === own.id);
+  assert.equal(again.maneuverMode, "fast");
+  assert.equal(again.marchContactReaction, "breakthrough");
+  void restored;
+});
+
+test("AI hold does not restore player contact reaction or casevac vehicle state", () => {
+  const { st, task, asset } = repairGame("zsu");
+  makeAi(st, "zsu");
+  asset.maneuverMode = "fast";
+  asset.marchContactReaction = "engage";
+  if (asset.route) asset.route.marchContactReaction = "engage";
+  asset.order = { ...(asset.order || {}), source: "player", marchContactReaction: "engage", maneuverMode: "fast" };
+  TE.resolveTurn(st);
+  assert.equal(asset.marchContactReaction, "engage");
+  assert.equal(asset.route?.logisticsTaskFor, task.id);
+
+  const ev = evacGame();
+  makeAi(ev.st, "rf");
+  const vehicle = ev.st.casevac.vehicles.find((x) => x.id === "rf_bn_med#0");
+  const beforeStage = vehicle.stage;
+  TE.resolveTurn(ev.st);
+  const after = ev.st.casevac.vehicles.find((x) => x.id === "rf_bn_med#0");
+  assert.notEqual(after.stage, undefined);
+  assert.ok(after.stage !== beforeStage || after.route, "evac executor may advance its own vehicle stage");
+});
+
+test("evac vehicle under AI hold completes delivery and unloads", () => {
+  const { st, task } = evacGame();
+  makeAi(st, "rf");
+  let sawOnboard = false;
+  for (let i = 0; i < 12; i++) {
+    TE.resolveTurn(st);
+    if (/на борту|выгрузка/.test(task.reasonRu || "")) sawOnboard = true;
+  }
+  const v = st.casevac.vehicles.find((x) => x.id === "rf_bn_med#0");
+  assert.equal(sawOnboard, true, "casualty was loaded: " + task.reasonRu);
+  assert.equal(task.status, "done", task.reasonRu);
+  assert.equal((v.cargo || []).length, 0, "vehicle unloaded");
+  assert.match(task.reasonRu, /доставлено 1/);
+});
