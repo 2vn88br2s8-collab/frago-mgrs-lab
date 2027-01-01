@@ -233,7 +233,7 @@ test("old save: legacy repair dispatch is dropped, tagged routes cleared, and on
   TE.resolveTurn(saved);
   assert.equal(migrated(saved).length, 1, "migration is logged only once");
 
-  // Direct call, as used by the interface when restoring a save.
+  // Direct call to the migration helper.
   const direct = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
   U(direct, "t1").route = { waypoints: [at(100, -1000)], points: [] };
   const otherRoute = structuredClone(U(direct, "t1").route);
@@ -247,4 +247,48 @@ test("old save: legacy repair dispatch is dropped, tagged routes cleared, and on
   TE.resolveTurn(normal);
   assert.equal(Object.hasOwn(normal, "repairDispatch"), false);
   assert.equal(migrated(normal).length, 0);
+});
+
+test("engine relink on resolveTurn migrates an old save and stops the legacy repair movement", () => {
+  const st = game();
+  st.turnDurationMin = 1;
+  immobilize(U(st, "z1"));
+  const routed = TE.setUnitRoute(st, "m1", [at(0, -150)]);
+  assert.equal(routed.ok, true, routed.error);
+  U(st, "m1").route.repairDispatchFor = "z1";
+  st.repairDispatch = {
+    z1: { repairUnitId: "m1", startedTurn: st.turn, arrivedTurn: null, repairStartedTurn: null },
+  };
+  const start = { lat: U(st, "m1").position.lat, lon: U(st, "m1").position.lon };
+
+  // Control: the same route, if followed, moves the repair unit.
+  const control = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  delete control.repairDispatch;
+  TE.resolveTurn(control);
+  assert.notDeepEqual(
+    { lat: U(control, "m1").position.lat, lon: U(control, "m1").position.lon },
+    start,
+    "the saved route is a real movement route",
+  );
+
+  // Loaded old save goes through resolveTurn -> relinkLoadedState.
+  const loaded = JSON.parse(JSON.stringify(TE.serializeGameState(st)));
+  TE.resolveTurn(loaded);
+  assert.equal(Object.hasOwn(loaded, "repairDispatch"), false);
+  assert.equal(U(loaded, "m1").route, null);
+  const entries = loaded.log.filter((l) => l.text === "Автоматические выезды ремонтников из старого сохранения отменены. Ремонт выполняется только по назначенной задаче логистики.");
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].category, "восстановление машин");
+  assert.deepEqual({ lat: U(loaded, "m1").position.lat, lon: U(loaded, "m1").position.lon }, start);
+
+  TE.resolveTurn(loaded);
+  assert.equal(U(loaded, "m1").route, null);
+  assert.deepEqual({ lat: U(loaded, "m1").position.lat, lon: U(loaded, "m1").position.lon }, start);
+  assert.equal(loaded.log.filter((l) => /старого сохранения отменены/.test(l.text)).length, 1);
+
+  const without = game();
+  const noLegacy = JSON.parse(JSON.stringify(TE.serializeGameState(without)));
+  TE.resolveTurn(noLegacy);
+  assert.equal(Object.hasOwn(noLegacy, "repairDispatch"), false);
+  assert.equal(noLegacy.log.some((l) => /старого сохранения отменены/.test(l.text)), false);
 });
