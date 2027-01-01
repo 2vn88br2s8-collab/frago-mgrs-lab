@@ -3274,6 +3274,8 @@ function buildCapturedCommanderMap(state, commander, turn) {
       zones.push({ id: cp.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(cp.polygon), centre: deepClone(cp.centre ?? null) });
     }
   } else if (echelon === "company") {
+    const area = state.defensiveAreas?.[side] ?? state.sandboxVictory?.defensiveAreas?.[side] ?? task?.area ?? null;
+    if (Array.isArray(area?.polygon) && area.polygon.length >= 3) zones.push({ id: area.id ?? `captured_battalion_area_${commander.id}`, kind: "battalion_area", labelRu: "Район обороны батальона", polygon: deepClone(area.polygon), centre: deepClone(area.centre ?? null) });
     for (const rop of strongpoints.filter((zone) => zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))) {
       if (Array.isArray(rop.polygon) && rop.polygon.length >= 3) zones.push({ id: rop.id, kind: "rop", labelRu: rop.nameRu || "РОП роты", polygon: deepClone(rop.polygon), centre: deepClone(rop.centre ?? null) });
       if (rop.cpArea && Array.isArray(rop.cpArea.polygon) && rop.cpArea.polygon.length >= 3) zones.push({ id: rop.cpArea.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(rop.cpArea.polygon), centre: deepClone(rop.cpArea.centre ?? null) });
