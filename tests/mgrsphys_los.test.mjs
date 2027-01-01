@@ -180,8 +180,8 @@ test("Кривизна Земли: на 10 км поправка d²/(8R) пер
 });
 
 test("LOS между опорными точками Гостомеля по MGRS", () => {
-  const a = L.hostomelReferencePoint("antonov_rwy15_threshold");
-  const b = L.hostomelReferencePoint("antonov_rwy33_threshold");
+  const a = L.localDatasetReferencePoint("antonov_rwy15_threshold");
+  const b = L.localDatasetReferencePoint("antonov_rwy33_threshold");
   const r = L.computeLineOfSight({ observer: a.mgrs, target: b.mgrs, observerGroundM: a.elevationM, targetGroundM: b.elevationM });
   assertNear(r.distanceM, 3500, 5, "длина ВПП 3500 м");
   assert(r.hasLOS);
@@ -290,7 +290,7 @@ test("Преодолимость уклона: в пределах maxSlopeDeg �
 suite("Опорные точки Гостомеля (AO, 36UUB)");
 
 test("Все точки в 36UUB, MGRS вычислен из lat/lon, round-trip ≤ 1,5 м", () => {
-  const pts = L.HOSTOMEL_AO_REFERENCE_POINTS;
+  const pts = L.LOCAL_DATASET_AO_REFERENCE_POINTS;
   assert(pts.length >= 6);
   for (const p of pts) {
     assert(p.mgrs.startsWith("36UUB"), p.id + " " + p.mgrs);
@@ -308,7 +308,7 @@ test("Все точки в 36UUB, MGRS вычислен из lat/lon, round-trip
 });
 
 test("Реалистичные расстояния между опорными точками", () => {
-  const P = (id) => L.hostomelReferencePoint(id).mgrs;
+  const P = (id) => L.localDatasetReferencePoint(id).mgrs;
   assertNear(M.distanceMeters(P("antonov_rwy15_threshold"), P("antonov_rwy33_threshold")), 3500, 5);
   const town = M.distanceMeters(P("antonov_airport_ref"), P("hostomel_center"));
   assert(town > 5500 && town < 7500, "аэропорт — центр Гостомеля " + town);

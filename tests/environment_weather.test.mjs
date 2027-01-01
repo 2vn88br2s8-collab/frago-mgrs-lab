@@ -99,7 +99,7 @@ test("здание и наблюдатель, поднятый выше лини
 });
 
 test("препятствия окружения terrain_dem AO Гостомеля учитываются", () => {
-  const env = T.createHostomelTerrainEnv();
+  const env = T.createLocalDatasetTerrainEnv("hostomel");
   const f = env.forests.find((z) => z.id === "moshchun_forest");
   const c = f.polygon.reduce((s, p) => ({ e: s.e + p.eastingM / f.polygon.length, n: s.n + p.northingM / f.polygon.length }), { e: 0, n: 0 });
   assertNear(T.obstacleHeightAt(c.e, c.n, env), 18, 1e-9);
@@ -423,8 +423,8 @@ test("результаты сериализуются в JSON без потер�
     E.resolveEnvironmentAtPoint(1, 2, { cloudProfileId: "clear" }, [E.createEnvironmentZone({ id: "z", preset: "artillery_smoke", centerX: 1, centerY: 2, radiusM: 50 })]),
   ];
   for (const r of results) assertEqual(JSON.stringify(roundTrip(r)), JSON.stringify(r), "JSON round-trip");
-  const a = JSON.stringify(E.evaluateSkylineLos({ x: 0, y: 0 }, { x: 800, y: 100 }, { terrainEnv: T.createHostomelTerrainEnv() }));
-  const b = JSON.stringify(E.evaluateSkylineLos({ x: 0, y: 0 }, { x: 800, y: 100 }, { terrainEnv: T.createHostomelTerrainEnv() }));
+  const a = JSON.stringify(E.evaluateSkylineLos({ x: 0, y: 0 }, { x: 800, y: 100 }, { terrainEnv: T.createLocalDatasetTerrainEnv("hostomel") }));
+  const b = JSON.stringify(E.evaluateSkylineLos({ x: 0, y: 0 }, { x: 800, y: 100 }, { terrainEnv: T.createLocalDatasetTerrainEnv("hostomel") }));
   assertEqual(a, b, "детерминизм");
   const r1 = E.createEnvironmentRng(42); const r2 = E.createEnvironmentRng(42);
   assertEqual(r1.next(), r2.next(), "поток src/rng.js детерминирован");

@@ -93,7 +93,7 @@ await test("2. Зона 37 без DEM: LOS, маршруты (legacy и fastest_
 });
 
 await test("3. Универсальный конструктор локального набора: совпадает с прежней средой, неизвестный id — ошибка", async () => {
-  const base = DEM.createHostomelTerrainEnv();
+  const base = DEM.createLocalTerrainEnv("hostomel");
   const generic = DEM.createLocalDatasetTerrainEnv("hostomel");
   assert.deepEqual(JSON.parse(JSON.stringify(generic)), JSON.parse(JSON.stringify(base)));
   assert.deepEqual(Object.keys(generic), Object.keys(base));
@@ -171,7 +171,7 @@ await test("8. createLocalTerrainEnv: id, bbox с пересечением, bbox
   assert.equal(flat.slopeAt({ lat: 48.21, lon: 37.32 }).slopeDeg, 0);
   assert.equal(DEM.createLocalTerrainEnv(BBOX37, { flatElevationM: 50 }).elevationAt({ lat: 48.21, lon: 37.32 }), 50);
   assert.throws(() => DEM.createLocalTerrainEnv("нет"), /неизвестный локальный набор данных/);
-  assert.equal(DEM.createHostomelTerrainEnv().kind, byId.kind);
+  assert.equal(DEM.createLocalDatasetTerrainEnv("hostomel").kind, byId.kind);
 });
 
 await test("9. Покрытие локального набора вычисляется по его геометрии: все опорные точки и вершины зон внутри bbox", async () => {
@@ -203,7 +203,7 @@ await test("9. Покрытие локального набора вычисля
 });
 
 await test("10. Среды локального набора отдают reliefStatus «рельеф: локальные данные»", () => {
-  for (const env of [DEM.createHostomelTerrainEnv(), DEM.createLocalTerrainEnv("hostomel"), DEM.createLocalDatasetTerrainEnv("hostomel"), DEM.createLocalTerrainEnv({ latMin: 50.55, latMax: 50.56, lonMin: 30.2, lonMax: 30.21 })]) {
+  for (const env of [DEM.createLocalDatasetTerrainEnv("hostomel"), DEM.createLocalTerrainEnv("hostomel"), DEM.createLocalDatasetTerrainEnv("hostomel"), DEM.createLocalTerrainEnv({ latMin: 50.55, latMax: 50.56, lonMin: 30.2, lonMax: 30.21 })]) {
     assert.deepEqual(env.reliefStatus, { loaded: true, flatFallback: false, baselineM: null, source: "local_dataset:hostomel", labelRu: "рельеф: локальные данные" });
   }
 });

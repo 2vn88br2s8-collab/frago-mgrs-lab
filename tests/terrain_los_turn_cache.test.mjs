@@ -12,7 +12,7 @@ import {
   getLosCacheStats,
 } from "../src/physical_los.js";
 import {
-  createHostomelTerrainEnv,
+  createLocalDatasetTerrainEnv,
   addOsmBuildingsToEnv,
   buildCombatEnvironmentForSquads,
 } from "../src/terrain_dem.js";
@@ -38,7 +38,7 @@ test("1. physical_los: fastLinear с earthCurvature и пустым obstacles: [
 
 test("2. physical_los: losCache кэширует DEM-лучи, ограничивает размер и сбрасывается при addOsmBuildingsToEnv / clearLosCache", () => {
   clearLosCache();
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const r1 = computeLineOfSight({
     observer: A,
     target: B,
@@ -106,7 +106,7 @@ test("3. theater_soil_map: getSoilLiteAtLatLon совпадает с getSoilAtLa
 
 test("4. terrain_dem: buildCombatEnvironmentForSquads с _fastLosTerrain даёт детерминированный и точный результат", () => {
   clearLosCache();
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const mkSquad = (id, side, e, n) => ({
     id, side,
     position: { eastingM: e, northingM: n, zone: 36, hemisphere: "N" },

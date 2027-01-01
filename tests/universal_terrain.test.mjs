@@ -59,7 +59,7 @@ await test("2. Локальные данные загружаются по пе�
   assert.equal(LOCAL.localTerrainDatasetsForBbox(far).length, 0);
   assert.ok(LOCAL.localAreaZonesForBbox(inside).length > 0);
   assert.equal(LOCAL.localAreaZonesForBbox(far).length, 0);
-  assert.equal(DEM.HOSTOMEL_TERRAIN_ZONES.length, ds[0].zones.length);
+  assert.equal(DEM.LOCAL_DATASET_TERRAIN_ZONES.length, ds[0].zones.length);
 });
 
 await test("3. Сетка AO выбирается по центру bbox: зона 37 и южное полушарие", () => {
@@ -124,7 +124,7 @@ await test("5. Активная сетка AO: setActiveAoGridFrame перекл
 
 await test("6. Встроенный локальный набор: окружение совпадает с данными файла", () => {
   const ds = LOCAL.defaultLocalTerrainDataset();
-  const env = DEM.createHostomelTerrainEnv();
+  const env = DEM.createLocalDatasetTerrainEnv("hostomel");
   assert.equal(env.kind, ds.envKind);
   assert.equal(env.ao, ds.aoLabelRu);
   assert.equal(env.zone, ds.grid.zone);

@@ -1286,9 +1286,3 @@ export function localDatasetReferencePoint(id) {
 }
 
 export { distanceMeters, azimuthDeg, offsetMeters, mgrsToLatLon, latLonToMgrs, utmToMgrs };
-
-/** @deprecated Устаревшее имя; используйте LOCAL_DATASET_AO_REFERENCE_POINTS. */
-export { LOCAL_DATASET_AO_REFERENCE_POINTS as HOSTOMEL_AO_REFERENCE_POINTS };
-
-/** @deprecated Устаревшее имя; используйте localDatasetReferencePoint. */
-export { localDatasetReferencePoint as hostomelReferencePoint };

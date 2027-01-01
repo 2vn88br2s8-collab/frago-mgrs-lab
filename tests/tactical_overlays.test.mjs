@@ -68,7 +68,7 @@ test("computeLosField: настраиваемая высота цели, рел�
   const hb = hf.cells.filter((c) => c.x >= 200);
   assert(hb.length > 0 && hb.every((c) => !c.visible && c.blockedBy === "terrain"), "холм перекрывает как рельеф");
   // реальный DEM Гостомеля + позиция MGRS / lat,lon / юнит
-  const env = T.createHostomelTerrainEnv();
+  const env = T.createLocalDatasetTerrainEnv("hostomel");
   const a = O.computeLosField("36UUB0129709498", { radiusM: 200, stepM: 50, terrainEnv: env });
   const b = O.computeLosField({ lat: a.observer.lat, lon: a.observer.lon }, { radiusM: 200, stepM: 50, terrainEnv: env });
   const c = O.computeLosField({ id: "u1", position: { x: a.observer.x, y: a.observer.y } }, { radiusM: 200, stepM: 50, terrainEnv: env });

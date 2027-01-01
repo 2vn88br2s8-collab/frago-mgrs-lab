@@ -1,7 +1,7 @@
 // Автономные тесты src/terrain_dem.js (Волна C3: DEM AO Гостомеля, укрытия, бой «боец против бойца»).
 import { readFileSync } from "node:fs";
 import * as T from "../src/terrain_dem.js";
-import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
+import { computeLineOfSight, LOCAL_DATASET_AO_REFERENCE_POINTS } from "../src/physical_los.js";
 import { findPath } from "../src/mgrs_pathfinding.js";
 import { planManeuverRoute } from "../src/maneuver_modes.js";
 import { createEngineeringState, startDigging } from "../src/engineering.js";
@@ -10,8 +10,8 @@ import { createSoldier } from "../src/soldier_model.js";
 import { offsetMeters, describePosition } from "../src/mgrs.js";
 import { suite, test, assert, assertEqual, assertNear, summarize } from "./harness.mjs";
 
-const env = T.createHostomelTerrainEnv();
-const REF = Object.fromEntries(HOSTOMEL_AO_REFERENCE_POINTS.map((p) => [p.id, p]));
+const env = T.createLocalDatasetTerrainEnv("hostomel");
+const REF = Object.fromEntries(LOCAL_DATASET_AO_REFERENCE_POINTS.map((p) => [p.id, p]));
 const mk = (e, n) => ({ eastingM: e, northingM: n, zone: 36, hemisphere: "N" });
 const centroid = (poly) => poly.reduce((s, p) => ({ e: s.e + p.eastingM / poly.length, n: s.n + p.northingM / poly.length }), { e: 0, n: 0 });
 const zone = (id) => env.zones.find((z) => z.id === id);
@@ -19,7 +19,7 @@ const zone = (id) => env.zones.find((z) => z.id === id);
 suite("terrain_dem: рельеф DEM AO Гостомеля");
 
 test("опорные точки AO воспроизводятся точно, пойма Ирпеня ниже ВПП, ВПП ниже возвышенностей", () => {
-  for (const p of HOSTOMEL_AO_REFERENCE_POINTS) assertNear(env.elevationAt(p), p.elevationM, 1e-6, p.id);
+  for (const p of LOCAL_DATASET_AO_REFERENCE_POINTS) assertNear(env.elevationAt(p), p.elevationM, 1e-6, p.id);
   const irpin = env.elevationAt(REF.irpin_bridge_hostomel);
   const host = env.elevationAt(REF.hostomel_center);
   const rwy = env.elevationAt(REF.antonov_airport_ref);
@@ -333,14 +333,14 @@ test("результат передаётся напрямую в resolveSquadEn
 suite("terrain_dem: детерминизм и статические проверки");
 
 test("детерминизм и JSON-сериализуемость дескрипторов зон", () => {
-  const e2 = T.createHostomelTerrainEnv();
+  const e2 = T.createLocalDatasetTerrainEnv("hostomel");
   for (let i = 0; i < 200; i++) {
     const e = 298000 + ((i * 61) % 12000); const n = 5602000 + ((i * 97) % 12000);
     assertEqual(e2.elevationAt(e, n), env.elevationAt(e, n));
   }
-  const json = JSON.stringify(T.HOSTOMEL_TERRAIN_ZONES);
+  const json = JSON.stringify(T.LOCAL_DATASET_TERRAIN_ZONES);
   const back = JSON.parse(json);
-  assertEqual(back.length, T.HOSTOMEL_TERRAIN_ZONES.length);
+  assertEqual(back.length, T.LOCAL_DATASET_TERRAIN_ZONES.length);
   const kinds = new Set(back.map((z) => z.kind));
   for (const k of ["building", "forest", "treeline", "river", "bridge", "ford", "railway", "level_crossing", "berm", "crater"]) assert(kinds.has(k), "есть зона " + k);
   for (const z of back) {

@@ -37,7 +37,7 @@ import { latLonToMgrs, mgrsToLatLon, distanceMeters, azimuthDeg } from "../src/m
 import { mountCoaIstarUI } from "./mgrs_coa_istar_ui.js";
 import { mountMenuMdmpUI } from "./mgrs_menu_mdmp.js";
 import { generatePlatoon, inflictWound, applyTcccTreatment, refreshSoldierMedicalState } from "../src/soldier_model.js";
-import { computeLineOfSight, HOSTOMEL_AO_REFERENCE_POINTS } from "../src/physical_los.js";
+import { computeLineOfSight, LOCAL_DATASET_AO_REFERENCE_POINTS } from "../src/physical_los.js";
 import { renderActionSvg } from "../src/nato_symbol_renderer.js";
 import { getSoilAtLatLon } from "../src/theater_soil_map.js";
 import {

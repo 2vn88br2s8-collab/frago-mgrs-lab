@@ -873,12 +873,6 @@ export function findLocalDatasetForBbox(bbox) {
   return ds ? { id: ds.id, bbox: { ...ds.extent } } : null;
 }
 
-/** Среда встроенного набора по умолчанию (или options.localDataset). */
-function createDefaultLocalDatasetTerrainEnv(options = {}) {
-  if (options.localDataset || !LOCAL_DATASET) return buildLocalTerrainEnv(options.localDataset ?? LOCAL_DATASET, options);
-  return createLocalDatasetTerrainEnv(LOCAL_DATASET.id, options);
-}
-
 function buildLocalTerrainEnv(DS, options = {}) {
   const DS_CONTROL = datasetControlPoints(DS);
   const DS_ZONES = datasetZones(DS);
@@ -1055,7 +1049,7 @@ function buildLocalTerrainEnv(DS, options = {}) {
 
 let DEFAULT_ENV = null;
 function defaultEnv() {
-  if (!DEFAULT_ENV) DEFAULT_ENV = createDefaultLocalDatasetTerrainEnv();
+  if (!DEFAULT_ENV) DEFAULT_ENV = LOCAL_DATASET ? createLocalDatasetTerrainEnv(LOCAL_DATASET.id) : buildLocalTerrainEnv(LOCAL_DATASET, {});
   return DEFAULT_ENV;
 }
 
@@ -1876,9 +1870,3 @@ export { getBuildingOpElevation, getBuildingCoverProfile, parseOsmLengthM, OSM_B
 export { distanceMeters };
 /** Опорные точки встроенного локального набора (данные). */
 export const LOCAL_DATASET_AO_REFERENCE_POINTS = Object.freeze((LOCAL_DATASET?.referencePoints ?? []).map((p) => Object.freeze({ ...p })));
-
-/** @deprecated Устаревшее имя; используйте createLocalDatasetTerrainEnv. */
-export { createDefaultLocalDatasetTerrainEnv as createHostomelTerrainEnv };
-
-/** @deprecated Устаревшее имя; используйте LOCAL_DATASET_TERRAIN_ZONES. */
-export { LOCAL_DATASET_TERRAIN_ZONES as HOSTOMEL_TERRAIN_ZONES };

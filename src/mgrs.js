@@ -673,6 +673,3 @@ function cubeRound(qf, rf) {
 }
 
 export const _internal = { HEX_S, DELTA };
-
-/** @deprecated Устаревшее имя; используйте LOCAL_DATASET_LEGACY_ANCHOR. */
-export { LOCAL_DATASET_LEGACY_ANCHOR as HOSTOMEL_LEGACY_ANCHOR };

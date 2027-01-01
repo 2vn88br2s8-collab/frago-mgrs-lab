@@ -11,7 +11,7 @@ import {
   createIntelState,
   buildIntelViewForSide,
 } from "../src/fow_istar.js";
-import { createHostomelTerrainEnv } from "../src/terrain_dem.js";
+import { createLocalDatasetTerrainEnv } from "../src/terrain_dem.js";
 import { clearLosCache, getLosCacheStats, computeLineOfSight } from "../src/physical_los.js";
 import {
   latLonToUtm,
@@ -29,7 +29,7 @@ const P37_B = { zone: 37, hemisphere: "N", eastingM: 380400, northingM: 5345300 
 
 test("1. fow_istar: terrainBetween, помеченный elevationAt и sampleStepM попадают в losCache", () => {
   clearLosCache();
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const obs = { id: "o1", side: "zsu", position: P36_A, optics: ["binoculars"] };
   const tgt = { id: "t1", side: "rf", position: P36_B };
 
@@ -61,7 +61,7 @@ test("1. fow_istar: terrainBetween, помеченный elevationAt и sampleSt
 });
 
 test("2. fow_istar: отсечение заведомо вне дальности в stepIntelForSide не меняет контакты (включая GMTI и освещение)", () => {
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const nearZ = { id: "z_near", side: "zsu", position: P36_A };
   const farR = { id: "r_far", side: "rf", position: { zone: 36, hemisphere: "N", eastingM: 308000, northingM: 5608500 } };
   const nearR = { id: "r_near", side: "rf", position: P36_B };
@@ -135,7 +135,7 @@ test("5. fow_istar: здания OSM не меняют исходный рель
     { x: 302180, y: 5606485 }, { x: 302210, y: 5606485 },
     { x: 302210, y: 5606515 }, { x: 302180, y: 5606515 },
   ];
-  const env = createHostomelTerrainEnv({ osmBuildings: [{ id: "b1", polygon, tags: { height: "18 m" } }] });
+  const env = createLocalDatasetTerrainEnv("hostomel", { osmBuildings: [{ id: "b1", polygon, tags: { height: "18 m" } }] });
   const obs = { id: "o", side: "zsu", position: oPos, optics: ["binoculars"] };
   const tgt = { id: "t", side: "rf", position: tPos };
   clearLosCache();

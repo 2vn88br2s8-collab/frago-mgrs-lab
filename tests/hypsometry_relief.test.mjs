@@ -6,7 +6,7 @@ import {
   renderSwissReliefPixels, extractContours, contourStepsForZoom, HYPSOMETRY_LEGEND_STOPS, normalizeBounds,
 } from "../src/hypsometry_relief.js";
 import { latLonToUtm } from "../src/mgrs.js";
-import { elevationAt, createHostomelTerrainEnv } from "../src/terrain_dem.js";
+import { elevationAt, createLocalDatasetTerrainEnv } from "../src/terrain_dem.js";
 import { createTerrainProviderRegistry } from "../src/terrain_providers.js";
 
 const HOSTOMEL = { minEasting: 299000, maxEasting: 309000, minNorthing: 5603000, maxNorthing: 5613000, zone: "36U" };
@@ -213,7 +213,7 @@ suite("Интеграция с terrain_dem и terrain_providers");
 test("реальная DEM Гостомеля и terrainEnv", () => {
   const f = sampleElevationField(HOSTOMEL, { cols: 32, rows: 32 });
   assert(f.spanM > 5, "перепад высот Гостомеля " + f.spanM);
-  const env = createHostomelTerrainEnv();
+  const env = createLocalDatasetTerrainEnv("hostomel");
   const g = sampleElevationField(HOSTOMEL, { cols: 16, rows: 16, useProviders: false, terrainEnv: env });
   assertEqual(g.source, "terrain_env");
   assertNear(g.grid[5 * 16 + 3], f.grid.length ? sampleBilinear(f, 3 / 15, 5 / 15) : 0, 0.5);
