@@ -2926,6 +2926,21 @@ export function validateDeploymentMove(phase, side, unitId, position) {
 }
 
 /**
+ * Пересчитать ВОП/РОП и районы задач по текущим позициям фазы (идемпотентно).
+ * Объекты, которые assignStrongpointObjectives меняет на месте, сначала копируются,
+ * чтобы исходная фаза оставалась нетронутой.
+ */
+function refreshPhaseStrongpoints(next) {
+  const sc = next.scenario;
+  if (!sc || !sc.sandboxVictory || !sc.sideTasks) return next;
+  sc.sideTasks = clone(sc.sideTasks);
+  sc.sandboxVictory = clone(sc.sandboxVictory);
+  if (sc.doctrineConfig) sc.doctrineConfig = clone(sc.doctrineConfig);
+  assignStrongpointObjectives(sc);
+  return next;
+}
+
+/**
  * Ручное перемещение. Возвращает { ok, reasonRu, phase, check }; при отказе phase — исходная.
  * Использует структурное разделение (клонируется только перемещённый отряд; исходная phase не мутируется).
  */
@@ -2940,6 +2955,7 @@ export function moveDeploymentUnit(phase, side, unitId, position) {
     next.scenario.units[idx] = moved;
   }
   next.manualMoves[side][unitId] = { lat: check.position.lat, lon: check.position.lon };
+  refreshPhaseStrongpoints(next);
   return { ok: true, reasonRu: null, phase: next, check };
 }
 
@@ -3016,6 +3032,7 @@ export function setDeploymentTemplate(phase, side, level, templateId) {
     placementParams: search.params,
     candidatesTried: search.tried,
   };
+  refreshPhaseStrongpoints(next);
   return next;
 }
 
