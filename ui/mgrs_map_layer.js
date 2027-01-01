@@ -470,6 +470,28 @@ export function normalizeBasemapProvider(id) {
   return TOPO_PROVIDERS[id] ? id : null;
 }
 
+export const DARK_BASEMAP_STORAGE_KEY = "mgrs.darkBasemap";
+const DARK_BASEMAP_FILTER = "invert(1) hue-rotate(180deg) brightness(0.8) contrast(0.88)";
+const DARK_TILE_CACHE_LIMIT = 96;
+
+function clampByte(v) {
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+function darkenTilePixels(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    const r = 255 - data[i];
+    const g = 255 - data[i + 1];
+    const b = 255 - data[i + 2];
+    const rr = clampByte(-0.574 * r + 1.430 * g + 0.144 * b) * 0.8;
+    const gg = clampByte(0.426 * r + 0.430 * g + 0.144 * b) * 0.8;
+    const bb = clampByte(0.426 * r + 1.430 * g - 0.856 * b) * 0.8;
+    data[i] = (rr - 127.5) * 0.88 + 127.5;
+    data[i + 1] = (gg - 127.5) * 0.88 + 127.5;
+    data[i + 2] = (bb - 127.5) * 0.88 + 127.5;
+  }
+}
+
 // ------------------------------------------------------------------ UX-волна: 2.5D-здания
 
 export const BUILDING_FLOOR_HEIGHT_M = 3.2;
@@ -570,13 +592,90 @@ export function createMgrsMapLayer(canvas, options = {}) {
     engineering: true,
     battleRoads: true,
     supplyRoutes: false,
-    battleForests: true,
-    battleBuiltUp: true,
+    battleForests: false,
+    battleBuiltUp: false,
+    devBattleAreas: false,
     ...(opts.layerFlags || {}),
   };
 
   const tileCache = new Map();
   const TILE_CACHE_LIMIT = 512;
+  const darkTileCache = new Map();
+
+  function mapSettingsStorage() {
+    try {
+      if (opts.storage) return opts.storage;
+      return win ? win.localStorage : null;
+    } catch { return null; }
+  }
+
+  let darkBasemap = opts.darkBasemap !== false;
+  try {
+    const saved = mapSettingsStorage()?.getItem(DARK_BASEMAP_STORAGE_KEY);
+    if (saved === "1" || saved === "0") darkBasemap = saved === "1";
+  } catch { /* хранилище недоступно */ }
+
+  function releaseDarkTile(source) {
+    if (source && source.darkBasemapCanvas) {
+      source.width = 0;
+      source.height = 0;
+    }
+  }
+
+  function clearDarkTileCache() {
+    for (const source of darkTileCache.values()) releaseDarkTile(source);
+    darkTileCache.clear();
+  }
+
+  function basemapTileSource(t, img, visibleCount) {
+    const dark = darkBasemap && (topoProvider === "osm" || topoProvider === "opentopomap");
+    if (!dark) return img;
+    const key = t.url + "|" + dark;
+    const cached = darkTileCache.get(key);
+    if (cached) {
+      darkTileCache.delete(key);
+      darkTileCache.set(key, cached);
+      return cached;
+    }
+    let source = img;
+    let surface = null;
+    try {
+      if (typeof OffscreenCanvas === "function") surface = new OffscreenCanvas(TILE_SIZE, TILE_SIZE);
+      else if (typeof document !== "undefined" && typeof document.createElement === "function") surface = document.createElement("canvas");
+      if (surface) {
+        surface.width = img.naturalWidth || TILE_SIZE;
+        surface.height = img.naturalHeight || TILE_SIZE;
+        const off = surface.getContext("2d");
+        if (!off) throw new Error("2D context unavailable");
+        if (typeof off.filter === "string") {
+          off.filter = DARK_BASEMAP_FILTER;
+          off.drawImage(img, 0, 0, surface.width, surface.height);
+          off.filter = "none";
+        } else {
+          off.drawImage(img, 0, 0, surface.width, surface.height);
+          const pixels = off.getImageData(0, 0, surface.width, surface.height);
+          darkenTilePixels(pixels.data);
+          off.putImageData(pixels, 0, 0);
+        }
+        surface.darkBasemapCanvas = true;
+        source = surface;
+      }
+    } catch {
+      if (surface) {
+        surface.width = 0;
+        surface.height = 0;
+      }
+      source = img;
+    }
+    const limit = Math.max(DARK_TILE_CACHE_LIMIT, visibleCount);
+    while (darkTileCache.size >= limit) {
+      const oldest = darkTileCache.keys().next().value;
+      releaseDarkTile(darkTileCache.get(oldest));
+      darkTileCache.delete(oldest);
+    }
+    darkTileCache.set(key, source);
+    return source;
+  }
 
   // ------------------------------------------------------------------ размеры
 
@@ -827,7 +926,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     for (const t of tiles) {
       const entry = requestTile(t.z, t.x, t.y);
       if (entry.loaded && !entry.failed && entry.img) {
-        ctx.drawImage(entry.img, t.sx, t.sy, t.size + 0.5, t.size + 0.5);
+        ctx.drawImage(basemapTileSource(t, entry.img, tiles.length), t.sx, t.sy, t.size + 0.5, t.size + 0.5);
         drewAny++;
       } else {
         // Заглушка незагруженного/недоступного тайла: рамка и индекс тайла.
@@ -3728,7 +3827,9 @@ export function createMgrsMapLayer(canvas, options = {}) {
 
   /** Леса и застройка района боя: зоны { kind, polygon: [{ lat, lon }] }. */
   function drawBattleAreasLayer() {
-    if (!battleAreasOverlay) return;
+    // Игроку заливки/квадраты зон лесов, застройки и болот не рисуются (только подложка карты);
+    // отрисовка возможна лишь при явном dev-флаге devBattleAreas.
+    if (!layerFlags.devBattleAreas || !battleAreasOverlay) return;
     const zones = Array.isArray(battleAreasOverlay.zones) ? battleAreasOverlay.zones : [];
     if (!zones.length) return;
     const trace = (poly) => {
@@ -4323,6 +4424,14 @@ export function createMgrsMapLayer(canvas, options = {}) {
       render(lastState);
     },
     getTopoProvider() { return topoProvider; },
+    getDarkBasemap() { return darkBasemap; },
+    setDarkBasemap(on) {
+      darkBasemap = !!on;
+      try { mapSettingsStorage()?.setItem(DARK_BASEMAP_STORAGE_KEY, darkBasemap ? "1" : "0"); } catch { /* хранилище недоступно */ }
+      clearDarkTileCache();
+      render(lastState);
+    },
+    getDarkBasemapCacheSize() { return darkTileCache.size; },
     getBasemapProviders() { return Object.values(BASEMAP_PROVIDERS).map((b) => ({ ...b })); },
     setBuildings3d(on) { buildings3d = !!on; render(lastState); },
     getBuildings3d() { return buildings3d; },
@@ -4382,6 +4491,7 @@ export function createMgrsMapLayer(canvas, options = {}) {
     distanceBetween(a, b) { return distanceMeters(a, b); },
     destroy() {
       destroyed = true;
+      clearDarkTileCache();
       clearLongPress();
       stopInertia();
       if (typeof canvas.removeEventListener === "function") {

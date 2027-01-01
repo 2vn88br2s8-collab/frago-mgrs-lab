@@ -805,9 +805,10 @@ export function waterGridToSegments(values, cols, rows, bbox, opts = {}) {
       for (let rr = r; rr <= rEnd; rr++) {
         for (let cc = c; cc <= cEnd; cc++) visited[rr * cols + cc] = 1;
       }
-      // Строка 0 — север (latMax), строка rows-1 — юг (latMin)
-      const latMax = r6(bbox.latMax - r * dLat);
-      const latMin = r6(bbox.latMax - (rEnd + 1) * dLat);
+      const southUp = opts.rowOrder === "south_up";
+      // По умолчанию строка 0 — север (latMax); при rowOrder === "south_up" строка 0 — юг (latMin).
+      const latMin = southUp ? r6(bbox.latMin + r * dLat) : r6(bbox.latMax - (rEnd + 1) * dLat);
+      const latMax = southUp ? r6(bbox.latMin + (rEnd + 1) * dLat) : r6(bbox.latMax - r * dLat);
       const lonMin = r6(bbox.lonMin + c * dLon);
       const lonMax = r6(bbox.lonMin + (cEnd + 1) * dLon);
       const polygon = [

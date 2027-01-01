@@ -459,6 +459,8 @@ export function planManeuverRoute(unit, targetPos, mode = "contact", env = {}) {
     if (avoid) { req.avoidRoads = true; req.preferCover = true; }
     else if (prefer && cls !== "infantry") req.preferRoads = true;
   }
+  if (env.landCoverRaster) req.landCoverRaster = env.landCoverRaster;
+  else if (nestedTerrain?.landCoverRaster) req.landCoverRaster = nestedTerrain.landCoverRaster;
   if (typeof env.soilAt === "function") req.soilAt = env.soilAt;
   else if (typeof nestedTerrain?.soilAt === "function") req.soilAt = nestedTerrain.soilAt;
   if (typeof env.surfaceAt === "function") req.surfaceAt = env.surfaceAt;

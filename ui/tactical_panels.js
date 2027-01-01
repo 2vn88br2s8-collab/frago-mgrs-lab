@@ -764,6 +764,10 @@ export function mountTacticalPanels(deps) {
       <div class="tp-layers" data-tp="layersPanel">
         <div class="tp-section-title">Подложка карты <small>офлайн — векторный фон</small></div>
         <div class="tp-los-opts tp-basemap" data-tp="basemap">${baseHtml}</div>
+        <button type="button" class="tt-layer-row tp-layer-row" data-tp-dark-basemap aria-pressed="${typeof mapLayer.getDarkBasemap === "function" ? !!mapLayer.getDarkBasemap() : true}">
+          <span class="tt-layer-txt"><strong>Тёмная карта</strong></span>
+          <span class="tt-toggle" aria-hidden="true"></span>
+        </button>
         <button type="button" class="tt-layer-row tp-layer-row" data-tp-buildings3d aria-pressed="${b3d}">
           <span class="tt-layer-txt"><strong>3D-здания</strong><small>Объёмная экструзия контуров зданий на 2D-карте, выключено по умолчанию</small></span>
           <span class="tt-toggle" aria-hidden="true"></span>
@@ -775,6 +779,27 @@ export function mountTacticalPanels(deps) {
           <button type="button" class="tp-seg" data-tp="losPick" aria-pressed="${!!losObserverPoint}">${losObserverPoint ? "Наблюдатель: точка" : "Наблюдатель: отряд"}</button>
         </div>
       </div>`;
+  }
+
+  function syncDarkBasemap(host) {
+    const on = typeof mapLayer.getDarkBasemap === "function" ? !!mapLayer.getDarkBasemap() : true;
+    host.querySelectorAll("[data-tp-dark-basemap]").forEach((b) => {
+      b.setAttribute("aria-pressed", String(on));
+      const stateLabel = b.querySelector("[data-tp-dark-state]");
+      if (stateLabel) stateLabel.textContent = on ? "вкл." : "выкл.";
+    });
+  }
+
+  function bindDarkBasemap(host) {
+    host.querySelectorAll("[data-tp-dark-basemap]").forEach((btn) => {
+      if (btn.dataset.darkBound === "1") return;
+      btn.dataset.darkBound = "1";
+      btn.addEventListener("click", () => {
+        if (typeof mapLayer.setDarkBasemap !== "function") return;
+        mapLayer.setDarkBasemap(!mapLayer.getDarkBasemap());
+        syncDarkBasemap(host);
+      });
+    });
   }
 
   function bindLayersPanel(host) {
@@ -793,6 +818,7 @@ export function mountTacticalPanels(deps) {
         host.querySelectorAll("[data-tp-basemap]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tpBasemap === cur)));
       });
     });
+    bindDarkBasemap(host);
     host.querySelector("[data-tp-buildings3d]")?.addEventListener("click", (ev) => {
       const btn = ev.currentTarget;
       const next = !(typeof mapLayer.getBuildings3d === "function" && mapLayer.getBuildings3d());
@@ -875,7 +901,7 @@ export function mountTacticalPanels(deps) {
       ["osm", "osm", "OSM", "OpenStreetMap"],
     ].map(([id, icon, cap, full]) => folderTile(`data-tp-basemap="${id}" aria-label="${escHtml(full)}"`, FOLDER_ICONS[icon], cap, curBase === id)).join("");
     const mapTiles = [
-      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"], ["battleForests", "Леса"], ["battleBuiltUp", "Застройка"], ["supplyRoutes", "Маршруты снабжения"],
+      ["mgrsGrid", "MGRS"], ["soil", "Грунты"], ["fow", "FOW"], ["units", "Знаки"], ["routes", "Маршруты"], ["battleRoads", "Дороги"], ["supplyRoutes", "Маршруты снабжения"],
     ].map(([key, cap]) => {
       const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
       return folderTile(`data-layer-key="${key}"`, FOLDER_ICONS[key], cap, on);
@@ -901,6 +927,20 @@ export function mountTacticalPanels(deps) {
           <button type="button" class="tt-folder-dot" data-folder-dot="1" aria-label="Карта и база" aria-pressed="${folderPage === 1}"></button>
         </div>
       </div>`;
+    const folderDrawer = typeof body.closest === "function" ? body.closest("#ttLayersDrawer") : null;
+    const folderHead = folderDrawer?.querySelector(".tt-folder-head");
+    if (folderHead) {
+      if (!folderHead.querySelector("[data-tp-dark-basemap]")) {
+        const toggle = doc.createElement("button");
+        toggle.type = "button";
+        toggle.className = "tt-folder-dark";
+        toggle.setAttribute("data-tp-dark-basemap", "");
+        toggle.innerHTML = '<span>Тёмная карта</span><small data-tp-dark-state></small>';
+        folderHead.insertBefore(toggle, folderHead.querySelector('[data-tt="closeLayers"]'));
+      }
+      bindDarkBasemap(folderHead);
+      syncDarkBasemap(folderHead);
+    }
     const pages = body.querySelector(".tt-folder-pages");
     const syncDots = () => {
       const idx = Math.round(pages.scrollLeft / Math.max(1, pages.clientWidth));
@@ -926,9 +966,10 @@ export function mountTacticalPanels(deps) {
       body.querySelectorAll("[data-tp-layer]").forEach((b) => b.setAttribute("aria-pressed", String(!!flags[b.dataset.tpLayer])));
       body.querySelectorAll("[data-tp-basemap]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.tpBasemap === curBase)));
       body.querySelector("[data-tp-buildings3d]")?.setAttribute("aria-pressed", String(b3dNow));
+      if (folderHead) syncDarkBasemap(folderHead);
       body.querySelectorAll("[data-layer-key]").forEach((b) => {
         const key = b.dataset.layerKey;
-        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "battleForests", "battleBuiltUp", "supplyRoutes"].includes(key)) return;
+        if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "supplyRoutes"].includes(key)) return;
         const on = key === "fow" ? !!state.fowEnabled : !!baseFlags[key];
         b.setAttribute("aria-pressed", String(on));
       });
@@ -957,7 +998,7 @@ export function mountTacticalPanels(deps) {
     });
     body.querySelectorAll("[data-layer-key]").forEach((btn) => {
       const key = btn.dataset.layerKey;
-      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "battleForests", "battleBuiltUp", "supplyRoutes"].includes(key)) return;
+      if (!["mgrsGrid", "soil", "fow", "units", "routes", "battleRoads", "supplyRoutes"].includes(key)) return;
       btn.addEventListener("click", () => {
         if (key === "fow") {
           if (typeof deps.setFowEnabled === "function") deps.setFowEnabled(!state.fowEnabled);

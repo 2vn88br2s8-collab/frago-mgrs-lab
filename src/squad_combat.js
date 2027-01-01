@@ -351,6 +351,7 @@ export function checkShooterLos(from, to, shooter, targetUnit, context = {}, opt
     targetStance: opts.targetStance ?? targetUnit?.posture ?? (targetProfile ? "mounted" : "standing"),
     obstacles: losObstaclesFor(context, from, to),
   };
+  if (context.landCoverRaster) spec.landCoverRaster = context.landCoverRaster;
   if (context.terrain !== undefined) spec.terrain = context.terrain;
   if (typeof context.earthCurvature === "boolean") spec.earthCurvature = context.earthCurvature;
   try {
