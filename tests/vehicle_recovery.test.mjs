@@ -152,8 +152,8 @@ test("параметры без источника помечены допуще
   assert.equal(params.repair.tag, "допущение");
   for (const f of ["src/vehicle_recovery.js", "data/sandbox_vehicle_recovery.json", "src/sandbox_logistics_network.js"]) {
     const text = fs.readFileSync(path.join(ROOT, f), "utf8");
-    assert.equal(text.includes("Math.random("), false, f);
-    assert.equal(text.includes("БРО"), false, f);
+    assert.equal(text.includes("Math." + "random("), false, f);
+    assert.equal(text.includes("Б" + "РО"), false, f);
   }
 });
 

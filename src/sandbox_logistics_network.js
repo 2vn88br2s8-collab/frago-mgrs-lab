@@ -1098,6 +1098,95 @@ export function pickupImmobilizedCargo(obj, side, fromCarrierId, toCarrierId, op
   return ok(res.reasonRu, clone(network), { cargo: res.cargo });
 }
 
+export function initializeBattleLogistics(state, scenario) {
+  const rawCount = LOGISTICS_DATA.autoDetachCompanyVehiclesPerCompany;
+  const companyCount = Number.isInteger(rawCount) && rawCount > 0 ? rawCount : 0;
+  const hasStateUnits = Array.isArray(state.units) && state.units.length > 0;
+  const ctx = {
+    units: hasStateUnits ? state.units : (scenario.units || []),
+    sandboxSetup: state.sandboxSetup,
+    location: scenario.location || state.location || null,
+    deployment: scenario.deployment || state.deployment || null,
+    contactAxis: state.contactAxis || scenario.location?.contactAxis || null,
+    logisticsBySide: {},
+  };
+  const previousStore = storeOf(scenario) || {};
+
+  for (const side of SIDES) {
+    const previous = previousStore[side] || scenario.setup?.logisticsBySide?.[side] || null;
+    if (previous) {
+      ctx.logisticsBySide[side] = clone(previous);
+      if (hasStateUnits) {
+        // Перенести на отряды партии выделения и резервы, заданные при развёртывании.
+        for (const src of scenario.units || []) {
+          if (!src || src.side !== side) continue;
+          const dst = ctx.units.find((u) => u && u.id === src.id);
+          if (!dst || dst === src) continue;
+          for (const key of ["detachedVehicleCount", "fireAssetVehicleCount", "vehicleFireAssetLost",
+            "reserveAssignment", "reserved", "armourGroupVehiclesOnly", "dismountsStay", "armourGroupCombatUnavailable"]) {
+            if (Object.prototype.hasOwnProperty.call(src, key)) dst[key] = clone(src[key]);
+          }
+        }
+      }
+    }
+    getLogisticsNetwork(ctx, side, { phase: "battle" });
+    const network = ctx.logisticsBySide[side];
+    if (!network.battleInitialized) {
+      const medical = network.carriers.filter((c) => c.kind === "battalion_medical" && carrierState(ctx, c) !== "destroyed");
+      if (!medical.length) {
+        const warningRu = "В батальоне нет санитарного транспорта: машины для эвакуации между медицинским пунктом батальона и медицинскими постами рот автоматически не выделены.";
+        network.warningRu = warningRu;
+        if (!(network.warnings || []).includes(warningRu)) network.warnings = [...(network.warnings || []), warningRu];
+      } else {
+        if (!Array.isArray(network.detached)) network.detached = [];
+        for (const c of medical) {
+          if (previous && c.detached) continue;
+          c.detached = true;
+          c.detachRole = "evac";
+          if (!network.detached.includes(c.id)) network.detached.push(c.id);
+        }
+        const bn = network.nodes.find((n) => n.kind === "battalion_medical");
+        const usable = medical.filter((c) => c.detached && (c.detachRole === "evac" || c.detachRole === "both"));
+        if (bn && usable.length) {
+          for (const post of network.nodes.filter((n) => n.kind === "company_medical_post")) {
+            const exists = network.routes.some((r) =>
+              ((r.from === post.id && r.to === bn.id) || (r.from === bn.id && r.to === post.id)) && r.cargo === "wounded");
+            if (exists) continue;
+            const spec = { from: post.id, to: bn.id, cargo: "wounded", carrierIds: usable.map((c) => c.id), mode: "on_request" };
+            if (validateRoute(network, spec)) continue;
+            const route = normalizeRoute(network, spec, nextRouteId(network));
+            route.status = "действует";
+            network.routes.push(route);
+          }
+        }
+      }
+      if (companyCount > 0) autoDetachCompanyCarriers(ctx, side, network, companyCount);
+      network.battleInitialized = true;
+    }
+    writeStore(ctx, side, network);
+  }
+  state.logisticsBySide = ctx.logisticsBySide;
+  return state;
+}
+
+function autoDetachCompanyCarriers(ctx, side, network, count) {
+  const companies = [...new Set(network.carriers
+    .filter((c) => c.kind === "company_vehicle" && c.companyId != null)
+    .map((c) => c.companyId))].sort((a, b) => String(a).localeCompare(String(b)));
+  for (const companyId of companies) {
+    const own = network.carriers.filter((c) => c.kind === "company_vehicle" && c.companyId === companyId);
+    let assigned = own.filter((c) => c.detached).length;
+    for (const c of own) {
+      if (assigned >= count) break;
+      if (c.detached || carrierState(ctx, c) !== "operational") continue;
+      const u = findUnit(ctx, c.unitId);
+      if (!u || u.side !== side || u.reserveAssignment) continue;
+      const res = detachVehicle(ctx, side, c.id, "supply", { phase: "battle", servedCompanyId: companyId });
+      if (res.ok) assigned += 1;
+    }
+  }
+}
+
 export function getLogisticsView(obj, viewerSide, opts = {}) {
   if (!SIDES.includes(viewerSide)) throw new RangeError("Неизвестная сторона: " + viewerSide);
   const network = ensure(obj, viewerSide, opts);

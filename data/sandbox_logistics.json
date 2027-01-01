@@ -79,6 +79,8 @@
     "evac",
     "supply"
   ],
+  "autoDetachCompanyVehiclesPerCompany": 0,
+  "autoDetachCompanyVehiclesTag": "допущение",
   "companyVehicleCategories": [
     "apc",
     "ifv"
