@@ -4,6 +4,7 @@
 
 import WATER_LIMITS_DATA from "../data/water_crossing_limits.json" with { type: "json" };
 import { withHemisphere, resolveHemisphere, latLonToUtm, utmToLatLon, toUtm } from "./mgrs.js";
+import { getCrossingBankPoints as engineerCrossingBankPoints } from "./crossing_bank_points.js";
 import { clipRingToBbox, simplifyRing } from "./battle_terrain_areas.js";
 
 export const WATER_LIMITS = Object.freeze(
@@ -1183,43 +1184,298 @@ function actualCrossingIndex(actualCrossings) {
   return { list, byId };
 }
 
+function pointInCrossingPolygon(p, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.n > p.n) !== (b.n > p.n) &&
+        p.e < (b.e - a.e) * (p.n - a.n) / (b.n - a.n) + a.e) inside = !inside;
+  }
+  return inside;
+}
+
+function crossingCorridorPolygons(c, zone, hemisphere) {
+  if (Array.isArray(c.polygon) && c.polygon.length >= 3) {
+    const poly = c.polygon.map((p) => pointEN(p, zone, hemisphere)).filter(Boolean);
+    if (poly.length >= 3) return [poly];
+  }
+  const geom = crossingGeometry(c, zone, hemisphere);
+  if (!geom.length) return [];
+  const w = Number(c.widthM);
+  const half = (Number.isFinite(w) && w > 0 ? w : 12) / 2;
+  if (geom.length === 1) {
+    const r = Math.min(crossingMatchTolerance(c), Math.max(half, 6));
+    const p = geom[0];
+    return [Array.from({ length: 16 }, (_, i) => {
+      const a = (2 * Math.PI * i) / 16;
+      return { e: p.e + r * Math.cos(a), n: p.n + r * Math.sin(a) };
+    })];
+  }
+  const out = [];
+  for (let i = 0; i + 1 < geom.length; i++) {
+    const a = geom[i], b = geom[i + 1];
+    const dx = b.e - a.e, dy = b.n - a.n;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-9) continue;
+    const nx = -dy / len * half, ny = dx / len * half;
+    out.push([
+      { e: a.e + nx, n: a.n + ny },
+      { e: b.e + nx, n: b.n + ny },
+      { e: b.e - nx, n: b.n - ny },
+      { e: a.e - nx, n: a.n - ny },
+    ]);
+  }
+  return out;
+}
+
+// Параметры входа и выхода отрезка относительно контура переправы.
+function segmentPolygonInterval(a, b, poly) {
+  const rx = b.e - a.e, ry = b.n - a.n;
+  const len = Math.hypot(rx, ry);
+  if (len < 1e-9) return null;
+  const minE = Math.min(...poly.map((p) => p.e)), maxE = Math.max(...poly.map((p) => p.e));
+  const minN = Math.min(...poly.map((p) => p.n)), maxN = Math.max(...poly.map((p) => p.n));
+  if (Math.max(a.e, b.e) < minE || Math.min(a.e, b.e) > maxE ||
+      Math.max(a.n, b.n) < minN || Math.min(a.n, b.n) > maxN) return null;
+  const cuts = [0, 1];
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const c = poly[j], d = poly[i];
+    const sx = d.e - c.e, sy = d.n - c.n;
+    const qx = c.e - a.e, qy = c.n - a.n;
+    const den = rx * sy - ry * sx;
+    if (Math.abs(den) > 1e-12) {
+      const t = (qx * sy - qy * sx) / den;
+      const u = (qx * ry - qy * rx) / den;
+      if (t > 0 && t < 1 && u >= -1e-9 && u <= 1 + 1e-9) cuts.push(t);
+    } else if (Math.abs(qx * ry - qy * rx) / len < 1e-6) {
+      for (const p of [c, d]) {
+        const t = ((p.e - a.e) * rx + (p.n - a.n) * ry) / (len * len);
+        if (t > 0 && t < 1) cuts.push(t);
+      }
+    }
+  }
+  cuts.sort((x, y) => x - y);
+  let enter = null, exit = null;
+  for (let i = 0; i + 1 < cuts.length; i++) {
+    const t0 = cuts[i], t1 = cuts[i + 1];
+    if ((t1 - t0) * len < 1e-6) continue;
+    const tm = (t0 + t1) / 2;
+    const mid = { e: a.e + rx * tm, n: a.n + ry * tm };
+    if (pointInCrossingPolygon(mid, poly)) {
+      if (enter === null) enter = t0;
+      exit = t1;
+    }
+  }
+  if (enter === null || (exit - enter) * len <= 0.05) return null;
+  return { enter, exit };
+}
+
+function segmentPath(seg) {
+  if (Array.isArray(seg?.points) && seg.points.length >= 2) return seg.points;
+  if (Array.isArray(seg?.path) && seg.path.length >= 2) return seg.path;
+  const a = seg?.from ?? seg?.start ?? null;
+  const b = seg?.to ?? seg?.end ?? null;
+  return a && b ? [a, b] : [];
+}
+
+function frameOfCrossingPoint(p) {
+  if (!p || typeof p !== "object") return null;
+  if (Number.isInteger(p.zone) || (typeof p.eastingM === "number" && p.zone != null)) {
+    const h = resolveHemisphere(p, p.lat !== undefined ? { lat: p.lat } : null);
+    if (h === "N" || h === "S") return { zone: p.zone, hemisphere: h };
+  }
+  if (Number.isFinite(p.lat) && Number.isFinite(p.lon)) {
+    const u = latLonToUtm(p.lat, p.lon);
+    return { zone: u.zone, hemisphere: u.hemisphere };
+  }
+  try {
+    const u = toUtm(withHemisphere(p, null));
+    if (u && u.zone != null) {
+      const h = resolveHemisphere(u);
+      if (h === "N" || h === "S") return { zone: u.zone, hemisphere: h };
+    }
+  } catch {}
+  return null;
+}
+
+function firstCrossingIntersection(seg, c, zone, hemisphere) {
+  const path = segmentPath(seg);
+  if (path.length < 2) return null;
+  const polys = crossingCorridorPolygons(c, zone, hemisphere);
+  let cumulative = 0;
+  for (let k = 0; k + 1 < path.length; k++) {
+    const a = pointEN(path[k], zone, hemisphere);
+    const b = pointEN(path[k + 1], zone, hemisphere);
+    if (!a || !b) continue;
+    const len = Math.hypot(b.e - a.e, b.n - a.n);
+    let first = null;
+    for (const poly of polys) {
+      const hit = segmentPolygonInterval(a, b, poly);
+      if (hit && (!first || hit.enter < first.enter)) first = hit;
+    }
+    if (first) {
+      // Опорная точка стороны подхода: начало подотрезка, а если оно уже на переправе —
+      // направление движения.
+      return { distance: cumulative + first.enter * len, from: path[k], a, b, k, path };
+    }
+    cumulative += len;
+  }
+  return null;
+}
+
+function crossingBankStop(c, intersection, fallback, actualCrossings, options, zone, hemisphere) {
+  const getBanks = typeof options.getCrossingBankPoints === "function"
+    ? options.getCrossingBankPoints : engineerCrossingBankPoints;
+  if (typeof getBanks !== "function") return fallback;
+  const state = options.state ?? (actualCrossings && !Array.isArray(actualCrossings)
+    && (actualCrossings.engineering || actualCrossings.scene || actualCrossings.terrainEnv) ? actualCrossings : null);
+
+  const normalize = (p) => {
+    const u = pointEN(p, zone, hemisphere);
+    if (!u || zone == null || (hemisphere !== "N" && hemisphere !== "S")) return p;
+    const ll = utmToLatLon(zone, hemisphere, u.e, u.n);
+    return { lat: ll.lat, lon: ll.lon };
+  };
+  let crossing = c;
+  const useWorld = zone != null && (hemisphere === "N" || hemisphere === "S");
+  if (useWorld) {
+    crossing = { ...c };
+    for (const key of ["polyline", "points", "centerline", "polygon"]) {
+      if (Array.isArray(c[key])) crossing[key] = c[key].map(normalize);
+    }
+    if (c.position) crossing.position = normalize(c.position);
+    if (!(Array.isArray(crossing.polyline) && crossing.polyline.length >= 2)
+        && !(Array.isArray(crossing.polygon) && crossing.polygon.length >= 3)) {
+      const line = Array.isArray(crossing.points) && crossing.points.length >= 2 ? crossing.points
+        : Array.isArray(crossing.centerline) && crossing.centerline.length >= 2 ? crossing.centerline : null;
+      if (line) crossing.polyline = line;
+    }
+  }
+  let from = intersection?.from ?? fallback;
+  if (intersection) {
+    const { a, b } = intersection;
+    // Если начало подотрезка уже находится внутри переправы, берём ближайшую
+    // предыдущую точку маршрута вне неё.
+    const polys = crossingCorridorPolygons(c, zone, hemisphere);
+    if (polys.some((poly) => pointInCrossingPolygon(a, poly))) {
+      let found = false;
+      for (let k = intersection.k - 1; k >= 0; k--) {
+        const q = pointEN(intersection.path[k], zone, hemisphere);
+        if (q && !polys.some((poly) => pointInCrossingPolygon(q, poly))) {
+          from = intersection.path[k];
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        const dx = b.e - a.e, dy = b.n - a.n;
+        const len = Math.hypot(dx, dy) || 1;
+        from = useWorld
+          ? utmToLatLon(zone, hemisphere, a.e - dx / len * 10000, a.n - dy / len * 10000)
+          : from;
+      }
+    }
+  }
+  const opts = { ...(state ? { state } : {}) };
+  if (options.terrainEnv) opts.terrainEnv = options.terrainEnv;
+  if (from) opts.from = useWorld ? normalize(from) : from;
+  try {
+    const banks = getBanks(crossing, opts);
+    if (!banks || banks.ok === false || !banks.a || !banks.b) return fallback;
+    const ba = pointEN(banks.a, zone, hemisphere);
+    const bb = pointEN(banks.b, zone, hemisphere);
+    const ref = from ? pointEN(from, zone, hemisphere) : null;
+    let first = true;
+    if (ba && bb && ref) {
+      if (intersection && useWorld) {
+        const dx = intersection.b.e - intersection.a.e;
+        const dy = intersection.b.n - intersection.a.n;
+        const da = Math.hypot(ba.e - ref.e, ba.n - ref.n);
+        const db = Math.hypot(bb.e - ref.e, bb.n - ref.n);
+        if (Math.abs(da - db) <= 0.05 && Math.hypot(dx, dy) > 1e-9) {
+          first = (ba.e - bb.e) * dx + (ba.n - bb.n) * dy <= 0;
+        } else first = da <= db;
+      } else {
+        first = Math.hypot(ba.e - ref.e, ba.n - ref.n) <= Math.hypot(bb.e - ref.e, bb.n - ref.n);
+      }
+    }
+    // Для прямоугольной переправы возвращаем исходные координаты конца ENGINEER.
+    const original = getBanks(c, {
+      ...(state ? { state } : {}),
+      ...(options.terrainEnv ? { terrainEnv: options.terrainEnv } : {}),
+    });
+    const chosen = first ? banks.a : banks.b;
+    const chosenEN = first ? ba : bb;
+    if (original && original.ok !== false && original.a && original.b && chosenEN) {
+      for (const candidate of [original.a, original.b]) {
+        const u = pointEN(candidate, zone, hemisphere);
+        if (u && Math.hypot(u.e - chosenEN.e, u.n - chosenEN.n) <= 0.1) return { ...candidate };
+      }
+    }
+    return { ...chosen };
+  } catch {
+    return fallback;
+  }
+}
+
 /**
  * Первая непроходимая по фактическому состоянию переправа на маршруте.
  * route — результат планировщика ({ segments } / { waypoints }) или массив точек.
  * actualCrossings — массив фактических переправ, state.engineering.mapCrossings или state.
+ * options.getCrossingBankPoints — необязательная функция расчёта берегов ENGINEER.
+ * Проверяется вся геометрия каждого участка.
  * Возвращает { crossingId, segmentIndex, stopPoint, reason: "переправа разрушена" } либо null.
- * stopPoint — начало участка переправы, то есть берег, с которого маршрут на неё выходит.
+ * stopPoint — берег переправы на стороне, с которой приходит маршрут.
  */
-export function findFirstImpassableCrossing(route, actualCrossings) {
+export function findFirstImpassableCrossing(route, actualCrossings, options = {}) {
+  options = options && typeof options === "object" ? options : {};
   const { list, byId } = actualCrossingIndex(actualCrossings);
   if (!list.length) return null;
   const segs = routeSegmentsOf(route);
-  const zone = segs[0]?.points?.[0]?.zone ?? segs[0]?.from?.zone ?? null;
-  const hemisphere = segs[0]?.points?.[0]?.hemisphere ?? segs[0]?.from?.hemisphere ?? null;
+  let frame = null;
+  for (const seg of segs) {
+    const first = segmentPath(seg)[0];
+    if (first && (first.zone != null || Number.isFinite(first.lat) || typeof first.mgrs === "string")) {
+      frame = frameOfCrossingPoint(first);
+      if (frame) break;
+    }
+  }
+  if (!frame) {
+    for (const c of list) {
+      const p = c.polyline?.[0] ?? c.polygon?.[0] ?? c.points?.[0] ?? c.centerline?.[0] ?? c.position;
+      frame = frameOfCrossingPoint(p);
+      if (frame) break;
+    }
+  }
+  const zone = frame?.zone ?? null;
+  const hemisphere = frame?.hemisphere ?? null;
+
   for (let i = 0; i < segs.length; i++) {
     const seg = segs[i];
-    const ends = segmentEnds(seg, zone, hemisphere);
     let hit = null;
+    let intersection = null;
     const tagged = seg?.crossing;
-    if (tagged && tagged.id !== undefined && tagged.id !== null && byId.has(String(tagged.id))) {
-      const actual = byId.get(String(tagged.id));
-      if (isCrossingImpassable(actual)) hit = actual;
-    }
-    if (!hit && ends.aEN && ends.bEN) {
-      for (const c of list) {
-        if (!isCrossingImpassable(c)) continue;
-        if (routeSegmentMatchesCrossing(ends.aEN, ends.bEN, c, zone, hemisphere)) { hit = c; break; }
+    const taggedKnown = tagged && tagged.id !== undefined && tagged.id !== null && byId.has(String(tagged.id));
+    const taggedActual = taggedKnown ? byId.get(String(tagged.id)) : null;
+
+    for (const c of list) {
+      if (!isCrossingImpassable(c)) continue;
+      const cross = firstCrossingIntersection(seg, c, zone, hemisphere);
+      if (cross && (!intersection || cross.distance < intersection.distance)) {
+        hit = c;
+        intersection = cross;
       }
     }
-    if (!hit && tagged && isCrossingImpassable(tagged) && tagged.id !== undefined) {
-      // Метаданные маршрута сами помечены разрушенными, а фактический список их не содержит.
+    if (!hit && taggedActual && isCrossingImpassable(taggedActual)) hit = taggedActual;
+    if (!hit && tagged && isCrossingImpassable(tagged) && tagged.id !== undefined && !taggedKnown) {
       hit = tagged;
     }
     if (hit) {
+      const fallback = segmentPath(seg)[0] ?? null;
       return {
         crossingId: String(hit.id ?? tagged?.id ?? ""),
         segmentIndex: i,
-        stopPoint: ends.a ?? null,
+        stopPoint: crossingBankStop(hit, intersection, fallback, actualCrossings, options, zone, hemisphere),
         reason: CROSSING_DESTROYED_REASON_RU,
       };
     }
