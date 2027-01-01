@@ -146,6 +146,20 @@ test("статусы конвоев челнока эвакуации", () => {
   }
 });
 
+test("транспорт эвакуации vehicleCasevac как объект-словарь и как массив", () => {
+  const gs = battle();
+  const rec = { id: "vc_zsu_1", side: "zsu", phase: "idle", pos: null };
+  gs.vehicleCasevac = { transports: { vc_zsu_1: rec } };
+  const a = getLogisticsDashboard(gs, "zsu").routes.convoys.find((x) => x.id === "vc_zsu_1");
+  assert.ok(a, "словарь читается");
+  assert.equal(a.source, "vehicle_casevac");
+  gs.vehicleCasevac = { transports: [rec] };
+  const b = getLogisticsDashboard(gs, "zsu").routes.convoys.find((x) => x.id === "vc_zsu_1");
+  assert.deepEqual(b, a, "массив даёт тот же результат");
+  gs.vehicleCasevac = { transports: { vc_rf_1: { ...rec, id: "vc_rf_1", side: "rf" } } };
+  assert.equal(getLogisticsDashboard(gs, "zsu").routes.convoys.some((x) => x.id === "vc_rf_1"), false, "чужой транспорт не виден");
+});
+
 test("детерминизм", () => {
   const gs = battle();
   const a = JSON.stringify(getLogisticsDashboard(gs, "zsu"));

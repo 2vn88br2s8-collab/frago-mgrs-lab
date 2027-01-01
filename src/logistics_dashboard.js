@@ -468,7 +468,10 @@ export function getLogisticsDashboard(state, side) {
       activeLegs.push({ id: v.id, layer: "evac", source: "casevac_shuttle", geometry: pts, status });
     }
   }
-  for (const t of state?.vehicleCasevac?.transports ?? []) {
+  const vcTransports = state?.vehicleCasevac?.transports;
+  const vcList = Array.isArray(vcTransports) ? vcTransports
+    : (vcTransports && typeof vcTransports === "object" ? Object.keys(vcTransports).sort().map((k) => vcTransports[k]) : []);
+  for (const t of vcList) {
     if (!t || (t.side !== undefined && normSide(t.side) !== s)) continue;
     const status = VC_STATUS[t.phase] ?? "idle";
     convoys.push({ id: t.id, source: "vehicle_casevac", status, rawPhase: t.phase ?? null, operational: t.destroyed !== true, position: pointOf(t.pos ?? t.position) });
