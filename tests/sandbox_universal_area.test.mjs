@@ -91,3 +91,20 @@ test("секторы и профиль Гостомеля остаются до�
   const setup = Q.createDefaultSandboxSetup();
   assert.equal(setup.location.layoutId, "gostomel");
 });
+
+test("логистика: выборки маршрута через границу зон UTM и экватор лежат на отрезке", async () => {
+  const LE = await import("../src/logistics_economy.js");
+  const cases = [
+    { name: "граница зон 31/32", a: { lat: 50.6, lon: 5.99 }, b: { lat: 50.6, lon: 6.01 } },
+    { name: "граница зон 33/34, юг", a: { lat: -33.9, lon: 17.99 }, b: { lat: -33.9, lon: 18.01 } },
+    { name: "экватор", a: { lat: -0.007, lon: 30.0 }, b: { lat: 0.007, lon: 30.0 } },
+  ];
+  for (const c of cases) {
+    const mid = { lat: (c.a.lat + c.b.lat) / 2, lon: (c.a.lon + c.b.lon) / 2 };
+    const env = { threatZones: [{ center: mid, radiusM: 300, intensity: 1 }] };
+    const r = LE.assessRouteThreat([c.a, c.b], env, "zsu");
+    assert.ok(r.samples >= 10, c.name + ": выборок " + r.samples);
+    assert.ok(r.max > 0.5, c.name + ": угроза посередине маршрута видна, max=" + r.max);
+    assert.ok(r.exposedFraction > 0 && r.exposedFraction < 1, c.name + ": под угрозой только часть маршрута");
+  }
+});

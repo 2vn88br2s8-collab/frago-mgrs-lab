@@ -10,7 +10,7 @@
 import PROFILES from "../data/physical_profiles.json" with { type: "json" };
 import PLACES_DATA from "../data/sandbox_places.json" with { type: "json" };
 import { createRng } from "./rng.js";
-import { describePosition, distanceMeters } from "./mgrs.js";
+import { describePosition, distanceMeters, latLonToUtm } from "./mgrs.js";
 import { planManeuverRoute } from "./maneuver_modes.js";
 import { createIfak, createClsBag, resupplyClsBag, recomputeSoldierMass } from "./soldier_model.js";
 import { soldierAmmoFor, WEAPON_PROFILES } from "./squad_combat.js";
@@ -39,6 +39,20 @@ export function worldPos(pos) {
   }
   const d = describePosition(p);
   return { lat: d.lat, lon: d.lon, utm: { ...d.utm }, mgrs: d.mgrs };
+}
+
+
+/**
+ * Точка на отрезке a→b с долей f. Интерполяция идёт в сетке зоны точки a: b перепроецируется
+ * в ту же зону (и приводится к полушарию a), поэтому работает у границ зон UTM и у экватора.
+ */
+function lerpWorld(a, b, f) {
+  const z = a.utm.zone;
+  const hemi = a.utm.hemisphere;
+  const bb = latLonToUtm(b.lat, b.lon, { zone: z });
+  let bn = bb.northingM;
+  if (bb.hemisphere !== hemi) bn += hemi === "S" ? 10000000 : -10000000;
+  return worldPos({ zone: z, hemisphere: hemi, eastingM: a.utm.eastingM + (bb.eastingM - a.utm.eastingM) * f, northingM: a.utm.northingM + (bn - a.utm.northingM) * f });
 }
 
 // ------------------------------------------------------------------ нормы
@@ -206,7 +220,7 @@ export function assessRouteThreat(points, env = {}, side = null) {
       const n = Math.floor(d / 100);
       for (let k = 1; k <= n; k++) {
         const f = k / (n + 1);
-        samples.push(worldPos({ zone: a.utm.zone, hemisphere: a.utm.hemisphere, eastingM: a.utm.eastingM + (b.utm.eastingM - a.utm.eastingM) * f, northingM: a.utm.northingM + (b.utm.northingM - a.utm.northingM) * f }));
+        samples.push(lerpWorld(a, b, f));
       }
     }
   }
@@ -557,7 +571,7 @@ function pointAlong(pts, distM) {
     const seg = distanceMeters(a.utm, b.utm);
     if (left <= seg || i === pts.length - 1) {
       const f = seg > 0 ? clamp(left / seg, 0, 1) : 1;
-      return worldPos({ zone: a.utm.zone, hemisphere: a.utm.hemisphere, eastingM: a.utm.eastingM + (b.utm.eastingM - a.utm.eastingM) * f, northingM: a.utm.northingM + (b.utm.northingM - a.utm.northingM) * f });
+      return lerpWorld(a, b, f);
     }
     left -= seg;
   }
