@@ -1,3 +1,5 @@
+import { MORALE_STATE_RU } from "../src/morale.js";
+
 const NAV = [
   ["overview", "OPS", "Обстановка"],
   ["force", "FORCE", "Подразделения"],
@@ -113,14 +115,26 @@ export function mountHudNext(app) {
   const countLabel = (n) => Number.isFinite(n) ? String(n) : "—";
   const unitName = (u) => u?.shortName || u?.name || u?.id || "Подразделение";
   const location = (u) => u?.mgrs || u?.position?.mgrs || "MGRS не задан";
-  const statusOf = (u) => u?.combatStatus?.labelRu || u?.statusLabelRu || u?.status || u?.moraleState || "Состояние не классифицировано";
+  const statusOf = (u) => {
+    const status = u?.combatStatus?.labelRu || u?.statusLabelRu || u?.status || u?.moraleState;
+    return status == null || status === "" ? "Состояние не классифицировано" : MORALE_STATE_RU[status] || String(status);
+  };
   const tag = (v) => `<span class="hn-tag">${esc(label(v))}</span>`;
-  const row = (u) => `
-    <button class="hn-unit-row" type="button" data-hn-unit="${esc(u.id)}">
+  const row = (u) => {
+    const soldiers = asArray(u.soldiers);
+    const alive = soldiers.filter((s) => s && s.alive !== false && s.statuses?.casualtyStatus !== "dead").length;
+    const personnel = Number.isFinite(u.personnelCount) ? String(u.personnelCount) : soldiers.length ? `${alive}/${soldiers.length}` : "—";
+    const order = u.tacticalAction || u.order?.type || "Нет";
+    const details = [`Л/с ${personnel}`, `БК ${pct(u.ammoPct)}`];
+    if (finite(u.fuelPct) != null) details.push(`Топливо ${pct(u.fuelPct)}`);
+    const selectionLabel = `${unitName(u)}. ${statusOf(u)}. MGRS ${location(u)}. Личный состав ${personnel}. Боекомплект ${pct(u.ammoPct)}. Приказ: ${label(order)}.`;
+    return `
+    <button class="hn-unit-row" type="button" data-hn-unit="${esc(u.id)}" aria-pressed="${String(state().selectedUnitId === u.id)}" aria-label="${esc(selectionLabel)}">
       <span class="hn-unit-symbol" aria-hidden="true">${u.side === playerSide() ? "F" : "·"}</span>
-      <span class="hn-unit-copy"><strong>${esc(unitName(u))}</strong><small>${esc(statusOf(u))} · ${esc(location(u))}</small></span>
+      <span class="hn-unit-copy"><strong>${esc(unitName(u))}</strong><small>${esc(statusOf(u))} · ${esc(location(u))}</small><small class="hn-unit-details">${esc(details.join(" · "))} · Приказ: ${esc(label(order))}</small></span>
       ${tag(u.maneuverMode || "—")}
     </button>`;
+  };
   const metric = (name, value, hint = "") => `
     <div class="hn-metric"><small>${esc(name)}</small><b>${esc(value)}</b>${hint ? `<span>${esc(hint)}</span>` : ""}</div>`;
   const sectionHead = (kicker, heading, sub = "") => `
@@ -159,7 +173,10 @@ export function mountHudNext(app) {
   }
 
   function renderForce(units, u) {
-    const visible = units.filter((x) => !filter || [unitName(x), x.id, location(x)].join(" ").toLowerCase().includes(filter.toLowerCase()));
+    const visible = units.filter((x) => !filter || [
+      unitName(x), x.id, location(x), statusOf(x), x.status, x.moraleState, x.type, x.role,
+      x.tacticalAction, x.order?.type, x.maneuverMode,
+    ].map((value) => label(value, "")).join(" ").toLocaleLowerCase().includes(filter.toLocaleLowerCase()));
     return sectionHead("FORCE MANAGEMENT", "Подразделения", "Состав сил · выбор синхронизирован с оперативной картой")
       + `<label class="hn-search"><span>⌕</span><input type="search" data-hn-filter value="${esc(filter)}" placeholder="Найти подразделение или MGRS" aria-label="Поиск подразделения"></label>`
       + `<div class="hn-list-meta"><span>PLAYER CONTROL</span><b>${visible.length} / ${units.length}</b></div>`
