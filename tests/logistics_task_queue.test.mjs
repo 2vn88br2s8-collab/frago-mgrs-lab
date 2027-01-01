@@ -217,3 +217,201 @@ test("детерминизм", () => {
   };
   assert.equal(run(), run());
 });
+
+// ------------------------------------------------------------------ recrew_vehicle
+
+function recrewBattle(mut) {
+  const gs = battle(mut);
+  for (const side of ["zsu", "rf"]) {
+    const target = gs.units.find((u) => u.id === side + "_mr1_pl1_sq1");
+    target.crewAlive = 0;
+    delete target.crew;
+    target.damageState = { ...(target.damageState || {}), crew: [] };
+    target.soldiers = [];
+  }
+  return gs;
+}
+
+function reserve(gs, id, kind, soldiers = 6) {
+  const u = gs.units.find((x) => x.id === id);
+  assert.ok(u, id);
+  u.soldiers = Array.from({ length: soldiers }, (_, i) => ({ id: id + "_res_" + i, alive: true }));
+  u.personnelCount = soldiers;
+  if (kind === "designated") u.designatedReserve = true;
+  else {
+    const net = gs.logisticsBySide[u.side];
+    net.reserves = net.reserves || [];
+    const parent = u.parentNodeId || "";
+    const m = /^(.*)_pl\d+$/.exec(parent);
+    net.reserves.push({ id: "reserve_" + id, kind, side: u.side, memberIds: [id], memberOrigins: [{ unitId: id, companyId: m ? m[1] : null }] });
+  }
+  return u;
+}
+
+function vehicleTasks(gs, side, id) {
+  return TQ.getLogisticsTasks(gs, side).tasks.filter((t) => t.targetUnitId === id && ["repair", "recover_vehicle", "recrew_vehicle"].includes(t.kind));
+}
+
+test("замена экипажа: погибший экипаж создаёт recrew_vehicle без дублей", () => {
+  const gs = recrewBattle();
+  const id = "zsu_mr1_pl1_sq1";
+  TQ.generateLogisticsRequests(gs, "zsu");
+  const tasks = vehicleTasks(gs, "zsu", id);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].kind, "recrew_vehicle");
+  assert.equal(tasks[0].status, "pending");
+  assert.equal(tasks[0].assignedAssetId, undefined);
+  assert.deepEqual(tasks[0].cargo, { recrewCount: 3 });
+  TQ.generateLogisticsRequests(gs, "zsu");
+  assert.deepEqual(vehicleTasks(gs, "zsu", id), tasks);
+  assert.ok(TQ.LOGISTICS_TASK_QUEUE_DATA.kinds.includes("recrew_vehicle"));
+  assert.equal(TQ.LOGISTICS_TASK_QUEUE_DATA.kindLabelsRu.recrew_vehicle, "Замена экипажа");
+});
+
+test("замена экипажа: обездвиженная машина без экипажа получает обе задачи, уничтоженная — никаких", () => {
+  const gs = recrewBattle();
+  const id = "zsu_mr1_pl1_sq1";
+  const u = gs.units.find((x) => x.id === id);
+  u.stage = "immobilized";
+  TQ.generateLogisticsRequests(gs, "zsu");
+  TQ.generateLogisticsRequests(gs, "zsu");
+  assert.deepEqual(vehicleTasks(gs, "zsu", id).map((t) => t.kind).sort(), ["recover_vehicle", "recrew_vehicle"]);
+
+  const other = gs.units.find((x) => x.id === "zsu_mr2_pl1_sq1");
+  other.soldiers = [];
+  other.crewAlive = 3;
+  other.stage = "immobilized";
+  const destroyed = gs.units.find((x) => x.id === "zsu_mr3_pl1_sq1");
+  destroyed.soldiers = [];
+  destroyed.crewAlive = 0;
+  destroyed.vehicleLost = true;
+  TQ.generateLogisticsRequests(gs, "zsu");
+  assert.deepEqual(vehicleTasks(gs, "zsu", other.id).map((t) => t.kind), ["recover_vehicle"]);
+  assert.deepEqual(vehicleTasks(gs, "zsu", destroyed.id), []);
+});
+
+test("замена экипажа: резерв роты — только своя рота, резерв батальона — любая", () => {
+  const gs = recrewBattle();
+  const own = reserve(gs, "zsu_mr1_pl1_sq2", "zvrez_company");
+  const other = reserve(gs, "zsu_mr2_pl1_sq2", "zvrez_company");
+  const battalion = reserve(gs, "zsu_mr3_pl1_sq2", "zvrez_battalion");
+  const plain = reserve(gs, "zsu_mr1_pl1_sq3", null);
+  gs.logisticsBySide.zsu.reserves = gs.logisticsBySide.zsu.reserves.filter((g) => !g.memberIds.includes(plain.id));
+  TQ.generateLogisticsRequests(gs, "zsu");
+  const task = vehicleTasks(gs, "zsu", "zsu_mr1_pl1_sq1")[0];
+
+  const bad = TQ.assignLogisticsTask(gs, "zsu", task.id, other.id);
+  assert.equal(bad.ok, false);
+  assert.match(bad.reasonRu, /Резерв роты/);
+  const notReserve = TQ.assignLogisticsTask(gs, "zsu", task.id, plain.id);
+  assert.equal(notReserve.ok, false);
+  assert.match(notReserve.reasonRu, /ЗВРез/);
+  assert.equal(TQ.assignLogisticsTask(gs, "zsu", task.id, "zsu_rmtz_vtz").ok, false);
+
+  let ok = TQ.assignLogisticsTask(gs, "zsu", task.id, own.id);
+  assert.equal(ok.ok, true, ok.reasonRu);
+  assert.equal(ok.task.assignedAssetId, own.id);
+  ok = TQ.assignLogisticsTask(gs, "zsu", task.id, battalion.id);
+  assert.equal(ok.ok, true, ok.reasonRu);
+
+  plain.designatedReserve = true;
+  ok = TQ.assignLogisticsTask(gs, "zsu", task.id, plain.id);
+  assert.equal(ok.ok, true, ok.reasonRu);
+
+  const target = gs.units.find((u) => u.id === "zsu_mr1_pl1_sq1");
+  const result = Q.recrewVehicle(target, plain, gs);
+  assert.equal(result.ok, true, result.reasonRu);
+});
+
+test("замена экипажа: отказ при отсутствии живых солдат и для уничтоженной машины", () => {
+  const gs = recrewBattle();
+  const donor = reserve(gs, "zsu_mr1_pl1_sq2", "zvrez_company");
+  TQ.generateLogisticsRequests(gs, "zsu");
+  const task = vehicleTasks(gs, "zsu", "zsu_mr1_pl1_sq1")[0];
+
+  donor.soldiers.forEach((s) => { s.alive = false; });
+  let r = TQ.assignLogisticsTask(gs, "zsu", task.id, donor.id);
+  assert.equal(r.ok, false);
+  assert.match(r.reasonRu, /нет живых солдат/);
+  donor.soldiers = [];
+  donor.personnelCount = 0;
+  r = TQ.assignLogisticsTask(gs, "zsu", task.id, donor.id);
+  assert.equal(r.ok, false);
+  assert.match(r.reasonRu, /нет живых солдат/);
+
+  donor.personnelCount = 4;
+  r = TQ.assignLogisticsTask(gs, "zsu", task.id, donor.id);
+  assert.equal(r.ok, true, r.reasonRu);
+
+  gs.units.find((u) => u.id === "zsu_mr1_pl1_sq1").vehicleLost = true;
+  r = TQ.assignLogisticsTask(gs, "zsu", task.id, donor.id);
+  assert.equal(r.ok, false);
+  assert.match(r.reasonRu, /Уничтоженной машине/);
+
+  const enemy = reserve(gs, "rf_mr1_pl1_sq2", "zvrez_battalion");
+  assert.equal(TQ.assignLogisticsTask(gs, "zsu", task.id, enemy.id).ok, false);
+});
+
+test("замена экипажа: порядок видов у ИИ и автоназначение только для ИИ", () => {
+  const order = TQ.LOGISTICS_TASK_QUEUE_DATA.aiAutoAssign;
+  assert.equal(order.tag, "допущение");
+  assert.equal(order.defence.indexOf("recrew_vehicle"), order.defence.indexOf("repair") + 1);
+  assert.equal(order.attack.indexOf("recrew_vehicle"), order.attack.indexOf("supply_fuel") + 1);
+
+  const gs = recrewBattle();
+  reserve(gs, "zsu_mr1_pl1_sq2", "zvrez_company");
+  const aiDonor = reserve(gs, "rf_mr1_pl1_sq2", "zvrez_company");
+  TQ.generateLogisticsRequests(gs, "zsu");
+  TQ.generateLogisticsRequests(gs, "rf");
+  assert.equal(vehicleTasks(gs, "zsu", "zsu_mr1_pl1_sq1")[0].status, "pending");
+  const ai = vehicleTasks(gs, "rf", "rf_mr1_pl1_sq1")[0];
+  assert.equal(ai.kind, "recrew_vehicle");
+  assert.equal(ai.status, "assigned");
+  assert.equal(ai.assignedAssetId, aiDonor.id);
+});
+
+test("замена экипажа: cargo содержит число заменяемых солдат", () => {
+  const gs = recrewBattle();
+  const u = gs.units.find((x) => x.id === "zsu_mr1_pl1_sq1");
+  u.soldiers = [
+    { id: "dead_1", billetId: "driver_mechanic", alive: false },
+    { id: "dead_2", billetId: "gunner_operator", alive: false },
+  ];
+  const other = gs.units.find((x) => x.id === "zsu_mr2_pl1_sq1");
+  other.soldiers = [];
+  other.crewAlive = 0;
+  other.vehicleProfileId = "btr80";
+  TQ.generateLogisticsRequests(gs, "zsu");
+  assert.deepEqual(vehicleTasks(gs, "zsu", u.id)[0].cargo, { recrewCount: 2 });
+  assert.deepEqual(vehicleTasks(gs, "zsu", other.id)[0].cargo, { recrewCount: 3 });
+});
+
+test("замена экипажа: группа резерва разрешается в одно подразделение по порядку id", () => {
+  const gs = recrewBattle();
+  const a = reserve(gs, "zsu_mr3_pl1_sq1", "designated", 1);
+  const b = reserve(gs, "zsu_mr3_pl1_sq2", "designated", 6);
+  const c = reserve(gs, "zsu_mr3_pl1_sq3", "designated", 6);
+  delete a.designatedReserve; delete b.designatedReserve; delete c.designatedReserve;
+  const net = gs.logisticsBySide.zsu;
+  const group = { id: "reserve_group_test", kind: "zvrez_battalion", side: "zsu", memberIds: [c.id, b.id, a.id] };
+  net.reserves.push(group);
+  TQ.generateLogisticsRequests(gs, "zsu");
+  const task = vehicleTasks(gs, "zsu", "zsu_mr1_pl1_sq1")[0];
+
+  const r = TQ.assignLogisticsTask(gs, "zsu", task.id, group.id);
+  assert.equal(r.ok, true, r.reasonRu);
+  assert.equal(r.task.assignedAssetId, b.id);
+  assert.equal(typeof r.task.assignedAssetId, "string");
+  assert.equal("billet" in r.task, false);
+  assert.equal(TQ.getAssetQueue(gs, b.id).tasks[0].id, task.id);
+
+  gs.logisticsBySide.rf.reserves.push({ id: "enemy_reserve_group", kind: "zvrez_battalion", side: "rf", memberIds: ["rf_mr1_pl1_sq2"] });
+  assert.equal(TQ.assignLogisticsTask(gs, "zsu", task.id, "enemy_reserve_group").ok, false);
+
+  b.soldiers.forEach((s) => { s.alive = false; });
+  c.soldiers.forEach((s) => { s.alive = false; });
+  const none = TQ.assignLogisticsTask(gs, "zsu", task.id, group.id);
+  assert.equal(none.ok, false);
+  assert.match(none.reasonRu, /резерв/i);
+  assert.equal(vehicleTasks(gs, "zsu", "zsu_mr1_pl1_sq1")[0].assignedAssetId, b.id);
+});

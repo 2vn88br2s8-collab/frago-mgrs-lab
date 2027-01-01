@@ -6,7 +6,7 @@
  */
 import DATA from "../data/sandbox_logistics_task_queue.json" with { type: "json" };
 import { getLogisticsDashboard } from "./logistics_dashboard.js";
-import { classifyVehicleState } from "./vehicle_recovery.js";
+import { classifyVehicleState, isVehicleDestroyed, crewLost, donorIsReserve, livingSoldiers, recrewCountFor, VEHICLE_RECOVERY_DATA } from "./vehicle_recovery.js";
 import LOGISTICS_DATA from "../data/sandbox_logistics.json" with { type: "json" };
 
 export const LOGISTICS_TASK_QUEUE_DATA = DATA;
@@ -132,8 +132,11 @@ export function generateLogisticsRequests(state, side) {
   for (const u of unitsOf(state)) {
     if (!u || normSide(u.side) !== s) continue;
     const st = classifyVehicleState(u);
-    if (st === "immobilized" || st === "crew_lost") {
-      specs.push({ kind: st === "immobilized" ? "recover_vehicle" : "repair", targetUnitId: u.id, reasonRu: st === "immobilized" ? "Машина обездвижена: требуется эвакуация или ремонт." : "Экипаж машины выбыл: требуется восстановление." });
+    if (st === "immobilized") {
+      specs.push({ kind: "recover_vehicle", targetUnitId: u.id, reasonRu: "Машина обездвижена: требуется эвакуация или ремонт." });
+    }
+    if (st !== "destroyed" && (st === "crew_lost" || (st === "immobilized" && crewLost(u)))) {
+      specs.push({ kind: "recrew_vehicle", targetUnitId: u.id, cargo: { recrewCount: recrewCountFor(u) }, reasonRu: "Замена экипажа: экипаж машины погиб, требуются солдаты резерва." });
     }
   }
   for (const p of dash.ok ? dash.needs.casualtiesAwaitingEvacuation : []) {
@@ -176,7 +179,81 @@ function assetState(asset) {
   return asset.unit ? classifyVehicleState(asset.unit) : "operational";
 }
 
+function recrewContext(state) {
+  // Те же группы резерва, что видит recrewVehicle, с учётом запасных хранилищ сети.
+  const reserves = [];
+  for (const s of SIDES) reserves.push(...(networkOf(state, s)?.reserves ?? []));
+  return { reserves };
+}
+
+function validateRecrew(state, side, task, asset, selectedGroup = null) {
+  const target = unitsOf(state).find((u) => u && String(u.id) === String(task.targetUnitId) && normSide(u.side) === side);
+  if (!target) return "Машина для замены экипажа не найдена на своей стороне.";
+  if (isVehicleDestroyed(target) || target.destroyed === true) return "Уничтоженной машине экипаж не назначается.";
+  const donor = asset?.unit;
+  if (!donor || normSide(donor.side) !== side) return "Резервное подразделение не найдено на своей стороне.";
+  if (asset.carrier) return "Для замены экипажа назначьте резервное подразделение, а не отдельную машину.";
+  if (String(donor.id) === String(target.id)) return "Подразделение не может заменить собственный экипаж.";
+  if (donor.destroyed === true) return "Резервное подразделение уничтожено.";
+
+  const net = networkOf(state, side);
+  const ownGroups = (net?.reserves ?? []).filter((g) => g && (g.side === undefined || normSide(g.side) === side));
+  const allGroups = recrewContext(state).reserves;
+  const groups = (selectedGroup ? [selectedGroup] : ownGroups).filter((g) => VEHICLE_RECOVERY_DATA.crew.reserveKinds.includes(g.kind) && (g.memberIds || []).map(String).includes(String(donor.id)));
+  if (!donorIsReserve(donor, { reserves: allGroups }) || (donor.designatedReserve !== true && !groups.length)) {
+    return "Замену экипажа дают только солдаты ЗВРез или назначенного резерва.";
+  }
+  const soldiers = Array.isArray(donor.soldiers) ? donor.soldiers : [];
+  const living = soldiers.length ? livingSoldiers(donor).length : (Number(donor.personnelCount) || 0);
+  if (!(living > 0)) return "В резервном подразделении нет живых солдат для замены экипажа.";
+
+  if (groups.some((g) => g.kind === "zvrez_battalion")) return null;
+  const targetCompany = companyOfUnit(state, target.id);
+  const companies = [];
+  for (const g of groups) {
+    const origin = (g.memberOrigins || []).find((o) => o && String(o.unitId) === String(donor.id));
+    companies.push(g.companyId ?? origin?.companyId ?? companyOfUnit(state, donor.id));
+  }
+  if (!groups.length) {
+    // Назначенный резерв без группы: подразделение роты — резерв роты, вне рот — резерв батальона.
+    const c = companyOfUnit(state, donor.id);
+    if (c) companies.push(c);
+    else return null;
+  }
+  if (targetCompany && companies.includes(targetCompany)) return null;
+  return "Резерв другой роты не может заменить экипаж этой машины. Резерв роты обслуживает только свою роту; ЗВРез батальона обслуживает любую роту.";
+}
+
+function resolveReserveGroup(state, side, task, assetId) {
+  if (task.kind !== "recrew_vehicle") return null;
+  const net = networkOf(state, side);
+  const group = (net?.reserves ?? []).find((g) => g && g.id === assetId && (g.side === undefined || normSide(g.side) === side));
+  if (!group) return null;
+  if (!VEHICLE_RECOVERY_DATA.crew.reserveKinds.includes(group.kind)) {
+    return { error: "Замену экипажа дают только солдаты ЗВРез или назначенного резерва." };
+  }
+  const target = unitsOf(state).find((u) => u && String(u.id) === String(task.targetUnitId) && normSide(u.side) === side);
+  if (!target) return { error: "Машина для замены экипажа не найдена на своей стороне." };
+  if (isVehicleDestroyed(target) || target.destroyed === true) return { error: "Уничтоженной машине экипаж не назначается." };
+  const need = Math.max(1, recrewCountFor(target));
+  const members = [...new Set((group.memberIds ?? []).map(String))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  let firstError = null;
+  for (const id of members) {
+    const donor = unitsOf(state).find((u) => u && String(u.id) === id && normSide(u.side) === side);
+    if (!donor) continue;
+    const asset = { type: "unit", carrier: null, unit: donor, id: donor.id };
+    const err = validateRecrew(state, side, task, asset, group);
+    if (err) { firstError ??= err; continue; }
+    const soldiers = Array.isArray(donor.soldiers) ? donor.soldiers : [];
+    const living = soldiers.length ? livingSoldiers(donor).length : (Number(donor.personnelCount) || 0);
+    if (living < need) { firstError ??= "В резервной группе нет подразделения с достаточным числом живых солдат: нужно " + need + "."; continue; }
+    return { assetId: donor.id };
+  }
+  return { error: firstError ?? "В резервной группе нет подходящего подразделения для замены экипажа." };
+}
+
 function validateAsset(state, side, task, asset) {
+  if (task.kind === "recrew_vehicle") return validateRecrew(state, side, task, asset);
   if (!asset) return "Средство не найдено на своей стороне.";
   const st = assetState(asset);
   if (st === "destroyed") return "Средство уничтожено и не может выполнять задачу.";
@@ -228,8 +305,11 @@ function aiAssign(state, side) {
     ...unitsOf(state).filter((u) => u && normSide(u.side) === side && (u.structureRole === "maintenance" || u.structureRole === "repair_base")).map((u) => u.id),
   ].sort((a, b) => String(a).localeCompare(String(b)));
   const out = [];
+  const donors = [...new Set(unitsOf(state)
+    .filter((u) => u && normSide(u.side) === side && donorIsReserve(u, recrewContext(state)))
+    .map((u) => u.id))].sort((a, b) => String(a).localeCompare(String(b)));
   for (const t of pending) {
-    for (const id of assets) {
+    for (const id of (t.kind === "recrew_vehicle" ? donors : assets)) {
       if (busy.has(id)) continue;
       const asset = findAsset(state, side, id);
       if (validateAsset(state, side, t, asset)) continue;
@@ -257,6 +337,9 @@ export function assignLogisticsTask(state, side, taskId, assetId) {
   if (loc.error) return loc.error;
   const { s, task } = loc;
   if (task.status !== "pending" && task.status !== "assigned") return fail("Назначить средство можно только задаче в состоянии pending или assigned.", { task: view(task) });
+  const resolved = resolveReserveGroup(state, s, task, assetId);
+  if (resolved?.error) return fail(resolved.error, { task: view(task) });
+  if (resolved) assetId = resolved.assetId;
   const asset = findAsset(state, s, assetId);
   const err = validateAsset(state, s, task, asset);
   if (err) return fail(err, { task: view(task) });

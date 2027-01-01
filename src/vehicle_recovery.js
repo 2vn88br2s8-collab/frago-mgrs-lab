@@ -82,7 +82,7 @@ export function crewSizeFor(unit) {
   return null;
 }
 
-function crewLost(unit) {
+export function crewLost(unit) {
   const crew = crewMembers(unit);
   if (crew.length) return crew.every(soldierDead);
   if (typeof unit?.crewAlive === "number") return unit.crewAlive <= 0;
@@ -240,13 +240,19 @@ function reserveGroupsOf(context) {
   return out;
 }
 
-function donorIsReserve(donor, context) {
+export function donorIsReserve(donor, context) {
   if (donor?.designatedReserve === true) return true;
   return reserveGroupsOf(context).some((g) => DATA.crew.reserveKinds.includes(g.kind) && (g.memberIds || []).includes(donor?.id));
 }
 
-function livingSoldiers(unit) {
+export function livingSoldiers(unit) {
   return (Array.isArray(unit?.soldiers) ? unit.soldiers : []).filter((s) => s && !soldierDead(s));
+}
+
+/** Число солдат резерва, нужное для замены экипажа: погибшие члены экипажа или численность экипажа. */
+export function recrewCountFor(unit) {
+  const dead = crewMembers(unit).filter(soldierDead).length;
+  return dead || crewSizeFor(unit) || 0;
 }
 
 /**
