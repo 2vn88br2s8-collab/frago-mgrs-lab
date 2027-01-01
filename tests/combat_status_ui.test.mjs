@@ -282,6 +282,30 @@ test("Повреждения узлов техники показываются 
   assert(!dmgHtml.includes("вооружение: исправно"), "исправные узлы не загромождают строку");
 });
 
+test("Карточка батареи/взвода показывает автосмену, сворачивание и разворачивание", () => {
+  const s = status({
+    batteryControl: {
+      batteryId: "zsu_bty_1",
+      nameRu: "Миномётная батарея",
+      posture: "stowed",
+      postureReadyTurn: null,
+      autoDisplace: true,
+      displaceMin: 4,
+      marchMin: 3,
+      emplaceMin: 4,
+    },
+  });
+  const model = CS.buildUnitCombatStatusModel(s);
+  const compact = CS.renderUnitCombatStatusHtml(model, "compact");
+  const expanded = CS.renderUnitCombatStatusHtml(model, "expanded");
+  assert(!compact.includes("data-card-battery"), "компактная карточка не перегружена");
+  assert(expanded.includes('data-card-battery="zsu_bty_1"'), "блок батареи в развёрнутой карточке");
+  assert(expanded.includes("Автосмена: ВКЛ (4/4 мин)"), "кнопка автосмены с временами");
+  assert(expanded.includes("Свернуть (4 мин)"), "кнопка свернуть");
+  assert(expanded.includes("Развернуть (4 мин)"), "кнопка развернуть");
+  assert(/data-battery-action="stowBattery"[^>]*disabled/.test(expanded), "свёрнутую нельзя свернуть повторно");
+});
+
 test("Марш: подсказка маршрута показывает выбранную реакцию", () => {
   assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "breakthrough"), "Манёвр (Быстро) — коснитесь карты · при контакте: Прорываться", "прорыв");
   assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "engage"), "Манёвр (Быстро) — коснитесь карты · при контакте: Вступить в бой", "бой");

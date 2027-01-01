@@ -39,6 +39,29 @@ export const VEHICLE_COMPONENT_STATUS_RU = Object.freeze({
   destroyed: "выведено",
 });
 
+export const BATTERY_POSTURE_RU = Object.freeze({
+  deployed: "Развёрнута",
+  stowing: "Сворачивается",
+  stowed: "Свёрнута",
+  deploying: "Разворачивается",
+});
+
+function normalizeBatteryControl(bc) {
+  if (!bc || typeof bc !== "object" || !bc.batteryId) return null;
+  const posture = BATTERY_POSTURE_RU[bc.posture] ? bc.posture : "deployed";
+  return {
+    batteryId: String(bc.batteryId),
+    nameRu: str(bc.nameRu) || String(bc.batteryId),
+    posture,
+    postureRu: BATTERY_POSTURE_RU[posture],
+    postureReadyTurn: isNum(bc.postureReadyTurn) ? bc.postureReadyTurn : null,
+    autoDisplace: bc.autoDisplace === true,
+    displaceMin: isNum(bc.displaceMin) ? bc.displaceMin : 0,
+    marchMin: isNum(bc.marchMin) ? bc.marchMin : 0,
+    emplaceMin: isNum(bc.emplaceMin) ? bc.emplaceMin : 0,
+  };
+}
+
 function normalizeVehicleComponents(vc) {
   if (!vc || typeof vc !== "object") return null;
   const order = ["optics", "weapons", "mobility", "comms"];
@@ -89,6 +112,7 @@ export function buildUnitCombatStatusModel(status) {
       ? status.marchContactReaction
       : null,
     vehicleComponents: normalizeVehicleComponents(status.vehicleComponents),
+    batteryControl: normalizeBatteryControl(status.batteryControl),
   };
 }
 
@@ -186,6 +210,22 @@ export function renderUnitCombatStatusHtml(model, view = "expanded") {
     if (m.vehicleComponents.missionKill) parts.push("потеря боеспособности");
     p.push('<span class="chu-status-line" data-vehicle-components="1">Узлы техники: ' + parts.join(", ") + "</span>");
   }
+  if (!compact && m.batteryControl) {
+    const bc = m.batteryControl;
+    const tail = bc.postureReadyTurn !== null ? " до хода " + bc.postureReadyTurn : "";
+    const stowDisabled = bc.posture === "stowed" || bc.posture === "stowing";
+    const deployDisabled = bc.posture === "deployed" || bc.posture === "deploying";
+    p.push('<div class="chu-battery-controls" data-card-battery="' + escapeHtml(bc.batteryId) + '" data-battery-posture="' + escapeHtml(bc.posture) + '" style="margin-top:6px;padding:6px;border:1px solid rgba(148,163,184,0.28);border-radius:6px;display:flex;flex-direction:column;gap:4px">'
+      + '<span class="chu-status-line">Батарея: <b>' + escapeHtml(bc.postureRu + tail) + "</b> · свор. " + bc.displaceMin + " мин · разв. " + bc.emplaceMin + " мин</span>"
+      + '<div style="display:flex;flex-wrap:wrap;gap:6px">'
+      + '<button type="button" class="chu-btn' + (bc.autoDisplace ? " is-active" : "") + '" data-battery-action="toggleAutoDisplace" data-battery-id="' + escapeHtml(bc.batteryId) + '" data-battery-auto="' + (bc.autoDisplace ? "1" : "0") + '" aria-pressed="' + (bc.autoDisplace ? "true" : "false") + '" style="min-height:36px">'
+      + "Автосмена: " + (bc.autoDisplace ? "ВКЛ" : "ВЫКЛ") + " (" + bc.displaceMin + "/" + bc.emplaceMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-battery-action="stowBattery" data-battery-id="' + escapeHtml(bc.batteryId) + '"' + (stowDisabled ? " disabled" : "") + ' style="min-height:36px">'
+      + "Свернуть (" + bc.displaceMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-battery-action="deployBattery" data-battery-id="' + escapeHtml(bc.batteryId) + '"' + (deployDisabled ? " disabled" : "") + ' style="min-height:36px">'
+      + "Развернуть (" + bc.emplaceMin + " мин)</button>"
+      + "</div></div>");
+  }
   p.push(renderMarchReactionHtml(m, compact));
   p.push("</div>");
   return p.join("");
@@ -249,11 +289,36 @@ export function mountUnitCombatStatus(container, deps = {}, options = {}) {
       if (typeof options.onChange === "function") options.onChange(result, value, id);
     },
   });
+  const onBatteryClick = (event) => {
+    const btn = event.target && typeof event.target.closest === "function" ? event.target.closest("[data-battery-action]") : null;
+    if (!btn || (typeof container.contains === "function" && !container.contains(btn))) return;
+    const action = btn.getAttribute("data-battery-action");
+    const batteryId = btn.getAttribute("data-battery-id");
+    if (!action || !batteryId) return;
+    if (typeof event.preventDefault === "function") event.preventDefault();
+    if (typeof event.stopPropagation === "function") event.stopPropagation();
+    let result = null;
+    try {
+      if (action === "toggleAutoDisplace" && typeof deps.setBatteryAutoDisplace === "function") {
+        const curOn = btn.getAttribute("data-battery-auto") === "1";
+        result = deps.setBatteryAutoDisplace(stateOf(), batteryId, !curOn);
+      } else if (action === "stowBattery" && typeof deps.stowBattery === "function") {
+        result = deps.stowBattery(stateOf(), batteryId);
+      } else if (action === "deployBattery" && typeof deps.deployBattery === "function") {
+        result = deps.deployBattery(stateOf(), batteryId);
+      }
+    } catch (err) {
+      result = { ok: false, error: String(err && err.message || err) };
+    }
+    update(unitId);
+    if (typeof options.onChange === "function") options.onChange(result, action, unitId);
+  };
+  container.addEventListener?.("click", onBatteryClick);
   update(unitId);
   return {
     update,
     getModel: () => model,
-    unmount() { unbind(); container.innerHTML = ""; },
+    unmount() { unbind(); container.removeEventListener?.("click", onBatteryClick); container.innerHTML = ""; },
   };
 }
 

@@ -93,6 +93,9 @@ import {
   clearUnitDoctrine,
   getEffectiveUnitDoctrine,
   registerVehicleCasevacApi,
+  stowFireSupportBattery,
+  deployFireSupportBattery,
+  setFireSupportBatteryAutoDisplace,
 } from "../src/turn_engine.js";
 import { vehicleCasevacApi } from "../src/vehicle_casevac.js";
 import {
@@ -1094,7 +1097,16 @@ export function initMgrsHud() {
       listFireSupportBatteries,
       previewFireMission,
       submitFireMission: submitViaApi,
+      stowBattery: stowFireSupportBattery,
+      deployBattery: deployFireSupportBattery,
+      setBatteryAutoDisplace: setFireSupportBatteryAutoDisplace,
     }, {
+      onBatteryAction(action, res) {
+        if (res && res.ok) {
+          if (typeof saveState === "function") try { saveState(); } catch { /* ignore */ }
+          renderAll();
+        }
+      },
       side,
       requesterUnitId: unit.id,
       target,
@@ -3989,6 +4001,33 @@ export function initMgrsHud() {
         ? combatStatusMap[unitId]
         : getUnitCombatStatus(st, unitId)),
       setMarchContactReaction: (st, unitId, value) => applyMarchContactReaction(unitId, value),
+      setBatteryAutoDisplace: (st, batteryId, enabled) => {
+        const res = setFireSupportBatteryAutoDisplace(st, batteryId, enabled, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          showFlash("Автосмена позиции " + (res.autoDisplace ? "включена" : "выключена"));
+          try { persistHistory(); } catch {}
+          renderAll();
+        }
+        return res;
+      },
+      stowBattery: (st, batteryId) => {
+        const res = stowFireSupportBattery(st, batteryId, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          showFlash(res.already ? "Батарея уже свёрнута" : ("Сворачивание батареи (" + res.durationMin + " мин)"));
+          try { persistHistory(); } catch {}
+          renderAll();
+        }
+        return res;
+      },
+      deployBattery: (st, batteryId) => {
+        const res = deployFireSupportBattery(st, batteryId, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          showFlash(res.already ? "Батарея уже развёрнута" : ("Разворачивание батареи (" + res.durationMin + " мин)"));
+          try { persistHistory(); } catch {}
+          renderAll();
+        }
+        return res;
+      },
     };
   }
 

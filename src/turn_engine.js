@@ -136,6 +136,11 @@ import {
   getBattery,
   advanceFireSupportTurn,
   requestBatteryDisplacement,
+  stowBattery,
+  deployBattery,
+  setBatteryAutoDisplace,
+  getBatteryPostureState,
+  getBatteryDisplacementTimes,
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
@@ -6637,13 +6642,14 @@ function runNativeFireSupport(state, underFire, sink, terrainEnv) {
           state.lastRadarOecm = { turn: state.turn, reports: oecmReports };
         }
       }
-      // Автоматическая смена огневой позиции батареи ИИ (или с флагом autoDisplace) при критическом риске КБР.
+      // Автоматическая смена огневой позиции батареи ИИ или игрока с включённым autoDisplace при критическом риске КБР.
       if (battery?.position) {
         const bSide = sideGroup(battery.side);
         const streak = fs.batteryStreaks?.[battery.id];
+        const posture = getBatteryPostureState(battery, state.turn);
         const busyDisplacing = battery.displacement && Number.isFinite(battery.displacement.untilTurn) && state.turn < battery.displacement.untilTurn;
-        const canAutoDisplace = battery.autoDisplace === true || (bSide && !isPlayerControlledSide(state, bSide));
-        if (canAutoDisplace && !busyDisplacing && streak?.risk === "critical") {
+        const canAutoDisplace = battery.autoDisplace === true || (bSide && !isPlayerControlledSide(state, bSide) && battery.autoDisplace !== false);
+        if (canAutoDisplace && posture === "deployed" && !busyDisplacing && streak?.risk === "critical") {
           const angle = (state.rng?.next ? state.rng.next() : 0.25) * Math.PI * 2;
           const shiftM = 400 + (state.rng?.next ? state.rng.next() : 0.5) * 250;
           const movedPos = offsetMeters(battery.position, Math.cos(angle) * shiftM, Math.sin(angle) * shiftM);
@@ -8086,6 +8092,25 @@ export function getUnitCombatStatus(state, unitId) {
         missionKill: Boolean(ds.missionKill || ds.destroyed),
       }
     : null;
+  const linkedBty = Array.isArray(state?.fireSupport?.batteries)
+    ? state.fireSupport.batteries.find((b) => b && (String(b.sourceUnitId ?? "") === String(u.id) || String(b.id) === String(u.id)))
+    : null;
+  const batteryControl = linkedBty
+    ? (() => {
+        const dt = getBatteryDisplacementTimes(linkedBty);
+        const posture = getBatteryPostureState(linkedBty, state.turn);
+        return {
+          batteryId: linkedBty.id,
+          nameRu: linkedBty.nameRu || linkedBty.id,
+          posture,
+          postureReadyTurn: typeof linkedBty.postureUntilTurn === "number" ? linkedBty.postureUntilTurn : null,
+          autoDisplace: linkedBty.autoDisplace === true,
+          displaceMin: dt.displaceMin,
+          marchMin: dt.marchMin,
+          emplaceMin: dt.emplaceMin,
+        };
+      })()
+    : null;
 
   return {
     unitId: u.id,
@@ -8098,6 +8123,7 @@ export function getUnitCombatStatus(state, unitId) {
     noComms,
     marchContactReaction,
     vehicleComponents,
+    batteryControl,
     status,
     statusRu,
   };
@@ -8121,6 +8147,66 @@ export function displaceFireSupportBattery(state, batteryId, newPosition = null,
       category: "огневая поддержка",
       text: "ОВгП: приказана смена огневой позиции батареи " + batteryId + " (готовность — ход " + res.readyTurn + ").",
       details: { batteryId, readyTurn: res.readyTurn, lostMinutes: res.lostMinutes },
+    });
+  }
+  return res;
+}
+
+export function stowFireSupportBattery(state, batteryId, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = stowBattery(fs, batteryId, {
+    side,
+    turn: opts.turn ?? state.turn,
+    turnDurationMin: opts.turnDurationMin ?? state.turnDurationMin,
+  });
+  if (res?.ok && !res.already) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: батарея " + batteryId + " сворачивается (" + res.durationMin + " мин, готовность к маршу — ход " + res.readyTurn + ").",
+      details: { batteryId, posture: res.posture, readyTurn: res.readyTurn, durationMin: res.durationMin },
+    });
+  }
+  return res;
+}
+
+export function deployFireSupportBattery(state, batteryId, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = deployBattery(fs, batteryId, {
+    side,
+    turn: opts.turn ?? state.turn,
+    turnDurationMin: opts.turnDurationMin ?? state.turnDurationMin,
+  });
+  if (res?.ok && !res.already) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: батарея " + batteryId + " разворачивается (" + res.durationMin + " мин, готовность к огню — ход " + res.readyTurn + ").",
+      details: { batteryId, posture: res.posture, readyTurn: res.readyTurn, durationMin: res.durationMin },
+    });
+  }
+  return res;
+}
+
+export function setFireSupportBatteryAutoDisplace(state, batteryId, enabled, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = setBatteryAutoDisplace(fs, batteryId, enabled, {
+    side,
+    turn: opts.turn ?? state.turn,
+  });
+  if (res?.ok) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: автосмена позиции батареи " + batteryId + " " + (res.autoDisplace ? "включена" : "выключена")
+        + " (сворачивание " + res.displaceMin + " мин, разворачивание " + res.emplaceMin + " мин).",
+      details: { batteryId, autoDisplace: res.autoDisplace, displaceMin: res.displaceMin, emplaceMin: res.emplaceMin },
     });
   }
   return res;

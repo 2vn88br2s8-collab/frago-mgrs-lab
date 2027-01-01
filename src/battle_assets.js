@@ -166,12 +166,23 @@ export function listBattleFireAssets(state, side, target = null) {
     }
     const tp = batteryThroughput(b, { state: fs, gameState: state?.kind === "mgrs_fire_support" ? null : state, turn: fs.turn, turnDurationMin: tdm });
     const ammo = { he: b.ammo?.he ?? 0, smoke: b.ammo?.smoke ?? 0, illum: b.ammo?.illum ?? 0 };
+    const posture = tp?.posture ?? b.posture ?? "deployed";
+    const postureReadyTurn = tp?.postureReadyTurn ?? b.postureUntilTurn ?? null;
     const displacing = tp?.status === "displacing";
     let status = "available";
     let reasonRu = "Доступно";
     if (ammo.he + ammo.smoke + ammo.illum <= 0) {
       status = "no_ammo";
       reasonRu = "Нет боеприпасов";
+    } else if (posture === "stowing") {
+      status = "busy";
+      reasonRu = "Сворачивается" + (postureReadyTurn !== null ? " до хода " + postureReadyTurn : "");
+    } else if (posture === "stowed") {
+      status = "busy";
+      reasonRu = "Свёрнута — разверните для огня";
+    } else if (posture === "deploying") {
+      status = "busy";
+      reasonRu = "Разворачивается" + (postureReadyTurn !== null ? " до хода " + postureReadyTurn : "");
     } else if (displacing) {
       status = "busy";
       reasonRu = "Занято: смена огневой позиции" + (tp?.readyTurn !== null && tp?.readyTurn !== undefined ? " до хода " + tp.readyTurn : "");
@@ -207,6 +218,12 @@ export function listBattleFireAssets(state, side, target = null) {
       rangeM,
       busy: status === "busy",
       displacing,
+      posture,
+      postureReadyTurn,
+      autoDisplace: Boolean(tp?.autoDisplace ?? b.autoDisplace),
+      displaceMin: tp?.displaceMin ?? 0,
+      marchMin: tp?.marchMin ?? 0,
+      emplaceMin: tp?.emplaceMin ?? 0,
       roundsRemainingThisTurn: tp ? tp.roundsRemainingThisTurn : null,
       roundsCapacity: tp ? tp.roundsCapacity : null,
       higherHq: false,

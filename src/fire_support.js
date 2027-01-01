@@ -348,6 +348,8 @@ export function addBattery(state, spec = {}) {
     ammo: { he: ammo.he ?? 0, smoke: ammo.smoke ?? 0, illum: ammo.illum ?? 0 },
     cooldownRemaining: 0,
     missionsFired: 0,
+    posture: spec.posture === "stowed" ? "stowed" : "deployed",
+    autoDisplace: Boolean(spec.autoDisplace),
   };
   state.batteries.push(battery);
   return clone(battery);
@@ -1198,6 +1200,28 @@ export function advanceFireSupportTurn(state, units = [], opts = {}) {
   if (opts.wind) state.wind = normalizeWind(opts.wind);
   const events = [];
 
+  // 0. Завершение сворачивания, разворачивания и смены позиции батарей.
+  for (const b of state.batteries || []) {
+    if (!b) continue;
+    if (b.posture === "stowing" && isNum(b.postureUntilTurn) && state.turn >= b.postureUntilTurn) {
+      b.posture = "stowed";
+      b.postureUntilTurn = null;
+      b.postureRemainingMin = 0;
+      b.postureMinutesInReadyTurn = 0;
+      log(state, state.turn, "battery_stowed", "ОВгП: " + b.nameRu + " (" + b.id + ") свёрнута и готова к смене позиции.", { batteryId: b.id });
+      events.push({ type: "battery_stowed", batteryId: b.id });
+    } else if (b.posture === "deploying" && isNum(b.postureUntilTurn) && state.turn >= b.postureUntilTurn) {
+      b.posture = "deployed";
+      b.postureUntilTurn = null;
+      b.postureRemainingMin = 0;
+      log(state, state.turn, "battery_deployed", "ОВгП: " + b.nameRu + " (" + b.id + ") развёрнута и готова к огню.", { batteryId: b.id });
+      events.push({ type: "battery_deployed", batteryId: b.id });
+    }
+    if (b.displacement && isNum(b.displacement.untilTurn) && state.turn >= b.displacement.untilTurn && b.displacement.completed !== true) {
+      b.displacement.completed = true;
+    }
+  }
+
   // 1. Дрейф и рассеивание дыма, истечение освещения.
   const wind = state.wind;
   const wv = windVector(wind, state.turnMinutes);
@@ -1629,9 +1653,12 @@ export function batteryThroughput(battery, opts = {}) {
   const fireMode = FIRE_MODES[opts.fireMode] ? opts.fireMode : "planned";
   const bucket = battery.throughput && battery.throughput.turn === turn ? battery.throughput : { turn, roundsUsed: 0, missions: 0 };
   const reactionMin = bucket.missions > 0 ? 0 : (isNum(ap.reactionMin?.[fireMode]) ? ap.reactionMin[fireMode] : 0);
+  const dt = getBatteryDisplacementTimes(battery);
+  const posture = getBatteryPostureState(battery, turn);
   let displacementLossMin = 0;
   let displacing = false;
   let readyTurn = turn;
+  let postureReadyTurn = null;
   const dsp = battery.displacement;
   if (dsp && isNum(dsp.untilTurn) && turn < dsp.untilTurn) {
     displacing = true;
@@ -1639,6 +1666,16 @@ export function batteryThroughput(battery, opts = {}) {
     displacementLossMin = turnDurationMin;
   } else if (dsp && dsp.untilTurn === turn && isNum(dsp.minutesInReadyTurn)) {
     displacementLossMin = dsp.minutesInReadyTurn;
+  }
+  if (posture === "stowing" || posture === "stowed" || posture === "deploying") {
+    displacing = true;
+    if (isNum(battery.postureUntilTurn) && turn < battery.postureUntilTurn) {
+      postureReadyTurn = battery.postureUntilTurn;
+      readyTurn = Math.max(readyTurn, battery.postureUntilTurn);
+    }
+    displacementLossMin = Math.max(displacementLossMin, turnDurationMin);
+  } else if (battery.posture === "deploying" && battery.postureUntilTurn === turn && isNum(battery.postureMinutesInReadyTurn)) {
+    displacementLossMin = Math.max(displacementLossMin, battery.postureMinutesInReadyTurn);
   }
   const availableMin = Math.max(0, turnDurationMin - reactionMin - displacementLossMin);
   const roundsCapacity = Math.floor(tubes * rate * availableMin);
@@ -1655,6 +1692,12 @@ export function batteryThroughput(battery, opts = {}) {
     roundsRemainingThisTurn: remaining,
     status: displacing ? "displacing" : (remaining <= 0 ? "busy" : "ready"),
     readyTurn,
+    posture,
+    postureReadyTurn,
+    autoDisplace: Boolean(battery.autoDisplace),
+    displaceMin: dt.displaceMin,
+    marchMin: dt.marchMin,
+    emplaceMin: dt.emplaceMin,
     ammo: { ...(battery.ammo || {}) },
   };
 }
@@ -1744,6 +1787,117 @@ export function requestBatteryDisplacement(state, batteryId, newPosition = null,
   };
   log(fs, turn, "battery_displacement_started", "ОВгП: " + b.nameRu + " (" + b.id + ") меняет огневую позицию, готовность к огню — ход " + b.displacement.untilTurn + ".", { batteryId });
   return { ok: true, batteryId, readyTurn: b.displacement.untilTurn, lostMinutes: r1(totalMin), battery: clone(b) };
+}
+
+/**
+ * Времена сворачивания, марша и разворачивания батареи/взвода (из data/fire_support_params.json).
+ */
+export function getBatteryDisplacementTimes(batteryOrAssetId) {
+  const assetId = typeof batteryOrAssetId === "string" ? batteryOrAssetId : batteryOrAssetId?.assetId;
+  const ap = assetThroughputParams(assetId) ?? {};
+  const dm = ap.displacementMin ?? {};
+  const displaceMin = isNum(dm.displace) ? dm.displace : 0;
+  const marchMin = isNum(dm.march) ? dm.march : 0;
+  const emplaceMin = isNum(dm.emplace) ? dm.emplace : 0;
+  return { displaceMin, marchMin, emplaceMin, totalMin: r1(displaceMin + marchMin + emplaceMin) };
+}
+
+/**
+ * Фактическое походно-боевое состояние батареи на указанный ход:
+ * "deployed" | "stowing" | "stowed" | "deploying".
+ */
+export function getBatteryPostureState(battery, turn = null) {
+  if (!battery) return "deployed";
+  const p = battery.posture || "deployed";
+  const t = isNum(turn) ? turn : null;
+  if (p === "stowing" && t !== null && isNum(battery.postureUntilTurn) && t >= battery.postureUntilTurn) return "stowed";
+  if (p === "deploying" && t !== null && isNum(battery.postureUntilTurn) && t >= battery.postureUntilTurn) return "deployed";
+  if (p === "stowed" || p === "stowing" || p === "deploying") return p;
+  return "deployed";
+}
+
+function schedulePostureTransition(b, targetState, durationMin, turn, turnMin) {
+  const fullTurns = Math.floor(durationMin / turnMin);
+  const rest = durationMin - fullTurns * turnMin;
+  const untilTurn = durationMin <= 0 ? turn : turn + fullTurns + (rest > 0 ? 1 : 0);
+  b.postureStartedTurn = turn;
+  b.postureRemainingMin = r1(durationMin);
+  b.postureMinutesInReadyTurn = rest > 0 ? r1(rest) : 0;
+  if (durationMin <= 0 || untilTurn <= turn) {
+    b.posture = targetState;
+    b.postureUntilTurn = null;
+    return { posture: targetState, readyTurn: turn, durationMin: r1(durationMin) };
+  }
+  const activeState = targetState === "stowed" ? "stowing" : "deploying";
+  b.posture = activeState;
+  b.postureUntilTurn = untilTurn;
+  return { posture: activeState, readyTurn: untilTurn, durationMin: r1(durationMin) };
+}
+
+/**
+ * Свернуть батарею/взвод для ручной смены позиции.
+ */
+export function stowBattery(state, batteryId, opts = {}) {
+  const fs = state && state.kind === "mgrs_fire_support" ? state : state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const b = getBattery(fs, batteryId);
+  if (!b) return { ok: false, reason: "Батарея не найдена: " + batteryId };
+  if (opts.side && b.side !== opts.side) return { ok: false, reason: "Батарея " + batteryId + " принадлежит другой стороне." };
+  const turn = isNum(opts.turn) ? opts.turn : fs.turn;
+  const cur = getBatteryPostureState(b, turn);
+  if (cur === "stowed" || cur === "stowing") {
+    return { ok: true, already: true, batteryId, posture: cur, readyTurn: b.postureUntilTurn ?? turn, battery: clone(b) };
+  }
+  const dt = getBatteryDisplacementTimes(b);
+  const turnMin = turnMinutesOf(fs, { ...opts, state: fs });
+  const tr = schedulePostureTransition(b, "stowed", dt.displaceMin, turn, turnMin);
+  log(fs, turn, "battery_stow_started",
+    "ОВгП: " + b.nameRu + " (" + b.id + ") сворачивается (" + tr.durationMin + " мин, готовность к маршу — ход " + tr.readyTurn + ").",
+    { batteryId, durationMin: tr.durationMin, readyTurn: tr.readyTurn });
+  return { ok: true, batteryId, ...tr, displaceMin: dt.displaceMin, emplaceMin: dt.emplaceMin, battery: clone(b) };
+}
+
+/**
+ * Развернуть батарею/взвод на позиции для ведения огня.
+ */
+export function deployBattery(state, batteryId, opts = {}) {
+  const fs = state && state.kind === "mgrs_fire_support" ? state : state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const b = getBattery(fs, batteryId);
+  if (!b) return { ok: false, reason: "Батарея не найдена: " + batteryId };
+  if (opts.side && b.side !== opts.side) return { ok: false, reason: "Батарея " + batteryId + " принадлежит другой стороне." };
+  const turn = isNum(opts.turn) ? opts.turn : fs.turn;
+  const cur = getBatteryPostureState(b, turn);
+  if (cur === "deployed" || cur === "deploying") {
+    return { ok: true, already: true, batteryId, posture: cur, readyTurn: b.postureUntilTurn ?? turn, battery: clone(b) };
+  }
+  const dt = getBatteryDisplacementTimes(b);
+  const turnMin = turnMinutesOf(fs, { ...opts, state: fs });
+  const tr = schedulePostureTransition(b, "deployed", dt.emplaceMin, turn, turnMin);
+  log(fs, turn, "battery_deploy_started",
+    "ОВгП: " + b.nameRu + " (" + b.id + ") разворачивается (" + tr.durationMin + " мин, готовность к огню — ход " + tr.readyTurn + ").",
+    { batteryId, durationMin: tr.durationMin, readyTurn: tr.readyTurn });
+  return { ok: true, batteryId, ...tr, displaceMin: dt.displaceMin, emplaceMin: dt.emplaceMin, battery: clone(b) };
+}
+
+/**
+ * Включить или выключить автоматическую смену позиции батареи при критическом риске КБР.
+ */
+export function setBatteryAutoDisplace(state, batteryId, enabled, opts = {}) {
+  const fs = state && state.kind === "mgrs_fire_support" ? state : state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const b = getBattery(fs, batteryId);
+  if (!b) return { ok: false, reason: "Батарея не найдена: " + batteryId };
+  if (opts.side && b.side !== opts.side) return { ok: false, reason: "Батарея " + batteryId + " принадлежит другой стороне." };
+  const turn = isNum(opts.turn) ? opts.turn : fs.turn;
+  const on = Boolean(enabled);
+  const dt = getBatteryDisplacementTimes(b);
+  b.autoDisplace = on;
+  log(fs, turn, "battery_auto_displace_changed",
+    "ОВгП: автосмена позиции для " + b.nameRu + " (" + b.id + ") " + (on ? "включена" : "выключена")
+      + " (сворачивание " + dt.displaceMin + " мин, разворачивание " + dt.emplaceMin + " мин).",
+    { batteryId, autoDisplace: on, displaceMin: dt.displaceMin, emplaceMin: dt.emplaceMin });
+  return { ok: true, batteryId, autoDisplace: on, ...dt, battery: clone(b) };
 }
 
 export { describePosition };
