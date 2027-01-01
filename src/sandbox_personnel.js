@@ -9,15 +9,13 @@
 import { readFileSync } from "node:fs";
 import { createRng, hashSeed } from "./rng.js";
 import { describePosition, offsetMeters } from "./mgrs.js";
-import { createSoldier, setPrimaryWeapon, recomputeSoldierMass, normalizeServiceType, trainingRankGroup } from "./soldier_model.js";
+import { createSoldier, setPrimaryWeapon, recomputeSoldierMass, normalizeServiceType, trainingRankGroup, describePersonnelPosition, isPlainXY } from "./soldier_model.js";
 
 const RANKS = JSON.parse(readFileSync(new URL("../data/ranks_roles.json", import.meta.url), "utf8"));
 const SYMBOLS = JSON.parse(readFileSync(new URL("../data/nato_weapon_symbols.json", import.meta.url), "utf8"));
 
 export const PERSONNEL_FACTION = "zsu";
 export const ENGINE_SIDES = Object.freeze(["zsu", "rf"]);
-const PLACES_DATA = JSON.parse(readFileSync(new URL("../data/sandbox_places.json", import.meta.url), "utf8"));
-const DEFAULT_POSITION = PLACES_DATA.defaultPersonnelPositionMgrs;
 const SOLDIER_SPACING_M = 3;
 
 // ---------- роли и эшелоны ----------
@@ -702,7 +700,8 @@ function isPositionLike(p) {
   if (typeof p === "string") return true;
   if (!p || typeof p !== "object" || Array.isArray(p)) return false;
   return typeof p.mgrs === "string" || (typeof p.lat === "number" && typeof p.lon === "number")
-    || (typeof p.eastingM === "number" && typeof p.northingM === "number") || p.utm !== undefined || p.pose !== undefined || p.position !== undefined;
+    || (typeof p.eastingM === "number" && typeof p.northingM === "number") || p.utm !== undefined || p.pose !== undefined || p.position !== undefined
+    || isPlainXY(p);
 }
 
 function unwrapPosition(p) {
@@ -762,7 +761,7 @@ export function buildBilletSlots({ unitId, role, echelon, parentEchelon, count, 
   });
 }
 
-function resolvePosition(position, index) {
+function resolvePosition(position, index, aoGridFrame = null) {
   const posList = Array.isArray(position) ? position : null;
   if (posList) for (const p of posList) if (!isPositionLike(p)) throw new TypeError("Unrecognized position format in position[]");
   if (!posList && position !== undefined && position !== null && !isPositionLike(position)) throw new TypeError("Unrecognized position format");
@@ -773,10 +772,11 @@ function resolvePosition(position, index) {
     const u = unwrapPosition(posList[index % posList.length]);
     anchor = u.pos; elevationM = u.elevationM; exact = true;
   } else {
-    const u = unwrapPosition(position ?? DEFAULT_POSITION);
-    anchor = u.pos ?? DEFAULT_POSITION; elevationM = u.elevationM;
+    const u = unwrapPosition(position);
+    // Позиция не задана: defaultPersonnelPosition (центр сетки AO боя, иначе данные локального набора).
+    anchor = u.pos ?? undefined; elevationM = u.elevationM;
   }
-  const base = describePosition(anchor, elevationM ?? (typeof anchor === "object" && anchor ? anchor.elevationM ?? 0 : 0));
+  const base = describePersonnelPosition(anchor, aoGridFrame, elevationM ?? (typeof anchor === "object" && anchor ? anchor.elevationM ?? 0 : 0));
   const [dx, dy] = exact ? [0, 0] : formationOffset(index);
   return dx === 0 && dy === 0 ? base : describePosition(offsetMeters(base, dx, dy), base.elevationM);
 }
@@ -794,11 +794,13 @@ function engineSideOf(side) {
  * Один генератор на сторону: общие множества ФИО и позывных на все вызовы generateUnitPersonnel.
  * side — сторона движка ("zsu" | "rf"); faction — только "zsu".
  */
-export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PERSONNEL_FACTION, serviceType, existingSoldiers } = {}) {
+export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PERSONNEL_FACTION, serviceType, existingSoldiers, aoGridFrame, frame } = {}) {
   const engineSide = engineSideOf(side);
   if (faction !== PERSONNEL_FACTION) throw new RangeError("Unsupported faction: " + JSON.stringify(faction) + " (Полигон: обе стороны faction \"zsu\")");
   if (serviceType !== undefined && serviceType !== null) normalizeServiceType(serviceType);
   const fixedServiceType = serviceType ?? undefined;
+  // Необязательная сетка AO боя: зона/полушарие для позиции по умолчанию и плоских { x, y }.
+  const generatorFrame = aoGridFrame ?? frame ?? null;
 
   const usedNames = new Set();
   const usedCallsigns = new Set();
@@ -819,6 +821,7 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
 
   function generateUnitPersonnel(spec = {}) {
     const { unitId, role, echelon, parentEchelon, count, billets, weapons, position } = spec;
+    const callFrame = spec.aoGridFrame ?? spec.frame ?? generatorFrame;
     if (unitId === undefined || unitId === null || String(unitId) === "") throw new RangeError("unitId is required");
     const uid = String(unitId);
     if (!Number.isInteger(count) || count < 0) throw new RangeError("count must be a non-negative integer, got " + JSON.stringify(count));
@@ -837,7 +840,7 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
       while (usedIds.has(id)) id += "_x";
       usedIds.add(id);
 
-      const placed = resolvePosition(position, i);
+      const placed = resolvePosition(position, i, callFrame);
 
       const tank = tankCrewOverride(role, echelon, billetList, i);
       if (tank) slots[i] = { ...slots[i], billetId: tank.billetId };
@@ -895,6 +898,7 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
    */
   function generateReplacement(spec = {}) {
     const { unitId, slotId, billetId, batch, position, role, echelon } = spec;
+    const callFrame = spec.aoGridFrame ?? spec.frame ?? generatorFrame;
     if (unitId === undefined || unitId === null || String(unitId) === "") throw new RangeError("unitId is required");
     if (slotId === undefined || slotId === null || String(slotId) === "") throw new RangeError("slotId is required");
     const uid = String(unitId);
@@ -912,7 +916,7 @@ export function createPersonnelGenerator({ seed = 1, side = "zsu", faction = PER
     usedIds.add(id);
 
     const rng = createRng(hashSeed(["poligon-replacement", String(seed), engineSide, uid, sid, batchKey].join("|")));
-    const placed = resolvePosition(position, 0);
+    const placed = resolvePosition(position, 0, callFrame);
     // Необязательные role/echelon: для танкового экипажа те же звания, что при генерации подразделения.
     // Без них поведение прежнее. Должность места не меняется.
     let tankRank = null;

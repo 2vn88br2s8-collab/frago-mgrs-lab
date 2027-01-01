@@ -3,7 +3,8 @@
 // физическая сущность и тактический знак по оружию в руках.
 import { readFileSync } from "node:fs";
 import { createRng, hashSeed } from "./rng.js";
-import { describePosition, offsetMeters, latLonToMgrs } from "./mgrs.js";
+import { describePosition, offsetMeters, latLonToMgrs, latLonToUtm, centralMeridianDeg } from "./mgrs.js";
+import { defaultLocalTerrainDataset } from "./local_terrain_data.js";
 import { createPhysicalEntity, computeMass, weaponMapSymbol } from "./physics_model.js";
 
 const RANKS = JSON.parse(readFileSync(new URL("../data/ranks_roles.json", import.meta.url), "utf8"));
@@ -173,6 +174,119 @@ function pickUniqueName(side, rng, usedNames, usedCallsigns) {
   throw new Error("Unable to generate a unique soldier name");
 }
 
+
+// ---------- позиция по умолчанию (универсальная, без привязки к району) ----------
+// Если позиция не передана: центр сетки AO боя (centerLat/centerLon), иначе точка на осевом
+// меридиане зоны сетки AO, иначе центр встроенного офлайн-набора локальных данных
+// (data/local_terrain/*.json, mapDefaultCenter) — место задаётся только данными.
+// Плоские { x, y } без зоны — координаты сетки AO боя; без сетки — UTM сетки встроенного набора
+// данных. Собственная зона точки (zone) всегда имеет приоритет.
+
+function isFrameLike(f) {
+  return Boolean(f) && typeof f === "object" && (typeof f.toGrid === "function" || Number.isInteger(f.zone)
+    || Number.isFinite(f.lat) || (Number.isFinite(f.latMin) && Number.isFinite(f.latMax)) || Boolean(f.center) || Boolean(f.bbox));
+}
+
+/** Нормализует сетку AO (результат createAoGridFrame, bbox, центр или { zone, hemisphere }). */
+export function normalizeAoGridFrame(frame) {
+  if (!isFrameLike(frame)) return null;
+  if (typeof frame.toGrid === "function" && Number.isInteger(frame.zone)) {
+    return {
+      zone: frame.zone,
+      hemisphere: frame.hemisphere === "S" ? "S" : "N",
+      centerLat: frame.centerLat ?? null,
+      centerLon: frame.centerLon ?? null,
+      toGrid: (p) => frame.toGrid(p),
+    };
+  }
+  let lat = null;
+  let lon = null;
+  let zone = null;
+  let hemisphere = null;
+  const src = frame.center && typeof frame.center === "object" && !Number.isFinite(frame.lat) ? frame.center
+    : frame.bbox && typeof frame.bbox === "object" && !Number.isFinite(frame.latMin) ? frame.bbox : frame;
+  if (Number.isFinite(src.latMin) && Number.isFinite(src.latMax) && Number.isFinite(src.lonMin) && Number.isFinite(src.lonMax)) {
+    lat = (src.latMin + src.latMax) / 2;
+    lon = (src.lonMin + src.lonMax) / 2;
+  } else if (Number.isFinite(src.lat) && Number.isFinite(src.lon)) {
+    lat = src.lat;
+    lon = src.lon;
+  }
+  if (lat !== null) {
+    const u = latLonToUtm(lat, lon);
+    zone = u.zone;
+    hemisphere = u.hemisphere ?? (lat < 0 ? "S" : "N");
+  } else if (Number.isInteger(src.zone)) {
+    zone = src.zone;
+    hemisphere = src.hemisphere ?? "N";
+  }
+  if (!Number.isInteger(zone) || zone < 1 || zone > 60) return null;
+  return { zone, hemisphere: hemisphere === "S" ? "S" : "N", centerLat: lat, centerLon: lon, toGrid: null };
+}
+
+function datasetGrid() {
+  const ds = defaultLocalTerrainDataset();
+  const g = ds?.grid;
+  if (g && Number.isInteger(g.zone)) return { zone: g.zone, hemisphere: g.hemisphere === "S" ? "S" : "N" };
+  const c = ds?.mapDefaultCenter;
+  if (c && Number.isFinite(c.lat) && Number.isFinite(c.lon)) {
+    const u = latLonToUtm(c.lat, c.lon);
+    return { zone: u.zone, hemisphere: u.hemisphere ?? (c.lat < 0 ? "S" : "N") };
+  }
+  return null;
+}
+
+/** Позиция по умолчанию, когда вызывающий не передал позицию. */
+export function defaultPersonnelPosition(aoGridFrame = null) {
+  const f = normalizeAoGridFrame(aoGridFrame);
+  if (f) {
+    if (Number.isFinite(f.centerLat) && Number.isFinite(f.centerLon)) return { lat: f.centerLat, lon: f.centerLon };
+    // Сетка задана только зоной: точка на осевом меридиане этой зоны.
+    return { lat: f.hemisphere === "S" ? -10 : 10, lon: centralMeridianDeg(f.zone) };
+  }
+  const ds = defaultLocalTerrainDataset();
+  const c = ds?.mapDefaultCenter;
+  if (c && Number.isFinite(c.lat) && Number.isFinite(c.lon)) return { lat: c.lat, lon: c.lon };
+  const ext = ds?.extent;
+  if (ext && Number.isFinite(ext.latMin) && Number.isFinite(ext.latMax) && Number.isFinite(ext.lonMin) && Number.isFinite(ext.lonMax)) {
+    return { lat: (ext.latMin + ext.latMax) / 2, lon: (ext.lonMin + ext.lonMax) / 2 };
+  }
+  throw new RangeError("position is required: no AO grid frame and no default local terrain dataset");
+}
+
+/** Плоская точка { x, y } без географической привязки. */
+export function isPlainXY(p) {
+  return Boolean(p) && typeof p === "object" && !Array.isArray(p)
+    && typeof p.x === "number" && typeof p.y === "number"
+    && typeof p.lat !== "number" && typeof p.mgrs !== "string"
+    && typeof p.eastingM !== "number" && typeof p.easting !== "number"
+    && p.utm === undefined && p.pose === undefined;
+}
+
+/** { x, y } -> UTM: собственная зона точки, иначе сетка AO, иначе сетка встроенного набора данных. */
+export function plainXYToUtm(p, aoGridFrame = null) {
+  if (Number.isInteger(p.zone)) return { zone: p.zone, hemisphere: p.hemisphere === "S" ? "S" : "N", eastingM: p.x, northingM: p.y };
+  const f = normalizeAoGridFrame(aoGridFrame);
+  if (f) {
+    if (f.toGrid) {
+      const g = f.toGrid(p);
+      return { zone: f.zone, hemisphere: f.hemisphere, eastingM: g.e, northingM: g.n };
+    }
+    return { zone: f.zone, hemisphere: p.hemisphere === "S" ? "S" : f.hemisphere, eastingM: p.x, northingM: p.y };
+  }
+  const d = datasetGrid();
+  if (!d) throw new TypeError("Plain {x, y} position needs a zone or an AO grid frame");
+  return { zone: d.zone, hemisphere: p.hemisphere === "S" ? "S" : d.hemisphere, eastingM: p.x, northingM: p.y };
+}
+
+/** Позиция бойца: переданная (с поддержкой { x, y }) либо позиция по умолчанию. */
+export function describePersonnelPosition(position, aoGridFrame = null, elevationM = 0) {
+  let p = position;
+  if (p === undefined || p === null) p = defaultPersonnelPosition(aoGridFrame);
+  if (isPlainXY(p)) p = plainXYToUtm(p, aoGridFrame);
+  return describePosition(p, typeof elevationM === "number" ? elevationM : 0);
+}
+
 // ---------- создание бойца ----------
 
 let idCounter = 0;
@@ -209,7 +323,7 @@ export function createSoldier(opts = {}) {
     medicalSkill: isMedic ? rng.nextInt(65, 95) : rng.nextInt(15, 45),
   };
 
-  const pos = describePosition(opts.position ?? "36UUB0129709498", opts.elevationM ?? 0);
+  const pos = describePersonnelPosition(opts.position, opts.aoGridFrame ?? opts.frame ?? null, opts.elevationM ?? 0);
   idCounter += 1;
   const id = opts.id ?? `${side}_${billetId}_${String(idCounter).padStart(3, "0")}`;
 
@@ -289,7 +403,7 @@ export function createSoldier(opts = {}) {
 /**
  * generatePlatoon({ side, templateId, anchorMgrs, seed }) — детерминированно.
  */
-export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon", anchorMgrs = "36UUB0129709498", seed = 1, serviceType } = {}) {
+export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon", anchorMgrs, seed = 1, serviceType, aoGridFrame, frame } = {}) {
   if (serviceType !== undefined) normalizeServiceType(serviceType);
   const s = sideOf(side);
   const tpl = RANKS.templates[templateId];
@@ -297,7 +411,7 @@ export function generatePlatoon({ side = "zsu", templateId = "mechanized_platoon
   const rng = createRng(seed);
   const usedNames = new Set();
   const usedCallsigns = new Set();
-  const anchor = describePosition(anchorMgrs);
+  const anchor = describePersonnelPosition(anchorMgrs, aoGridFrame ?? frame ?? null, 0);
   const sp = tpl.spacing;
   const soldiers = [];
   const squads = [];
@@ -354,7 +468,7 @@ export function templateBillets(templateId) {
  * потому что все подразделения используют общие множества usedNames / usedCallsigns.
  * Детерминированно по seed.
  */
-export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0129709498", serviceType } = {}) {
+export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs, serviceType, aoGridFrame, frame } = {}) {
   if (serviceType !== undefined) normalizeServiceType(serviceType);
   const s = sideOf(side);
   const bn = RANKS.battalions?.[s];
@@ -362,7 +476,7 @@ export function generateBattalion({ side = "zsu", seed = 1, anchorMgrs = "36UUB0
   const rng = createRng(seed);
   const usedNames = new Set();
   const usedCallsigns = new Set();
-  const anchor = describePosition(anchorMgrs);
+  const anchor = describePersonnelPosition(anchorMgrs, aoGridFrame ?? frame ?? null, 0);
   const soldiers = [];
   const units = [];
   const count = bn.units.length;
