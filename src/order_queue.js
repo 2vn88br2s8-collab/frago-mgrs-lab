@@ -6,7 +6,7 @@
 // (в т.ч. через save_history.js). Чистый детерминированный ES-модуль без DOM.
 
 import { canReceiveNewOrder } from "./comms_ew.js";
-import { ROUTE_MODES, ROUTE_MODE_IDS, normalizeRouteMode } from "./mgrs_pathfinding.js";
+import { ROUTE_MODE_IDS, isKnownRouteMode, normalizeRouteMode } from "./mgrs_pathfinding.js";
 
 export const ORDER_QUEUE_VERSION = "1.0.0";
 export const ORDER_QUEUE_SCHEMA = "frago-mgrs-order-queue-v1";
@@ -113,23 +113,10 @@ function showValue(v) {
   try { return String(JSON.stringify(v)); } catch { return String(v); }
 }
 
-// normalizeRouteMode возвращает режим по умолчанию для неизвестного значения.
-// Псевдонимы берутся из самой экспортированной функции и из описаний режимов, чтобы отклонять неизвестные значения.
-const NORMALIZER_ALIASES = new Set(
-  [...String(normalizeRouteMode).matchAll(/===\s*(["'])(.*?)\1/g)].map((m) => m[2].toLowerCase()),
-);
-
 function canonicalRouteMode(value) {
-  if (typeof value !== "string") return null;
-  const k = value.trim().toLowerCase();
-  if (!k) return null;
+  if (!isKnownRouteMode(value)) return null;
   const normalized = normalizeRouteMode(value);
-  if (!ROUTE_MODE_IDS.includes(normalized)) return null;
-  if (ROUTE_MODE_IDS.includes(k) || NORMALIZER_ALIASES.has(k)) return normalized;
-  const knownLabel = Object.values(ROUTE_MODES).some((m) =>
-    [m.label, m.labelUk].some((l) => typeof l === "string" && l.toLowerCase() === k));
-  if (knownLabel) return normalized;
-  return normalized !== normalizeRouteMode(null) ? normalized : null;
+  return ROUTE_MODE_IDS.includes(normalized) ? normalized : null;
 }
 
 /** Участок ручного маршрута: любой режим маршрута либо прямой участок "straight", который поддерживает планировщик. */
