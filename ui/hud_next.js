@@ -14,7 +14,7 @@ const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
 }[c]));
 
 const asArray = (v) => Array.isArray(v) ? v : [];
-const finite = (v) => Number.isFinite(Number(v)) ? Number(v) : null;
+const finite = (v) => v == null || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null;
 const label = (v, fallback = "—") => v == null || v === "" || typeof v === "object" ? fallback : String(v);
 const pct = (v) => finite(v) == null ? "—" : Math.round(Math.max(0, Math.min(100, Number(v)))) + "%";
 
@@ -189,7 +189,7 @@ export function mountHudNext(app) {
     const counts = { ok: 0, degraded: 0, lost: 0 };
     for (const u of units) {
       const status = u.comms?.status;
-      if (Object.hasOwn(counts, status)) counts[status] += 1;
+      if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status] += 1;
     }
     const jammed = units.filter((u) => u.comms?.jammed === true).length;
     const weather = label(network.weatherLabel, "Данные погоды отсутствуют");
@@ -203,7 +203,7 @@ export function mountHudNext(app) {
       return quality == null ? "Качество —" : `Качество ${pct(quality * 100)}`;
     };
     return sectionHead("NETWORK STATUS", "Связь и управление", "Состояние каналов управляемых подразделений из текущего состояния симуляции.")
-      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("LINKS", `${counts.ok} OK · ${counts.degraded} DEGRADED · ${counts.lost} LOST`)}${metric("EW IMPACT", jammed ? `${jammed} channels jammed` : "No unit impact")}${metric("WEATHER", weather)}</div>`
+      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("LINKS", `${counts.ok} OK · ${counts.degraded} DEGRADED · ${counts.lost} LOST`)}${metric("EW IMPACT", jammed ? `${jammed} channels jammed` : "No reported jamming")}${metric("WEATHER", weather)}</div>`
       + (units.length ? units.map((u) => `<div class="hn-contact"><div><strong>${esc(unitName(u))}</strong><small>${esc(statusLabel(u))} · ${esc(qualityLabel(u))}</small></div>${tag(u.comms?.jammed ? "JAMMED" : u.comms?.status || "NO DATA")}</div>`).join("") : empty("Нет доступных подразделений."));
   }
 
@@ -217,10 +217,12 @@ export function mountHudNext(app) {
     const activeConvoys = convoys.filter((c) => c.status && c.status !== "idle").length;
     const requests = asArray(dashboard?.needs?.requests);
     const evac = asArray(dashboard?.needs?.evacRequests);
+    const openRequests = requests.filter((r) => ["pending", "assigned", "en_route", "executing"].includes(r.status)).length;
+    const activeEvac = evac.filter((r) => r.status !== "completed" && r.status !== "cancelled").length;
     const needs = asArray(dashboard?.needs?.units);
     const shortages = needs.filter((n) => ["ammo", "fuel", "water", "rations"].some((k) => finite(n?.[k]?.shortfall) > 0)).length;
     return sectionHead("SUSTAINMENT", "Логистика", "Снабжение, транспорт и CASEVAC из штатной проекции приложения.")
-      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("SUPPLY NODES", projectionReady ? countLabel(supplyNodes) : "—")}${metric("ACTIVE CONVOYS", projectionReady ? countLabel(activeConvoys) : "—")}${metric("UNIT SHORTFALLS", projectionReady ? countLabel(shortages) : "—")}${metric("SUPPLY REQUESTS", projectionReady ? countLabel(requests.length) : "—")}${metric("CASEVAC REQUESTS", projectionReady ? countLabel(evac.length) : "—")}</div>`
+      + `<div class="hn-metrics">${metric("OWN ELEMENTS", countLabel(units.length))}${metric("SUPPLY NODES", projectionReady ? countLabel(supplyNodes) : "—")}${metric("ACTIVE CONVOYS", projectionReady ? countLabel(activeConvoys) : "—")}${metric("UNIT SHORTFALLS", projectionReady ? countLabel(shortages) : "—")}${metric("OPEN REQUESTS", projectionReady ? countLabel(openRequests) : "—")}${metric("ACTIVE CASEVAC", projectionReady ? countLabel(activeEvac) : "—")}</div>`
       + `<div class="hn-command-list"><button type="button" data-hn="open-logistics"><b>Логистическая панель</b><small>Открыть существующий модуль снабжения</small><span>↗</span></button><button type="button" data-hn="open-casevac"><b>Медицинская эвакуация</b><small>Открыть штатные инструменты CASEVAC</small><span>↗</span></button></div>`
       + (projectionReady ? empty("Детальные заявки и запасы доступны в штатной логистической панели.") : empty("Проекция логистики сейчас недоступна."));
   }
