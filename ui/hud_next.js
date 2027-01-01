@@ -281,7 +281,10 @@ export function mountHudNext(app) {
       case "open-unit": openUnitCard(); break;
       case "open-route": openOrders(); break;
       case "open-fire": openOrders(); break;
-      case "open-logistics": openExisting('[data-hq-tab="logistics"]'); break;
+      case "open-logistics":
+        openExisting("#ttHqEdgeTab");
+        window.setTimeout(() => openExisting('[data-hq-tab="logistics"]'), 100);
+        break;
       case "open-casevac": app.beginCasevacPick?.("stabPoint"); break;
       case "open-aar": app.openAar?.(); break;
       case "open-log": openExisting('[data-tt="logBtn"]'); break;
