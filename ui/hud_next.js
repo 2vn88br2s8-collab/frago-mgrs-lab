@@ -157,7 +157,7 @@ export function mountHudNext(app) {
       + selectedSummary(u)
       + (u ? `<div class="hn-command-list">
         <button type="button" data-hn="open-orders"><b>Тактические приказы</b><small>Открыть контекстное меню выбранного подразделения</small><span>↗</span></button>
-        <button type="button" data-hn="open-route"><b>Планирование маршрута</b><small>Использовать существующий выбор маршрута на карте</small><span>↗</span></button>
+        <button type="button" data-hn="open-route"><b>Маршрут и манёвр</b><small>Открыть штатное меню манёвра и маршрута</small><span>↗</span></button>
         <button type="button" data-hn="open-fire"><b>Огневая задача</b><small>Открыть штатный интерфейс назначения цели</small><span>↗</span></button>
       </div>` : empty("Для командования выберите доступное подразделение." ));
   }
@@ -280,7 +280,15 @@ export function mountHudNext(app) {
       case "open-orders": openOrders(); break;
       case "open-unit": openUnitCard(); break;
       case "open-route": openOrders(); break;
-      case "open-fire": openOrders(); break;
+      case "open-fire": {
+        const u = selected();
+        if (u) {
+          app.beginFireTargetSelection?.(u.id);
+          panelOpen = false;
+          render();
+        }
+        break;
+      }
       case "open-logistics":
         openExisting("#ttHqEdgeTab");
         window.setTimeout(() => openExisting('[data-hq-tab="logistics"]'), 100);
