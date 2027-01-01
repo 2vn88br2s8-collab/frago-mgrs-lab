@@ -1,7 +1,7 @@
 // ui/logistics_ui.js — вкладка штаба «Логистика»: запасы, потребности, допущения и слой «Маршруты снабжения».
 // Данные только своей стороны: getLogisticsDashboard(state, playerSide).
 
-import { getLogisticsDashboard, assignLogisticsTask, setLogisticsTaskPriority, reorderLogisticsTask, cancelLogisticsTask, getAssetQueue, LOGISTICS_TASK_QUEUE_DATA } from "../src/quick_battle.js";
+import { getLogisticsDashboard, assignLogisticsTask, listEligibleAssetsForTask, setLogisticsTaskPriority, reorderLogisticsTask, cancelLogisticsTask, getAssetQueue, LOGISTICS_TASK_QUEUE_DATA } from "../src/quick_battle.js";
 import { renderNakaz140SupportSvg } from "../src/nato_symbol_renderer.js";
 import { attachBottomSheet, makeThinHandle } from "./bottom_sheet.js";
 
@@ -102,39 +102,11 @@ export function taskStatusRu(status) {
   return STATUS_RU[status] || ("статус: " + String(status ?? "—"));
 }
 
-function candidateAssetIds(state, side) {
-  const ids = new Set();
-  const nets = [state?.logisticsBySide, state?.sandboxSetup?.logisticsBySide, state?.setup?.logisticsBySide];
-  for (const n of nets) {
-    const net = n && n[side];
-    if (!net || !Array.isArray(net.carriers)) continue;
-    for (const c of net.carriers) if (c && c.id) ids.add(String(c.id));
-    break;
-  }
-  for (const u of state?.units || []) {
-    if (!u || (u.side !== side && !(side === "zsu" && (u.side === "blue" || u.side === "ua")))) continue;
-    if (u.structureRole === "maintenance" || u.structureRole === "repair_base") ids.add(String(u.id));
-  }
-  return [...ids];
-}
-
-/** Допустимые средства: пробное назначение на одной копии состояния, без изменения боя. */
+/** Допустимые средства: чистый список listEligibleAssetsForTask, состояние не меняется. */
 export function validAssetsForTask(state, side, taskId) {
-  const out = [];
-  let clone;
-  try { clone = structuredClone(state); } catch (_) { return out; }
-  const tasks = clone?.logisticsTasksBySide?.[side]?.tasks || [];
-  const task = tasks.find((t) => t && t.id === taskId);
-  const snapshot = task ? structuredClone(task) : null;
-  for (const id of candidateAssetIds(state, side)) {
-    if (task && snapshot) {
-      for (const k of Object.keys(task)) delete task[k];
-      Object.assign(task, structuredClone(snapshot));
-    }
-    const res = assignLogisticsTask(clone, side, taskId, id);
-    if (res && res.ok) out.push(id);
-  }
-  return out;
+  const list = listEligibleAssetsForTask(state, side, taskId);
+  if (!Array.isArray(list)) return [];
+  return list.filter((item) => item && item.ok).map((item) => String(item.assetId));
 }
 
 function renderRequestsHtml(d, ui) {
@@ -380,7 +352,7 @@ export function createLogisticsTab(opts) {
       layerOn: Boolean(opts.isLayerOn?.()),
       message: state.message,
       messageOk: state.messageOk,
-      validAssets: (() => { const cache = new Map(); return (taskId) => { if (!cache.has(taskId)) cache.set(taskId, validAssetsForTask(st, side, taskId)); return cache.get(taskId); }; })(),
+      validAssets: (taskId) => validAssetsForTask(st, side, taskId),
     });
   }
 
