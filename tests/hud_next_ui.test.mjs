@@ -17,6 +17,9 @@ const checks = [
   ["mobile workspace leaves keyboard navigation while closed", hud.includes("workspace.inert = mobilePanel && !panelOpen") && hud.includes('workspace.setAttribute("aria-hidden"')],
   ["Escape closes mobile workspace and restores focus", hud.includes('ev.key !== "Escape"') && hud.includes(".focus();")],
   ["visible keyboard focus indicator", read("../ui/hud_next.css").includes("button:focus-visible")],
+  ["collapsed mobile workspace is visually hidden", read("../ui/hud_next.css").includes("visibility: hidden;") && read("../ui/hud_next.css").includes(".hn-panel-open .hn-workspace { visibility: visible; }")],
+  ["responsive breakpoints and reduced motion are defined", read("../ui/hud_next.css").includes("@media (max-width: 979px)") && read("../ui/hud_next.css").includes("@media (prefers-reduced-motion: reduce)")],
+  ["Escape handling is restricted to mobile workspace", hud.includes('!window.matchMedia("(max-width: 979px)").matches')],
 ];
 
 let failed = 0;
