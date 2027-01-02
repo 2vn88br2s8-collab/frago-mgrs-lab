@@ -523,7 +523,11 @@ export function mountMenuMdmpUI(opts = {}) {
   }
 
   function setOpen(flag) {
-    state.open = !!flag;
+    const nextOpen = !!flag;
+    if (!nextOpen && doc.activeElement && overlay.contains(doc.activeElement)) {
+      if (typeof doc.activeElement.blur === "function") doc.activeElement.blur();
+    }
+    state.open = nextOpen;
     overlay.hidden = !state.open;
     if (state.open) overlay.removeAttribute("hidden");
     else overlay.setAttribute("hidden", "");

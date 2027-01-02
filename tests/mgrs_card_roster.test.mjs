@@ -209,6 +209,8 @@ console.log("[block 3B: NOCOMM / NOGNSS / last report / captured radio / ROE·EM
   check(roster.describeCapturedRadio({ capturedRadio: { status: "active", compromiseStage: "unnoticed" } })?.text === "Трофейная рация: активна", "captured radio active");
   check(roster.describeCapturedRadio({ capturedRadio: { status: "killed", compromiseStage: "killed", killedAtTurn: 3 } })?.text === "Трофейная рация: отключена (kill-switch)", "captured radio killed -> kill-switch");
   check(roster.describeCapturedRadio({ capturedRadio: { active: false } })?.active === false, "captured radio active:false -> disabled");
+  check(roster.describeCapturedRadio({ capturedRadio: [{ status: "active" }, { status: "killed", compromiseStage: "killed" }] })?.text === "Трофейные рации: активны 1/2", "captured radio array summarizes active stations");
+  check(roster.describeCapturedRadio({ capturedRadio: [{ status: "killed" }, { active: false }] })?.text === "Трофейные рации: отключены (2)", "captured radio array summarizes killed stations");
   check(roster.describeCapturedRadio({}) === null && roster.describeCapturedRadio({ capturedRadio: null }) === null, "no captured radio -> null");
   check(roster.renderUnitLinkIntelHtml({ id: "u", capturedRadio: { status: "active" } }).includes('data-captured-radio="active"'), "captured radio line in inspector html");
 

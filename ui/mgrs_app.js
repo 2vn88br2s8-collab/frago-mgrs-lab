@@ -3,6 +3,7 @@
 // при сохранении P0 (save_history), P1 (Приказы: N/M), P2 (легенда-тултип) и стандарта HUD.
 
 import { createRadialMenu } from "./radial_menu.js";
+import { mountHudNext } from "./hud_next.js?v=20270101-r16";
 import { createUnitSplitModal } from "./unit_split_ui.js";
 import {
   isDetachmentUnit,
@@ -92,6 +93,11 @@ import {
   clearUnitDoctrine,
   getEffectiveUnitDoctrine,
   registerVehicleCasevacApi,
+  stowFireSupportBattery,
+  deployFireSupportBattery,
+  setFireSupportBatteryAutoDisplace,
+  displaceFireSupportBattery,
+  setUnitMountState,
 } from "../src/turn_engine.js";
 import { vehicleCasevacApi } from "../src/vehicle_casevac.js";
 import {
@@ -187,6 +193,7 @@ import { attachBottomSheet } from "./bottom_sheet.js";
 import { createLogisticsTab, nakazSignSvg, renderAssetQueueHtml } from "./logistics_ui.js";
 import { getAssetQueue } from "../src/quick_battle.js";
 import { getLogisticsDashboard } from "../src/quick_battle.js";
+import { readLogisticsDashboard } from "../src/logistics_dashboard.js";
 import { createContactAxisUI, CONTACT_AXIS_MAX_LENGTH_M, CONTACT_AXIS_TOO_LONG_RU } from "./contact_axis_ui.js";
 import { findFortificationCoverForPoint } from "../src/engineering_viz.js";
 import { createQuickBattleModal, createPoligonModal } from "./quick_battle_modal.js";
@@ -1092,7 +1099,19 @@ export function initMgrsHud() {
       listFireSupportBatteries,
       previewFireMission,
       submitFireMission: submitViaApi,
+      stowBattery: stowFireSupportBattery,
+      deployBattery: deployFireSupportBattery,
+      setBatteryAutoDisplace: setFireSupportBatteryAutoDisplace,
     }, {
+      onBatteryAction(action, res) {
+        if (res && res.ok) {
+          if (typeof saveState === "function") try { saveState(); } catch { /* ignore */ }
+          renderAll();
+        }
+      },
+      onRelocateBattery(batteryId, cur) {
+        startBatteryRelocatePick(batteryId, cur?.unitId ?? null);
+      },
       side,
       requesterUnitId: unit.id,
       target,
@@ -2121,6 +2140,27 @@ export function initMgrsHud() {
       ctl.hide();
       return;
     }
+    const avoidBoxes = [];
+    const seenIds = new Set([unit.id]);
+    for (const other of state.units) {
+      if (!other || seenIds.has(other.id) || !other.position) continue;
+      if (other.side !== unit.side && !isUnitVisibleToPlayer(other)) continue;
+      seenIds.add(other.id);
+      const ob = chainUnitScreenBounds(other, vp);
+      avoidBoxes.push(ob.unitBox, ob.labelBox);
+    }
+    try {
+      const iv = getIntelView?.(state.playerSide || "zsu");
+      const contacts = Array.isArray(iv?.enemyContacts) ? iv.enemyContacts : [];
+      for (const c of contacts) {
+        if (!c || seenIds.has(c.id || c.unitId)) continue;
+        const pos = c.position || (Number.isFinite(c.lat) && Number.isFinite(c.lon) ? { lat: c.lat, lon: c.lon } : null);
+        if (!pos) continue;
+        seenIds.add(c.id || c.unitId || `${pos.lat},${pos.lon}`);
+        const ob = chainUnitScreenBounds({ id: c.id || "contact", shortName: c.shortName || c.name || c.label || "Контакт", position: pos, soldiers: c.soldiers }, vp);
+        avoidBoxes.push(ob.unitBox, ob.labelBox);
+      }
+    } catch { /* intelView optional */ }
     ctl.update({
       x: b.x,
       y: b.y,
@@ -2128,6 +2168,7 @@ export function initMgrsHud() {
       canRemove: hasCurrentOrder(unit) || queuedChainCount(unit.id) > 0,
       unitBox: b.unitBox,
       labelBox: b.labelBox,
+      avoidBoxes,
       viewport: safe,
     });
   }
@@ -2135,14 +2176,32 @@ export function initMgrsHud() {
   /** Видимая часть карты между верхней панелью HUD и нижней карточкой отряда (экранные координаты). */
   function chainControlsSafeViewport() {
     const rect = canvas.getBoundingClientRect();
-    const left = rect.left;
+    let left = rect.left;
     let top = rect.top;
     let right = rect.left + (rect.width || window.innerWidth);
     let bottom = rect.top + (rect.height || window.innerHeight);
-    const topbar = document.querySelector(".tt-topbar");
-    if (topbar && !topbar.hidden) {
-      const tr = topbar.getBoundingClientRect();
-      if (tr.height > 0) top = Math.max(top, tr.bottom);
+    if (document.body.classList.contains("hud-next-active")) {
+      const hnTop = document.querySelector("#hudNextRoot .hn-top");
+      if (hnTop) {
+        const hr = hnTop.getBoundingClientRect();
+        if (hr.height > 0) top = Math.max(top, hr.bottom);
+      }
+      const hnWs = document.querySelector("#hudNextRoot .hn-workspace");
+      if (hnWs && getComputedStyle(hnWs).visibility !== "hidden") {
+        const wr = hnWs.getBoundingClientRect();
+        if (wr.width > 0 && wr.right > left && wr.right < right - 120) left = Math.max(left, wr.right);
+      }
+      const hnCmd = document.querySelector("#hudNextRoot .hn-commandbar");
+      if (hnCmd) {
+        const cr = hnCmd.getBoundingClientRect();
+        if (cr.height > 0 && cr.top < top + 160 && cr.bottom > top) top = Math.max(top, cr.bottom);
+      }
+    } else {
+      const topbar = document.querySelector(".tt-topbar");
+      if (topbar && !topbar.hidden) {
+        const tr = topbar.getBoundingClientRect();
+        if (tr.height > 0) top = Math.max(top, tr.bottom);
+      }
     }
     const sheet = document.querySelector('[data-tt="sheet"]');
     if (sheet && !sheet.hidden && getComputedStyle(sheet).display !== "none") {
@@ -2514,6 +2573,8 @@ export function initMgrsHud() {
     sheetEl.hidden = false;
     sheetEl.dataset.side = unit.side;
     sheetEl.classList.toggle("expanded", !!state.sheetExpanded);
+    const sheetClose = q("sheetClose");
+    if (sheetClose) sheetClose.hidden = !state.sheetExpanded;
 
     stampManeuverFlagsFromChain();
     const summary = cardRoster.renderUnitCardSummary(unit, state);
@@ -2980,6 +3041,16 @@ export function initMgrsHud() {
     state.sheetExpanded = typeof force === "boolean" ? force : !state.sheetExpanded;
     renderUnitSheet();
     scheduleChainControlsUpdate();
+  }
+
+  function openUnitOrdersPage(unitId) {
+    const unit = state.units.find((u) => u && u.id === unitId);
+    if (!unit || !checkControllable(unit)) return false;
+    sheetPageIndex = 1;
+    selectUnit(unit.id);
+    toggleSheetExpanded(true);
+    renderAll();
+    return true;
   }
 
   function defaultBearingForUnit(unit) {
@@ -3479,7 +3550,7 @@ export function initMgrsHud() {
     return unitSplitModal;
   }
 
-  function openRadialForUnit(unitId, screenPos) {
+  function openRadialForUnit(unitId, screenPos, initialInnerId = null) {
     const unit = state.units.find((u) => u.id === unitId) || selectedUnit();
     if (!unit) return false;
     if (!checkControllable(unit)) {
@@ -3494,7 +3565,7 @@ export function initMgrsHud() {
     const pt = screenPos || vp.worldToScreen(unit.position.lat, unit.position.lon);
     lastRadialOpenedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     lastRadialOpenPos = { x: pt.x, y: pt.y };
-    radial.open(unit, pt.x, pt.y);
+    radial.open(unit, pt.x, pt.y, initialInnerId);
     annotateWaveCRadialItems();
     updateQueueHint();
     scheduleChainControlsUpdate();
@@ -3592,6 +3663,30 @@ export function initMgrsHud() {
 
       if (routePicker && routePicker.isOpen() && routePicker.isManual() && !state.pendingAction) {
         routePicker.addWaypoint({ lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs });
+        return;
+      }
+
+      if (state.pendingAction && state.pendingAction.type === "battery_relocate") {
+        if (!worldPos) return;
+        const { batteryId, unitId: linkedId } = state.pendingAction;
+        const res = displaceFireSupportBattery(state, batteryId, { lat: worldPos.lat, lon: worldPos.lon, mgrs: worldPos.mgrs }, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          const bty = (state.fireSupport?.batteries || []).find((b) => b && b.id === batteryId);
+          const uId = linkedId ?? bty?.sourceUnitId ?? null;
+          const u = uId != null ? (state.units || []).find((x) => x && String(x.id) === String(uId)) : null;
+          if (u) {
+            u.position = { lat: worldPos.lat, lon: worldPos.lon };
+            u.mgrs = worldPos.mgrs;
+          }
+          addLog("огн.подд.", (bty?.nameRu || batteryId) + ": новая позиция " + worldPos.mgrs + (res.onlyMarch ? " (марш " + res.lostMinutes + " мин, остаётся свёрнутой)." : " (готовность — ход " + res.readyTurn + ")."));
+          showFlash(res.onlyMarch ? ("Позиция задана (марш " + res.lostMinutes + " мин, разверните)") : ("Смена позиции: готовность ход " + res.readyTurn));
+          try { persistHistory(); } catch {}
+        } else {
+          showFlash(res?.reason || "Не удалось сменить позицию батареи");
+        }
+        state.pendingAction = null;
+        setPrompt(null);
+        renderAll();
         return;
       }
 
@@ -3967,6 +4062,15 @@ export function initMgrsHud() {
     }
   }
 
+  function startBatteryRelocatePick(batteryId, unitId = null) {
+    if (!batteryId) return { ok: false, reason: "Не указана батарея" };
+    if (typeof closeFireMissionSheet === "function") closeFireMissionSheet();
+    if (radial && radial.isOpen()) radial.close();
+    state.pendingAction = { type: "battery_relocate", batteryId, unitId };
+    setPrompt("Коснитесь карты — новая огневая позиция батареи");
+    return { ok: true, picking: true, batteryId };
+  }
+
   function combatStatusDeps() {
     return {
       getState: () => state,
@@ -3975,6 +4079,47 @@ export function initMgrsHud() {
         ? combatStatusMap[unitId]
         : getUnitCombatStatus(st, unitId)),
       setMarchContactReaction: (st, unitId, value) => applyMarchContactReaction(unitId, value),
+      setBatteryAutoDisplace: (st, batteryId, enabled) => {
+        const res = setFireSupportBatteryAutoDisplace(st, batteryId, enabled, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          showFlash("Автосмена позиции " + (res.autoDisplace ? "включена" : "выключена"));
+          try { persistHistory(); } catch {}
+          renderAll();
+        }
+        return res;
+      },
+      stowBattery: (st, batteryId) => {
+        const res = stowFireSupportBattery(st, batteryId, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          showFlash(res.already ? "Батарея уже свёрнута" : ("Сворачивание батареи (" + res.durationMin + " мин)"));
+          try { persistHistory(); } catch {}
+          renderAll();
+        }
+        return res;
+      },
+      deployBattery: (st, batteryId) => {
+        const res = deployFireSupportBattery(st, batteryId, { side: state.playerSide || "zsu" });
+        if (res && res.ok) {
+          showFlash(res.already ? "Батарея уже развёрнута" : ("Разворачивание батареи (" + res.durationMin + " мин)"));
+          try { persistHistory(); } catch {}
+          renderAll();
+        }
+        return res;
+      },
+      onRelocateBattery: (st, batteryId, unitId) => startBatteryRelocatePick(batteryId, unitId),
+      setUnitMountState: (st, unitId, mode) => {
+        const unit = (state.units || []).find((u) => u && u.id === unitId);
+        if (!unit || !checkControllable(unit)) return { ok: false, reasonRu: "Подразделение недоступно" };
+        const res = setUnitMountState(st, unitId, mode);
+        if (res && res.ok) {
+          showFlash((unit.shortName || unit.name || unit.id) + ": " + res.statusRu);
+          try { persistHistory(); } catch {}
+          renderAll();
+        } else {
+          showFlash(res?.reasonRu || "Не удалось изменить статус погрузки");
+        }
+        return res;
+      },
     };
   }
 
@@ -4323,7 +4468,10 @@ export function initMgrsHud() {
       if (g.active && g.source === "touch") return;
       g.pointerId = ev.pointerId;
       begin(ev.clientX, ev.clientY, "pointer", ev.target);
-      try { sheet.setPointerCapture(ev.pointerId); } catch { /* захват недоступен */ }
+      const isInteractive = ev.target instanceof Element && ev.target.closest("button, a, input, select, textarea, [role='button']");
+      if (!isInteractive) {
+        try { sheet.setPointerCapture(ev.pointerId); } catch { /* захват недоступен */ }
+      }
     });
     sheet.addEventListener("pointermove", (ev) => {
       if (!g.active || g.source !== "pointer" || ev.pointerId !== g.pointerId) return;
@@ -4390,6 +4538,11 @@ export function initMgrsHud() {
   q("handle")?.addEventListener("click", (ev) => {
     if (sheetHandleGesture.suppressClick) { sheetHandleGesture.suppressClick = false; ev.preventDefault(); return; }
     toggleSheetExpanded();
+  });
+  q("sheetClose")?.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    toggleSheetExpanded(false);
   });
   bindSheetHandleSwipe(sheetEl);
   q("more")?.addEventListener("click", () => toggleSheetExpanded());
@@ -6635,19 +6788,33 @@ export function initMgrsHud() {
 
   function syncPoligonObjectiveOverlay() {
     if (typeof mapLayer.setPoligonObjectiveOverlay !== "function") return;
-    if (contactAxisActive) {
+    let base = null;
+    if (deploymentPhase) {
+      if (!contactAxisActive) base = poligonObjectiveOverlayFor(deploymentPhase.scenario, deploymentSide);
+    } else if (!contactAxisActive && state.mode === "poligon" && !state.deploymentActive) {
+      base = poligonObjectiveOverlayFor(state, state.playerSide || "zsu");
+    }
+    const playerSide = state.playerSide || "zsu";
+    const capturedMaps = (Array.isArray(state.units) ? state.units : [])
+      .filter((unit) => unit && unit.side === playerSide && Array.isArray(unit.capturedMaps))
+      .flatMap((unit) => unit.capturedMaps)
+      .filter((map) => map && Array.isArray(map.zones))
+      .flatMap((map) => map.zones.map((zone) => ({ ...zone, capturedIntel: true, nameRu: zone.labelRu || zone.nameRu })))
+      .slice(-12);
+    const capturedMarkers = (Array.isArray(state.units) ? state.units : [])
+      .filter((unit) => unit && unit.side === playerSide && Array.isArray(unit.capturedMaps))
+      .flatMap((unit) => unit.capturedMaps)
+      .flatMap((map) => Array.isArray(map?.markers) ? map.markers : [])
+      .slice(-24);
+    if (!base && !capturedMaps.length && !capturedMarkers.length) {
       mapLayer.setPoligonObjectiveOverlay(null);
       return;
     }
-    if (deploymentPhase) {
-      mapLayer.setPoligonObjectiveOverlay(poligonObjectiveOverlayFor(deploymentPhase.scenario, deploymentSide));
-      return;
-    }
-    if (state.mode === "poligon" && !state.deploymentActive) {
-      mapLayer.setPoligonObjectiveOverlay(poligonObjectiveOverlayFor(state, state.playerSide || "zsu"));
-      return;
-    }
-    mapLayer.setPoligonObjectiveOverlay(null);
+    mapLayer.setPoligonObjectiveOverlay({
+      ...(base || {}),
+      strongpoints: [...(Array.isArray(base?.strongpoints) ? base.strongpoints : []), ...capturedMaps],
+      markers: capturedMarkers,
+    });
   }
 
 
@@ -7241,6 +7408,7 @@ export function initMgrsHud() {
     selectUnit,
     cycleFriendlyUnit,
     toggleSheetExpanded,
+    openUnitOrdersPage,
     openRadialForUnit,
     setDrawer,
     showMapInfo,
@@ -7288,6 +7456,87 @@ export function initMgrsHud() {
     openAar,
     closeAar,
     getAarReport,
+    getLogisticsDashboard: (side = state.playerSide || "zsu") => readLogisticsDashboard(state, side),
+    getUnitOrderQueueView: (unitId) => {
+      const unit = Array.isArray(state.units) ? state.units.find((u) => u.id === unitId) : null;
+      return unit && checkControllable(unit) ? buildUnitOrderQueueView(state, unitId) : { unitId, count: 0, items: [] };
+    },
+    getUnitPhasePlanView: (unitId) => {
+      const unit = Array.isArray(state.units) ? state.units.find((u) => u.id === unitId) : null;
+      if (!unit || !checkControllable(unit)) return null;
+      const side = unit.side || state.playerSide || "zsu";
+      const intel = getIntelView(side);
+      const contacts = Array.isArray(intel?.enemyContacts) ? intel.enemyContacts : [];
+      const contactPoint = (targetId) => {
+        if (targetId == null) return null;
+        const contact = contacts.find((item) => item?.contactLevel === "identified" && (item.id === targetId || item.unitId === targetId));
+        if (!contact) return null;
+        const point = contact.estimatedPosition || contact.position || contact;
+        const mgrs = typeof point?.mgrs === "string" ? point.mgrs : null;
+        return mgrs ? { mgrs, source: "intel", uncertaintyRadiusM: Number.isFinite(contact.uncertaintyRadiusM) ? contact.uncertaintyRadiusM : null } : null;
+      };
+      const pointMgrs = (point) => {
+        if (typeof point?.mgrs === "string" && point.mgrs) return point.mgrs;
+        if (point?.lat == null || point?.lon == null) return null;
+        const lat = Number(point?.lat);
+        const lon = Number(point?.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return null;
+        try { return latLonToMgrs(lat, lon, 1); } catch { return null; }
+      };
+      const orderTarget = (order = {}) => {
+        const payload = order.order && typeof order.order === "object" ? order.order : order;
+        if (payload.type === "move") {
+          const waypoints = Array.isArray(payload.waypoints) ? payload.waypoints : [];
+          const destination = waypoints[waypoints.length - 1];
+          const mgrs = pointMgrs(destination);
+          return mgrs ? { mgrs, source: "planned" } : null;
+        }
+        if (payload.type === "fire_support" || payload.type === "smoke") {
+          const mgrs = pointMgrs(payload.target || payload.targetPosition || payload.position);
+          return mgrs ? { mgrs, source: "planned" } : null;
+        }
+        return contactPoint(payload.fireTargetId ?? order.fireTargetId ?? null);
+      };
+      const commandCategory = (type, action, labelRu, hasFireTarget = false) => {
+        const key = `${type || ""} ${action || ""} ${labelRu || ""}`.toLowerCase();
+        if (type === "move" || type === "withdraw" || /maneuver|route|withdraw|маршрут|ман[её]вр|отход/.test(key)) return "maneuver";
+        if (hasFireTarget || ["fire", "fire_support", "fire_target", "smoke", "attack"].includes(type) || /fire|smoke|target|огн|дым|цель огня/.test(key)) return "fire";
+        return "actions";
+      };
+      const current = buildChainListModel(state, unitId).find((item) => item.current) || null;
+      const currentTargetId = current?.kind === "move" ? null : (current?.fireTargetId ?? unit.fireTargetId ?? null);
+      const currentTarget = current?.kind === "move"
+        ? (current.endMgrs ? { mgrs: current.endMgrs, source: "planned" } : null)
+        : orderTarget({ fireTargetId: currentTargetId });
+      const currentPlan = current ? {
+        labelRu: current.labelRu || "Текущий приказ",
+        kind: current.kind,
+        category: commandCategory(current.type, current.tacticalAction, current.labelRu, currentTargetId != null),
+        target: currentTarget,
+        coordinateNote: currentTargetId != null && !currentTarget ? "Цель не подтверждена в доступной INTEL" : null,
+        etaTurns: Number.isFinite(current.etaTurns) ? current.etaTurns : null,
+      } : null;
+      const queueView = buildUnitOrderQueueView(state, unitId);
+      const rawOrders = Array.isArray(state.orderQueue?.orders) ? state.orderQueue.orders : [];
+      const queued = queueView.items.map((item) => {
+        const raw = rawOrders.find((order) => order?.id === item.id && order.unitId === unitId && order.status === "queued");
+        if (!raw) return null;
+        const payload = raw.order && typeof raw.order === "object" ? raw.order : raw.payload || {};
+        const target = orderTarget(raw);
+        const targetId = payload.fireTargetId ?? raw.fireTargetId ?? null;
+        return {
+          id: item.id,
+          labelRu: item.labelRu || "Приказ",
+          triggerRu: item.triggerRu || "по условию",
+          triggerType: raw.trigger?.type || "on_turn",
+          triggerTurn: Number.isInteger(raw.trigger?.turn) ? raw.trigger.turn : null,
+          category: commandCategory(payload.type, payload.tacticalAction, item.labelRu, (payload.fireTargetId ?? raw.fireTargetId) != null),
+          target,
+          coordinateNote: targetId != null && !target ? "Цель не подтверждена в доступной INTEL" : null,
+        };
+      }).filter(Boolean);
+      return { unitId, current: currentPlan, queued };
+    },
     callArtilleryStrike,
     deploySmoke,
     orderEngineering,
@@ -7920,6 +8169,7 @@ export function initMgrsHud() {
     issue: (unitId, payload) => enqueueChainedOrder(state, unitId, payload, { labelRu: "Переправа" }),
   });
   api.crossingPanel = crossingPanel;
+  api.hudNext = mountHudNext(api);
   window.__MGRS_APP__ = api;
   return api;
 }

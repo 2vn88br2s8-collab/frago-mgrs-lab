@@ -193,7 +193,7 @@ const specialists = [
   { name: "orbat_engineer_crossing", file: "./orbat_engineer_crossing.test.mjs" },
   { name: "pathfinding_polyline", file: "./pathfinding_polyline.test.mjs" },
   { name: "r18_logistics_requests_wiring", file: "./r18_logistics_requests_wiring.test.mjs" },
-  { name: "real_hud_shell_ui", file: "./real_hud_shell_ui.mjs" },
+  { name: "hud_next_ui", file: "./hud_next_ui.test.mjs" },
   { name: "route_data_boot_ui", file: "./route_data_boot_ui.test.mjs" },
   { name: "route_picker_rivers", file: "./route_picker_rivers.test.mjs" },
   { name: "route_picker_ui", file: "./route_picker_ui.test.mjs" },
@@ -211,6 +211,10 @@ const specialists = [
   { name: "logistics_route_hold", file: "./logistics_route_hold.test.mjs" },
   { name: "terrain_10m_raster", file: "./terrain_10m_raster.test.mjs" },
 ];
+
+if (process.env.FRAGO_E2E === "1") {
+  specialists.push({ name: "real_hud_shell_ui", file: "./real_hud_shell_ui.mjs" });
+}
 
 function parseCounts(text) {
   const summary = [...text.matchAll(/(\d+)\/(\d+)\s+(?:passed|пройдено|PASS),\s+(\d+)\s+(?:failed|провалено|FAIL)/gi)];

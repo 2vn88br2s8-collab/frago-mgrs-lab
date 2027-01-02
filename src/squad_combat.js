@@ -24,6 +24,9 @@ import {
   ensureVehicleDamageState,
   resolveAntiVehicleEngagementShot,
   getVehicleComponentModifiers,
+  rollHitLocation,
+  evaluatePersonalArmor,
+  resolveInfantryBlastSplash,
 } from "./combat_ballistics_bridge.js";
 
 export const SQUAD_COMBAT_CONTRACT_VERSION = "1.0.0";
@@ -1779,11 +1782,13 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
 
       burstHits += 1;
       hits += 1;
-      const bodyArmorMm = typeof victim.armorMm === "number" ? victim.armorMm : (victim.equipment?.armor ? 4 : 0);
-      const stopped = w.kind === "small_arms" && bodyArmorMm > (w.penetrationMm ?? 0) && shooterRng.next() < 0.5;
+      const location = rollHitLocation(shooterRng, { stance: victimStance, coverId, blast: Boolean(w.blast) });
+      const armorRes = evaluatePersonalArmor(victim, location, { weaponId: sh.weaponId, ...w }, Math.max(10, dist), shooterRng);
+      const stopped = Boolean(armorRes.stopped);
       if (stopped) anyArmorStopped = true;
-      const severity = rollSeverity(shooterRng, w, stopped, sevMul);
-      const location = LOCATIONS[Math.floor(shooterRng.next() * LOCATIONS.length) % LOCATIONS.length];
+      const severity = armorRes.stopped && armorRes.bluntTrauma
+        ? "light"
+        : rollSeverity(shooterRng, w, stopped, sevMul);
       applyWound(victim, severity, location, w.blast ? "shrapnel" : "gunshot");
       if (unitActuallyDestroyed(curTargetUnit)) destroyedDuringVolley.add(curTargetUnit);
       addSuppression(victim, (15 + w.suppression) * coverMul * vr);
@@ -1798,7 +1803,43 @@ function resolveOneWayVolley(attackerUnit, targetUnit, context = {}, opts = {}) 
         severity,
         location,
         targetCover: coverId,
+        armorStopped: stopped,
+        armorClassId: armorRes.armorClassId ?? null,
       });
+      if (w.blast && (victim.position || curTargetUnit?.position)) {
+        const splashRes = resolveInfantryBlastSplash({
+          impactPoint: victim.position ?? curTargetUnit.position,
+          targetUnit: curTargetUnit,
+          nearbyUnits: Array.isArray(context?.nearbyUnits) ? context.nearbyUnits : [],
+          weaponSpec: { weaponId: sh.weaponId, ...w },
+          rng: shooterRng,
+        });
+        const allSplashUnits = [curTargetUnit, ...(Array.isArray(context?.nearbyUnits) ? context.nearbyUnits : [])].filter(Boolean);
+        for (const af of splashRes.affected || []) {
+          if (!af || af.soldierId === victim.id) continue;
+          const uMatch = allSplashUnits.find((u) => (u.id ?? null) === af.unitId) || curTargetUnit;
+          const sMatch = (uMatch?.soldiers || []).find((s) => s && s.id === af.soldierId);
+          if (!sMatch) continue;
+          if (af.suppressionDelta > 0) addSuppression(sMatch, af.suppressionDelta);
+          if (af.wounded && af.severity) {
+            const sLoc = af.location || rollHitLocation(shooterRng, { stance: stanceOf(sMatch, uMatch), coverId: af.coverId, blast: true });
+            applyWound(sMatch, af.severity, sLoc, "shrapnel");
+            addMoraleLoss(sMatch, (af.severity === "severe" ? 10 : af.severity === "moderate" ? 7 : 4) * coverMul);
+            casualties.push({
+              shooterId: sh.soldier?.id ?? null,
+              victimId: sMatch.id,
+              victimName: sMatch.fullName || sMatch.name || sMatch.id,
+              unitId: uMatch?.id ?? null,
+              side: uMatch?.side ?? null,
+              severity: af.severity,
+              location: sLoc,
+              targetCover: af.coverId ?? coverId,
+              splash: true,
+              armorStopped: Boolean(af.armorStopped),
+            });
+          }
+        }
+      }
     }
 
     if (firedSet && sid != null && !firedSet.has(sid)) { firedSet.add(sid); firedNow.push(sh.soldier.id); }
@@ -2070,6 +2111,7 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
   const rng = context.rng || createRng(context.seed ?? 1337);
   const aCtx = { ...context, returnFire: false, rng, fireIntensity: context.attackerFireIntensity ?? context.fireIntensity };
   const bCtx = { ...context, returnFire: false, rng, fireIntensity: context.defenderFireIntensity ?? context.fireIntensity };
+  delete bCtx.nearbyUnits;
   if (typeof context.defenderMoraleAccuracyMult === "number") bCtx.moraleAccuracyMult = context.defenderMoraleAccuracyMult;
   else delete bCtx.moraleAccuracyMult;
   if (context.defenderRoeMode !== undefined) bCtx.roeMode = context.defenderRoeMode;
@@ -2115,8 +2157,8 @@ export function resolveSquadEngagement(unitA, unitB, context = {}) {
     ? [...returnFireVolley.shots, ...attackerVolley.shots]
     : [...attackerVolley.shots, ...returnFireVolley.shots];
   const casualties = [
-    ...attackerVolley.casualties.map((c) => ({ ...c, side: unitB?.side ?? null, unitId: unitB?.id ?? null })),
-    ...returnFireVolley.casualties.map((c) => ({ ...c, side: unitA?.side ?? null, unitId: unitA?.id ?? null, returnFire: true })),
+    ...attackerVolley.casualties.map((c) => ({ ...c, side: c.side ?? unitB?.side ?? null, unitId: c.unitId ?? unitB?.id ?? null })),
+    ...returnFireVolley.casualties.map((c) => ({ ...c, side: c.side ?? unitA?.side ?? null, unitId: c.unitId ?? unitA?.id ?? null, returnFire: true })),
   ];
   let summary = `${unitA?.name || "A"} ↔ ${unitB?.name || "B"}: залп A — ${attackerVolley.shots.length} стрелков, ${attackerVolley.hits} попаданий; ответный огонь B — ${returnFireVolley.shots.length} стрелков, ${returnFireVolley.hits} попаданий`;
   if (ooda) {

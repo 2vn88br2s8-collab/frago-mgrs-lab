@@ -265,6 +265,68 @@ test("Марш: подключение карточки передаёт выб�
   assertEqual(c.listenerCount(), 0, "слушатель снят");
 });
 
+test("Повреждения узлов техники показываются только при наличии повреждений или missionKill", () => {
+  const okHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    vehicleComponents: { optics: "ok", weapons: "ok", mobility: "ok", comms: "ok", missionKill: false },
+  })), "expanded");
+  assert(!okHtml.includes("data-vehicle-components"), "исправная машина не показывает блок узлов");
+
+  const dmgModel = CS.buildUnitCombatStatusModel(status({
+    vehicleComponents: { optics: "damaged", weapons: "ok", mobility: "destroyed", comms: "ok", missionKill: true },
+  }));
+  const dmgHtml = CS.renderUnitCombatStatusHtml(dmgModel, "expanded");
+  assert(dmgHtml.includes('data-vehicle-components="1"'), "блок узлов показан");
+  assert(dmgHtml.includes("оптика: повреждено"), "оптика");
+  assert(dmgHtml.includes("ход: выведено"), "ход");
+  assert(dmgHtml.includes("потеря боеспособности"), "missionKill");
+  assert(!dmgHtml.includes("вооружение: исправно"), "исправные узлы не загромождают строку");
+});
+
+test("Карточка батареи/взвода показывает автосмену, сворачивание и разворачивание", () => {
+  const s = status({
+    batteryControl: {
+      batteryId: "zsu_bty_1",
+      nameRu: "Миномётная батарея",
+      posture: "stowed",
+      postureReadyTurn: null,
+      autoDisplace: true,
+      displaceMin: 4,
+      marchMin: 3,
+      emplaceMin: 4,
+    },
+  });
+  const model = CS.buildUnitCombatStatusModel(s);
+  const compact = CS.renderUnitCombatStatusHtml(model, "compact");
+  const expanded = CS.renderUnitCombatStatusHtml(model, "expanded");
+  assert(!compact.includes("data-card-battery"), "компактная карточка не перегружена");
+  assert(expanded.includes('data-card-battery="zsu_bty_1"'), "блок батареи в развёрнутой карточке");
+  assert(expanded.includes("Автосмена: ВКЛ (4/4 мин)"), "кнопка автосмены с временами");
+  assert(expanded.includes("Свернуть (4 мин)"), "кнопка свернуть");
+  assert(expanded.includes("Развернуть (4 мин)"), "кнопка развернуть");
+  assert(expanded.includes('data-battery-action="relocateBattery"'), "кнопка смены позиции батареи");
+  assert(/data-battery-action="stowBattery"[^>]*disabled/.test(expanded), "свёрнутую нельзя свернуть повторно");
+});
+
+test("Погрузка/выгрузка юнита: кнопки По машинам и Спешиться", () => {
+  const mHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    mountControl: { hasVehicle: true, dismounted: false, status: "mounted", statusRu: "По машинам", canMount: true, canDismount: true },
+  })), "expanded");
+  assert(mHtml.includes('data-mount-status="mounted"'), "статус в машине");
+  assert(mHtml.includes("По машинам"), "текст статуса");
+  assert(mHtml.includes('data-mount-action="dismount"') && mHtml.includes("Спешиться"), "кнопка спешиться");
+
+  const dHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    mountControl: { hasVehicle: true, dismounted: true, status: "dismounted", statusRu: "Спешились", canMount: true, canDismount: true },
+  })), "compact");
+  assert(dHtml.includes('data-mount-status="dismounted"'), "статус спешены");
+  assert(dHtml.includes('data-mount-action="mount"') && dHtml.includes("По машинам"), "кнопка по машинам");
+
+  const disHtml = CS.renderUnitCombatStatusHtml(CS.buildUnitCombatStatusModel(status({
+    mountControl: { hasVehicle: true, dismounted: true, status: "dismounted", statusRu: "Спешились", canMount: false, canDismount: true },
+  })), "expanded");
+  assert(/data-mount-action="mount"[^>]*disabled/.test(disHtml), "в выведенную машину посадка недоступна");
+});
+
 test("Марш: подсказка маршрута показывает выбранную реакцию", () => {
   assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "breakthrough"), "Манёвр (Быстро) — коснитесь карты · при контакте: Прорываться", "прорыв");
   assertEqual(CS.formatMarchRouteHint("Манёвр (Быстро) — коснитесь карты", "engage"), "Манёвр (Быстро) — коснитесь карты · при контакте: Вступить в бой", "бой");

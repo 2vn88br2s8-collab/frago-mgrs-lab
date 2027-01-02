@@ -29,6 +29,12 @@ export function escapeHtml(value) {
 
 const AMMO_RU = Object.freeze({ he: "ОФ", smoke: "Дым", illum: "Осветительный" });
 const ZONE_STATUS_RU = Object.freeze({ armed: "в готовности", active: "ведёт огонь", completed: "выполнена", cancelled: "отменена" });
+const BATTERY_POSTURE_RU = Object.freeze({
+  deployed: "Развёрнута",
+  stowing: "Сворачивается",
+  stowed: "Свёрнута",
+  deploying: "Разворачивается",
+});
 
 const BATTERY_CHILD_STYLE = ' style="box-sizing:border-box;width:calc(100% - 8px);max-width:100%;margin-left:8px;min-height:44px;white-space:normal;overflow-wrap:anywhere"';
 
@@ -127,6 +133,14 @@ export function buildFireMissionPanelModel(input = {}) {
       unavailable,
       reasonRu,
       selected: id === draft.batteryId,
+      posture: BATTERY_POSTURE_RU[b.posture] ? b.posture : "deployed",
+      postureRu: BATTERY_POSTURE_RU[b.posture] || BATTERY_POSTURE_RU.deployed,
+      postureReadyTurn: isNum(b.postureReadyTurn) ? b.postureReadyTurn : null,
+      autoDisplace: b.autoDisplace === true,
+      displaceMin: isNum(b.displaceMin) ? b.displaceMin : null,
+      marchMin: isNum(b.marchMin) ? b.marchMin : null,
+      emplaceMin: isNum(b.emplaceMin) ? b.emplaceMin : null,
+      hasPostureControls: Boolean(b.batteryId && !b.higherHq && (isNum(b.displaceMin) || isNum(b.emplaceMin) || input.hasBatteryControls === true)),
       ...batteryGroupsMeta(b),
     };
   });
@@ -174,6 +188,7 @@ export function buildFireMissionPanelModel(input = {}) {
     needsClearance: Boolean(needsClearance),
     reasons: [...new Set([...submitReasons, ...previewReasons])],
     batteryAvailable: Boolean(selected && !selected.unavailable),
+    selectedBattery: selected,
     canSubmit: Boolean(selected && !selected.unavailable && !refused && !needsClearance),
     message: input.message ? String(input.message) : "",
     ammoNames: AMMO_TYPES,
@@ -197,6 +212,29 @@ export function renderFireMissionPanelHtml(model) {
       + "</button>");
   }
   p.push("</div>");
+  if (m.selectedBattery && m.selectedBattery.hasPostureControls) {
+    const sb = m.selectedBattery;
+    const dMin = sb.displaceMin !== null ? sb.displaceMin : 0;
+    const eMin = sb.emplaceMin !== null ? sb.emplaceMin : 0;
+    const mMin = sb.marchMin !== null ? sb.marchMin : 0;
+    const postureTail = sb.postureReadyTurn !== null ? " до хода " + sb.postureReadyTurn : "";
+    const stowDisabled = sb.posture === "stowed" || sb.posture === "stowing";
+    const deployDisabled = sb.posture === "deployed" || sb.posture === "deploying";
+    p.push('<div class="chu-battery-controls" data-fm="batteryControls" data-fm-posture="' + escapeHtml(sb.posture) + '" style="margin:6px 0;padding:8px;border:1px solid rgba(148,163,184,0.28);border-radius:6px;display:flex;flex-direction:column;gap:6px">'
+      + '<div class="chu-battery-meta"><b>' + escapeHtml(sb.nameRu) + "</b> · " + escapeHtml(sb.postureRu + postureTail) + "</div>"
+      + '<div class="chu-battery-meta" data-fm="batteryTimers">Сворачивание: <b>' + dMin + " мин</b>"
+      + (mMin > 0 ? " · Марш: <b>" + mMin + " мин</b>" : "")
+      + " · Разворачивание: <b>" + eMin + " мин</b></div>"
+      + '<div style="display:flex;flex-wrap:wrap;gap:6px">'
+      + '<button type="button" class="chu-btn' + (sb.autoDisplace ? " is-active" : "") + '" data-fm-action="toggleAutoDisplace" aria-pressed="' + (sb.autoDisplace ? "true" : "false") + '" style="min-height:40px">'
+      + "Автосмена позиции: " + (sb.autoDisplace ? "ВКЛ" : "ВЫКЛ") + " (" + dMin + "/" + eMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-fm-action="stowBattery"' + (stowDisabled ? " disabled" : "") + ' style="min-height:40px">'
+      + "Свернуть батарею (" + dMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-fm-action="deployBattery"' + (deployDisabled ? " disabled" : "") + ' style="min-height:40px">'
+      + "Развернуть батарею (" + eMin + " мин)</button>"
+      + '<button type="button" class="chu-btn" data-fm-action="relocateBattery" style="min-height:40px">Сменить позицию</button>'
+      + "</div></div>");
+  }
   p.push('<div class="chu-label">Режим</div>' + segHtml("data-fm-mode", m.fireModes));
   p.push('<div class="chu-label">Боеприпас</div>' + segHtml("data-fm-ammo", m.ammo));
   p.push('<div class="chu-label">Задача</div>' + segHtml("data-fm-task", m.tasks));
@@ -293,7 +331,8 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
   };
 
   function currentModel() {
-    return buildFireMissionPanelModel({ batteries: st.batteries, draft: st.draft, preview: st.preview, submitResult: st.submitResult, target: st.target, targetText: options.targetText, title: options.title, submitLabel: options.submitLabel, message: st.message });
+    const hasBatteryControls = typeof deps.stowBattery === "function" || typeof deps.deployBattery === "function" || typeof deps.setBatteryAutoDisplace === "function";
+    return buildFireMissionPanelModel({ batteries: st.batteries, draft: st.draft, preview: st.preview, submitResult: st.submitResult, target: st.target, targetText: options.targetText, title: options.title, submitLabel: options.submitLabel, message: st.message, hasBatteryControls });
   }
 
   function request(extra = {}) {
@@ -400,6 +439,32 @@ export function mountFireMissionPanel(container, deps = {}, options = {}) {
     if (d.fmAction === "submit") return submit(false);
     if (d.fmAction === "confirmClearance") return submit(true);
     if (d.fmAction === "cancel") { options.onCancel?.(); return; }
+    if (d.fmAction === "toggleAutoDisplace" || d.fmAction === "stowBattery" || d.fmAction === "deployBattery" || d.fmAction === "relocateBattery") {
+      const bId = st.draft.batteryId;
+      const cur = st.batteries.find((b) => (b.batteryId ?? b.id) === bId);
+      if (!bId || !cur) return;
+      if (d.fmAction === "relocateBattery") {
+        options.onRelocateBattery?.(bId, cur);
+        return;
+      }
+      let res = null;
+      if (d.fmAction === "toggleAutoDisplace") {
+        res = callSafe(deps.setBatteryAutoDisplace, stateOf(), bId, !(cur.autoDisplace === true), { side: side() });
+        if (res && res.ok) st.message = "Автосмена позиции " + (res.autoDisplace ? "включена" : "выключена") + " (" + res.displaceMin + " / " + res.emplaceMin + " мин)";
+      } else if (d.fmAction === "stowBattery") {
+        res = callSafe(deps.stowBattery, stateOf(), bId, { side: side() });
+        if (res && res.ok) st.message = res.already ? "Батарея уже свёрнута или сворачивается" : ("Сворачивание начато (" + res.durationMin + " мин, до хода " + res.readyTurn + ")");
+      } else if (d.fmAction === "deployBattery") {
+        res = callSafe(deps.deployBattery, stateOf(), bId, { side: side() });
+        if (res && res.ok) st.message = res.already ? "Батарея уже развёрнута или разворачивается" : ("Разворачивание начато (" + res.durationMin + " мин, до хода " + res.readyTurn + ")");
+      }
+      if (res && res.ok === false) st.message = res.reason || "Команда не выполнена";
+      st.submitResult = null;
+      refreshBatteries();
+      refreshPreview();
+      options.onBatteryAction?.(d.fmAction, res, bId);
+      return render();
+    }
   }
 
   container.addEventListener?.("click", onClick);

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGameState } from "../src/turn_engine.js";
-import { createFireSupportState, addBattery } from "../src/fire_support.js";
+import { createFireSupportState, addBattery, stowBattery, deployBattery, setBatteryAutoDisplace, requestBatteryDisplacement, advanceFireSupportTurn, batteryThroughput } from "../src/fire_support.js";
 import { listFireSupportBatteries, previewFireMission } from "../src/fire_mission_api.js";
 import { buildFireMissionPanelModel, renderFireMissionPanelHtml, mountFireMissionPanel } from "../ui/fire_mission_ui.js";
 import { formatRestoreMismatchRu } from "../ui/battle_terrain_ui.js";
@@ -143,6 +143,61 @@ test("5. formatRestoreMismatchRu (пункт 6): одиночные, множе�
   const r6 = formatRestoreMismatchRu({ mismatch: {} }, { mismatch: false });
   assert.equal(r6.noteRu, "");
   assert.equal(r6.summaryRu, "");
+});
+
+test("6. Управление батареей: автосмена позиции, сворачивание и разворачивание с таймерами", () => {
+  const st = makeStateWithBattery();
+  const fsState = st.fireSupport;
+  const bty = fsState.batteries[0];
+  const autoOn = setBatteryAutoDisplace(st, bty.id, true, { side: "zsu" });
+  assert.equal(autoOn.ok, true);
+  assert.equal(autoOn.autoDisplace, true);
+  assert.ok(autoOn.displaceMin > 0 && autoOn.emplaceMin > 0, "времена заданы");
+
+  const stow = stowBattery(st, bty.id, { side: "zsu", turn: 1 });
+  assert.equal(stow.ok, true);
+  assert.equal(stow.posture, "stowing");
+  const tpStowing = batteryThroughput(fsState.batteries[0], { state: fsState, turn: 1 });
+  assert.equal(tpStowing.posture, "stowing");
+  assert.equal(tpStowing.status, "displacing");
+
+  advanceFireSupportTurn(fsState, st.units, { turn: stow.readyTurn });
+  assert.equal(fsState.batteries[0].posture, "stowed");
+
+  // Перенос свёрнутой батареи учитывает только марш и сохраняет статус stowed.
+  const moved = requestBatteryDisplacement(fsState, bty.id, { lat: bty.position.lat + 0.002, lon: bty.position.lon + 0.002 }, { side: "zsu", turn: stow.readyTurn });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.onlyMarch, true);
+  assert.equal(moved.posture, "stowed");
+  assert.equal(moved.lostMinutes, autoOn.marchMin);
+
+  const dep = deployBattery(st, bty.id, { side: "zsu", turn: stow.readyTurn });
+  assert.equal(dep.ok, true);
+  assert.equal(dep.posture, "deploying");
+  advanceFireSupportTurn(fsState, st.units, { turn: dep.readyTurn });
+  assert.equal(fsState.batteries[0].posture, "deployed");
+
+  const model = buildFireMissionPanelModel({
+    batteries: [{
+      id: bty.id,
+      batteryId: bty.id,
+      nameRu: bty.nameRu || bty.id,
+      ammo: bty.ammo,
+      posture: "deployed",
+      autoDisplace: true,
+      displaceMin: autoOn.displaceMin,
+      marchMin: autoOn.marchMin,
+      emplaceMin: autoOn.emplaceMin,
+    }],
+    draft: { batteryId: bty.id, ammoType: "he", fireMode: "unplanned", task: "suppress" },
+  });
+  const html = renderFireMissionPanelHtml(model);
+  assert.ok(html.includes('data-fm="batteryControls"'), "блок управления батареей отрисован");
+  assert.ok(html.includes('data-fm-action="toggleAutoDisplace"'), "кнопка автосмены");
+  assert.ok(html.includes('data-fm-action="stowBattery"'), "кнопка свернуть");
+  assert.ok(html.includes('data-fm-action="deployBattery"'), "кнопка развернуть");
+  assert.ok(html.includes('data-fm-action="relocateBattery"'), "кнопка сменить позицию");
+  assert.ok(html.includes("Сворачивание:") && html.includes("Разворачивание:"), "времена показаны");
 });
 
 console.log(`

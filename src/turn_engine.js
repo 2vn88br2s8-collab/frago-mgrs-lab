@@ -59,10 +59,11 @@ import {
   deliverDueReports,
   buildKnownStateSnapshot,
   evaluateGnssJamming,
+  evaluateRadarOecm,
   bufferOfflineIntel,
   flushOfflineIntel,
 } from "./comms_ew.js";
-import { stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
+import { captureEnemyRadio, stepCapturedRadioTurn, getCapturedRadioIntel } from "./captured_radio.js";
 import {
   createDoctrineNode,
   setDoctrineOverride,
@@ -134,6 +135,12 @@ import {
   createFireSupportState,
   getBattery,
   advanceFireSupportTurn,
+  requestBatteryDisplacement,
+  stowBattery,
+  deployBattery,
+  setBatteryAutoDisplace,
+  getBatteryPostureState,
+  getBatteryDisplacementTimes,
 } from "./fire_support.js";
 import { updateMorale, getMoraleCombatModifiers } from "./morale.js";
 import { createLogisticsState, stepSupplyRuns, executeResupply } from "./logistics_economy.js";
@@ -266,6 +273,9 @@ const BASE_DETECT_RANGE_M = Object.freeze({ infantry: 900, vehicle: 1500 });
 const OBSERVER_RANGE_MUL = Object.freeze({ recon: 1.35, ambush: 1.2, defend: 1.1 });
 const COMMS_RANGE_M = Object.freeze({ radio: 5000, degraded: 7000 });
 const CASEVAC_BLOOD_LOSS = 0.3;
+const RADIO_CAPTURE_CHANCE = 0.5;
+const COMMANDER_MAP_CAPTURE_CHANCE = 0.5;
+const RADIO_POSITION_OCCUPATION_M = 25;
 
 const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 const r1 = (v) => Math.round(v * 10) / 10;
@@ -3252,6 +3262,134 @@ function stepCapturedRadios(state, sink) {
   return out;
 }
 
+function buildCapturedCommanderMap(state, commander, turn) {
+  const side = sideGroup(commander?.side);
+  const task = side ? state.sideTasks?.[side] : null;
+  const strongpoints = Array.isArray(task?.strongpoints) ? task.strongpoints : [];
+  const echelonByUnit = state.deployment?.sides?.[side]?.echelonByUnit?.[commander?.id] ?? {};
+  const rawEchelon = String(commander?.orbatEchelon ?? commander?.echelon ?? echelonByUnit.level ?? "").toLowerCase();
+  const echelon = /battalion|баталь/.test(rawEchelon) ? "battalion" : /company|рота/.test(rawEchelon) ? "company" : /platoon|взвод/.test(rawEchelon) ? "platoon" : null;
+  if (!echelon) return null;
+  const companyId = commander.companyId ?? echelonByUnit.companyId ?? null;
+  const companyRop = strongpoints.find((zone) => (zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))
+    && (companyId ? zone.companyId === companyId : (zone.unitIds || []).includes(commander.id)));
+  const zones = [];
+  if (echelon === "platoon" && companyRop) {
+    zones.push({ id: companyRop.id, kind: "rop", labelRu: companyRop.nameRu || "РОП роты", polygon: deepClone(companyRop.polygon), centre: deepClone(companyRop.centre ?? null) });
+    const cp = companyRop.cpArea;
+    if (cp && Array.isArray(cp.polygon) && cp.polygon.length >= 3) {
+      zones.push({ id: cp.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(cp.polygon), centre: deepClone(cp.centre ?? null) });
+    }
+  } else if (echelon === "company") {
+    const area = state.defensiveAreas?.[side] ?? state.sandboxVictory?.defensiveAreas?.[side] ?? task?.area ?? null;
+    if (Array.isArray(area?.polygon) && area.polygon.length >= 3) zones.push({ id: area.id ?? `captured_battalion_area_${commander.id}`, kind: "battalion_area", labelRu: "Район обороны батальона", polygon: deepClone(area.polygon), centre: deepClone(area.centre ?? null) });
+    for (const rop of strongpoints.filter((zone) => zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))) {
+      if (Array.isArray(rop.polygon) && rop.polygon.length >= 3) zones.push({ id: rop.id, kind: "rop", labelRu: rop.nameRu || "РОП роты", polygon: deepClone(rop.polygon), centre: deepClone(rop.centre ?? null) });
+      if (rop.cpArea && Array.isArray(rop.cpArea.polygon) && rop.cpArea.polygon.length >= 3) zones.push({ id: rop.cpArea.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(rop.cpArea.polygon), centre: deepClone(rop.cpArea.centre ?? null) });
+    }
+  } else if (echelon === "battalion") {
+    const area = state.defensiveAreas?.[side] ?? state.sandboxVictory?.defensiveAreas?.[side] ?? task?.area ?? null;
+    if (Array.isArray(area?.polygon) && area.polygon.length >= 3) zones.push({ id: area.id ?? `captured_battalion_area_${commander.id}`, kind: "battalion_area", labelRu: "Район обороны батальона", polygon: deepClone(area.polygon), centre: deepClone(area.centre ?? null) });
+    for (const rop of strongpoints.filter((zone) => zone.kind === "company" || /^rop_/i.test(String(zone.id ?? "")))) {
+      if (Array.isArray(rop.polygon) && rop.polygon.length >= 3) zones.push({ id: rop.id, kind: "rop", labelRu: rop.nameRu || "РОП роты", polygon: deepClone(rop.polygon), centre: deepClone(rop.centre ?? null) });
+      if (rop.cpArea && Array.isArray(rop.cpArea.polygon) && rop.cpArea.polygon.length >= 3) zones.push({ id: rop.cpArea.id, kind: "company_cp", labelRu: "КСП роты", polygon: deepClone(rop.cpArea.polygon), centre: deepClone(rop.cpArea.centre ?? null) });
+    }
+  }
+  if (!zones.length) return null;
+  const markers = [];
+  if (echelon === "platoon" && companyRop) {
+    const memberIds = new Set(companyRop.unitIds || []);
+    const sourcePosition = commander.position ?? commander.pos ?? null;
+    let sourceEast = null;
+    let sourceNorth = null;
+    try {
+      const sourceUtm = sourcePosition ? toUtm(sourcePosition) : null;
+      sourceEast = sourceUtm?.eastingM ?? null;
+      sourceNorth = sourceUtm?.northingM ?? null;
+    } catch { sourceEast = null; sourceNorth = null; }
+    const axisBearingDeg = commander.facingBearingDeg ?? commander.bearingDeg ?? state.deployment?.sides?.[side]?.zone?.axisBearingDeg ?? task?.area?.axisBearingDeg ?? 0;
+    const axisRad = (Number(axisBearingDeg) * Math.PI) / 180;
+    const peers = (state.units || []).filter((unit) => unit && unit.id !== commander.id && memberIds.has(unit.id) && unit.position)
+      .map((unit) => {
+        let lateral = null;
+        try {
+          const p = toUtm(unit.position);
+          lateral = (p.eastingM - sourceEast) * Math.cos(axisRad) - (p.northingM - sourceNorth) * Math.sin(axisRad);
+        } catch { lateral = null; }
+        return { unit, lateral };
+      }).filter((item) => Number.isFinite(item.lateral));
+    const left = peers.filter((item) => item.lateral < 0).sort((a, b) => b.lateral - a.lateral)[0];
+    const right = peers.filter((item) => item.lateral > 0).sort((a, b) => a.lateral - b.lateral)[0];
+    for (const [labelRu, item] of [["Соседнее отделение слева", left], ["Соседнее отделение справа", right]]) {
+      if (!item) continue;
+      markers.push({ id: item.unit.id, labelRu, nameRu: item.unit.name ?? item.unit.shortName ?? labelRu, position: deepClone(item.unit.position) });
+    }
+  }
+  return { id: `captured_map_${commander.id}_t${turn}`, capturedAtTurn: turn, commanderUnitId: commander.id, commanderName: commander.name ?? commander.id, commanderEchelon: echelon, scopeEchelon: echelon === "platoon" ? "company" : "battalion", zones, markers };
+}
+
+/** Автоматический поиск трофейной станции после занятия позиции нейтрализованного противника. */
+function captureRadiosAtOccupiedPositions(state, sink) {
+  const events = [];
+  const capturedSources = new Set(capturedRadioRefs(state).map((ref) => ref.holder[ref.key]?.sourceUnitId).filter(Boolean));
+  const isNeutralized = (unit) => unit && (unit.destroyed === true || unit.captured === true || unit.surrendered === true
+    || unit.neutralized === true || unit.alive === false || /destroyed|captured|surrender|neutrali|eliminated|уничтож|захв|плен|сда/i.test(String(unit.status ?? unit.state ?? ""))
+    || (Array.isArray(unit.soldiers) && unit.soldiers.length > 0 && unit.soldiers.every((soldier) => soldier
+      && (soldier.alive === false || soldier.dead === true || soldier.captured === true || soldier.statuses?.casualtyStatus === "dead"))));
+  const enemies = (state.units || []).filter((u) => u && u.id && isNeutralized(u) && (!u.radioCaptureResolved || !u.commanderMapResolved) && !capturedSources.has(u.id));
+  const friendlies = (state.units || []).filter((u) => u && u.id && unitAlive(u));
+  for (const enemy of enemies) {
+    const enemySide = sideGroup(enemy.side);
+    const occupiers = friendlies.filter((unit) => sideGroup(unit.side) !== enemySide
+      && unit.position && enemy.position
+      && distanceMeters(unit.position, enemy.position) <= RADIO_POSITION_OCCUPATION_M);
+    if (!occupiers.length) continue;
+    const captor = occupiers.sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0)[0];
+    const seed = `${state.seed ?? 1}|radio-occupation|${state.turn}|${enemy.id}|${captor.id}`;
+    const event = { sourceUnitId: enemy.id, capturedByUnitId: captor.id, turn: state.turn };
+    if (!enemy.radioCaptureResolved) {
+      enemy.radioCaptureResolved = true;
+      const radioRoll = createRng(seed + "|radio").next();
+      event.radioRoll = r3(radioRoll);
+      event.radioChance = RADIO_CAPTURE_CHANCE;
+      if (radioRoll < RADIO_CAPTURE_CHANCE) {
+        const radio = captureEnemyRadio(captor, enemy, { turn: state.turn, seed: seed + "|radio" });
+        if (radio.ok) {
+          radio.capturedCommanderEchelon = enemy.orbatEchelon ?? enemy.echelon ?? null;
+          radio.capturedCommanderOrbat = enemy.orbatAffiliation ?? enemy.orbat ?? enemy.unitName ?? enemy.name ?? null;
+          const prior = Array.isArray(captor.capturedRadio) ? captor.capturedRadio : captor.capturedRadio && typeof captor.capturedRadio === "object" ? [captor.capturedRadio] : [];
+          captor.capturedRadio = [...prior, radio];
+          event.radioCaptured = true;
+          event.radioId = radio.id;
+          addLog(state, "comms", { unitId: captor.id, side: captor.side, category: "трофейная связь", text: radio.logEntries?.[0]?.text ?? "Захвачена трофейная радиостанция.", details: event }, sink);
+        } else {
+          event.radioCaptured = false;
+          event.radioFailureCode = radio.failureCode ?? null;
+        }
+      } else event.radioCaptured = false;
+    }
+    if (!enemy.commanderMapResolved) {
+      enemy.commanderMapResolved = true;
+      const mapRoll = createRng(seed + "|commander-map").next();
+      event.mapRoll = r3(mapRoll);
+      event.mapChance = COMMANDER_MAP_CAPTURE_CHANCE;
+      const mapIntel = mapRoll < COMMANDER_MAP_CAPTURE_CHANCE ? buildCapturedCommanderMap(state, enemy, state.turn) : null;
+      if (mapIntel) {
+        const priorMaps = Array.isArray(captor.capturedMaps) ? captor.capturedMaps : [];
+        captor.capturedMaps = [...priorMaps, mapIntel];
+        event.mapCaptured = true;
+        event.mapIntelId = mapIntel.id;
+        addLog(state, "intel", { unitId: captor.id, side: captor.side, category: "трофейная карта", text: (captor.name ?? captor.id) + ": захвачена карта командира " + mapIntel.commanderEchelon + "-го эшелона — нанесены зоны " + mapIntel.zones.map((zone) => zone.labelRu).join(", ") + ".", details: event }, sink);
+      } else {
+        event.mapCaptured = false;
+        event.mapFailureCode = mapRoll < COMMANDER_MAP_CAPTURE_CHANCE ? "map_data_unavailable" : "map_not_found";
+      }
+    }
+    events.push(event);
+  }
+  return events;
+}
+
 /** Фаза 1 (дополнение): EMCON, NOCOMM / NOGNSS, knownState «последний доклад», выгрузка офлайн-буфера, трофейные рации. */
 function integrateCommsState(state, sink) {
   const summary = { units: [], capturedRadios: [] };
@@ -6226,9 +6364,13 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
         fireRefusals.push({ unitId: p.target.id, targetId: p.u.id, reason: "roe", reasonRu: defenderRoe.reasonRu || ("ROE «" + (defenderRoe.roeLabelRu ?? defenderRoe.roeMode) + "»"), returnFire: true });
       }
     }
+    const nearbyUnits = p.target?.position
+      ? state.units.filter((x) => x && x !== p.target && unitAlive(x) && x.position && sideGroup(x.side) === sideGroup(p.target.side) && distanceMeters(x.position, p.target.position) <= 50)
+      : [];
     if (useOoda && defenderReturnAllowed) {
       const eng = resolveSquadEngagement(p.u, p.target, {
         ...p.ctx,
+        nearbyUnits,
         defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy,
         defenderRoeMode: defenderRoe?.roeMode ?? null,
         returnFire: true,
@@ -6248,7 +6390,7 @@ function phaseCombat(state, sink, options = {}, terrainEnv = null) {
       };
       ooda = eng.ooda ?? null;
     } else {
-      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
+      res = resolveSquadVolley(p.u, p.target, { ...p.ctx, nearbyUnits, defenderMoraleAccuracyMult: defenderMorMod.fireAccuracy, defenderRoeMode: defenderRoe?.roeMode ?? null, returnFire: defenderReturnAllowed, firedSoldierIds, fireIntensity });
     }
     reconcileVehicleLoss(state);
     underFire.add(p.target.id);
@@ -6433,15 +6575,40 @@ function runNativeFireSupport(state, underFire, sink, terrainEnv) {
         cause: "Залп ОВгП (" + (battery?.nameRu ?? ev.missionId) + ", " + ev.rounds + " сн.)",
         effect: "Поражено подразделений: " + (ev.units?.length ?? 0) + ", дымовых завес: " + (ev.smoke?.length ?? 0),
       });
-      // Передача выстрела в КБР противника (src/sensor_fusion.js).
+      // Передача выстрела в КБР противника (src/sensor_fusion.js) с учётом РЭБ против РЛС (OECM).
       if (battery?.position && mission?.target && (state.cbrRadars?.length ?? 0) > 0) {
         const bSide = sideGroup(battery.side);
+        const ewJammers = Array.isArray(state.ewJammers) ? state.ewJammers : [];
+        const oecmReports = [];
         for (const radar of state.cbrRadars) {
           if (!radar || radar.active === false) continue;
           if (radar.side && bSide && sideGroup(radar.side) === bSide) continue;
           try {
+            let effectiveRadar = radar;
+            let oecm = null;
+            if (ewJammers.length > 0) {
+              oecm = evaluateRadarOecm(radar, ewJammers, { turn: state.turn });
+              if (oecm && oecm.jammed) {
+                const m = oecm.rangeMultiplier;
+                const effKm = Math.max(0.1, oecm.effectiveRangeM / 1000);
+                effectiveRadar = {
+                  ...radar,
+                  rangeKm: typeof radar.rangeKm === "number" ? radar.rangeKm * m : effKm,
+                  mortarRangeKm: typeof radar.mortarRangeKm === "number" ? radar.mortarRangeKm * m : effKm,
+                  artyRangeKm: typeof radar.artyRangeKm === "number" ? radar.artyRangeKm * m : effKm,
+                  mlrsRangeKm: typeof radar.mlrsRangeKm === "number" ? radar.mlrsRangeKm * m : effKm,
+                };
+                oecmReports.push({ radarId: radar.id ?? null, side: radar.side ?? null, rangeMultiplier: oecm.rangeMultiplier, effectiveRangeM: oecm.effectiveRangeM, affectingJammerIds: oecm.affectingJammerIds, emitters: oecm.emitters });
+                addLog(state, "combat", {
+                  side: radar.side ?? null,
+                  category: "РЭБ",
+                  text: "Помехи РЭБ снизили дальность " + (oecm.radarNameRu ?? radar.id ?? "РЛС КБР") + " до " + Math.round(oecm.effectiveRangeM) + " м (×" + oecm.rangeMultiplier + ").",
+                  details: { radarId: radar.id ?? null, rangeMultiplier: oecm.rangeMultiplier, affectingJammerIds: oecm.affectingJammerIds },
+                }, sink);
+              }
+            }
             const cbr = trackArtilleryShot(
-              radar,
+              effectiveRadar,
               {
                 launchPos: battery.position,
                 impactPos: mission.target,
@@ -6469,6 +6636,35 @@ function runNativeFireSupport(state, underFire, sink, terrainEnv) {
             }
           } catch {
             // Безопасный пропуск.
+          }
+        }
+        if (oecmReports.length > 0) {
+          state.lastRadarOecm = { turn: state.turn, reports: oecmReports };
+        }
+      }
+      // Автоматическая смена огневой позиции батареи ИИ или игрока с включённым autoDisplace при критическом риске КБР.
+      if (battery?.position) {
+        const bSide = sideGroup(battery.side);
+        const streak = fs.batteryStreaks?.[battery.id];
+        const posture = getBatteryPostureState(battery, state.turn);
+        const busyDisplacing = battery.displacement && Number.isFinite(battery.displacement.untilTurn) && state.turn < battery.displacement.untilTurn;
+        const canAutoDisplace = battery.autoDisplace === true || (bSide && !isPlayerControlledSide(state, bSide) && battery.autoDisplace !== false);
+        if (canAutoDisplace && posture === "deployed" && !busyDisplacing && streak?.risk === "critical") {
+          const angle = (state.rng?.next ? state.rng.next() : 0.25) * Math.PI * 2;
+          const shiftM = 400 + (state.rng?.next ? state.rng.next() : 0.5) * 250;
+          const movedPos = offsetMeters(battery.position, Math.cos(angle) * shiftM, Math.sin(angle) * shiftM);
+          const dRes = requestBatteryDisplacement(fs, battery.id, movedPos, {
+            side: battery.side,
+            turn: state.turn,
+            turnDurationMin: state.turnDurationMin,
+          });
+          if (dRes?.ok) {
+            addLog(state, "combat", {
+              side: battery.side ?? null,
+              category: "огневая поддержка",
+              text: "ОВгП: " + (battery.nameRu ?? battery.id) + " автоматически меняет позицию из-за высокого риска КБР (готовность — ход " + dRes.readyTurn + ").",
+              details: { batteryId: battery.id, readyTurn: dRes.readyTurn, lostMinutes: dRes.lostMinutes, auto: true },
+            }, sink);
           }
         }
       }
@@ -7436,6 +7632,7 @@ export function resolveTurn(state, options = {}) {
   phases.push({ id: "detection", order: 4, labelRu: "Обнаружение", results: detection });
   const combat = phaseCombat(state, logEntries, options, terrainEnv);
   phases.push({ id: "combat", order: 5, labelRu: "Огонь", results: combat });
+  combat.radioCaptures = captureRadiosAtOccupiedPositions(state, logEntries);
   // Разрывы непрямого огня считаются в fire_support.js; здесь они передаются переправам после фазы огня.
   stepCrossingsForTurn(state, logEntries, combat, options);
   const tccc = phaseTccc(state, logEntries, options);
@@ -7885,6 +8082,53 @@ export function getUnitCombatStatus(state, unitId) {
   }
 
   const marchContactReaction = u.maneuverMode === "fast" ? resolveMarchContactReaction(u) : null;
+  const ds = u.damageState ?? u.vehicle?.damageState ?? null;
+  const vehicleComponents = ds?.components
+    ? {
+        optics: ds.components.optics?.status ?? "ok",
+        weapons: ds.components.weapons?.status ?? "ok",
+        mobility: ds.components.mobility?.status ?? "ok",
+        comms: ds.components.comms?.status ?? "ok",
+        missionKill: Boolean(ds.missionKill || ds.destroyed),
+      }
+    : null;
+  const linkedBty = Array.isArray(state?.fireSupport?.batteries)
+    ? state.fireSupport.batteries.find((b) => b && (String(b.sourceUnitId ?? "") === String(u.id) || String(b.id) === String(u.id)))
+    : null;
+  const batteryControl = linkedBty
+    ? (() => {
+        const dt = getBatteryDisplacementTimes(linkedBty);
+        const posture = getBatteryPostureState(linkedBty, state.turn);
+        return {
+          batteryId: linkedBty.id,
+          nameRu: linkedBty.nameRu || linkedBty.id,
+          posture,
+          postureReadyTurn: typeof linkedBty.postureUntilTurn === "number" ? linkedBty.postureUntilTurn : null,
+          autoDisplace: linkedBty.autoDisplace === true,
+          displaceMin: dt.displaceMin,
+          marchMin: dt.marchMin,
+          emplaceMin: dt.emplaceMin,
+        };
+      })()
+    : null;
+
+  const mountControl = unitHasVehicleForMount(u) && !pureVehicleUnit(u)
+    ? (() => {
+        const passengers = (u.soldiers || []).filter((s) => s && !soldierDead(s) && !isVehicleCrewSoldier(s));
+        const isDismounted = u.mountIntent === "dismount"
+          || u.dismounted === true
+          || (passengers.length > 0 && passengers.some((s) => s.dismounted === true || s.mounted === false));
+        const unusable = vehicleUnusableForMount(u);
+        return {
+          hasVehicle: true,
+          dismounted: isDismounted,
+          status: isDismounted ? "dismounted" : "mounted",
+          statusRu: isDismounted ? "Спешились" : "По машинам",
+          canMount: !unusable,
+          canDismount: true,
+        };
+      })()
+    : null;
 
   return {
     unitId: u.id,
@@ -7896,9 +8140,128 @@ export function getUnitCombatStatus(state, unitId) {
     noAmmo,
     noComms,
     marchContactReaction,
+    vehicleComponents,
+    batteryControl,
+    mountControl,
     status,
     statusRu,
   };
+}
+
+/**
+ * Ручная команда смены огневой позиции батареи ОВгП.
+ */
+export function displaceFireSupportBattery(state, batteryId, newPosition = null, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = requestBatteryDisplacement(fs, batteryId, newPosition, {
+    side,
+    turn: opts.turn ?? state.turn,
+    turnDurationMin: opts.turnDurationMin ?? state.turnDurationMin,
+  });
+  if (res?.ok) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: приказана смена огневой позиции батареи " + batteryId + " (готовность — ход " + res.readyTurn + ").",
+      details: { batteryId, readyTurn: res.readyTurn, lostMinutes: res.lostMinutes },
+    });
+  }
+  return res;
+}
+
+export function stowFireSupportBattery(state, batteryId, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = stowBattery(fs, batteryId, {
+    side,
+    turn: opts.turn ?? state.turn,
+    turnDurationMin: opts.turnDurationMin ?? state.turnDurationMin,
+  });
+  if (res?.ok && !res.already) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: батарея " + batteryId + " сворачивается (" + res.durationMin + " мин, готовность к маршу — ход " + res.readyTurn + ").",
+      details: { batteryId, posture: res.posture, readyTurn: res.readyTurn, durationMin: res.durationMin },
+    });
+  }
+  return res;
+}
+
+export function deployFireSupportBattery(state, batteryId, opts = {}) {
+  const fs = state?.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = deployBattery(fs, batteryId, {
+    side,
+    turn: opts.turn ?? state.turn,
+    turnDurationMin: opts.turnDurationMin ?? state.turnDurationMin,
+  });
+  if (res?.ok && !res.already) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: батарея " + batteryId + " разворачивается (" + res.durationMin + " мин, готовность к огню — ход " + res.readyTurn + ").",
+      details: { batteryId, posture: res.posture, readyTurn: res.readyTurn, durationMin: res.durationMin },
+    });
+  }
+  return res;
+}
+
+export function setFireSupportBatteryAutoDisplace(state, batteryId, enabled, opts = {}) {
+  const fs = state && state.fireSupport;
+  if (!fs) return { ok: false, reason: "Состояние огневой поддержки не найдено." };
+  const side = opts.side ?? state.playerSide ?? null;
+  const res = setBatteryAutoDisplace(fs, batteryId, enabled, {
+    side,
+    turn: opts.turn ?? state.turn,
+  });
+  if (res?.ok) {
+    addLog(state, "orders", {
+      side,
+      category: "огневая поддержка",
+      text: "ОВгП: автосмена позиции батареи " + batteryId + " " + (res.autoDisplace ? "включена" : "выключена")
+        + " (сворачивание " + res.displaceMin + " мин, разворачивание " + res.emplaceMin + " мин).",
+      details: { batteryId, autoDisplace: res.autoDisplace, displaceMin: res.displaceMin, emplaceMin: res.emplaceMin },
+    });
+  }
+  return res;
+}
+
+/**
+ * Ручная команда погрузки / выгрузки подразделения на технике:
+ * mode: "mount" («По машинам») | "dismount" («Спешиться») | "toggle".
+ */
+export function setUnitMountState(state, unitId, mode = "toggle") {
+  const u = findUnit(state, unitId);
+  if (!u) return { ok: false, reasonRu: "Подразделение не найдено." };
+  if (!unitHasVehicleForMount(u)) return { ok: false, reasonRu: "У подразделения нет техники для погрузки." };
+  const passengers = (u.soldiers || []).filter((s) => s && !soldierDead(s) && !isVehicleCrewSoldier(s));
+  const curDismounted = u.mountIntent === "dismount"
+    || u.dismounted === true
+    || (passengers.length > 0 && passengers.some((s) => s.dismounted === true || s.mounted === false));
+  const next = mode === "toggle" ? (curDismounted ? "mount" : "dismount") : mode;
+  if (next !== "mount" && next !== "dismount") {
+    return { ok: false, reasonRu: "Некорректный режим погрузки: " + mode };
+  }
+  if (next === "mount" && vehicleUnusableForMount(u)) {
+    return { ok: false, reasonRu: "Машина выведена из строя — посадка невозможна." };
+  }
+  applyMountIntent(u, next);
+  u.mounted = next === "mount";
+  u.dismounted = next === "dismount";
+  const statusRu = next === "mount" ? "По машинам" : "Спешились";
+  addLog(state, "orders", {
+    unitId: u.id,
+    side: u.side,
+    category: "приказ",
+    text: (u.name ?? u.id) + ": " + statusRu + ".",
+    details: { mountIntent: next },
+  });
+  return { ok: true, unitId: u.id, mountIntent: next, status: next === "mount" ? "mounted" : "dismounted", statusRu };
 }
 
 const CONTACT_LEVEL_SUMMARY_RU = Object.freeze({

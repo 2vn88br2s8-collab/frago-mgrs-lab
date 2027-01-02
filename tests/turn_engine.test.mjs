@@ -16,6 +16,7 @@ import { generatePlatoon, inflictWound, applyTcccTreatment } from "../src/soldie
 import { describePosition } from "../src/mgrs.js";
 import { createLocalDatasetTerrainEnv, findLocalDatasetForBbox } from "../src/terrain_dem.js";
 import { checkShooterLos } from "../src/squad_combat.js";
+import { createRng } from "../src/rng.js";
 
 let passed = 0;
 let failed = 0;
@@ -973,6 +974,72 @@ test("Связь и разведка: трофейная рация — прос
   assert.equal(killA.killReason, "remote_kill_switch");
   assert.equal(killT.killReason, "crypto_rekey");
   assert.ok(killA.turn < killT.turn, "«Арахис» блокируется быстрее коммерческой TYT");
+});
+
+test("Автозахват трофейной рации: только на занятой позиции, однократно и детерминированно", () => {
+  const makeState = (seed, occupied = true) => {
+    const pos = { ...ANCHOR };
+    const enemyPos = occupied ? { ...pos } : offsetMeters(pos, 100, 0);
+    const state = TE.createGameState({ seed, aiEnabled: false, units: [
+      { id: "capture_z", name: "Штурмовая группа", side: "zsu", position: pos, soldiers: squad("zsu", pos, 701, ["sq1"]) },
+      { id: "capture_r", name: "Командир взвода", side: "rf", position: enemyPos, destroyed: true, networkId: "rf_platoon_net", companyId: "rf_company_1", platoonId: "rf_platoon_1", orbatEchelon: "platoon", radioId: "Harris" },
+      { id: "rf_left", name: "Левое отделение", side: "rf", position: offsetMeters(ANCHOR, -800, 0), companyId: "rf_company_1" },
+      { id: "rf_right", name: "Правое отделение", side: "rf", position: offsetMeters(ANCHOR, 800, 0), companyId: "rf_company_1" },
+    ] });
+    const polygon = [offsetMeters(ANCHOR, -300, -300), offsetMeters(ANCHOR, 300, -300), offsetMeters(ANCHOR, 300, 300), offsetMeters(ANCHOR, -300, 300)];
+    state.deployment = { sides: { rf: { zone: { axisBearingDeg: 0 } } } };
+    state.defensiveAreas = { rf: { id: "def_area_rf", polygon, centre: ANCHOR } };
+    state.sideTasks = { rf: { strongpoints: [{
+      id: "rop_rf_company_1", kind: "company", nameRu: "РОП 1-й роты", companyId: "rf_company_1",
+      unitIds: ["capture_r", "rf_left", "rf_right"], polygon, centre: ANCHOR,
+      cpArea: { id: "cp_rf_company_1", polygon, centre: ANCHOR },
+    }] } };
+    return state;
+  };
+  let successSeed = null;
+  for (let seed = 1; seed < 100; seed++) {
+    const seedBase = `${seed}|radio-occupation|1|capture_r|capture_z`;
+    if (createRng(`${seedBase}|radio`).next() < 0.5 && createRng(`${seedBase}|commander-map`).next() < 0.5) { successSeed = seed; break; }
+  }
+  assert.notEqual(successSeed, null);
+  const occupied = makeState(successSeed);
+  const first = TE.resolveTurn(occupied);
+  assert.equal(occupied.units[0].capturedRadio?.length, 1, "успешный бросок сохраняет станцию у занявшего позицию отряда");
+  assert.equal(occupied.units[0].capturedRadio[0].sourceUnitId, "capture_r");
+  assert.equal(occupied.units[0].capturedRadio[0].capturedCommanderEchelon, "platoon");
+  const capture = first.phases.find((phase) => phase.id === "combat").results.radioCaptures[0];
+  assert.equal(capture.radioCaptured, true);
+  assert.equal(capture.mapCaptured, true, "отдельный успешный бросок захватывает карту");
+  assert.equal(occupied.units[0].capturedMaps[0].zones[0].labelRu, "РОП 1-й роты");
+  assert.equal(occupied.units[0].capturedMaps[0].zones[1].labelRu, "КСП роты");
+  assert.deepEqual(occupied.units[0].capturedMaps[0].markers.map((marker) => marker.labelRu), ["Соседнее отделение слева", "Соседнее отделение справа"]);
+  const companyMap = makeState(successSeed);
+  companyMap.units.find((unit) => unit.id === "capture_r").orbatEchelon = "company";
+  TE.resolveTurn(companyMap);
+  assert.equal(companyMap.units[0].capturedMaps[0].scopeEchelon, "battalion");
+  assert.equal(companyMap.units[0].capturedMaps[0].zones[0].kind, "battalion_area");
+  assert.equal(companyMap.units[0].capturedMaps[0].zones.some((zone) => zone.kind === "rop"), true);
+  const battalionMap = makeState(successSeed);
+  battalionMap.units.find((unit) => unit.id === "capture_r").orbatEchelon = "battalion";
+  TE.resolveTurn(battalionMap);
+  assert.equal(battalionMap.units[0].capturedMaps[0].zones[0].kind, "battalion_area");
+  TE.resolveTurn(occupied);
+  assert.equal(occupied.units[0].capturedRadio.length, 1, "повторный ход не дублирует захват");
+  const notOccupied = makeState(successSeed, false);
+  TE.resolveTurn(notOccupied);
+  assert.equal(notOccupied.units[0].capturedRadio, undefined, "рядом, но вне позиции противника, захвата нет");
+  let mapOnlySeed = null;
+  for (let seed = 1; seed < 100; seed++) {
+    const seedBase = `${seed}|radio-occupation|1|capture_r|capture_z`;
+    if (createRng(`${seedBase}|radio`).next() >= 0.5 && createRng(`${seedBase}|commander-map`).next() < 0.5) { mapOnlySeed = seed; break; }
+  }
+  assert.notEqual(mapOnlySeed, null);
+  const mapOnly = makeState(mapOnlySeed);
+  const mapOnlyReport = TE.resolveTurn(mapOnly);
+  assert.equal(mapOnly.units[0].capturedRadio, undefined, "неудачный радиобросок не отменяет независимый бросок карты");
+  assert.equal(mapOnly.units[0].capturedMaps.length, 1);
+  assert.equal(mapOnlyReport.phases.find((phase) => phase.id === "combat").results.radioCaptures[0].radioCaptured, false);
+  assert.equal(mapOnlyReport.phases.find((phase) => phase.id === "combat").results.radioCaptures[0].mapCaptured, true);
 });
 
 test("Инициатива OODA: быстрее реагирующее подразделение открывает огонь первым", () => {

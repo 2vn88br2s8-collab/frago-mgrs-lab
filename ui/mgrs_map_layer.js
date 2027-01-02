@@ -3972,16 +3972,30 @@ export function createMgrsMapLayer(canvas, options = {}) {
       ctx.beginPath();
       pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y); });
       ctx.closePath();
-      ctx.fillStyle = "rgba(147, 197, 253, 0.12)";
+      ctx.fillStyle = sp.capturedIntel ? "rgba(34, 211, 238, 0.08)" : "rgba(147, 197, 253, 0.12)";
       ctx.fill();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = "rgba(147, 197, 253, 0.85)";
+      ctx.lineWidth = sp.capturedIntel ? 2 : 1.6;
+      ctx.setLineDash(sp.capturedIntel ? [7, 5] : []);
+      ctx.strokeStyle = sp.capturedIntel ? "rgba(34, 211, 238, 0.95)" : "rgba(147, 197, 253, 0.85)";
       ctx.stroke();
+      ctx.setLineDash([]);
       if (sp.nameRu) {
         const c = sp.centre && Number.isFinite(sp.centre.lat) ? sp.centre : poly[0];
         const scr = worldToScreen(c.lat, c.lon);
-        drawTacticalLabel(String(sp.nameRu), scr.x, scr.y, "#dbeafe");
+        drawTacticalLabel(String(sp.nameRu), scr.x, scr.y, sp.capturedIntel ? "#67e8f9" : "#dbeafe");
       }
+    }
+    for (const marker of Array.isArray(poligonObjectiveOverlay.markers) ? poligonObjectiveOverlay.markers : []) {
+      const pos = marker?.position;
+      if (!pos) continue;
+      const p = worldToScreen(pos.lat, pos.lon);
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - 7); ctx.lineTo(p.x + 7, p.y); ctx.lineTo(p.x, p.y + 7); ctx.lineTo(p.x - 7, p.y); ctx.closePath();
+      ctx.fillStyle = "rgba(8, 145, 178, 0.9)";
+      ctx.strokeStyle = "#a5f3fc";
+      ctx.lineWidth = 1.5;
+      ctx.fill(); ctx.stroke();
+      drawTacticalLabel(String(marker.labelRu ?? marker.nameRu ?? "Отделение"), p.x + 9, p.y - 8, "#a5f3fc");
     }
     ctx.restore();
   }
